@@ -354,10 +354,33 @@ jobs:
           apk=apps/mobile/android/app/build/outputs/apk/release/app-release.apk
           test -s "$apk"
           tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
-          expected="$(keytool -list -v -keystore "$KEYSTORE_PATH" -alias "$PIDESKTOP_ANDROID_KEY_ALIAS" -storepass:env PIDESKTOP_ANDROID_KEYSTORE_PASSWORD |
-            sed -n 's/^[[:space:]]*SHA256: //p' | tr -d ':' | tr 'A-F' 'a-f')"
-          actual="$("$tools/apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
-          if [[ -z "$expected" || "$expected" != "$actual" ]]; then echo 'APK is not signed with the configured upload key' >&2; exit 1; fi
+          # Compare X.509 PEM certificates directly instead of scraping apksigner's label prefix
+          # (build-tools 37 changed `Signer #1 certificate ...` to `V2 Signer: certificate ...`).
+          KEYSTORE_PATH="$KEYSTORE_PATH" APK_PATH="$apk" APKSIGNER_PATH="$tools/apksigner" node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const { X509Certificate } = require('node:crypto');
+          const pems = (text) => text.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? [];
+          const sha256 = (pem) => new X509Certificate(pem).fingerprint256.replace(/:/g, '').toLowerCase();
+          const expectedCerts = pems(execFileSync('keytool', [
+            '-exportcert', '-rfc',
+            '-keystore', process.env.KEYSTORE_PATH,
+            '-alias', process.env.PIDESKTOP_ANDROID_KEY_ALIAS,
+            '-storepass:env', 'PIDESKTOP_ANDROID_KEYSTORE_PASSWORD',
+          ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }));
+          const actualCerts = pems(execFileSync(process.env.APKSIGNER_PATH, [
+            'verify', '--print-certs-pem', process.env.APK_PATH,
+          ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }));
+          if (expectedCerts.length !== 1 || actualCerts.length === 0) {
+            console.error(`APK is not signed with the configured upload key (expected certs: ${expectedCerts.length}, APK certs: ${actualCerts.length})`);
+            process.exit(1);
+          }
+          const expected = sha256(expectedCerts[0]);
+          const actual = actualCerts.map(sha256);
+          if (actual.some((digest) => digest !== expected)) {
+            console.error(`APK is not signed with the configured upload key (expected ${expected}, got ${actual.join(', ')})`);
+            process.exit(1);
+          }
+          NODE
           badging="$("$tools/aapt2" dump badging "$apk")"
           code="$(node -p "require('./apps/mobile/plugins/releaseSigning.js').versionCodeFor(process.env.RELEASE_VERSION)")"
           grep -F "package: name='com.pidesktop.remote' versionCode='$code' versionName='$RELEASE_VERSION'" <<< "$badging" >/dev/null ||
