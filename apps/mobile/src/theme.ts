@@ -22,6 +22,7 @@ export interface MobileTheme {
   readonly warning: string;
   readonly warningSoft: string;
   readonly danger: string;
+  readonly unread: string;
   readonly userBubble: string;
   readonly diffAddBg: string;
   readonly diffAddText: string;
@@ -46,6 +47,7 @@ const LIGHT_THEME: MobileTheme = {
   warning: '#d97706',
   warningSoft: '#fff7e8',
   danger: '#dc2626',
+  unread: '#0ea5e9',
   userBubble: '#eef3ff',
   diffAddBg: 'rgba(22, 163, 74, 0.12)',
   diffAddText: '#166534',
@@ -70,6 +72,7 @@ const DARK_THEME: MobileTheme = {
   warning: '#f59e0b',
   warningSoft: '#2a2112',
   danger: '#f05252',
+  unread: '#38bdf8',
   userBubble: '#1d2a47',
   diffAddBg: 'rgba(34, 197, 94, 0.14)',
   diffAddText: '#86efac',

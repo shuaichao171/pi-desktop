@@ -4,6 +4,7 @@ import * as Linking from 'expo-linking';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { parseRemotePairingUrl } from '@pidesktop/shared/remoteAccess';
+import type { RemoteSessionScope } from '@pidesktop/shared/remoteClient';
 import { RemoteProvider, useRemote } from './src/runtime/remoteStore';
 import { useTheme } from './src/theme';
 import { t } from './src/i18n';
@@ -15,16 +16,23 @@ import { WorkspaceScreen } from './src/screens/WorkspaceScreen';
 /** Pages pushed on top of the root: the conversation list, or the computers page before anything is paired. */
 type Route = 'chat' | 'files' | 'hosts';
 
+const DEFAULT_SESSION_SCOPE: RemoteSessionScope = { kind: 'all' };
+
 function MobileShell() {
   const theme = useTheme();
-  const { hydrated, environments, pairHost } = useRemote();
+  const { hydrated, environments, connection, pairHost } = useRemote();
   const [stack, setStack] = useState<Route[]>([]);
+  const [sessionScope, setSessionScope] = useState<RemoteSessionScope>(DEFAULT_SESSION_SCOPE);
 
   // With nothing paired the computers page is the whole app; pairing swaps the root to the conversation list.
   const welcome = hydrated && environments.length === 0;
   useEffect(() => {
     if (welcome) setStack([]);
   }, [welcome]);
+
+  useEffect(() => {
+    setSessionScope(DEFAULT_SESSION_SCOPE);
+  }, [connection.environmentId]);
 
   const push = useCallback((route: Route) => setStack((prev) => [...prev, route]), []);
   const pop = useCallback(() => setStack((prev) => prev.slice(0, -1)), []);
@@ -82,7 +90,14 @@ function MobileShell() {
   } else if (top === 'hosts') {
     page = <EnvironmentsScreen onBack={pop} onPaired={() => setStack([])} />;
   } else {
-    page = <SessionsScreen onOpenChat={openChat} onOpenHosts={() => push('hosts')} />;
+    page = (
+      <SessionsScreen
+        scope={sessionScope}
+        onSelectScope={setSessionScope}
+        onOpenChat={openChat}
+        onOpenHosts={() => push('hosts')}
+      />
+    );
   }
 
   return (

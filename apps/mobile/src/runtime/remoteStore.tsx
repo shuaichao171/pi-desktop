@@ -83,6 +83,48 @@ interface RemoteContextValue {
 
 const RemoteContext = createContext<RemoteContextValue | null>(null);
 
+const MAX_CONCURRENT_SESSION_LOADS = 6;
+const SESSION_FLUSH_DELAY_MS = 50;
+const RUNTIME_SETTLE_REFRESH_DELAY_MS = 300;
+
+function upsertSessionsByCwd(
+  prev: Record<string, UiSessionSummary[]>,
+  updates: ReadonlyArray<readonly [string, UiSessionSummary[]]>,
+): Record<string, UiSessionSummary[]> {
+  if (updates.length === 0) return prev;
+  const keyToExisting = new Map<string, string>();
+  for (const existingKey of Object.keys(prev)) {
+    keyToExisting.set(remoteWorkspaceKey(existingKey), existingKey);
+  }
+  const next = { ...prev };
+  for (const [cwd, list] of updates) {
+    const normalized = remoteWorkspaceKey(cwd);
+    const targetKey = keyToExisting.get(normalized) ?? cwd;
+    keyToExisting.set(normalized, targetKey);
+    next[targetKey] = list;
+  }
+  return next;
+}
+
+function clearSessionUnreadInCache(
+  prev: Record<string, UiSessionSummary[]>,
+  cwd: string,
+  path: string,
+): Record<string, UiSessionSummary[]> {
+  const targetCwdKey = remoteWorkspaceKey(cwd);
+  let changed = false;
+  const next: Record<string, UiSessionSummary[]> = {};
+  for (const [key, list] of Object.entries(prev)) {
+    if (remoteWorkspaceKey(key) === targetCwdKey && list.some((s) => s.path === path && s.unread)) {
+      next[key] = list.map((s) => (s.path === path ? { ...s, unread: false, unreadAt: undefined } : s));
+      changed = true;
+    } else {
+      next[key] = list;
+    }
+  }
+  return changed ? next : prev;
+}
+
 const nativeTransport = {
   fetch: (input: string, init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal }) =>
     globalThis.fetch(input, init),
@@ -134,6 +176,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   const clientRef = useRef<RemoteConnectionClient | null>(null);
   const workspaceKeysRef = useRef(new Set<string>());
   const sessionLoadsRef = useRef(new Set<string>());
+  const runtimeRefreshTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const connectionGenRef = useRef(0);
   const navRefreshGenRef = useRef(0);
   const busyCountRef = useRef(0);
@@ -145,6 +188,13 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   environmentsRef.current = environments;
   activeEnvIdRef.current = activeEnvId;
   snapshotRef.current = snapshot;
+
+  const clearRuntimeRefreshTimers = useCallback(() => {
+    for (const timer of runtimeRefreshTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    runtimeRefreshTimersRef.current.clear();
+  }, []);
 
   const setSnapshotSynced = useCallback(
     (updater: AgentSnapshot | null | ((prev: AgentSnapshot | null) => AgentSnapshot | null)) => {
@@ -199,7 +249,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
             ?.call('agent.listSessions', { cwd })
             .then((list) => {
               if (connGen !== connectionGenRef.current) return;
-              setSessionsByCwd((prev) => ({ ...prev, [cwd]: list }));
+              setSessionsByCwd((prev) => upsertSessionsByCwd(prev, [[cwd, list]]));
             })
             .catch(() => {});
         }
@@ -207,18 +257,44 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       onEvent: (event) => {
         if (event.channel === 'agent-event') {
           setSnapshotSynced((prev) => applyRemoteAgentEvent(prev, event.payload));
-          if (event.payload.event.type === 'sessions-changed') {
+          const agentEvent = event.payload.event;
+          if (agentEvent.type === 'ready' && agentEvent.cwd && agentEvent.sessionPath) {
+            setSessionsByCwd((prev) => clearSessionUnreadInCache(prev, agentEvent.cwd, agentEvent.sessionPath!));
+          } else if (agentEvent.type === 'sessions-changed') {
             const connGen = connectionGenRef.current;
-            const changedCwd = event.payload.event.cwd;
+            const changedCwd = agentEvent.cwd;
             // A conversation started without a project lives in a folder this phone has not listed yet.
             if (!workspaceKeysRef.current.has(remoteWorkspaceKey(changedCwd))) void refreshNavigationData();
             void clientRef.current
               ?.call('agent.listSessions', { cwd: changedCwd })
               .then((list) => {
                 if (connGen !== connectionGenRef.current) return;
-                setSessionsByCwd((prev) => ({ ...prev, [changedCwd]: list }));
+                setSessionsByCwd((prev) => upsertSessionsByCwd(prev, [[changedCwd, list]]));
               })
               .catch(() => {});
+          } else if (
+            agentEvent.type === 'session-runtime' &&
+            (agentEvent.runtime.phase === 'idle' || agentEvent.runtime.phase === 'failed')
+          ) {
+            // Settling a background turn writes unread metadata on desktop without emitting sessions-changed.
+            const connGen = connectionGenRef.current;
+            const targetCwd = agentEvent.cwd;
+            const cwdKey = remoteWorkspaceKey(targetCwd);
+            if (!workspaceKeysRef.current.has(cwdKey)) void refreshNavigationData();
+            const existingTimer = runtimeRefreshTimersRef.current.get(cwdKey);
+            if (existingTimer) clearTimeout(existingTimer);
+            const timer = setTimeout(() => {
+              runtimeRefreshTimersRef.current.delete(cwdKey);
+              if (connGen !== connectionGenRef.current) return;
+              void clientRef.current
+                ?.call('agent.listSessions', { cwd: targetCwd })
+                .then((list) => {
+                  if (connGen !== connectionGenRef.current) return;
+                  setSessionsByCwd((prev) => upsertSessionsByCwd(prev, [[targetCwd, list]]));
+                })
+                .catch(() => {});
+            }, RUNTIME_SETTLE_REFRESH_DELAY_MS);
+            runtimeRefreshTimersRef.current.set(cwdKey, timer);
           }
           return;
         }
@@ -252,6 +328,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     (env: SavedRemoteEnvironment) => {
       connectionGenRef.current += 1;
       navRefreshGenRef.current += 1;
+      clearRuntimeRefreshTimers();
       activeEnvIdRef.current = env.environmentId;
       setActiveEnvId(env.environmentId);
       setSnapshotSynced(null);
@@ -265,12 +342,13 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       setAgents([]);
       clientRef.current?.connect(env);
     },
-    [setSnapshotSynced],
+    [clearRuntimeRefreshTimers, setSnapshotSynced],
   );
 
   const disconnectHost = useCallback(() => {
     connectionGenRef.current += 1;
     navRefreshGenRef.current += 1;
+    clearRuntimeRefreshTimers();
     clientRef.current?.disconnect();
     setSnapshotSynced(null);
     setPendingDialogs([]);
@@ -281,7 +359,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     setSessionsByCwd({});
     setModels([]);
     setAgents([]);
-  }, [setSnapshotSynced]);
+  }, [clearRuntimeRefreshTimers, setSnapshotSynced]);
 
   useEffect(() => {
     let active = true;
@@ -303,9 +381,10 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       active = false;
       connectionGenRef.current += 1;
       navRefreshGenRef.current += 1;
+      clearRuntimeRefreshTimers();
       clientRef.current?.disconnect();
     };
-  }, [connectHost]);
+  }, [clearRuntimeRefreshTimers, connectHost]);
 
   // Re-probe routes when returning to foreground or switching Wi-Fi / Cellular (LAN promotion)
   useEffect(() => {
@@ -421,27 +500,60 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     if (!client || client.getState().phase !== 'connected') return;
     const connGen = connectionGenRef.current;
     // Skip folders already loading, so re-renders during a batch never repeat its requests.
-    const targets = [...new Set(cwds)].filter((cwd) => cwd && !sessionLoadsRef.current.has(cwd));
+    const targets: Array<{ readonly cwd: string; readonly key: string }> = [];
+    const seen = new Set<string>();
+    for (const cwd of cwds) {
+      if (!cwd) continue;
+      const key = remoteWorkspaceKey(cwd);
+      if (!key || seen.has(key) || sessionLoadsRef.current.has(key)) continue;
+      seen.add(key);
+      targets.push({ cwd, key });
+    }
     if (targets.length === 0) return;
-    for (const cwd of targets) sessionLoadsRef.current.add(cwd);
+    for (const target of targets) sessionLoadsRef.current.add(target.key);
+
+    const pendingUpdates: Array<readonly [string, UiSessionSummary[]]> = [];
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    const flushUpdates = () => {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (pendingUpdates.length === 0 || connGen !== connectionGenRef.current) {
+        pendingUpdates.length = 0;
+        return;
+      }
+      const batch = pendingUpdates.splice(0, pendingUpdates.length);
+      setSessionsByCwd((prev) => upsertSessionsByCwd(prev, batch));
+    };
+    const scheduleFlush = () => {
+      if (flushTimer) return;
+      flushTimer = setTimeout(flushUpdates, SESSION_FLUSH_DELAY_MS);
+    };
+
     try {
-      const results = await Promise.allSettled(targets.map((cwd) => client.call('agent.listSessions', { cwd })));
-      if (connGen !== connectionGenRef.current) return;
-      setSessionsByCwd((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        targets.forEach((cwd, index) => {
-          const result = results[index];
-          if (result.status === 'fulfilled') {
-            next[cwd] = result.value;
-            changed = true;
+      let cursor = 0;
+      const workerCount = Math.min(MAX_CONCURRENT_SESSION_LOADS, targets.length);
+      const runWorker = async () => {
+        while (connGen === connectionGenRef.current) {
+          const item = targets[cursor++];
+          if (!item) break;
+          try {
+            const list = await client.call('agent.listSessions', { cwd: item.cwd });
+            if (connGen !== connectionGenRef.current) return;
+            pendingUpdates.push([item.cwd, list]);
+            scheduleFlush();
+          } catch {
+            // Keep folder unset or stale until the next manual refresh retries it.
           }
-        });
-        return changed ? next : prev;
-      });
+        }
+      };
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      flushUpdates();
     } finally {
+      if (flushTimer) clearTimeout(flushTimer);
       if (connGen === connectionGenRef.current) {
-        for (const cwd of targets) sessionLoadsRef.current.delete(cwd);
+        for (const target of targets) sessionLoadsRef.current.delete(target.key);
       }
     }
   }, []);
@@ -486,6 +598,8 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
           if (gen !== connectionGenRef.current) return;
         }
         await client.call('agent.switchSession', { path });
+        if (gen !== connectionGenRef.current) return;
+        setSessionsByCwd((prev) => clearSessionUnreadInCache(prev, cwd, path));
       });
     },
     [runAction],

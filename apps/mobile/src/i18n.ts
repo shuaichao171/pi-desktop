@@ -35,9 +35,11 @@ const MESSAGES = {
 
   // Home (conversation list)
   'home.title': { zh: '对话', en: 'Chats' },
+  'home.allChats': { zh: '全部对话', en: 'All chats' },
   'home.new': { zh: '新对话', en: 'New chat' },
   'home.search': { zh: '搜索对话', en: 'Search chats' },
   'home.unassigned': { zh: '无归属', en: 'Unassigned' },
+  'home.emptyAll': { zh: '还没有对话', en: 'No chats yet' },
   'home.emptyProject': { zh: '这个项目还没有对话', en: 'No chats in this project yet' },
   'home.emptyUnassigned': { zh: '还没有项目之外的对话', en: 'No chats outside projects yet' },
   'home.emptySearch': { zh: '没有匹配的对话', en: 'No matching chats' },
@@ -45,11 +47,19 @@ const MESSAGES = {
   'home.pending': { zh: '有 {n} 个请求等待你处理', en: '{n} request(s) waiting for you' },
   'home.notConnectedHint': { zh: '连接电脑后即可查看对话', en: 'Connect to a computer to see chats' },
 
+  // Project drawer
+  'drawer.open': { zh: '打开项目菜单', en: 'Open project menu' },
+  'drawer.projects': { zh: '项目', en: 'Projects' },
+  'drawer.noProjects': { zh: '还没有项目', en: 'No projects yet' },
+
   // Runtime phases
   'phase.running': { zh: '运行中', en: 'Running' },
+  'phase.subagents': { zh: '子代理运行中', en: 'Sub-agents' },
+  'phase.waiting': { zh: '待处理', en: 'Needs attention' },
   'phase.waiting-approval': { zh: '待审批', en: 'Needs approval' },
   'phase.waiting-input': { zh: '待回复', en: 'Needs input' },
   'phase.failed': { zh: '失败', en: 'Failed' },
+  'phase.unread': { zh: '未读', en: 'Unread' },
 
   // Relative time
   'time.now': { zh: '刚刚', en: 'Just now' },

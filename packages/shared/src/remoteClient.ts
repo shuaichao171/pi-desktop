@@ -32,7 +32,13 @@ import {
   type RemoteWsServerMessage,
   type RemoteWsTicketResponse,
 } from './remoteAccess.ts';
-import type { AgentSnapshot, UiExtensionDialogRequest, UiSessionSummary } from './index.ts';
+import type {
+  AgentSnapshot,
+  UiExtensionDialogRequest,
+  UiSessionRuntimeState,
+  UiSessionRuntimeSummary,
+  UiSessionSummary,
+} from './index.ts';
 
 export interface SavedRemoteRoute {
   readonly id: string;
@@ -1193,4 +1199,181 @@ export function mergeRemoteSessionLists(
     return Number.isFinite(time) ? time : 0;
   };
   return merged.sort((a, b) => Number(b.pinned === true) - Number(a.pinned === true) || modifiedAt(b) - modifiedAt(a));
+}
+
+export type RemoteSessionScope =
+  | { readonly kind: 'all' }
+  | { readonly kind: 'project'; readonly cwd: string }
+  | { readonly kind: 'unassigned' };
+
+export interface RemoteSessionStateSummary {
+  readonly waiting: number;
+  readonly subagents: number;
+  readonly running: number;
+  readonly failed: number;
+  readonly unread: number;
+}
+
+export interface RemoteScopedSessionEntry {
+  readonly cwd: string;
+  readonly session: UiSessionSummary;
+  readonly runtime: UiSessionRuntimeState | undefined;
+}
+
+/** Keeps the user's selected scope valid when projects appear or disappear on the desktop. */
+export function resolveRemoteSessionScope(
+  scope: RemoteSessionScope,
+  groups: RemoteWorkspaceGroups,
+  hasLoadedWorkspaces: boolean,
+): RemoteSessionScope {
+  if (scope.kind === 'all' || !hasLoadedWorkspaces) return scope;
+  if (scope.kind === 'project') {
+    const key = remoteWorkspaceKey(scope.cwd);
+    const match = groups.projects.find((cwd) => remoteWorkspaceKey(cwd) === key);
+    return match ? { kind: 'project', cwd: match } : { kind: 'all' };
+  }
+  return groups.conversations.length > 0 ? scope : { kind: 'all' };
+}
+
+/** Orders every workspace for progressive session loading: active cwd first, then projects, then unassigned folders. */
+export function buildPrioritizedRemoteWorkspaces(
+  snapshotCwd: string | null | undefined,
+  groups: RemoteWorkspaceGroups,
+): string[] {
+  const all = [...groups.projects, ...groups.conversations];
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const push = (cwd: string | null | undefined) => {
+    if (!cwd) return;
+    const key = remoteWorkspaceKey(cwd);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    ordered.push(cwd);
+  };
+  if (snapshotCwd) {
+    const activeKey = remoteWorkspaceKey(snapshotCwd);
+    const canonical = all.find((cwd) => remoteWorkspaceKey(cwd) === activeKey) ?? snapshotCwd;
+    push(canonical);
+  }
+  for (const cwd of all) push(cwd);
+  return ordered;
+}
+
+/** Indexes sessionsByCwd by canonical workspace key so Windows path casing differences stay matched. */
+export function indexRemoteSessionsByWorkspaceKey(
+  sessionsByCwd: Readonly<Record<string, readonly UiSessionSummary[]>>,
+): ReadonlyMap<string, readonly UiSessionSummary[]> {
+  const map = new Map<string, readonly UiSessionSummary[]>();
+  for (const [cwd, list] of Object.entries(sessionsByCwd)) {
+    const key = remoteWorkspaceKey(cwd);
+    if (!key) continue;
+    const existing = map.get(key);
+    map.set(key, existing ? mergeRemoteSessionLists([existing, list]) : list);
+  }
+  return map;
+}
+
+function remoteRuntimeKey(cwdKey: string, path: string): string {
+  return `${cwdKey}\0${path}`;
+}
+
+/** Aggregates live session states across one or more folders, matching the desktop sidebar badges. */
+export function summarizeRemoteWorkspaceStates(
+  cwds: readonly string[],
+  sessionsByKey: ReadonlyMap<string, readonly UiSessionSummary[]>,
+  sessionRuntimes: readonly UiSessionRuntimeSummary[] | undefined,
+): RemoteSessionStateSummary {
+  const liveByKey = new Map<string, UiSessionRuntimeState>();
+  const liveByCwdKey = new Map<string, UiSessionRuntimeSummary[]>();
+  for (const item of sessionRuntimes ?? []) {
+    const cwdKey = remoteWorkspaceKey(item.cwd);
+    liveByKey.set(remoteRuntimeKey(cwdKey, item.path), item.runtime);
+    const bucket = liveByCwdKey.get(cwdKey);
+    if (bucket) bucket.push(item);
+    else liveByCwdKey.set(cwdKey, [item]);
+  }
+
+  let waiting = 0;
+  let subagents = 0;
+  let running = 0;
+  let failed = 0;
+  let unread = 0;
+
+  const seenCwdKeys = new Set<string>();
+  const seenPaths = new Set<string>();
+  for (const cwd of cwds) {
+    const cwdKey = remoteWorkspaceKey(cwd);
+    if (!cwdKey || seenCwdKeys.has(cwdKey)) continue;
+    seenCwdKeys.add(cwdKey);
+    const list = sessionsByKey.get(cwdKey);
+    if (list) {
+      for (const session of list) {
+        if (session.archived || seenPaths.has(session.path)) continue;
+        seenPaths.add(session.path);
+        const runtime = liveByKey.get(remoteRuntimeKey(cwdKey, session.path)) ?? session.runtime;
+        if (runtime?.phase === 'running') running += 1;
+        if (runtime?.phase === 'waiting-input' || runtime?.phase === 'waiting-approval') waiting += 1;
+        if (runtime?.subagentRunning) subagents += 1;
+        if (runtime?.phase === 'failed') failed += 1;
+        if (session.unread) unread += 1;
+      }
+      continue;
+    }
+    // Before this folder's listing arrives, still surface live runtime activity reported in snapshot.sessionRuntimes.
+    for (const item of liveByCwdKey.get(cwdKey) ?? []) {
+      if (seenPaths.has(item.path)) continue;
+      seenPaths.add(item.path);
+      if (item.runtime.phase === 'running') running += 1;
+      if (item.runtime.phase === 'waiting-input' || item.runtime.phase === 'waiting-approval') waiting += 1;
+      if (item.runtime.subagentRunning) subagents += 1;
+      if (item.runtime.phase === 'failed') failed += 1;
+    }
+  }
+
+  return { waiting, subagents, running, failed, unread };
+}
+
+/** Collects, deduplicates, merges live runtimes, sorts, and filters conversations for the selected drawer scope. */
+export function collectRemoteScopedSessions(options: {
+  readonly cwds: readonly string[];
+  readonly sessionsByKey: ReadonlyMap<string, readonly UiSessionSummary[]>;
+  readonly sessionRuntimes: readonly UiSessionRuntimeSummary[] | undefined;
+  readonly query?: string;
+}): RemoteScopedSessionEntry[] {
+  const liveByKey = new Map<string, UiSessionRuntimeState>();
+  for (const item of options.sessionRuntimes ?? []) {
+    liveByKey.set(remoteRuntimeKey(remoteWorkspaceKey(item.cwd), item.path), item.runtime);
+  }
+
+  const seenCwdKeys = new Set<string>();
+  const seenPaths = new Set<string>();
+  const merged: RemoteScopedSessionEntry[] = [];
+  for (const cwd of options.cwds) {
+    const cwdKey = remoteWorkspaceKey(cwd);
+    if (!cwdKey || seenCwdKeys.has(cwdKey)) continue;
+    seenCwdKeys.add(cwdKey);
+    for (const session of options.sessionsByKey.get(cwdKey) ?? []) {
+      if (session.archived || seenPaths.has(session.path)) continue;
+      seenPaths.add(session.path);
+      merged.push({
+        cwd,
+        session,
+        runtime: liveByKey.get(remoteRuntimeKey(cwdKey, session.path)) ?? session.runtime,
+      });
+    }
+  }
+
+  const modifiedAt = (session: UiSessionSummary) => {
+    const time = Date.parse(session.modified);
+    return Number.isFinite(time) ? time : 0;
+  };
+  merged.sort(
+    (a, b) =>
+      Number(b.session.pinned === true) - Number(a.session.pinned === true) ||
+      modifiedAt(b.session) - modifiedAt(a.session),
+  );
+
+  const q = (options.query ?? '').trim().toLowerCase();
+  if (!q) return merged;
+  return merged.filter((entry) => `${entry.session.name ?? ''} ${entry.session.firstMessage}`.toLowerCase().includes(q));
 }

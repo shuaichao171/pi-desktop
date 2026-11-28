@@ -27,10 +27,11 @@ export function FadeIn({ children, style }: { children: React.ReactNode; style?:
   return <Animated.View style={[style, { opacity: progress, transform: [{ translateY }] }]}>{children}</Animated.View>;
 }
 
-/** Top bar shared by every page: optional back arrow, a title that can open something, and trailing actions. */
+/** Top bar shared by every page: optional back arrow or leading control, a title that can open something, and trailing actions. */
 export function Header({
   title,
   subtitle,
+  left,
   onBack,
   onTitlePress,
   right,
@@ -38,6 +39,7 @@ export function Header({
 }: {
   title: string;
   subtitle?: string;
+  left?: React.ReactNode;
   onBack?: () => void;
   onTitlePress?: () => void;
   right?: React.ReactNode;
@@ -72,6 +74,8 @@ export function Header({
         >
           <Text style={[styles.backGlyph, { color: theme.text }]}>‹</Text>
         </Pressable>
+      ) : left ? (
+        <View style={styles.headerLeft}>{left}</View>
       ) : null}
       {onTitlePress ? (
         <Pressable onPress={onTitlePress} style={({ pressed }) => [styles.headerCopy, pressed && { opacity: 0.6 }]}>
@@ -300,6 +304,7 @@ const styles = StyleSheet.create({
   headerCopy: { flex: 1, justifyContent: 'center' },
   headerTitle: { fontWeight: '700' },
   headerSubtitle: { fontSize: font.caption, marginTop: 1 },
+  headerLeft: { flexDirection: 'row', alignItems: 'center' },
   headerRight: { flexDirection: 'row', alignItems: 'center', gap: space.sm },
   button: {
     minHeight: 46,

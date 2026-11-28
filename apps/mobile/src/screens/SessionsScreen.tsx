@@ -1,88 +1,133 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, FlatList, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
-import type { UiSessionSummary } from '@pidesktop/shared';
-import { groupRemoteWorkspaces, isRemoteConversationWorkspace } from '@pidesktop/shared/remoteClient';
+import {
+  ActivityIndicator,
+  Animated,
+  BackHandler,
+  Easing,
+  FlatList,
+  Keyboard,
+  PanResponder,
+  Pressable,
+  RefreshControl,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from 'react-native';
+import {
+  buildPrioritizedRemoteWorkspaces,
+  collectRemoteScopedSessions,
+  groupRemoteWorkspaces,
+  indexRemoteSessionsByWorkspaceKey,
+  isRemoteConversationWorkspace,
+  remoteWorkspaceKey,
+  resolveRemoteSessionScope,
+  summarizeRemoteWorkspaceStates,
+  type RemoteScopedSessionEntry,
+  type RemoteSessionScope,
+} from '@pidesktop/shared/remoteClient';
 import { useRemote } from '../runtime/remoteStore';
 import { font, radius, space, useTheme, type MobileTheme } from '../theme';
 import { relativeTime, t } from '../i18n';
-import { Banner, Button, Chip, EmptyState, Header, Separator, StatusDot, TextField } from '../components/ui';
+import { Banner, Button, EmptyState, Header, Separator, StatusDot, TextField } from '../components/ui';
+import { ProjectDrawer, type ProjectDrawerItem } from '../components/ProjectDrawer';
+import {
+  clampDrawerTranslateX,
+  goldenDrawerWidth,
+  shouldCaptureDrawerGesture,
+  shouldSnapDrawerOpen,
+} from '../components/projectDrawerModel';
 
 interface SessionsScreenProps {
-  onOpenChat: () => void;
-  onOpenHosts: () => void;
+  readonly scope: RemoteSessionScope;
+  readonly onSelectScope: (scope: RemoteSessionScope) => void;
+  readonly onOpenChat: () => void;
+  readonly onOpenHosts: () => void;
 }
-
-/** A project folder, or every conversation folder together (the desktop's "Unassigned sessions"). */
-type WorkspaceTab = { readonly kind: 'project'; readonly cwd: string } | { readonly kind: 'unassigned' };
 
 type SessionPhase = 'idle' | 'running' | 'waiting-input' | 'waiting-approval' | 'failed';
 
-interface SessionEntry {
-  readonly cwd: string;
-  readonly session: UiSessionSummary;
-}
-
-const UNASSIGNED_TAB: WorkspaceTab = { kind: 'unassigned' };
+const ALL_SCOPE: RemoteSessionScope = { kind: 'all' };
+const UNASSIGNED_SCOPE: RemoteSessionScope = { kind: 'unassigned' };
 
 function folderBasename(path: string): string {
   const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/);
   return parts[parts.length - 1] || path;
 }
 
-function sessionModifiedMs(session: UiSessionSummary): number {
-  const time = Date.parse(session.modified);
-  return Number.isFinite(time) ? time : 0;
+function scopeKey(scope: RemoteSessionScope): string {
+  if (scope.kind === 'all') return 'all';
+  if (scope.kind === 'unassigned') return 'unassigned';
+  return `project:${remoteWorkspaceKey(scope.cwd)}`;
 }
 
 function phaseColor(theme: MobileTheme, phase: SessionPhase): string {
-  if (phase === 'waiting-approval' || phase === 'waiting-input') return theme.warning;
-  if (phase === 'running') return theme.brand;
+  if (phase === 'waiting-approval' || phase === 'waiting-input') return theme.brand;
+  if (phase === 'running') return theme.warning;
   if (phase === 'failed') return theme.danger;
   return theme.textMuted;
 }
 
 const SessionRow = memo(function SessionRow({
   entry,
+  projectLabel,
   active,
-  phase,
   disabled,
   onPress,
 }: {
-  entry: SessionEntry;
-  active: boolean;
-  phase: SessionPhase;
-  disabled: boolean;
-  onPress: (entry: SessionEntry) => void;
+  readonly entry: RemoteScopedSessionEntry;
+  readonly projectLabel: string | null;
+  readonly active: boolean;
+  readonly disabled: boolean;
+  readonly onPress: (entry: RemoteScopedSessionEntry) => void;
 }) {
   const theme = useTheme();
   const item = entry.session;
+  const phase: SessionPhase = entry.runtime?.phase ?? 'idle';
+  const subagentRunning = Boolean(entry.runtime?.subagentRunning);
+
   return (
     <Pressable
       disabled={disabled}
       onPress={() => onPress(entry)}
       style={({ pressed }) => [styles.row, { backgroundColor: pressed ? theme.surfaceAlt : active ? theme.surface : theme.bg }]}
     >
-      <Text
-        style={[styles.rowTitle, { color: theme.text, fontWeight: item.unread || active ? '600' : '400' }]}
-        numberOfLines={1}
-      >
-        {item.name || item.firstMessage || t('home.untitled')}
-      </Text>
+      <View style={styles.rowCopy}>
+        <Text
+          style={[styles.rowTitle, { color: theme.text, fontWeight: item.unread || active ? '600' : '400' }]}
+          numberOfLines={1}
+        >
+          {item.name || item.firstMessage || t('home.untitled')}
+        </Text>
+        {projectLabel ? (
+          <Text style={[styles.rowProject, { color: theme.textMuted }]} numberOfLines={1}>
+            {projectLabel}
+          </Text>
+        ) : null}
+      </View>
       {phase !== 'idle' ? (
         <View style={styles.phase}>
           <StatusDot color={phaseColor(theme, phase)} size={6} />
           <Text style={[styles.rowMeta, { color: phaseColor(theme, phase) }]}>{t(`phase.${phase}`)}</Text>
         </View>
+      ) : subagentRunning ? (
+        <View style={styles.phase}>
+          <View style={[styles.subagentRing, { borderColor: theme.brand }]} />
+          <Text style={[styles.rowMeta, { color: theme.brand }]}>{t('phase.subagents')}</Text>
+        </View>
       ) : (
         <Text style={[styles.rowMeta, { color: theme.textMuted }]}>{relativeTime(item.modified)}</Text>
       )}
-      {item.unread ? <StatusDot color={theme.brand} size={7} /> : null}
+      {item.unread ? <StatusDot color={theme.unread} size={7} /> : null}
     </Pressable>
   );
 });
 
-export function SessionsScreen({ onOpenChat, onOpenHosts }: SessionsScreenProps) {
+export function SessionsScreen({ scope, onSelectScope, onOpenChat, onOpenHosts }: SessionsScreenProps) {
   const theme = useTheme();
+  const { width: windowWidth } = useWindowDimensions();
+  const drawerWidth = useMemo(() => goldenDrawerWidth(windowWidth), [windowWidth]);
+
   const {
     environments,
     activeEnvironment,
@@ -100,78 +145,260 @@ export function SessionsScreen({ onOpenChat, onOpenHosts }: SessionsScreenProps)
     createNewSession,
   } = useRemote();
 
-  const [selectedTab, setSelectedTab] = useState<WorkspaceTab | null>(null);
   const [query, setQuery] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerRendered, setDrawerRendered] = useState(false);
+
   const openingRef = useRef(false);
+  const requestedCwdsRef = useRef(new Set<string>());
+  const drawerOpenRef = useRef(false);
+  const drawerWidthRef = useRef(drawerWidth);
+  const dragStartXRef = useRef(0);
+  const drawerAnimGenRef = useRef(0);
+  const translateX = useRef(new Animated.Value(-drawerWidth)).current;
+
+  drawerWidthRef.current = drawerWidth;
 
   useEffect(() => {
-    setSelectedTab(null);
+    drawerAnimGenRef.current += 1;
+    translateX.setValue(drawerOpenRef.current ? 0 : -drawerWidth);
+  }, [drawerWidth, translateX]);
+
+  const openDrawer = useCallback(() => {
+    const width = drawerWidthRef.current;
+    if (width <= 0) return;
+    Keyboard.dismiss();
+    drawerAnimGenRef.current += 1;
+    drawerOpenRef.current = true;
+    setDrawerRendered(true);
+    setDrawerOpen(true);
+    Animated.timing(translateX, {
+      toValue: 0,
+      duration: 240,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  }, [translateX]);
+
+  const closeDrawer = useCallback(() => {
+    const width = drawerWidthRef.current;
+    const animGen = ++drawerAnimGenRef.current;
+    drawerOpenRef.current = false;
+    setDrawerOpen(false);
+    Animated.timing(translateX, {
+      toValue: -width,
+      duration: 200,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start(({ finished }) => {
+      if (finished && animGen === drawerAnimGenRef.current && !drawerOpenRef.current) {
+        setDrawerRendered(false);
+      }
+    });
+  }, [translateX]);
+
+  const openDrawerRef = useRef(openDrawer);
+  const closeDrawerRef = useRef(closeDrawer);
+  openDrawerRef.current = openDrawer;
+  closeDrawerRef.current = closeDrawer;
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => false,
+      onMoveShouldSetPanResponder: () => false,
+      onMoveShouldSetPanResponderCapture: (_event, gestureState) => {
+        if (drawerWidthRef.current <= 0) return false;
+        return shouldCaptureDrawerGesture({
+          isOpen: drawerOpenRef.current,
+          dx: gestureState.dx,
+          dy: gestureState.dy,
+        });
+      },
+      onPanResponderGrant: (_event, gestureState) => {
+        Keyboard.dismiss();
+        drawerAnimGenRef.current += 1;
+        translateX.stopAnimation();
+        dragStartXRef.current = drawerOpenRef.current ? 0 : -drawerWidthRef.current;
+        translateX.setValue(clampDrawerTranslateX(dragStartXRef.current + gestureState.dx, drawerWidthRef.current));
+        if (!drawerOpenRef.current) {
+          setDrawerRendered(true);
+        }
+      },
+      onPanResponderMove: (_event, gestureState) => {
+        const nextX = clampDrawerTranslateX(dragStartXRef.current + gestureState.dx, drawerWidthRef.current);
+        translateX.setValue(nextX);
+      },
+      onPanResponderRelease: (_event, gestureState) => {
+        const settleOpen = shouldSnapDrawerOpen({
+          isOpen: drawerOpenRef.current,
+          dx: gestureState.dx,
+          vx: gestureState.vx,
+          drawerWidth: drawerWidthRef.current,
+        });
+        if (settleOpen) openDrawerRef.current();
+        else closeDrawerRef.current();
+      },
+      onPanResponderTerminate: (_event, gestureState) => {
+        const settleOpen = shouldSnapDrawerOpen({
+          isOpen: drawerOpenRef.current,
+          dx: gestureState.dx,
+          vx: gestureState.vx,
+          drawerWidth: drawerWidthRef.current,
+        });
+        if (settleOpen) openDrawerRef.current();
+        else closeDrawerRef.current();
+      },
+      onPanResponderTerminationRequest: () => false,
+    }),
+  ).current;
+
+  useEffect(() => {
+    if (!drawerOpen) return undefined;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      closeDrawer();
+      return true;
+    });
+    return () => sub.remove();
+  }, [drawerOpen, closeDrawer]);
+
+  const phase = connection.phase;
+  const disconnectedFallback = phase !== 'connected';
+
+  useEffect(() => {
     setActionError(null);
+    requestedCwdsRef.current.clear();
   }, [connection.environmentId]);
+
+  useEffect(() => {
+    if (!disconnectedFallback) return;
+    drawerAnimGenRef.current += 1;
+    drawerOpenRef.current = false;
+    setDrawerOpen(false);
+    setDrawerRendered(false);
+    translateX.setValue(-drawerWidthRef.current);
+  }, [disconnectedFallback, connection.environmentId, translateX]);
 
   const groups = useMemo(
     () => groupRemoteWorkspaces(workspaces, conversationWorkspaces),
     [workspaces, conversationWorkspaces],
   );
-  const snapshotCwd = snapshot?.cwd ?? '';
-  const activeTab = useMemo<WorkspaceTab | null>(() => {
-    if (selectedTab) return selectedTab;
-    if (snapshotCwd) {
-      return isRemoteConversationWorkspace(snapshotCwd, conversationWorkspaces) ? UNASSIGNED_TAB : { kind: 'project', cwd: snapshotCwd };
-    }
-    if (groups.projects[0]) return { kind: 'project', cwd: groups.projects[0] };
-    return groups.conversations.length > 0 ? UNASSIGNED_TAB : null;
-  }, [selectedTab, snapshotCwd, conversationWorkspaces, groups]);
-  const activeFolders = useMemo(
-    () => (!activeTab ? [] : activeTab.kind === 'unassigned' ? groups.conversations : [activeTab.cwd]),
-    [activeTab, groups.conversations],
+  const hasLoadedWorkspaces = workspaces.length > 0 || conversationWorkspaces.length > 0;
+  const activeScope = useMemo(
+    () => resolveRemoteSessionScope(scope, groups, hasLoadedWorkspaces),
+    [scope, groups, hasLoadedWorkspaces],
   );
+  const allFolders = useMemo(
+    () => buildPrioritizedRemoteWorkspaces(snapshot?.cwd, groups),
+    [snapshot?.cwd, groups],
+  );
+  const activeFolders = useMemo(() => {
+    if (activeScope.kind === 'all') return allFolders;
+    if (activeScope.kind === 'unassigned') return groups.conversations;
+    return [activeScope.cwd];
+  }, [activeScope, allFolders, groups.conversations]);
 
   useEffect(() => {
-    const missing = activeFolders.filter((cwd) => !sessionsByCwd[cwd]);
-    if (missing.length > 0 && connection.phase === 'connected') {
+    if (connection.phase !== 'connected') {
+      requestedCwdsRef.current.clear();
+      return;
+    }
+    const missing: string[] = [];
+    for (const cwd of allFolders) {
+      const key = remoteWorkspaceKey(cwd);
+      if (!key || requestedCwdsRef.current.has(key)) continue;
+      requestedCwdsRef.current.add(key);
+      missing.push(cwd);
+    }
+    if (missing.length > 0) {
       void refreshSessionsForCwds(missing);
     }
-  }, [activeFolders, connection.phase, sessionsByCwd, refreshSessionsForCwds]);
+  }, [allFolders, connection.phase, refreshSessionsForCwds]);
 
-  const runtimeByPath = useMemo(() => {
-    const map = new Map<string, SessionPhase>();
-    for (const item of snapshot?.sessionRuntimes ?? []) {
-      map.set(item.path, item.runtime.phase);
-    }
-    return map;
-  }, [snapshot?.sessionRuntimes]);
+  const sessionsByKey = useMemo(() => indexRemoteSessionsByWorkspaceKey(sessionsByCwd), [sessionsByCwd]);
+  const sessionRuntimes = snapshot?.sessionRuntimes;
 
-  const sessions = useMemo<SessionEntry[]>(() => {
-    const seen = new Set<string>();
-    const merged: SessionEntry[] = [];
-    for (const cwd of activeFolders) {
-      for (const session of sessionsByCwd[cwd] ?? []) {
-        if (seen.has(session.path)) continue;
-        seen.add(session.path);
-        merged.push({ cwd, session });
+  const sessions = useMemo(
+    () =>
+      collectRemoteScopedSessions({
+        cwds: activeFolders,
+        sessionsByKey,
+        sessionRuntimes,
+        query,
+      }),
+    [activeFolders, sessionsByKey, sessionRuntimes, query],
+  );
+
+  const unassignedSessionsCount = useMemo(() => {
+    if (groups.conversations.length === 0) return 0;
+    let count = 0;
+    for (const cwd of groups.conversations) {
+      for (const session of sessionsByKey.get(remoteWorkspaceKey(cwd)) ?? []) {
+        if (!session.archived) count += 1;
       }
     }
-    merged.sort(
-      (a, b) =>
-        Number(b.session.pinned === true) - Number(a.session.pinned === true) ||
-        sessionModifiedMs(b.session) - sessionModifiedMs(a.session),
-    );
-    const q = query.trim().toLowerCase();
-    return merged
-      .filter((entry) => !entry.session.archived)
-      .filter((entry) => !q || `${entry.session.name ?? ''} ${entry.session.firstMessage}`.toLowerCase().includes(q));
-  }, [sessionsByCwd, activeFolders, query]);
+    return count;
+  }, [groups.conversations, sessionsByKey]);
+
+  const drawerItems = useMemo<ProjectDrawerItem[]>(() => {
+    const items: ProjectDrawerItem[] = [
+      {
+        key: scopeKey(ALL_SCOPE),
+        scope: ALL_SCOPE,
+        label: t('home.allChats'),
+        icon: 'all',
+        states: summarizeRemoteWorkspaceStates(allFolders, sessionsByKey, sessionRuntimes),
+      },
+    ];
+
+    groups.projects.forEach((cwd, index) => {
+      items.push({
+        key: scopeKey({ kind: 'project', cwd }),
+        scope: { kind: 'project', cwd },
+        label: folderBasename(cwd),
+        icon: 'project',
+        states: summarizeRemoteWorkspaceStates([cwd], sessionsByKey, sessionRuntimes),
+        separated: index === 0,
+      });
+    });
+
+    const unassignedStates = summarizeRemoteWorkspaceStates(groups.conversations, sessionsByKey, sessionRuntimes);
+    const hasUnassignedActivity =
+      unassignedStates.waiting > 0 ||
+      unassignedStates.subagents > 0 ||
+      unassignedStates.running > 0 ||
+      unassignedStates.failed > 0 ||
+      unassignedStates.unread > 0;
+    if (
+      groups.conversations.length > 0 &&
+      (unassignedSessionsCount > 0 || hasUnassignedActivity || activeScope.kind === 'unassigned')
+    ) {
+      items.push({
+        key: scopeKey(UNASSIGNED_SCOPE),
+        scope: UNASSIGNED_SCOPE,
+        label: t('home.unassigned'),
+        icon: 'unassigned',
+        states: unassignedStates,
+        separated: true,
+      });
+    }
+
+    return items;
+  }, [allFolders, groups.projects, groups.conversations, sessionsByKey, sessionRuntimes, unassignedSessionsCount, activeScope.kind]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
     setActionError(null);
     try {
       await refreshNavigationData();
-      await refreshSessionsForCwds(activeFolders);
+      if (activeScope.kind === 'all') {
+        await refreshSessionsForCwds(allFolders);
+      } else {
+        await refreshSessionsForCwds(activeFolders);
+        void refreshSessionsForCwds(allFolders);
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -179,19 +406,25 @@ export function SessionsScreen({ onOpenChat, onOpenHosts }: SessionsScreenProps)
     }
   };
 
-  const selectTab = (tab: WorkspaceTab) => {
-    setSelectedTab(tab);
-    setActionError(null);
-    // Browsing tabs only lists sessions; it never mutates the desktop's active workspace.
-    if (tab.kind === 'unassigned') {
-      void refreshSessionsForCwds(groups.conversations);
-      return;
-    }
-    void refreshSessionsForCwds([tab.cwd]);
-  };
+  const handleSelectScope = useCallback(
+    (nextScope: RemoteSessionScope) => {
+      onSelectScope(nextScope);
+      setActionError(null);
+      closeDrawer();
+      if (connection.phase !== 'connected') return;
+      if (nextScope.kind === 'all') {
+        void refreshSessionsForCwds(allFolders);
+      } else if (nextScope.kind === 'unassigned') {
+        void refreshSessionsForCwds(groups.conversations);
+      } else {
+        void refreshSessionsForCwds([nextScope.cwd]);
+      }
+    },
+    [onSelectScope, closeDrawer, connection.phase, refreshSessionsForCwds, allFolders, groups.conversations],
+  );
 
   const handleSelectSession = useCallback(
-    async (entry: SessionEntry) => {
+    async (entry: RemoteScopedSessionEntry) => {
       if (!canOperate) {
         onOpenChat();
         return;
@@ -212,7 +445,7 @@ export function SessionsScreen({ onOpenChat, onOpenHosts }: SessionsScreenProps)
     },
     [canOperate, onOpenChat, selectSession],
   );
-  const pressSession = useCallback((entry: SessionEntry) => void handleSelectSession(entry), [handleSelectSession]);
+  const pressSession = useCallback((entry: RemoteScopedSessionEntry) => void handleSelectSession(entry), [handleSelectSession]);
 
   const handleCreateSession = async () => {
     if (!canOperate || openingRef.current) return;
@@ -220,8 +453,8 @@ export function SessionsScreen({ onOpenChat, onOpenHosts }: SessionsScreenProps)
     setOpening(true);
     setActionError(null);
     try {
-      // Under Unassigned the desktop creates a fresh conversation folder, as its own "New chat" does.
-      await createNewSession(activeTab?.kind === 'project' ? activeTab.cwd : undefined);
+      // Under All / Unassigned the desktop creates a fresh conversation folder, as its own "New chat" does.
+      await createNewSession(activeScope.kind === 'project' ? activeScope.cwd : undefined);
       onOpenChat();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -231,7 +464,6 @@ export function SessionsScreen({ onOpenChat, onOpenHosts }: SessionsScreenProps)
     }
   };
 
-  const phase = connection.phase;
   const hostLabel = activeEnvironment?.label ?? environments[0]?.label ?? t('hosts.title');
   const statusColor =
     phase === 'connected' ? theme.success : phase === 'auth-error' ? theme.danger : phase === 'disconnected' ? theme.textMuted : theme.warning;
@@ -249,7 +481,7 @@ export function SessionsScreen({ onOpenChat, onOpenHosts }: SessionsScreenProps)
     </Pressable>
   );
 
-  if (phase !== 'connected') {
+  if (disconnectedFallback) {
     const target = activeEnvironment ?? environments[0] ?? null;
     return (
       <View style={[styles.container, { backgroundColor: theme.bg }]}>
@@ -275,37 +507,46 @@ export function SessionsScreen({ onOpenChat, onOpenHosts }: SessionsScreenProps)
     );
   }
 
+  const menuButton = (
+    <Pressable
+      onPress={openDrawer}
+      hitSlop={8}
+      accessibilityRole="button"
+      accessibilityLabel={t('drawer.open')}
+      style={({ pressed }) => [styles.menuBtn, pressed && { backgroundColor: theme.surface }]}
+    >
+      <View style={styles.menuBars} accessible={false}>
+        <View style={[styles.menuBar, { backgroundColor: theme.text }]} />
+        <View style={[styles.menuBar, { backgroundColor: theme.text }]} />
+        <View style={[styles.menuBar, { backgroundColor: theme.text }]} />
+      </View>
+    </Pressable>
+  );
+
+  const headerTitle =
+    activeScope.kind === 'all'
+      ? t('home.allChats')
+      : activeScope.kind === 'unassigned'
+        ? t('home.unassigned')
+        : folderBasename(activeScope.cwd);
+
   const listEmpty =
     query.trim() !== ''
       ? t('home.emptySearch')
-      : activeTab?.kind === 'unassigned'
-        ? t('home.emptyUnassigned')
-        : t('home.emptyProject');
-  const tabCount = groups.projects.length + (groups.conversations.length > 0 ? 1 : 0);
+      : activeScope.kind === 'all'
+        ? t('home.emptyAll')
+        : activeScope.kind === 'unassigned'
+          ? t('home.emptyUnassigned')
+          : t('home.emptyProject');
   const currentPath = snapshot?.sessionPath ?? null;
+  const showProjectOnRow = activeScope.kind === 'all';
 
   return (
-    <View style={[styles.container, { backgroundColor: theme.bg }]}>
-      <Header title={t('home.title')} large right={hostPill} />
+    <View style={[styles.container, { backgroundColor: theme.bg }]} {...panResponder.panHandlers}>
+      <Header title={headerTitle} large left={menuButton} right={hostPill} />
 
       {pendingDialogs.length > 0 ? (
         <Banner text={t('home.pending', { n: pendingDialogs.length })} actionLabel="›" onPress={onOpenChat} />
-      ) : null}
-
-      {tabCount > 1 ? (
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipScroll} contentContainerStyle={styles.chips}>
-          {groups.projects.map((ws) => (
-            <Chip
-              key={ws}
-              label={folderBasename(ws)}
-              selected={activeTab?.kind === 'project' && activeTab.cwd === ws}
-              onPress={() => selectTab({ kind: 'project', cwd: ws })}
-            />
-          ))}
-          {groups.conversations.length > 0 ? (
-            <Chip label={t('home.unassigned')} selected={activeTab?.kind === 'unassigned'} onPress={() => selectTab(UNASSIGNED_TAB)} />
-          ) : null}
-        </ScrollView>
       ) : null}
 
       <View style={styles.searchWrap}>
@@ -316,7 +557,7 @@ export function SessionsScreen({ onOpenChat, onOpenHosts }: SessionsScreenProps)
         <Banner tone="danger" text={actionError} actionLabel={t('common.dismiss')} onPress={() => setActionError(null)} />
       ) : null}
 
-      <FlatList<SessionEntry>
+      <FlatList<RemoteScopedSessionEntry>
         data={sessions}
         keyExtractor={(entry) => entry.session.path}
         refreshControl={
@@ -334,8 +575,12 @@ export function SessionsScreen({ onOpenChat, onOpenHosts }: SessionsScreenProps)
         renderItem={({ item: entry }) => (
           <SessionRow
             entry={entry}
+            projectLabel={
+              showProjectOnRow && !isRemoteConversationWorkspace(entry.cwd, conversationWorkspaces)
+                ? folderBasename(entry.cwd)
+                : null
+            }
             active={currentPath === entry.session.path}
-            phase={runtimeByPath.get(entry.session.path) ?? entry.session.runtime?.phase ?? 'idle'}
             disabled={opening}
             onPress={pressSession}
           />
@@ -352,12 +597,41 @@ export function SessionsScreen({ onOpenChat, onOpenHosts }: SessionsScreenProps)
           <Text style={[styles.fabLabel, { color: theme.brandInk }]}>{t('home.new')}</Text>
         </Pressable>
       ) : null}
+
+      <ProjectDrawer
+        rendered={drawerRendered}
+        open={drawerOpen}
+        width={drawerWidth}
+        translateX={translateX}
+        hostLabel={hostLabel}
+        items={drawerItems}
+        selectedKey={scopeKey(activeScope)}
+        hasProjects={groups.projects.length > 0}
+        onSelect={handleSelectScope}
+        onClose={closeDrawer}
+      />
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1 },
+  container: { flex: 1, overflow: 'hidden' },
+  menuBtn: {
+    width: 36,
+    height: 36,
+    marginLeft: -space.sm,
+    borderRadius: radius.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  menuBars: {
+    width: 18,
+    gap: 4.5,
+  },
+  menuBar: {
+    height: 2,
+    borderRadius: 1,
+  },
   hostPill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -369,13 +643,14 @@ const styles = StyleSheet.create({
   },
   hostLabel: { fontSize: font.small, fontWeight: '500', flexShrink: 1 },
   emptyActions: { alignSelf: 'stretch', gap: space.xs, marginTop: space.sm },
-  chipScroll: { flexGrow: 0 },
-  chips: { gap: space.sm, paddingHorizontal: space.lg, paddingBottom: space.sm },
   searchWrap: { paddingHorizontal: space.lg, paddingBottom: space.sm },
   listContent: { paddingBottom: 96 },
   row: { flexDirection: 'row', alignItems: 'center', gap: space.sm, paddingHorizontal: space.lg, paddingVertical: 14 },
-  rowTitle: { flex: 1, fontSize: font.body, marginRight: space.xs },
+  rowCopy: { flex: 1, marginRight: space.xs, gap: 2 },
+  rowTitle: { fontSize: font.body },
+  rowProject: { fontSize: font.caption },
   phase: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  subagentRing: { width: 7, height: 7, borderRadius: 3.5, borderWidth: 1.5, backgroundColor: 'transparent' },
   rowMeta: { fontSize: font.caption },
   fab: {
     position: 'absolute',
