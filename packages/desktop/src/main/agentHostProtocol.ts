@@ -84,6 +84,27 @@ export const AGENT_HOST_METHODS = [
 	'unloadSession',
 	'abort',
 	'newSession',
+	'getRemoteSnapshot',
+	'clearRemoteFocus',
+	'remoteSwitchWorkspace',
+	'remoteSwitchSession',
+	'remoteNewSession',
+	'getRemoteHistoryPage',
+	'getRemoteMessageAttachment',
+	'getRemoteToolResultImage',
+	'getRemoteSessionStats',
+	'listRemoteModels',
+	'getRemoteInputQueue',
+	'getRemoteFileChangeDiffs',
+	'remotePrompt',
+	'remoteAbort',
+	'remoteSetModel',
+	'remoteSetThinkingLevel',
+	'remoteSetSessionAgent',
+	'remoteSetAgentOption',
+	'remoteUpdateQueuedMessage',
+	'remoteInterruptShellTools',
+	'remoteStopBackgroundTask',
 	'dispose',
 ] as const satisfies readonly (AgentServiceMethod | keyof SearchMethods)[];
 
@@ -128,6 +149,7 @@ export type AgentHostToMain =
 	| { kind: 'reply'; id: number; value: unknown }
 	| { kind: 'error'; id: number; message: string }
 	| { kind: 'event'; envelope: AgentEventEnvelope }
+	| { kind: 'remote-event'; envelope: AgentEventEnvelope }
 	| { kind: 'background-activity'; cwd: string; path: string }
 	/** Phase timing of one conversation runtime initialization; durations only (see initTiming.ts). */
 	| { kind: 'init-timing'; timing: UiInitTiming }

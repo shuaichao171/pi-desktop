@@ -164,8 +164,16 @@ test('a warm switch-back whose ready matches the painted preview repaints nothin
   await toB;
   assert.equal(useChatStore.getState().messages.length, 0, 'session B is empty; its ready replaced the retained A content');
 
+  const publications = [];
+  const unsubscribe = useChatStore.subscribe((state, previous) => {
+    if (state.messages !== previous.messages) publications.push({ selected: state.sessionPath, owner: state.transcriptOwner });
+  });
+
   const backToA = useChatStore.getState().switchSession('C:\\sessions\\a.jsonl');
   await settle();
+  unsubscribe();
+  assert.deepEqual(publications, [{ selected: baseSnapshot.sessionPath, owner: { cwd: baseSnapshot.cwd, sessionPath: baseSnapshot.sessionPath, sessionId: null } }],
+    'the cached transcript never publishes before its selection');
   const previewed = useChatStore.getState();
   assert.deepEqual(previewed.messages, [userMessage('1', 'question')], 'the keep-warm preview paints instantly');
   assert.equal(previewed.conversationPreviewPath, 'C:\\sessions\\a.jsonl');
@@ -173,6 +181,7 @@ test('a warm switch-back whose ready matches the painted preview repaints nothin
   const revision = previewed.timelineRevision;
 
   host.emit(4, { type: 'reset', cwd: 'C:\\workspace' });
+  assert.strictEqual(useChatStore.getState().transcriptOwner, previewed.transcriptOwner, 'reset only changes runtime identity');
   host.emit(5, ready('C:\\workspace', 'C:\\sessions\\a.jsonl', [userMessage('1', 'question')]));
   host.replies.get('C:\\sessions\\a.jsonl')();
   await backToA;
@@ -245,7 +254,7 @@ test('a drifted ready replaces the painted preview', async () => {
   assert.equal(settled.conversationPreviewPath, null);
 });
 test('a cross-workspace selection commits both workspaces immediately', async () => {
-  const host = createHost({ snapshot: { ...baseSnapshot, cwd: 'C:\\workspace', sessionPath: 'C:\\sessions\\a.jsonl' } });
+  const host = createHost({ snapshot: { ...baseSnapshot, messages: [userMessage('1', 'source workspace')] } });
   host.bridge.switchWorkspace = async () => {};
   useChatStore.getState().setBridge(host.bridge);
   await settle();
@@ -255,14 +264,18 @@ test('a cross-workspace selection commits both workspaces immediately', async ()
   const optimistic = useChatStore.getState();
   assert.equal(optimistic.cwd, 'D:\\other', 'the workspace commits before the host finishes switching');
   assert.equal(optimistic.sessionPath, 'D:\\other\\chat.jsonl');
-  assert.deepEqual(optimistic.messages, []);
+  assert.deepEqual(optimistic.messages, [userMessage('1', 'source workspace')]);
+  const source = { cwd: baseSnapshot.cwd, sessionId: baseSnapshot.sessionId, sessionPath: baseSnapshot.sessionPath };
+  assert.deepEqual(optimistic.transcriptOwner, source, 'the retained transcript still belongs to the source workspace');
 
   host.emit(2, { type: 'reset', cwd: 'D:\\other' });
   assert.equal(useChatStore.getState().sessionPath, 'D:\\other\\chat.jsonl');
+  assert.deepEqual(useChatStore.getState().transcriptOwner, source, 'a cross-workspace reset does not re-scope the retained rows');
   host.emit(3, ready('D:\\other', 'D:\\other\\chat.jsonl', [userMessage('3', 'other workspace')]));
   host.replies.get('D:\\other\\chat.jsonl')();
   assert.equal(await selecting, true);
   assert.equal(useChatStore.getState().cwd, 'D:\\other');
+  assert.deepEqual(useChatStore.getState().transcriptOwner, { cwd: 'D:\\other', sessionPath: 'D:\\other\\chat.jsonl', sessionId: 'id:D:\\other\\chat.jsonl' });
 });
 
 test('an unrelated workspace reset still clears the selection', async () => {

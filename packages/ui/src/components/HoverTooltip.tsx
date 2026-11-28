@@ -241,7 +241,11 @@ export function HoverTooltip({ children, title, description, shortcut, disabled 
 				else close();
 			},
 			onPointerCancel: (event) => { trigger.props.onPointerCancel?.(event); close(); },
-			onFocus: (event) => { trigger.props.onFocus?.(event); if (!event.defaultPrevented) show(); },
+			onFocus: (event) => {
+				trigger.props.onFocus?.(event);
+				// Menus can restore focus after a mouse dismissal, with the pointer elsewhere.
+				if (!event.defaultPrevented && event.currentTarget.matches(':focus-visible')) show();
+			},
 			onBlur: (event) => {
 				trigger.props.onBlur?.(event);
 				// Clicking selectable text blurs its trigger without moving focus to a field.

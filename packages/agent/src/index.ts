@@ -647,6 +647,8 @@ class SingleAgentService {
 		return this.runtime !== null;
 	}
 
+	get sessionPath(): string | null { return this.state.sessionPath; }
+
 	get canEvict(): boolean {
 		return this.activePromptCalls === 0 && this.activeConfigurationCalls === 0 && !this.lifecycleOperation &&
 			this.state.queuedCount === 0 && (this.runtime?.session.isIdle ?? true) && !this.acp?.busy;
@@ -1427,7 +1429,7 @@ class SingleAgentService {
 	}
 
 	private async initSession(cwd: string, sessionPath?: string, fresh?: boolean, start: Pick<AgentInitOptions, 'agentId' | 'handoff'> = {}): Promise<void> {
-		if (this.runtime && (this.activePromptCalls > 0 || this.activeConfigurationCalls > 0 || !this.runtime.session.isIdle)) {
+		if (this.runtime && (this.activePromptCalls > 0 || this.activeConfigurationCalls > 0 || !this.runtime.session.isIdle || this.acp?.busy === true)) {
 			throw new Error('当前会话仍在运行，请先停止后再切换工作区');
 		}
 		this.cwd = cwd;
@@ -1813,7 +1815,7 @@ class SingleAgentService {
 	private async startNewSession(): Promise<void> {
 		const runtime = this.runtime;
 		if (!runtime) throw new Error('Agent is not initialized');
-		if (this.activePromptCalls > 0 || this.activeConfigurationCalls > 0 || !runtime.session.isIdle) throw new Error('当前会话仍在运行，请先停止后再新建会话');
+		if (this.activePromptCalls > 0 || this.activeConfigurationCalls > 0 || !runtime.session.isIdle || this.acp?.busy === true) throw new Error('当前会话仍在运行，请先停止后再新建会话');
 		this.fire({ type: 'status', status: 'starting' });
 		try {
 			const result = await runtime.newSession();
@@ -1845,7 +1847,7 @@ class SingleAgentService {
 	private async openSession(path: string): Promise<void> {
 		const runtime = this.runtime;
 		if (!runtime) throw new Error('Agent is not initialized');
-		if (this.activePromptCalls > 0 || this.activeConfigurationCalls > 0 || !runtime.session.isIdle) throw new Error('当前会话仍在运行，请先停止后再切换会话');
+		if (this.activePromptCalls > 0 || this.activeConfigurationCalls > 0 || !runtime.session.isIdle || this.acp?.busy === true) throw new Error('当前会话仍在运行，请先停止后再切换会话');
 		if (runtime.session.sessionFile === path) return;
 		if (!(await sessionBelongsToWorkspace(path, this.cwd))) {
 			throw new Error('会话不属于当前工作区');
@@ -2172,6 +2174,22 @@ class SingleAgentService {
 				manager.appendCustomEntry(AGENT_BINDING_CUSTOM_TYPE, { agentId: binding.agentId, nativeSessionId: id });
 			},
 			onExit: (message) => { if (owned()) this.fire({ type: 'system-message', id: this.nextId('system'), order: this.timelineOrder++, text: message, systemKind: 'extension-notice' }); },
+			// Work the agent started on its own (Claude Code after a background command ends)
+			// is a run like a prompted turn: busy while it lasts, settled when it ends.
+			onUnpromptedStart: () => {
+				if (!owned()) return;
+				this.conversationRuns?.begin();
+				if (this.state.status === 'idle') this.fire({ type: 'status', status: 'busy' });
+			},
+			onUnpromptedEnd: (result) => {
+				if (!owned()) return;
+				// A prompt took the work over and its turn reports the outcome; the work's run ends here.
+				if (result.superseded) { this.conversationRuns?.finish(); return; }
+				if (result.stopReason === 'cancelled') this.conversationRuns?.finish('cancelled');
+				else if (result.stopReason === 'error') this.conversationRuns?.finish('failed');
+				if (result.error) this.fireError(result.error, 'provider');
+				this.settleAgentTurn(session, conversation);
+			},
 			historyContext: () => {
 				if (!owned()) return null;
 				// The transcript minus the prompt being sent, which travels on its own.
@@ -2359,13 +2377,18 @@ class SingleAgentService {
 		if (!session) throw new Error('Agent is not initialized');
 		// Agents with steering can take another input while a prompt runs.
 		// For other agents, reject the send so the composer can keep its draft.
-		const steering = this.activePromptCalls > 0 || this.acp?.busy === true;
+		const steering = this.activePromptCalls > 0 || this.acp?.prompting === true;
+		const agentSteers = this.acp?.supportsSteering ?? this.agentBinding?.config?.steer;
 		if (steering && !this.acp?.canSteer) {
-			throw new Error((this.acp?.supportsSteering ?? this.agentBinding?.config?.steer)
+			throw new Error(agentSteers
 				? this.agentName() + ' 正在准备回复，请稍后再发送'
 				: this.agentName() + ' 正在回复，外部 Agent 不支持运行中追加消息；请等它结束或先停止');
 		}
-		if (!steering && this.acpOrchestratorRestartTimer) {
+		// The agent works on its own (no prompt of ours): an agent that takes mid-turn input
+		// gets this as a prompt, which takes that work over; others keep the draft as in a turn.
+		const unprompted = !steering && this.acp?.busy === true;
+		if (unprompted && !agentSteers) throw new Error(this.agentName() + ' 正在回复，外部 Agent 不支持运行中追加消息；请等它结束或先停止');
+		if (!steering && !unprompted && this.acpOrchestratorRestartTimer) {
 			// Flush pending Orchestrator settings restart synchronously before starting the turn.
 			this.clearOrchestratorRestartTimer();
 			const stale = this.acp;
@@ -2414,18 +2437,26 @@ class SingleAgentService {
 				// A started turn is done whichever way it ended, so its queue row never stays pending;
 				// one that failed before starting is reported by submitInput as not received.
 				if (inputId && started) inputQueue?.completePrompt(inputId);
-				if (this.runtime?.session !== session || (this.acp === conversation && conversation.busy)) return;
-				if (this.acp === conversation) {
-					const plan = this.acpPlan;
-					this.acpPlan = null;
-					if (plan) {
-						try { session.sessionManager.appendCustomEntry(EXTENSION_NOTICE_CUSTOM_TYPE, { message: plan, notificationType: 'info' }); } catch { /* the plan is informational */ }
-					}
-				}
-				this.onSessionEvent({ type: 'agent_settled', aborted: false } as AgentSessionEvent);
-				if (this.acp === conversation && this.acpConfigStale) void this.restartAgent();
+				this.settleAgentTurn(session, conversation);
 			});
 		});
+	}
+
+	/**
+	 * An external agent's turn (prompted, or work it started on its own) ended: once
+	 * nothing else runs, keep its plan, settle the run and go idle.
+	 */
+	private settleAgentTurn(session: PiRuntime['session'], conversation: AcpConversation): void {
+		if (this.runtime?.session !== session || this.activePromptCalls > 0 || (this.acp === conversation && conversation.busy)) return;
+		if (this.acp === conversation) {
+			const plan = this.acpPlan;
+			this.acpPlan = null;
+			if (plan) {
+				try { session.sessionManager.appendCustomEntry(EXTENSION_NOTICE_CUSTOM_TYPE, { message: plan, notificationType: 'info' }); } catch { /* the plan is informational */ }
+			}
+		}
+		this.onSessionEvent({ type: 'agent_settled', aborted: false } as AgentSessionEvent);
+		if (this.acp === conversation && this.acpConfigStale) void this.restartAgent();
 	}
 
 	/** This conversation's context for continuing in another agent. */
@@ -2491,7 +2522,7 @@ class SingleAgentService {
 		if (this.lifecycleOperation) throw new Error('会话正在切换，请稍后再修改设置');
 		const session = this.runtime?.session;
 		if (!session) throw new Error('Agent is not initialized');
-		if (this.activePromptCalls > 0 || this.activeConfigurationCalls > 0 || !session.isIdle) {
+		if (this.activePromptCalls > 0 || this.activeConfigurationCalls > 0 || !session.isIdle || this.acp?.busy === true) {
 			throw new Error('当前会话仍在运行，请等待完成后修改设置');
 		}
 		return session;
@@ -3344,15 +3375,29 @@ export class AgentService {
 	private readonly pinnedSessions = new Set<string>();
 	/** Background loads in flight, by session key; navigation to the same session waits for them. */
 	private readonly backgroundLoads = new Map<string, Promise<void>>();
+	private readonly openingSessionPaths = new Map<string, Promise<void>>();
 	private readonly backgroundLoading = new WeakSet<SingleAgentService>();
 	private active: SingleAgentService | null = null;
 	private activeKey: string | null = null;
+	/** Independent background focus dedicated to remote/mobile clients; shares `contexts` with `active`. */
+	private remote: SingleAgentService | null = null;
+	private remoteKey: string | null = null;
+	private remoteAttached = false;
+	private remoteFocusGeneration = 0;
+	// Hold a view's previous context until its replacement has initialized successfully.
+	private activeFallback: SingleAgentService | null = null;
+	private remoteFallback: SingleAgentService | null = null;
+	private readonly remoteLastContextByCwd = new Map<string, string>();
 	private emit: EventEmitter = () => {};
+	private remoteEmit: EventEmitter = () => {};
 	private backgroundActivity: (cwd: string, path: string) => void = () => {};
 	private initTiming: (timing: UiInitTiming) => void = () => {};
 	private sequence = 0;
+	private remoteSequence = 0;
 	private transition: Promise<void> | null = null;
 	private queuedNavigation: { operation: () => Promise<void>; resolve: () => void; reject: (error: unknown) => void } | null = null;
+	private remoteTransition: Promise<void> | null = null;
+	private remoteQueuedNavigation: { operation: () => Promise<void>; resolve: () => void; reject: (error: unknown) => void } | null = null;
 	private trimOperation: Promise<void> | null = null;
 	private credentialOperation: Promise<void> | null = null;
 	private providerOperation: Promise<void> | null = null;
@@ -3373,6 +3418,7 @@ export class AgentService {
 	private providerResyncRun: Promise<void> | null = null;
 	private providerResyncTimer: ReturnType<typeof setTimeout> | null = null;
 	private agentWarmupTimer: ReturnType<typeof setTimeout> | null = null;
+	private remoteAgentWarmupTimer: ReturnType<typeof setTimeout> | null = null;
 	private readonly providerResyncWaiters = new Set<{ provider: string; resolve: () => void; reject: (error: Error) => void }>();
 	/** Save counter; a running pass compares it to know whether its file snapshot is stale. */
 	private providerResyncRevision = 0;
@@ -3408,19 +3454,55 @@ export class AgentService {
 	}
 
 	onEvent(fn: EventEmitter): void { this.emit = fn; }
+	/** Independent event stream for the remote/mobile background focus. */
+	onRemoteEvent(fn: EventEmitter): void { this.remoteEmit = fn; }
 	/** Phase timing of every conversation runtime initialization, for the diagnostics log. */
 	onInitTiming(fn: (timing: UiInitTiming) => void): void { this.initTiming = fn; }
 	onBackgroundActivity(fn: (cwd: string, path: string) => void): void { this.backgroundActivity = fn; }
 
-	getSnapshot(): AgentSnapshot {
-		const snapshot = this.active?.getSnapshot();
-		const sessionRuntimes = [...this.contexts.values()].flatMap((service) => this.runtimeSummary(service) ?? []);
+	private buildSnapshotFor(service: SingleAgentService | null, sequence: number): AgentSnapshot {
+		const snapshot = service?.getSnapshot();
+		const sessionRuntimes = [...this.contexts.values()].flatMap((context) => this.runtimeSummary(context) ?? []);
 		const defaultAgentId = this.agents.defaultAgentId();
-		return snapshot ? { ...snapshot, defaultAgentId, sequence: this.sequence, sessionRuntimes } : {
-			sequence: this.sequence, defaultAgentId, status: 'uninitialized', model: '', modelName: null, modelProvider: '',
+		return snapshot ? { ...snapshot, defaultAgentId, sequence, sessionRuntimes } : {
+			sequence, defaultAgentId, status: 'uninitialized', model: '', modelName: null, modelProvider: '',
 			thinkingLevel: 'off', availableThinkingLevels: ['off'], contextUsage: null, cwd: '', sessionId: null,
 			sessionPath: null, messages: [], activities: [], queuedCount: 0, queuedMessages: [], fileChanges: [], fileChangeTurns: [], fileChangeActiveRunId: null, error: null,
 		};
+	}
+
+	private adoptActiveForRemoteIfUnset(): void {
+		if (!this.remote && this.active?.hasSession && !this.transition && !this.remoteTransition && this.activeKey) {
+			this.remote = this.active;
+			this.remoteKey = this.activeKey;
+			if (this.active.cwd) this.remoteLastContextByCwd.set(this.active.cwd, this.activeKey);
+		}
+	}
+
+	getSnapshot(): AgentSnapshot {
+		return this.buildSnapshotFor(this.active, this.sequence);
+	}
+
+	/** Snapshot of the remote/mobile background focus; adopts the active session once on first read. */
+	getRemoteSnapshot(): AgentSnapshot {
+		this.remoteAttached = true;
+		this.adoptActiveForRemoteIfUnset();
+		return this.buildSnapshotFor(this.remote, this.remoteSequence);
+	}
+
+	/** Releases the remote focus so idle background sessions become evictable again when remote access stops. */
+	clearRemoteFocus(): void {
+		this.remoteFocusGeneration += 1;
+		this.remoteQueuedNavigation?.reject(new Error('远程访问已关闭，请重新连接'));
+		this.remoteQueuedNavigation = null;
+		if (this.remoteAgentWarmupTimer) {
+			clearTimeout(this.remoteAgentWarmupTimer);
+			this.remoteAgentWarmupTimer = null;
+		}
+		this.remote = null;
+		this.remoteKey = null;
+		this.remoteAttached = false;
+		void this.trimContexts();
 	}
 
 	/** Background previews never activate or create a runtime. */
@@ -3458,6 +3540,10 @@ export class AgentService {
 		return this.active.getHistoryPage(offset, limit);
 	}
 
+	getRemoteHistoryPage(offset: number, limit: number): UiHistoryPage {
+		return this.requireRemoteReadable().getHistoryPage(offset, limit);
+	}
+
 	getMessageAttachment(sessionPath: string, messageId: string, index: number): UiAttachment {
 		// Same pure-read rule as getHistoryPage: attachments stay valid across plugin
 		// and provider reloads, so never surface the plugin-busy error here.
@@ -3465,6 +3551,10 @@ export class AgentService {
 		if (this.transition) throw new Error('会话正在切换，请稍后再试');
 		if (!this.active) throw new Error('Agent is not initialized');
 		return this.active.getMessageAttachment(sessionPath, messageId, index);
+	}
+
+	getRemoteMessageAttachment(sessionPath: string, messageId: string, index: number): UiAttachment {
+		return this.requireRemoteReadable().getMessageAttachment(sessionPath, messageId, index);
 	}
 
 	getToolResultImage(sessionPath: string, toolCallId: string, index: number): UiAttachment {
@@ -3475,10 +3565,21 @@ export class AgentService {
 		return this.active.getToolResultImage(sessionPath, toolCallId, index);
 	}
 
+	getRemoteToolResultImage(sessionPath: string, toolCallId: string, index: number): UiAttachment {
+		return this.requireRemoteReadable().getToolResultImage(sessionPath, toolCallId, index);
+	}
+
 	/** Forwards to the active context (3.1). */
 	getSessionStats(): UiSessionStats {
 		if (!this.active) throw new Error('会话尚未初始化');
 		return this.active.getSessionStats();
+	}
+
+	getRemoteSessionStats(): UiSessionStats {
+		this.remoteAttached = true;
+		this.adoptActiveForRemoteIfUnset();
+		if (!this.remote) throw new Error('会话尚未初始化');
+		return this.remote.getSessionStats();
 	}
 
 	/** Writes the visible branch to disk (3.2). */
@@ -3537,21 +3638,28 @@ export class AgentService {
 		if (!sessionPath && !fresh) return this.runTransition(() => this.transitionSwitchWorkspace(cwd, excludeSessionPaths ?? []));
 		await this.runTransition(async () => {
 			if (sessionPath) {
-				if (this.isSessionReserved(sessionPath)) throw new Error(this.reservedSessionPaths.has(sessionPath) ? '扩展正在切换此会话，请稍后重试' : '会话正在删除，请稍后重试');
-				if (!(await sessionBelongsToWorkspace(sessionPath, cwd))) throw new Error('会话不属于指定工作区');
-				const existing = [...this.contexts.entries()].find(([, service]) =>
-					service.cwd === cwd && service.getSnapshot().sessionPath === sessionPath);
-				if (existing) {
-					this.activate(existing[0], existing[1]);
-					return;
-				}
+				await this.withSessionOpenLock(sessionPath, async () => {
+					if (!(await sessionBelongsToWorkspace(sessionPath, cwd))) throw new Error('会话不属于指定工作区');
+					const existing = this.findLoadedContext(cwd, sessionPath);
+					if (existing) {
+						this.activate(existing[0], existing[1]);
+						return;
+					}
+					await this.openContext({
+						cwd, sessionPath, fresh,
+						...(agentId !== undefined ? { agentId } : {}),
+						...(persistAgentPreference !== undefined ? { persistAgentPreference } : {}),
+					});
+					this.fireGlobal({ type: 'sessions-changed', cwd });
+				});
+				return;
 			}
 			await this.openContext({
 				cwd, sessionPath, fresh,
 				...(agentId !== undefined ? { agentId } : {}),
 				...(persistAgentPreference !== undefined ? { persistAgentPreference } : {}),
 			});
-			this.fire({ type: 'sessions-changed', cwd });
+			this.fireGlobal({ type: 'sessions-changed', cwd });
 		});
 	}
 
@@ -3562,44 +3670,95 @@ export class AgentService {
 
 	/** switchWorkspace 的切换体。init 的无会话入口复用它，但保持严格串行（排队会破坏重叠初始化的拒绝语义）。 */
 	private async transitionSwitchWorkspace(cwd: string, excludeSessionPaths: string[]): Promise<void> {
-		const previous = this.active;
-		const previousKey = this.activeKey;
 		const remembered = this.lastContextByCwd.get(cwd);
 		const existing = remembered ? this.contexts.get(remembered) : undefined;
-		if (existing?.hasSession && !excludeSessionPaths.includes(existing.getSnapshot().sessionPath ?? '')) {
+		const excluded = new Set(excludeSessionPaths.map(sessionPathKey));
+		const rememberedPath = existing?.sessionPath;
+		if (existing?.hasSession && (!rememberedPath || (!excluded.has(sessionPathKey(rememberedPath)) && !this.isSessionReserved(rememberedPath)))) {
 			this.activate(remembered!, existing);
 			return;
 		}
-		const sessionPath = (await this.listSessions(cwd)).find((session) => !excludeSessionPaths.includes(session.path))?.path;
-		if (sessionPath && this.isSessionReserved(sessionPath)) throw new Error('会话正在切换或删除，请稍后重试');
-		const loaded = sessionPath ? [...this.contexts.entries()].find(([, context]) =>
-			context.hasSession && context.cwd === cwd && context.getSnapshot().sessionPath === sessionPath) : undefined;
-		if (loaded) {
-			this.activate(loaded[0], loaded[1]);
-			return;
-		}
-		const key = existing ? remembered! : randomUUID();
-		const service = existing ?? this.newContext(key);
-		this.active = service;
-		this.activeKey = key;
-		try {
-			await service.init({ cwd, sessionPath, fresh: !sessionPath });
-			this.lastContextByCwd.set(cwd, key);
-			await this.trimContexts();
-		} catch (error) {
-			if (!existing) this.contexts.delete(key);
-			this.active = previous;
-			this.activeKey = previousKey;
-			if (previous && previousKey) this.activate(previousKey, previous);
-			throw error;
-		}
+		const sessionPath = (await this.listSessions(cwd)).find(({ path }) => !excluded.has(sessionPathKey(path)))?.path;
+		await this.withSessionOpenLock(sessionPath, async () => {
+			const loaded = sessionPath ? this.findLoadedContext(cwd, sessionPath) : undefined;
+			if (loaded) {
+				this.activate(loaded[0], loaded[1]);
+				return;
+			}
+			// Retry may rebind a failed desktop slot, but never reset a live or shared context.
+			const recoveryKey = remembered && existing && !existing.hasSession && existing !== this.remote && existing.canEvict
+				&& (!rememberedPath || (sessionPath && sessionPathKey(rememberedPath) === sessionPathKey(sessionPath)))
+				&& this.contexts.get(remembered) === existing ? remembered : undefined;
+			await this.openContext({ cwd, sessionPath, fresh: !sessionPath }, recoveryKey);
+		});
+	}
+
+	/** Independent workspace switch for remote/mobile clients; never touches the desktop foreground. */
+	async remoteSwitchWorkspace(cwd: string, excludeSessionPaths: string[] = [], fresh = false): Promise<void> {
+		if (typeof cwd !== 'string' || !cwd.trim()) throw new Error('工作区路径无效');
+		await this.runRemoteTransition(async (check) => {
+			if (fresh) {
+				await this.openRemoteContext({ cwd, fresh: true });
+				this.fireGlobal({ type: 'sessions-changed', cwd });
+				return;
+			}
+			const remembered = this.remoteLastContextByCwd.get(cwd);
+			const existing = remembered ? this.contexts.get(remembered) : undefined;
+			const excluded = new Set(excludeSessionPaths.map(sessionPathKey));
+			const rememberedPath = existing?.sessionPath;
+			if (existing?.hasSession && (!rememberedPath || (!excluded.has(sessionPathKey(rememberedPath)) && !this.isSessionReserved(rememberedPath)))) {
+				this.activateRemote(remembered!, existing);
+				return;
+			}
+			const sessionPath = (await this.listSessions(cwd)).find(({ path }) => !excluded.has(sessionPathKey(path)))?.path;
+			await this.withSessionOpenLock(sessionPath, async () => {
+				check();
+				const loaded = sessionPath ? this.findLoadedContext(cwd, sessionPath) : undefined;
+				if (loaded) this.activateRemote(loaded[0], loaded[1]);
+				else await this.openRemoteContext({ cwd, sessionPath, fresh: !sessionPath });
+			});
+		}, { supersede: true });
+	}
+
+	/** Independent conversation switch for remote/mobile clients; shares warm contexts with desktop. */
+	async remoteSwitchSession(path: string, cwd?: string): Promise<void> {
+		await this.runRemoteTransition(async (check) => {
+			const targetCwd = typeof cwd === 'string' && cwd.trim() ? cwd : (this.remote?.cwd || this.active?.cwd || '');
+			if (!targetCwd) throw new Error('请先打开工作区');
+			await this.withSessionOpenLock(path, async () => {
+				check();
+				let existing = this.findLoadedContext(targetCwd, path);
+				if (existing?.[1].sessionPath !== path) {
+					if (!(await sessionBelongsToWorkspace(path, targetCwd))) throw new Error('会话不属于当前工作区');
+					check();
+					existing = this.findLoadedContext(targetCwd, path);
+				}
+				if (existing) {
+					if (this.remote !== existing[1]) this.activateRemote(existing[0], existing[1]);
+					return;
+				}
+				await this.openRemoteContext({ cwd: targetCwd, sessionPath: path });
+				this.fireGlobal({ type: 'sessions-changed', cwd: targetCwd });
+			});
+		}, { supersede: true });
+	}
+
+	/** Opens a fresh conversation in the remote background slot without disturbing the desktop foreground. */
+	async remoteNewSession(cwd?: string): Promise<void> {
+		let targetCwd = '';
+		await this.runRemoteTransition(async () => {
+			targetCwd = typeof cwd === 'string' && cwd.trim() ? cwd : (this.remote?.cwd || this.active?.cwd || '');
+			if (!targetCwd) throw new Error('请先打开工作区');
+			await this.openRemoteContext({ cwd: targetCwd, fresh: true });
+		}, { supersede: true });
+		if (targetCwd) this.fireGlobal({ type: 'sessions-changed', cwd: targetCwd });
 	}
 
 	/** Dispose every idle runtime belonging to a project removed from the desktop workspace list. */
 	async forgetWorkspace(cwd: string): Promise<void> {
 		const value = typeof cwd === 'string' ? cwd.trim() : '';
 		if (!value || value.length > 32768 || value.includes('\0')) throw new Error('工作区路径无效');
-		if (this.trimOperation || this.credentialOperation) throw new Error('会话或设置正在更新，请稍后移除项目');
+		if (this.trimOperation || this.credentialOperation || this.remoteTransition) throw new Error('会话或设置正在更新，请稍后移除项目');
 		const keyOf = (path: string) => {
 			const key = resolve(path);
 			return process.platform === 'win32' ? key.toLowerCase() : key;
@@ -3614,14 +3773,26 @@ export class AgentService {
 				throw new Error('项目中仍有会话或扩展正在运行，请结束后再移除');
 			}
 			const keys = new Set(entries.map(([key]) => key));
+			const detachedRemote = Boolean(this.remote && entries.some(([, service]) => service === this.remote));
+			if (detachedRemote) {
+				this.remote = null;
+				this.remoteKey = null;
+			}
 			for (const [key] of entries) this.contexts.delete(key);
 			for (const [rememberedCwd, key] of this.lastContextByCwd) {
 				if (keyOf(rememberedCwd) === target || keys.has(key)) this.lastContextByCwd.delete(rememberedCwd);
+			}
+			for (const [rememberedCwd, key] of this.remoteLastContextByCwd) {
+				if (keyOf(rememberedCwd) === target || keys.has(key)) this.remoteLastContextByCwd.delete(rememberedCwd);
 			}
 			for (const trustedCwd of this.projectTrustByCwd.keys()) {
 				if (keyOf(trustedCwd) === target) this.projectTrustByCwd.delete(trustedCwd);
 			}
 			await Promise.all(entries.map(([, service]) => service.dispose()));
+			if (detachedRemote && this.remoteAttached && !this.remote && !this.remoteTransition) {
+				if (this.active && this.activeKey) this.activateRemote(this.activeKey, this.active);
+				else this.fireRemote({ type: 'reset', cwd: '' });
+			}
 		});
 	}
 
@@ -3637,9 +3808,8 @@ export class AgentService {
 		this.pinnedSessions.add(key);
 		const pending = this.backgroundLoads.get(key);
 		if (pending) return pending;
-		if ([...this.contexts.values()].some((service) => service.getSnapshot().sessionPath === path)) return Promise.resolve();
-		if (this.isSessionReserved(path)) { this.pinnedSessions.delete(key); return Promise.reject(new Error('会话正在切换或删除，请稍后重试')); }
-		const load = (async () => {
+		const load = this.withSessionOpenLock(path, async () => {
+			if (this.findLoadedContext(cwd, path)) return;
 			if (!(await sessionBelongsToWorkspace(path, cwd))) throw new Error('会话不属于指定工作区');
 			const contextKey = randomUUID();
 			const service = this.newContext(contextKey);
@@ -3651,7 +3821,7 @@ export class AgentService {
 				throw error;
 			} finally { this.backgroundLoading.delete(service); }
 			await this.trimContexts();
-		})();
+		});
 		const tracked = load.catch((error: unknown) => { this.pinnedSessions.delete(key); throw error; })
 			.finally(() => { if (this.backgroundLoads.get(key) === tracked) this.backgroundLoads.delete(key); });
 		this.backgroundLoads.set(key, tracked);
@@ -3676,19 +3846,19 @@ export class AgentService {
 		await this.runTransition(async () => {
 			const cwd = this.cwd;
 			if (!cwd) throw new Error('请先打开工作区');
-			if (this.isSessionReserved(path)) throw new Error('会话正在切换或删除，请稍后重试');
-			if (this.active?.getSnapshot().sessionPath === path) return;
-			// A loaded-sessions preload of this conversation becomes the context we activate.
-			await this.backgroundLoads.get(sessionPathKey(path))?.catch(() => {});
-			const existing = [...this.contexts.entries()].find(([, service]) =>
-				service.cwd === cwd && service.getSnapshot().sessionPath === path);
-			if (existing) {
-				this.activate(existing[0], existing[1]);
-				return;
-			}
-			if (!(await sessionBelongsToWorkspace(path, cwd))) throw new Error('会话不属于当前工作区');
-			await this.openContext({ cwd, sessionPath: path });
-			this.fire({ type: 'sessions-changed', cwd });
+			await this.withSessionOpenLock(path, async () => {
+				let existing = this.findLoadedContext(cwd, path);
+				if (existing?.[1].sessionPath !== path) {
+					if (!(await sessionBelongsToWorkspace(path, cwd))) throw new Error('会话不属于当前工作区');
+					existing = this.findLoadedContext(cwd, path);
+				}
+				if (existing) {
+					if (this.active !== existing[1]) this.activate(existing[0], existing[1]);
+					return;
+				}
+				await this.openContext({ cwd, sessionPath: path });
+				this.fireGlobal({ type: 'sessions-changed', cwd });
+			});
 		}, { supersede: true });
 	}
 
@@ -3730,13 +3900,13 @@ export class AgentService {
 			if (!cwd) throw new Error('请先打开工作区');
 			await this.openContext({ cwd, fresh: true });
 		}, { supersede: true });
-		this.fire({ type: 'sessions-changed', cwd: this.cwd });
+		this.fireGlobal({ type: 'sessions-changed', cwd: this.cwd });
 	}
 
 	async renameSession(path: string, name: string, cwd = this.cwd): Promise<void> {
 		if (typeof name !== 'string' || name.length > 200) throw new Error('会话名称无效');
 		const assertAvailable = () => {
-			if (this.closing || this.transition || this.isSessionReserved(path)) throw new Error('会话正在切换或删除，请稍后重命名');
+			if (this.closing || this.transition || this.remoteTransition || this.isSessionReserved(path)) throw new Error('会话正在切换或删除，请稍后重命名');
 		};
 		const findLoaded = () => [...this.contexts.values()].find((service) => service.cwd === cwd && service.getSnapshot().sessionPath === path);
 		assertAvailable();
@@ -3748,7 +3918,7 @@ export class AgentService {
 		}
 		if (loaded) loaded.renameSession(path, name);
 		else SessionManager.open(path, undefined, cwd).appendSessionInfo(name);
-		this.fire({ type: 'sessions-changed', cwd });
+		this.fireGlobal({ type: 'sessions-changed', cwd });
 	}
 
 	/**
@@ -3760,7 +3930,7 @@ export class AgentService {
 		if (typeof path !== 'string' || !path || path.length > 32768 || /[\u0000-\u001f\u007f]/.test(path)) throw new Error('会话路径无效');
 		if (name !== undefined && (typeof name !== 'string' || !name.trim() || name.length > 200 || /[\u0000-\u001f\u007f]/u.test(name))) throw new Error('会话名称无效');
 		const assertAvailable = () => {
-			if (this.closing || this.transition || this.isSessionReserved(path)) throw new Error('会话正在切换或删除，请稍后重试');
+			if (this.closing || this.transition || this.remoteTransition || this.isSessionReserved(path)) throw new Error('会话正在切换或删除，请稍后重试');
 		};
 		assertAvailable();
 		if (!cwd || !(await sessionBelongsToWorkspace(path, cwd))) throw new Error('会话不属于当前工作区');
@@ -3771,7 +3941,7 @@ export class AgentService {
 		const target = manager.getSessionFile();
 		if (!target) throw new Error('Fork 失败：未能创建新会话');
 		if (name) manager.appendSessionInfo(name.trim());
-		this.fire({ type: 'sessions-changed', cwd });
+		this.fireGlobal({ type: 'sessions-changed', cwd });
 		return target;
 	}
 
@@ -3785,7 +3955,7 @@ export class AgentService {
 		if (typeof path !== 'string' || !path || path.length > 32768 || /[\u0000-\u001f\u007f]/.test(path)) throw new Error('会话路径无效');
 		if (typeof targetCwd !== 'string' || !targetCwd.trim() || targetCwd.length > 32768 || /[\u0000-\u001f\u007f]/.test(targetCwd)) throw new Error('项目路径无效');
 		const assertAvailable = () => {
-			if (this.closing || this.transition || this.isSessionReserved(path)) throw new Error('会话正在切换或删除，请稍后重试');
+			if (this.closing || this.transition || this.remoteTransition || this.isSessionReserved(path)) throw new Error('会话正在切换或删除，请稍后重试');
 		};
 		assertAvailable();
 		if (!cwd || !(await sessionBelongsToWorkspace(path, cwd))) throw new Error('会话不属于当前工作区');
@@ -3801,8 +3971,8 @@ export class AgentService {
 		const target = join(directory, basename(path));
 		const body = newline < 0 ? '' : text.slice(newline + 1);
 		await writeFile(target, `${JSON.stringify({ ...header, cwd: resolve(targetCwd) })}\n${body}`, { flag: 'wx' });
-		this.fire({ type: 'sessions-changed', cwd });
-		this.fire({ type: 'sessions-changed', cwd: targetCwd });
+		this.fireGlobal({ type: 'sessions-changed', cwd });
+		this.fireGlobal({ type: 'sessions-changed', cwd: targetCwd });
 		return target;
 	}
 
@@ -3810,9 +3980,8 @@ export class AgentService {
 	async prepareSessionDeletion(path: string, cwd: string): Promise<void> {
 		if (typeof path !== 'string' || !path || path.length > 32768 || /[\u0000-\u001f\u007f]/.test(path)) throw new Error('会话路径无效');
 		if (typeof cwd !== 'string' || !cwd.trim()) throw new Error('工作区路径无效');
-		if (this.trimOperation || this.credentialOperation) throw new Error('会话或设置正在更新，请稍后删除');
-		await this.runTransition(async () => {
-			if (this.isSessionReserved(path)) throw new Error('会话正在切换或删除，请稍后重试');
+		if (this.trimOperation || this.credentialOperation || this.remoteTransition) throw new Error('会话或设置正在更新，请稍后删除');
+		await this.runTransition(() => this.withSessionOpenLock(path, async () => {
 			const key = sessionPathKey(path);
 			// Directory + header check first: a full listing parses every transcript in
 			// the project, which takes seconds on large ones. Rows the cheap check cannot
@@ -3827,18 +3996,28 @@ export class AgentService {
 			});
 			if (entries.some(([, context]) => context === this.active)) throw new Error('请先切换到其他会话再删除');
 			if (entries.some(([, context]) => !context.canEvict)) throw new Error('会话仍在后台运行，请等待完成或停止后再删除');
+			const detachedRemote = Boolean(this.remote && entries.some(([, context]) => context === this.remote));
 			this.deletingSessionPaths.set(key, cwd);
 			try {
+				if (detachedRemote) {
+					this.remote = null;
+					this.remoteKey = null;
+				}
 				for (const [contextKey, context] of entries) {
 					this.contexts.delete(contextKey);
 					if (this.lastContextByCwd.get(context.cwd) === contextKey) this.lastContextByCwd.delete(context.cwd);
+					if (this.remoteLastContextByCwd.get(context.cwd) === contextKey) this.remoteLastContextByCwd.delete(context.cwd);
 				}
 				await Promise.all(entries.map(([, context]) => context.dispose()));
+				if (detachedRemote && this.remoteAttached && !this.remote) {
+					if (this.active && this.activeKey) this.activateRemote(this.activeKey, this.active);
+					else this.fireRemote({ type: 'reset', cwd: '' });
+				}
 			} catch (error) {
 				this.deletingSessionPaths.delete(key);
 				throw error;
 			}
-		});
+		}));
 	}
 
 	releaseSessionDeletion(path: string): void {
@@ -3846,6 +4025,7 @@ export class AgentService {
 	}
 
 	listModels(): UiModelSummary[] { return this.active?.listModels() ?? []; }
+	listRemoteModels(): UiModelSummary[] { return (this.remote ?? this.active)?.listModels() ?? []; }
 	async listModelProviders(): Promise<UiModelProvider[]> {
 		if (this.providerOperation) { try { await this.providerOperation; } catch { /* Read restored state after an unsuccessful edit. */ } }
 		const service = this.requireActive();
@@ -3903,7 +4083,7 @@ export class AgentService {
 		if (authJson !== null && (typeof authJson !== 'string' || authJson.length > 8_000_000)) throw new Error('备份中的 auth.json 无效');
 		if (modelPrefsJson !== null && (typeof modelPrefsJson !== 'string' || modelPrefsJson.length > 1_000_000)) throw new Error('备份中的 model-prefs.json 无效');
 		const service = this.requireActive();
-		if (this.transition || this.credentialOperation || this.trimOperation) throw new Error('会话正在切换或设置正在更新，请稍后再恢复备份');
+		if (this.transition || this.remoteTransition || this.credentialOperation || this.trimOperation) throw new Error('会话正在切换或设置正在更新，请稍后再恢复备份');
 		let result: { providers: number; models: number; credentials: number } | undefined;
 		const contexts = [...this.contexts.values()];
 		const releases: (() => void)[] = [];
@@ -3951,7 +4131,7 @@ export class AgentService {
 	}
 	private async updateProviderUsageQuery(provider: string, config: UiUsageQueryConfig | null): Promise<void> {
 		const service = this.requireActive();
-		if (this.transition || this.credentialOperation || this.trimOperation) throw new Error('会话或设置正在更新，请稍后再试');
+		if (this.transition || this.remoteTransition || this.credentialOperation || this.trimOperation) throw new Error('会话或设置正在更新，请稍后再试');
 		const contexts = [...this.contexts.values()];
 		const releases: (() => void)[] = [];
 		try { for (const context of contexts) releases.push(context.lockProviderConfiguration(false)); }
@@ -3990,7 +4170,7 @@ export class AgentService {
 	async resetProvider(provider: string): Promise<void> {
 		const providerId = validateProviderId(provider);
 		const service = this.requireActive();
-		if (this.transition || this.credentialOperation || this.trimOperation) throw new Error('会话或设置正在更新，请稍后再试');
+		if (this.transition || this.remoteTransition || this.credentialOperation || this.trimOperation) throw new Error('会话或设置正在更新，请稍后再试');
 		const contexts = [...this.contexts.values()];
 		for (const context of contexts) {
 			if (context.getSnapshot().modelProvider === providerId) throw new Error('会话正在使用该供应商，请先为会话切换模型');
@@ -4057,7 +4237,7 @@ export class AgentService {
 				service.assertIdleSlashCommand();
 				await this.openContext({ cwd: request.cwd, fresh: true });
 			}, { supersede: true });
-			this.fire({ type: 'sessions-changed', cwd: request.cwd });
+			this.fireGlobal({ type: 'sessions-changed', cwd: request.cwd });
 			return;
 		}
 		await service.executeSlashCommand(request, command);
@@ -4070,9 +4250,22 @@ export class AgentService {
 		if (!this.providerResync.has(provider)) return this.requireActive().setModel(provider, id, persist);
 		return this.waitForProviderResync(provider).then(() => this.requireActive().setModel(provider, id, persist));
 	}
+	remoteSetModel(provider: string, id: string, sessionId?: string): Promise<void> {
+		const service = this.requireRemote(sessionId);
+		if (!this.providerResync.has(provider)) return service.setModel(provider, id);
+		const expected = sessionId ?? service.getSnapshot().sessionId ?? undefined;
+		const generation = this.remoteFocusGeneration;
+		return this.waitForProviderResync(provider).then(() => {
+			this.checkRemoteFocus(generation);
+			return this.requireRemote(expected).setModel(provider, id);
+		});
+	}
 	setThinkingLevel(level: UiThinkingLevel, persist = true): Promise<void> {
 		if (this.pluginOperation) return Promise.reject(new Error('插件设置正在更新，请稍后再试'));
 		return this.requireActive().setThinkingLevel(level, persist);
+	}
+	remoteSetThinkingLevel(level: UiThinkingLevel, sessionId?: string): Promise<void> {
+		return this.requireRemote(sessionId).setThinkingLevel(level);
 	}
 	setProviderApiKey(provider: string, key: string): Promise<void> {
 		return this.updateProviderCredential(provider, (service) => service.setProviderApiKey(provider, key));
@@ -4119,6 +4312,19 @@ export class AgentService {
 			.then(() => service.prompt(text, behavior, attachments))
 			.finally(() => { void this.trimContexts(); });
 	}
+	remotePrompt(text: string, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[], sessionId?: string): Promise<void> {
+		const service = this.requireRemote(sessionId);
+		const snapshot = service.getSnapshot();
+		if (!this.providerResync.has(snapshot.modelProvider)) return service.prompt(text, behavior, attachments).finally(() => { void this.trimContexts(); });
+		const expected = sessionId ?? snapshot.sessionId ?? undefined;
+		const generation = this.remoteFocusGeneration;
+		return this.waitForProviderResync(snapshot.modelProvider)
+			.then(() => {
+				this.checkRemoteFocus(generation);
+				return this.requireRemote(expected).prompt(text, behavior, attachments);
+			})
+			.finally(() => { void this.trimContexts(); });
+	}
 	submitInput(request: UiSubmitInput): Promise<UiInputReceipt> {
 		const active = this.requireActive();
 		// Input belongs to the conversation it was written for. A first message handed
@@ -4136,12 +4342,14 @@ export class AgentService {
 	getProjectDefaults() { return this.requireActive().getProjectDefaults(); }
 	saveProjectDefaults(request: ProjectDefaultsWrite) { return this.requireActive().saveProjectDefaults(request); }
 	getInputQueue(scope?: UiInputQueueScope): UiInputQueue { return this.requireActive().getInputQueue(scope); }
+	getRemoteInputQueue(scope?: UiInputQueueScope): UiInputQueue { return this.requireRemote().getInputQueue(scope); }
 	getSessionBranchHeads(): Record<string, string | null> { return Object.fromEntries([...this.contexts.values()].flatMap((context) => { const head = context.getSessionBranchHead(); return head ? [[head.path, head.leafId]] : []; })); }
 	mutateInputQueue(request: UiInputQueueMutation): UiInputQueue { return this.requireActive().mutateInputQueue(request); }
 	getFileCheckpoint() { return this.requireActive().getFileCheckpoint(); }
 	rewindFileCheckpoint(request: { id: string; version: string }) { return this.requireActive().rewindFileCheckpoint(request); }
 	getEditRewindPreview(entryId: string) { return this.requireActive().getEditRewindPreview(entryId); }
 	getFileChangeDiffs(scope: UiFileDiffScope) { return this.requireActive().getFileChangeDiffs(scope); }
+	getRemoteFileChangeDiffs(scope: UiFileDiffScope, sessionId?: string) { return this.requireRemoteReadable(sessionId).getFileChangeDiffs(scope); }
 	editUserMessage(entryId: string, text: string, attachments?: UiAttachment[], fileMode?: 'keep' | 'rewind'): Promise<void> {
 		if (this.pluginOperation) return Promise.reject(new Error('插件设置正在更新，请稍后发送消息'));
 		return this.requireActive().editUserMessage(entryId, text, attachments, fileMode).finally(() => { void this.trimContexts(); });
@@ -4157,12 +4365,24 @@ export class AgentService {
 		return this.requireActive().updateQueuedMessage(id, action, text);
 	}
 
+	remoteUpdateQueuedMessage(id: string, action: 'edit' | 'remove' | 'steer', text?: string, sessionId?: string): Promise<void> {
+		return this.requireRemote(sessionId).updateQueuedMessage(id, action, text);
+	}
+
 	interruptShellTools(toolCallId?: string): number {
 		return this.requireActive().interruptShellTools(toolCallId);
 	}
 
+	remoteInterruptShellTools(toolCallId?: string, sessionId?: string): number {
+		return this.requireRemote(sessionId).interruptShellTools(toolCallId);
+	}
+
 	stopBackgroundTask(taskId: string): boolean {
 		return this.requireActive().stopBackgroundTask(taskId);
+	}
+
+	remoteStopBackgroundTask(taskId: string, sessionId?: string): boolean {
+		return this.requireRemote(sessionId).stopBackgroundTask(taskId);
 	}
 
 	generateCommitMessage(context: string): Promise<string> {
@@ -4178,10 +4398,19 @@ export class AgentService {
 		return this.requireActive().answerSideQuestion(request);
 	}
 	abort(): Promise<void> { return this.active?.abort() ?? Promise.resolve(); }
+	/** A scoped stop must never interrupt the next conversation after a navigation. */
+	remoteAbort(sessionId?: string): Promise<void> {
+		if (sessionId !== undefined) return this.requireRemoteReadable(sessionId).abort();
+		if (this.closing || this.remoteTransition) return Promise.resolve();
+		this.remoteAttached = true;
+		this.adoptActiveForRemoteIfUnset();
+		return this.remote?.abort() ?? Promise.resolve();
+	}
 
 	async dispose(): Promise<void> {
 		this.closing = true;
 		try { await this.transition; } catch { /* Failed transition has already cleaned up. */ }
+		try { await this.remoteTransition; } catch { /* Failed remote transition has already cleaned up. */ }
 		try { await this.credentialOperation; } catch { /* Credential errors are reported to the caller. */ }
 		try { await this.providerOperation; } catch { /* Provider errors are reported to the caller. */ }
 		try { await this.pluginOperation; } catch { /* Plugin errors are reported to the caller. */ }
@@ -4192,12 +4421,18 @@ export class AgentService {
 		this.providerResyncTimer = null;
 		if (this.agentWarmupTimer) clearTimeout(this.agentWarmupTimer);
 		this.agentWarmupTimer = null;
+		if (this.remoteAgentWarmupTimer) clearTimeout(this.remoteAgentWarmupTimer);
+		this.remoteAgentWarmupTimer = null;
 		this.failProviderResyncWaiters(new Error('应用正在退出'));
 		await Promise.allSettled([...this.contexts.values()].map((service) => service.dispose()));
 		await this.mcp.dispose();
 		this.contexts.clear();
 		this.deletingSessionPaths.clear();
 		this.active = null;
+		this.activeKey = null;
+		this.remote = null;
+		this.remoteKey = null;
+		this.remoteAttached = false;
 	}
 
 	/* ---------------- external agents ---------------- */
@@ -4214,6 +4449,10 @@ export class AgentService {
 		if (this.agentWarmupTimer) {
 			clearTimeout(this.agentWarmupTimer);
 			this.agentWarmupTimer = null;
+		}
+		if (this.remoteAgentWarmupTimer) {
+			clearTimeout(this.remoteAgentWarmupTimer);
+			this.remoteAgentWarmupTimer = null;
 		}
 		const targets = [...this.contexts.values()].filter((service) => !this.waitingContexts.has(service));
 		const results = await Promise.allSettled(targets.map((service) => service.stopIdleAgent()));
@@ -4243,9 +4482,17 @@ export class AgentService {
 		return this.requireActive().setSessionAgent(agentId);
 	}
 
+	remoteSetSessionAgent(agentId: string, sessionId?: string): Promise<void> {
+		return this.requireRemote(sessionId).setSessionAgent(agentId);
+	}
+
 	/** Change one of the open conversation's agent session settings. */
 	setAgentOption(optionId: string, value: string): Promise<void> {
 		return this.requireActive().setAgentOption(optionId, value);
+	}
+
+	remoteSetAgentOption(optionId: string, value: string, sessionId?: string): Promise<void> {
+		return this.requireRemote(sessionId).setAgentOption(optionId, value);
 	}
 
 	/**
@@ -4284,7 +4531,7 @@ export class AgentService {
 				}
 			});
 		}
-		this.fire({ type: 'sessions-changed', cwd });
+		this.fireGlobal({ type: 'sessions-changed', cwd });
 	}
 
 	private requireActive(): SingleAgentService {
@@ -4294,6 +4541,22 @@ export class AgentService {
 		if (this.pluginOperation) throw new Error('插件设置正在更新，当前会话仍在运行，请稍后再试');
 		if (!this.active) throw new Error('Agent is not initialized');
 		return this.active;
+	}
+
+	private requireRemote(sessionId?: string): SingleAgentService {
+		if (this.providerOperation) throw new Error('供应商配置正在更新，请稍后再试');
+		if (this.pluginOperation) throw new Error('插件设置正在更新，当前会话仍在运行，请稍后再试');
+		return this.requireRemoteReadable(sessionId);
+	}
+
+	private requireRemoteReadable(sessionId?: string): SingleAgentService {
+		if (this.closing) throw new Error('应用正在退出');
+		if (this.remoteTransition) throw new Error('会话正在切换，请稍后再试');
+		this.remoteAttached = true;
+		this.adoptActiveForRemoteIfUnset();
+		if (!this.remote) throw new Error('Agent is not initialized');
+		if (sessionId !== undefined && !this.remote.ownsSession(sessionId)) throw new Error('当前会话已变化，请确认后重试');
+		return this.remote;
 	}
 
 	private requirePluginWorkspace(cwd: string): SingleAgentService {
@@ -4337,7 +4600,7 @@ export class AgentService {
 	private async flushPluginReload(): Promise<void> {
 		const service = this.active;
 		if (!this.pluginReloadPending || this.closing) return;
-		if (!service || this.transition || this.pluginOperation || this.pluginInstallOperation || this.credentialOperation || this.trimOperation
+		if (!service || this.transition || this.remoteTransition || this.pluginOperation || this.pluginInstallOperation || this.credentialOperation || this.trimOperation
 			|| this.providerOperation || ![...this.contexts.values()].every((context) => context.canEvict)) {
 			this.schedulePluginReload(PLUGIN_RELOAD_RETRY_MS);
 			return;
@@ -4356,7 +4619,7 @@ export class AgentService {
 
 	private async runPluginMutation(cwd: string, request: () => Promise<UiPluginMutation>, options?: { deferReload?: boolean }): Promise<UiPluginCatalog> {
 		const service = this.requirePluginWorkspace(cwd);
-		if (this.credentialOperation || this.trimOperation) throw new Error('会话或设置正在更新，请稍后再修改插件');
+		if (this.remoteTransition || this.credentialOperation || this.trimOperation) throw new Error('会话或设置正在更新，请稍后再修改插件');
 		if (this.pluginInstallOperation) throw new Error('已有插件正在后台安装，请稍后再试');
 		const contexts = [...this.contexts.values()];
 		if (options?.deferReload && contexts.some((context) => !context.canEvict)) return this.runDeferredPluginMutation(service, request);
@@ -4415,7 +4678,7 @@ export class AgentService {
 	/** One serialized models.json transaction: save (`request`), models-only edit (`models`), or removal (neither). */
 	private async updateCustomProvider(provider: string, request?: UiSaveCustomProviderRequest, models?: ProviderModelsChange): Promise<void> {
 		const service = this.requireActive();
-		if (this.transition || this.credentialOperation || this.trimOperation) throw new Error('会话或设置正在更新，请稍后再试');
+		if (this.transition || this.remoteTransition || this.credentialOperation || this.trimOperation) throw new Error('会话或设置正在更新，请稍后再试');
 		const contexts = [...this.contexts.values()];
 		const releases: (() => void)[] = [];
 		// Provider edits apply to the NEXT request: the SDK resolves model and
@@ -4536,7 +4799,7 @@ export class AgentService {
 	 */
 	private async flushProviderResync(): Promise<void> {
 		if (this.closing || this.providerResyncRun || this.providerResync.size === 0) return;
-		if (this.transition || this.providerOperation || this.pluginOperation || this.pluginInstallOperation || this.credentialOperation || this.trimOperation) {
+		if (this.transition || this.remoteTransition || this.providerOperation || this.pluginOperation || this.pluginInstallOperation || this.credentialOperation || this.trimOperation) {
 			this.scheduleProviderResync(PROVIDER_RESYNC_RETRY_MS);
 			return;
 		}
@@ -4621,12 +4884,13 @@ export class AgentService {
 				return this.requestExtensionDialog({ ...request, scope: { cwd: service.cwd, sessionPath: snapshot.sessionPath, sessionId: snapshot.sessionId } }, signal);
 			}),
 			this.projectTrustByCwd, (path) => {
-			if (this.transition || this.isSessionReserved(path)) throw new Error('会话正在切换或删除，请稍后重试');
-			if ([...this.contexts.values()].some((context) => context !== service && context.getSnapshot().sessionPath === path)) {
+			const key = sessionPathKey(path);
+			if (this.transition || this.remoteTransition || this.openingSessionPaths.has(key) || this.isSessionReserved(path)) throw new Error('会话正在切换或删除，请稍后重试');
+			if (this.findLoadedContext(service.cwd, path, service)) {
 				throw new Error('此会话已在桌面端加载，请通过侧栏切换，避免重复打开');
 			}
-			this.reservedSessionPaths.set(path, service);
-			return () => { if (this.reservedSessionPaths.get(path) === service) this.reservedSessionPaths.delete(path); };
+			this.reservedSessionPaths.set(key, service);
+			return () => { if (this.reservedSessionPaths.get(key) === service) this.reservedSessionPaths.delete(key); };
 		}, this.mcp, this.agents);
 		service.onInitTiming((timing) => this.initTiming(timing));
 		service.onEvent(({ event }) => {
@@ -4646,24 +4910,41 @@ export class AgentService {
 						const snapshot = service.getSnapshot();
 						if (snapshot.sessionPath) {
 							this.backgroundActivity(service.cwd, snapshot.sessionPath);
-							this.fire({ type: 'sessions-changed', cwd: service.cwd });
+							this.fireGlobal({ type: 'sessions-changed', cwd: service.cwd });
 						}
 					}
 				}
 			}
-			if (this.active === service) {
-				this.fire(event);
-				if (event.type === 'ready' && !event.resync) this.scheduleAgentWarmup(service);
+			// If a mobile client connected before the first desktop session finished booting,
+			// adopt that initial session once so subsequent desktop switches remain decoupled.
+			const adoptedForRemote = this.remoteAttached && !this.remote && !this.remoteTransition && this.active === service && Boolean(this.activeKey) && event.type === 'ready';
+			if (adoptedForRemote) {
+				this.remote = service;
+				this.remoteKey = this.activeKey;
+				if (service.cwd && this.remoteKey) this.remoteLastContextByCwd.set(service.cwd, this.remoteKey);
+				this.emitRemoteView(service);
+			}
+			if (event.type === 'sessions-changed') {
+				this.fireGlobal(event);
+			} else {
+				if (this.active === service) {
+					this.fire(event);
+					if (event.type === 'ready' && !event.resync) this.scheduleAgentWarmup(service);
+				}
+				if (this.remote === service && !adoptedForRemote) {
+					this.fireRemote(event);
+					if (event.type === 'ready' && !event.resync) this.scheduleRemoteAgentWarmup(service);
+				}
 				// Pi writes a new conversation's transcript only once its first input
 				// lands, after the `sessions-changed` of its creation. The host caches
-				// listings until this event, so a foreground turn must announce accepted
-				// input and its settle too, or the new row never reaches the sidebar.
-				if (event.type === 'user-message' || foregroundSettled) this.fire({ type: 'sessions-changed', cwd: service.cwd });
-			}
-			else if (event.type === 'user-message') this.fire({ type: 'sessions-changed', cwd: service.cwd });
-			else if (event.type === 'assistant-end' || (event.type === 'tool' && event.activity.status === 'done')) {
-				// Mid-run background output only refreshes the row (title, counts).
-				if (service.getSnapshot().sessionPath) this.fire({ type: 'sessions-changed', cwd: service.cwd });
+				// listings until this event, so any turn must announce accepted input
+				// and its settle too, or the new row never reaches either sidebar.
+				if (event.type === 'user-message' || foregroundSettled) {
+					this.fireGlobal({ type: 'sessions-changed', cwd: service.cwd });
+				} else if (this.active !== service && (event.type === 'assistant-end' || (event.type === 'tool' && event.activity.status === 'done'))) {
+					// Mid-run background output only refreshes the row (title, counts).
+					if (service.getSnapshot().sessionPath) this.fireGlobal({ type: 'sessions-changed', cwd: service.cwd });
+				}
 			}
 			// Fleet snapshots and subagent tool calls flip the sidebar's subagent ring:
 			// republish the runtime summary the moment either changes.
@@ -4682,7 +4963,7 @@ export class AgentService {
 
 	private publishRuntime(service: SingleAgentService): void {
 		const summary = this.runtimeSummary(service);
-		if (summary) this.fire({ type: 'session-runtime', ...summary });
+		if (summary) this.fireGlobal({ type: 'session-runtime', ...summary });
 	}
 
 	private async withRuntimeWait<T>(service: SingleAgentService, state: UiSessionRuntimeState, action: () => Promise<T>): Promise<T> {
@@ -4697,35 +4978,86 @@ export class AgentService {
 		}
 	}
 
-	private async openContext(options: AgentInitOptions): Promise<void> {
+	private findLoadedContext(cwd: string, path: string, except?: SingleAgentService): [string, SingleAgentService] | undefined {
+		const cwdKey = sessionPathKey(cwd);
+		const pathKey = sessionPathKey(path);
+		return [...this.contexts.entries()].find(([, context]) => {
+			if (context === except || !context.hasSession || sessionPathKey(context.cwd) !== cwdKey) return false;
+			const loadedPath = context.sessionPath;
+			return loadedPath !== null && sessionPathKey(loadedPath) === pathKey;
+		});
+	}
+
+	/** Serializes cold session lookup + creation per path so desktop and remote never open duplicate contexts. */
+	private async withSessionOpenLock<T>(sessionPath: string | undefined, work: () => Promise<T>): Promise<T> {
+		if (!sessionPath) return work();
+		const key = sessionPathKey(sessionPath);
+		let pending: Promise<void> | undefined;
+		while ((pending = this.openingSessionPaths.get(key))) await pending;
+		if (this.closing) throw new Error('应用正在退出');
+		if (this.reservedSessionPaths.has(key)) throw new Error('扩展正在切换此会话，请稍后重试');
+		if (this.deletingSessionPaths.has(key)) throw new Error('会话正在删除，请稍后重试');
+		let done!: () => void;
+		const gate = new Promise<void>((resolve) => { done = resolve; });
+		this.openingSessionPaths.set(key, gate);
+		try {
+			return await work();
+		} finally {
+			done();
+			if (this.openingSessionPaths.get(key) === gate) this.openingSessionPaths.delete(key);
+		}
+	}
+
+	private async openContext(options: AgentInitOptions, recoveryKey?: string): Promise<void> {
 		const previous = this.active;
 		const previousKey = this.activeKey;
-		const key = randomUUID();
-		const service = this.newContext(key);
+		const recovered = recoveryKey ? this.contexts.get(recoveryKey) : undefined;
+		const key = recovered ? recoveryKey! : randomUUID();
+		const service = recovered ?? this.newContext(key);
+		this.activeFallback = previous;
 		this.active = service;
 		this.activeKey = key;
 		try {
 			await service.init(options);
 			this.lastContextByCwd.set(options.cwd, key);
-			await this.trimContexts();
 		} catch (error) {
-			this.contexts.delete(key);
+			if (!recovered) this.contexts.delete(key);
 			this.active = previous;
 			this.activeKey = previousKey;
 			if (previous && previousKey) this.activate(previousKey, previous);
 			throw error;
-		}
+		} finally { this.activeFallback = null; }
+		await this.trimContexts();
 	}
 
-	private activate(key: string, service: SingleAgentService): void {
-		this.contexts.delete(key);
-		this.contexts.set(key, service);
-		this.active = service;
-		this.activeKey = key;
-		this.lastContextByCwd.set(service.cwd, key);
+	private async openRemoteContext(options: AgentInitOptions): Promise<void> {
+		const previous = this.remote;
+		const previousKey = this.remoteKey;
+		const key = randomUUID();
+		const service = this.newContext(key);
+		this.remoteFallback = previous;
+		this.remote = service;
+		this.remoteKey = key;
+		try {
+			await service.init(options);
+			if (this.remote === service) this.remoteLastContextByCwd.set(options.cwd, key);
+		} catch (error) {
+			this.contexts.delete(key);
+			// A server stop may already have released this focus during initialization.
+			if (this.remote === service) {
+				this.remote = previous;
+				this.remoteKey = previousKey;
+				if (previous && previousKey) this.activateRemote(previousKey, previous);
+			}
+			throw error;
+		} finally { this.remoteFallback = null; }
+		await this.trimContexts();
+	}
+
+	private emitViewSnapshot(service: SingleAgentService, emit: (event: AgentUiEvent) => void): void {
 		const snapshot = service.getSnapshot();
-		this.fire({ type: 'reset', cwd: snapshot.cwd });
-		if (snapshot.sessionId) this.fire({
+		emit({ type: 'reset', cwd: snapshot.cwd });
+		if (snapshot.sessionId) emit({
 			type: 'ready', resumeKind: 'warm', agent: snapshot.agent, defaultAgentId: this.agents.defaultAgentId(), model: snapshot.model, modelName: snapshot.modelName ?? null, modelProvider: snapshot.modelProvider,
 			thinkingLevel: snapshot.thinkingLevel, availableThinkingLevels: snapshot.availableThinkingLevels,
 			contextUsage: snapshot.contextUsage,
@@ -4737,14 +5069,44 @@ export class AgentService {
 			fileChangeActiveRunId: snapshot.fileChangeActiveRunId,
 			historyTotal: snapshot.historyTotal,
 		});
-		this.fire({ type: 'status', status: snapshot.status, message: snapshot.statusMessage });
-		this.fire({ type: 'queue', count: snapshot.queuedCount, items: snapshot.queuedMessages });
+		emit({ type: 'status', status: snapshot.status, message: snapshot.statusMessage });
+		emit({ type: 'queue', count: snapshot.queuedCount, items: snapshot.queuedMessages });
 		// A warm context keeps its fleet while in the background, but its widget only
 		// re-emits on change: replay it (or its absence) for the conversation now shown.
-		if (snapshot.sessionId) this.fire({ type: 'subagent-fleet', fleet: snapshot.subagentFleet ?? null, sessionPath: snapshot.sessionPath });
-		if (snapshot.sessionId) this.fire({ type: 'background-tasks', tasks: snapshot.backgroundTasks ?? [], sessionId: snapshot.sessionId, sessionPath: snapshot.sessionPath });
-		if (snapshot.error) this.fire({ type: 'error', message: snapshot.error, error: snapshot.errorInfo ?? undefined });
+		if (snapshot.sessionId) emit({ type: 'subagent-fleet', fleet: snapshot.subagentFleet ?? null, sessionPath: snapshot.sessionPath });
+		if (snapshot.sessionId) emit({ type: 'background-tasks', tasks: snapshot.backgroundTasks ?? [], sessionId: snapshot.sessionId, sessionPath: snapshot.sessionPath });
+		if (snapshot.error) emit({ type: 'error', message: snapshot.error, error: snapshot.errorInfo ?? undefined });
+	}
+
+	private emitRemoteView(service: SingleAgentService): void {
+		this.emitViewSnapshot(service, (event) => this.fireRemote(event));
+		this.scheduleRemoteAgentWarmup(service);
+	}
+
+	private activate(key: string, service: SingleAgentService): void {
+		this.contexts.delete(key);
+		this.contexts.set(key, service);
+		this.active = service;
+		this.activeKey = key;
+		this.lastContextByCwd.set(service.cwd, key);
+		this.emitViewSnapshot(service, (event) => this.fire(event));
 		this.scheduleAgentWarmup(service);
+		if (this.remoteAttached && !this.remote && !this.remoteTransition) {
+			this.remote = service;
+			this.remoteKey = key;
+			if (service.cwd) this.remoteLastContextByCwd.set(service.cwd, key);
+			this.emitRemoteView(service);
+		}
+	}
+
+	private activateRemote(key: string, service: SingleAgentService): void {
+		this.contexts.delete(key);
+		this.contexts.set(key, service);
+		this.remote = service;
+		this.remoteKey = key;
+		this.remoteAttached = true;
+		this.remoteLastContextByCwd.set(service.cwd, key);
+		this.emitRemoteView(service);
 	}
 
 	/** Start the shown conversation's agent only once the user stays on it (see AGENT_WARMUP_DELAY_MS). */
@@ -4757,10 +5119,22 @@ export class AgentService {
 		this.agentWarmupTimer.unref?.();
 	}
 
+	private scheduleRemoteAgentWarmup(service: SingleAgentService): void {
+		if (this.remoteAgentWarmupTimer) clearTimeout(this.remoteAgentWarmupTimer);
+		this.remoteAgentWarmupTimer = setTimeout(() => {
+			this.remoteAgentWarmupTimer = null;
+			if (this.remote === service && !this.closing) service.warmupAgent();
+		}, AGENT_WARMUP_DELAY_MS);
+		this.remoteAgentWarmupTimer.unref?.();
+	}
+
 	private fire(event: AgentUiEvent): void { this.emit({ sequence: ++this.sequence, event }); }
+	private fireRemote(event: AgentUiEvent): void { this.remoteEmit({ sequence: ++this.remoteSequence, event }); }
+	private fireGlobal(event: AgentUiEvent): void { this.fire(event); this.fireRemote(event); }
 
 	private isSessionReserved(path: string): boolean {
-		return this.reservedSessionPaths.has(path) || this.deletingSessionPaths.has(sessionPathKey(path));
+		const key = sessionPathKey(path);
+		return this.reservedSessionPaths.has(key) || this.deletingSessionPaths.has(key);
 	}
 
 	private async trimContexts(): Promise<void> {
@@ -4768,9 +5142,11 @@ export class AgentService {
 		const work = (async () => {
 			for (const [key, service] of this.contexts) {
 				if (this.contexts.size <= MAX_LOADED_CONTEXTS) break;
-				if (service === this.active || !service.canEvict || this.waitingContexts.has(service) || this.isPinned(service)) continue;
+				if (service === this.active || service === this.remote || service === this.activeFallback || service === this.remoteFallback
+					|| !service.canEvict || this.waitingContexts.has(service) || this.isPinned(service)) continue;
 				this.contexts.delete(key);
 				if (this.lastContextByCwd.get(service.cwd) === key) this.lastContextByCwd.delete(service.cwd);
+				if (this.remoteLastContextByCwd.get(service.cwd) === key) this.remoteLastContextByCwd.delete(service.cwd);
 				await service.dispose();
 			}
 		})();
@@ -4809,6 +5185,49 @@ export class AgentService {
 			if (this.pluginOperation || this.providerOperation) { queued.reject(new Error('插件或供应商配置正在更新，切换已取消')); return; }
 			// 同步接管切换槽：当前切换结束与排队导航开跑之间不留异步空隙，其它操作无法插队。
 			void this.beginTransition(queued.operation).then(queued.resolve, queued.reject);
+		});
+	}
+
+	private checkRemoteFocus(generation: number): void {
+		if (this.closing) throw new Error('应用正在退出');
+		if (this.remoteFocusGeneration !== generation) throw new Error('远程访问已关闭，请重新连接');
+	}
+
+	/** Independent transition lane for remote/mobile navigation so desktop and mobile never block each other. */
+	private async runRemoteTransition(work: (check: () => void) => Promise<void>, options: { supersede?: boolean } = {}): Promise<void> {
+		if (this.closing) throw new Error('应用正在退出');
+		if (this.pluginOperation) throw new Error('插件设置正在更新，请稍后再切换会话');
+		if (this.providerOperation) throw new Error('供应商配置正在更新，请稍后再切换会话');
+		const generation = this.remoteFocusGeneration;
+		const check = () => this.checkRemoteFocus(generation);
+		const operation = async () => {
+			check();
+			this.remoteAttached = true;
+			await work(check);
+			check();
+		};
+		if (this.remoteTransition) {
+			if (!options.supersede) throw new Error('会话正在切换，请稍后再试');
+			return await new Promise<void>((resolve, reject) => {
+				this.remoteQueuedNavigation?.reject(new Error('已有更新的切换请求，本次切换已让位'));
+				this.remoteQueuedNavigation = { operation, resolve, reject };
+			});
+		}
+		return await this.beginRemoteTransition(operation);
+	}
+
+	private beginRemoteTransition(operation: () => Promise<void>): Promise<void> {
+		const promise = Promise.resolve().then(operation);
+		this.remoteTransition = promise;
+		return promise.finally(() => {
+			if (this.remoteTransition !== promise) return;
+			this.remoteTransition = null;
+			const queued = this.remoteQueuedNavigation;
+			this.remoteQueuedNavigation = null;
+			if (!queued) return;
+			if (this.closing) { queued.reject(new Error('应用正在退出')); return; }
+			if (this.pluginOperation || this.providerOperation) { queued.reject(new Error('插件或供应商配置正在更新，切换已取消')); return; }
+			void this.beginRemoteTransition(queued.operation).then(queued.resolve, queued.reject);
 		});
 	}
 }

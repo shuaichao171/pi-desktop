@@ -29,9 +29,9 @@ function defaultCallTimeout(method: AgentHostMethod): number {
 	// Package managers own subprocesses without a public cancellation API. Keep
 	// their mutation reserved until it actually settles; app shutdown remains bounded.
 	if (method === 'mutatePlugin') return 0;
-	if (method === 'abort') return 30_000;
+	if (method === 'abort' || method === 'remoteAbort') return 30_000;
 	if (method === 'dispose') return 10_000;
-	if (['init', 'switchWorkspace', 'switchSession', 'newSession', 'setExtensionEnabled', 'prompt', 'executeSlashCommand', 'answerSideQuestion'].includes(method)) return 300_000;
+	if (['init', 'switchWorkspace', 'switchSession', 'newSession', 'setExtensionEnabled', 'prompt', 'executeSlashCommand', 'answerSideQuestion', 'remoteSwitchWorkspace', 'remoteSwitchSession', 'remoteNewSession', 'remotePrompt'].includes(method)) return 300_000;
 	if (method === 'peekSession') return 5_000;
 	return 120_000;
 }
@@ -49,10 +49,14 @@ export class AgentHostClient {
 	private readonly pending = new Map<number, PendingCall>();
 	private readonly activeDialogs = new Map<number, { controller: AbortController; callId?: number }>();
 	private readonly listeners = new Set<(event: AgentEventEnvelope) => void>();
+	private readonly remoteListeners = new Set<(event: AgentEventEnvelope) => void>();
 	private readonly backgroundActivityListeners = new Set<(cwd: string, path: string) => void>();
 	private lastSequence = 0;
 	private sequenceOffset = 0;
+	private lastRemoteSequence = 0;
+	private remoteSequenceOffset = 0;
 	private currentCwd = '';
+	private currentRemoteCwd = '';
 	private closing = false;
 	private shutdown: Promise<void> | null = null;
 	private lastAutomaticRestart = 0;
@@ -74,12 +78,20 @@ export class AgentHostClient {
 		this.listeners.add(listener);
 	}
 
+	onRemoteEvent(listener: (event: AgentEventEnvelope) => void): void {
+		this.remoteListeners.add(listener);
+	}
+
 	onBackgroundActivity(listener: (cwd: string, path: string) => void): void {
 		this.backgroundActivityListeners.add(listener);
 	}
 
 	get cwd(): string {
 		return this.currentCwd;
+	}
+
+	get remoteCwd(): string {
+		return this.currentRemoteCwd;
 	}
 
 	/** Engine snapshot captured when the agent host process was last forked; null before the first fork. */
@@ -91,6 +103,12 @@ export class AgentHostClient {
 		this.lastSequence = Math.max(this.lastSequence, event.sequence);
 		if (event.event.type === 'reset' || event.event.type === 'ready') this.currentCwd = event.event.cwd;
 		for (const listener of this.listeners) listener(event);
+	}
+
+	private emitRemote(event: AgentEventEnvelope): void {
+		this.lastRemoteSequence = Math.max(this.lastRemoteSequence, event.sequence);
+		if (event.event.type === 'reset' || event.event.type === 'ready') this.currentRemoteCwd = event.event.cwd;
+		for (const listener of this.remoteListeners) listener(event);
 	}
 
 	private start(): Promise<void> {
@@ -111,6 +129,7 @@ export class AgentHostClient {
 		this.hostExit = new Promise<void>((resolve) => { resolveExit = resolve; });
 		// The utility process starts its event counter at zero after every crash.
 		this.sequenceOffset = this.lastSequence;
+		this.remoteSequenceOffset = this.lastRemoteSequence;
 		this.ready = new Promise<void>((resolve, reject) => {
 			this.readyResolve = resolve;
 			this.readyReject = reject;
@@ -144,6 +163,8 @@ export class AgentHostClient {
 			if (!this.closing) {
 				this.emit({ sequence: ++this.lastSequence, event: { type: 'status', status: 'error', message: error.message } });
 				this.emit({ sequence: ++this.lastSequence, event: { type: 'error', message: error.message } });
+				this.emitRemote({ sequence: ++this.lastRemoteSequence, event: { type: 'status', status: 'error', message: error.message } });
+				this.emitRemote({ sequence: ++this.lastRemoteSequence, event: { type: 'error', message: error.message } });
 				const now = Date.now();
 				if (now - this.lastAutomaticRestart > 60_000) {
 					this.lastAutomaticRestart = now;
@@ -202,6 +223,12 @@ export class AgentHostClient {
 						const sequence = this.sequenceOffset + snapshot.sequence;
 						this.lastSequence = Math.max(this.lastSequence, sequence);
 						pending.resolve({ ...snapshot, sequence });
+					} else if (pending.method === 'getRemoteSnapshot') {
+						const snapshot = message.value as AgentSnapshot;
+						const sequence = this.remoteSequenceOffset + snapshot.sequence;
+						this.lastRemoteSequence = Math.max(this.lastRemoteSequence, sequence);
+						if (snapshot.cwd) this.currentRemoteCwd = snapshot.cwd;
+						pending.resolve({ ...snapshot, sequence });
 					} else pending.resolve(message.value);
 				}
 				else pending.reject(new Error(message.message));
@@ -209,6 +236,9 @@ export class AgentHostClient {
 			}
 			case 'event':
 				this.emit({ ...message.envelope, sequence: this.sequenceOffset + message.envelope.sequence });
+				return;
+			case 'remote-event':
+				this.emitRemote({ ...message.envelope, sequence: this.remoteSequenceOffset + message.envelope.sequence });
 				return;
 			case 'background-activity':
 				for (const listener of this.backgroundActivityListeners) listener(message.cwd, message.path);
@@ -355,7 +385,9 @@ export function createIsolatedAgentService(ui: AgentHostUiHandlers, engine?: Age
 	return {
 		...createAgentHostProxy((method, ...args) => client.call(method, ...args)),
 		get cwd(): string { return client.cwd; },
+		get remoteCwd(): string { return client.remoteCwd; },
 		onEvent: (listener: (event: AgentEventEnvelope) => void): void => client.onEvent(listener),
+		onRemoteEvent: (listener: (event: AgentEventEnvelope) => void): void => client.onRemoteEvent(listener),
 		onBackgroundActivity: (listener: (cwd: string, path: string) => void): void => client.onBackgroundActivity(listener),
 		dispose: () => client.dispose(),
 		getActiveEngine: () => client.getActiveEngine(),

@@ -1144,7 +1144,8 @@ export function removeRemotePendingDialog(
 
 /** Same folder identity as the desktop sidebar: Windows drive and UNC paths compare case-insensitively. */
 export function remoteWorkspaceKey(path: string): string {
-  const normalized = path.replace(/\\/g, '/').replace(/\/+$/, '');
+  const portable = path.replace(/\\/g, '/');
+  const normalized = portable.replace(/\/+$/, '') || (portable.startsWith('/') ? '/' : '');
   return /^[a-z]:(?:\/|$)/i.test(normalized) || normalized.startsWith('//')
     ? normalized.toLowerCase()
     : normalized;
@@ -1154,6 +1155,20 @@ export function remoteWorkspaceKey(path: string): string {
 export function isRemoteConversationWorkspace(path: string, conversationWorkspaces: readonly string[]): boolean {
   const key = remoteWorkspaceKey(path);
   return conversationWorkspaces.some((item) => remoteWorkspaceKey(item) === key);
+}
+
+/** Matches an extension approval/input request against the conversation currently displayed on mobile. */
+export function remoteDialogMatchesSnapshot(
+  request: UiExtensionDialogRequest,
+  snapshot: Pick<AgentSnapshot, 'cwd' | 'sessionId' | 'sessionPath'> | null,
+): boolean {
+  if (!snapshot) return false;
+  if (!request.scope) return true;
+  if (remoteWorkspaceKey(request.scope.cwd) !== remoteWorkspaceKey(snapshot.cwd)) return false;
+  if (request.scope.sessionPath && snapshot.sessionPath) {
+    return remoteWorkspaceKey(request.scope.sessionPath) === remoteWorkspaceKey(snapshot.sessionPath);
+  }
+  return request.scope.sessionId == null || request.scope.sessionId === snapshot.sessionId;
 }
 
 export interface RemoteWorkspaceGroups {

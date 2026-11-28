@@ -15,6 +15,7 @@ import {
   REMOTE_PROTOCOL_VERSION,
   REMOTE_RPC_REQUIRED_SCOPE,
   toPublicEnvironmentDescriptor,
+  type RemoteAccessScope,
   type RemoteEnvironmentDescriptor,
   type RemotePairExchangeRequest,
   type RemotePairExchangeResponse,
@@ -57,7 +58,7 @@ export interface RemoteServerHandle {
   readonly port: number;
   readonly bindHost: string;
   broadcastEvent(event: RemoteWsPushEvent): void;
-  activeSocketCount(): number;
+  activeSocketCount(scope?: RemoteAccessScope): number;
   stop(): Promise<void>;
 }
 
@@ -477,14 +478,19 @@ export async function createRemoteServer(
         entry.ws.sendText(frame);
       }
     },
-    activeSocketCount: () => connectedSockets.size,
+    activeSocketCount(scope) {
+      if (!scope) return connectedSockets.size;
+      let count = 0;
+      for (const entry of connectedSockets) if (entry.ws.isOpen() && entry.session.scopes.has(scope)) count += 1;
+      return count;
+    },
     async stop() {
       clearInterval(heartbeatTimer);
       unsubscribeRevoke();
       for (const entry of [...connectedSockets]) {
         entry.ws.close(1001, 'Server shutting down');
+        if (connectedSockets.delete(entry)) deps.authStore.markDisconnected(entry.session.sessionId);
       }
-      connectedSockets.clear();
       await new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
         server.closeAllConnections?.();

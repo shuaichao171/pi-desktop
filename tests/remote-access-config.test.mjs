@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,12 @@ import { test } from 'node:test';
 const electronStub = `
   const state = globalThis.__remoteConfigElectron ??= { handlers: new Map(), keychain: true };
   export const ipcMain = { handle: (channel, fn) => state.handlers.set(channel, fn) };
+  export const net = {
+    fetch: async (url, init) => {
+      state.download = { url, init };
+      return new Response(null, { status: 503 });
+    },
+  };
   export const BrowserWindow = {
     getAllWindows: () => [],
     fromWebContents: (sender) => ({ isDestroyed: () => false, webContents: sender }),
@@ -109,6 +115,7 @@ test('remoteAccessIpc validates cloudflarePublicHostname, merges concurrent setC
   const frame = {};
   const sender = { isDestroyed: () => false, mainFrame: frame };
   const event = { sender, senderFrame: frame };
+  let cleanupCount = 0;
   const controller = registerRemoteAccessIpc({
     userDataDir: dir,
     appVersion: () => '0.0.0-test',
@@ -116,6 +123,11 @@ test('remoteAccessIpc validates cloudflarePublicHostname, merges concurrent setC
     getPendingDialogs: () => [],
     handlers: {},
     requireTrustedSender: () => {},
+    onServerStopped: async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(controller.isRunning(), false);
+      cleanupCount += 1;
+    },
   });
   t.after(() => controller.dispose());
 
@@ -150,4 +162,25 @@ test('remoteAccessIpc validates cloudflarePublicHostname, merges concurrent setC
   assert.equal(parsed.code, created.code);
   assert.ok(Buffer.byteLength(created.pairingUrl, 'utf8') <= 320, 'compact pairing URL fits well within QR limits');
   assert.doesNotThrow(() => encodeQrMatrix(created.pairingUrl));
+
+  const stopped = await setConfig(event, { enabled: false });
+  assert.equal(stopped.running, false);
+  assert.equal(cleanupCount, 1, 'stopping must await the remote focus cleanup');
+  await setConfig(event, { enabled: false });
+  assert.equal(cleanupCount, 1, 'an already stopped server must not clean up again');
+});
+
+test('installing cloudflared uses Electron networking and surfaces download failures', async (t) => {
+  const { installCloudflaredBinary, cloudflaredDownloadAsset } = await import(
+    '../packages/desktop/src/main/remote/cloudflaredService.ts'
+  );
+  const dir = mkdtempSync(join(tmpdir(), 'pi-cloudflared-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  await assert.rejects(installCloudflaredBinary(dir, 'win32', 'x64'), /cloudflared \(503\)/);
+  const { url, init } = globalThis.__remoteConfigElectron.download;
+  assert.equal(url, cloudflaredDownloadAsset('win32', 'x64').url);
+  assert.equal(init.redirect, 'follow');
+  assert.ok(init.signal instanceof AbortSignal);
+  assert.deepEqual(readdirSync(dir), []);
 });

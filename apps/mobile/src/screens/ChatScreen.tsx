@@ -10,8 +10,9 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { agentCapabilities, type UiAttachment, type UiMessage, type UiToolActivity } from '@pidesktop/shared';
-import { useRemote } from '../runtime/remoteStore';
+import { ACP_AGENT_CAPABILITIES, PI_AGENT_ID, agentCapabilities, piAgentDescriptor, type UiAttachment, type UiMessage, type UiNewSessionReceipt, type UiToolActivity } from '@pidesktop/shared';
+import { remoteDialogMatchesSnapshot } from '@pidesktop/shared/remoteClient';
+import { useRemote, type NewConversationSettings } from '../runtime/remoteStore';
 import { font, radius, space, useTheme } from '../theme';
 import { t, thinkingLabel } from '../i18n';
 import { ApprovalCard } from '../components/ApprovalCard';
@@ -23,9 +24,15 @@ import { Markdown } from '../components/Markdown';
 import { copyText } from '../components/copy';
 import { Banner, Chip, EmptyState, FadeIn, Header, StatusDot, TextAction } from '../components/ui';
 
+export interface NewConversationDraft {
+  readonly cwd?: string;
+}
+
 interface ChatScreenProps {
   onBack: () => void;
   onOpenFiles: () => void;
+  newConversation: NewConversationDraft | null;
+  onFirstPromptSent: (draft: NewConversationDraft) => void;
 }
 
 type TimelineRow =
@@ -171,7 +178,7 @@ const ToolRow = memo(function ToolRow({ activity }: { activity: UiToolActivity }
   );
 });
 
-export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
+export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPromptSent }: ChatScreenProps) {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const {
@@ -184,6 +191,7 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
     models,
     agents,
     refreshNavigationData,
+    sendFirstPrompt,
     sendPrompt,
     processPdfInput,
     abortTurn,
@@ -206,15 +214,21 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
   }, [refreshNavigationData]);
   const [sendError, setSendError] = useState<string | null>(null);
   const [dismissedSnapshotError, setDismissedSnapshotError] = useState<string | null>(null);
+  const [newConversationSettings, setNewConversationSettings] = useState<NewConversationSettings>({});
 
   const listRef = useRef<FlatList<TimelineRow>>(null);
   const isNearBottomRef = useRef(true);
   const forceScrollNextRef = useRef(false);
+  const createdConversationRef = useRef<{ draft: NewConversationDraft; environmentId: string | null; receipt: UiNewSessionReceipt } | null>(null);
 
-  const sessionKey = `${snapshot?.sessionId ?? ''}|${snapshot?.sessionPath ?? ''}`;
-  const snapshotError = snapshot?.error ?? null;
+  const isNew = newConversation !== null;
+  const sessionId = snapshot?.sessionId ?? '';
+  const environmentId = activeEnvironment?.environmentId ?? null;
+  const sessionKey = JSON.stringify([environmentId, isNew, isNew ? newConversation.cwd : sessionId]);
+  const snapshotError = isNew ? null : snapshot?.error ?? null;
 
   useEffect(() => {
+    setPickerOpen(false);
     setSendError(null);
     setDismissedSnapshotError(null);
     isNearBottomRef.current = true;
@@ -227,7 +241,7 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
   }, [snapshotError, dismissedSnapshotError]);
 
   const timeline = useMemo<TimelineRow[]>(() => {
-    if (!snapshot) return [];
+    if (isNew || !snapshot) return [];
     const rows: TimelineRow[] = [
       ...snapshot.messages.map((message) => ({ key: `m:${message.id}`, kind: 'message' as const, order: message.order, message })),
       ...snapshot.activities.map((activity) => ({ key: `t:${activity.id}`, kind: 'tool' as const, order: activity.order, activity })),
@@ -244,10 +258,11 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
       folded.push(row);
     }
     return folded;
-  }, [snapshot?.messages, snapshot?.activities]);
+  }, [isNew, snapshot?.messages, snapshot?.activities]);
 
   const sessionPath = snapshot?.sessionPath ?? null;
   const title = useMemo(() => {
+    if (isNew) return t('home.untitled');
     if (sessionPath) {
       for (const list of Object.values(sessionsByCwd)) {
         const found = list.find((s) => s.path === sessionPath);
@@ -256,15 +271,15 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
     }
     const firstUser = snapshot?.messages.find((m) => m.role === 'user');
     return firstUser?.text.split('\n')[0] || t('home.untitled');
-  }, [sessionPath, sessionsByCwd, snapshot?.messages]);
+  }, [isNew, sessionPath, sessionsByCwd, snapshot?.messages]);
 
-  const isBusy = snapshot?.status === 'busy';
+  const isBusy = !isNew && snapshot?.status === 'busy';
   const supportsSteer = agentCapabilities(snapshot?.agent).steer;
-  const agentLocked = Boolean(snapshot?.messages.some((m) => m.role === 'user' || m.role === 'assistant'));
+  const agentLocked = !isNew && Boolean(snapshot?.messages.some((m) => m.role === 'user' || m.role === 'assistant'));
   const hasRunningShell = (snapshot?.activities ?? []).some(
     (a) => a.status === 'running' && (a.tool === 'bash' || a.tool === 'powershell'),
   );
-  const activeDialog = pendingDialogs[0] ?? null;
+  const activeDialog = isNew ? null : pendingDialogs.find((dialog) => remoteDialogMatchesSnapshot(dialog, snapshot)) ?? null;
   const visibleSnapshotError = snapshotError && snapshotError !== dismissedSnapshotError ? snapshotError : null;
 
   const runControl = async (work: () => Promise<void>) => {
@@ -280,7 +295,23 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
     isNearBottomRef.current = true;
     forceScrollNextRef.current = true;
     const effectiveBehavior = isBusy ? (supportsSteer ? busyMode : 'followUp') : undefined;
-    await sendPrompt(text, effectiveBehavior, attachments.length ? attachments : undefined, snapshot?.sessionId ?? undefined);
+    if (newConversation) {
+      const saved = createdConversationRef.current;
+      await sendFirstPrompt(
+        {
+          text,
+          attachments: attachments.length ? attachments : undefined,
+          cwd: newConversation.cwd,
+          receipt: saved?.draft === newConversation && saved.environmentId === environmentId ? saved.receipt : undefined,
+          settings: newConversationSettings,
+        },
+        (receipt) => { createdConversationRef.current = { draft: newConversation, environmentId, receipt }; },
+      );
+      onFirstPromptSent(newConversation);
+    } else {
+      if (!sessionId) throw new Error(t('chat.sessionChanged'));
+      await sendPrompt(text, effectiveBehavior, attachments.length ? attachments : undefined, sessionId);
+    }
     listRef.current?.scrollToEnd({ animated: true });
   };
 
@@ -289,20 +320,32 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
     return (
       <View style={[styles.container, { backgroundColor: theme.bg }]}>
         <Header title={t('home.untitled')} onBack={onBack} />
-        <EmptyState
-          title={reconnecting ? t('conn.reconnecting', { n: connection.attempt }) : t('chat.notConnected')}
-          action={reconnecting ? <ActivityIndicator color={theme.brand} /> : null}
-        />
+        {!reconnecting ? <EmptyState title={t('chat.notConnected')} /> : null}
       </View>
     );
   }
 
   const connected = connection.phase === 'connected';
-  const modelLabel = snapshot.modelName || snapshot.model || t('model.default');
+  const canControl = connected && canOperate && Boolean(sessionId);
+  const agentId = isNew ? newConversationSettings.agentId ?? snapshot.defaultAgentId ?? PI_AGENT_ID : snapshot.agent?.id ?? PI_AGENT_ID;
+  const sameAgent = agentId === (snapshot.agent?.id ?? PI_AGENT_ID);
+  const draftAgent = agents.find((item) => item.id === agentId);
+  const agent = sameAgent ? snapshot.agent : agentId === PI_AGENT_ID ? piAgentDescriptor() : {
+    id: agentId, kind: 'acp' as const, displayName: draftAgent?.displayName ?? agentId, capabilities: ACP_AGENT_CAPABILITIES,
+  };
+  const selectedModel = isNew ? newConversationSettings.model : undefined;
+  const currentProvider = selectedModel?.provider ?? (sameAgent ? snapshot.modelProvider : '');
+  const currentModelId = selectedModel?.id ?? (sameAgent ? snapshot.model : '');
+  const currentThinking = (isNew ? newConversationSettings.thinkingLevel : undefined) ?? (sameAgent ? snapshot.thinkingLevel : 'off');
+  const availableThinking = sameAgent ? snapshot.availableThinkingLevels : [];
+  const modelLabel = selectedModel
+    ? (agent?.models?.find((model) => model.id === selectedModel.id)?.name
+      ?? models.find((model) => model.id === selectedModel.id && model.provider === selectedModel.provider)?.name ?? selectedModel.id)
+    : (sameAgent && (snapshot.modelName || snapshot.model)) || t('model.default');
   const subtitle = [
-    snapshot.agent && snapshot.agent.id !== 'pi' ? snapshot.agent.displayName : null,
+    agent && agent.id !== PI_AGENT_ID ? agent.displayName : null,
     modelLabel,
-    snapshot.thinkingLevel !== 'off' ? thinkingLabel(snapshot.thinkingLevel) : null,
+    currentThinking !== 'off' ? thinkingLabel(currentThinking) : null,
   ]
     .filter(Boolean)
     .join(' · ');
@@ -324,20 +367,14 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
         title={title}
         subtitle={subtitle}
         onBack={onBack}
-        onTitlePress={canOperate ? openPicker : undefined}
-        right={<TextAction label={t('chat.files')} onPress={onOpenFiles} />}
+        onTitlePress={(isNew ? canOperate : canControl) ? openPicker : undefined}
+        right={isNew || !sessionId ? undefined : <TextAction label={t('chat.files')} onPress={onOpenFiles} />}
       />
 
-      {!connected ? (
+      {connection.phase === 'auth-error' || connection.phase === 'disconnected' ? (
         <Banner
           tone={connection.phase === 'auth-error' ? 'danger' : 'warning'}
-          text={
-            connection.phase === 'auth-error'
-              ? t('conn.authError')
-              : connection.phase === 'disconnected'
-                ? t('conn.disconnected')
-                : t('conn.reconnecting', { n: connection.attempt })
-          }
+          text={connection.phase === 'auth-error' ? t('conn.authError') : t('conn.disconnected')}
         />
       ) : null}
 
@@ -392,9 +429,9 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
         }
       />
 
-      <BackgroundTasksStrip tasks={snapshot.backgroundTasks ?? []} canOperate={canOperate} onStop={stopBackgroundTask} />
+      {!isNew ? <BackgroundTasksStrip tasks={snapshot.backgroundTasks ?? []} canOperate={canControl} onStop={(taskId) => stopBackgroundTask(sessionId, taskId)} /> : null}
 
-      {snapshot.queuedMessages.length > 0 ? (
+      {!isNew && snapshot.queuedMessages.length > 0 ? (
         <View style={[styles.queue, { backgroundColor: theme.surface }]}>
           <Text style={[styles.queueLabel, { color: theme.textMuted }]}>{t('chat.queued', { n: snapshot.queuedMessages.length })}</Text>
           {snapshot.queuedMessages.map((q) => (
@@ -403,15 +440,15 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
                 {q.text ? <Text style={{ color: theme.text, fontSize: font.small }} numberOfLines={1}>{q.text}</Text> : null}
                 {q.attachments?.map((attachment, index) => <ChatAttachment key={index} attachment={attachment} />)}
               </View>
-              {canOperate ? (
+              {canControl ? (
                 <>
                   {supportsSteer ? (
-                    <TextAction label={t('chat.queueSteer')} onPress={() => void runControl(() => updateQueuedMessage(q.id, 'steer'))} />
+                    <TextAction label={t('chat.queueSteer')} onPress={() => void runControl(() => updateQueuedMessage(sessionId, q.id, 'steer'))} />
                   ) : null}
                   <TextAction
                     label={t('chat.queueRemove')}
                     tone="danger"
-                    onPress={() => void runControl(() => updateQueuedMessage(q.id, 'remove'))}
+                    onPress={() => void runControl(() => updateQueuedMessage(sessionId, q.id, 'remove'))}
                   />
                 </>
               ) : null}
@@ -420,14 +457,14 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
         </View>
       ) : null}
 
-      {activeDialog ? <ApprovalCard key={activeDialog.id} request={activeDialog} canOperate={canOperate} onRespond={respondDialog} /> : null}
+      {activeDialog ? <ApprovalCard key={activeDialog.id} request={activeDialog} canOperate={canControl} onRespond={respondDialog} /> : null}
 
       {sendError ? (
         <Banner tone="danger" text={sendError} actionLabel={t('common.dismiss')} onPress={() => setSendError(null)} />
       ) : null}
 
       <View style={styles.composerWrap}>
-        {isBusy && canOperate ? (
+        {isBusy && canControl ? (
           <View style={styles.busyRow}>
             {supportsSteer ? (
               <>
@@ -441,15 +478,15 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
             )}
             <View style={styles.flex} />
             {hasRunningShell ? (
-              <TextAction label={t('chat.interruptShell')} tone="danger" onPress={() => void runControl(() => interruptShellTools())} />
+              <TextAction label={t('chat.interruptShell')} tone="danger" onPress={() => void runControl(() => interruptShellTools(sessionId))} />
             ) : null}
-            <TextAction label={t('common.stop')} tone="danger" onPress={() => void runControl(() => abortTurn())} />
+            <TextAction label={t('common.stop')} tone="danger" onPress={() => void runControl(() => abortTurn(sessionId))} />
           </View>
         ) : null}
         <ChatComposer
-          key={JSON.stringify([activeEnvironment?.environmentId, snapshot.cwd, snapshot.sessionId])}
+          key={sessionKey}
           editable={canOperate}
-          connected={connected}
+          connected={connected && (isNew || Boolean(sessionId))}
           placeholder={placeholder}
           onSend={handleSend}
           processPdf={processPdfInput}
@@ -457,21 +494,31 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
       </View>
 
       <ModelAgentSheet
-        visible={pickerOpen}
+        key={sessionKey}
+        visible={pickerOpen && (isNew || canControl)}
         onClose={() => setPickerOpen(false)}
-        agent={snapshot.agent}
+        agent={isNew && agent ? {
+          ...agent,
+          currentModelId: selectedModel?.id ?? agent.currentModelId,
+          options: agent.options?.map((option) => ({
+            ...option,
+            currentValue: newConversationSettings.agentOptions?.[option.id] ?? option.currentValue,
+          })),
+        } : agent}
         agentLocked={agentLocked}
-        currentAgentId={snapshot.agent?.id ?? 'pi'}
-        currentProvider={snapshot.modelProvider}
-        currentModelId={snapshot.model}
-        currentThinking={snapshot.thinkingLevel}
-        availableThinking={snapshot.availableThinkingLevels}
+        currentAgentId={agentId}
+        currentProvider={currentProvider}
+        currentModelId={currentModelId}
+        currentThinking={currentThinking}
+        availableThinking={availableThinking}
         models={models}
         agents={agents}
-        onSelectAgent={setSessionAgent}
-        onSelectModel={setModel}
-        onSelectThinking={setThinkingLevel}
-        onSelectAgentOption={setAgentOption}
+        onSelectAgent={isNew ? async (agentId) => setNewConversationSettings({ agentId }) : (agentId) => setSessionAgent(sessionId, agentId)}
+        onSelectModel={isNew ? async (provider, id) => setNewConversationSettings((prev) => ({ ...prev, model: { provider, id } })) : (provider, id) => setModel(sessionId, provider, id)}
+        onSelectThinking={isNew ? async (thinkingLevel) => setNewConversationSettings((prev) => ({ ...prev, thinkingLevel })) : (level) => setThinkingLevel(sessionId, level)}
+        onSelectAgentOption={isNew ? async (optionId, value) => setNewConversationSettings((prev) => ({
+          ...prev, agentOptions: { ...prev.agentOptions, [optionId]: value },
+        })) : (optionId, value) => setAgentOption(sessionId, optionId, value)}
       />
     </KeyboardAvoidingView>
   );

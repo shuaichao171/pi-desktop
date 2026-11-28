@@ -121,7 +121,7 @@ test('挂点约定：保留轮次变更卡与审查对话框，移除输入框�
 	const composerChanges = uiSource('components/ComposerChanges.tsx');
 	// ChatView 用「记录优先 + 转录回退」的合并轮次派生 changesByRun / 会话并集。
 	assert.match(chat, /mergeTurnFileChanges\(fileChangeTurns, fallbackChanges\)/);
-	assert.match(chat, /fallbackTurnChanges\(cwd, activities, trackedRunIds\)/);
+	assert.match(chat, /fallbackTurnChanges\(contentCwd, activities, trackedRunIds\)/);
 	assert.match(chat, /sessionFileChanges\(fileChangeTurns, fileChanges, mergedTurns\)/);
 	// 每轮的结算卡来自 changesByRun，且只在 lastForRun 的轮尾挂一次。
 	assert.match(chat, /changes=\{entry\.runId && entry\.lastForRun \? changesByRun\.get\(entry\.runId\) : undefined\}/);

@@ -389,8 +389,8 @@ export class WorkbenchService {
 		};
 	}
 
-	async readFile(relativePath: string): Promise<string> {
-		const { path } = await this.resolveEntry(relativePath);
+	async readFile(relativePath: string, cwd?: string): Promise<string> {
+		const { path } = await this.resolveEntry(relativePath, cwd === undefined ? undefined : await this.workspaceRoot(cwd));
 		const details = await stat(path);
 		if (!details.isFile()) throw new Error('不是文件');
 		if (details.size > MAX_PREVIEW_BYTES) throw new Error('文件超过预览大小限制（1 MB）');
@@ -482,8 +482,8 @@ export class WorkbenchService {
 		catch (error) { throw new Error(`移入回收站失败：${error instanceof Error ? error.message : String(error)}`); }
 	}
 
-	async gitStatus(): Promise<WorkspaceGitStatus> {
-		const root = await this.workspaceRoot();
+	async gitStatus(cwd?: string): Promise<WorkspaceGitStatus> {
+		const root = await this.workspaceRoot(cwd);
 		const prefix = this.gitPrefix(root);
 		let repositoryRoot: string;
 		try {
@@ -576,8 +576,8 @@ export class WorkbenchService {
 	}
 
 	/** Local branches plus the checked-out ref for the composer branch picker. */
-	async gitBranches(): Promise<WorkspaceBranches> {
-		const root = await this.workspaceRoot();
+	async gitBranches(cwd?: string): Promise<WorkspaceBranches> {
+		const root = await this.workspaceRoot(cwd);
 		const prefix = this.gitPrefix(root);
 		try {
 			await execFileAsync('git', [...prefix, 'rev-parse', '--show-toplevel'], { timeout: 8000, maxBuffer: 1024 * 1024, env: SAFE_GIT_ENV });
@@ -818,10 +818,10 @@ export class WorkbenchService {
 		}
 	}
 
-	async gitDiff(relativePath: string, source: 'staged' | 'unstaged' | 'all' = 'all'): Promise<string> {
+	async gitDiff(relativePath: string, source: 'staged' | 'unstaged' | 'all' = 'all', cwd?: string): Promise<string> {
 		if (!['staged', 'unstaged', 'all'].includes(source)) throw new Error('差异来源无效');
 		if (typeof relativePath !== 'string' || relativePath.includes('\0') || isAbsolute(relativePath)) throw new Error('文件路径无效');
-		const root = await this.workspaceRoot();
+		const root = await this.workspaceRoot(cwd);
 		const prefix = this.gitPrefix(root);
 		const candidate = resolve(root, relativePath);
 		if (!isBeneath(root, candidate)) throw new Error('文件不属于当前工作区');

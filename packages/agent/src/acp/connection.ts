@@ -43,6 +43,7 @@ export class AcpConnection {
 	private readonly incoming = new Map<number | string, AbortController>();
 	private nextId = 0;
 	private buffer = '';
+	private drainScheduled = false;
 	private stderrTail = '';
 	private closed = false;
 	private closing = false;
@@ -62,12 +63,14 @@ export class AcpConnection {
 		child.stdin!.on('error', () => { /* surfaced through exit */ });
 		const finish = (code: number | null, signal: string | null, spawnError?: Error) => {
 			if (this.closed) return;
+			if (this.drainScheduled && !this.closing) { setImmediate(() => finish(code, signal, spawnError)); return; }
 			this.closed = true;
+			this.buffer = '';
 			const stderr = this.stderrTail.trim();
 			const reason = spawnError
 				? `Agent 启动失败：${spawnError.message}`
 				: `Agent 进程已退出（${code ?? signal ?? '未知'}）${stderr ? `：${stderr.split('\n').slice(-3).join(' ')}` : ''}`;
-			for (const [, pending] of this.pending) pending.reject(new Error(reason));
+			for (const pending of this.pending.values()) { pending.cleanup(); pending.reject(new Error(reason)); }
 			this.pending.clear();
 			for (const controller of this.incoming.values()) controller.abort();
 			this.incoming.clear();
@@ -146,12 +149,18 @@ export class AcpConnection {
 	}
 
 	private onStdout(chunk: string): void {
+		if (this.closed || this.closing) return;
 		this.buffer += chunk;
 		if (this.buffer.length > MAX_LINE_BYTES) {
 			this.buffer = '';
 			void this.close();
 			return;
 		}
+		if (!this.drainScheduled) this.drainStdout();
+	}
+
+	private drainStdout(): void {
+		if (this.closed || this.closing) return;
 		let index: number;
 		while ((index = this.buffer.indexOf('\n')) >= 0) {
 			const line = this.buffer.slice(0, index).trim();
@@ -159,12 +168,21 @@ export class AcpConnection {
 			if (!line) continue;
 			let message: JsonRpcMessage;
 			try { message = JSON.parse(line) as JsonRpcMessage; } catch { continue; /* agents may log non-JSON lines */ }
-			this.dispatch(message);
+			if (!this.dispatch(message)) continue;
+			// Let the caller bind the new session or settle the prompt before reading
+			// later frames, even if they arrived in the same stdout chunk.
+			this.drainScheduled = true;
+			setImmediate(() => {
+				this.drainScheduled = false;
+				this.drainStdout();
+			});
+			return;
 		}
 	}
 
-	private dispatch(message: JsonRpcMessage): void {
-		if (!message || typeof message !== 'object') return;
+	/** Returns true when the caller must finish binding or settling a session before its next frame. */
+	private dispatch(message: JsonRpcMessage): boolean {
+		if (!message || typeof message !== 'object') return false;
 		const record = message as Record<string, unknown>;
 		const hasId = typeof record.id === 'number' || typeof record.id === 'string';
 		if (typeof record.method === 'string') {
@@ -172,10 +190,10 @@ export class AcpConnection {
 				if (record.method === '$/cancel_request') {
 					const requestId = (record.params as { requestId?: unknown } | null)?.requestId;
 					if (typeof requestId === 'string' || typeof requestId === 'number') this.incoming.get(requestId)?.abort();
-					return;
+					return false;
 				}
 				try { this.options.onNotification(record.method, record.params); } catch { /* listener errors stay local */ }
-				return;
+				return false;
 			}
 			const id = record.id as number | string;
 			const controller = new AbortController();
@@ -184,15 +202,16 @@ export class AcpConnection {
 				(result) => this.write({ jsonrpc: '2.0', id, result: result ?? null }),
 				(error: unknown) => this.write({ jsonrpc: '2.0', id, error: toRpcError(error) }),
 			).finally(() => { if (this.incoming.get(id) === controller) this.incoming.delete(id); });
-			return;
+			return false;
 		}
-		if (!hasId || typeof record.id !== 'number') return;
+		if (!hasId || typeof record.id !== 'number') return false;
 		const pending = this.pending.get(record.id);
-		if (!pending) return;
+		if (!pending) return false;
 		this.pending.delete(record.id);
 		pending.cleanup();
 		if (record.error) pending.reject(new AcpRequestError(record.error as JsonRpcError));
 		else pending.resolve(record.result);
+		return pending.method === 'session/prompt' || pending.method === 'session/new' || pending.method === 'session/load';
 	}
 }
 

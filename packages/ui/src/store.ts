@@ -63,6 +63,9 @@ export interface ProjectOffer {
 	error?: string;
 }
 
+/** Identity of the content on screen, independent of the selected or live session. */
+type TranscriptOwner = Pick<ChatState, 'cwd' | 'sessionPath' | 'sessionId'>;
+
 interface ChatState {
 	bridge: AgentBridge | null;
 	status: AgentStatus;
@@ -100,6 +103,7 @@ interface ChatState {
 	sessionPath: string | null;
 	/** The painted transcript is a keep-warm preview of this session (zcode warm store). */
 	conversationPreviewPath: string | null;
+	transcriptOwner: TranscriptOwner | null;
 	sessions: UiSessionSummary[];
 	messages: UiMessage[];
 	activities: UiToolActivity[];
@@ -393,6 +397,7 @@ const store = createStore<ChatState>((set, get) => ({
 	sessionId: null,
 	sessionPath: null,
 	conversationPreviewPath: null,
+	transcriptOwner: null,
 	sessions: [],
 	messages: [],
 	activities: [],
@@ -515,6 +520,7 @@ const store = createStore<ChatState>((set, get) => ({
 					cwd: snapshot.cwd,
 					sessionId: snapshot.sessionId,
 					sessionPath: snapshot.sessionPath,
+					transcriptOwner: { cwd: snapshot.cwd, sessionPath: snapshot.sessionPath, sessionId: snapshot.sessionId },
 					messages: snapshot.messages,
 					activities: snapshot.activities,
 					runs: snapshot.runs ?? [],
@@ -670,15 +676,11 @@ modelProviders: [...get().modelProviders],
 				const pending = currentPreparedInput();
 				if (pending?.dispatched && event.messages.some(message => message.role === 'user')) pending.echoed = true;
 				const messages = pending && !pending.echoed ? [...event.messages, pending.message] : event.messages;
-				// Warm short-circuit (zcode no-flash): a ready that lands on the exact session
-				// the painted preview already shows, with matching content, describes the same
-				// conversation the reader is looking at. Re-applying its messages would rebuild
-				// the timeline, re-measure rows and re-run reading restore — the visible flash
-				// on every seamless switch. Only runtime metadata is re-scoped; content refs
-				// stay untouched so the transcript does not re-render at all. Any drift fails
-				// readyMatchesPaintedPreview and the authoritative replacement below runs.
+				// A ready matching the painted preview can keep the timeline and mounted rows.
+				// Runtime metadata and authoritative file-change data still need applying.
 				if (!completedPreparation && !pending && previous.cwd === event.cwd
-					&& previous.conversationPreviewPath === event.sessionPath
+					&& event.sessionPath !== null && previous.conversationPreviewPath === event.sessionPath
+					&& previous.transcriptOwner?.cwd === event.cwd
 					&& readyMatchesPaintedPreview(previous, event)) {
 					historyLoadRequest += 1;
 					set({
@@ -697,10 +699,11 @@ modelProviders: [...get().modelProviders],
 						// The painted preview proved identical, so it is now authoritative: the
 						// transcript's session is again the identity sessionPath itself.
 						conversationPreviewPath: null,
+						transcriptOwner: { cwd: event.cwd, sessionPath: event.sessionPath, sessionId: event.sessionId },
 						queuedCount: 0,
 						queuedMessages: [],
-						fileChanges: event.fileChanges ?? [],
-						fileChangeTurns: event.fileChangeTurns ?? [],
+						fileChanges: event.fileChanges?.length ? event.fileChanges : previous.fileChanges,
+						fileChangeTurns: event.fileChangeTurns?.length ? event.fileChangeTurns : previous.fileChangeTurns.length ? [] : previous.fileChangeTurns,
 						fileChangeActiveRunId: event.fileChangeActiveRunId ?? null,
 						error: null,
 					});
@@ -738,6 +741,7 @@ modelProviders: [...get().modelProviders],
 					// Authoritative content replaced any painted preview; the transcript's
 					// session is again the identity sessionPath itself.
 					conversationPreviewPath: null,
+					transcriptOwner: { cwd: event.cwd, sessionPath: event.sessionPath, sessionId: event.sessionId },
 					messages,
 					activities: event.activities,
 					runs: event.runs ?? [],
@@ -886,6 +890,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				set({ fileChanges: event.items, fileChangeTurns: event.turns, fileChangeActiveRunId: event.activeRunId });
 				return;
 			case 'sessions-changed':
+				if (!get().workspaces.includes(event.cwd) && !get().conversationWorkspaces.includes(event.cwd)) void get().refreshWorkspaces();
 				void get().refreshWorkspaceSessions(event.cwd);
 				return;
 			case 'plugins-reloaded':
@@ -915,7 +920,8 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 					const sessions = cached ? mergeRuntimeStates(event.cwd, cached, sessionRuntimes) : undefined;
 					return { sessionRuntimes, ...(sessions ? { sessionsByWorkspace: { ...state.sessionsByWorkspace, [event.cwd]: sessions }, ...(state.cwd === event.cwd ? { sessions } : {}) } : {}) };
 				});
-				// A newly persisted background conversation may not have a row yet.
+				// A newly persisted background conversation may not have a row yet (including one started from mobile in a new folder).
+				if (!get().workspaces.includes(event.cwd) && !get().conversationWorkspaces.includes(event.cwd)) void get().refreshWorkspaces();
 				if (!get().sessionsByWorkspace[event.cwd]?.some((session) => session.path === event.path)) void get().refreshWorkspaceSessions(event.cwd);
 				return;
 			}
@@ -1380,14 +1386,20 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 		const bridge = get().bridge;
 		if (!bridge) return;
 		const cwd = get().cwd;
+		const request = beginSessionNavigation(cwd ? { cwd } : {});
 		try {
 			await bridge.handoffToAgent(agentId);
-			if (get().bridge === bridge) set({ defaultAgentId: agentId });
+			sessionOpenMetrics.rpc(request);
+			if (!currentSessionNavigation(bridge, request)) return;
+			set({ defaultAgentId: agentId });
+			void get().refreshWorkspaceSessions(cwd);
 		} catch (error) {
-			set({ settingsError: errorMessage(error) });
+			if (currentSessionNavigation(bridge, request)) {
+				sessionOpenMetrics.settled(request, true);
+				set({ settingsError: errorMessage(error) });
+			}
 			throw error;
-		}
-		void get().refreshWorkspaceSessions(cwd);
+		} finally { finishSessionNavigation(bridge, request); flushPendingBranchViewSync(bridge, request); }
 	},
 
 	async refreshProviderAuth() {
@@ -1938,6 +1950,7 @@ function prepareConversation(kind: SessionPreparation['kind'], options?: { cwd?:
 	});
 	sessionPreparation = preparing;
 	store.setState(state => ({ sessionPreparation: { requestId: request, draftScope }, cwd: options?.cwd ?? '', sessionId: null, sessionPath: null,
+		conversationPreviewPath: null, transcriptOwner: null,
 		...draftAgentUpdate,
 		status: 'idle', statusMessage: undefined, retryAttempt: undefined, retryMaxAttempts: undefined,
 		messages: [], activities: [], runs: [], fileChanges: [], fileChangeTurns: [], fileChangeActiveRunId: null, contextUsage: null,
@@ -2126,11 +2139,11 @@ async function applyDeferredSettings(preparing: SessionPreparation): Promise<str
 }
 
 function conversationView(state: ChatState): Partial<ChatState> {
-	const { cwd, sessionId, sessionPath, status, statusMessage, messages, activities, runs, fileChanges,
+	const { cwd, sessionId, sessionPath, conversationPreviewPath, transcriptOwner, status, statusMessage, messages, activities, runs, fileChanges,
 		fileChangeTurns, fileChangeActiveRunId,
 		contextUsage, queuedMessages, queuedCount, historyTotal, agent, model, modelName, modelProvider, thinkingLevel,
 		availableThinkingLevels, sessions, retryAttempt, retryMaxAttempts } = state;
-	return { cwd, sessionId, sessionPath, status, statusMessage, messages, activities, runs, fileChanges,
+	return { cwd, sessionId, sessionPath, conversationPreviewPath, transcriptOwner, status, statusMessage, messages, activities, runs, fileChanges,
 		fileChangeTurns, fileChangeActiveRunId,
 		contextUsage, queuedMessages, queuedCount, historyTotal, agent, model, modelName, modelProvider, thinkingLevel,
 		availableThinkingLevels, sessions, retryAttempt, retryMaxAttempts };
@@ -2502,6 +2515,7 @@ function rememberRecoverableNewDraft(preparing: SessionPreparation): void {
 /** Conversation snapshot kept when navigating away (zcode SessionDataLayer keep-warm). */
 interface SessionConversationPreview {
 	at: number;
+	cwd: string;
 	messages: UiMessage[];
 	activities: UiToolActivity[];
 	runs: UiConversationRun[];
@@ -2516,14 +2530,14 @@ const SESSION_PREVIEW_LIMIT = 8;
 
 /** Capture the conversation being left so a quick switch back paints instantly. */
 function stashSessionConversationPreview(): void {
-	const { conversationPreviewPath, sessionPath, messages, activities, runs, fileChanges, fileChangeTurns, fileChangeActiveRunId, historyTotal } = store.getState();
-	// During a keep-over switch the identity already points at the target while
-	// the painted transcript still belongs to the session being left; stash under
-	// the painted owner so a cached preview always matches the content it holds.
-	const owner = conversationPreviewPath ?? sessionPath;
-	if (!owner || messages.length + activities.length === 0) return;
-	sessionConversationPreviews.delete(owner);
-	sessionConversationPreviews.set(owner, { at: Date.now(), messages, activities, runs, fileChanges, fileChangeTurns, fileChangeActiveRunId, historyTotal });
+	const state = store.getState();
+	const { messages, activities, runs, fileChanges, fileChangeTurns, fileChangeActiveRunId, historyTotal } = state;
+	// A second click can land while the old transcript is still on screen. Cache
+	// it under its actual owner, never under the optimistically selected target.
+	const { cwd, sessionPath } = state.transcriptOwner ?? state;
+	if (!sessionPath || messages.length + activities.length === 0) return;
+	sessionConversationPreviews.delete(sessionPath);
+	sessionConversationPreviews.set(sessionPath, { at: Date.now(), cwd, messages, activities, runs, fileChanges, fileChangeTurns, fileChangeActiveRunId, historyTotal });
 	while (sessionConversationPreviews.size > SESSION_PREVIEW_LIMIT) {
 		const oldest = sessionConversationPreviews.keys().next();
 		if (oldest.done) break;
@@ -2531,39 +2545,15 @@ function stashSessionConversationPreview(): void {
 	}
 }
 
-/**
- * Paint a cached snapshot of the target conversation before the host RPC
- * resolves. The authoritative ready replaces it wholesale (never merges), so
- * staleness self-heals; the selection identity (cwd/sessionPath) was already
- * committed optimistically by beginOptimisticSessionSwitch, and ready
- * re-scopes the remaining runtime fields (sessionId, model, queue).
- */
-function applySessionConversationPreview(path: string): boolean {
-	if (store.getState().sessionPath === path) return false;
+/** The cached transcript is committed together with the selection, in one update. */
+function takeSessionConversationPreview(cwd: string, path: string): SessionConversationPreview | undefined {
+	// Deletion evicts by file path; a cache hit also has to match its workspace.
 	const preview = sessionConversationPreviews.get(path);
-	if (!preview) return false;
-	if (Date.now() - preview.at > SESSION_PREVIEW_TTL_MS) {
-		sessionConversationPreviews.delete(path);
-		return false;
-	}
+	if (preview?.cwd !== cwd) return undefined;
 	sessionConversationPreviews.delete(path);
+	if (Date.now() - preview.at > SESSION_PREVIEW_TTL_MS) return undefined;
 	sessionConversationPreviews.set(path, preview);
-	store.setState((state) => ({
-		messages: preview.messages,
-		activities: preview.activities,
-		runs: preview.runs,
-		fileChanges: preview.fileChanges,
-		fileChangeTurns: preview.fileChangeTurns,
-		fileChangeActiveRunId: preview.fileChangeActiveRunId,
-		historyTotal: preview.historyTotal,
-		timelineRevision: state.timelineRevision + 1,
-		// The painted transcript belongs to the previewed session even though the
-		// identity fields stay on the source session; the renderer keys reading-
-		// position restore off this so a warm switch-back lands directly on the
-		// remembered position instead of bottom-then-jump (zcode warm restore).
-		conversationPreviewPath: path,
-	}));
-	return true;
+	return preview;
 }
 
 
@@ -2619,6 +2609,7 @@ function restoreSettledConversation(set: (partial: Partial<ChatState>) => void):
 		sessionId: settled?.sessionId ?? null,
 		sessionPath: settled?.sessionPath ?? null,
 		conversationPreviewPath: null,
+		transcriptOwner: settled ? { cwd: settled.cwd, sessionPath: settled.sessionPath, sessionId: settled.sessionId } : null,
 		messages: settled?.messages ?? [],
 		activities: settled?.activities ?? [],
 		runs: settled?.runs ?? [],
@@ -2651,12 +2642,11 @@ function beginOptimisticSessionSwitch(set: (partial: Partial<ChatState>) => void
 	// the pending host still runs it (a queued /new may supersede the switch), and
 	// selection identity is only cwd + sessionPath.
 	const nextSessionId = target.sessionId ?? state.sessionId;
-	const painted = target.sessionPath !== null && applySessionConversationPreview(target.sessionPath);
-	if (nextCwd === state.cwd && target.sessionPath === state.sessionPath && nextSessionId === state.sessionId && !painted) return;
-	// Selection identity is cwd + sessionPath: only a real target change retires the
-	// fleet card. Re-selecting the loaded conversation (a warm repaint of the same
-	// file) keeps its live fleet — the host never rebinds, so nothing would re-emit it.
+	// Re-selecting the loaded conversation keeps its transcript and live fleet.
 	const identityChanged = nextCwd !== state.cwd || target.sessionPath !== state.sessionPath;
+	if (!identityChanged && nextSessionId === state.sessionId) return;
+	const preview = identityChanged && target.sessionPath !== null ? takeSessionConversationPreview(nextCwd, target.sessionPath) : undefined;
+	const retainedOwner = state.transcriptOwner ?? { cwd: state.cwd, sessionPath: state.sessionPath, sessionId: state.sessionId };
 	set({
 		cwd: nextCwd,
 		sessionId: nextSessionId,
@@ -2668,13 +2658,22 @@ function beginOptimisticSessionSwitch(set: (partial: Partial<ChatState>) => void
 		// anchors on the conversation being left too: closing it here keeps a keep-over
 		// view from submitting an ask into a session it no longer shows.
 		...(identityChanged ? { subagentFleet: null, subagentInspect: null, backgroundTasks: [], sideQuestionTarget: null } : {}),
-		...(painted ? {} : {
-			// Cold switch: keep the conversation being left on screen so the wait
-			// never blanks the view. The painted transcript still belongs to the
-			// session being left, so the renderer attributes reading memory,
-			// disclosure state and layout scope to that owner — not to the
-			// optimistically selected target — until the paired ready replaces it.
-			conversationPreviewPath: state.conversationPreviewPath ?? state.sessionPath,
+		...(preview ? {
+			messages: preview.messages,
+			activities: preview.activities,
+			runs: preview.runs,
+			fileChanges: preview.fileChanges,
+			fileChangeTurns: preview.fileChangeTurns,
+			fileChangeActiveRunId: preview.fileChangeActiveRunId,
+			historyTotal: preview.historyTotal,
+			timelineRevision: state.timelineRevision + 1,
+			conversationPreviewPath: target.sessionPath,
+			transcriptOwner: { cwd: nextCwd, sessionPath: target.sessionPath, sessionId: null },
+		} : {
+			// Cold switch: keep the old transcript (including its workspace) even
+			// though the sidebar and the pending runtime already name the target.
+			conversationPreviewPath: retainedOwner.sessionPath,
+			transcriptOwner: retainedOwner,
 			queuedCount: 0, queuedMessages: [],
 			loadingOlder: false,
 		}),
@@ -2682,7 +2681,7 @@ function beginOptimisticSessionSwitch(set: (partial: Partial<ChatState>) => void
 	// Cold path with nothing painted from the warm cache: read the target session
 	// straight from disk while the real load runs (peek), so its content shows long
 	// before the host finishes loading. The paired ready verifies it by fingerprint.
-	if (!painted && target.sessionPath !== null && state.bridge) paintSessionPeek(state.bridge, store.getState().navigationRequestId, { cwd: nextCwd, sessionPath: target.sessionPath });
+	if (!preview && target.sessionPath !== null && state.bridge) paintSessionPeek(state.bridge, store.getState().navigationRequestId, { cwd: nextCwd, sessionPath: target.sessionPath });
 }
 
 /**
@@ -2704,7 +2703,7 @@ function paintSessionPeek(bridge: AgentBridge, request: number, target: { cwd: s
 		if (invalidator !== peekInvalidator) return;
 		if (!currentSessionNavigation(bridge, request) || !state.navigationPending) return;
 		if (state.cwd !== target.cwd || state.sessionPath !== target.sessionPath) return;
-		if (state.conversationPreviewPath === target.sessionPath) return;
+		if (state.conversationPreviewPath === target.sessionPath && state.transcriptOwner?.cwd === target.cwd) return;
 		store.setState((previous) => ({
 			messages: payload.messages,
 			activities: payload.activities,
@@ -2718,6 +2717,7 @@ function paintSessionPeek(bridge: AgentBridge, request: number, target: { cwd: s
 			// The painted content now belongs to the selected session itself: the keep-over
 			// dim lifts and reading-position restore follows the target's remembered spot.
 			conversationPreviewPath: target.sessionPath,
+			transcriptOwner: { cwd: target.cwd, sessionPath: target.sessionPath, sessionId: null },
 		}));
 	}).catch(() => {
 		// Keep-over stays as-is; the authoritative ready replaces whatever is painted.

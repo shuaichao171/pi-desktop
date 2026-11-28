@@ -62,6 +62,7 @@ export interface AssemblerOutput {
 
 const EMPTY_USAGE: PiUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const MAX_TOOL_TEXT = 48_000;
+const MAX_ENDED_TOOLS = 500;
 
 /** Pi tool names keep the desktop's icons, titles and file-change tracking. */
 export function piToolName(kind: AcpToolKind | undefined): string {
@@ -78,7 +79,7 @@ export function piToolName(kind: AcpToolKind | undefined): string {
 	}
 }
 
-function contentText(block: AcpContentBlock | undefined): string {
+export function contentText(block: AcpContentBlock | undefined): string {
 	if (!block || typeof block !== 'object') return '';
 	if (block.type === 'text' && typeof (block as { text?: unknown }).text === 'string') return (block as { text: string }).text;
 	if (block.type === 'resource_link') return `[${String((block as { name?: unknown }).name ?? '')}](${String((block as { uri?: unknown }).uri ?? '')})`;
@@ -142,6 +143,13 @@ export class AcpTurnAssembler {
 	model: string;
 	private assistant: PiAssistantMessage | null = null;
 	private readonly tools = new Map<string, OpenTool>();
+	/**
+	 * Tool calls that ended (completed, failed, or closed with their turn) since the
+	 * last prompt. A later update for one, such as Claude Code's result for a call
+	 * that a stop already closed, is not a new call. Cleared by the next prompt, so
+	 * an agent that reuses call ids across turns still gets its updates through.
+	 */
+	private readonly ended = new Set<string>();
 
 	constructor(options: { cwd: string; provider: string; model: string }) {
 		this.cwd = options.cwd;
@@ -150,9 +158,12 @@ export class AcpTurnAssembler {
 	}
 
 	get hasOpenTools(): boolean { return this.tools.size > 0; }
+	isOpenTool(id: string): boolean { return this.tools.has(id); }
+	isEndedTool(id: string): boolean { return this.ended.has(id); }
 	toolForPermission(call: AcpToolCall): AcpToolCall { return { ...this.tools.get(call.toolCallId)?.call, ...call }; }
 
 	userMessage(text: string, images: PiImageContent[] = []): AssemblerOutput {
+		this.ended.clear();
 		const message: PiUserMessage = {
 			role: 'user',
 			content: images.length ? [{ type: 'text', text }, ...images] : text,
@@ -263,6 +274,8 @@ export class AcpTurnAssembler {
 	private startTool(out: AssemblerOutput, call: AcpToolCall): void {
 		if (typeof call.toolCallId !== 'string' || !call.toolCallId) return;
 		if (this.tools.has(call.toolCallId)) { this.updateTool(out, call); return; }
+		// An announced call with an id seen before is a new call.
+		this.ended.delete(call.toolCallId);
 		const name = piToolName(call.kind);
 		const args = this.toolArgs(call);
 		// Same shape as a Pi turn: the reply that requests a tool ends with the call,
@@ -279,6 +292,8 @@ export class AcpTurnAssembler {
 		if (typeof call.toolCallId !== 'string' || !call.toolCallId) return;
 		let tool = this.tools.get(call.toolCallId);
 		if (!tool) {
+			// A late update for a call that already ended changes nothing.
+			if (this.ended.has(call.toolCallId)) return;
 			// Some agents send an update for a call they never announced.
 			this.startTool(out, { ...call, status: 'in_progress' });
 			tool = this.tools.get(call.toolCallId);
@@ -295,6 +310,8 @@ export class AcpTurnAssembler {
 	}
 
 	private endTool(out: AssemblerOutput, id: string, tool: OpenTool, text: string, isError: boolean): void {
+		this.ended.add(id);
+		if (this.ended.size > MAX_ENDED_TOOLS) this.ended.delete(this.ended.values().next().value!);
 		const result = { content: [{ type: 'text' as const, text }] };
 		out.events.push({ type: 'tool_execution_end', toolCallId: id, toolName: tool.name, result, isError });
 		out.persist.push({ role: 'toolResult', toolCallId: id, toolName: tool.name, content: result.content, isError, timestamp: Date.now() });

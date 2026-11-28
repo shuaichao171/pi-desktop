@@ -343,3 +343,34 @@ test('a failed disposal RPC retains its original error once the worker really ex
   await assert.rejects(client.dispose(), (error) => error.message === 'Could not save state' && error.workerStillRunning !== true);
   assert.equal(host.kills, 1);
 });
+
+test('remote events and remote snapshots maintain an independent monotonic sequence across host crashes', async () => {
+  const firstHost = createHost();
+  const client = new AgentHostClient({
+    requestProjectTrust: async () => ({ trusted: false, remember: false }),
+    requestExtensionDialog: async () => null,
+  });
+  const desktopSeqs = [];
+  const remoteSeqs = [];
+  client.onEvent((envelope) => desktopSeqs.push(envelope.sequence));
+  client.onRemoteEvent((envelope) => remoteSeqs.push(envelope.sequence));
+
+  const { result: firstRemote } = await startCall(client, firstHost, 'getRemoteSnapshot');
+  firstHost.emit('message', { kind: 'remote-event', envelope: { sequence: 1, event: { type: 'ready', cwd: '/remote-a', sessionId: 'r1', sessionPath: '/remote-a/s1.jsonl', messages: [], activities: [], fileChanges: [] } } });
+  firstHost.emit('message', { kind: 'reply', id: firstHost.messages.at(-1).id, value: { sequence: 1, cwd: '/remote-a' } });
+  assert.equal((await firstRemote).sequence, 1);
+  assert.equal(client.remoteCwd, '/remote-a');
+  assert.equal(desktopSeqs.length, 0, 'remote events never leak to desktop listeners');
+
+  firstHost.emit('exit', 1);
+  assert.deepEqual(remoteSeqs, [1, 2, 3]);
+
+  const secondHost = createHost();
+  const { result: secondRemote } = await startCall(client, secondHost, 'getRemoteSnapshot');
+  secondHost.emit('message', { kind: 'reply', id: secondHost.messages.at(-1).id, value: { sequence: 0, cwd: '/remote-b' } });
+  assert.equal((await secondRemote).sequence, 3);
+  assert.equal(client.remoteCwd, '/remote-b');
+  secondHost.emit('message', { kind: 'remote-event', envelope: { sequence: 1, event: { type: 'status', status: 'idle' } } });
+  assert.deepEqual(remoteSeqs, [1, 2, 3, 4]);
+  await client.dispose();
+});

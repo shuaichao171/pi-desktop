@@ -107,7 +107,7 @@ export function ChatComposer({ editable, connected, placeholder, onSend, process
   const handleSend = async () => {
     if (!canOperate || operationRef.current || !hasContent) return;
     const text = draft.trim();
-    if (attachments.length && !promptFitsRemote(text, attachments)) {
+    if (!promptFitsRemote(text, attachments)) {
       setError(t('chat.attachmentTotal'));
       return;
     }

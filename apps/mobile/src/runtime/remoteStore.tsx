@@ -12,12 +12,14 @@ import type {
   UiModelSummary,
   UiPdfInputRequest,
   UiPdfInputResult,
+  UiNewSessionReceipt,
   UiSessionSummary,
   UiThinkingLevel,
   WorkspaceBranches,
   WorkspaceEntry,
   WorkspaceGitStatus,
 } from '@pidesktop/shared';
+import { PI_AGENT_ID } from '@pidesktop/shared';
 import { httpToWsUrl } from '@pidesktop/shared/remoteAccess';
 import {
   RemoteConnectionClient,
@@ -34,6 +36,22 @@ import {
   type WebSocketLike,
 } from '@pidesktop/shared/remoteClient';
 import { loadSavedEnvironments, removeSavedEnvironment, saveEnvironment } from './storage';
+import { t } from '../i18n';
+
+export interface NewConversationSettings {
+  readonly agentId?: string;
+  readonly model?: { provider: string; id: string };
+  readonly thinkingLevel?: UiThinkingLevel;
+  readonly agentOptions?: Readonly<Record<string, string>>;
+}
+
+interface FirstPrompt {
+  readonly text: string;
+  readonly attachments?: UiAttachment[];
+  readonly cwd?: string;
+  readonly receipt?: UiNewSessionReceipt;
+  readonly settings: NewConversationSettings;
+}
 
 interface RemoteContextValue {
   readonly hydrated: boolean;
@@ -61,31 +79,30 @@ interface RemoteContextValue {
   readonly switchWorkspace: (cwd: string, fresh?: boolean) => Promise<void>;
   readonly switchSession: (path: string) => Promise<void>;
   readonly selectSession: (cwd: string, path: string) => Promise<void>;
-  readonly createNewSession: (cwd?: string) => Promise<void>;
+  readonly sendFirstPrompt: (input: FirstPrompt, rememberSession: (receipt: UiNewSessionReceipt) => void) => Promise<void>;
   readonly sendPrompt: (text: string, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[], sessionId?: string) => Promise<void>;
   readonly processPdfInput: (request: UiPdfInputRequest) => Promise<UiPdfInputResult>;
-  readonly abortTurn: () => Promise<void>;
-  readonly interruptShellTools: (toolCallId?: string) => Promise<void>;
-  readonly stopBackgroundTask: (taskId: string) => Promise<void>;
-  readonly updateQueuedMessage: (id: string, action: 'edit' | 'remove' | 'steer', text?: string) => Promise<void>;
+  readonly abortTurn: (sessionId: string) => Promise<void>;
+  readonly interruptShellTools: (sessionId: string, toolCallId?: string) => Promise<void>;
+  readonly stopBackgroundTask: (sessionId: string, taskId: string) => Promise<void>;
+  readonly updateQueuedMessage: (sessionId: string, id: string, action: 'edit' | 'remove' | 'steer', text?: string) => Promise<void>;
   readonly respondDialog: (id: string, value: UiExtensionDialogResponse) => Promise<void>;
-  readonly setModel: (provider: string, id: string) => Promise<void>;
-  readonly setThinkingLevel: (level: UiThinkingLevel) => Promise<void>;
-  readonly setSessionAgent: (agentId: string) => Promise<void>;
-  readonly setAgentOption: (optionId: string, value: string) => Promise<void>;
-  readonly listFiles: (relativePath?: string) => Promise<WorkspaceEntry[]>;
-  readonly readFile: (relativePath: string) => Promise<string>;
-  readonly getGitStatus: () => Promise<WorkspaceGitStatus>;
-  readonly getGitDiff: (relativePath: string, source?: 'staged' | 'unstaged' | 'all') => Promise<string>;
+  readonly setModel: (sessionId: string, provider: string, id: string) => Promise<void>;
+  readonly setThinkingLevel: (sessionId: string, level: UiThinkingLevel) => Promise<void>;
+  readonly setSessionAgent: (sessionId: string, agentId: string) => Promise<void>;
+  readonly setAgentOption: (sessionId: string, optionId: string, value: string) => Promise<void>;
+  readonly listFiles: (cwd: string, relativePath?: string) => Promise<WorkspaceEntry[]>;
+  readonly readFile: (cwd: string, relativePath: string) => Promise<string>;
+  readonly getGitStatus: (cwd: string) => Promise<WorkspaceGitStatus>;
+  readonly getGitDiff: (cwd: string, relativePath: string, source?: 'staged' | 'unstaged' | 'all') => Promise<string>;
   readonly getBranches: () => Promise<WorkspaceBranches>;
-  readonly getFileChangeDiffs: (scope: UiFileDiffScope) => Promise<UiFileDiff[]>;
+  readonly getFileChangeDiffs: (sessionId: string, scope: UiFileDiffScope) => Promise<UiFileDiff[]>;
 }
 
 const RemoteContext = createContext<RemoteContextValue | null>(null);
 
 const MAX_CONCURRENT_SESSION_LOADS = 6;
 const SESSION_FLUSH_DELAY_MS = 50;
-const RUNTIME_SETTLE_REFRESH_DELAY_MS = 300;
 
 function upsertSessionsByCwd(
   prev: Record<string, UiSessionSummary[]>,
@@ -176,7 +193,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   const clientRef = useRef<RemoteConnectionClient | null>(null);
   const workspaceKeysRef = useRef(new Set<string>());
   const sessionLoadsRef = useRef(new Set<string>());
-  const runtimeRefreshTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const sessionRequestsRef = useRef(new Map<string, number>());
   const connectionGenRef = useRef(0);
   const navRefreshGenRef = useRef(0);
   const busyCountRef = useRef(0);
@@ -189,12 +206,26 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   activeEnvIdRef.current = activeEnvId;
   snapshotRef.current = snapshot;
 
-  const clearRuntimeRefreshTimers = useCallback(() => {
-    for (const timer of runtimeRefreshTimersRef.current.values()) {
-      clearTimeout(timer);
-    }
-    runtimeRefreshTimersRef.current.clear();
+  // An event-driven refresh can overtake the bulk load. Only the latest
+  // request for each workspace may update that workspace's cache.
+  const fetchWorkspaceSessions = useCallback(async (client: RemoteConnectionClient, cwd: string) => {
+    const key = remoteWorkspaceKey(cwd);
+    const version = (sessionRequestsRef.current.get(key) ?? 0) + 1;
+    sessionRequestsRef.current.set(key, version);
+    const list = await client.call('agent.listSessions', { cwd });
+    return { cwd, key, version, list };
   }, []);
+
+  const refreshWorkspaceSessions = useCallback(async (cwd: string) => {
+    const client = clientRef.current;
+    if (!client || !cwd) return;
+    const gen = connectionGenRef.current;
+    try {
+      const update = await fetchWorkspaceSessions(client, cwd);
+      if (gen !== connectionGenRef.current || sessionRequestsRef.current.get(update.key) !== update.version) return;
+      setSessionsByCwd((prev) => upsertSessionsByCwd(prev, [[cwd, update.list]]));
+    } catch { /* Keep the previous list; reconnect or manual refresh retries it. */ }
+  }, [fetchWorkspaceSessions]);
 
   const setSnapshotSynced = useCallback(
     (updater: AgentSnapshot | null | ((prev: AgentSnapshot | null) => AgentSnapshot | null)) => {
@@ -207,7 +238,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
-  // The Sessions screen loads the folders behind the tab it shows; no folder is preloaded here.
+  // The Sessions screen progressively loads the other workspaces after navigation data arrives.
   const refreshNavigationData = useCallback(async () => {
     const client = clientRef.current;
     if (!client || client.getState().phase !== 'connected') return;
@@ -239,62 +270,19 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     clientRef.current = new RemoteConnectionClient(nativeTransport, {
       onStateChange: (next) => setConnection(next),
       onHello: (hello) => {
-        const connGen = connectionGenRef.current;
         setSnapshotSynced(hello.snapshot);
         setPendingDialogs([...hello.pendingDialogs]);
         void refreshNavigationData();
-        if (hello.snapshot.cwd) {
-          const cwd = hello.snapshot.cwd;
-          void clientRef.current
-            ?.call('agent.listSessions', { cwd })
-            .then((list) => {
-              if (connGen !== connectionGenRef.current) return;
-              setSessionsByCwd((prev) => upsertSessionsByCwd(prev, [[cwd, list]]));
-            })
-            .catch(() => {});
-        }
+        void refreshWorkspaceSessions(hello.snapshot.cwd);
       },
       onEvent: (event) => {
         if (event.channel === 'agent-event') {
           setSnapshotSynced((prev) => applyRemoteAgentEvent(prev, event.payload));
           const agentEvent = event.payload.event;
-          if (agentEvent.type === 'ready' && agentEvent.cwd && agentEvent.sessionPath) {
-            setSessionsByCwd((prev) => clearSessionUnreadInCache(prev, agentEvent.cwd, agentEvent.sessionPath!));
-          } else if (agentEvent.type === 'sessions-changed') {
-            const connGen = connectionGenRef.current;
-            const changedCwd = agentEvent.cwd;
-            // A conversation started without a project lives in a folder this phone has not listed yet.
-            if (!workspaceKeysRef.current.has(remoteWorkspaceKey(changedCwd))) void refreshNavigationData();
-            void clientRef.current
-              ?.call('agent.listSessions', { cwd: changedCwd })
-              .then((list) => {
-                if (connGen !== connectionGenRef.current) return;
-                setSessionsByCwd((prev) => upsertSessionsByCwd(prev, [[changedCwd, list]]));
-              })
-              .catch(() => {});
-          } else if (
-            agentEvent.type === 'session-runtime' &&
-            (agentEvent.runtime.phase === 'idle' || agentEvent.runtime.phase === 'failed')
-          ) {
-            // Settling a background turn writes unread metadata on desktop without emitting sessions-changed.
-            const connGen = connectionGenRef.current;
-            const targetCwd = agentEvent.cwd;
-            const cwdKey = remoteWorkspaceKey(targetCwd);
-            if (!workspaceKeysRef.current.has(cwdKey)) void refreshNavigationData();
-            const existingTimer = runtimeRefreshTimersRef.current.get(cwdKey);
-            if (existingTimer) clearTimeout(existingTimer);
-            const timer = setTimeout(() => {
-              runtimeRefreshTimersRef.current.delete(cwdKey);
-              if (connGen !== connectionGenRef.current) return;
-              void clientRef.current
-                ?.call('agent.listSessions', { cwd: targetCwd })
-                .then((list) => {
-                  if (connGen !== connectionGenRef.current) return;
-                  setSessionsByCwd((prev) => upsertSessionsByCwd(prev, [[targetCwd, list]]));
-                })
-                .catch(() => {});
-            }, RUNTIME_SETTLE_REFRESH_DELAY_MS);
-            runtimeRefreshTimersRef.current.set(cwdKey, timer);
+          if (agentEvent.type === 'sessions-changed') {
+            // The host queues unread metadata before this event. No timing guess is needed.
+            if (!workspaceKeysRef.current.has(remoteWorkspaceKey(agentEvent.cwd))) void refreshNavigationData();
+            void refreshWorkspaceSessions(agentEvent.cwd);
           }
           return;
         }
@@ -328,7 +316,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     (env: SavedRemoteEnvironment) => {
       connectionGenRef.current += 1;
       navRefreshGenRef.current += 1;
-      clearRuntimeRefreshTimers();
+      sessionRequestsRef.current.clear();
       activeEnvIdRef.current = env.environmentId;
       setActiveEnvId(env.environmentId);
       setSnapshotSynced(null);
@@ -342,13 +330,13 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       setAgents([]);
       clientRef.current?.connect(env);
     },
-    [clearRuntimeRefreshTimers, setSnapshotSynced],
+    [setSnapshotSynced],
   );
 
   const disconnectHost = useCallback(() => {
     connectionGenRef.current += 1;
     navRefreshGenRef.current += 1;
-    clearRuntimeRefreshTimers();
+    sessionRequestsRef.current.clear();
     clientRef.current?.disconnect();
     setSnapshotSynced(null);
     setPendingDialogs([]);
@@ -359,7 +347,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     setSessionsByCwd({});
     setModels([]);
     setAgents([]);
-  }, [clearRuntimeRefreshTimers, setSnapshotSynced]);
+  }, [setSnapshotSynced]);
 
   useEffect(() => {
     let active = true;
@@ -381,10 +369,10 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       active = false;
       connectionGenRef.current += 1;
       navRefreshGenRef.current += 1;
-      clearRuntimeRefreshTimers();
+      sessionRequestsRef.current.clear();
       clientRef.current?.disconnect();
     };
-  }, [clearRuntimeRefreshTimers, connectHost]);
+  }, [connectHost]);
 
   // Re-probe routes when returning to foreground or switching Wi-Fi / Cellular (LAN promotion)
   useEffect(() => {
@@ -512,7 +500,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     if (targets.length === 0) return;
     for (const target of targets) sessionLoadsRef.current.add(target.key);
 
-    const pendingUpdates: Array<readonly [string, UiSessionSummary[]]> = [];
+    const pendingUpdates: Array<Awaited<ReturnType<typeof fetchWorkspaceSessions>>> = [];
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
     const flushUpdates = () => {
       if (flushTimer) {
@@ -523,8 +511,8 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         pendingUpdates.length = 0;
         return;
       }
-      const batch = pendingUpdates.splice(0, pendingUpdates.length);
-      setSessionsByCwd((prev) => upsertSessionsByCwd(prev, batch));
+      const batch = pendingUpdates.splice(0).filter(({ key, version }) => sessionRequestsRef.current.get(key) === version);
+      setSessionsByCwd((prev) => upsertSessionsByCwd(prev, batch.map(({ cwd, list }) => [cwd, list])));
     };
     const scheduleFlush = () => {
       if (flushTimer) return;
@@ -539,9 +527,9 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
           const item = targets[cursor++];
           if (!item) break;
           try {
-            const list = await client.call('agent.listSessions', { cwd: item.cwd });
+            const update = await fetchWorkspaceSessions(client, item.cwd);
             if (connGen !== connectionGenRef.current) return;
-            pendingUpdates.push([item.cwd, list]);
+            pendingUpdates.push(update);
             scheduleFlush();
           } catch {
             // Keep folder unset or stale until the next manual refresh retries it.
@@ -556,7 +544,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         for (const target of targets) sessionLoadsRef.current.delete(target.key);
       }
     }
-  }, []);
+  }, [fetchWorkspaceSessions]);
 
   const requireClient = useCallback((): RemoteConnectionClient => {
     const client = clientRef.current;
@@ -592,21 +580,70 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       if (!cwd || !path) return;
       const gen = connectionGenRef.current;
       await runAction(async (client) => {
-        const currentCwd = snapshotRef.current?.cwd ?? '';
-        if (remoteWorkspaceKey(currentCwd) !== remoteWorkspaceKey(cwd)) {
+        try {
+          // Single-RPC cross-project jump into the desktop's dedicated remote slot (avoids loading an unwanted session in `cwd`).
+          await client.call('agent.switchSession', { path, cwd });
+        } catch (error) {
+          if (gen !== connectionGenRef.current) throw new Error(t('chat.sessionChanged'));
+          const message = error instanceof Error ? error.message : String(error);
+          const currentCwd = snapshotRef.current?.cwd ?? '';
+          if (remoteWorkspaceKey(currentCwd) === remoteWorkspaceKey(cwd) || !message.includes('不属于当前工作区')) {
+            throw error;
+          }
+          // Backwards compatibility with older desktop builds that require switchWorkspace before switchSession.
           await client.call('agent.switchWorkspace', { cwd });
-          if (gen !== connectionGenRef.current) return;
+          if (gen !== connectionGenRef.current) throw new Error(t('chat.sessionChanged'));
+          await client.call('agent.switchSession', { path });
         }
-        await client.call('agent.switchSession', { path });
-        if (gen !== connectionGenRef.current) return;
+        if (gen !== connectionGenRef.current) throw new Error(t('chat.sessionChanged'));
         setSessionsByCwd((prev) => clearSessionUnreadInCache(prev, cwd, path));
+        void refreshWorkspaceSessions(cwd);
       });
     },
-    [runAction],
+    [refreshWorkspaceSessions, runAction],
   );
 
-  const createNewSession = useCallback(
-    (cwd?: string) => runAction((c) => c.call('agent.newSession', cwd ? { cwd } : undefined).then(() => undefined)),
+  const sendFirstPrompt = useCallback(
+    (input: FirstPrompt, rememberSession: (receipt: UiNewSessionReceipt) => void) => runAction(async (client) => {
+      const gen = connectionGenRef.current;
+      const { cwd, text, attachments, settings } = input;
+      const checkHost = () => {
+        if (gen !== connectionGenRef.current) throw new Error(t('chat.sessionChanged'));
+      };
+      const receipt = input.receipt ?? (await client.call('agent.newSession', cwd ? { cwd } : undefined));
+      checkHost();
+      const sessionId = receipt?.sessionId;
+      if (!receipt || !sessionId) throw new Error(t('chat.newSessionUnavailable'));
+      rememberSession(receipt);
+      let current = await client.call('agent.getSnapshot');
+      checkHost();
+      if (current.sessionId !== sessionId && input.receipt && receipt.sessionPath) {
+        // A failed first send may be retried after another client has changed focus.
+        await client.call('agent.switchSession', { cwd: receipt.cwd, path: receipt.sessionPath });
+        checkHost();
+        current = await client.call('agent.getSnapshot');
+        checkHost();
+      }
+      if (current.sessionId !== sessionId) throw new Error(t('chat.sessionChanged'));
+      if (settings.agentId && (current.agent?.id ?? PI_AGENT_ID) !== settings.agentId) {
+        await client.call('agent.setSessionAgent', { agentId: settings.agentId, sessionId });
+        checkHost();
+      }
+      if (settings.model) {
+        await client.call('agent.setModel', { ...settings.model, sessionId });
+        checkHost();
+      }
+      if (settings.thinkingLevel) {
+        await client.call('agent.setThinkingLevel', { level: settings.thinkingLevel, sessionId });
+        checkHost();
+      }
+      for (const [optionId, value] of Object.entries(settings.agentOptions ?? {})) {
+        await client.call('agent.setAgentOption', { optionId, value, sessionId });
+        checkHost();
+      }
+      await client.call('agent.prompt', { text, attachments, sessionId });
+      checkHost();
+    }),
     [runAction],
   );
 
@@ -622,26 +659,26 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   );
 
   const abortTurn = useCallback(
-    () => runAction((c) => c.call('agent.abort').then(() => undefined)),
+    (sessionId: string) => runAction((c) => c.call('agent.abort', { sessionId }).then(() => undefined)),
     [runAction],
   );
 
   const interruptShellTools = useCallback(
-    (toolCallId?: string) =>
+    (sessionId: string, toolCallId?: string) =>
       runAction((c) =>
-        c.call('agent.interruptShellTools', toolCallId ? { toolCallId } : undefined).then(() => undefined),
+        c.call('agent.interruptShellTools', { sessionId, toolCallId }).then(() => undefined),
       ),
     [runAction],
   );
 
   const stopBackgroundTask = useCallback(
-    (taskId: string) => runAction((c) => c.call('agent.stopBackgroundTask', { taskId }).then(() => undefined)),
+    (sessionId: string, taskId: string) => runAction((c) => c.call('agent.stopBackgroundTask', { taskId, sessionId }).then(() => undefined)),
     [runAction],
   );
 
   const updateQueuedMessage = useCallback(
-    (id: string, action: 'edit' | 'remove' | 'steer', text?: string) =>
-      runAction((c) => c.call('agent.updateQueuedMessage', { id, action, text }).then(() => undefined)),
+    (sessionId: string, id: string, action: 'edit' | 'remove' | 'steer', text?: string) =>
+      runAction((c) => c.call('agent.updateQueuedMessage', { id, action, text, sessionId }).then(() => undefined)),
     [runAction],
   );
 
@@ -652,48 +689,48 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   );
 
   const setModel = useCallback(
-    (provider: string, id: string) => runAction((c) => c.call('agent.setModel', { provider, id }).then(() => undefined)),
+    (sessionId: string, provider: string, id: string) => runAction((c) => c.call('agent.setModel', { provider, id, sessionId }).then(() => undefined)),
     [runAction],
   );
 
   const setThinkingLevel = useCallback(
-    (level: UiThinkingLevel) => runAction((c) => c.call('agent.setThinkingLevel', { level }).then(() => undefined)),
+    (sessionId: string, level: UiThinkingLevel) => runAction((c) => c.call('agent.setThinkingLevel', { level, sessionId }).then(() => undefined)),
     [runAction],
   );
 
   const setSessionAgent = useCallback(
-    (agentId: string) => runAction((c) => c.call('agent.setSessionAgent', { agentId }).then(() => undefined)),
+    (sessionId: string, agentId: string) => runAction((c) => c.call('agent.setSessionAgent', { agentId, sessionId }).then(() => undefined)),
     [runAction],
   );
 
   const setAgentOption = useCallback(
-    (optionId: string, value: string) =>
-      runAction((c) => c.call('agent.setAgentOption', { optionId, value }).then(() => undefined)),
+    (sessionId: string, optionId: string, value: string) =>
+      runAction((c) => c.call('agent.setAgentOption', { optionId, value, sessionId }).then(() => undefined)),
     [runAction],
   );
 
   const listFiles = useCallback(
-    (relativePath?: string) => requireClient().call('workspace.listEntries', relativePath ? { relativePath } : undefined),
+    (cwd: string, relativePath?: string) => requireClient().call('workspace.listEntries', { cwd, relativePath }),
     [requireClient],
   );
 
   const readFile = useCallback(
-    (relativePath: string) => requireClient().call('workspace.readFile', { relativePath }).then((r) => r.content),
+    (cwd: string, relativePath: string) => requireClient().call('workspace.readFile', { cwd, relativePath }).then((r) => r.content),
     [requireClient],
   );
 
-  const getGitStatus = useCallback(() => requireClient().call('workspace.gitStatus'), [requireClient]);
+  const getGitStatus = useCallback((cwd: string) => requireClient().call('workspace.gitStatus', { cwd }), [requireClient]);
 
   const getGitDiff = useCallback(
-    (relativePath: string, source?: 'staged' | 'unstaged' | 'all') =>
-      requireClient().call('workspace.gitDiff', { relativePath, source }).then((r) => r.diff),
+    (cwd: string, relativePath: string, source?: 'staged' | 'unstaged' | 'all') =>
+      requireClient().call('workspace.gitDiff', { cwd, relativePath, source }).then((r) => r.diff),
     [requireClient],
   );
 
   const getBranches = useCallback(() => requireClient().call('workspace.branches'), [requireClient]);
 
   const getFileChangeDiffs = useCallback(
-    (scope: UiFileDiffScope) => requireClient().call('agent.getFileChangeDiffs', { scope }),
+    (sessionId: string, scope: UiFileDiffScope) => requireClient().call('agent.getFileChangeDiffs', { scope, sessionId }),
     [requireClient],
   );
 
@@ -728,7 +765,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       switchWorkspace,
       switchSession,
       selectSession,
-      createNewSession,
+      sendFirstPrompt,
       sendPrompt,
       processPdfInput,
       abortTurn,
@@ -771,7 +808,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       switchWorkspace,
       switchSession,
       selectSession,
-      createNewSession,
+      sendFirstPrompt,
       sendPrompt,
       processPdfInput,
       abortTurn,

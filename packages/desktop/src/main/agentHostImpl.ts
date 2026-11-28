@@ -70,6 +70,7 @@ const agent = new AgentService(
 		askMain({ kind: 'extension', dialog }, signal),
 );
 agent.onEvent((envelope) => post({ kind: 'event', envelope }));
+agent.onRemoteEvent((envelope) => post({ kind: 'remote-event', envelope }));
 agent.onBackgroundActivity((cwd, path) => post({ kind: 'background-activity', cwd, path }));
 agent.onInitTiming((timing) => post({ kind: 'init-timing', timing }));
 

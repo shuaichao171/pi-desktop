@@ -43,6 +43,7 @@ const BOTTOM_THRESHOLD = 24;
 const SCROLL_TO_BOTTOM_DURATION = 260;
 /** Beyond this many timeline entries the transcript renders through a virtual window. */
 const VIRTUALIZE_THRESHOLD = 250;
+const EMPTY_FIND_IDS = new Set<string>();
 /** Scrolling closer than this to the top loads one more history page (2.6). */
 const LOAD_OLDER_TRIGGER_PX = 600;
 
@@ -93,6 +94,18 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	const activities = useChatStore((s) => s.activities);
 	const runs = useChatStore((s) => s.runs);
 	const cwd = useChatStore((s) => s.cwd);
+	const sessionPath = useChatStore((s) => s.sessionPath);
+	const sessionId = useChatStore((s) => s.sessionId);
+	const transcriptOwner = useChatStore((s) => s.transcriptOwner);
+	const contentCwd = transcriptOwner?.cwd ?? cwd;
+	const contentSessionPath = transcriptOwner ? transcriptOwner.sessionPath : sessionPath;
+	// A saved transcript is identified by its workspace and file, not the live id
+	// (cleared by reset, then filled in by ready). Drafts still need distinct ids.
+	const draftId = contentSessionPath === null ? (transcriptOwner ? transcriptOwner.sessionId : sessionId) : null;
+	const disclosureScope = useMemo(() => JSON.stringify([contentCwd, contentSessionPath, draftId]), [contentCwd, contentSessionPath, draftId]);
+	// A reveal is a one-time request for this visit, not a choice to replay on return.
+	const disclosureVisit = useMemo(() => ({}), [disclosureScope]);
+	const keepOverConversation = contentCwd !== cwd || contentSessionPath !== sessionPath;
 	const fileChanges = useChatStore((s) => s.fileChanges);
 	const changesRegionRef = useRef<HTMLDivElement>(null);
 	const fileChangeTurns = useChatStore((s) => s.fileChangeTurns);
@@ -101,7 +114,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	// edit/write tool calls from the transcript (paths only, approximate stats);
 	// from the tracker's first recorded run on, its records are authoritative.
 	const trackedRunIds = useMemo(() => new Set(fileChangeTurns.map(turn => turn.runId)), [fileChangeTurns]);
-	const fallbackChanges = useMemo(() => fallbackTurnChanges(cwd, activities, trackedRunIds), [cwd, activities, trackedRunIds]);
+	const fallbackChanges = useMemo(() => fallbackTurnChanges(contentCwd, activities, trackedRunIds), [contentCwd, activities, trackedRunIds]);
 	const mergedTurns = useMemo(() => mergeTurnFileChanges(fileChangeTurns, fallbackChanges), [fileChangeTurns, fallbackChanges]);
 	const changesByRun = useMemo(() => new Map(mergedTurns.map(turn => [turn.runId, turn.items])), [mergedTurns]);
 	// Session-scope rows are the tracker's session-level net records (same source
@@ -109,8 +122,6 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	// only the pre-tracker fallback knows, with the union approximation.
 	const sessionChanges = useMemo(() => sessionFileChanges(fileChangeTurns, fileChanges, mergedTurns), [fileChangeTurns, fileChanges, mergedTurns]);
 	const legacyChanges = changesByRun.get(null) ?? [];
-	const sessionPath = useChatStore((s) => s.sessionPath);
-	const sessionId = useChatStore((s) => s.sessionId);
 	const agentError = useChatStore((s) => s.error);
 	const agentStatus = useChatStore((s) => s.status);
 	const error = navigationError ?? agentError;
@@ -168,17 +179,6 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		const first = requestAnimationFrame(() => { second = requestAnimationFrame(() => sessionOpenMetrics.painted(request)); });
 		return () => { cancelAnimationFrame(first); cancelAnimationFrame(second); };
 	}, [layoutPending, cwd, sessionPath, sessionId]);
-	const conversationPreviewPath = useChatStore((s) => s.conversationPreviewPath);
-	// Layout scope follows the session the painted transcript belongs to: during a
-	// pending switch the identity already names the target, but the visible rows are
-	// still the previous conversation's (store keep-over) or a painted preview's, so
-	// disclosure choices must stay keyed to that owner until the paired ready replaces it.
-	const contentSessionPath = conversationPreviewPath ?? sessionPath;
-	const disclosureScope = `${cwd}\0${contentSessionPath}\0${sessionId}`;
-	// Keep-over dim: the painted transcript belongs to a session that is not the
-	// selected one — the conversation being left, held visible while its replacement
-	// loads. A painted keep-warm preview of the target equals the identity and stays lit.
-	const keepOverConversation = conversationPreviewPath !== null && conversationPreviewPath !== sessionPath;
 	// Layout memory is scoped to a conversation. While the same session stays
 	// pending (resync/restart), the settled layout is preserved so an existing
 	// chat never flashes its blank draft. A pending switch keeps the previous
@@ -201,7 +201,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	// project change can be retried from the composer.
 	const showProjectBar = isNewConversation && !sessionLoading;
 	const awaitingResponse = !layoutPending && agentStatus === 'busy' && !runs.some(run => run.status === 'running') && !error && !messages.some((message) => message.status === 'streaming') && !activities.some((activity) => activity.status === 'running');
-	const [revealMessage, setRevealMessage] = useState<{ id: string; request: number; scope: string } | null>(null);
+	const [revealMessage, setRevealMessage] = useState<{ id: string; request: number; visit: object } | null>(null);
 	const bodyRef = useRef<HTMLDivElement>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const getScrollElement = useCallback(() => scrollRef.current, []);
@@ -244,9 +244,10 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		pendingJumpRef.current = null;
 	}, []);
 	const readingAnchor = useRef<ReadingPosition | null>(null);
-	const memoryKey = readingKey(cwd, contentSessionPath, messages.at(-1)?.id ?? 'empty');
+	const memoryKey = readingKey(contentCwd, contentSessionPath, messages.at(-1)?.id ?? 'empty');
 	const memoryKeyRef = useRef(memoryKey);
-	const memoryIdentity = useRef({ cwd, sessionPath: contentSessionPath, historyGeneration });
+	const memoryIdentity = useRef({ scope: disclosureScope, historyGeneration });
+	const restoredReading = useRef<{ scope: string; revision: number } | null>(null);
 
 	// --- In-conversation find (2.5) ---
 	const [findOpen, setFindOpen] = useState(false);
@@ -391,16 +392,18 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	// --- Virtualized transcript (2.6) ---
 	const virtualize = timeline.length > VIRTUALIZE_THRESHOLD;
 	const estimateSize = useCallback((index: number) => (timeline[index]?.kind === 'turn' ? 180 : 100), [timeline]);
+	const getItemKey = useCallback((index: number) => {
+		const entry = timeline[index]!;
+		return `${disclosureScope}:${entry.kind}:${entry.id}`;
+	}, [disclosureScope, timeline]);
 	const virtualizer = useVirtualizer({
+		enabled: virtualize,
 		count: timeline.length,
 		getScrollElement,
 		useAnimationFrameWithResizeObserver: true,
 		estimateSize,
 		overscan: 8,
-		getItemKey: (index) => {
-			const entry = timeline[index]!;
-			return (entry.kind === 'message' ? 'm:' : 't:') + entry.id;
-		},
+		getItemKey,
 	});
 
 
@@ -479,7 +482,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		cancelScrollAnimation();
 		followsBottomRef.current = false;
 		readingAnchor.current = null;
-		setRevealMessage(previous => ({ id, request: (previous?.request ?? 0) + 1, scope: disclosureScope }));
+		setRevealMessage(previous => ({ id, request: (previous?.request ?? 0) + 1, visit: disclosureVisit }));
 		if (virtualize) {
 			const index = timelineRef.current?.entries.findIndex((entry) => entryContainsRow(entry, id)) ?? -1;
 			if (index >= 0) virtualizer.scrollToIndex(index, { align: 'center' });
@@ -495,8 +498,8 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 				scrollToRow(id);
 			});
 		});
-	}, [cancelPendingJump, virtualize, virtualizer, scrollToRow, disclosureScope]);
-	useLayoutEffect(() => cancelPendingJump, [cancelPendingJump, cwd, sessionId, sessionPath, historyGeneration, sessionLoading]);
+	}, [cancelPendingJump, cancelPendingRestore, virtualize, virtualizer, scrollToRow, disclosureVisit]);
+	useLayoutEffect(() => cancelPendingJump, [cancelPendingJump, disclosureVisit, cwd, sessionId, sessionPath, historyGeneration, sessionLoading]);
 
 	useEffect(() => {
 		const rowId = activeFindId ?? activeFindTurnId;
@@ -582,26 +585,21 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	// shaking prepends, a centered jump and an offset nudge, i.e. the transcript
 	// "jumping around" on every sidebar click.
 	useLayoutEffect(() => {
+		const searchOwnsRestore = searchTarget?.sessionPath === sessionPath && handledSearchRequest.current !== searchTarget.requestId;
+		const canRestore = contentSessionPath !== null && !keepOverConversation && !searchOwnsRestore;
+		const revision = timelineRevision;
+		// A target preview already restored this exact transcript. reset and a
+		// matching ready change runtime metadata, not the reader's viewport.
+		if (canRestore && restoredReading.current?.scope === disclosureScope && restoredReading.current.revision === revision) return;
+		restoredReading.current = canRestore ? { scope: disclosureScope, revision } : null;
 		cancelScrollAnimation(); locationRequest.current?.abort(); setLocationStatus(null); setLocationTarget(null); readingAnchor.current = null;
 		cancelPendingRestore();
 		lastScrollTopRef.current = scrollRef.current?.scrollTop ?? 0;
 		memoryKeyRef.current = memoryKey;
-		// zcode keep-visible: while the painted content has no known session (a reset
-		// kept the previous conversation but cleared identity) or a search navigation
-		// is about to take ownership, the view stays frozen wherever the reader left
-		// it. Writing scroll offsets against stale content — or deriving follow state
-		// from a garbage memory key — is what made switches visibly lurch.
-		if (!contentSessionPath) return;
-		// Keep-over freeze: while the target loads, the painted transcript still
-		// belongs to the session being left (the identity already names the target).
-		// Restore writes against it would jump the reader mid-conversation, so the
-		// view stays frozen wherever they left it; the paired ready runs its own
-		// restore against the replaced content. A painted keep-warm preview of the
-		// target itself (preview path equals identity) still restores eagerly.
-		if (conversationPreviewPath !== null && conversationPreviewPath !== sessionPath) return;
-		if (searchTarget?.sessionPath === sessionPath && handledSearchRequest.current !== searchTarget.requestId) return;
+		// Don't write scroll offsets into a keep-over transcript or a search-owned view.
+		if (!canRestore) return;
 		const exact = readReading(memoryKey);
-		const saved = exact ?? recentReading(cwd, contentSessionPath)?.position;
+		const saved = exact ?? recentReading(contentCwd, contentSessionPath)?.position;
 		followsBottomRef.current = saved?.followsBottom ?? true;
 		setShowBackToBottom(!followsBottomRef.current);
 		const node = scrollRef.current;
@@ -625,12 +623,12 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 			pendingRestoreRef.current = { saved, tries: 0, frame: 0, token: viewport.own() };
 			schedulePendingRestore();
 		}
-	}, [cwd, sessionId, sessionPath, conversationPreviewPath, historyGeneration, sessionLoading, applyReadingRow, cancelPendingRestore, viewport]);
+	}, [contentCwd, contentSessionPath, disclosureScope, keepOverConversation, sessionId, sessionPath, historyGeneration, sessionLoading, applyReadingRow, cancelPendingRestore, viewport]);
 	useLayoutEffect(() => {
 		const previous = memoryIdentity.current;
-		if (previous.cwd === cwd && previous.sessionPath === contentSessionPath && previous.historyGeneration === historyGeneration && readingAnchor.current && !viewport.restoring) saveReading(memoryKey, readingAnchor.current);
-		memoryKeyRef.current = memoryKey; memoryIdentity.current = { cwd, sessionPath: contentSessionPath, historyGeneration };
-	}, [memoryKey, cwd, contentSessionPath, historyGeneration, viewport]);
+		if (previous.scope === disclosureScope && previous.historyGeneration === historyGeneration && readingAnchor.current && !viewport.restoring) saveReading(memoryKey, readingAnchor.current);
+		memoryKeyRef.current = memoryKey; memoryIdentity.current = { scope: disclosureScope, historyGeneration };
+	}, [memoryKey, disclosureScope, historyGeneration, viewport]);
 
 	useEffect(() => () => { cancelScrollAnimation(); cancelPendingRestore(); }, []);
 
@@ -755,28 +753,30 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		if (message.role === 'assistant' && (message.text.trim() || message.status === 'error')) { lastReplyId = message.id; break; }
 	}
 	const canRegenerateLatest = agentStatus === 'idle' && lastReplyId !== null;
+	const runsById = useMemo(() => new Map(runs.map(run => [run.id, run])), [runs]);
+	const highlightedId = activeFindId ?? (highlightedMessage?.sessionPath === sessionPath ? highlightedMessage.messageId : null);
 	// Plugin notices pop above the composer instead of joining the transcript.
 	const renderEntry = (entry: ConversationTimelineEntry): ReactNode => {
 		const switchers = switchersAfter(entry);
+		const run = entry.kind === 'turn' && entry.runId !== undefined ? runsById.get(entry.runId) : undefined;
 		const content = entry.kind === 'message'
 		? (messages[entry.index]!.systemKind === 'extension-notice' ? null : <MessageItem
-			key={`message-${entry.id}`}
 			message={messages[entry.index]!}
 			highlighted={(highlightedMessage?.sessionPath === sessionPath && highlightedMessage.messageId === entry.id) || activeFindId === entry.id}
 			findMatch={findOpen && entry.id !== activeFindId && findMatchSet.has(entry.id)}
 			showHeading={entry.showAssistantHeading}
 			canRegenerate={canRegenerateLatest && entry.id === lastReplyId}
 		/>)
-		: <ConversationTurn key={`${disclosureScope}:${entry.id}`} entry={entry} messages={messages} activities={activities}
-			run={runs.find(run => run.id === entry.runId)} changes={entry.runId && entry.lastForRun ? changesByRun.get(entry.runId) : undefined} changesReview={openChangesReview} legacyRunning={agentStatus === 'busy' && entry === timeline.at(-1)}
-			highlightedId={activeFindId ?? (highlightedMessage?.sessionPath === sessionPath ? highlightedMessage.messageId : null)}
-			findIds={findOpen ? findMatchSet : new Set()} query={findOpen ? findQuery : ''} reveal={revealMessage?.scope === disclosureScope ? revealMessage : null}
+		: <ConversationTurn entry={entry} messages={messages} activities={activities}
+			run={run} changes={entry.runId && entry.lastForRun ? changesByRun.get(entry.runId) : undefined} changesReview={openChangesReview} legacyRunning={!run && agentStatus === 'busy' && entry === timeline.at(-1)}
+			highlightedId={highlightedId}
+			findIds={findOpen ? findMatchSet : EMPTY_FIND_IDS} query={findOpen ? findQuery : ''} reveal={revealMessage?.visit === disclosureVisit ? revealMessage : null}
 			findTurnIds={findOpen ? findTurnIds : undefined} activeFindTurnId={activeFindTurnId}
-			canRegenerateId={canRegenerateLatest ? lastReplyId : null} />;
+			canRegenerateId={canRegenerateLatest && lastReplyId !== null && entryContainsMessage(entry, lastReplyId) ? lastReplyId : null} />;
 		const leading = entry === timeline[0] ? leadingSwitchers : null;
 		// Always the same keyed wrapper, so a switcher appearing below a row after an
 		// edit never changes the row's element type (which would remount the message).
-		return <Fragment key={entry.kind === 'message' ? `message-${entry.id}` : `${disclosureScope}:${entry.id}`}>{leading}{content}{switchers}</Fragment>;
+		return <Fragment key={`${disclosureScope}:${entry.kind}:${entry.id}`}>{leading}{content}{switchers}</Fragment>;
 	};
 
 	return (

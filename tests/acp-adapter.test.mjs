@@ -147,6 +147,157 @@ test('conversation forwards a rejected permission and cancels a running turn', a
 	}
 });
 
+/** A recorder that also logs the agent's own work, with short quiet times. */
+function unpromptedRecorder(overrides = {}) {
+	const work = { starts: [], ends: [] };
+	const r = recorder({
+		onUnpromptedStart: () => work.starts.push(r.events.length),
+		onUnpromptedEnd: (result) => work.ends.push(result),
+		...overrides,
+	});
+	return { ...r, work };
+}
+const QUICK_QUIET = { unpromptedQuietMs: { reply: 200, waiting: 5000 } };
+const textOf = (message) => message.content.filter((part) => part.type === 'text').map((part) => part.text).join('');
+
+test('an ACP update in the same stdout write as the prompt result starts separate work', async () => {
+	const r = unpromptedRecorder();
+	const conversation = new AcpConversation(fakeConfig(), process.cwd(), null, r.hooks, QUICK_QUIET);
+	try {
+		assert.equal((await conversation.prompt({ text: 'wake in same write' })).stopReason, 'end_turn');
+		await until(() => r.work.ends.length === 1, 'the detached reply settles');
+		assert.equal(r.work.starts.length, 1);
+		assert.deepEqual(r.persisted.filter((message) => message.role === 'assistant').map(textOf), ['Prompt reply.', 'Detached reply.']);
+	} finally {
+		await conversation.dispose();
+	}
+});
+
+test('work the agent starts with no prompt open is a turn: busy until it goes quiet, its last reply saved', async () => {
+	const r = unpromptedRecorder();
+	const conversation = new AcpConversation(fakeConfig(), process.cwd(), null, r.hooks, QUICK_QUIET);
+	try {
+		const result = await conversation.prompt({ text: 'wake later' });
+		assert.equal(result.stopReason, 'end_turn');
+		const turnEvents = r.events.length;
+		assert.equal(conversation.busy, false);
+		await until(() => r.work.starts.length === 1, 'the agent starts work on its own');
+		assert.equal(r.work.starts[0], turnEvents, 'the start is reported before any of its output');
+		assert.equal(conversation.busy, true);
+		assert.equal(conversation.prompting, false);
+		await until(() => r.work.ends.length === 1, 'the work ends once quiet');
+		assert.deepEqual(r.work.ends[0], { stopReason: 'end_turn' });
+		assert.equal(conversation.busy, false);
+		assert.deepEqual(r.persisted.map((message) => message.role), ['user', 'assistant', 'assistant', 'toolResult', 'assistant']);
+		assert.equal(textOf(r.persisted[1]), 'Started in background.');
+		assert.equal(r.persisted[2].stopReason, 'toolUse');
+		assert.equal(r.persisted[3].content[0].text, 'build ok');
+		const reply = r.persisted[4];
+		assert.equal(textOf(reply), 'Background build passed.', 'the closing reply is saved, not left open');
+		assert.equal(reply.stopReason, 'stop');
+		assert.equal(r.events.at(-1).type, 'message_end');
+		// The next prompt is a normal turn again.
+		const next = await conversation.prompt({ text: 'please run' });
+		assert.equal(next.stopReason, 'end_turn');
+		assert.equal(r.work.starts.length, 1);
+		assert.equal(r.persisted.at(-1).content[0].text, 'Done.');
+	} finally {
+		await conversation.dispose();
+	}
+});
+
+test('a running tool keeps the agent\'s own work open; a stop ends it and drops the stopped work\'s late output', async () => {
+	const r = unpromptedRecorder();
+	const conversation = new AcpConversation(fakeConfig(), process.cwd(), null, r.hooks, QUICK_QUIET);
+	try {
+		await conversation.prompt({ text: 'wake later hang' });
+		await until(() => r.events.some((event) => event.type === 'tool_execution_start' && event.toolCallId === 'bg-check'), 'the tool starts');
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		assert.equal(r.work.ends.length, 0, 'quiet with a tool running is not the end');
+		assert.equal(conversation.busy, true);
+		conversation.cancel();
+		assert.deepEqual(r.work.ends, [{ stopReason: 'cancelled' }], 'the stop ends the work at once');
+		assert.equal(conversation.busy, false);
+		const closed = r.persisted.at(-1);
+		assert.equal(closed.role, 'toolResult');
+		assert.equal(closed.isError, true);
+		assert.equal(closed.content[0].text, '已取消');
+		const settled = r.events.length;
+		await new Promise((resolve) => setTimeout(resolve, 400));
+		assert.equal(r.events.length, settled, 'the late tool result and text of the stopped work are dropped');
+		assert.equal(r.work.starts.length, 1, 'they start no new work');
+	} finally {
+		await conversation.dispose();
+	}
+});
+
+test('a permission question from the agent\'s own work reaches the user and keeps the work open while unanswered', async () => {
+	const r = unpromptedRecorder({
+		requestPermission: async (params) => {
+			r.permissions.push(params);
+			await new Promise((resolve) => setTimeout(resolve, 600));
+			return { outcome: 'selected', optionId: 'yes' };
+		},
+	});
+	const conversation = new AcpConversation(fakeConfig(), process.cwd(), null, r.hooks, QUICK_QUIET);
+	try {
+		await conversation.prompt({ text: 'wake later ask' });
+		await until(() => r.work.ends.length === 1, 'the work ends after the answer');
+		assert.equal(r.permissions.length, 1, 'the question is not cancelled for lack of a prompt');
+		assert.equal(r.permissions[0].toolCall.toolCallId, 'bg-check');
+		assert.deepEqual(r.work.ends[0], { stopReason: 'end_turn' });
+		assert.equal(r.persisted.find((message) => message.role === 'toolResult').content[0].text, 'build ok');
+		assert.equal(textOf(r.persisted.at(-1)), 'Background build passed.');
+	} finally {
+		await conversation.dispose();
+	}
+});
+
+test('work whose only sign is a question bypass answers still ends when nothing follows', async () => {
+	const r = unpromptedRecorder({ bypassApprovals: () => true });
+	const conversation = new AcpConversation(fakeConfig(), process.cwd(), null, r.hooks, { unpromptedQuietMs: { reply: 200, waiting: 400 } });
+	try {
+		await conversation.prompt({ text: 'wake later only ask' });
+		await until(() => r.work.starts.length === 1, 'the question starts work');
+		assert.equal(r.permissions.length, 0, 'bypass answered it');
+		await until(() => r.work.ends.length === 1, 'the work ends without further output');
+		assert.deepEqual(r.work.ends[0], { stopReason: 'end_turn' });
+		assert.equal(conversation.busy, false);
+	} finally {
+		await conversation.dispose();
+	}
+});
+
+test('the agent process exiting fails its own work; a prompt takes running work over', async () => {
+	const crashed = unpromptedRecorder();
+	const conversation = new AcpConversation(fakeConfig(), process.cwd(), null, crashed.hooks, QUICK_QUIET);
+	try {
+		await conversation.prompt({ text: 'wake later crash' });
+		await until(() => crashed.work.ends.length === 1, 'the exit ends the work');
+		assert.equal(crashed.work.ends[0].stopReason, 'error');
+		assert.match(crashed.work.ends[0].error.message, /进程已退出（4）/);
+		assert.equal(conversation.busy, false);
+		assert.equal(crashed.persisted.at(-1).stopReason, 'error');
+		assert.deepEqual(crashed.state.exits, [], 'the failure is the work\'s, not a separate exit notice');
+	} finally {
+		await conversation.dispose();
+	}
+
+	const r = unpromptedRecorder();
+	const taken = new AcpConversation(fakeConfig(), process.cwd(), null, r.hooks, QUICK_QUIET);
+	try {
+		await taken.prompt({ text: 'wake later hang' });
+		await until(() => r.events.some((event) => event.type === 'tool_execution_start' && event.toolCallId === 'bg-check'), 'the tool starts');
+		const next = taken.prompt({ text: 'please run' });
+		assert.deepEqual(r.work.ends, [{ stopReason: 'end_turn', superseded: true }]);
+		assert.equal(taken.prompting, true);
+		assert.equal((await next).stopReason, 'end_turn');
+		assert.equal(r.work.starts.length, 1);
+	} finally {
+		await taken.dispose();
+	}
+});
+
 test('bypass answers permission requests with allow once (else allow always) and accepts Codex MCP tool approvals; plan exits still ask', async () => {
 	let bypass = true;
 	const forms = [];

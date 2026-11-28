@@ -196,10 +196,12 @@ export async function installCloudflaredBinary(
   const targetPath = join(managedDir, asset.binaryName);
   const tmpPath = `${targetPath}.download-${Date.now()}`;
 
+  const { net } = await import('electron');
   const timeoutSignal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
   const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
-  const response = await fetch(asset.url, { redirect: 'follow', signal: combinedSignal });
+  // Match the rest of the desktop app's downloads and honor system proxy settings.
+  const response = await net.fetch(asset.url, { redirect: 'follow', signal: combinedSignal });
   if (!response.ok) {
     throw new Error(`Failed to download cloudflared (${response.status})`);
   }

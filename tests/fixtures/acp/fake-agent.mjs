@@ -5,6 +5,12 @@
 //   "crash"  exits the process mid-turn
 //   "question" asks an ACP form question ("withdraw question" cancels the request)
 //   "mcp tool" asks to approve an MCP tool call with a form, like Codex
+//   "wake later" ends the turn, then works on its own with no prompt open, like Claude Code
+//            after a background command ends: thinks, runs a tool, replies, and never says
+//            the work ended ("ask": the tool needs permission; "hang": the tool never ends
+//            until session/cancel, then its result and more text still arrive, like the
+//            output of stopped work; "crash": the process exits mid-work; "only ask": the
+//            work is a single permission question for a tool it never announces)
 //   other    thinks, replies, runs one tool behind a permission request
 //            ("always-only": the request offers no allow_once option;
 //             "exit plan": the tool leaves plan mode, kind `switch_mode`)
@@ -87,6 +93,7 @@ const sessionSettings = () => ({
 let nextId = 1000;
 const waiting = new Map();
 let cancelled = null;
+let autonomousStop = null;
 let formSupported = false;
 
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
@@ -98,10 +105,47 @@ const ask = (method, params, withdraw = false) => new Promise((resolve) => {
 	if (withdraw) send({ method: '$/cancel_request', params: { requestId: id } });
 });
 
+/** Work started with no prompt open; nothing tells the client when it ends. */
+async function autonomous(sessionId, mode) {
+	const toolCall = { toolCallId: 'bg-check', title: 'Read build log', kind: 'execute', rawInput: { command: 'cat build.log' } };
+	const options = [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }, { optionId: 'no', name: 'Reject', kind: 'reject_once' }];
+	if (mode === 'only ask') { await ask('session/request_permission', { sessionId, toolCall, options }); return; }
+	update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'The background build finished' } });
+	update(sessionId, { sessionUpdate: 'tool_call', ...toolCall, status: 'pending' });
+	if (mode === 'crash') process.exit(4);
+	if (mode === 'hang') {
+		await new Promise((resolve) => { autonomousStop = resolve; });
+		update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'bg-check', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'late result' } }] });
+		update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'late text' } });
+		return;
+	}
+	let allowed = true;
+	if (mode === 'ask') {
+		const answer = await ask('session/request_permission', { sessionId, toolCall, options });
+		allowed = answer?.outcome?.outcome === 'selected' && answer.outcome.optionId === 'yes';
+	}
+	update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'bg-check', status: allowed ? 'completed' : 'failed', content: [{ type: 'content', content: { type: 'text', text: allowed ? 'build ok' : 'denied' } }] });
+	update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: allowed ? 'Background build ' : 'Could not ' } });
+	update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: allowed ? 'passed.' : 'read the log.' } });
+}
+
 async function prompt(id, params) {
 	const { sessionId, prompt: blocks } = params;
 	// Keywords come from the user's own text (the last block); earlier blocks carry context.
 	const text = blocks.filter((block) => block.type === 'text').at(-1)?.text ?? '';
+	if (text === 'wake in same write') {
+		const chunk = (text) => ({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+		const frames = [chunk('Prompt reply.'), { id, result: { stopReason: 'end_turn' } }, chunk('Detached reply.')];
+		process.stdout.write(frames.map((frame) => JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n').join(''));
+		return;
+	}
+	if (text.includes('wake later')) {
+		update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Started in background.' } });
+		send({ id, result: { stopReason: 'end_turn' } });
+		const mode = ['only ask', 'ask', 'hang', 'crash'].find((word) => text.includes(word));
+		setTimeout(() => { void autonomous(sessionId, mode); }, 150);
+		return;
+	}
 	if (text === 'report boot executor') {
 		update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: bootExecutor ?? 'default' } });
 		send({ id, result: { stopReason: 'end_turn' } });
@@ -244,6 +288,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 		case 'session/cancel':
 			cancelled?.('cancelled');
 			cancelled = null;
+			autonomousStop?.();
+			autonomousStop = null;
 			return;
 		default:
 			if (message.id !== undefined) send({ id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } });

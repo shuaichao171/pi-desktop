@@ -1,16 +1,16 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Alert, BackHandler, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Alert, BackHandler, StyleSheet, Text, View } from 'react-native';
 import * as Linking from 'expo-linking';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { parseRemotePairingUrl } from '@pidesktop/shared/remoteAccess';
 import type { RemoteSessionScope } from '@pidesktop/shared/remoteClient';
 import { RemoteProvider, useRemote } from './src/runtime/remoteStore';
-import { useTheme } from './src/theme';
+import { font, space, useTheme } from './src/theme';
 import { t } from './src/i18n';
 import { EnvironmentsScreen } from './src/screens/EnvironmentsScreen';
 import { SessionsScreen } from './src/screens/SessionsScreen';
-import { ChatScreen } from './src/screens/ChatScreen';
+import { ChatScreen, type NewConversationDraft } from './src/screens/ChatScreen';
 import { WorkspaceScreen } from './src/screens/WorkspaceScreen';
 
 /** Pages pushed on top of the root: the conversation list, or the computers page before anything is paired. */
@@ -23,6 +23,7 @@ function MobileShell() {
   const { hydrated, environments, connection, pairHost } = useRemote();
   const [stack, setStack] = useState<Route[]>([]);
   const [sessionScope, setSessionScope] = useState<RemoteSessionScope>(DEFAULT_SESSION_SCOPE);
+  const [newConversation, setNewConversation] = useState<NewConversationDraft | null>(null);
 
   // With nothing paired the computers page is the whole app; pairing swaps the root to the conversation list.
   const welcome = hydrated && environments.length === 0;
@@ -36,7 +37,17 @@ function MobileShell() {
 
   const push = useCallback((route: Route) => setStack((prev) => [...prev, route]), []);
   const pop = useCallback(() => setStack((prev) => prev.slice(0, -1)), []);
-  const openChat = useCallback(() => setStack(['chat']), []);
+  const openChat = useCallback(() => {
+    setNewConversation(null);
+    setStack(['chat']);
+  }, []);
+  const openNewChat = useCallback((cwd?: string) => {
+    setNewConversation({ cwd });
+    setStack(['chat']);
+  }, []);
+  const finishNewChat = useCallback((draft: NewConversationDraft) => {
+    setNewConversation((current) => current === draft ? null : current);
+  }, []);
 
   // Android back walks the stack before leaving the app. Screens that show an inner page register their own
   // handler later, and later handlers run first.
@@ -84,7 +95,7 @@ function MobileShell() {
   } else if (welcome) {
     page = <EnvironmentsScreen onPaired={() => setStack([])} />;
   } else if (top === 'chat') {
-    page = <ChatScreen onBack={pop} onOpenFiles={() => push('files')} />;
+    page = <ChatScreen onBack={pop} onOpenFiles={() => push('files')} newConversation={newConversation} onFirstPromptSent={finishNewChat} />;
   } else if (top === 'files') {
     page = <WorkspaceScreen onBack={pop} />;
   } else if (top === 'hosts') {
@@ -95,6 +106,7 @@ function MobileShell() {
         scope={sessionScope}
         onSelectScope={setSessionScope}
         onOpenChat={openChat}
+        onNewChat={openNewChat}
         onOpenHosts={() => push('hosts')}
       />
     );
@@ -103,6 +115,12 @@ function MobileShell() {
   return (
     <SafeAreaView style={[styles.root, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
       <StatusBar style={theme.dark ? 'light' : 'dark'} backgroundColor={theme.bg} />
+      {connection.phase === 'connecting' || connection.phase === 'reconnecting' ? (
+        <View accessibilityLiveRegion="polite" style={[styles.connection, { backgroundColor: theme.brandSoft }]}>
+          <ActivityIndicator size="small" color={theme.brand} />
+          <Text style={[styles.connectionText, { color: theme.textSubtle }]}>{t('conn.connecting')}</Text>
+        </View>
+      ) : null}
       <View style={styles.content}>{page}</View>
     </SafeAreaView>
   );
@@ -121,4 +139,12 @@ export default function App() {
 const styles = StyleSheet.create({
   root: { flex: 1 },
   content: { flex: 1 },
+  connection: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: space.sm,
+    paddingVertical: space.xs,
+  },
+  connectionText: { fontSize: font.small },
 });

@@ -248,8 +248,9 @@ test('desktop slash commands use current SDK resources, enforce session ownershi
       const switching = run('desktop-session', path);
       try {
         await reserved;
-        assert.ok(service.reservedSessionPaths.has(path));
+        // Exercise the reservation through both navigation entry points rather than its internal path key.
         await assert.rejects(service.init({ cwd: workspace, sessionPath: path }), /扩展正在切换/);
+        await assert.rejects(service.remoteSwitchSession(path, workspace), /扩展正在切换/);
       } finally {
         release();
         await switching;

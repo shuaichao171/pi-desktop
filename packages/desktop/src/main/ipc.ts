@@ -69,7 +69,7 @@ import { requireDialogResponse, type UiExtensionDialogResponse } from '@pideskto
 
 type PendingDialog = {
 	request: UiExtensionDialogRequest;
-	owner: BrowserWindow;
+	owner: BrowserWindow | null;
 	resolve: (value: UiExtensionDialogResponse) => void;
 	cleanup: () => void;
 };
@@ -119,8 +119,14 @@ let inputFeatures: ReturnType<typeof registerInputAttachmentIpc> | null = null;
 let disposingServices = false;
 let serviceShutdown: Promise<void> | null = null;
 let activeSessionPath: string | null = null;
+let remoteWorkspace = '';
+let remoteSessionPath: string | null = null;
 const pendingUnreadPaths = new Set<string>();
 let workspaceActivationQueue: Promise<void> = Promise.resolve();
+let remoteNavigationQueue: Promise<void> = Promise.resolve();
+let remoteFocusGeneration = 0;
+let remoteSnapshotSequence = -1;
+const removingWorkspaces = new Set<string>();
 let automaticRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
 let sessionSearchRequest = 0;
 let lastSessionMetaPrune = 0;
@@ -176,6 +182,7 @@ interface PaiWindowEntry {
 const pendingPaiWindowRequests: PaiWindowRequest[] = [];
 let paiWindowsReady = false;
 let mainAgentBusy = false;
+let remoteAgentBusy = false;
 
 /** Conversations still running are recorded so the next launch can continue them. */
 let interruptedRuns: InterruptedRunTracker | null = null;
@@ -202,7 +209,7 @@ function agentFor(event: IpcMainInvokeEvent): PaiAgentService {
 
 
 function updateKeepAwakeBusy(): void {
-	let busy = mainAgentBusy;
+	let busy = mainAgentBusy || remoteAgentBusy;
 	for (const entry of paiWindowSlots()) busy = busy || entry.busy;
 	for (const pane of paneSlots()) busy = busy || pane.busy;
 	keepAwake?.setAgentBusy(busy);
@@ -517,17 +524,18 @@ function notificationsFor(owner: BrowserWindow): StartupNotifications {
 	return queue;
 }
 
-/** Displays (or queues) one extension dialog request on a specific owner window. */
-function extensionDialogFor(owner: BrowserWindow, request: UiExtensionDialogRequest, signal?: AbortSignal): Promise<UiExtensionDialogResponse> {
-	if (owner.isDestroyed() || owner.webContents.isDestroyed()) return Promise.resolve(null);
+/** Displays (or queues) one extension dialog request on a specific owner window (or remote-only when owner is null). */
+function extensionDialogFor(owner: BrowserWindow | null, request: UiExtensionDialogRequest, signal?: AbortSignal): Promise<UiExtensionDialogResponse> {
+	if (owner && (owner.isDestroyed() || owner.webContents.isDestroyed())) return Promise.resolve(null);
+	const isMain = !owner || !isPaiWindow(owner);
 	return new Promise((resolve) => {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const finish = (value: UiExtensionDialogResponse): void => {
 			if (!pendingDialogs.has(request.id)) return;
 			pendingDialogs.delete(request.id);
 			cleanup();
-			if (!owner.isDestroyed() && !owner.webContents.isDestroyed()) owner.webContents.send(IPC_CHANNELS.agentExtensionDialogClosed, request.id);
-			if (!isPaiWindow(owner)) remoteAccess?.broadcastExtensionDialogClosed(request.id);
+			if (owner && !owner.isDestroyed() && !owner.webContents.isDestroyed()) owner.webContents.send(IPC_CHANNELS.agentExtensionDialogClosed, request.id);
+			if (isMain) remoteAccess?.broadcastExtensionDialogClosed(request.id);
 			resolve(value);
 		};
 		const onAbort = (): void => finish(null);
@@ -535,18 +543,18 @@ function extensionDialogFor(owner: BrowserWindow, request: UiExtensionDialogRequ
 		const cleanup = (): void => {
 			if (timer) clearTimeout(timer);
 			signal?.removeEventListener('abort', onAbort);
-			owner.removeListener('closed', onClosed);
+			owner?.removeListener('closed', onClosed);
 		};
 		pendingDialogs.set(request.id, { request, owner, resolve: finish, cleanup });
 		if (signal?.aborted) { finish(null); return; }
 		signal?.addEventListener('abort', onAbort, { once: true });
-		owner.once('closed', onClosed);
+		owner?.once('closed', onClosed);
 		if (request.timeout && request.timeout > 0) timer = setTimeout(() => finish(null), request.timeout);
-		owner.webContents.send(IPC_CHANNELS.agentExtensionDialog, request);
-		if (!isPaiWindow(owner)) remoteAccess?.broadcastExtensionDialog(request);
+		if (owner) owner.webContents.send(IPC_CHANNELS.agentExtensionDialog, request);
+		if (isMain) remoteAccess?.broadcastExtensionDialog(request);
 		// A window that was never revealed is still behind the splash; startup
 		// requests reveal it themselves instead of notifying.
-		if (notificationReadyWindows.has(owner)) notifyInputRequest?.(request);
+		if (owner && notificationReadyWindows.has(owner)) notifyInputRequest?.(request);
 	});
 }
 
@@ -555,7 +563,10 @@ function requestExtensionDialog(request: UiExtensionDialogRequest, signal?: Abor
 	// The focused window can still be the logo splash while Pi initializes.
 	// Only a renderer with our preload bridge can display/answer extension UI.
 	const owner = getDialogWindow();
-	if (!owner || owner.isDestroyed() || owner.webContents.isDestroyed()) return Promise.resolve(null);
+	if (!owner || owner.isDestroyed() || owner.webContents.isDestroyed()) {
+		if (request.kind === 'notify' || !remoteAccess?.hasOperatingClients()) return Promise.resolve(null);
+		return extensionDialogFor(null, request, signal);
+	}
 	if (request.kind === 'notify') {
 		if (notificationReadyWindows.has(owner)) owner.webContents.send(IPC_CHANNELS.agentExtensionDialog, request);
 		else {
@@ -589,6 +600,11 @@ export const agentService = createIsolatedAgentService({ requestProjectTrust: as
 	if (disposingServices || !activeWorkspace) return;
 	const cwd = activeWorkspace;
 	const sessionPath = activeSessionPath;
+	const prevRemoteCwd = remoteWorkspace;
+	const prevRemoteSessionPath = remoteSessionPath;
+	const previousRemoteGeneration = remoteFocusGeneration;
+	remoteAgentBusy = false;
+	updateKeepAwakeBusy();
 	automaticRecoveryTimer = setTimeout(() => {
 		automaticRecoveryTimer = null;
 		// Recovery changes the active Pi context too. Use the same queue as
@@ -601,6 +617,17 @@ export const agentService = createIsolatedAgentService({ requestProjectTrust: as
 			await agentService.init(excluded.length ? { cwd, excludeSessionPaths: excluded } : { cwd });
 			if (sessionPath && (await agentService.listSessions(cwd)).some((session) => session.path === sessionPath)) {
 				await agentService.switchSession(sessionPath);
+			}
+			if (prevRemoteCwd && remoteAccess?.getState().running && previousRemoteGeneration === remoteFocusGeneration) {
+				void queueRemoteNavigation(async (check) => {
+					if (remoteWorkspace !== prevRemoteCwd || remoteSessionPath !== prevRemoteSessionPath) return;
+					const remoteExcluded = [...automationExecutor.sessionPaths(prevRemoteCwd), ...hostedHeldSessionPaths()];
+					const canRestore = prevRemoteSessionPath && !remoteExcluded.includes(prevRemoteSessionPath)
+						&& (await agentService.listSessions(prevRemoteCwd)).some((session) => session.path === prevRemoteSessionPath);
+					check();
+					if (canRestore) await agentService.remoteSwitchSession(prevRemoteSessionPath, prevRemoteCwd);
+					else await agentService.remoteSwitchWorkspace(prevRemoteCwd, remoteExcluded);
+				}).catch(() => {});
 			}
 		}).catch((error: unknown) => {
 			console.error('Pi agent recovery failed:', error);
@@ -977,6 +1004,51 @@ function newConversation(options?: unknown): Promise<UiNewSessionReceipt> {
 	});
 }
 
+/** Validates a registered directory for remote navigation without touching desktop activeWorkspace. */
+async function validateRemoteWorkspace(cwd: string): Promise<string> {
+	if (typeof cwd !== 'string' || !cwd) throw new Error('未知工作区');
+	await workspaceSettingsQueue;
+	const saved = await readWorkspaceSettingsAsync();
+	const known = [activeWorkspace, saved.cwd, ...(saved.conversationWorkspaces ?? []), ...conversationWorkspaces(saved), ...(saved.workspaces ?? [])]
+		.filter((value): value is string => typeof value === 'string' && value.length > 0);
+	const key = workspaceKey(cwd);
+	const canonical = known.find((item) => workspaceKey(item) === key);
+	if (!canonical || removingWorkspaces.has(key)) throw new Error('未知工作区');
+	try { if (!(await stat(canonical)).isDirectory()) throw new Error('工作区目录无效'); }
+	catch { throw new Error('工作区目录无效'); }
+	if (removingWorkspaces.has(key)) throw new Error('项目正在移除，请稍后重试');
+	return canonical;
+}
+
+/** Creates a fresh conversation in the dedicated remote background slot without disturbing desktop. */
+function newRemoteConversation(options?: unknown): Promise<UiNewSessionReceipt> {
+	if (options !== undefined && (!isRecord(options) || (options.cwd !== undefined && typeof options.cwd !== 'string'))) {
+		throw new Error('新对话选项无效');
+	}
+	return queueRemoteNavigation(async (check) => {
+		if (pluginMutationActive) throw new Error('插件正在更新，请完成后再新建对话');
+		let targetCwd: string;
+		if (isRecord(options) && typeof options.cwd === 'string') {
+			targetCwd = await validateRemoteWorkspace(options.cwd);
+		} else {
+			const root = readCurrentDesktopSettings().conversationStorageDirectory;
+			targetCwd = await createConversationWorkspace(root);
+			await withWorkspaceSettings((previous) => writeStateFileAsync(workspaceSettingsPath(), {
+				...registerConversationWorkspace(previous, targetCwd, root), cwd: previous.cwd,
+			}));
+			invalidateAppTrayData();
+		}
+		check();
+		await agentService.remoteNewSession(targetCwd);
+		check();
+		const snapshot = await readRemoteSnapshot();
+		check();
+		const scope = { cwd: snapshot.cwd, sessionPath: snapshot.sessionPath };
+		inputFeatures?.rememberScope(scope);
+		return snapshot.sessionId ? { ...scope, sessionId: snapshot.sessionId } : scope;
+	});
+}
+
 /**
  * A hosted pai window creates its conversations inside its own agent host: the
  * window keeps the folder it was opened for and never touches the main window's
@@ -1179,6 +1251,7 @@ async function serveWorkspaceSessions(cwd: string): Promise<{ snapshot: SessionL
 		if (Date.now() - lastSessionMetaPrune >= 5 * 60_000) {
 			const livePaths = new Set(snapshot.sessions.map((session) => session.path));
 			if (activeSessionPath) livePaths.add(activeSessionPath);
+			if (remoteSessionPath) livePaths.add(remoteSessionPath);
 			for (const path of Object.keys(value)) if (automationExecutor.isSessionRunning(path)) livePaths.add(path);
 			if (await pruneMissingSessionMeta(value, livePaths)) await saveSessionMeta(value);
 			lastSessionMetaPrune = Date.now();
@@ -1300,6 +1373,8 @@ function activateWorkspace(cwd: string, initialize: boolean, fresh = false): Pro
 
 /** Ticket of the newest main-window conversation switch (see the agentSwitchSession handler). */
 let latestSessionSwitch = 0;
+/** Ticket of the newest remote/mobile conversation switch. */
+let latestRemoteSessionSwitch = 0;
 
 function queueWorkspaceActivation<T>(action: () => Promise<T>): Promise<T> {
 	const result = workspaceActivationQueue.then(() => {
@@ -1310,14 +1385,35 @@ function queueWorkspaceActivation<T>(action: () => Promise<T>): Promise<T> {
 	return result;
 }
 
-function runRemoteSessionAction<T>(sessionId: unknown, action: () => Promise<T>): Promise<T> {
-	if (sessionId === undefined) return action();
-	return queueWorkspaceActivation(async () => {
-		if (typeof sessionId !== 'string' || !sessionId || (await agentService.getSnapshot()).sessionId !== sessionId) {
-			throw new Error('当前会话已变化，请确认后重新发送');
-		}
-		return action();
-	});
+function queueRemoteNavigation<T>(action: (check: () => void) => Promise<T>): Promise<T> {
+	const generation = remoteFocusGeneration;
+	const check = () => {
+		if (disposingServices) throw new Error('Pi agent is shutting down');
+		if (generation !== remoteFocusGeneration || !remoteAccess?.isRunning()) throw new Error('远程访问已关闭，请重新连接');
+	};
+	const result = remoteNavigationQueue.then(() => { check(); return action(check); });
+	remoteNavigationQueue = result.then(() => undefined, () => undefined);
+	return result;
+}
+
+function requireRemoteSessionId(value: unknown): string | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== 'string' || !value || value.length > 256) throw new Error('会话标识无效');
+	return value;
+}
+
+async function readRemoteSnapshot() {
+	const generation = remoteFocusGeneration;
+	const snapshot = await agentService.getRemoteSnapshot();
+	if (generation !== remoteFocusGeneration || !remoteAccess?.isRunning()) throw new Error('远程访问已关闭，请重新连接');
+	if (snapshot.sequence >= remoteSnapshotSequence) {
+		remoteSnapshotSequence = snapshot.sequence;
+		remoteWorkspace = snapshot.cwd;
+		remoteSessionPath = snapshot.sessionPath;
+		remoteAgentBusy = snapshot.status === 'busy';
+		updateKeepAwakeBusy();
+	}
+	return snapshot;
 }
 
 async function performWorkspaceActivation(cwd: string, initialize: boolean, fresh: boolean): Promise<void> {
@@ -1602,6 +1698,7 @@ export function registerIpc(options: {
 	workbenchFeatures = registerWorkbenchFeatureIpc(() => activeWorkspace, app.getPath('userData'));
 	inputFeatures = registerInputAttachmentIpc(() => [
 		{ cwd: activeWorkspace, sessionPath: activeSessionPath },
+		...(remoteWorkspace ? [{ cwd: remoteWorkspace, sessionPath: remoteSessionPath }] : []),
 		...(paiWindowSlots() as PaiWindowEntry[]).map((entry) => ({ cwd: entry.cwd, sessionPath: entry.liveSessionPath })),
 	]);
 	handleRendererInvoke(INPUT_FEATURE_CHANNELS.submitInput, (event, request: Parameters<typeof agentService.submitInput>[0]) => agentFor(event).submitInput(request));
@@ -1635,6 +1732,14 @@ export function registerIpc(options: {
 		appVersion: () => app.getVersion(),
 		requireTrustedSender: (event) => { requireTrustedSender(event); },
 	});
+	const resolveRemoteCwd = async (expectedCwd?: string): Promise<string> => {
+		const cwd = remoteWorkspace || (await readRemoteSnapshot()).cwd;
+		if (!cwd) throw new Error('工作区尚未初始化');
+		if (expectedCwd !== undefined && (typeof expectedCwd !== 'string' || workspaceKey(expectedCwd) !== workspaceKey(cwd))) {
+			throw new Error('当前工作区已变化，请刷新后重试');
+		}
+		return cwd;
+	};
 	const remoteRpcHandlers: RemoteRpcHandlers = {
 		'environment.getDescriptor': () => {
 			const state = remoteAccess?.getState();
@@ -1652,20 +1757,19 @@ export function registerIpc(options: {
 				directEndpoints: state.endpoints,
 			};
 		},
-		'agent.getSnapshot': () => agentService.getSnapshot(),
+		'agent.getSnapshot': readRemoteSnapshot,
 		'agent.getHistoryPage': (params) => {
 			const pageOffset = typeof params?.offset === 'number' ? params.offset : Number.NaN;
 			const pageLimit = typeof params?.limit === 'number' ? params.limit : Number.NaN;
 			if (!Number.isInteger(pageOffset) || !Number.isInteger(pageLimit) || pageOffset < 0 || pageLimit < 1 || pageLimit > 500) {
 				throw new Error('历史分页参数无效');
 			}
-			return agentService.getHistoryPage(pageOffset, pageLimit);
+			return agentService.getRemoteHistoryPage(pageOffset, pageLimit);
 		},
 		'agent.listWorkspaces': () => listWorkspaces(),
 		'agent.listConversationWorkspaces': () => listConversationWorkspaces(),
 		'agent.listSessions': async (params) => {
-			const targetCwd = typeof params?.cwd === 'string' && params.cwd ? params.cwd : activeWorkspace;
-			if (targetCwd && !(await listWorkspaces()).includes(targetCwd)) throw new Error('未知工作区');
+			const targetCwd = typeof params?.cwd === 'string' && params.cwd ? await validateRemoteWorkspace(params.cwd) : await resolveRemoteCwd();
 			return (await serveWorkspaceSessions(targetCwd)).sessions;
 		},
 		'agent.listSessionsPage': async (params) => {
@@ -1675,154 +1779,179 @@ export function registerIpc(options: {
 			if (!cwd || !Number.isInteger(pageOffset) || !Number.isInteger(pageLimit) || pageOffset < 0 || pageLimit < 1 || pageLimit > 500) {
 				throw new Error('会话分页参数无效');
 			}
-			if (!(await listWorkspaces()).includes(cwd)) throw new Error('未知工作区');
-			const { snapshot, sessions } = await serveWorkspaceSessions(cwd);
+			const { snapshot, sessions } = await serveWorkspaceSessions(await validateRemoteWorkspace(cwd));
 			const page = sessions.slice(pageOffset, pageOffset + pageLimit);
 			return { sessions: page, total: sessions.length, hasMore: pageOffset + page.length < sessions.length, revision: snapshot.revision };
 		},
-		'agent.listModels': () => agentService.listModels(),
+		'agent.listModels': () => agentService.listRemoteModels(),
 		'agent.listAgents': () => agentService.listAgents(),
-		'agent.getInputQueue': (params) => agentService.getInputQueue(requireInputQueueScope(params?.scope)),
-		'agent.getPendingExtensionDialogs': () => [...pendingDialogs.values()].filter(({ owner }) => !isPaiWindow(owner)).map(({ request }) => request),
+		'agent.getInputQueue': (params) => agentService.getRemoteInputQueue(requireInputQueueScope(params?.scope)),
+		'agent.getPendingExtensionDialogs': () => [...pendingDialogs.values()].filter(({ owner }) => !owner || !isPaiWindow(owner)).map(({ request }) => request),
 		'agent.getFileChangeDiffs': (params) => {
 			const scope = isRecord(params) && isRecord(params.scope) ? params.scope : null;
 			if (!scope || (scope.kind !== 'conversation' && !(scope.kind === 'turn' && typeof scope.runId === 'string' && scope.runId && scope.runId.length <= 512))) {
 				throw new Error('文件改动范围参数无效');
 			}
-			return agentService.getFileChangeDiffs(scope.kind === 'turn' ? { kind: 'turn', runId: scope.runId as string } : { kind: 'conversation' });
+			return agentService.getRemoteFileChangeDiffs(scope.kind === 'turn' ? { kind: 'turn', runId: scope.runId as string } : { kind: 'conversation' }, requireRemoteSessionId(params.sessionId));
 		},
-		'agent.getSessionStats': () => agentService.getSessionStats(),
+		'agent.getSessionStats': () => agentService.getRemoteSessionStats(),
 		'agent.getMessageAttachment': (params) => {
 			if (typeof params?.sessionPath !== 'string' || !params.sessionPath || typeof params.messageId !== 'string' || !params.messageId || !Number.isInteger(params.index) || params.index < 0) {
 				throw new Error('附件参数无效');
 			}
-			return agentService.getMessageAttachment(params.sessionPath, params.messageId, params.index);
+			return agentService.getRemoteMessageAttachment(params.sessionPath, params.messageId, params.index);
 		},
 		'agent.getToolResultImage': (params) => {
 			if (typeof params?.sessionPath !== 'string' || !params.sessionPath || typeof params.toolCallId !== 'string' || !params.toolCallId || !Number.isInteger(params.index) || params.index < 0) {
 				throw new Error('工具图片参数无效');
 			}
-			return agentService.getToolResultImage(params.sessionPath, params.toolCallId, params.index);
+			return agentService.getRemoteToolResultImage(params.sessionPath, params.toolCallId, params.index);
 		},
 		'agent.prompt': async (params) => {
 			if (!isRecord(params) || typeof params.text !== 'string') throw new Error('消息内容无效');
 			const text = params.text;
 			const behavior = params.behavior === 'steer' || params.behavior === 'followUp' ? params.behavior : undefined;
 			const attachments = Array.isArray(params.attachments) ? params.attachments : undefined;
-			await runRemoteSessionAction(params.sessionId, () => agentService.prompt(text, behavior, attachments));
+			await agentService.remotePrompt(text, behavior, attachments, requireRemoteSessionId(params.sessionId));
 			return { ok: true as const };
 		},
 		'agent.processPdfInput': (params) => {
 			if (!inputFeatures) throw new Error('附件处理服务不可用');
 			return inputFeatures.processPdf(params);
 		},
-		'agent.abort': async () => {
-			await agentService.abort();
+		'agent.abort': async (params) => {
+			await agentService.remoteAbort(requireRemoteSessionId(params?.sessionId));
 			return { ok: true as const };
 		},
-		'agent.newSession': async (params) => {
-			const receipt = await newConversation(isRecord(params) && typeof params.cwd === 'string' ? { cwd: params.cwd } : undefined);
-			return receipt ?? null;
-		},
+		'agent.newSession': (params) => newRemoteConversation(params),
 		'agent.switchWorkspace': async (params) => {
 			if (!isRecord(params) || typeof params.cwd !== 'string' || !params.cwd) throw new Error('工作区参数无效');
-			if (!(await listWorkspaces()).includes(params.cwd)) throw new Error('未知工作区');
-			await activateWorkspace(params.cwd, false, params.fresh === true);
+			const requestedCwd = params.cwd;
+			const fresh = params.fresh === true;
+			await queueRemoteNavigation(async (check) => {
+				if (pluginMutationActive) throw new Error('插件正在更新，请完成后再切换项目');
+				const cwd = await validateRemoteWorkspace(requestedCwd);
+				const excludeSessionPaths = [...automationExecutor.sessionPaths(cwd), ...hostedHeldSessionPaths()];
+				check();
+				await agentService.remoteSwitchWorkspace(cwd, excludeSessionPaths, fresh);
+				check();
+				const snapshot = await readRemoteSnapshot();
+				await markSessionRead(snapshot.sessionPath);
+			});
 			return { ok: true as const };
 		},
 		'agent.switchSession': async (params) => {
 			if (!isRecord(params) || typeof params.path !== 'string' || !params.path) throw new Error('会话路径无效');
-			const ticket = ++latestSessionSwitch;
-			await queueWorkspaceActivation(async () => {
-				if (ticket !== latestSessionSwitch) throw new Error('已有更新的切换请求，本次切换已让位');
+			const requestedCwd = typeof params.cwd === 'string' && params.cwd ? params.cwd : undefined;
+			const ticket = ++latestRemoteSessionSwitch;
+			await queueRemoteNavigation(async (check) => {
+				if (pluginMutationActive) throw new Error('插件正在更新，请完成后再切换会话');
+				if (ticket !== latestRemoteSessionSwitch) throw new Error('已有更新的切换请求，本次切换已让位');
+				const canonicalCwd = requestedCwd ? await validateRemoteWorkspace(requestedCwd) : undefined;
 				const target = normalizeSessionPath(params.path);
 				if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再打开会话');
 				if (new Set(hostedHeldSessionPaths()).has(target)) throw new Error('会话已在 pai 小窗或分屏窗格中打开，请先关闭它');
-				await agentService.switchSession(target);
+				check();
+				await agentService.remoteSwitchSession(target, canonicalCwd);
+				check();
 				await markSessionRead(target);
 			});
 			return { ok: true as const };
 		},
 		'agent.setModel': async (params) => {
 			if (!isRecord(params) || typeof params.provider !== 'string' || typeof params.id !== 'string') throw new Error('模型参数无效');
-			await agentService.setModel(params.provider, params.id);
+			const { provider, id, sessionId } = params;
+			await agentService.remoteSetModel(provider, id, requireRemoteSessionId(sessionId));
 			return { ok: true as const };
 		},
 		'agent.setThinkingLevel': async (params) => {
 			if (!isRecord(params) || typeof params.level !== 'string') throw new Error('思考强度无效');
-			await agentService.setThinkingLevel(params.level as UiThinkingLevel);
+			const level = params.level as UiThinkingLevel;
+			await agentService.remoteSetThinkingLevel(level, requireRemoteSessionId(params.sessionId));
 			return { ok: true as const };
 		},
 		'agent.setSessionAgent': async (params) => {
 			if (!isRecord(params) || !isValidAgentId(params.agentId)) throw new Error('Agent 参数无效');
-			await agentService.setSessionAgent(params.agentId);
-			const snapshot = await agentService.getSnapshot();
-			return { ok: true as const, ...(snapshot.agent ? { agent: snapshot.agent } : {}) };
+			const { agentId, sessionId } = params;
+			const expected = requireRemoteSessionId(sessionId);
+			await agentService.remoteSetSessionAgent(agentId, expected);
+			const snapshot = await readRemoteSnapshot();
+			return { ok: true as const, ...((!expected || snapshot.sessionId === expected) && snapshot.agent ? { agent: snapshot.agent } : {}) };
 		},
 		'agent.setAgentOption': async (params) => {
 			if (!isRecord(params)) throw new Error('Agent 选项无效');
 			const change = requireAgentOptionChange(params.optionId, params.value);
-			await agentService.setAgentOption(change.optionId, change.value);
+			await agentService.remoteSetAgentOption(change.optionId, change.value, requireRemoteSessionId(params.sessionId));
 			return { ok: true as const };
 		},
 		'agent.updateQueuedMessage': async (params) => {
 			if (!isRecord(params) || typeof params.id !== 'string' || !params.id.trim()) throw new Error('排队消息标识无效');
 			if (params.action !== 'edit' && params.action !== 'remove' && params.action !== 'steer') throw new Error('排队消息操作无效');
-			await agentService.updateQueuedMessage(params.id, params.action, params.action === 'edit' && typeof params.text === 'string' ? params.text : undefined);
+			await agentService.remoteUpdateQueuedMessage(params.id, params.action, params.action === 'edit' && typeof params.text === 'string' ? params.text : undefined, requireRemoteSessionId(params.sessionId));
 			return { ok: true as const };
 		},
 		'agent.interruptShellTools': async (params) => {
 			const toolCallId = isRecord(params) && typeof params.toolCallId === 'string' ? params.toolCallId : undefined;
-			const interrupted = await agentService.interruptShellTools(toolCallId);
+			const interrupted = await agentService.remoteInterruptShellTools(toolCallId, requireRemoteSessionId(params?.sessionId));
 			return { interrupted };
 		},
 		'agent.stopBackgroundTask': async (params) => {
 			if (!isRecord(params) || typeof params.taskId !== 'string' || !params.taskId.trim()) throw new Error('后台任务标识无效');
-			const stopped = await agentService.stopBackgroundTask(params.taskId.trim());
+			const stopped = await agentService.remoteStopBackgroundTask(params.taskId.trim(), requireRemoteSessionId(params.sessionId));
 			return { stopped };
 		},
 		'agent.respondExtensionDialog': (params) => {
 			if (!isRecord(params) || typeof params.id !== 'string') throw new Error('交互结果无效');
 			const pending = pendingDialogs.get(params.id);
-			if (!pending || isPaiWindow(pending.owner)) throw new Error('该交互请求已结束或不存在');
+			if (!pending || (pending.owner && isPaiWindow(pending.owner))) throw new Error('该交互请求已结束或不存在');
 			pending.resolve(requireDialogResponse(pending.request, params.value));
 			return { ok: true as const };
 		},
 		'workspace.listEntries': async (params) => {
 			if (!workbenchService) throw new Error('工作台服务未就绪');
 			const relativePath = isRecord(params) && typeof params.relativePath === 'string' ? params.relativePath : '';
-			return workbenchService.listEntries(relativePath);
+			return workbenchService.listEntries(relativePath, await resolveRemoteCwd(params?.cwd));
 		},
 		'workspace.readFile': async (params) => {
 			if (!workbenchService) throw new Error('工作台服务未就绪');
 			if (!isRecord(params) || typeof params.relativePath !== 'string' || !params.relativePath) throw new Error('文件路径无效');
-			const content = await workbenchService.readFile(params.relativePath);
+			const content = await workbenchService.readFile(params.relativePath, await resolveRemoteCwd(params.cwd));
 			return { path: params.relativePath, content };
 		},
-		'workspace.gitStatus': async () => {
+		'workspace.gitStatus': async (params) => {
 			if (!workbenchService) throw new Error('工作台服务未就绪');
-			return workbenchService.gitStatus();
+			return workbenchService.gitStatus(await resolveRemoteCwd(params?.cwd));
 		},
 		'workspace.gitDiff': async (params) => {
 			if (!workbenchService) throw new Error('工作台服务未就绪');
 			if (!isRecord(params) || typeof params.relativePath !== 'string' || !params.relativePath) throw new Error('文件路径无效');
 			const source = params.source === 'staged' || params.source === 'unstaged' || params.source === 'all' ? params.source : 'all';
-			const diff = await workbenchService.gitDiff(params.relativePath, source);
+			const diff = await workbenchService.gitDiff(params.relativePath, source, await resolveRemoteCwd(params.cwd));
 			return { path: params.relativePath, diff };
 		},
 		'workspace.branches': async () => {
 			if (!workbenchService) throw new Error('工作台服务未就绪');
-			return workbenchService.gitBranches();
+			return workbenchService.gitBranches(await resolveRemoteCwd());
 		},
 	};
 	remoteAccess = registerRemoteAccessIpc({
 		userDataDir: app.getPath('userData'),
 		appVersion: () => app.getVersion(),
-		getInitialSnapshot: () => agentService.getSnapshot(),
-		getPendingDialogs: () => [...pendingDialogs.values()].filter(({ owner }) => !isPaiWindow(owner)).map(({ request }) => request),
+		getInitialSnapshot: readRemoteSnapshot,
+		getPendingDialogs: () => [...pendingDialogs.values()].filter(({ owner }) => !owner || !isPaiWindow(owner)).map(({ request }) => request),
 		handlers: remoteRpcHandlers,
 		requireTrustedSender: (event) => { requireTrustedSender(event); },
 		isMainWindow: (win) => !isPaiWindow(win),
+		onServerStopped: async () => {
+			remoteFocusGeneration += 1;
+			remoteSnapshotSequence = -1;
+			for (const pending of pendingDialogs.values()) if (!pending.owner) pending.resolve(null);
+			remoteWorkspace = '';
+			remoteSessionPath = null;
+			remoteAgentBusy = false;
+			updateKeepAwakeBusy();
+			await agentService.clearRemoteFocus?.().catch(() => {});
+		},
 	});
 	const diagnosticsService = initializeDiagnostics(join(app.getPath('userData'), 'diagnostics'));
 	// Kept for the error-details export affordance; the data-management page itself is gone.
@@ -2095,23 +2224,34 @@ export function registerIpc(options: {
 		}
 		notifier.handleAgentEvent(event, activeSessionPath, agentService.cwd || activeWorkspace);
 		broadcastToRenderers(IPC_CHANNELS.agentEvent, event, (win) => !isPaiWindow(win));
+	});
+	// Remote/mobile clients follow their own independent background focus in AgentService.
+	agentService.onRemoteEvent?.((event: AgentEventEnvelope) => {
+		if (!remoteAccess?.isRunning()) return;
+		remoteSnapshotSequence = Math.max(remoteSnapshotSequence, event.sequence);
+		if (event.event.type === 'reset') {
+			remoteWorkspace = event.event.cwd;
+			remoteSessionPath = null;
+		} else if (event.event.type === 'ready') {
+			remoteWorkspace = event.event.cwd;
+			remoteSessionPath = event.event.sessionPath;
+		} else if (event.event.type === 'status') {
+			remoteAgentBusy = event.event.status === 'busy';
+			updateKeepAwakeBusy();
+		}
 		remoteAccess?.broadcastAgentEvent(event);
 	});
 	agentService.onBackgroundActivity((_, path) => {
 		if (pendingUnreadPaths.has(path)) return;
 		pendingUnreadPaths.add(path);
-		void (async () => {
-			// A settle that fires just before this session becomes the open one must
-			// not leave a stale unread dot on the conversation the user is viewing.
-			if ((await agentService.getSnapshot()).sessionPath === path) return;
-			await withSessionMeta(async (meta) => {
-				// zcode unread_at/last_unread_at: every settle re-stamps a strictly
-				// increasing watermark so a stale clear can never wipe a newer unread.
-				const stamp = Math.max(Date.now(), (meta[path]?.unreadAt ?? 0) + 1);
-				meta[path] = { ...meta[path], unread: true, unreadAt: stamp };
-				await saveSessionMeta(meta);
-			});
-		})().catch((error: unknown) => {
+		void withSessionMeta(async (meta) => {
+			// Queue before sessions-changed, but check the live focus when the write runs:
+			// a background session may have become the foreground while it was queued.
+			if (activeSessionPath === path || (await agentService.getSnapshot()).sessionPath === path) return;
+			const stamp = Math.max(Date.now(), (meta[path]?.unreadAt ?? 0) + 1);
+			meta[path] = { ...meta[path], unread: true, unreadAt: stamp };
+			await saveSessionMeta(meta);
+		}).catch((error: unknown) => {
 			console.error('Failed to save session activity metadata:', error);
 		}).finally(() => pendingUnreadPaths.delete(path));
 	});
@@ -2221,23 +2361,26 @@ export function registerIpc(options: {
 		if (typeof cwd !== 'string' || cwd.length === 0 || cwd.length > 32768 || cwd.includes('\0')) throw new Error('项目路径无效');
 		const target = workspaceKey(cwd);
 		if (target === (activeWorkspace ? workspaceKey(activeWorkspace) : activeWorkspace)) throw new Error('无法移除当前项目，请先切换到其他项目');
-		// Removing the project orphans its shell: close() only accepts the terminal of
-		// the *current* workspace, so an unreachable pty would block every later open.
-		await workbenchFeatures?.closeTerminalForWorkspace(cwd);
-		await agentService.forgetWorkspace(cwd);
-		await withWorkspaceSettings(async (previous) => {
-			const workspaces = [...new Set([...(Array.isArray(previous.workspaces) ? previous.workspaces : []), previous.cwd]
-				.filter((value): value is string => typeof value === 'string' && value.length > 0))]
-				.filter((path) => workspaceKey(path) !== target);
-			const pinnedWorkspaces = (previous.pinnedWorkspaces ?? []).filter((path) => workspaceKey(path) !== target);
-			const explicitWorkspaces = previous.explicitWorkspaces?.filter((path) => workspaceKey(path) !== target);
-			const home = readCurrentDesktopSettings().conversationStorageDirectory;
-			await writeStateFileAsync(workspaceSettingsPath(), { ...previous, cwd: previous.cwd && workspaceKey(previous.cwd) === target ? home : previous.cwd, workspaces, pinnedWorkspaces,
-				...(explicitWorkspaces ? { explicitWorkspaces } : {}),
+		removingWorkspaces.add(target);
+		try {
+			// Removing the project orphans its shell: close() only accepts the terminal of
+			// the *current* workspace, so an unreachable pty would block every later open.
+			await workbenchFeatures?.closeTerminalForWorkspace(cwd);
+			await agentService.forgetWorkspace(cwd);
+			await withWorkspaceSettings(async (previous) => {
+				const workspaces = [...new Set([...(Array.isArray(previous.workspaces) ? previous.workspaces : []), previous.cwd]
+					.filter((value): value is string => typeof value === 'string' && value.length > 0))]
+					.filter((path) => workspaceKey(path) !== target);
+				const pinnedWorkspaces = (previous.pinnedWorkspaces ?? []).filter((path) => workspaceKey(path) !== target);
+				const explicitWorkspaces = previous.explicitWorkspaces?.filter((path) => workspaceKey(path) !== target);
+				const home = readCurrentDesktopSettings().conversationStorageDirectory;
+				await writeStateFileAsync(workspaceSettingsPath(), { ...previous, cwd: previous.cwd && workspaceKey(previous.cwd) === target ? home : previous.cwd, workspaces, pinnedWorkspaces,
+					...(explicitWorkspaces ? { explicitWorkspaces } : {}),
+				});
 			});
-		});
-		for (const picked of [...pickedWorkspaces]) if (workspaceKey(picked) === target) pickedWorkspaces.delete(picked);
-		for (const [path, owner] of sessionOwnerByPath) if (workspaceKey(owner) === target) sessionOwnerByPath.delete(path);
+			for (const picked of [...pickedWorkspaces]) if (workspaceKey(picked) === target) pickedWorkspaces.delete(picked);
+			for (const [path, owner] of sessionOwnerByPath) if (workspaceKey(owner) === target) sessionOwnerByPath.delete(path);
+		} finally { removingWorkspaces.delete(target); }
 	}));
 	handleRendererInvoke(IPC_CHANNELS.agentInit, (_event, cwd: string) => activateWorkspace(cwd, true));
 	handleRendererInvoke(IPC_CHANNELS.agentSnapshot, (event) => agentFor(event).getSnapshot());
@@ -2791,7 +2934,7 @@ export function registerIpc(options: {
 		if (typeof id !== 'string') throw new Error('交互结果无效');
 		if (isPaneSender(event) && resolvePanePendingDialog(event.sender, id, value)) return;
 		const pending = pendingDialogs.get(id);
-		if (pending && pending.owner.webContents === event.sender) pending.resolve(requireDialogResponse(pending.request, value));
+		if (pending && pending.owner?.webContents === event.sender) pending.resolve(requireDialogResponse(pending.request, value));
 	});
 }
 
@@ -2816,7 +2959,8 @@ export function disposeServices(): Promise<void> {
 	return serviceShutdown = (async () => {
 		// Finish an accepted file move before terminating its host or exiting.
 		await workspaceActivationQueue;
-	await drainDesktopSettingsQueue();
+		await remoteNavigationQueue;
+		await drainDesktopSettingsQueue();
 		await workspaceSettingsQueue;
 		// A pending move may still need the agent to validate session ownership.
 		await sessionGroupService?.flush();

@@ -1173,3 +1173,170 @@ test('the async startup workspace twin restores or creates without blocking the 
   assert.equal(JSON.parse(await readFile(settingsPath, 'utf8')).cwd, launch);
   await assert.rejects(ipc.defaultWorkspaceAsync(join(root, 'missing')), /must be a directory/);
 });
+
+test('remote access IPC routes mobile traffic to the independent remote focus without disturbing desktop', async (t) => {
+  const { createServer } = await import('node:net');
+  const port = await new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const addr = probe.address();
+      const chosen = typeof addr === 'object' && addr ? addr.port : 0;
+      probe.close(() => resolve(chosen));
+    });
+  });
+
+  const temp = await realpath(tmpdir());
+  const root = await mkdtemp(join(temp, 'pi-ipc-remote-focus-'));
+  const wsA = join(root, 'desktop-project');
+  const wsB = join(root, 'mobile-project');
+  await mkdir(wsA);
+  await mkdir(wsB);
+  await writeFile(join(root, 'workspace.json'), JSON.stringify({ cwd: wsA, workspaces: [wsA, wsB] }));
+
+  const win = createIpcWindow();
+  globalThis.__ipcWindows = [win];
+  globalThis.__ipcUserData = root;
+  globalThis.__ipcHandlers = new Map();
+
+  let desktopListener = null;
+  let remoteListener = null;
+  let remoteCleared = 0;
+  const calls = [];
+  const wbCalls = [];
+  let remoteSnapshot = {
+    sequence: 1,
+    status: 'idle',
+    model: 'claude-sonnet-4',
+    modelName: 'Claude Sonnet 4',
+    modelProvider: 'anthropic',
+    thinkingLevel: 'off',
+    availableThinkingLevels: ['off'],
+    contextUsage: null,
+    cwd: wsA,
+    sessionId: 'sess-a1',
+    sessionPath: join(wsA, 'a1.jsonl'),
+    messages: [],
+    activities: [],
+    queuedCount: 0,
+    queuedMessages: [],
+    fileChanges: [],
+    fileChangeTurns: [],
+    fileChangeActiveRunId: null,
+    error: null,
+  };
+  globalThis.__ipcWorkbench = {
+    reset: async () => { wbCalls.push('reset'); },
+    dispose: async () => {},
+    readFile: async (relativePath, cwd) => { wbCalls.push(['readFile', relativePath, cwd]); return `from:${cwd}`; },
+    listEntries: async (relativePath, cwd) => { wbCalls.push(['listEntries', relativePath, cwd]); return []; },
+    gitStatus: async (cwd) => { wbCalls.push(['gitStatus', cwd]); return { isRepository: false, branch: null, entries: [] }; },
+    gitDiff: async (relativePath, source, cwd) => { wbCalls.push(['gitDiff', relativePath, source, cwd]); return ''; },
+    gitBranches: async (cwd) => { wbCalls.push(['gitBranches', cwd]); return { isRepository: false, current: null, detached: false, branches: [] }; },
+  };
+  globalThis.__ipcAgent = {
+    cwd: wsA,
+    onEvent(fn) { desktopListener = fn; },
+    onRemoteEvent(fn) { remoteListener = fn; },
+    onBackgroundActivity() {},
+    async init(opts) { calls.push(['init', opts]); },
+    async switchWorkspace(cwd) { calls.push(['desktop.switchWorkspace', cwd]); },
+    async switchSession(path) { calls.push(['desktop.switchSession', path]); },
+    async newSession() { calls.push(['desktop.newSession']); },
+    async prompt(text) { calls.push(['desktop.prompt', text]); },
+    async getSnapshot() { return { ...remoteSnapshot, cwd: wsA, sessionId: 'desktop-a', sessionPath: join(wsA, 'a1.jsonl') }; },
+    async getRemoteSnapshot() { return remoteSnapshot; },
+    async remoteSwitchSession(path, cwd) {
+      calls.push(['remote.switchSession', path, cwd]);
+      remoteSnapshot = { ...remoteSnapshot, sequence: remoteSnapshot.sequence + 1, cwd: cwd ?? remoteSnapshot.cwd, sessionId: 'sess-b1', sessionPath: path };
+      remoteListener?.({ sequence: remoteSnapshot.sequence, event: { type: 'ready', cwd: remoteSnapshot.cwd, sessionId: remoteSnapshot.sessionId, sessionPath: remoteSnapshot.sessionPath, model: 'claude-sonnet-4', modelName: 'Claude Sonnet 4', modelProvider: 'anthropic', thinkingLevel: 'off', availableThinkingLevels: ['off'], contextUsage: null, messages: [], activities: [], fileChanges: [] } });
+    },
+    async remoteNewSession(cwd) {
+      calls.push(['remote.newSession', cwd]);
+      remoteSnapshot = { ...remoteSnapshot, sequence: remoteSnapshot.sequence + 1, cwd, sessionId: 'sess-b-new', sessionPath: join(cwd, 'new.jsonl') };
+      remoteListener?.({ sequence: remoteSnapshot.sequence, event: { type: 'ready', cwd, sessionId: 'sess-b-new', sessionPath: remoteSnapshot.sessionPath, model: 'claude-sonnet-4', modelName: 'Claude Sonnet 4', modelProvider: 'anthropic', thinkingLevel: 'off', availableThinkingLevels: ['off'], contextUsage: null, messages: [], activities: [], fileChanges: [] } });
+    },
+    async remotePrompt(text, _behavior, _attachments, sessionId) { calls.push(['remote.prompt', text, sessionId]); },
+    async remoteAbort(sessionId) { calls.push(['remote.abort', sessionId]); },
+    async clearRemoteFocus() { remoteCleared += 1; },
+    async listSessions() { return []; },
+    async dispose() {},
+  };
+
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?remote-focus-ipc');
+  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  const { REMOTE_ACCESS_CHANNELS } = await import('../packages/shared/src/remoteAccess.ts');
+  const { RemoteConnectionClient, applyRemoteAgentEvent, pairWithDesktop } = await import('../packages/shared/src/remoteClient.ts');
+
+  ipc.registerIpc({ getDialogWindow: () => win });
+  let client;
+  t.after(async () => {
+    client?.disconnect();
+    await ipc.disposeServices();
+    delete globalThis.__ipcWindows;
+    delete globalThis.__ipcWorkbench;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const eventFor = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
+  await globalThis.__ipcHandlers.get(IPC_CHANNELS.agentInit)(eventFor, wsA);
+  wbCalls.length = 0; // Only observe workbench calls after desktop initialization.
+  await globalThis.__ipcHandlers.get(REMOTE_ACCESS_CHANNELS.setConfig)(eventFor, {
+    enabled: true, port, exposureMode: 'local-only',
+  });
+  const pairing = await globalThis.__ipcHandlers.get(REMOTE_ACCESS_CHANNELS.createPairing)(eventFor, { role: 'full' });
+
+  const transport = {
+    fetch: (input, init) => globalThis.fetch(input, init),
+    createWebSocket: (url) => new globalThis.WebSocket(url),
+  };
+  const paired = await pairWithDesktop({ transport, pairingUrlOrAddress: pairing.pairingUrl, clientLabel: 'Test Phone', deviceType: 'mobile', os: 'android' });
+
+  let mobileSnap = null;
+  const mobileEvents = [];
+  let connectedResolve;
+  const connected = new Promise((resolve) => { connectedResolve = resolve; });
+  client = new RemoteConnectionClient(transport, {
+    onHello: (hello) => { mobileSnap = hello.snapshot; connectedResolve(); },
+    onEvent: (evt) => {
+      if (evt.channel === 'agent-event') {
+        mobileEvents.push(evt.payload);
+        mobileSnap = applyRemoteAgentEvent(mobileSnap, evt.payload);
+      }
+    },
+  }, { heartbeatIntervalMs: 60_000, betterRouteCheckIntervalMs: 60_000 });
+  client.connect(paired);
+  await connected;
+  assert.equal(mobileSnap.sessionId, 'sess-a1');
+
+  // Desktop switches conversation: desktop onEvent MUST NOT leak to mobile!
+  desktopListener?.({ sequence: 99, event: { type: 'ready', cwd: wsA, sessionId: 'desktop-other', sessionPath: join(wsA, 'other.jsonl'), model: 'claude-sonnet-4', modelName: null, modelProvider: 'anthropic', thinkingLevel: 'off', availableThinkingLevels: ['off'], contextUsage: null, messages: [], activities: [], fileChanges: [] } });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(mobileSnap.sessionId, 'sess-a1', 'desktop events never hijack mobile view');
+
+  // Mobile jumps directly to wsB session: desktop workspace & agent stay untouched, workspace.readFile reads wsB!
+  const targetB = join(wsB, 'b1.jsonl');
+  await client.call('agent.switchSession', { path: targetB, cwd: wsB });
+  assert.equal(mobileSnap.cwd, wsB);
+  assert.equal(mobileSnap.sessionId, 'sess-b1');
+  const file = await client.call('workspace.readFile', { cwd: wsB, relativePath: 'README.md' });
+  assert.equal(file.content, `from:${wsB}`);
+  await assert.rejects(client.call('workspace.readFile', { cwd: wsA, relativePath: 'README.md' }), /工作区已变化/);
+  assert.deepEqual(wbCalls, [['readFile', 'README.md', wsB]], 'a stale workspace read never reaches the workbench');
+
+  // Mobile creates a new conversation and sends a prompt in wsB without touching desktop!
+  const receipt = await client.call('agent.newSession', { cwd: wsB });
+  assert.equal(receipt.sessionId, 'sess-b-new');
+  await client.call('agent.prompt', { text: 'Hello from phone', sessionId: 'sess-b-new' });
+  await client.call('agent.abort', { sessionId: 'sess-b-new' });
+  await assert.rejects(client.call('agent.abort', { sessionId: '' }), /会话标识无效/);
+
+  assert.equal(calls.some(([name]) => name.startsWith('desktop.')), false, 'remote RPCs never invoke desktop foreground methods');
+  assert.equal(wbCalls.includes('reset'), false, 'remote navigation never resets desktop workbench');
+  assert.deepEqual(calls.find(([name]) => name === 'remote.prompt'), ['remote.prompt', 'Hello from phone', 'sess-b-new']);
+  assert.deepEqual(calls.filter(([name]) => name === 'remote.abort'), [['remote.abort', 'sess-b-new']]);
+
+  // Disabling remote access clears the remote focus.
+  await globalThis.__ipcHandlers.get(REMOTE_ACCESS_CHANNELS.setConfig)(eventFor, { enabled: false });
+  assert.equal(remoteCleared, 1);
+});

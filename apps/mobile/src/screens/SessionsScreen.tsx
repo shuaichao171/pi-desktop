@@ -20,6 +20,7 @@ import {
   groupRemoteWorkspaces,
   indexRemoteSessionsByWorkspaceKey,
   isRemoteConversationWorkspace,
+  remoteDialogMatchesSnapshot,
   remoteWorkspaceKey,
   resolveRemoteSessionScope,
   summarizeRemoteWorkspaceStates,
@@ -42,6 +43,7 @@ interface SessionsScreenProps {
   readonly scope: RemoteSessionScope;
   readonly onSelectScope: (scope: RemoteSessionScope) => void;
   readonly onOpenChat: () => void;
+  readonly onNewChat: (cwd?: string) => void;
   readonly onOpenHosts: () => void;
 }
 
@@ -123,7 +125,7 @@ const SessionRow = memo(function SessionRow({
   );
 });
 
-export function SessionsScreen({ scope, onSelectScope, onOpenChat, onOpenHosts }: SessionsScreenProps) {
+export function SessionsScreen({ scope, onSelectScope, onOpenChat, onNewChat, onOpenHosts }: SessionsScreenProps) {
   const theme = useTheme();
   const { width: windowWidth } = useWindowDimensions();
   const drawerWidth = useMemo(() => goldenDrawerWidth(windowWidth), [windowWidth]);
@@ -142,7 +144,6 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onOpenHosts }
     refreshNavigationData,
     refreshSessionsForCwds,
     selectSession,
-    createNewSession,
   } = useRemote();
 
   const [query, setQuery] = useState('');
@@ -265,7 +266,9 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onOpenHosts }
   }, [drawerOpen, closeDrawer]);
 
   const phase = connection.phase;
-  const disconnectedFallback = phase !== 'connected';
+  const connected = phase === 'connected';
+  const connecting = phase === 'connecting' || phase === 'reconnecting';
+  const disconnectedFallback = !connected && (!connecting || (!snapshot && workspaces.length === 0));
 
   useEffect(() => {
     setActionError(null);
@@ -447,14 +450,18 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onOpenHosts }
   );
   const pressSession = useCallback((entry: RemoteScopedSessionEntry) => void handleSelectSession(entry), [handleSelectSession]);
 
-  const handleCreateSession = async () => {
-    if (!canOperate || openingRef.current) return;
+  const handleOpenPendingDialog = useCallback(async () => {
+    const first = pendingDialogs[0];
+    if (!first || !canOperate || remoteDialogMatchesSnapshot(first, snapshot) || !first.scope?.cwd || !first.scope.sessionPath) {
+      onOpenChat();
+      return;
+    }
+    if (openingRef.current) return;
     openingRef.current = true;
     setOpening(true);
     setActionError(null);
     try {
-      // Under All / Unassigned the desktop creates a fresh conversation folder, as its own "New chat" does.
-      await createNewSession(activeScope.kind === 'project' ? activeScope.cwd : undefined);
+      await selectSession(first.scope.cwd, first.scope.sessionPath);
       onOpenChat();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -462,7 +469,7 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onOpenHosts }
       openingRef.current = false;
       setOpening(false);
     }
-  };
+  }, [canOperate, onOpenChat, pendingDialogs, selectSession, snapshot]);
 
   const hostLabel = activeEnvironment?.label ?? environments[0]?.label ?? t('hosts.title');
   const statusColor =
@@ -486,12 +493,7 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onOpenHosts }
     return (
       <View style={[styles.container, { backgroundColor: theme.bg }]}>
         <Header title={t('home.title')} large right={hostPill} />
-        {phase === 'connecting' || phase === 'reconnecting' ? (
-          <EmptyState
-            title={phase === 'reconnecting' ? t('conn.reconnecting', { n: connection.attempt }) : t('conn.connecting')}
-            action={<ActivityIndicator color={theme.brand} />}
-          />
-        ) : (
+        {!connecting ? (
           <EmptyState
             title={phase === 'auth-error' ? t('conn.authError') : t('conn.disconnected')}
             hint={phase === 'auth-error' ? undefined : (connection.error ?? t('home.notConnectedHint'))}
@@ -502,7 +504,7 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onOpenHosts }
               </View>
             }
           />
-        )}
+        ) : null}
       </View>
     );
   }
@@ -546,7 +548,7 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onOpenHosts }
       <Header title={headerTitle} large left={menuButton} right={hostPill} />
 
       {pendingDialogs.length > 0 ? (
-        <Banner text={t('home.pending', { n: pendingDialogs.length })} actionLabel="›" onPress={onOpenChat} />
+        <Banner text={t('home.pending', { n: pendingDialogs.length })} actionLabel="›" onPress={() => void handleOpenPendingDialog()} />
       ) : null}
 
       <View style={styles.searchWrap}>
@@ -563,7 +565,7 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onOpenHosts }
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
-            onRefresh={() => void handleRefresh()}
+            onRefresh={connected ? () => void handleRefresh() : undefined}
             colors={[theme.brand]}
             progressBackgroundColor={theme.surface}
           />
@@ -581,7 +583,7 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onOpenHosts }
                 : null
             }
             active={currentPath === entry.session.path}
-            disabled={opening}
+            disabled={opening || !connected}
             onPress={pressSession}
           />
         )}
@@ -589,7 +591,7 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onOpenHosts }
 
       {canOperate ? (
         <Pressable
-          onPress={() => void handleCreateSession()}
+          onPress={() => onNewChat(activeScope.kind === 'project' ? activeScope.cwd : undefined)}
           disabled={opening}
           style={({ pressed }) => [styles.fab, { backgroundColor: theme.brand, opacity: opening ? 0.6 : pressed ? 0.85 : 1 }]}
         >

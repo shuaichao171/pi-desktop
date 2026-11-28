@@ -10,13 +10,19 @@ function installSessionLoadingFixture() {
     firstMessage: '历史内容：' + id, messageCount: 8, modified: '2026-09-27T00:00:00Z',
   }));
   const state = window.__sessionLoadingReview = { cwd, sessions, phase: 'idle', gates: {}, samples: [], sampling: false };
+  // Both sessions share the first turn's entry ids, like sessions forked from
+  // the same history. The reader's disclosure choice must not cross that boundary.
   const messages = id => Array.from({ length: 4 }, (_, index) => [
-    { id: id + '-user-' + index, order: index * 2, role: 'user', text: id + ' 的第 ' + (index + 1) + ' 个问题', status: 'done' },
-    { id: id + '-assistant-' + index, order: index * 2 + 1, role: 'assistant', text: '这是 ' + id + ' 对话的历史回复。切换时输入框应保持在底部。', status: 'done' },
+    { id: index ? id + '-user-' + index : 'shared-user', order: index * 3, role: 'user', text: id + ' 的第 ' + (index + 1) + ' 个问题', status: 'done' },
+    { id: index ? id + '-assistant-' + index : 'shared-answer', order: index * 3 + 2, role: 'assistant', text: `**${id}** 的历史回复。\n\n` + '切换时输入框应保持在底部，已经显示的正文不应该重新挂载。\n\n'.repeat(8), status: 'done' },
   ]).flat();
-  const setSnapshot = (session, fresh = false) => Object.assign(fixture.snapshot, {
-    cwd, sessionId: session.id, sessionPath: session.path, messages: fresh ? [] : messages(session.id),
-    activities: [], runs: [], fileChanges: [], historyTotal: fresh ? 0 : 8,
+  const content = id => ({
+    messages: messages(id),
+    activities: [{ id: 'shared-tool', order: 1, tool: 'read', title: 'read(test.txt)', detail: 'Process from ' + id, status: 'done' }],
+    runs: [], fileChanges: [], historyTotal: 9,
+  });
+  const setSnapshot = session => Object.assign(fixture.snapshot, {
+    cwd, sessionId: session.id, sessionPath: session.path, ...content(session.id),
     queuedCount: 0, queuedMessages: [], status: 'idle', error: null,
   });
   const gate = name => {
@@ -30,6 +36,7 @@ function installSessionLoadingFixture() {
   state.release = name => {
     if (!state.gates[name]) throw new Error('Navigation has not reached gate: ' + name);
     state.gates[name].resolve();
+    delete state.gates[name];
   };
   state.beginSamples = () => {
     state.samples = [];
@@ -43,8 +50,7 @@ function installSessionLoadingFixture() {
     };
     sample();
   };
-  const navigate = async (session, fresh = false) => {
-    state.gates = {};
+  const navigate = async session => {
     state.phase = 'before-reset';
     await gate('reset');
     state.phase = 'reset';
@@ -52,7 +58,7 @@ function installSessionLoadingFixture() {
     fixture.emitAgent({ type: 'status', status: 'starting' });
     await gate('ready');
     state.phase = 'ready';
-    setSnapshot(session, fresh);
+    setSnapshot(session);
     state.holdRefresh = true;
     fixture.emitAgent({ ...clone(fixture.snapshot), type: 'ready' });
     fixture.emitAgent({ type: 'status', status: 'idle' });
@@ -71,6 +77,12 @@ function installSessionLoadingFixture() {
     }
     return clone(sessions);
   };
+  bridge.peekSession = async (_workspace, path) => {
+    const session = sessions.find(item => item.path === path);
+    if (!session) return null;
+    await gate('peek');
+    return content(session.id);
+  };
   bridge.switchSession = async path => {
     const session = sessions.find(item => item.path === path);
     if (!session) throw new Error('Unknown fixture session: ' + path);
@@ -87,6 +99,9 @@ export default async function sessionLoadingScenarios(review) {
   const row = id => `.pd-session-item[data-session-path="C:/session-loading/project/${id}.jsonl"] .pd-session-row`;
   const ready = id => `window.__modelReview.snapshot.sessionId === ${q(id)} && !document.querySelector('.pd-session-loading') && document.querySelector(${q(row('first'))})?.disabled === false`;
   const bottomLayout = `!document.querySelector('.pd-main.is-empty') && !document.querySelector('.pd-composer-context')`;
+  const answer = id => `document.querySelector(${q(`[data-message-id="${id}-assistant-3"] [data-message-body] strong`)})`;
+  const summary = `document.querySelector('.pd-conversation-turn button.pd-turn-summary')`;
+  const scroll = `document.querySelector('.pd-transcript')`;
   async function advance(name, nextPhase) {
     await review.evaluate(`${state}.release(${q(name)})`);
     await review.waitFor(`${state}.phase === ${q(nextPhase)}`);
@@ -102,11 +117,22 @@ export default async function sessionLoadingScenarios(review) {
   await review.waitFor(`document.querySelector('[data-message-id="first-assistant-3"]') && ${ready('first')}`);
   await review.waitFor(`Boolean(document.querySelector(${q(row('second'))}))`);
   await review.screenshot('session-loading-history-before');
+  await review.click('.pd-conversation-turn button.pd-turn-summary');
+  await review.assert(`${summary}?.getAttribute('aria-expanded') === 'true'`, 'The source turn is explicitly expanded');
+  await review.evaluate(`(() => {
+    const transcript = ${scroll};
+    const anchor = document.querySelector('[data-message-id="first-user-2"]');
+    transcript.scrollTop += anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top - 24;
+    transcript.dispatchEvent(new Event('scroll'));
+    ${state}.anchorOffset = anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top;
+    ${state}.sourceNode = ${answer('first')};
+  })()`);
 
   // First pass: cold switch (no cached preview) — instant selection while the
   // previous conversation stays painted (keep-over) under the slim switching bar.
   // Second pass: warm switch-back — keep-warm preview paints the target instantly.
   for (const [width, target, mode] of [[1440, 'second', 'cold'], [900, 'first', 'warm']]) {
+    const painted = mode === 'cold' ? 'first' : target;
     await review.viewport(width, 1000);
     await review.evaluate(`${state}.beginSamples()`);
     await review.click(row(target));
@@ -117,6 +143,10 @@ export default async function sessionLoadingScenarios(review) {
     } else {
       await review.assert(`!document.querySelector('.pd-session-loading') && Boolean(document.querySelector('.pd-message-row')) && Boolean(document.querySelector('.pd-session-switching'))`, `a warm switch-back paints the cached conversation instantly with the slim switching bar at ${width}px`);
     }
+    await review.assert(`${answer(painted)} !== null`, `The ${mode} switch paints the expected transcript before reset`);
+    if (mode === 'cold') await review.assert(`${answer(painted)} === ${state}.sourceNode`, 'Changing the cold selection reuses the previous Markdown DOM');
+    if (mode === 'warm') await review.assert(`Math.abs(document.querySelector('[data-message-id="first-user-2"]').getBoundingClientRect().top - ${scroll}.getBoundingClientRect().top - ${state}.anchorOffset) <= 2`, 'A warm preview restores the remembered reading row');
+    await review.evaluate(`${state}.paintedNode = ${answer(painted)}; ${state}.paintedScrollTop = ${scroll}.scrollTop;`);
     await assertBottom(`Composer remains at the bottom before reset at ${width}px`);
     await advance('reset', 'reset');
     if (mode === 'cold') {
@@ -124,10 +154,21 @@ export default async function sessionLoadingScenarios(review) {
     } else {
       await review.assert(`!document.querySelector('.pd-session-loading') && Boolean(document.querySelector('.pd-message-row'))`, `the delayed reset keeps the painted preview at ${width}px`);
     }
+    await review.assert(`${answer(painted)} === ${state}.paintedNode`, `A delayed ${mode} reset keeps the already painted Markdown DOM`);
+    await review.assert(`Math.abs(${scroll}.scrollTop - ${state}.paintedScrollTop) <= 2`, `A delayed ${mode} reset leaves the painted reading position alone`);
+    if (mode === 'cold') await review.assert(`${summary}?.getAttribute('aria-expanded') === 'true'`, 'Cold keep-over preserves the source turn disclosure across reset');
     await assertBottom(`Reset never centers the composer or adds the new-conversation project header at ${width}px`);
     await review.screenshot(`session-loading-${mode}-reset-${width}`);
+    if (mode === 'cold') {
+      await review.evaluate(`${state}.release('peek')`);
+      await review.waitFor(`Boolean(${answer(target)})`);
+      await review.settle();
+      await review.assert(`${summary}?.getAttribute('aria-expanded') === 'false'`, 'The target preview does not inherit disclosure state for shared turn ids');
+      await review.evaluate(`${state}.paintedNode = ${answer(target)}; ${state}.paintedScrollTop = ${scroll}.scrollTop;`);
+    }
     await advance('ready', 'refresh');
-    await review.assert(`!document.querySelector('.pd-session-loading') && Boolean(document.querySelector('.pd-message-row'))`, `ready repaints the target history at ${width}px`);
+    await review.assert(`${answer(target)} === ${state}.paintedNode && !document.querySelector('.pd-session-loading')`, `The matching ${mode} ready reuses the target Markdown DOM`);
+    await review.assert(`Math.abs(${scroll}.scrollTop - ${state}.paintedScrollTop) <= 2`, `The matching ${mode} ready does not restore the same position twice`);
     await assertBottom(`Ready history keeps the same composer position while sidebar refresh is pending at ${width}px`);
     await advance('refresh', 'complete');
     await review.waitFor(ready(target));

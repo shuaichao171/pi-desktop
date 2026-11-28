@@ -415,6 +415,61 @@ test('steering through AgentService: Antigravity takes a message while it replie
 	}
 });
 
+test('work an external agent starts on its own (Claude Code after a background command) runs, keeps its reply and stops', async () => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-acp-unprompted-'));
+	const workspace = join(root, 'workspace');
+	mkdirSync(workspace);
+	const environment = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map((name) => [name, process.env[name]]));
+	process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+	process.env.PI_OFFLINE = '1';
+	let service;
+	try {
+		const { AgentService } = await import('../packages/agent/src/index.ts');
+		service = new AgentService(undefined, async () => true);
+		const statuses = [];
+		service.onEvent(({ event }) => { if (event.type === 'status') statuses.push(event.status); });
+		await service.saveAgent({ displayName: 'Fake Agent', command: process.execPath, args: [FAKE_AGENT], enabled: true });
+		await service.init({ cwd: workspace, fresh: true });
+		await service.setSessionAgent('fake-agent');
+
+		let mark = statuses.length;
+		await service.prompt('wake later');
+		await until(() => statuses.slice(mark).join() === 'busy,idle,busy', 'the prompted turn settles, then the agent\'s own work shows as running');
+		assert.equal(service.getSnapshot().status, 'busy');
+		assert.equal(service.hasRunningSessions(), true, 'the conversation is not idle for eviction or app exit');
+		await assert.rejects(service.prompt('please run'), /不支持运行中追加消息/, 'the draft waits as during any reply');
+		await until(() => service.getSnapshot().status === 'idle', 'the work settles once quiet');
+		let snapshot = service.getSnapshot();
+		assert.ok(snapshot.messages.some((message) => message.role === 'assistant' && message.text === 'Background build passed.'));
+		assert.equal(snapshot.activities.find((activity) => activity.id === 'bg-check')?.status, 'done');
+		assert.deepEqual(snapshot.runs.map((run) => run.status), ['completed', 'completed'], 'the work is its own completed run');
+		const saved = entriesOf(snapshot.sessionPath).filter((entry) => entry.type === 'message' && entry.message.role === 'assistant').at(-1);
+		assert.equal(saved.message.content.find((part) => part.type === 'text').text, 'Background build passed.', 'its last reply is in the session file');
+
+		mark = statuses.length;
+		await service.prompt('wake later hang');
+		await until(() => statuses.slice(mark).join() === 'busy,idle,busy', 'the agent works on its own again');
+		await until(() => service.getSnapshot().activities.some((activity) => activity.status === 'running'), 'its tool runs');
+		await service.abort();
+		snapshot = service.getSnapshot();
+		assert.equal(snapshot.status, 'idle', 'stop ends the work at once');
+		assert.equal(snapshot.runs.at(-1).status, 'cancelled');
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		snapshot = service.getSnapshot();
+		assert.equal(snapshot.status, 'idle', 'the stopped work\'s late output does not start it again');
+		assert.ok(!snapshot.messages.some((message) => message.text === 'late text'));
+		assert.equal(service.hasRunningSessions(), false);
+	} finally {
+		await service?.dispose().catch(() => {});
+		try { rmSync(root, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 }); }
+		catch (error) { console.warn('temp cleanup skipped:', error.message); }
+		for (const [name, value] of environment) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	}
+});
+
 test('Codex takes an additional message during its turn and waits for the original prompt when blocked', async (t) => {
 	const root = mkdtempSync(join(tmpdir(), 'pi-acp-codex-steer-'));
 	const workspace = join(root, 'workspace');

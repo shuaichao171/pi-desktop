@@ -214,6 +214,8 @@ function normalizeConfigPatch(
 
 export interface RemoteAccessController {
   getState(): UiRemoteAccessState;
+  isRunning(): boolean;
+  hasOperatingClients(): boolean;
   broadcastAgentEvent(envelope: AgentEventEnvelope): void;
   broadcastExtensionDialog(request: UiExtensionDialogRequest): void;
   broadcastExtensionDialogClosed(id: string): void;
@@ -228,6 +230,7 @@ export function registerRemoteAccessIpc(options: {
   readonly handlers: RemoteRpcHandlers;
   readonly requireTrustedSender: (event: IpcMainInvokeEvent) => void;
   readonly isMainWindow?: (win: Electron.BrowserWindow) => boolean;
+  readonly onServerStopped?: () => void | Promise<void>;
 }): RemoteAccessController {
   const configPath = join(options.userDataDir, 'remote-access.json');
   const authPath = join(options.userDataDir, 'remote-access-auth.json');
@@ -368,8 +371,10 @@ export function registerRemoteAccessIpc(options: {
       server.bindHost !== bindHost;
 
     if (needServerRestart && server) {
-      await server.stop();
+      const stopping = server;
       server = null;
+      try { await stopping.stop(); }
+      finally { await options.onServerStopped?.(); }
     }
 
     if (!next.enabled) {
@@ -578,6 +583,10 @@ export function registerRemoteAccessIpc(options: {
 
   return {
     getState: buildState,
+    isRunning: () => server !== null,
+    hasOperatingClients() {
+      return (server?.activeSocketCount('chat:operate') ?? 0) > 0;
+    },
     broadcastAgentEvent(envelope) {
       server?.broadcastEvent({ channel: 'agent-event', payload: envelope });
     },

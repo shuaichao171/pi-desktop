@@ -7,9 +7,36 @@ import { parseElicitationForm, type AcpElicitationResponse, type AcpFormRequest 
 import {
 	ACP_AUTH_REQUIRED, ACP_PROTOCOL_VERSION, AcpRequestError,
 	type AcpAvailableCommand, type AcpConfigOption, type AcpContentBlock, type AcpInitializeResult, type AcpNewSessionResult, type AcpPlanEntry,
-	type AcpPromptResult, type AcpRequestPermissionOutcome, type AcpRequestPermissionParams, type AcpSessionNotification, type AcpSteeringResult, type AcpStopReason, type AcpToolCall,
+	type AcpPromptResult, type AcpRequestPermissionOutcome, type AcpRequestPermissionParams, type AcpSessionNotification, type AcpSessionUpdate, type AcpSteeringResult, type AcpStopReason, type AcpToolCall,
 } from './protocol.ts';
-import { AcpTurnAssembler, type PiImageContent, type PiMessage, type PiShapedEvent } from './turnAssembler.ts';
+import { AcpTurnAssembler, contentText, type PiImageContent, type PiMessage, type PiShapedEvent } from './turnAssembler.ts';
+
+export interface AcpConversationOptions {
+	/**
+	 * How long work the agent started on its own stays open without new output.
+	 * `reply`: after a reply's text, with no tool running. `waiting`: after a tool
+	 * result or thinking, which the agent normally follows up on.
+	 */
+	unpromptedQuietMs?: { reply?: number; waiting?: number };
+}
+
+/** Quiet time after a reply's text that ends work the agent started on its own. */
+const UNPROMPTED_REPLY_QUIET_MS = 5_000;
+/** Quiet time after a tool result or thinking: the agent's next request can take a while. */
+const UNPROMPTED_WAITING_QUIET_MS = 120_000;
+/** After a stop, output of the stopped work that still arrives is dropped for this long. */
+const STOPPED_WORK_GRACE_MS = 3_000;
+
+/** Work the agent runs with no prompt of ours open (see `AcpConversation.onNotification`). */
+interface UnpromptedWork {
+	/** Answers its open permission questions as cancelled when the work ends. */
+	permission: AbortController;
+	timer: ReturnType<typeof setTimeout> | null;
+	/** What the agent produced last; decides how long silence means the work is done. */
+	last: 'reply' | 'waiting';
+	/** Permission or form requests the user has not answered yet. */
+	requests: number;
+}
 
 export interface AcpConversationHooks {
 	/** Pi-shaped events for the desktop's session event handler. */
@@ -28,6 +55,18 @@ export interface AcpConversationHooks {
 	onNativeSession(sessionId: string): void;
 	/** The agent process ended outside a turn. */
 	onExit(message: string): void;
+	/**
+	 * The agent started work with no prompt of ours open: Claude Code continuing
+	 * after a background command or `Monitor` event, a scheduled wakeup, ... Called
+	 * before the work's first output is emitted.
+	 */
+	onUnpromptedStart?(): void;
+	/**
+	 * That work ended: it went quiet, was stopped, failed with the agent process, or
+	 * a prompt took it over (`superseded`, the prompt's turn then reports the outcome).
+	 * `busy` already reflects the end when this runs.
+	 */
+	onUnpromptedEnd?(result: AcpTurnResult): void;
 	/** Rendered transcript used when the agent cannot resume its own session. */
 	historyContext(): string | null;
 	/** Settings the user chose earlier, applied again to a resumed session (agents reset them). */
@@ -91,16 +130,33 @@ export class AcpConversation {
 	private disposed = false;
 	/** Bumped by `cancel()`: every turn queued before it, running or waiting, is cancelled. */
 	private generation = 0;
+	/**
+	 * Work the agent runs with no prompt of ours open. Claude Code starts a turn on its
+	 * own when a background command ends (`<task-notification>`), and its ACP adapter
+	 * tells a plain ACP client nothing of it but the output. Without this the
+	 * conversation would look idle while the agent works, and the work's last reply
+	 * would never be closed or saved.
+	 */
+	private unprompted: UnpromptedWork | null = null;
+	/** Until then, output arriving with no turn open belongs to work a stop ended. */
+	private stoppedUntil = 0;
+	private readonly replyQuietMs: number;
+	private readonly waitingQuietMs: number;
 
-	constructor(config: UiAgentConfig, cwd: string, nativeSessionId: string | null, hooks: AcpConversationHooks) {
+	constructor(config: UiAgentConfig, cwd: string, nativeSessionId: string | null, hooks: AcpConversationHooks, options: AcpConversationOptions = {}) {
 		this.config = config;
 		this.cwd = cwd;
 		this.nativeSessionId = nativeSessionId;
 		this.hooks = hooks;
 		this.assembler = new AcpTurnAssembler({ cwd, provider: `acp:${config.id}`, model: config.displayName });
+		this.replyQuietMs = options.unpromptedQuietMs?.reply ?? UNPROMPTED_REPLY_QUIET_MS;
+		this.waitingQuietMs = options.unpromptedQuietMs?.waiting ?? UNPROMPTED_WAITING_QUIET_MS;
 	}
 
-	get busy(): boolean { return this.activeTurns > 0; }
+	/** A prompt of ours runs or waits, or the agent works on its own. */
+	get busy(): boolean { return this.activeTurns > 0 || this.unprompted !== null; }
+	/** A prompt of ours runs or waits (not counting work the agent started on its own). */
+	get prompting(): boolean { return this.activeTurns > 0; }
 	get supportsImages(): boolean { return this.initialize?.agentCapabilities?.promptCapabilities?.image === true; }
 	get supportsSteering(): boolean { return this.config.steer === true || this.supportsNativeSteering; }
 
@@ -115,6 +171,8 @@ export class AcpConversation {
 	/** Queue a turn behind any running one; resolves when the turn ends. */
 	prompt(input: AcpTurnInput): Promise<AcpTurnResult> {
 		if (this.disposed) return Promise.reject(new Error('会话已关闭'));
+		// Work the agent runs on its own continues inside this prompt's turn.
+		this.supersedeUnprompted();
 		this.activeTurns += 1;
 		const generation = this.generation;
 		const run = this.turn.then(() => this.runTurn(input, generation)).finally(() => { this.activeTurns -= 1; });
@@ -122,12 +180,17 @@ export class AcpConversation {
 		return run;
 	}
 
-	/** Cancel the running turn and the ones queued behind it; pending permission questions resolve as cancelled. */
+	/**
+	 * Cancel the running turn and the ones queued behind it, or the work the agent
+	 * started on its own; pending permission questions resolve as cancelled.
+	 */
 	cancel(): void {
 		if (!this.busy) return;
 		this.generation += 1;
 		this.permissionAbort?.abort();
 		if (this.sessionId) this.connection?.notify('session/cancel', { sessionId: this.sessionId });
+		// No prompt response will report this work's end: it ends now.
+		this.endUnprompted('cancelled');
 	}
 
 	/** Start the agent and its session ahead of the first turn. */
@@ -171,6 +234,9 @@ export class AcpConversation {
 
 	async dispose(): Promise<void> {
 		this.disposed = true;
+		const work = this.unprompted;
+		this.unprompted = null;
+		if (work?.timer) clearTimeout(work.timer);
 		this.permissionAbort?.abort();
 		const connection = this.connection;
 		this.connection = null;
@@ -247,6 +313,7 @@ export class AcpConversation {
 
 	private async runTurn(input: AcpTurnInput, generation: number): Promise<AcpTurnResult> {
 		const cancelled = this.cancelledSince(generation);
+		this.supersedeUnprompted();
 		const user = this.assembler.userMessage(input.text, input.images ?? []);
 		this.apply(user);
 		input.onStarted?.();
@@ -316,8 +383,63 @@ export class AcpConversation {
 	}
 
 	private finish(stopReason: AcpStopReason | 'error', message?: string): AcpTurnResult {
+		if (stopReason === 'cancelled') this.stoppedUntil = Date.now() + STOPPED_WORK_GRACE_MS;
 		this.apply(this.assembler.finish(stopReason, message));
 		return { stopReason };
+	}
+
+	/**
+	 * Output (or a question) arrived with no prompt of ours open: the agent works on
+	 * its own. The work counts as a turn until it ends (see `scheduleUnpromptedEnd`).
+	 */
+	private beginUnprompted(): void {
+		const permission = new AbortController();
+		this.unprompted = { permission, timer: null, last: 'reply', requests: 0 };
+		this.permissionAbort = permission;
+		this.hooks.onUnpromptedStart?.();
+	}
+
+	/**
+	 * The agent tells a plain ACP client nothing of the end of work it started on its
+	 * own, so silence ends it: briefly after a reply's text, much later after a tool
+	 * result or thinking (its next model request follows). A running tool or an open
+	 * question keeps it open. Output after a premature end starts new work.
+	 */
+	private scheduleUnpromptedEnd(): void {
+		const work = this.unprompted;
+		if (!work) return;
+		if (work.timer) clearTimeout(work.timer);
+		work.timer = null;
+		if (work.requests > 0 || this.assembler.hasOpenTools) return;
+		work.timer = setTimeout(() => { if (this.unprompted === work) this.endUnprompted('end_turn'); }, work.last === 'reply' ? this.replyQuietMs : this.waitingQuietMs);
+		work.timer.unref?.();
+	}
+
+	/** End the work the agent started on its own: its reply is closed and saved, unfinished tools end. */
+	private endUnprompted(stopReason: AcpStopReason | 'error', message?: string): void {
+		const work = this.unprompted;
+		if (!work) return;
+		this.unprompted = null;
+		if (work.timer) clearTimeout(work.timer);
+		work.permission.abort();
+		if (this.permissionAbort === work.permission) this.permissionAbort = null;
+		this.finish(stopReason, message);
+		this.hooks.onUnpromptedEnd?.({ stopReason, ...(stopReason === 'error' ? { error: new Error(message || `${this.config.displayName} 调用失败`) } : {}) });
+	}
+
+	/**
+	 * A prompt of ours takes the work over: the reply so far closes, its tools keep
+	 * running into the prompt's turn. Like a steer, an open question is cancelled.
+	 */
+	private supersedeUnprompted(): void {
+		const work = this.unprompted;
+		if (!work) return;
+		this.unprompted = null;
+		if (work.timer) clearTimeout(work.timer);
+		work.permission.abort();
+		if (this.permissionAbort === work.permission) this.permissionAbort = null;
+		this.apply(this.assembler.split());
+		this.hooks.onUnpromptedEnd?.({ stopReason: 'end_turn', superseded: true });
 	}
 
 	private apply(output: ReturnType<AcpTurnAssembler['update']>): void {
@@ -363,8 +485,13 @@ export class AcpConversation {
 			onNotification: (method, params) => this.onNotification(method, params),
 			onRequest: (method, params, signal) => this.onRequest(method, params, signal),
 			onExit: ({ expected, code, stderr }) => {
-				if (this.connection === connection) { this.connection = null; this.sessionId = null; }
-				if (!expected && !this.disposed && !this.busy) this.hooks.onExit(`${this.config.displayName} 进程已退出（${code ?? '未知'}）${stderr ? `：${stderr.split('\n').at(-1)}` : ''}`);
+				const current = this.connection === connection;
+				if (current) { this.connection = null; this.sessionId = null; }
+				if (!current || expected || this.disposed) return;
+				const message = `${this.config.displayName} 进程已退出（${code ?? '未知'}）${stderr ? `：${stderr.split('\n').at(-1)}` : ''}`;
+				// Work the agent ran on its own has no prompt to fail: it fails here.
+				if (this.unprompted) this.endUnprompted('error', message);
+				else if (!this.busy) this.hooks.onExit(message);
 			},
 		});
 		this.connection = connection;
@@ -483,7 +610,7 @@ export class AcpConversation {
 	}
 
 	private onNotification(method: string, params: unknown): void {
-		if (method !== 'session/update' || !params || typeof params !== 'object') return;
+		if (this.disposed || method !== 'session/update' || !params || typeof params !== 'object') return;
 		const notification = params as AcpSessionNotification;
 		if (!notification.update || (this.sessionId && notification.sessionId !== this.sessionId && !this.replaying)) return;
 		const settings = notification.update as { sessionUpdate?: unknown; configOptions?: unknown; currentModeId?: unknown };
@@ -503,35 +630,96 @@ export class AcpConversation {
 			}
 			return;
 		}
+		const output = this.workOutput(notification.update);
+		if (output && !this.sessionId) return;
+		if (output && this.activeTurns === 0 && !this.unprompted) {
+			// Output of work a stop just ended: the stop already closed that work.
+			if (Date.now() < this.stoppedUntil) return;
+			if (output.starts) this.beginUnprompted();
+		}
 		this.apply(this.assembler.update(notification.update));
+		if (output && this.unprompted) {
+			this.unprompted.last = output.kind;
+			this.scheduleUnpromptedEnd();
+		}
+	}
+
+	/**
+	 * Whether an update is the agent's work (a reply, thinking, a tool), and whether
+	 * it can start work when no turn is open: a late update for a tool call that
+	 * already ended cannot. `kind`: what silence after it means (see `scheduleUnpromptedEnd`).
+	 */
+	private workOutput(update: AcpSessionUpdate): { kind: UnpromptedWork['last']; starts: boolean } | null {
+		const value = update as { sessionUpdate?: unknown; content?: AcpContentBlock; toolCallId?: unknown };
+		switch (value.sessionUpdate) {
+			case 'agent_message_chunk': return contentText(value.content) ? { kind: 'reply', starts: true } : null;
+			case 'agent_thought_chunk': return contentText(value.content) ? { kind: 'waiting', starts: true } : null;
+			case 'tool_call':
+				return typeof value.toolCallId === 'string' && value.toolCallId ? { kind: 'waiting', starts: true } : null;
+			case 'tool_call_update': {
+				if (typeof value.toolCallId !== 'string' || !value.toolCallId) return null;
+				const known = this.assembler.isOpenTool(value.toolCallId);
+				if (!known && this.assembler.isEndedTool(value.toolCallId)) return null;
+				return { kind: 'waiting', starts: !known };
+			}
+			default: return null;
+		}
 	}
 
 	private async onRequest(method: string, params: unknown, requestSignal: AbortSignal): Promise<unknown> {
 		if (method === 'session/request_permission') {
 			const request = params as AcpRequestPermissionParams;
 			if (!request || !Array.isArray(request.options) || !request.toolCall) throw new AcpRequestError({ code: -32602, message: 'Invalid params' });
-			if (request.sessionId !== this.sessionId || this.replaying || this.disposed) return { outcome: { outcome: 'cancelled' } };
+			if (!this.sessionId || request.sessionId !== this.sessionId || this.replaying || this.disposed || requestSignal.aborted) return { outcome: { outcome: 'cancelled' } };
+			const work = this.questionWork();
 			const signal = this.permissionAbort ? AbortSignal.any([this.permissionAbort.signal, requestSignal]) : AbortSignal.abort();
 			if (signal.aborted) return { outcome: { outcome: 'cancelled' } };
 			const bypass = this.hooks.bypassApprovals?.() ? bypassOption(request, this.assembler.toolForPermission(request.toolCall)) : null;
 			if (bypass) return { outcome: { outcome: 'selected', optionId: bypass } };
 			const permission = this.config.id === 'antigravity' ? { ...request, toolCall: this.assembler.toolForPermission(request.toolCall) } : request;
-			const outcome = await this.hooks.requestPermission(permission, signal).catch((): AcpRequestPermissionOutcome => ({ outcome: 'cancelled' }));
+			const outcome = await this.whileAsked(work, () => this.hooks.requestPermission(permission, signal)).catch((): AcpRequestPermissionOutcome => ({ outcome: 'cancelled' }));
 			return { outcome };
 		}
 		if (method === 'elicitation/create') {
-			// Codex asks to approve an MCP tool call with a form; bypass accepts it like any permission request.
-			const toolApproval = params as { sessionId?: unknown; mode?: unknown; _meta?: { codex_approval_kind?: unknown } } | null;
-			if (toolApproval?.mode === 'form' && toolApproval._meta?.codex_approval_kind === 'mcp_tool_call' && toolApproval.sessionId === this.sessionId
-				&& !this.replaying && !this.disposed && this.hooks.bypassApprovals?.()) return { action: 'accept', content: {} };
 			const request = parseElicitationForm(params);
-			if (request.sessionId !== this.sessionId || this.replaying || this.disposed) return { action: 'cancel' };
+			if (!this.sessionId || request.sessionId !== this.sessionId || this.replaying || this.disposed || requestSignal.aborted) return { action: 'cancel' };
 			// Codex's async questions belong to the session, even after the prompt ends.
-			const signal = !request.async && this.permissionAbort ? AbortSignal.any([requestSignal, this.permissionAbort.signal]) : requestSignal;
+			const work = request.async ? null : this.questionWork();
+			const signal = request.async ? requestSignal : this.permissionAbort
+				? AbortSignal.any([requestSignal, this.permissionAbort.signal]) : AbortSignal.abort();
 			if (signal.aborted) return { action: 'cancel' };
-			return await this.hooks.requestElicitation(request, signal);
+			// A synchronous MCP approval also starts work when it is the first frame, even if bypass answers it.
+			const metadata = (params as { _meta?: { codex_approval_kind?: unknown } })._meta;
+			if (metadata?.codex_approval_kind === 'mcp_tool_call' && this.hooks.bypassApprovals?.()) return { action: 'accept', content: {} };
+			return await this.whileAsked(work, () => this.hooks.requestElicitation(request, signal));
 		}
 		throw new AcpRequestError({ code: -32601, message: `Method not found: ${method}` });
+	}
+
+	/**
+	 * A question with no turn open comes from work the agent runs on its own (unless a
+	 * stop just ended that work). Returns the work the question belongs to, if any.
+	 */
+	private questionWork(): UnpromptedWork | null {
+		if (this.activeTurns === 0 && !this.unprompted && !this.disposed && Date.now() >= this.stoppedUntil) {
+			this.beginUnprompted();
+			// The question is its first sign (bypass may answer it at once): the work
+			// still ends if no output follows; the tool it asks for normally does.
+			this.unprompted!.last = 'waiting';
+			this.scheduleUnpromptedEnd();
+		}
+		return this.unprompted;
+	}
+
+	/** An open question keeps the agent's own work from ending while the user decides. */
+	private async whileAsked<T>(work: UnpromptedWork | null, ask: () => Promise<T>): Promise<T> {
+		if (!work) return ask();
+		work.requests += 1;
+		this.scheduleUnpromptedEnd();
+		try { return await ask(); } finally {
+			work.requests -= 1;
+			if (this.unprompted === work) this.scheduleUnpromptedEnd();
+		}
 	}
 }
 

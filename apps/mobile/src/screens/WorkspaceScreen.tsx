@@ -53,9 +53,12 @@ export function WorkspaceScreen({ onBack }: WorkspaceScreenProps) {
   const [error, setError] = useState<string | null>(null);
 
   const snapshotCwd = snapshot?.cwd ?? '';
+  const connected = connection.phase === 'connected';
+  const connecting = connection.phase === 'connecting' || connection.phase === 'reconnecting';
   const sessionId = snapshot?.sessionId ?? '';
   const sessionPath = snapshot?.sessionPath ?? '';
   const fileChanges = snapshot?.fileChanges;
+  const diffSessionId = tab === 'changes' ? sessionId : '';
 
   const loadReqIdRef = useRef(0);
   const viewerReqIdRef = useRef(0);
@@ -91,21 +94,21 @@ export function WorkspaceScreen({ onBack }: WorkspaceScreenProps) {
   }, [connection.phase]);
 
   const loadCurrent = useCallback(async () => {
-    if (connection.phase !== 'connected') return;
+    if (connection.phase !== 'connected' || !snapshotCwd || (tab === 'changes' && !diffSessionId)) return;
     const reqId = ++loadReqIdRef.current;
     setLoading(true);
     setError(null);
     try {
       if (tab === 'files') {
-        const nextEntries = await listFiles(effectiveDir);
+        const nextEntries = await listFiles(snapshotCwd, effectiveDir);
         if (reqId !== loadReqIdRef.current) return;
         setEntries(nextEntries);
       } else if (tab === 'git') {
-        const nextStatus = await getGitStatus();
+        const nextStatus = await getGitStatus(snapshotCwd);
         if (reqId !== loadReqIdRef.current) return;
         setGitStatus(nextStatus);
       } else {
-        const nextDiffs = await getFileChangeDiffs({ kind: 'conversation' });
+        const nextDiffs = await getFileChangeDiffs(diffSessionId, { kind: 'conversation' });
         if (reqId !== loadReqIdRef.current) return;
         setChangeDiffs(nextDiffs);
       }
@@ -117,7 +120,7 @@ export function WorkspaceScreen({ onBack }: WorkspaceScreenProps) {
         setLoading(false);
       }
     }
-  }, [connection.phase, tab, effectiveDir, listFiles, getGitStatus, getFileChangeDiffs]);
+  }, [connection.phase, snapshotCwd, tab, effectiveDir, diffSessionId, listFiles, getGitStatus, getFileChangeDiffs]);
 
   // Only react to session / fileChanges updates while viewing the Thread Diffs tab.
   const changesFileTrigger = tab === 'changes' ? fileChanges : null;
@@ -148,10 +151,11 @@ export function WorkspaceScreen({ onBack }: WorkspaceScreenProps) {
   }, [viewer, closeViewer]);
 
   const openFile = async (relativePath: string) => {
+    if (!connected || !snapshotCwd) return;
     const reqId = ++viewerReqIdRef.current;
     setError(null);
     try {
-      const content = await readFile(relativePath);
+      const content = await readFile(snapshotCwd, relativePath);
       if (reqId !== viewerReqIdRef.current) return;
       setViewer({ title: relativePath, body: content, isDiff: false });
     } catch (err) {
@@ -161,10 +165,11 @@ export function WorkspaceScreen({ onBack }: WorkspaceScreenProps) {
   };
 
   const openGitDiff = async (relativePath: string) => {
+    if (!connected || !snapshotCwd) return;
     const reqId = ++viewerReqIdRef.current;
     setError(null);
     try {
-      const diff = await getGitDiff(relativePath, 'all');
+      const diff = await getGitDiff(snapshotCwd, relativePath, 'all');
       if (reqId !== viewerReqIdRef.current) return;
       setViewer({ title: relativePath, body: diff || t('files.noDiff'), isDiff: true });
     } catch (err) {
@@ -208,7 +213,7 @@ export function WorkspaceScreen({ onBack }: WorkspaceScreenProps) {
     [viewer?.isDiff, theme],
   );
 
-  if (connection.phase !== 'connected') {
+  if (!connected && (!snapshot || !connecting)) {
     return (
       <View style={[styles.container, { backgroundColor: theme.bg }]}>
         <Header title={t('files.title')} onBack={onBack} />
@@ -302,6 +307,7 @@ export function WorkspaceScreen({ onBack }: WorkspaceScreenProps) {
                 <React.Fragment key={entry.path}>
                   {index > 0 ? <Separator /> : null}
                   <Pressable
+                    disabled={!connected}
                     onPress={() => {
                       if (entry.kind === 'directory') setCurrentDir(entry.path);
                       else void openFile(entry.path);
@@ -337,6 +343,7 @@ export function WorkspaceScreen({ onBack }: WorkspaceScreenProps) {
                   <React.Fragment key={entry.path}>
                     {index > 0 ? <Separator /> : null}
                     <Pressable
+                      disabled={!connected}
                       onPress={() => void openGitDiff(entry.path)}
                       style={({ pressed }) => [styles.row, pressed && { backgroundColor: theme.surface }]}
                     >

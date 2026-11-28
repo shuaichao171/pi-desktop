@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
+import { InputQueueController } from '../packages/ui/src/inputQueueController.ts';
 import { selectStartupReady, useChatStore } from '../packages/ui/src/store.ts';
 
 const baseSnapshot = {
@@ -1274,4 +1275,119 @@ test('deleting a session hides its row at once, keeps listings from restoring it
   assert.deepEqual(paths(), [rows[0].path, rows[2].path], 'a failed delete puts the row back in its place');
   assert.deepEqual(visible(), [rows[0].path, rows[2].path]);
   assert.match(useChatStore.getState().error ?? '', /disk busy/);
+});
+
+test('handoffToAgent holds navigationPending until the transition resolves so queue reads and branch sync wait for ready', async () => {
+  const cwd = baseSnapshot.cwd;
+  const targetPath = 'C:\\sessions\\codex-handoff.jsonl';
+  const host = createBridge({
+    snapshot: {
+      ...baseSnapshot,
+      agent: { id: 'antigravity', kind: 'acp', displayName: 'Antigravity', accentColor: '#3186FF', capabilities: { modelSelection: true, thinkingLevels: false, steer: false, slashCommands: true, nativeSessions: true } },
+      messages: [{ id: 'u-1', order: 0, runId: null, role: 'user', text: 'hello', status: 'done' }],
+    },
+  });
+  let inTransition = false;
+  let queueReads = 0;
+  let treeReads = 0;
+  const handoff = deferred();
+  host.bridge.handoffToAgent = async () => {
+    inTransition = true;
+    try {
+      await handoff.promise;
+    } finally {
+      inTransition = false;
+    }
+  };
+  host.bridge.getInputQueue = async (scope) => {
+    queueReads += 1;
+    if (inTransition) throw new Error('会话正在切换，请稍后再试');
+    return { scope, version: 1, paused: false, items: [] };
+  };
+  host.bridge.mutateInputQueue = async (request) => ({ scope: request.scope, version: 2, paused: false, items: [] });
+  host.bridge.getSessionTree = async () => {
+    treeReads += 1;
+    if (inTransition) throw new Error('会话正在切换，请稍后再试');
+    return [];
+  };
+  useChatStore.getState().setBridge(host.bridge);
+  await settle();
+  treeReads = 0;
+
+  const switching = useChatStore.getState().handoffToAgent('codex');
+  assert.equal(useChatStore.getState().navigationPending, true, 'handoff enters navigationPending immediately');
+
+  // Host emits reset -> ready -> idle while AgentService.transition is still active (e.g. trimming contexts).
+  host.emit(2, { type: 'reset', cwd });
+  host.emit(3, {
+    ...baseSnapshot,
+    type: 'ready',
+    cwd,
+    sessionId: 'session-codex',
+    sessionPath: targetPath,
+    agent: { id: 'codex', kind: 'acp', displayName: 'Codex', accentColor: '#10A37F', capabilities: { modelSelection: true, thinkingLevels: false, steer: false, slashCommands: true, nativeSessions: true } },
+    messages: [{ id: 'h-1', order: 0, runId: null, role: 'system', systemKind: 'handoff', text: '上下文交接：Antigravity → Codex', handoff: { direction: 'from', sessionPath: baseSnapshot.sessionPath, fromAgent: 'Antigravity', toAgent: 'Codex' }, status: 'done' }],
+    activities: [],
+  });
+  host.emit(4, { type: 'status', status: 'idle' });
+  await settle();
+
+  assert.equal(useChatStore.getState().navigationPending, true, 'ready/idle before RPC settlement must not clear navigationPending');
+  assert.equal(treeReads, 0, 'ready-time branch sync waits for the handoff transition to settle');
+
+  // Mirror useInputQueue's live scope guard: reads stay blocked until handoff resolves.
+  const scope = { cwd, sessionPath: targetPath, sessionId: 'session-codex' };
+  const controller = new InputQueueController(host.bridge, scope, () => {
+    const current = useChatStore.getState();
+    return current.bridge === host.bridge && current.cwd === scope.cwd && current.sessionPath === scope.sessionPath
+      && current.sessionId === scope.sessionId && !current.navigationPending && !current.sessionLoading
+      && (current.status === 'busy' || current.status === 'idle');
+  });
+  controller.setEnabled(true);
+  assert.equal(await controller.refresh(), null, 'queue refresh is gated while handoff is still transitioning');
+  assert.equal(queueReads, 0);
+  assert.equal(controller.getSnapshot().error, '');
+
+  handoff.resolve();
+  await switching;
+  await settle();
+
+  assert.equal(useChatStore.getState().navigationPending, false);
+  assert.equal(useChatStore.getState().defaultAgentId, 'codex');
+  assert.equal(treeReads, 1, 'pending branch sync flushes once handoff settles');
+  const queue = await controller.refresh();
+  assert.equal(queueReads, 1);
+  assert.equal(queue?.version, 1);
+  assert.equal(controller.getSnapshot().error, '');
+});
+
+test('handoffToAgent clears navigationPending and records settingsError on failure, and ignores superseded outcomes', async () => {
+  const host = createBridge();
+  const failure = deferred();
+  host.bridge.handoffToAgent = () => failure.promise;
+  useChatStore.getState().setBridge(host.bridge);
+  await settle();
+
+  const failing = useChatStore.getState().handoffToAgent('codex');
+  assert.equal(useChatStore.getState().navigationPending, true);
+  failure.reject(new Error('Codex 已停用，请在设置中启用'));
+  await assert.rejects(failing, /已停用/);
+  assert.equal(useChatStore.getState().navigationPending, false);
+  assert.match(useChatStore.getState().settingsError ?? '', /已停用/);
+
+  // A superseded handoff must neither clear the newer navigation nor overwrite defaultAgentId/settingsError.
+  const first = deferred();
+  const second = deferred();
+  host.bridge.handoffToAgent = () => first.promise;
+  host.bridge.switchSession = () => second.promise;
+  useChatStore.setState({ settingsError: null, defaultAgentId: 'antigravity' });
+  const stale = useChatStore.getState().handoffToAgent('codex');
+  const newer = useChatStore.getState().switchSession('C:\\sessions\\two.jsonl');
+  first.resolve();
+  await stale;
+  assert.equal(useChatStore.getState().navigationPending, true, 'a superseded handoff cannot end the newer navigation');
+  assert.equal(useChatStore.getState().defaultAgentId, 'antigravity', 'a superseded handoff cannot overwrite defaultAgentId');
+  second.resolve();
+  await newer;
+  assert.equal(useChatStore.getState().navigationPending, false);
 });

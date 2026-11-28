@@ -33,7 +33,7 @@ platform 35 + build-tools 35, NDK 27.1.12297006 (Gradle downloads missing SDK pa
 
 ```bash
 npx expo prebuild --platform android --no-install
-# android/local.properties: use forward slashes, e.g. sdk.dir=E:/Android/sdk
+# android/local.properties: set sdk.dir=<ANDROID_SDK_DIR> with forward slashes
 cd android
 ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a          # real phones
 ./gradlew assembleRelease "-PreactNativeArchitectures=arm64-v8a,x86_64"  # + x86_64 emulators

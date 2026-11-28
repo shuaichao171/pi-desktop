@@ -20,6 +20,8 @@ test('remote workspace keys follow the desktop sidebar aliasing rules', () => {
   assert.equal(remoteWorkspaceKey('\\\\NAS\\Share\\Proj'), '//nas/share/proj');
   // POSIX paths stay case-sensitive.
   assert.notEqual(remoteWorkspaceKey('/home/me/Repo'), remoteWorkspaceKey('/home/me/repo'));
+  assert.equal(remoteWorkspaceKey('/'), '/');
+  assert.equal(remoteWorkspaceKey(''), '');
   assert.equal(isRemoteConversationWorkspace('c:/users/me/pidesktopworkspace/conversation-1', ['C:\\Users\\Me\\PiDesktopWorkspace\\conversation-1']), true);
   assert.equal(isRemoteConversationWorkspace('C:\\Users\\Me\\Repo', ['C:\\Users\\Me\\PiDesktopWorkspace']), false);
 });

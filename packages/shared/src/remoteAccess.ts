@@ -281,30 +281,30 @@ export interface RemoteRpcMethodMap {
   'agent.listAgents': { params: void; result: UiAgentStatus[] };
   'agent.getInputQueue': { params: { scope: UiInputQueueScope }; result: UiInputQueue };
   'agent.getPendingExtensionDialogs': { params: void; result: UiExtensionDialogRequest[] };
-  'agent.getFileChangeDiffs': { params: { scope: UiFileDiffScope }; result: UiFileDiff[] };
+  'agent.getFileChangeDiffs': { params: { scope: UiFileDiffScope; sessionId?: string }; result: UiFileDiff[] };
   'agent.getSessionStats': { params: void; result: UiSessionStats };
   'agent.getMessageAttachment': { params: { sessionPath: string; messageId: string; index: number }; result: UiAttachment };
   'agent.getToolResultImage': { params: { sessionPath: string; toolCallId: string; index: number }; result: UiAttachment };
 
   'agent.prompt': { params: { text: string; behavior?: 'steer' | 'followUp'; attachments?: UiAttachment[]; sessionId?: string }; result: { ok: true } };
   'agent.processPdfInput': { params: UiPdfInputRequest; result: UiPdfInputResult };
-  'agent.abort': { params: void; result: { ok: true } };
+  'agent.abort': { params: { sessionId?: string } | void; result: { ok: true } };
   'agent.newSession': { params: { cwd?: string } | void; result: UiNewSessionReceipt | null };
   'agent.switchWorkspace': { params: { cwd: string; fresh?: boolean }; result: { ok: true } };
-  'agent.switchSession': { params: { path: string }; result: { ok: true } };
-  'agent.setModel': { params: { provider: string; id: string }; result: { ok: true } };
-  'agent.setThinkingLevel': { params: { level: UiThinkingLevel }; result: { ok: true } };
-  'agent.setSessionAgent': { params: { agentId: string }; result: { ok: true; agent?: UiAgentDescriptor } };
-  'agent.setAgentOption': { params: { optionId: string; value: string }; result: { ok: true } };
-  'agent.updateQueuedMessage': { params: { id: string; action: 'edit' | 'remove' | 'steer'; text?: string }; result: { ok: true } };
-  'agent.interruptShellTools': { params: { toolCallId?: string } | void; result: { interrupted: number } };
-  'agent.stopBackgroundTask': { params: { taskId: string }; result: { stopped: boolean } };
+  'agent.switchSession': { params: { path: string; cwd?: string }; result: { ok: true } };
+  'agent.setModel': { params: { provider: string; id: string; sessionId?: string }; result: { ok: true } };
+  'agent.setThinkingLevel': { params: { level: UiThinkingLevel; sessionId?: string }; result: { ok: true } };
+  'agent.setSessionAgent': { params: { agentId: string; sessionId?: string }; result: { ok: true; agent?: UiAgentDescriptor } };
+  'agent.setAgentOption': { params: { optionId: string; value: string; sessionId?: string }; result: { ok: true } };
+  'agent.updateQueuedMessage': { params: { id: string; action: 'edit' | 'remove' | 'steer'; text?: string; sessionId?: string }; result: { ok: true } };
+  'agent.interruptShellTools': { params: { toolCallId?: string; sessionId?: string } | void; result: { interrupted: number } };
+  'agent.stopBackgroundTask': { params: { taskId: string; sessionId?: string }; result: { stopped: boolean } };
   'agent.respondExtensionDialog': { params: { id: string; value: UiExtensionDialogResponse }; result: { ok: true } };
 
-  'workspace.listEntries': { params: { relativePath?: string } | void; result: WorkspaceEntry[] };
-  'workspace.readFile': { params: { relativePath: string }; result: { path: string; content: string } };
-  'workspace.gitStatus': { params: void; result: WorkspaceGitStatus };
-  'workspace.gitDiff': { params: { relativePath: string; source?: 'staged' | 'unstaged' | 'all' }; result: { path: string; diff: string } };
+  'workspace.listEntries': { params: { relativePath?: string; cwd?: string } | void; result: WorkspaceEntry[] };
+  'workspace.readFile': { params: { relativePath: string; cwd?: string }; result: { path: string; content: string } };
+  'workspace.gitStatus': { params: { cwd?: string } | void; result: WorkspaceGitStatus };
+  'workspace.gitDiff': { params: { relativePath: string; source?: 'staged' | 'unstaged' | 'all'; cwd?: string }; result: { path: string; diff: string } };
   'workspace.branches': { params: void; result: WorkspaceBranches };
 }
 
