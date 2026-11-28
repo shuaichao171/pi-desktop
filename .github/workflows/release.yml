@@ -84,7 +84,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: node scripts/sync-pi.mjs --verify
       - run: pnpm typecheck
-      - run: pnpm test
+      - run: node scripts/run-tests.mjs --test-concurrency=1
       - name: Build Windows packages and update metadata
         shell: pwsh
         env:

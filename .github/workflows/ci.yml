@@ -21,7 +21,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: node scripts/sync-pi.mjs --verify
       - run: pnpm typecheck
-      - run: pnpm test
+      - run: node scripts/run-tests.mjs --test-concurrency=1
       - run: pnpm build
       - run: pnpm pack:dir
       - name: Verify packaged Pi runtime
