@@ -7,16 +7,17 @@ import {
   Pressable,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { agentCapabilities, type UiMessage, type UiToolActivity } from '@pidesktop/shared';
+import { agentCapabilities, type UiAttachment, type UiMessage, type UiToolActivity } from '@pidesktop/shared';
 import { useRemote } from '../runtime/remoteStore';
 import { font, radius, space, useTheme } from '../theme';
 import { t, thinkingLabel } from '../i18n';
 import { ApprovalCard } from '../components/ApprovalCard';
 import { BackgroundTasksStrip } from '../components/BackgroundTasksStrip';
+import { ChatAttachment } from '../components/ChatAttachment';
+import { ChatComposer } from '../components/ChatComposer';
 import { ModelAgentSheet } from '../components/ModelAgentSheet';
 import { Markdown } from '../components/Markdown';
 import { copyText } from '../components/copy';
@@ -77,9 +78,13 @@ const MessageRow = memo(function MessageRow({ message }: { message: UiMessage })
   };
 
   if (message.role === 'user') {
+    const omitted = (message.attachmentsOmitted ?? 0) - (message.attachmentReferences?.length ?? 0);
     return (
       <Pressable onLongPress={copyMessage} style={[styles.userBubble, { backgroundColor: theme.userBubble }]}>
-        <Text style={[styles.messageText, { color: theme.text }]}>{message.text}</Text>
+        {message.text ? <Text style={[styles.messageText, { color: theme.text }]}>{message.text}</Text> : null}
+        {message.attachments?.map((attachment, index) => <ChatAttachment key={`attached:${index}`} attachment={attachment} />)}
+        {message.attachmentReferences?.map((attachment) => <ChatAttachment key={`reference:${attachment.index}`} attachment={attachment} />)}
+        {omitted > 0 ? <Text style={{ color: theme.textSubtle, fontSize: font.small }}>{t('chat.hiddenAttachments', { n: omitted })}</Text> : null}
       </Pressable>
     );
   }
@@ -170,6 +175,7 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const {
+    activeEnvironment,
     connection,
     canOperate,
     snapshot,
@@ -179,6 +185,7 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
     agents,
     refreshNavigationData,
     sendPrompt,
+    processPdfInput,
     abortTurn,
     interruptShellTools,
     stopBackgroundTask,
@@ -190,7 +197,6 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
     setAgentOption,
   } = useRemote();
 
-  const [draft, setDraft] = useState('');
   const [busyMode, setBusyMode] = useState<'followUp' | 'steer'>('followUp');
   const [pickerOpen, setPickerOpen] = useState(false);
   // The host lists no models until its runtime has a session, so fetch again every time the sheet opens.
@@ -200,12 +206,10 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
   }, [refreshNavigationData]);
   const [sendError, setSendError] = useState<string | null>(null);
   const [dismissedSnapshotError, setDismissedSnapshotError] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
 
   const listRef = useRef<FlatList<TimelineRow>>(null);
   const isNearBottomRef = useRef(true);
   const forceScrollNextRef = useRef(false);
-  const sendingRef = useRef(false);
 
   const sessionKey = `${snapshot?.sessionId ?? ''}|${snapshot?.sessionPath ?? ''}`;
   const snapshotError = snapshot?.error ?? null;
@@ -272,26 +276,12 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
     }
   };
 
-  const handleSend = async () => {
-    const text = draft.trim();
-    if (!text || !canOperate || sendingRef.current) return;
-    sendingRef.current = true;
-    setSending(true);
-    setDraft('');
-    setSendError(null);
+  const handleSend = async (text: string, attachments: UiAttachment[]) => {
     isNearBottomRef.current = true;
     forceScrollNextRef.current = true;
     const effectiveBehavior = isBusy ? (supportsSteer ? busyMode : 'followUp') : undefined;
-    try {
-      await sendPrompt(text, effectiveBehavior);
-      listRef.current?.scrollToEnd({ animated: true });
-    } catch (err) {
-      setDraft((curr) => curr || text);
-      setSendError(err instanceof Error ? err.message : String(err));
-    } finally {
-      sendingRef.current = false;
-      setSending(false);
-    }
+    await sendPrompt(text, effectiveBehavior, attachments.length ? attachments : undefined, snapshot?.sessionId ?? undefined);
+    listRef.current?.scrollToEnd({ animated: true });
   };
 
   if (!snapshot) {
@@ -316,8 +306,6 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
   ]
     .filter(Boolean)
     .join(' · ');
-  const hasDraft = draft.trim().length > 0;
-  const canSend = canOperate && connected && hasDraft && !sending;
   const placeholder = !canOperate
     ? t('chat.readOnly')
     : isBusy
@@ -411,9 +399,10 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
           <Text style={[styles.queueLabel, { color: theme.textMuted }]}>{t('chat.queued', { n: snapshot.queuedMessages.length })}</Text>
           {snapshot.queuedMessages.map((q) => (
             <View key={q.id} style={styles.queueRow}>
-              <Text style={{ color: theme.text, flex: 1, fontSize: font.small }} numberOfLines={1}>
-                {q.text}
-              </Text>
+              <View style={styles.flex}>
+                {q.text ? <Text style={{ color: theme.text, fontSize: font.small }} numberOfLines={1}>{q.text}</Text> : null}
+                {q.attachments?.map((attachment, index) => <ChatAttachment key={index} attachment={attachment} />)}
+              </View>
               {canOperate ? (
                 <>
                   {supportsSteer ? (
@@ -454,44 +443,17 @@ export function ChatScreen({ onBack, onOpenFiles }: ChatScreenProps) {
             {hasRunningShell ? (
               <TextAction label={t('chat.interruptShell')} tone="danger" onPress={() => void runControl(() => interruptShellTools())} />
             ) : null}
+            <TextAction label={t('common.stop')} tone="danger" onPress={() => void runControl(() => abortTurn())} />
           </View>
         ) : null}
-        <View style={[styles.composer, { backgroundColor: theme.surface }]}>
-          <TextInput
-            value={draft}
-            onChangeText={setDraft}
-            editable={canOperate}
-            multiline
-            placeholder={placeholder}
-            placeholderTextColor={theme.textMuted}
-            style={[styles.input, { color: theme.text }]}
-          />
-          {isBusy && canOperate && !hasDraft ? (
-            <Pressable
-              onPress={() => void runControl(() => abortTurn())}
-              accessibilityLabel={t('common.stop')}
-              style={({ pressed }) => [styles.roundBtn, { backgroundColor: theme.text, opacity: pressed ? 0.75 : 1 }]}
-            >
-              <View style={[styles.stopSquare, { backgroundColor: theme.bg }]} />
-            </Pressable>
-          ) : (
-            <Pressable
-              disabled={!canSend}
-              onPress={() => void handleSend()}
-              accessibilityLabel={t('common.submit')}
-              style={({ pressed }) => [
-                styles.roundBtn,
-                { backgroundColor: canSend ? theme.brand : theme.surfaceAlt, opacity: pressed ? 0.8 : 1 },
-              ]}
-            >
-              {sending ? (
-                <ActivityIndicator size="small" color={theme.textMuted} />
-              ) : (
-                <Text style={[styles.sendGlyph, { color: canSend ? theme.brandInk : theme.textMuted }]}>↑</Text>
-              )}
-            </Pressable>
-          )}
-        </View>
+        <ChatComposer
+          key={JSON.stringify([activeEnvironment?.environmentId, snapshot.cwd, snapshot.sessionId])}
+          editable={canOperate}
+          connected={connected}
+          placeholder={placeholder}
+          onSend={handleSend}
+          processPdf={processPdfInput}
+        />
       </View>
 
       <ModelAgentSheet
@@ -528,6 +490,7 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderRadius: radius.lg,
     borderBottomRightRadius: radius.sm,
+    gap: space.sm,
   },
   assistant: { gap: space.sm },
   messageText: { fontSize: font.body, lineHeight: 23 },
@@ -547,19 +510,6 @@ const styles = StyleSheet.create({
   queueLabel: { fontSize: font.caption, fontWeight: '600' },
   queueRow: { flexDirection: 'row', alignItems: 'center', gap: space.md },
   composerWrap: { paddingHorizontal: space.md, paddingBottom: space.sm, paddingTop: space.xs, gap: space.sm },
-  busyRow: { flexDirection: 'row', alignItems: 'center', gap: space.sm, paddingHorizontal: space.xs },
+  busyRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: space.sm, paddingHorizontal: space.xs },
   busyHint: { fontSize: font.caption, flexShrink: 1 },
-  composer: {
-    flexDirection: 'row',
-    alignItems: 'flex-end',
-    borderRadius: 22,
-    paddingLeft: space.lg,
-    paddingRight: 5,
-    paddingVertical: 5,
-    gap: space.sm,
-  },
-  input: { flex: 1, minHeight: 36, maxHeight: 140, fontSize: font.body, paddingVertical: 7 },
-  roundBtn: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
-  sendGlyph: { fontSize: 19, fontWeight: '700', marginTop: -2 },
-  stopSquare: { width: 12, height: 12, borderRadius: 2 },
 });

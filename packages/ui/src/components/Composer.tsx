@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { ExitPresence } from './ExitPresence';
 import { agentCapabilities, type UiAttachment, type UiContextRequest, type UiSlashCommand } from '@pidesktop/shared';
-import { inspectAttachmentFile, MAX_ATTACHMENTS } from '../attachmentPolicy';
+import { inspectAttachmentFile, MAX_ATTACHMENTS } from '@pidesktop/shared/attachmentPolicy';
 import { clearSubmittedDraft, restoreSubmittedDraft, type ComposerDraft } from '../composerDrafts';
 import { useT, type Translate } from '../i18n';
 import { useChatStore } from '../store';

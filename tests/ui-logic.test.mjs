@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { inspectAttachmentFile, MAX_ATTACHMENTS, MAX_IMAGE_BYTES, MAX_TEXT_BYTES } from '../packages/ui/src/attachmentPolicy.ts';
+import { inspectAttachmentFile, MAX_ATTACHMENTS, MAX_IMAGE_BYTES, MAX_TEXT_BYTES } from '../packages/shared/src/attachmentPolicy.ts';
 import { buildTimelineLayout } from '../packages/ui/src/timeline.ts';
 import { translate } from '../packages/ui/src/i18n.ts';
 import { appendFileAttachments, clearSubmittedDraft } from '../packages/ui/src/composerDrafts.ts';

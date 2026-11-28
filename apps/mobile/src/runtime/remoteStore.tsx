@@ -4,11 +4,14 @@ import NetInfo from '@react-native-community/netinfo';
 import type {
   AgentSnapshot,
   UiAgentStatus,
+  UiAttachment,
   UiExtensionDialogRequest,
   UiExtensionDialogResponse,
   UiFileDiff,
   UiFileDiffScope,
   UiModelSummary,
+  UiPdfInputRequest,
+  UiPdfInputResult,
   UiSessionSummary,
   UiThinkingLevel,
   WorkspaceBranches,
@@ -59,7 +62,8 @@ interface RemoteContextValue {
   readonly switchSession: (path: string) => Promise<void>;
   readonly selectSession: (cwd: string, path: string) => Promise<void>;
   readonly createNewSession: (cwd?: string) => Promise<void>;
-  readonly sendPrompt: (text: string, behavior?: 'steer' | 'followUp') => Promise<void>;
+  readonly sendPrompt: (text: string, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[], sessionId?: string) => Promise<void>;
+  readonly processPdfInput: (request: UiPdfInputRequest) => Promise<UiPdfInputResult>;
   readonly abortTurn: () => Promise<void>;
   readonly interruptShellTools: (toolCallId?: string) => Promise<void>;
   readonly stopBackgroundTask: (taskId: string) => Promise<void>;
@@ -493,8 +497,13 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   );
 
   const sendPrompt = useCallback(
-    (text: string, behavior?: 'steer' | 'followUp') =>
-      runAction((c) => c.call('agent.prompt', { text, behavior }).then(() => undefined)),
+    (text: string, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[], sessionId?: string) =>
+      runAction((c) => c.call('agent.prompt', { text, behavior, attachments, sessionId }).then(() => undefined)),
+    [runAction],
+  );
+
+  const processPdfInput = useCallback(
+    (request: UiPdfInputRequest) => runAction((c) => c.call('agent.processPdfInput', request)),
     [runAction],
   );
 
@@ -607,6 +616,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       selectSession,
       createNewSession,
       sendPrompt,
+      processPdfInput,
       abortTurn,
       interruptShellTools,
       stopBackgroundTask,
@@ -649,6 +659,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       selectSession,
       createNewSession,
       sendPrompt,
+      processPdfInput,
       abortTurn,
       interruptShellTools,
       stopBackgroundTask,

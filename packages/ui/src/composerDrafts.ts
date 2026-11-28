@@ -1,5 +1,5 @@
 import type { UiAttachment } from '@pidesktop/shared';
-import { MAX_ATTACHMENTS } from './attachmentPolicy.ts';
+import { MAX_ATTACHMENTS } from '@pidesktop/shared/attachmentPolicy';
 
 export type ComposerDraft = { text: string; attachments: UiAttachment[] };
 

@@ -16,7 +16,7 @@
       "supportsTablet": true,
       "bundleIdentifier": "com.pidesktop.remote",
       "infoPlist": {
-        "NSCameraUsageDescription": "Scan Pi Desktop pairing QR codes to connect to your computer.",
+        "NSCameraUsageDescription": "Scan pairing QR codes and take photos to attach to conversations.",
         "NSLocalNetworkUsageDescription": "Connect directly to Pi Desktop running on your local Wi-Fi network.",
         "NSAppTransportSecurity": {
           "NSAllowsLocalNetworking": true
@@ -49,7 +49,22 @@
       [
         "expo-camera",
         {
-          "cameraPermission": "Allow Pi Desktop Remote to scan pairing QR codes from your desktop."
+          "cameraPermission": "Allow Pi Desktop Remote to scan pairing QR codes and take photos to attach to conversations."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "Allow Pi Desktop Remote to scan pairing QR codes and take photos to attach to conversations.",
+          "photosPermission": "Allow Pi Desktop Remote to select photos to attach to conversations.",
+          "microphonePermission": "Allow Pi Desktop Remote to use the microphone for voice input."
+        }
+      ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Allow Pi Desktop Remote to use the microphone for voice input.",
+          "speechRecognitionPermission": "Allow Pi Desktop Remote to transcribe your voice into draft messages."
         }
       ],
       "expo-secure-store",

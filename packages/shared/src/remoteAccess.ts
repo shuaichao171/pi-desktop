@@ -29,9 +29,10 @@ import type {
   WorkspaceGitStatus,
 } from './index.ts';
 import type { UiAgentDescriptor, UiAgentStatus } from './agentRuntimes.ts';
-import type { UiInputQueue, UiInputQueueScope } from './inputFeatures.ts';
+import type { UiInputQueue, UiInputQueueScope, UiPdfInputRequest, UiPdfInputResult } from './inputFeatures.ts';
 
 export const REMOTE_PROTOCOL_VERSION = 1;
+export const REMOTE_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_REMOTE_ACCESS_PORT = 47910;
 export const DEFAULT_TAILSCALE_SERVE_PORT = 443;
 export const REMOTE_PAIRING_URL_SCHEME = 'pidesktop';
@@ -285,7 +286,8 @@ export interface RemoteRpcMethodMap {
   'agent.getMessageAttachment': { params: { sessionPath: string; messageId: string; index: number }; result: UiAttachment };
   'agent.getToolResultImage': { params: { sessionPath: string; toolCallId: string; index: number }; result: UiAttachment };
 
-  'agent.prompt': { params: { text: string; behavior?: 'steer' | 'followUp'; attachments?: UiAttachment[] }; result: { ok: true } };
+  'agent.prompt': { params: { text: string; behavior?: 'steer' | 'followUp'; attachments?: UiAttachment[]; sessionId?: string }; result: { ok: true } };
+  'agent.processPdfInput': { params: UiPdfInputRequest; result: UiPdfInputResult };
   'agent.abort': { params: void; result: { ok: true } };
   'agent.newSession': { params: { cwd?: string } | void; result: UiNewSessionReceipt | null };
   'agent.switchWorkspace': { params: { cwd: string; fresh?: boolean }; result: { ok: true } };
@@ -327,6 +329,7 @@ export const REMOTE_RPC_REQUIRED_SCOPE: Record<RemoteRpcMethod, RemoteAccessScop
   'agent.getToolResultImage': 'chat:read',
 
   'agent.prompt': 'chat:operate',
+  'agent.processPdfInput': 'chat:operate',
   'agent.abort': 'chat:operate',
   'agent.newSession': 'chat:operate',
   'agent.switchWorkspace': 'chat:operate',

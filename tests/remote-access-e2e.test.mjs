@@ -56,6 +56,8 @@ test('End-to-end mobile remote control over live HTTP + WebSocket (pairing, stre
   const authStore = new RemoteAuthStore(join(dir, 'auth.json'));
   const prompted = [];
   const dialogResponses = [];
+  const extractedPdf = { kind: 'text', name: 'guide.pdf', mimeType: 'text/x-pi-pdf-extract', text: '[Page 1]\nGuide text' };
+  const pdfRequests = [];
   let seq = 0;
 
   const baseSnapshot = {
@@ -138,6 +140,10 @@ test('End-to-end mobile remote control over live HTTP + WebSocket (pairing, stre
     'agent.getSessionStats': () => ({ sessionId: 'sess-1', userMessages: 1, assistantMessages: 0, toolCalls: 0, toolResults: 0, totalMessages: 1, tokens: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0, total: 10 }, cost: 0 }),
     'agent.getMessageAttachment': () => ({ kind: 'text', name: 'a.txt', mimeType: 'text/plain', text: 'hi' }),
     'agent.getToolResultImage': () => ({ kind: 'image', name: 'img.png', mimeType: 'image/png', data: '' }),
+    'agent.processPdfInput': (params) => {
+      pdfRequests.push(params);
+      return { attachment: extractedPdf, pageCount: 1, scannedPages: [], truncated: false };
+    },
     'agent.prompt': (params) => {
       prompted.push(params);
       // Simulate real-time agent streaming pushed back to mobile
@@ -280,6 +286,13 @@ test('End-to-end mobile remote control over live HTTP + WebSocket (pairing, stre
   assert.equal(prompted.length, 1);
   assert.equal(mobileSnapshot.messages.find((m) => m.id === 'a1')?.text, 'Working on it… Done!');
 
+  const pdfRequest = { name: 'guide.pdf', requestId: 'mobile-test', data: 'JVBERi0xLjc=' };
+  const { attachment } = await fullClient.call('agent.processPdfInput', pdfRequest);
+  const attachmentOnly = { text: '', sessionId: 'sess-1', attachments: [attachment] };
+  await fullClient.call('agent.prompt', attachmentOnly);
+  assert.deepEqual(pdfRequests, [pdfRequest]);
+  assert.deepEqual(prompted.at(-1), { ...attachmentOnly, attachments: [extractedPdf] });
+
   // 3. Desktop pushes an approval dialog -> phone receives and approves it
   const approvalReq = {
     id: 'dlg-approve-1',
@@ -324,6 +337,11 @@ test('End-to-end mobile remote control over live HTTP + WebSocket (pairing, stre
     () => roClient.call('agent.prompt', { text: 'Should be forbidden' }),
     (err) => err instanceof RemoteRpcCallError && err.code === 'forbidden' && err.requiredScope === 'chat:operate',
   );
+  await assert.rejects(
+    () => roClient.call('agent.processPdfInput', pdfRequest),
+    (err) => err instanceof RemoteRpcCallError && err.code === 'forbidden' && err.requiredScope === 'chat:operate',
+  );
+  assert.equal(pdfRequests.length, 1);
 
   // 6. Revoking full client on desktop immediately disconnects its live socket with auth-error
   assert.equal(server.activeSocketCount(), 2);

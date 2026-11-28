@@ -7,9 +7,9 @@
 import { createHash } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
+import { REMOTE_MAX_MESSAGE_BYTES } from '@pidesktop/shared/remoteAccess';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const DEFAULT_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_WRITE_BUFFER_BYTES = 32 * 1024 * 1024;
 const MAX_FRAGMENT_COUNT = 256;
 const CLOSE_GRACE_DESTROY_MS = 250;
@@ -117,7 +117,7 @@ export function acceptWebSocketUpgrade(
   }
 
   const id = `ws-${++nextSocketSeq}`;
-  const maxPayload = options?.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
+  const maxPayload = options?.maxPayloadBytes ?? REMOTE_MAX_MESSAGE_BYTES;
   const remoteAddress = request.socket?.remoteAddress ?? null;
 
   let closed = false;

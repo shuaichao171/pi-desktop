@@ -1310,6 +1310,16 @@ function queueWorkspaceActivation<T>(action: () => Promise<T>): Promise<T> {
 	return result;
 }
 
+function runRemoteSessionAction<T>(sessionId: unknown, action: () => Promise<T>): Promise<T> {
+	if (sessionId === undefined) return action();
+	return queueWorkspaceActivation(async () => {
+		if (typeof sessionId !== 'string' || !sessionId || (await agentService.getSnapshot()).sessionId !== sessionId) {
+			throw new Error('当前会话已变化，请确认后重新发送');
+		}
+		return action();
+	});
+}
+
 async function performWorkspaceActivation(cwd: string, initialize: boolean, fresh: boolean): Promise<void> {
 	if (typeof cwd !== 'string') throw new Error('未知工作区');
 	const saved = await readWorkspaceSettingsAsync();
@@ -1696,9 +1706,15 @@ export function registerIpc(options: {
 		},
 		'agent.prompt': async (params) => {
 			if (!isRecord(params) || typeof params.text !== 'string') throw new Error('消息内容无效');
+			const text = params.text;
 			const behavior = params.behavior === 'steer' || params.behavior === 'followUp' ? params.behavior : undefined;
-			await agentService.prompt(params.text, behavior, Array.isArray(params.attachments) ? params.attachments : undefined);
+			const attachments = Array.isArray(params.attachments) ? params.attachments : undefined;
+			await runRemoteSessionAction(params.sessionId, () => agentService.prompt(text, behavior, attachments));
 			return { ok: true as const };
+		},
+		'agent.processPdfInput': (params) => {
+			if (!inputFeatures) throw new Error('附件处理服务不可用');
+			return inputFeatures.processPdf(params);
 		},
 		'agent.abort': async () => {
 			await agentService.abort();

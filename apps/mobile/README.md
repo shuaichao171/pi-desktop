@@ -15,15 +15,16 @@ Install dependencies inside `apps/mobile` (intentionally isolated from the deskt
 ```bash
 cd apps/mobile
 npm install
-npx expo start
 ```
 
-Or build native Android / iOS dev clients:
+Build the native Android or iOS app to test voice input and attachment pickers:
 
 ```bash
 npx expo run:android
 npx expo run:ios
 ```
+
+The chat composer uses the device's speech recognition service for dictation. Camera and photo library attachments support JPEG, PNG, and WebP. The Files picker also supports plain text, source code, and text-based PDFs up to 10 MiB. PDFs are extracted by the paired desktop, so both apps need the PDF attachment update.
 
 ### Android release APK (standalone, no Metro)
 
