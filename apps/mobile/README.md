@@ -1,6 +1,6 @@
 # Pi Desktop Remote (Expo / React Native)
 
-Companion mobile app for controlling Pi Desktop over LAN, Tailscale HTTPS, or Cloudflare Tunnel.
+Companion mobile app for controlling Pi Desktop over LAN, Tailscale HTTPS, Cloudflare Tunnel, or self-hosted WebRTC.
 
 ## Architecture
 
@@ -81,3 +81,5 @@ Notes:
 1. Open Pi Desktop → **Settings → Remote access**, enable the server (and optionally Tailscale HTTPS or Cloudflare Tunnel).
 2. Click **Generate QR** to mint a one-time pairing code (`Full control` or `Read-only`).
 3. In this app, tap **Scan QR** (or paste the `pidesktop://pair?...` link).
+
+For direct WebRTC with TURN fallback, configure the [self-hosted signaling and coturn services](../../deploy/webrtc/README.md) and select **WebRTC** before generating the QR. Use an Android build that includes the native WebRTC module.

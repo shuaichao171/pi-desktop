@@ -30,6 +30,7 @@ import type {
 } from './index.ts';
 import type { UiAgentDescriptor, UiAgentStatus } from './agentRuntimes.ts';
 import type { UiInputQueue, UiInputQueueScope, UiPdfInputRequest, UiPdfInputResult } from './inputFeatures.ts';
+import { normalizeWebRtcSignalingUrl, WEBRTC_KEY_PATTERN, WEBRTC_ROOM_PATTERN, webRtcRemoteOrigin, type RemoteWebRtcRoute } from './remoteWebRtc.ts';
 
 export const REMOTE_PROTOCOL_VERSION = 1;
 export const REMOTE_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
@@ -71,7 +72,7 @@ export function scopesForRemoteRole(role: RemoteAccessRole): RemoteAccessScope[]
 /* Advertised Endpoints & Environment Descriptor                      */
 /* ------------------------------------------------------------------ */
 
-export type RemoteEndpointKind = 'loopback' | 'lan' | 'tailscale' | 'cloudflare' | 'custom';
+export type RemoteEndpointKind = 'loopback' | 'lan' | 'tailscale' | 'cloudflare' | 'custom' | 'webrtc';
 
 export interface RemoteAdvertisedEndpoint {
   readonly id: string;
@@ -208,6 +209,10 @@ export interface UiRemoteAccessConfig {
   readonly cloudflareTunnelToken?: string;
   readonly hasCloudflareTunnelToken?: boolean;
   readonly cloudflarePublicHostname: string;
+  readonly webRtcSignalingUrl?: string;
+  /** Write-only host registration token for the self-hosted signaling service. */
+  readonly webRtcRegistrationToken?: string;
+  readonly hasWebRtcRegistrationToken?: boolean;
 }
 
 export interface UiRemoteTailscaleStatus {
@@ -241,6 +246,10 @@ export interface UiRemoteAccessState {
   readonly endpoints: readonly RemoteAdvertisedEndpoint[];
   readonly tailscale: UiRemoteTailscaleStatus;
   readonly cloudflare: UiRemoteCloudflareStatus;
+  readonly webRtc?: {
+    readonly status: 'off' | 'connecting' | 'online' | 'error';
+    readonly error: string | null;
+  };
   readonly pairingGrants: readonly RemotePairingGrant[];
   readonly sessions: readonly RemoteClientSession[];
   readonly error: string | null;
@@ -400,6 +409,7 @@ export interface ParsedRemotePairingUrl {
   readonly code: string;
   readonly environmentId?: string;
   readonly label?: string;
+  readonly webRtc?: RemoteWebRtcRoute;
 }
 
 export function buildRemotePairingUrl(input: {
@@ -407,11 +417,16 @@ export function buildRemotePairingUrl(input: {
   readonly code: string;
   readonly environmentId: string;
   readonly label?: string;
+  readonly webRtc?: RemoteWebRtcRoute;
 }): string {
   const params = new URLSearchParams();
   params.set('url', input.endpointUrl.replace(/\/+$/, ''));
   params.set('code', input.code);
   params.set('env', input.environmentId);
+  if (input.webRtc?.key) {
+    params.set('rtc', input.webRtc.signalingUrl);
+    params.set('key', input.webRtc.key);
+  }
   if (input.label && input.label.trim()) {
     params.set('label', input.label.trim());
   }
@@ -431,9 +446,20 @@ export function parseRemotePairingUrl(raw: string): ParsedRemotePairingUrl | nul
     const endpointUrl = parsed.searchParams.get('url')?.trim() ?? '';
     const code = parsed.searchParams.get('code')?.trim() ?? '';
     if (!endpointUrl || !code) return null;
+    let webRtc: RemoteWebRtcRoute | undefined;
     try {
       const target = new URL(endpointUrl);
       if (target.protocol !== 'http:' && target.protocol !== 'https:') return null;
+      const relay = parsed.searchParams.get('rtc');
+      const key = parsed.searchParams.get('key');
+      if (relay !== null || key !== null || target.hostname.endsWith('.webrtc.invalid')) {
+        const room = target.hostname.split('.')[0] ?? '';
+        if (
+          !relay || !key || !WEBRTC_KEY_PATTERN.test(key) || !WEBRTC_ROOM_PATTERN.test(room) ||
+          target.href !== `${webRtcRemoteOrigin(room)}/`
+        ) return null;
+        webRtc = { signalingUrl: normalizeWebRtcSignalingUrl(relay), room, key };
+      }
     } catch {
       return null;
     }
@@ -444,6 +470,7 @@ export function parseRemotePairingUrl(raw: string): ParsedRemotePairingUrl | nul
       code,
       ...(environmentId ? { environmentId } : {}),
       ...(label ? { label } : {}),
+      ...(webRtc ? { webRtc } : {}),
     };
   }
   // Also accept direct http(s)://host:port/#code=<code>, #pair=<code>, or ?code=<code>

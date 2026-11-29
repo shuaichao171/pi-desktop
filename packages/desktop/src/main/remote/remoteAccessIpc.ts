@@ -9,6 +9,7 @@
  * and managed `cloudflared` tunnel subprocess.
  */
 
+import { createHash, randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import type { IpcMainInvokeEvent } from 'electron';
@@ -29,6 +30,7 @@ import {
   type UiRemoteTailscaleStatus,
 } from '@pidesktop/shared/remoteAccess';
 import type { AgentEventEnvelope, AgentSnapshot, UiExtensionDialogRequest } from '@pidesktop/shared';
+import { normalizeWebRtcSignalingUrl, webRtcRemoteOrigin, type RemoteWebRtcRoute } from '@pidesktop/shared/remoteWebRtc';
 import { broadcastToRenderers, handleRendererInvoke } from '../rendererIpc.ts';
 import { decryptSecret, encryptSecret, isEncodedSecret } from '../secretStorage.ts';
 import { readStateFile, writeStateFileAsync } from '../stateFiles.ts';
@@ -37,6 +39,7 @@ import { CloudflaredManager } from './cloudflaredService.ts';
 import { buildAdvertisedEndpoints, discoverHostAddresses } from './networkDiscovery.ts';
 import { createRemoteServer, type RemoteRpcHandlers, type RemoteServerHandle } from './remoteServer.ts';
 import { disableTailscaleServe, enableTailscaleServe, probeTailscaleStatus } from './tailscaleService.ts';
+import { WebRtcHost } from './webRtcHost.ts';
 
 interface PersistedRemoteAccessConfig {
   readonly version: 1;
@@ -49,6 +52,9 @@ interface PersistedRemoteAccessConfig {
   readonly cloudflareMode: RemoteCloudflareMode;
   readonly cloudflareTunnelToken: string;
   readonly cloudflarePublicHostname: string;
+  readonly webRtcSignalingUrl?: string;
+  readonly webRtcRegistrationToken?: string;
+  readonly webRtcKey?: string;
 }
 
 const DEFAULT_CONFIG = (): PersistedRemoteAccessConfig => ({
@@ -80,13 +86,21 @@ function isPersistedConfig(value: unknown): value is PersistedRemoteAccessConfig
     typeof c.tailscaleServePort === 'number' &&
     (c.cloudflareMode === 'off' || c.cloudflareMode === 'quick' || c.cloudflareMode === 'named') &&
     typeof c.cloudflareTunnelToken === 'string' &&
-    typeof c.cloudflarePublicHostname === 'string'
+    typeof c.cloudflarePublicHostname === 'string' &&
+    (c.webRtcSignalingUrl === undefined || typeof c.webRtcSignalingUrl === 'string') &&
+    (c.webRtcRegistrationToken === undefined || typeof c.webRtcRegistrationToken === 'string') &&
+    (c.webRtcKey === undefined || typeof c.webRtcKey === 'string')
   );
 }
 
 /** On-disk form: the tunnel token is never written in clear. */
 function toStoredConfig(config: PersistedRemoteAccessConfig): PersistedRemoteAccessConfig {
-  return { ...config, cloudflareTunnelToken: encryptSecret(config.cloudflareTunnelToken) };
+  return {
+    ...config,
+    cloudflareTunnelToken: encryptSecret(config.cloudflareTunnelToken),
+    ...(config.webRtcKey ? { webRtcKey: encryptSecret(config.webRtcKey) } : {}),
+    ...(config.webRtcRegistrationToken ? { webRtcRegistrationToken: encryptSecret(config.webRtcRegistrationToken) } : {}),
+  };
 }
 
 function sanitizeMachineLabel(raw: string | undefined, fallback: string): string {
@@ -125,12 +139,7 @@ const PAIRING_QR_TARGET_MAX_BYTES = 320;
  * when `machineLabel` contains many non-ASCII characters (each percent-encodes to 9 bytes).
  * The full desktop label is still delivered in the pairing response descriptor.
  */
-function buildCompactRemotePairingUrl(input: {
-  readonly endpointUrl: string;
-  readonly code: string;
-  readonly environmentId: string;
-  readonly label?: string;
-}): string {
+function buildCompactRemotePairingUrl(input: Parameters<typeof buildRemotePairingUrl>[0]): string {
   const full = buildRemotePairingUrl(input);
   if (Buffer.byteLength(full, 'utf8') <= PAIRING_QR_TARGET_MAX_BYTES || !input.label?.trim()) {
     return full;
@@ -138,15 +147,13 @@ function buildCompactRemotePairingUrl(input: {
   const chars = [...input.label.trim()];
   let lo = 0;
   let hi = chars.length;
-  let best = buildRemotePairingUrl({ endpointUrl: input.endpointUrl, code: input.code, environmentId: input.environmentId });
+  let best = buildRemotePairingUrl({ ...input, label: undefined });
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
     const candidateLabel = mid > 0 ? chars.slice(0, mid).join('') : undefined;
     const candidate = buildRemotePairingUrl({
-      endpointUrl: input.endpointUrl,
-      code: input.code,
-      environmentId: input.environmentId,
-      ...(candidateLabel ? { label: candidateLabel } : {}),
+      ...input,
+      label: candidateLabel,
     });
     if (Buffer.byteLength(candidate, 'utf8') <= PAIRING_QR_TARGET_MAX_BYTES) {
       best = candidate;
@@ -195,6 +202,17 @@ function normalizeConfigPatch(
       ? normalizeCloudflarePublicHostname(input.cloudflarePublicHostname)
       : current.cloudflarePublicHostname;
 
+  const webRtcSignalingUrl = typeof input.webRtcSignalingUrl === 'string'
+    ? input.webRtcSignalingUrl.trim() && normalizeWebRtcSignalingUrl(input.webRtcSignalingUrl)
+    : current.webRtcSignalingUrl;
+  const tokenInput = typeof input.webRtcRegistrationToken === 'string' ? input.webRtcRegistrationToken.trim() : '';
+  if (tokenInput && !/^[A-Za-z0-9_.-]{32,256}$/.test(tokenInput)) {
+    throw new Error('WebRTC 注册密钥需要 32–256 个字母、数字、下划线、点或连字符');
+  }
+  const webRtcRegistrationToken = tokenInput || current.webRtcRegistrationToken;
+  if (webRtcSignalingUrl && !webRtcRegistrationToken) throw new Error('请填写 VPS 的 WebRTC 注册密钥');
+  const webRtcKey = current.webRtcKey || (webRtcSignalingUrl ? randomBytes(32).toString('hex') : undefined);
+
   return {
     version: 1,
     enabled: typeof input.enabled === 'boolean' ? input.enabled : current.enabled,
@@ -209,6 +227,9 @@ function normalizeConfigPatch(
     cloudflareMode,
     cloudflareTunnelToken,
     cloudflarePublicHostname,
+    ...(webRtcSignalingUrl !== undefined ? { webRtcSignalingUrl } : {}),
+    ...(webRtcRegistrationToken ? { webRtcRegistrationToken } : {}),
+    ...(webRtcKey ? { webRtcKey } : {}),
   };
 }
 
@@ -245,6 +266,8 @@ export function registerRemoteAccessIpc(options: {
     config = {
       ...stored,
       cloudflareTunnelToken: legacyPlainToken ? stored.cloudflareTunnelToken : decryptSecret(stored.cloudflareTunnelToken),
+      ...(stored.webRtcRegistrationToken ? { webRtcRegistrationToken: decryptSecret(stored.webRtcRegistrationToken) } : {}),
+      ...(stored.webRtcKey ? { webRtcKey: decryptSecret(stored.webRtcKey) } : {}),
     };
   } catch {
     config = DEFAULT_CONFIG();
@@ -282,12 +305,13 @@ export function registerRemoteAccessIpc(options: {
     if (disposed) return;
     const current = buildState();
     broadcastToRenderers(REMOTE_ACCESS_CHANNELS.changed, current, options.isMainWindow);
-    const endpointsKey = current.endpoints.map((e) => e.httpBaseUrl).join('|');
+    const directEndpoints = current.endpoints.filter((endpoint) => endpoint.kind !== 'webrtc');
+    const endpointsKey = directEndpoints.map((e) => e.httpBaseUrl).join('|');
     if (endpointsKey !== lastEndpointsKey) {
       lastEndpointsKey = endpointsKey;
       server?.broadcastEvent({
         channel: 'endpoints-changed',
-        payload: { directEndpoints: current.endpoints },
+        payload: { directEndpoints },
       });
     }
   };
@@ -295,6 +319,7 @@ export function registerRemoteAccessIpc(options: {
   const cloudflared = new CloudflaredManager(managedBinDir, () => {
     emitState();
   });
+  const webRtc = new WebRtcHost(emitState);
 
   const unsubscribeAuth = authStore.onChanged(() => {
     emitState();
@@ -309,6 +334,32 @@ export function registerRemoteAccessIpc(options: {
       tailscaleHttpsUrl: tailscaleStatus.active ? tailscaleStatus.url : null,
       cloudflareUrl: cloudflared.getStatus().status === 'running' ? cloudflared.getStatus().url : null,
     });
+  };
+
+  const webRtcRoute = (): (Required<RemoteWebRtcRoute>) | undefined => {
+    const { webRtcSignalingUrl: signalingUrl, webRtcKey: key } = config;
+    if (!signalingUrl || !key) return undefined;
+    const room = createHash('sha256').update(key, 'hex').digest('hex').slice(0, 32);
+    return { signalingUrl, room, key };
+  };
+
+  const pairingEndpoints = (): RemoteAdvertisedEndpoint[] => {
+    const endpoints = computeEndpoints();
+    const route = webRtcRoute();
+    if (server && route && webRtc.getStatus().status === 'online') {
+      const origin = webRtcRemoteOrigin(route.room);
+      const hasNetwork = endpoints.some((endpoint) => endpoint.kind !== 'loopback');
+      endpoints.unshift({
+        id: `webrtc:${route.room}`,
+        kind: 'webrtc',
+        label: 'WebRTC',
+        httpBaseUrl: origin,
+        wsBaseUrl: origin.replace(/^https:/, 'wss:'),
+        isHttps: true,
+        isDefault: !hasNetwork,
+      });
+    }
+    return endpoints;
   };
 
   const getDescriptor = (): RemoteEnvironmentDescriptor => ({
@@ -339,6 +390,8 @@ export function registerRemoteAccessIpc(options: {
     cloudflareMode: config.cloudflareMode,
     hasCloudflareTunnelToken: config.cloudflareTunnelToken.length > 0,
     cloudflarePublicHostname: config.cloudflarePublicHostname,
+    webRtcSignalingUrl: config.webRtcSignalingUrl ?? '',
+    hasWebRtcRegistrationToken: Boolean(config.webRtcRegistrationToken),
   });
 
   const buildState = (): UiRemoteAccessState => ({
@@ -347,9 +400,10 @@ export function registerRemoteAccessIpc(options: {
     running: server !== null,
     bindHost: server?.bindHost ?? null,
     port: server?.port ?? null,
-    endpoints: computeEndpoints(),
+    endpoints: pairingEndpoints(),
     tailscale: tailscaleStatus,
     cloudflare: cloudflared.getStatus(),
+    webRtc: webRtc.getStatus(),
     pairingGrants: authStore.listPairingGrants(),
     sessions: authStore.listSessions(),
     error: lastError,
@@ -371,6 +425,7 @@ export function registerRemoteAccessIpc(options: {
       server.bindHost !== bindHost;
 
     if (needServerRestart && server) {
+      webRtc.stop();
       const stopping = server;
       server = null;
       try { await stopping.stop(); }
@@ -378,6 +433,7 @@ export function registerRemoteAccessIpc(options: {
     }
 
     if (!next.enabled) {
+      webRtc.stop();
       await cloudflared.stop();
       if (tailscaleStatus.active || previous.tailscaleServeEnabled) {
         await disableTailscaleServe({ servePort: previous.tailscaleServePort });
@@ -414,6 +470,12 @@ export function registerRemoteAccessIpc(options: {
     }
 
     if (disposed) return buildState();
+    const route = webRtcRoute();
+    if (route && next.webRtcRegistrationToken) {
+      webRtc.setConfig({ ...route, registrationToken: next.webRtcRegistrationToken, localPort: server.port });
+    } else {
+      webRtc.stop();
+    }
 
     // Reconcile Tailscale Serve (only when settings changed, server restarted, or active state drifted)
     const tailscaleChanged =
@@ -501,13 +563,13 @@ export function registerRemoteAccessIpc(options: {
       }
       const req = (typeof input === 'object' && input !== null ? input : {}) as Partial<CreateRemotePairingInput>;
       const role = req.role === 'read-only' ? 'read-only' : 'full';
-      const endpoints = computeEndpoints();
+      const endpoints = pairingEndpoints();
       const requestedUrl = typeof req.endpointUrl === 'string' ? req.endpointUrl.trim().replace(/\/+$/, '') : '';
-      const chosenEndpoint =
-        (requestedUrl && endpoints.find((e) => e.httpBaseUrl === requestedUrl)?.httpBaseUrl) ||
-        endpoints.find((e) => e.isDefault)?.httpBaseUrl ||
-        endpoints.find((e) => e.kind !== 'loopback')?.httpBaseUrl ||
-        endpoints[0]?.httpBaseUrl;
+      const requested = endpoints.find((e) => e.httpBaseUrl === requestedUrl);
+      if (!requested && requestedUrl.endsWith('.webrtc.invalid')) throw new Error('WebRTC 信令尚未连通');
+      const endpoint = requested ??
+        endpoints.find((e) => e.isDefault) ?? endpoints.find((e) => e.kind !== 'loopback') ?? endpoints[0];
+      const chosenEndpoint = endpoint?.httpBaseUrl;
       if (!chosenEndpoint) {
         throw new Error('没有可用的访问地址 / No reachable endpoint is available');
       }
@@ -525,6 +587,7 @@ export function registerRemoteAccessIpc(options: {
           code,
           environmentId: authStore.environmentId,
           label: config.machineLabel,
+          ...(endpoint?.kind === 'webrtc' ? { webRtc: webRtcRoute() } : {}),
         }),
       };
     });
@@ -599,6 +662,7 @@ export function registerRemoteAccessIpc(options: {
     async dispose() {
       disposed = true;
       unsubscribeAuth();
+      webRtc.stop();
       cloudflared.abortInstall();
       await serialize(async () => {
         await cloudflared.stop();

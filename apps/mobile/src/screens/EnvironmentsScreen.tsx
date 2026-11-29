@@ -109,12 +109,12 @@ function HostCard({ env, onOpenChats }: { env: SavedRemoteEnvironment; onOpenCha
                 <StatusDot color={active ? theme.success : theme.border} size={6} />
                 <View style={styles.flex}>
                   <Text style={{ color: theme.text, fontSize: font.small, fontWeight: active ? '600' : '400' }}>
-                    {route.label}
+                    {active ? connection.activeRoute?.label : route.label}
                     {route.learned ? ` · ${t('hosts.auto')}` : ''}
                     {active ? ` · ${t('hosts.inUse')}` : ''}
                   </Text>
                   <Text style={[styles.routeUrl, { color: theme.textMuted }]} numberOfLines={1}>
-                    {route.httpBaseUrl}
+                    {route.webRtc?.signalingUrl ?? route.httpBaseUrl}
                   </Text>
                 </View>
               </View>

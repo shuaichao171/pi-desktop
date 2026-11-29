@@ -1,0 +1,27 @@
+realm=turn.example.com
+listening-ip=REPLACE_WITH_VPS_LOCAL_IPV4
+relay-ip=REPLACE_WITH_VPS_LOCAL_IPV4
+listening-port=3478
+tls-listening-port=5349
+min-port=49160
+max-port=49259
+use-auth-secret
+static-auth-secret=REPLACE_WITH_DIFFERENT_RANDOM_TURN_SECRET
+cert=/etc/coturn/tls/fullchain.pem
+pkey=/etc/coturn/tls/privkey.pem
+fingerprint
+no-cli
+no-multicast-peers
+no-tcp-relay
+stale-nonce=600
+user-quota=4
+total-quota=80
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+
+# Set external-ip=PUBLIC_IP/PRIVATE_IP if the VPS is behind 1:1 NAT.

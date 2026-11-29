@@ -8,7 +8,10 @@ import tailwindcss from '@tailwindcss/vite';
 const developmentCsp = {
 	name: 'development-content-security-policy',
 	apply: 'serve' as const,
-	transformIndexHtml(html: string): string {
+	transformIndexHtml(html: string, context: { filename: string }): string {
+		if (context.filename.endsWith('webrtc.html')) {
+			return html.replace("script-src 'self'", "script-src 'self' 'unsafe-inline'").replace("connect-src 'self' wss:", "connect-src 'self' ws: wss:");
+		}
 		return html.replace(
 			/(<meta\s+http-equiv="Content-Security-Policy"\s+content=")[^"]+("\s*\/?>)/,
 			(_match, before: string, after: string) => `${before}default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self' data:; connect-src 'self' ws: wss:${after}`,
@@ -51,6 +54,14 @@ export default defineConfig({
 	},
 	renderer: {
 		plugins: [developmentCsp, react(), tailwindcss()],
+		build: {
+			rollupOptions: {
+				input: {
+					index: resolve('src/renderer/index.html'),
+					webrtc: resolve('src/renderer/webrtc.html'),
+				},
+			},
+		},
 		resolve: {
 			alias: {
 				'@': resolve('src/renderer/src'),

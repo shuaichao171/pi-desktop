@@ -1,0 +1,13 @@
+services:
+  signaling:
+    build: .
+    network_mode: host
+    env_file: .env
+    restart: unless-stopped
+  coturn:
+    image: coturn/coturn:4.19.2-r0
+    network_mode: host
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - ./tls:/etc/coturn/tls:ro
+    restart: unless-stopped

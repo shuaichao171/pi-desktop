@@ -65,7 +65,9 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 	const [tailscalePortDraft, setTailscalePortDraft] = useState('443');
 	const [cfTokenDraft, setCfTokenDraft] = useState('');
 	const [cfHostnameDraft, setCfHostnameDraft] = useState('');
-	const syncedDraftRef = useRef<{ label: string; port: string; tailscalePort: string; cfHostname: string } | null>(null);
+	const [rtcUrlDraft, setRtcUrlDraft] = useState('');
+	const [rtcTokenDraft, setRtcTokenDraft] = useState('');
+	const syncedDraftRef = useRef<{ label: string; port: string; tailscalePort: string; cfHostname: string; rtcUrl: string } | null>(null);
 
 	// Pairing state (ephemeral: raw code stays only in memory while panel is open)
 	const [pairRole, setPairRole] = useState<RemoteAccessRole>('full');
@@ -105,6 +107,7 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 			port: String(state.config.port),
 			tailscalePort: String(state.config.tailscaleServePort),
 			cfHostname: state.config.cloudflarePublicHostname,
+			rtcUrl: state.config.webRtcSignalingUrl ?? '',
 		};
 		const prev = syncedDraftRef.current;
 		syncedDraftRef.current = next;
@@ -112,6 +115,7 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 		setPortDraft((current) => (!prev || current === prev.port ? next.port : current));
 		setTailscalePortDraft((current) => (!prev || current === prev.tailscalePort ? next.tailscalePort : current));
 		setCfHostnameDraft((current) => (!prev || current === prev.cfHostname ? next.cfHostname : current));
+		setRtcUrlDraft((current) => (!prev || current === prev.rtcUrl ? next.rtcUrl : current));
 	}, [state]);
 
 	// A stopped service cannot honor a QR shown earlier: drop it instead of leaving a stale code on screen.
@@ -183,6 +187,7 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 				}
 				setState(next);
 				if (patch.cloudflareTunnelToken !== undefined) setCfTokenDraft('');
+				if (patch.webRtcRegistrationToken !== undefined) setRtcTokenDraft('');
 			});
 		},
 		[bridge, runAction],
@@ -439,7 +444,7 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 				<SettingsRow title={t('settings.remote.endpoints')} stacked>
 					<div className="pd-remote-endpoints-block">
 						<div className="pd-remote-endpoints">
-							{state.endpoints.map((ep) => (
+							{state.endpoints.filter((ep) => ep.kind !== 'webrtc').map((ep) => (
 								<div key={ep.id} className="pd-remote-endpoint-item">
 									<div className="pd-remote-endpoint-info">
 										<div className="pd-remote-endpoint-title">
@@ -469,6 +474,40 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 	);
 	const tunnelsGroup = (
 		<SettingsGroup title={t('settings.remote.groupTunnels')} description={t('settings.remote.groupTunnelsDesc')}>
+			<SettingsRow title={t('settings.remote.webRtcTitle')} description={t('settings.remote.webRtcDescription')} stacked>
+				<div className="pd-remote-inline-inputs" data-setting="remote-webrtc">
+					<input
+						type="url"
+						className="pd-remote-input is-wide"
+						aria-label={t('settings.remote.webRtcUrl')}
+						placeholder="wss://relay.example.com/webrtc"
+						value={rtcUrlDraft}
+						disabled={busy}
+						onChange={(event) => setRtcUrlDraft(event.target.value)}
+					/>
+					<input
+						type="password"
+						autoComplete="new-password"
+						className="pd-remote-input is-wide"
+						aria-label={t('settings.remote.webRtcToken')}
+						placeholder={t(state?.config.hasWebRtcRegistrationToken ? 'settings.remote.webRtcTokenSaved' : 'settings.remote.webRtcToken')}
+						value={rtcTokenDraft}
+						disabled={busy}
+						onChange={(event) => setRtcTokenDraft(event.target.value)}
+					/>
+					<button
+						type="button"
+						className="pd-btn is-primary"
+						disabled={busy || !state}
+						onClick={() => void saveConfig({ webRtcSignalingUrl: rtcUrlDraft, webRtcRegistrationToken: rtcTokenDraft })}
+					>
+						{t('settings.remote.apply')}
+					</button>
+				</div>
+				{state?.webRtc?.status === 'connecting' && <p className="pd-remote-hint">{t('settings.remote.webRtcConnecting')}</p>}
+				{state?.webRtc?.status === 'online' && <p className="pd-remote-hint">{t('settings.remote.webRtcOnline')}</p>}
+				{state?.webRtc?.error && <p className="pd-remote-hint" role="alert">{state.webRtc.error}</p>}
+			</SettingsRow>
 			<SettingsRow
 				title={t('settings.remote.tailscaleTitle')}
 				description={
@@ -635,7 +674,7 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 						>
 							{state.endpoints.map((ep) => (
 								<option key={ep.id} value={ep.httpBaseUrl}>
-									{ep.label} · {ep.httpBaseUrl}
+									{ep.kind === 'webrtc' ? ep.label : `${ep.label} · ${ep.httpBaseUrl}`}
 								</option>
 							))}
 						</select>

@@ -39,6 +39,7 @@ import type {
   UiSessionRuntimeSummary,
   UiSessionSummary,
 } from './index.ts';
+import { WEBRTC_CONNECT_TIMEOUT_MS, type RemoteWebRtcRoute } from './remoteWebRtc.ts';
 
 export interface SavedRemoteRoute {
   readonly id: string;
@@ -47,6 +48,7 @@ export interface SavedRemoteRoute {
   readonly httpBaseUrl: string;
   readonly wsBaseUrl: string;
   readonly learned: boolean;
+  readonly webRtc?: RemoteWebRtcRoute;
 }
 
 export interface SavedRemoteEnvironment {
@@ -83,6 +85,7 @@ export interface RemoteConnectionState {
 
 export interface WebSocketLike {
   readonly readyState: number;
+  readonly webRtcPath?: 'direct' | 'relay';
   onopen: ((event: unknown) => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
   onerror: ((event: unknown) => void) | null;
@@ -110,6 +113,8 @@ export type FetchLike = (input: string, init?: RemoteFetchRequestInit) => Promis
 export interface RemoteClientTransport {
   readonly fetch: FetchLike;
   readonly createWebSocket: WebSocketFactory;
+  forRoute?(route: SavedRemoteRoute): RemoteClientTransport;
+  dispose?(): void;
 }
 
 export class RemoteRpcCallError extends Error {
@@ -135,6 +140,7 @@ const ROUTE_PRIORITY: Record<RemoteEndpointKind, number> = {
   loopback: 0,
   lan: 1,
   tailscale: 2,
+  webrtc: 2,
   custom: 3,
   cloudflare: 4,
 };
@@ -188,7 +194,7 @@ export function mergeLearnedRemoteRoutes(
   const learned: SavedRemoteRoute[] = [];
 
   for (const endpoint of reported) {
-    if (endpoint.kind === 'loopback') continue;
+    if (endpoint.kind === 'loopback' || endpoint.kind === 'webrtc') continue;
     let origin: string;
     try {
       origin = normalizeOrigin(endpoint.httpBaseUrl);
@@ -249,7 +255,7 @@ export async function fetchEnvironmentDescriptor(
 }
 
 export async function pairWithDesktop(input: {
-  readonly transport: Pick<RemoteClientTransport, 'fetch'>;
+  readonly transport: Pick<RemoteClientTransport, 'fetch' | 'forRoute'>;
   readonly pairingUrlOrAddress: string;
   readonly code?: string;
   readonly clientLabel: string;
@@ -268,63 +274,69 @@ export async function pairWithDesktop(input: {
   }
   const normalizedUrl = /^https?:\/\//i.test(endpointUrl) ? endpointUrl : `http://${endpointUrl}`;
   const origin = normalizeOrigin(normalizedUrl);
-
-  // Verify the host answers as Pi Desktop (and matches expected environmentId if encoded in QR)
-  const descriptor = await fetchEnvironmentDescriptor(input.transport, origin, 8_000);
-  if (parsed?.environmentId && descriptor.environmentId !== parsed.environmentId) {
-    throw new Error('Environment ID mismatch — the server at this address does not match the pairing code');
-  }
-  if (descriptor.protocolVersion > REMOTE_PROTOCOL_VERSION) {
-    throw new Error(`Unsupported desktop protocol version ${descriptor.protocolVersion}`);
-  }
-
-  const response = await fetchWithTimeout(
-    input.transport.fetch,
-    `${origin}/api/auth/pair`,
-    {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({
-        code,
-        clientLabel: input.clientLabel,
-        deviceType: input.deviceType,
-        os: input.os,
-      }),
-    },
-    10_000,
-  );
-  if (!response.ok) {
-    const body = (await response.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(body?.error || `Pairing failed (${response.status})`);
-  }
-  const exchanged = (await response.json()) as RemotePairExchangeResponse;
-  const kind = classifyEndpointKind(origin);
-  const pairedOverHttps = origin.startsWith('https://');
+  const kind = parsed?.webRtc ? 'webrtc' : classifyEndpointKind(origin);
   const primaryRoute: SavedRemoteRoute = {
     id: `manual:${kind}:${origin}`,
     kind,
-    label: kind === 'lan' ? 'LAN' : kind === 'tailscale' ? 'Tailscale HTTPS' : kind === 'cloudflare' ? 'Cloudflare Tunnel' : new URL(origin).host,
+    label: kind === 'webrtc' ? 'WebRTC' : kind === 'lan' ? 'LAN' : kind === 'tailscale' ? 'Tailscale HTTPS' : kind === 'cloudflare' ? 'Cloudflare Tunnel' : new URL(origin).host,
     httpBaseUrl: origin,
     wsBaseUrl: httpToWsUrl(origin),
     learned: false,
+    ...(parsed?.webRtc ? { webRtc: parsed.webRtc } : {}),
   };
-  const baseEnv: SavedRemoteEnvironment = {
-    environmentId: exchanged.environmentId,
-    label: exchanged.label || exchanged.descriptor.label,
-    accessToken: exchanged.accessToken,
-    sessionId: exchanged.sessionId,
-    role: exchanged.role,
-    scopes: exchanged.scopes,
-    pairedOverHttps,
-    expiresAt: exchanged.expiresAt,
-    routes: [primaryRoute],
-    addedAt: new Date().toISOString(),
-    lastConnectedAt: new Date().toISOString(),
-  };
-  return {
-    ...baseEnv,
-    routes: mergeLearnedRemoteRoutes(baseEnv, exchanged.descriptor.directEndpoints),
-  };
+  if (parsed?.webRtc && !input.transport.forRoute) throw new Error('This client does not support WebRTC pairing');
+  const selectedTransport = input.transport.forRoute?.(primaryRoute);
+  const transport = selectedTransport ?? input.transport;
+  try {
+    // Verify the host answers as Pi Desktop and matches any environment ID encoded in the QR.
+    const descriptor = await fetchEnvironmentDescriptor(transport, origin, parsed?.webRtc ? WEBRTC_CONNECT_TIMEOUT_MS : 8_000);
+    if (parsed?.environmentId && descriptor.environmentId !== parsed.environmentId) {
+      throw new Error('Environment ID mismatch — the server at this address does not match the pairing code');
+    }
+    if (descriptor.protocolVersion > REMOTE_PROTOCOL_VERSION) {
+      throw new Error(`Unsupported desktop protocol version ${descriptor.protocolVersion}`);
+    }
+
+    const response = await fetchWithTimeout(
+      transport.fetch,
+      `${origin}/api/auth/pair`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({
+          code,
+          clientLabel: input.clientLabel,
+          deviceType: input.deviceType,
+          os: input.os,
+        }),
+      },
+      10_000,
+    );
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(body?.error || `Pairing failed (${response.status})`);
+    }
+    const exchanged = (await response.json()) as RemotePairExchangeResponse;
+    const baseEnv: SavedRemoteEnvironment = {
+      environmentId: exchanged.environmentId,
+      label: exchanged.label || exchanged.descriptor.label,
+      accessToken: exchanged.accessToken,
+      sessionId: exchanged.sessionId,
+      role: exchanged.role,
+      scopes: exchanged.scopes,
+      pairedOverHttps: origin.startsWith('https://'),
+      expiresAt: exchanged.expiresAt,
+      routes: [primaryRoute],
+      addedAt: new Date().toISOString(),
+      lastConnectedAt: new Date().toISOString(),
+    };
+    return {
+      ...baseEnv,
+      routes: mergeLearnedRemoteRoutes(baseEnv, exchanged.descriptor.directEndpoints),
+    };
+  } finally {
+    if (selectedTransport !== input.transport) selectedTransport?.dispose?.();
+  }
 }
 
 export interface RemoteConnectionCallbacks {
@@ -347,6 +359,7 @@ export class RemoteConnectionClient {
   private readonly callbacks: RemoteConnectionCallbacks;
   private env: SavedRemoteEnvironment | null = null;
   private socket: WebSocketLike | null = null;
+  private routeTransport: RemoteClientTransport | null = null;
   private state: RemoteConnectionState = {
     phase: 'disconnected',
     environmentId: null,
@@ -498,17 +511,21 @@ export class RemoteConnectionClient {
 
   private teardownSocket(code?: number, reason?: string): void {
     const active = this.socket;
+    const transport = this.routeTransport;
     this.socket = null;
-    if (!active) return;
-    active.onopen = null;
-    active.onmessage = null;
-    active.onerror = null;
-    active.onclose = null;
-    try {
-      active.close(code, reason);
-    } catch {
-      // ignore close errors
+    this.routeTransport = null;
+    if (active) {
+      active.onopen = null;
+      active.onmessage = null;
+      active.onerror = null;
+      active.onclose = null;
+      try {
+        active.close(code, reason);
+      } catch {
+        // ignore close errors
+      }
     }
+    if (transport !== this.transport) transport?.dispose?.();
   }
 
   private rejectAllPending(error: Error): void {
@@ -519,9 +536,9 @@ export class RemoteConnectionClient {
     }
   }
 
-  private async mintWsTicket(route: SavedRemoteRoute, accessToken: string): Promise<RemoteWsTicketResponse> {
+  private async mintWsTicket(transport: RemoteClientTransport, route: SavedRemoteRoute, accessToken: string): Promise<RemoteWsTicketResponse> {
     const response = await fetchWithTimeout(
-      this.transport.fetch,
+      transport.fetch,
       `${normalizeOrigin(route.httpBaseUrl)}/api/auth/websocket-ticket`,
       {
         method: 'POST',
@@ -546,18 +563,21 @@ export class RemoteConnectionClient {
     route: SavedRemoteRoute,
     generation: number,
   ): Promise<void> {
-    const timeoutMs = route.kind === 'lan' || route.kind === 'loopback' ? 2_500 : 8_000;
-    const descriptor = await fetchEnvironmentDescriptor(this.transport, route.httpBaseUrl, timeoutMs);
+    const transport = this.transport.forRoute?.(route) ?? this.transport;
+    this.routeTransport = transport;
+    const timeoutMs = route.kind === 'webrtc' ? WEBRTC_CONNECT_TIMEOUT_MS
+      : route.kind === 'lan' || route.kind === 'loopback' ? 2_500 : 8_000;
+    const descriptor = await fetchEnvironmentDescriptor(transport, route.httpBaseUrl, timeoutMs);
     if (!this.desired || generation !== this.connectGeneration) return;
     if (descriptor.environmentId !== env.environmentId) {
       throw new Error(`Different desktop answered at ${route.httpBaseUrl}`);
     }
-    const ticketRes = await this.mintWsTicket(route, env.accessToken);
+    const ticketRes = await this.mintWsTicket(transport, route, env.accessToken);
     if (!this.desired || generation !== this.connectGeneration) return;
 
     const wsUrl = new URL('/ws', route.wsBaseUrl);
     wsUrl.searchParams.set('ticket', ticketRes.ticket);
-    const socket = this.transport.createWebSocket(wsUrl.toString());
+    const socket = transport.createWebSocket(wsUrl.toString());
     this.socket = socket;
 
     await new Promise<void>((resolve, reject) => {
@@ -582,7 +602,8 @@ export class RemoteConnectionClient {
           if (!settled) {
             settled = true;
             clearTimeout(openTimeout);
-            this.onHelloReceived(env, route, msg);
+            const path = socket.webRtcPath;
+            this.onHelloReceived(env, path ? { ...route, label: path === 'relay' ? 'WebRTC · TURN' : 'WebRTC · P2P' } : route, msg);
             for (const buffered of preHelloEvents) {
               if (
                 buffered.channel === 'agent-event' &&
@@ -733,7 +754,7 @@ export class RemoteConnectionClient {
 
   private handleLiveSocketClose(code: number): void {
     this.clearTimers();
-    this.socket = null;
+    this.teardownSocket();
     this.rejectAllPending(new Error(`Connection closed (${code})`));
     if (!this.desired) return;
     if (code === 4401) {
@@ -804,7 +825,12 @@ export class RemoteConnectionClient {
         if (ROUTE_PRIORITY[candidate.kind] >= activeRank) break;
         if (env.pairedOverHttps && !candidate.httpBaseUrl.startsWith('https://')) continue;
         try {
-          const descriptor = await fetchEnvironmentDescriptor(this.transport, candidate.httpBaseUrl, 2_000);
+          const transport = this.transport.forRoute?.(candidate) ?? this.transport;
+          const descriptor = await fetchEnvironmentDescriptor(
+            transport, candidate.httpBaseUrl, candidate.kind === 'webrtc' ? WEBRTC_CONNECT_TIMEOUT_MS : 2_000,
+          ).finally(() => {
+            if (transport !== this.transport) transport.dispose?.();
+          });
           if (
             !this.desired ||
             gen !== this.connectGeneration ||

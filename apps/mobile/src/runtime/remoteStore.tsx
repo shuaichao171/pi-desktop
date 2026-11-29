@@ -30,12 +30,14 @@ import {
   remoteWorkspaceKey,
   removeRemotePendingDialog,
   sortRemoteRoutes,
+  type RemoteClientTransport,
   type RemoteConnectionState,
   type SavedRemoteEnvironment,
   type SavedRemoteRoute,
   type WebSocketLike,
 } from '@pidesktop/shared/remoteClient';
 import { loadSavedEnvironments, removeSavedEnvironment, saveEnvironment } from './storage';
+import { createMobileWebRtcTransport } from './webRtcTransport';
 import { t } from '../i18n';
 
 export interface NewConversationSettings {
@@ -142,10 +144,11 @@ function clearSessionUnreadInCache(
   return changed ? next : prev;
 }
 
-const nativeTransport = {
+const nativeTransport: RemoteClientTransport = {
   fetch: (input: string, init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal }) =>
     globalThis.fetch(input, init),
   createWebSocket: (url: string) => new globalThis.WebSocket(url) as unknown as WebSocketLike,
+  forRoute: (route: SavedRemoteRoute) => route.kind === 'webrtc' ? createMobileWebRtcTransport(route.webRtc) : nativeTransport,
 };
 
 function currentMobileOs(): 'ios' | 'android' | 'unknown' {
