@@ -7,7 +7,7 @@ import { createWebRtcFrames, webRtcRemoteOrigin } from '../packages/shared/src/r
 
 test('WebRTC pairing selects its private transport, saves a secure route, and closes the pairing connection', async () => {
   const room = '1'.repeat(32);
-  const webRtc = { room, key: '2'.repeat(64), signalingUrl: 'wss://relay.example.com/webrtc' };
+  const webRtc = { room, key: '2'.repeat(64), hostPublicKey: '3'.repeat(64), signalingUrl: 'wss://relay.example.com/webrtc' };
   const endpointUrl = webRtcRemoteOrigin(room);
   const code = 'one-time-code';
   const descriptor = { environmentId: 'env-rtc', protocolVersion: 1, directEndpoints: [] };
@@ -15,6 +15,9 @@ test('WebRTC pairing selects its private transport, saves a secure route, and cl
   assert.deepEqual(parseRemotePairingUrl(qr)?.webRtc, webRtc);
   assert.equal(parseRemotePairingUrl(qr.replace('wss%3A', 'ws%3A')), null);
   assert.equal(parseRemotePairingUrl(qr.split('&key=')[0]), null);
+  const legacyQr = new URL(qr);
+  legacyQr.searchParams.delete('pub');
+  assert.equal(parseRemotePairingUrl(legacyQr.href), null);
 
   let disposed = false;
   const env = await pairWithDesktop({

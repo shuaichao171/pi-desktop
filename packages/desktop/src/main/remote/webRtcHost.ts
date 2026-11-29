@@ -33,7 +33,7 @@ export class WebRtcHost {
     clearTimeout(this.restart);
     const view = this.view;
     this.view = undefined;
-    view?.webContents.close();
+    if (view && !view.webContents.isDestroyed()) view.webContents.close();
     this.setStatus({ status: 'off', error: null });
   }
 
@@ -44,25 +44,29 @@ export class WebRtcHost {
   }
 
   private async start(config: WebRtcHostConfig): Promise<void> {
+    if (this.config !== config || this.view) return;
+    let view: Electron.WebContentsView | undefined;
+    const retry = (error: string, delay: number) => {
+      if (this.config !== config || this.view !== view) return;
+      clearInterval(this.timer);
+      clearTimeout(this.restart);
+      this.view = undefined;
+      if (view && !view.webContents.isDestroyed()) view.webContents.close();
+      this.restart = setTimeout(() => void this.start(config), delay);
+      this.setStatus({ status: 'error', error });
+    };
     try {
       const isolatedSession = electron.session.fromPartition('pidesktop-webrtc');
       const allowedPermission = (permission: string) =>
         permission === 'local-network-access' || permission === 'loopback-network';
       isolatedSession.setPermissionCheckHandler((_contents, permission) => allowedPermission(permission));
       isolatedSession.setPermissionRequestHandler((_contents, permission, callback) => callback(allowedPermission(permission)));
-      const view = new electron.WebContentsView({
+      view = new electron.WebContentsView({
         webPreferences: { session: isolatedSession, sandbox: true, backgroundThrottling: false, nodeIntegration: false },
       });
       this.view = view;
       const contents = view.webContents;
-      const recover = () => {
-        if (this.view !== view || this.config !== config) return;
-        clearInterval(this.timer);
-        this.view = undefined;
-        if (!contents.isDestroyed()) contents.close();
-        this.setStatus({ status: 'error', error: 'WebRTC host process stopped' });
-        this.restart = setTimeout(() => void this.start(config), 3_000);
-      };
+      const recover = () => retry('WebRTC host process stopped', 3_000);
       contents.setWindowOpenHandler(() => ({ action: 'deny' }));
       contents.on('will-navigate', (event) => event.preventDefault());
       contents.on('render-process-gone', recover);
@@ -91,12 +95,7 @@ export class WebRtcHost {
           .finally(() => { checking = false; });
       }, 500);
     } catch {
-      if (this.config !== config) return;
-      const view = this.view;
-      this.view = undefined;
-      view?.webContents.close();
-      this.setStatus({ status: 'error', error: 'Unable to start the WebRTC host' });
-      this.restart = setTimeout(() => void this.start(config), 5_000);
+      retry('Unable to start the WebRTC host', 5_000);
     }
   }
 }

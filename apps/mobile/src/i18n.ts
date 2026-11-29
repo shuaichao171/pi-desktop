@@ -124,6 +124,12 @@ const MESSAGES = {
   'chat.notices': { zh: '{n} 条系统提示', en: '{n} system notices' },
   'chat.background': { zh: '后台任务 {n}', en: 'Background tasks {n}' },
   'chat.steerUnsupported': { zh: '这个 Agent 不支持插话，消息会排队', en: 'This agent queues messages; steering is unsupported' },
+  'chat.code.plain': { zh: '代码', en: 'code' },
+  'chat.code.line': { zh: '1 行', en: '1 line' },
+  'chat.code.lines': { zh: '{n} 行', en: '{n} lines' },
+  'chat.code.expand': { zh: '展开', en: 'Expand' },
+  'chat.code.collapse': { zh: '收起', en: 'Collapse' },
+  'chat.code.copy': { zh: '复制', en: 'Copy' },
 
   // Model sheet
   'model.title': { zh: '模型与思考', en: 'Model & thinking' },
@@ -135,6 +141,7 @@ const MESSAGES = {
   'model.default': { zh: '默认模型', en: 'Default model' },
   'model.agentLocked': { zh: '新建对话可切换', en: 'switch in a new chat' },
   'model.noAgentModels': { zh: '{name} 还没有报告可用模型', en: 'No models reported by {name} yet' },
+  'model.noModels': { zh: '桌面端暂无可用模型', en: 'No models available on the desktop' },
   'model.noMatch': { zh: '没有匹配的模型', en: 'No matching models' },
 
   // Approval

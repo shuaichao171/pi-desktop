@@ -1,6 +1,8 @@
 # Pi Desktop 自建 WebRTC
 
-Windows 和 Android 使用各自支持 WebRTC 的 Pi Desktop 版本。手机扫描一次性二维码后，两端通过 VPS 交换 ICE 信令。ICE 尝试直连，在网络限制下可以使用 coturn 中转。远控的数据通过 DTLS 加密，配对码、访问令牌和对话都在 DataChannel 内传输。
+Windows 和 Android 使用同版的 Pi Desktop。手机扫描一次性二维码时保存桌面公钥，之后每次连接都验证桌面对协商内容的签名。两端通过 VPS 交换 ICE 信令，优先直连，必要时使用 coturn 中转。配对码、访问令牌和对话通过 DTLS 加密的 DataChannel 传输。
+
+从旧版 WebRTC 升级时，请一起更新信令服务、桌面端和手机端，然后重新生成二维码配对。
 
 ## VPS
 

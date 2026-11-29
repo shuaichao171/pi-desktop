@@ -93,6 +93,8 @@ jobs:
         working-directory: apps/mobile
       - run: npm run typecheck
         working-directory: apps/mobile
+      - run: npm test
+        working-directory: apps/mobile
 
   package-macos:
     # Full packaging stays on main and pull requests; feature branches use the verify job.

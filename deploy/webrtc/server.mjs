@@ -6,6 +6,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 const ROOM = /^[a-f0-9]{32}$/;
 const PROOF = /^[a-f0-9]{64}$/;
+const SIGNATURE = /^[a-f0-9]{128}$/;
 const JOIN_LIMIT = 8;
 const SOCKET_LIMIT = 128;
 const MAX_SDP_CHARS = 50_000;
@@ -119,21 +120,22 @@ export function createSignalingServer({ registrationToken, turnSecret, turnUrls,
       if (!roomId) {
         if (typeof msg.room !== 'string' || !ROOM.test(msg.room)) return client.close(1008, 'Invalid room');
         if (msg.type === 'host') {
-          if (typeof msg.token !== 'string' || msg.token.length > 256) return client.close(1008, 'Registration rejected');
+          if (
+            typeof msg.token !== 'string' || msg.token.length > 256 ||
+            typeof msg.joinToken !== 'string' || !PROOF.test(msg.joinToken) || msg.joinToken === msg.token
+          ) return client.close(1008, 'Registration rejected');
           const privateHost = timingSafeEqual(registrationHash, hash(msg.token));
-          let publicJoinHash;
           if (!privateHost) {
-            if (!allowPublic || !PROOF.test(msg.token) || typeof msg.joinToken !== 'string' || !PROOF.test(msg.joinToken) ||
-              msg.joinToken === msg.token || hash(Buffer.from(msg.token, 'hex')).toString('hex').slice(0, 32) !== msg.room) {
+            if (!allowPublic || !PROOF.test(msg.token) ||
+              hash(Buffer.from(msg.token, 'hex')).toString('hex').slice(0, 32) !== msg.room) {
               return client.close(1008, 'Registration rejected');
             }
-            const publicRooms = [...rooms.entries()].filter(([id, room]) => id !== msg.room && room.publicJoinHash);
+            const publicRooms = [...rooms.entries()].filter(([id, room]) => id !== msg.room && room.publicRoom);
             if (publicRooms.length >= PUBLIC_ROOMS || publicRooms.filter(([, room]) => room.ip === ip).length >= PUBLIC_ROOMS_PER_IP ||
               !takePublicRequest(ip)) return client.close(1008, 'Public registration quota exceeded');
-            publicJoinHash = hash(msg.joinToken);
           }
           const previous = rooms.get(msg.room);
-          if (!privateHost && previous && !previous.publicJoinHash) {
+          if (!privateHost && previous && !previous.publicRoom) {
             return client.close(1008, 'Registration rejected');
           }
           roomId = msg.room;
@@ -145,7 +147,7 @@ export function createSignalingServer({ registrationToken, turnSecret, turnUrls,
             }
             previous.socket.close(1012, 'Desktop reconnected');
           }
-          rooms.set(roomId, { socket: client, pending: new Set(), joins: [], ip, publicJoinHash });
+          rooms.set(roomId, { socket: client, pending: new Set(), joins: [], ip, joinHash: hash(msg.joinToken), publicRoom: !privateHost });
           clearTimeout(timeout);
           send(client, { type: 'registered' });
           return;
@@ -154,10 +156,10 @@ export function createSignalingServer({ registrationToken, turnSecret, turnUrls,
         if (msg.type !== 'join' || !room || room.socket.readyState !== WebSocket.OPEN || room.pending.size >= JOIN_LIMIT) {
           return client.close(1008, 'Desktop unavailable');
         }
-        if (room.publicJoinHash && (
+        if (
           typeof msg.joinToken !== 'string' || !PROOF.test(msg.joinToken) ||
-          !timingSafeEqual(room.publicJoinHash, hash(msg.joinToken)) || !takePublicRequest(ip)
-        )) return client.close(1008, 'Join rejected');
+          !timingSafeEqual(room.joinHash, hash(msg.joinToken)) || (room.publicRoom && !takePublicRequest(ip))
+        ) return client.close(1008, 'Join rejected');
         const now = Date.now();
         room.joins = room.joins.filter((time) => now - time < 60_000);
         if (room.joins.length >= 30) return client.close(1008, 'Too many connection attempts');
@@ -165,7 +167,7 @@ export function createSignalingServer({ registrationToken, turnSecret, turnUrls,
         roomId = msg.room;
         attemptId = randomBytes(16).toString('hex');
         room.pending.add(attemptId);
-        const publicRoom = !!room.publicJoinHash;
+        const { publicRoom } = room;
         attempts.set(attemptId, { socket: client, host: room.socket, phase: 'joined', publicRoom });
         clearTimeout(timeout);
         timeout = setTimeout(() => client.close(1008, 'Negotiation expired'), 35_000);
@@ -176,7 +178,7 @@ export function createSignalingServer({ registrationToken, turnSecret, turnUrls,
       if (
         typeof msg.attempt !== 'string' || !ROOM.test(msg.attempt) ||
         typeof msg.sdp !== 'string' || !msg.sdp || msg.sdp.length > MAX_SDP_CHARS ||
-        typeof msg.proof !== 'string' || !PROOF.test(msg.proof)
+        typeof msg.proof !== 'string' || !(msg.type === 'answer' ? SIGNATURE : PROOF).test(msg.proof)
       ) return client.close(1008, 'Invalid negotiation');
       const attempt = attempts.get(msg.attempt);
       if (host && msg.type === 'answer') {

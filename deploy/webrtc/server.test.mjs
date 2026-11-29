@@ -40,6 +40,7 @@ function publicHost() {
 test('signaling requires host registration, scopes answers to one attempt, and provides short-lived TURN credentials', async (t) => {
   const { token, turnSecret, port, connect } = await fixture(t);
   const room = randomBytes(16).toString('hex');
+  const joinToken = randomBytes(32).toString('hex');
   const health = await fetch(`http://127.0.0.1:${port}/healthz`);
   assert.deepEqual(await health.json(), { ok: true });
 
@@ -54,10 +55,13 @@ test('signaling requires host registration, scopes answers to one attempt, and p
   assert.equal((await once(unavailable, 'close'))[0], 1008);
 
   const host = await connect();
-  host.send(JSON.stringify({ type: 'host', room, token }));
+  host.send(JSON.stringify({ type: 'host', room, token, joinToken }));
   assert.deepEqual(await read(host), { type: 'registered' });
+  const unauthorized = await connect();
+  unauthorized.send(JSON.stringify({ type: 'join', room }));
+  assert.equal((await once(unauthorized, 'close'))[0], 1008);
   const mobile = await connect();
-  mobile.send(JSON.stringify({ type: 'join', room }));
+  mobile.send(JSON.stringify({ type: 'join', room, joinToken }));
   const { attempt, iceServers } = await read(mobile);
   const [{ username, credential }] = iceServers;
   assert.equal(credential, createHmac('sha1', turnSecret).update(username).digest('base64'));
@@ -68,7 +72,7 @@ test('signaling requires host registration, scopes answers to one attempt, and p
   assert.equal(delivered.proof, offer.proof);
   assert.notEqual(delivered.iceServers[0].username, username);
 
-  const answer = { type: 'answer', attempt, sdp: 'example answer', proof: '2'.repeat(64) };
+  const answer = { type: 'answer', attempt, sdp: 'example answer', proof: '2'.repeat(128) };
   host.send(JSON.stringify(answer));
   assert.deepEqual(await read(mobile), answer);
   mobile.send(JSON.stringify(offer));

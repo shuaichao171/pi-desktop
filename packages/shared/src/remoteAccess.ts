@@ -427,6 +427,7 @@ export function buildRemotePairingUrl(input: {
   if (input.webRtc?.key) {
     params.set('rtc', input.webRtc.signalingUrl);
     params.set('key', input.webRtc.key);
+    params.set('pub', input.webRtc.hostPublicKey);
   }
   if (input.label && input.label.trim()) {
     params.set('label', input.label.trim());
@@ -453,13 +454,15 @@ export function parseRemotePairingUrl(raw: string): ParsedRemotePairingUrl | nul
       if (target.protocol !== 'http:' && target.protocol !== 'https:') return null;
       const relay = parsed.searchParams.get('rtc');
       const key = parsed.searchParams.get('key');
-      if (relay !== null || key !== null || target.hostname.endsWith('.webrtc.invalid')) {
+      const hostPublicKey = parsed.searchParams.get('pub');
+      if (relay !== null || key !== null || hostPublicKey !== null || target.hostname.endsWith('.webrtc.invalid')) {
         const room = target.hostname.split('.')[0] ?? '';
         if (
-          !relay || !key || !WEBRTC_KEY_PATTERN.test(key) || !WEBRTC_ROOM_PATTERN.test(room) ||
+          !relay || !key || !WEBRTC_KEY_PATTERN.test(key) ||
+          !hostPublicKey || !WEBRTC_KEY_PATTERN.test(hostPublicKey) || !WEBRTC_ROOM_PATTERN.test(room) ||
           target.href !== `${webRtcRemoteOrigin(room)}/`
         ) return null;
-        webRtc = { signalingUrl: normalizeWebRtcSignalingUrl(relay), room, key };
+        webRtc = { signalingUrl: normalizeWebRtcSignalingUrl(relay), room, key, hostPublicKey };
       }
     } catch {
       return null;

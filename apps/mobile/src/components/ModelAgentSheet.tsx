@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Keyboard, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   PI_AGENT_ID,
@@ -21,7 +21,7 @@ interface ModelAgentSheetProps {
   currentAgentId: string;
   currentProvider: string;
   currentModelId: string;
-  currentThinking: UiThinkingLevel;
+  currentThinking?: UiThinkingLevel;
   availableThinking: readonly UiThinkingLevel[];
   models: readonly UiModelSummary[];
   agents: readonly UiAgentStatus[];
@@ -47,6 +47,8 @@ function ModelRow({
   const theme = useTheme();
   return (
     <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected, disabled }}
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => [
@@ -76,6 +78,7 @@ export function ModelAgentSheet(props: ModelAgentSheetProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const busyRef = useRef(false);
+  const scrollRef = useRef<ScrollView>(null);
 
   useEffect(() => {
     if (props.visible) {
@@ -135,20 +138,31 @@ export function ModelAgentSheet(props: ModelAgentSheetProps) {
     }
   };
 
+  const close = () => {
+    if (!busyRef.current) props.onClose();
+  };
+
+  const selectModel = (provider: string, id: string) => runUpdate(async () => {
+    await props.onSelectModel(provider, id);
+    Keyboard.dismiss();
+    setQuery('');
+    scrollRef.current?.scrollTo({ y: 0 });
+  });
+
   return (
-    <Modal visible={props.visible} animationType="slide" transparent onRequestClose={props.onClose}>
+    <Modal visible={props.visible} animationType="slide" transparent onRequestClose={close}>
       <View style={styles.backdrop}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={props.onClose} accessibilityLabel={t('common.close')} />
+        <Pressable style={StyleSheet.absoluteFill} onPress={close} accessibilityLabel={t('common.close')} disabled={busy} />
         <View style={[styles.sheet, { backgroundColor: theme.bg, paddingBottom: insets.bottom }]}>
           <View style={[styles.handle, { backgroundColor: theme.border }]} />
           <View style={styles.titleRow}>
             <Text style={[styles.title, { color: theme.text }]}>{t('model.title')}</Text>
-            <TextAction label={t('common.done')} onPress={props.onClose} />
+            <TextAction label={t('common.done')} onPress={close} disabled={busy} />
           </View>
 
           {error ? <Banner tone="danger" text={error} actionLabel={t('common.dismiss')} onPress={() => setError(null)} /> : null}
 
-          <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+          <ScrollView ref={scrollRef} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
             {(readyAgents.length > 0 || props.currentAgentId !== PI_AGENT_ID) && props.agentLocked ? (
               <>
                 <SectionLabel>{t('model.agent')}</SectionLabel>
@@ -242,12 +256,12 @@ export function ModelAgentSheet(props: ModelAgentSheetProps) {
                     detail={model.description ? `${model.id} · ${model.description}` : model.id}
                     selected={model.id === activeAcpModelId}
                     disabled={busy}
-                    onPress={() => void runUpdate(() => props.onSelectModel(`acp:${props.agent!.id}`, model.id), true)}
+                    onPress={() => void selectModel(`acp:${props.currentAgentId}`, model.id)}
                   />
                 ))
               )
             ) : piModels.count === 0 ? (
-              <Text style={[styles.note, { color: theme.textMuted }]}>{t('model.noMatch')}</Text>
+              <Text style={[styles.note, { color: theme.textMuted }]}>{t(props.models.length ? 'model.noMatch' : 'model.noModels')}</Text>
             ) : (
               <>
                 {piModels.current ? (
@@ -256,7 +270,7 @@ export function ModelAgentSheet(props: ModelAgentSheetProps) {
                     detail={piModels.current.provider}
                     selected
                     disabled={busy}
-                    onPress={props.onClose}
+                    onPress={() => void selectModel(piModels.current!.provider, piModels.current!.id)}
                   />
                 ) : null}
                 {piModels.groups.map(([provider, list]) => (
@@ -268,7 +282,7 @@ export function ModelAgentSheet(props: ModelAgentSheetProps) {
                         title={model.name || model.id}
                         selected={false}
                         disabled={busy}
-                        onPress={() => void runUpdate(() => props.onSelectModel(model.provider, model.id), true)}
+                        onPress={() => void selectModel(model.provider, model.id)}
                       />
                     ))}
                   </View>

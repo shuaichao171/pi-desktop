@@ -160,8 +160,8 @@ export function saveEnvironment(env: SavedRemoteEnvironment): Promise<SavedRemot
       ...metadata,
       routes: routes.map((route) => {
         if (!route.webRtc) return route;
-        const { signalingUrl, room } = route.webRtc;
-        return { ...route, webRtc: { signalingUrl, room } };
+        const { signalingUrl, room, hostPublicKey } = route.webRtc;
+        return { ...route, webRtc: { signalingUrl, room, hostPublicKey } };
       }),
     };
     const nextMeta = [meta, ...existingMeta.filter((item) => item.environmentId !== env.environmentId)];

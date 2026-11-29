@@ -21,11 +21,14 @@ interface ChatComposerProps {
   editable: boolean;
   connected: boolean;
   placeholder: string;
+  modelLabel: string;
+  thinkingLabel?: string;
+  onOpenModelSettings?: () => void;
   onSend: (text: string, attachments: UiAttachment[]) => Promise<void>;
   processPdf: ProcessPdf;
 }
 
-export function ChatComposer({ editable, connected, placeholder, onSend, processPdf }: ChatComposerProps) {
+export function ChatComposer({ editable, connected, placeholder, modelLabel, thinkingLabel, onOpenModelSettings, onSend, processPdf }: ChatComposerProps) {
   const theme = useTheme();
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<UiAttachment[]>([]);
@@ -41,6 +44,7 @@ export function ChatComposer({ editable, connected, placeholder, onSend, process
   const showSend = !voiceActive && (hasContent || operation === 'sending');
   const canOperate = editable && connected && !operation;
   const canAttach = canOperate && !voiceActive;
+  const canOpenModelSettings = canAttach && Boolean(onOpenModelSettings);
   const actionDisabled = showSend ? !canOperate
     : voiceActive ? voice.status !== 'listening'
       : !canOperate;
@@ -166,7 +170,29 @@ export function ChatComposer({ editable, connected, placeholder, onSend, process
         <View style={styles.actions}>
           {operation === 'picking' ? (
             <Text accessibilityLiveRegion="polite" style={[styles.activityLabel, { color: theme.textSubtle }]}>{t('chat.readingAttachments')}</Text>
-          ) : null}
+          ) : (
+            <View style={styles.modelControlSlot}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={[t('model.title'), modelLabel, thinkingLabel].filter(Boolean).join(', ')}
+                accessibilityState={{ disabled: !canOpenModelSettings }}
+                disabled={!canOpenModelSettings}
+                onPress={() => {
+                  if (operationRef.current) return;
+                  Keyboard.dismiss();
+                  setMenuOpen(false);
+                  onOpenModelSettings?.();
+                }}
+                style={({ pressed }) => [styles.modelControl, { backgroundColor: theme.raised, opacity: pressed ? 0.7 : 1 }]}
+              >
+                <View style={styles.modelCopy}>
+                  <Text style={[styles.modelLabel, { color: theme.text }]} numberOfLines={1}>{modelLabel}</Text>
+                  {thinkingLabel ? <Text style={[styles.modelThinking, { color: theme.textSubtle }]} numberOfLines={1}>{thinkingLabel}</Text> : null}
+                </View>
+                {onOpenModelSettings ? <Feather name="chevron-down" size={15} color={theme.textSubtle} /> : null}
+              </Pressable>
+            </View>
+          )}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t(menuOpen && canAttach ? 'common.close' : 'chat.addAttachment')}
@@ -229,6 +255,11 @@ const styles = StyleSheet.create({
   attachmentItem: { maxWidth: 215 },
   actions: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: space.sm, paddingHorizontal: space.sm },
   activityLabel: { flex: 1, paddingLeft: space.sm, fontSize: font.small },
+  modelControlSlot: { flex: 1, alignItems: 'flex-start', minWidth: 0 },
+  modelControl: { flexDirection: 'row', alignItems: 'center', maxWidth: '100%', minHeight: 44, borderRadius: 22, paddingHorizontal: space.md, gap: space.xs },
+  modelCopy: { flexShrink: 1, minWidth: 0 },
+  modelLabel: { fontSize: font.small, fontWeight: '600' },
+  modelThinking: { fontSize: font.caption },
   roundButton: { width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center' },
   menu: { flexDirection: 'row', gap: space.sm, paddingTop: space.xs },
   menuOption: { flex: 1, minHeight: 78, alignItems: 'center', justifyContent: 'center', gap: space.sm, borderRadius: radius.lg },

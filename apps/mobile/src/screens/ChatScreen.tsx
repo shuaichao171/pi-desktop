@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -8,9 +8,11 @@ import {
   StyleSheet,
   Text,
   View,
+  type FlatListProps,
+  type LayoutRectangle,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ACP_AGENT_CAPABILITIES, PI_AGENT_ID, agentCapabilities, piAgentDescriptor, type UiAttachment, type UiMessage, type UiNewSessionReceipt, type UiToolActivity } from '@pidesktop/shared';
+import { ACP_AGENT_CAPABILITIES, PI_AGENT_ID, agentCapabilities, piAgentDescriptor, type UiAttachment, type UiMessage, type UiNewSessionReceipt, type UiThinkingLevel, type UiToolActivity } from '@pidesktop/shared';
 import { remoteDialogMatchesSnapshot } from '@pidesktop/shared/remoteClient';
 import { useRemote, type NewConversationSettings } from '../runtime/remoteStore';
 import { font, radius, space, useTheme } from '../theme';
@@ -22,6 +24,7 @@ import { ChatComposer } from '../components/ChatComposer';
 import { ModelAgentSheet } from '../components/ModelAgentSheet';
 import { Markdown } from '../components/Markdown';
 import { copyText } from '../components/copy';
+import { TIMELINE_FOLLOW_THRESHOLD, timelineOffsetAfterGrowth } from '../components/timelineScroll';
 import { Banner, Chip, EmptyState, FadeIn, Header, StatusDot, TextAction } from '../components/ui';
 
 export interface NewConversationDraft {
@@ -41,6 +44,31 @@ type TimelineRow =
   | { readonly key: string; readonly kind: 'notices'; readonly order: number; readonly messages: UiMessage[] };
 
 const PREVIEW_LIMIT = 2000;
+const TIMELINE_SCROLL_ANCHOR = { minIndexForVisible: 0, autoscrollToTopThreshold: TIMELINE_FOLLOW_THRESHOLD };
+type TimelineCellProps = React.ComponentProps<NonNullable<FlatListProps<TimelineRow>['CellRendererComponent']>>;
+type TimelineGrowthHandler = (previous: LayoutRectangle, current: LayoutRectangle, newest: boolean) => void;
+
+function TimelineCell({ children, style, item, index, onLayout, onFocusCapture, onGrowth }: TimelineCellProps & {
+  onGrowth: TimelineGrowthHandler;
+}) {
+  const previous = useRef<LayoutRectangle | undefined>(undefined);
+  const isAssistant = item.kind === 'message' && item.message.role === 'assistant';
+  return (
+    <View
+      style={style}
+      {...{ onFocusCapture }}
+      onLayout={isAssistant ? (event) => {
+        onLayout?.(event);
+        const layout = event.nativeEvent.layout;
+        const last = previous.current;
+        previous.current = layout;
+        if (last) onGrowth(last, layout, index === 0);
+      } : onLayout}
+    >
+      {children}
+    </View>
+  );
+}
 
 /** Consecutive system notices fold into one line; a lone notice shows as is. */
 const NoticeGroup = memo(function NoticeGroup({ messages }: { messages: readonly UiMessage[] }) {
@@ -207,7 +235,6 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
 
   const [busyMode, setBusyMode] = useState<'followUp' | 'steer'>('followUp');
   const [pickerOpen, setPickerOpen] = useState(false);
-  // The host lists no models until its runtime has a session, so fetch again every time the sheet opens.
   const openPicker = useCallback(() => {
     setPickerOpen(true);
     void refreshNavigationData();
@@ -217,8 +244,17 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
   const [newConversationSettings, setNewConversationSettings] = useState<NewConversationSettings>({});
 
   const listRef = useRef<FlatList<TimelineRow>>(null);
-  const isNearBottomRef = useRef(true);
-  const forceScrollNextRef = useRef(false);
+  const timelineOffset = useRef(0);
+  const keepTimelinePosition = useCallback<TimelineGrowthHandler>((previous, current, newest) => {
+    const offset = timelineOffsetAfterGrowth(previous, current, timelineOffset.current, newest);
+    if (offset === undefined || !listRef.current) return;
+    timelineOffset.current = offset;
+    listRef.current.scrollToOffset({ offset, animated: false });
+  }, []);
+  const renderTimelineCell = useCallback(
+    (props: TimelineCellProps) => <TimelineCell {...props} onGrowth={keepTimelinePosition} />,
+    [keepTimelinePosition],
+  );
   const createdConversationRef = useRef<{ draft: NewConversationDraft; environmentId: string | null; receipt: UiNewSessionReceipt } | null>(null);
 
   const isNew = newConversation !== null;
@@ -227,11 +263,14 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
   const sessionKey = JSON.stringify([environmentId, isNew, isNew ? newConversation.cwd : sessionId]);
   const snapshotError = isNew ? null : snapshot?.error ?? null;
 
+  useLayoutEffect(() => {
+    timelineOffset.current = 0;
+  }, [sessionKey]);
+
   useEffect(() => {
     setPickerOpen(false);
     setSendError(null);
     setDismissedSnapshotError(null);
-    isNearBottomRef.current = true;
   }, [sessionKey]);
 
   useEffect(() => {
@@ -257,7 +296,8 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
       }
       folded.push(row);
     }
-    return folded;
+    // The inverted list mounts the newest rows at offset zero.
+    return folded.reverse();
   }, [isNew, snapshot?.messages, snapshot?.activities]);
 
   const sessionPath = snapshot?.sessionPath ?? null;
@@ -292,8 +332,6 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
   };
 
   const handleSend = async (text: string, attachments: UiAttachment[]) => {
-    isNearBottomRef.current = true;
-    forceScrollNextRef.current = true;
     const effectiveBehavior = isBusy ? (supportsSteer ? busyMode : 'followUp') : undefined;
     if (newConversation) {
       const saved = createdConversationRef.current;
@@ -310,9 +348,13 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
       onFirstPromptSent(newConversation);
     } else {
       if (!sessionId) throw new Error(t('chat.sessionChanged'));
+      const list = listRef.current;
       await sendPrompt(text, effectiveBehavior, attachments.length ? attachments : undefined, sessionId);
+      if (list && list === listRef.current) {
+        timelineOffset.current = 0;
+        list.scrollToOffset({ offset: 0, animated: false });
+      }
     }
-    listRef.current?.scrollToEnd({ animated: true });
   };
 
   if (!snapshot) {
@@ -327,6 +369,7 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
 
   const connected = connection.phase === 'connected';
   const canControl = connected && canOperate && Boolean(sessionId);
+  const canPickModel = isNew ? connected && canOperate : canControl;
   const agentId = isNew ? newConversationSettings.agentId ?? snapshot.defaultAgentId ?? PI_AGENT_ID : snapshot.agent?.id ?? PI_AGENT_ID;
   const sameAgent = agentId === (snapshot.agent?.id ?? PI_AGENT_ID);
   const draftAgent = agents.find((item) => item.id === agentId);
@@ -334,21 +377,42 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
     id: agentId, kind: 'acp' as const, displayName: draftAgent?.displayName ?? agentId, capabilities: ACP_AGENT_CAPABILITIES,
   };
   const selectedModel = isNew ? newConversationSettings.model : undefined;
+  const selectedPiModel = selectedModel && agentId === PI_AGENT_ID
+    ? models.find((model) => model.provider === selectedModel.provider && model.id === selectedModel.id)
+    : undefined;
   const currentProvider = selectedModel?.provider ?? (sameAgent ? snapshot.modelProvider : '');
   const currentModelId = selectedModel?.id ?? (sameAgent ? snapshot.model : '');
-  const currentThinking = (isNew ? newConversationSettings.thinkingLevel : undefined) ?? (sameAgent ? snapshot.thinkingLevel : 'off');
-  const availableThinking = sameAgent ? snapshot.availableThinkingLevels : [];
+  const usingSnapshotModel = sameAgent && currentProvider === snapshot.modelProvider && currentModelId === snapshot.model;
+  const currentThinking = (isNew ? newConversationSettings.thinkingLevel : undefined) ?? (usingSnapshotModel ? snapshot.thinkingLevel : undefined);
+  const availableThinking = usingSnapshotModel ? snapshot.availableThinkingLevels : selectedPiModel?.thinkingLevels ?? [];
   const modelLabel = selectedModel
-    ? (agent?.models?.find((model) => model.id === selectedModel.id)?.name
-      ?? models.find((model) => model.id === selectedModel.id && model.provider === selectedModel.provider)?.name ?? selectedModel.id)
+    ? (selectedPiModel?.name ?? agent?.models?.find((model) => model.id === selectedModel.id)?.name ?? selectedModel.id)
     : (sameAgent && (snapshot.modelName || snapshot.model)) || t('model.default');
-  const subtitle = [
-    agent && agent.id !== PI_AGENT_ID ? agent.displayName : null,
-    modelLabel,
-    currentThinking !== 'off' ? thinkingLabel(currentThinking) : null,
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  const agentLabel = agent?.kind === 'acp' ? agent.displayName : undefined;
+
+  const selectModel = async (provider: string, id: string) => {
+    if (!isNew) {
+      if (provider !== currentProvider || id !== currentModelId) await setModel(sessionId, provider, id);
+      return;
+    }
+    const levels = provider === snapshot.modelProvider && id === snapshot.model
+      ? snapshot.availableThinkingLevels
+      : models.find((model) => model.provider === provider && model.id === id)?.thinkingLevels;
+    setNewConversationSettings((prev) => ({
+      ...prev,
+      model: { provider, id },
+      thinkingLevel: prev.thinkingLevel && levels?.includes(prev.thinkingLevel) ? prev.thinkingLevel : undefined,
+    }));
+  };
+
+  const selectThinking = async (thinkingLevel: UiThinkingLevel) => {
+    if (!isNew) {
+      if (thinkingLevel !== currentThinking) await setThinkingLevel(sessionId, thinkingLevel);
+      return;
+    }
+    // Apply the draft's thinking level to the model shown here, even if the new project has a different default.
+    setNewConversationSettings((prev) => ({ ...prev, model: { provider: currentProvider, id: currentModelId }, thinkingLevel }));
+  };
   const placeholder = !canOperate
     ? t('chat.readOnly')
     : isBusy
@@ -365,9 +429,8 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
     >
       <Header
         title={title}
-        subtitle={subtitle}
+        subtitle={agentLabel}
         onBack={onBack}
-        onTitlePress={(isNew ? canOperate : canControl) ? openPicker : undefined}
         right={isNew || !sessionId ? undefined : <TextAction label={t('chat.files')} onPress={onOpenFiles} />}
       />
 
@@ -388,29 +451,26 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
       ) : null}
 
       <FlatList<TimelineRow>
+        key={`timeline:${sessionKey}`}
         ref={listRef}
         style={styles.flex}
         data={timeline}
         keyExtractor={(item) => item.key}
-        contentContainerStyle={[styles.listContent, timeline.length === 0 ? styles.flexGrow : null]}
+        contentContainerStyle={[styles.listContent, timeline.length === 0 ? styles.centerEmpty : null]}
         keyboardShouldPersistTaps="handled"
+        inverted
+        maintainVisibleContentPosition={TIMELINE_SCROLL_ANCHOR}
+        CellRendererComponent={renderTimelineCell}
+        scrollEventThrottle={16}
+        onScroll={(event) => { timelineOffset.current = Math.max(0, event.nativeEvent.contentOffset.y); }}
         initialNumToRender={16}
         windowSize={11}
-        scrollEventThrottle={100}
-        onScroll={(event) => {
-          const { layoutMeasurement, contentOffset, contentSize } = event.nativeEvent;
-          const distanceFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
-          isNearBottomRef.current = distanceFromBottom <= 80;
-        }}
-        onContentSizeChange={() => {
-          // Follow new output only while the reader is at the bottom; scrolling up to read stays put.
-          if (forceScrollNextRef.current || isNearBottomRef.current) {
-            forceScrollNextRef.current = false;
-            listRef.current?.scrollToEnd({ animated: false });
-          }
-        }}
-        ListEmptyComponent={<EmptyState title={t('chat.empty')} />}
-        ListFooterComponent={
+        ListEmptyComponent={
+          <View>
+            <EmptyState title={t('chat.empty')} />
+          </View>
+        }
+        ListHeaderComponent={
           isBusy ? (
             <View style={styles.running}>
               <ActivityIndicator size="small" color={theme.textMuted} />
@@ -488,6 +548,9 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
           editable={canOperate}
           connected={connected && (isNew || Boolean(sessionId))}
           placeholder={placeholder}
+          modelLabel={modelLabel}
+          thinkingLabel={currentThinking && availableThinking.length > 1 ? thinkingLabel(currentThinking) : undefined}
+          onOpenModelSettings={canPickModel ? openPicker : undefined}
           onSend={handleSend}
           processPdf={processPdfInput}
         />
@@ -495,7 +558,7 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
 
       <ModelAgentSheet
         key={sessionKey}
-        visible={pickerOpen && (isNew || canControl)}
+        visible={pickerOpen && canPickModel}
         onClose={() => setPickerOpen(false)}
         agent={isNew && agent ? {
           ...agent,
@@ -514,8 +577,8 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
         models={models}
         agents={agents}
         onSelectAgent={isNew ? async (agentId) => setNewConversationSettings({ agentId }) : (agentId) => setSessionAgent(sessionId, agentId)}
-        onSelectModel={isNew ? async (provider, id) => setNewConversationSettings((prev) => ({ ...prev, model: { provider, id } })) : (provider, id) => setModel(sessionId, provider, id)}
-        onSelectThinking={isNew ? async (thinkingLevel) => setNewConversationSettings((prev) => ({ ...prev, thinkingLevel })) : (level) => setThinkingLevel(sessionId, level)}
+        onSelectModel={selectModel}
+        onSelectThinking={selectThinking}
         onSelectAgentOption={isNew ? async (optionId, value) => setNewConversationSettings((prev) => ({
           ...prev, agentOptions: { ...prev.agentOptions, [optionId]: value },
         })) : (optionId, value) => setAgentOption(sessionId, optionId, value)}
@@ -527,7 +590,7 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
 const styles = StyleSheet.create({
   container: { flex: 1 },
   flex: { flex: 1 },
-  flexGrow: { flexGrow: 1, justifyContent: 'center' },
+  centerEmpty: { flexGrow: 1, justifyContent: 'center' },
   listContent: { paddingHorizontal: space.lg, paddingVertical: space.md, gap: space.md },
   running: { flexDirection: 'row', alignItems: 'center', gap: space.sm, paddingTop: space.md },
   userBubble: {

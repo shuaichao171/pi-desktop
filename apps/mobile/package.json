@@ -7,11 +7,13 @@
     "start": "expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/webrtc-identity.test.mjs"
   },
   "dependencies": {
     "@config-plugins/react-native-webrtc": "12.0.0",
     "@expo/vector-icons": "^14.1.0",
+    "@noble/curves": "1.9.7",
     "@noble/hashes": "1.8.0",
     "@react-native-community/netinfo": "11.4.1",
     "expo": "~53.0.9",

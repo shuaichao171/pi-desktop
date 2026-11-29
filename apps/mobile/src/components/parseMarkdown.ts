@@ -26,6 +26,36 @@ function splitTableRow(line: string): string[] {
     .map((cell) => cell.trim());
 }
 
+export const DEFAULT_CODE_COLLAPSE_LINES = 10;
+export const DEFAULT_CODE_COLLAPSE_CHARS = 450;
+const PREVIEW_MAX_CHARS = 100;
+
+export interface CodeBlockSummary {
+  readonly lineCount: number;
+  readonly defaultCollapsed: boolean;
+  readonly preview: string | null;
+}
+
+export function summarizeCodeBlock(source: string): CodeBlockSummary {
+  const normalized = source.replace(/\n$/, '');
+  const lineCount = normalized ? normalized.split('\n').length : 0;
+  const defaultCollapsed = lineCount > DEFAULT_CODE_COLLAPSE_LINES || normalized.length > DEFAULT_CODE_COLLAPSE_CHARS;
+  let preview: string | null = null;
+  let start = 0;
+  while (start < normalized.length) {
+    const nextBreak = normalized.indexOf('\n', start);
+    const end = nextBreak === -1 ? normalized.length : nextBreak;
+    const line = normalized.slice(start, Math.min(end, start + 512)).trim().replace(/\s+/g, ' ');
+    if (line) {
+      preview = line.length > PREVIEW_MAX_CHARS ? `${line.slice(0, PREVIEW_MAX_CHARS).trimEnd()}…` : line;
+      break;
+    }
+    if (nextBreak === -1) break;
+    start = nextBreak + 1;
+  }
+  return { lineCount, defaultCollapsed, preview };
+}
+
 export function parseMarkdown(source: string): MarkdownBlock[] {
   const lines = source.replace(/\r\n?/g, '\n').split('\n');
   const blocks: MarkdownBlock[] = [];

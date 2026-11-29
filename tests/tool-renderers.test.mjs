@@ -17,7 +17,8 @@ test('structured tool cards, edit diffs and code blocks stay readable and access
   });
   try {
     const { ToolActivityItem } = await server.ssrLoadModule('/src/components/ToolActivity.tsx');
-    const { CodeBlock } = await server.ssrLoadModule('/src/components/CodeBlock.tsx');
+    const { CodeBlock, DEFAULT_COLLAPSE_CHARS, DEFAULT_COLLAPSE_LINES, codePreviewLine, shouldDefaultCollapse } = await server.ssrLoadModule('/src/components/CodeBlock.tsx');
+    const { TranscriptSearchContext } = await server.ssrLoadModule('/src/transcriptSearch.ts');
     const { loadHighlighter } = await server.ssrLoadModule('/src/codeHighlighter.ts');
     const { MessageItem } = await server.ssrLoadModule('/src/components/MessageItem.tsx');
     const { parsePiEditDiff } = await server.ssrLoadModule('/src/unifiedDiff.ts');
@@ -66,18 +67,44 @@ test('structured tool cards, edit diffs and code blocks stay readable and access
     });
 
     await t.test('code blocks label, fold and highlight fenced content', async () => {
-      // Digit-free rows keep hljs from splitting the text with token spans.
-      const long = Array.from({ length: 40 }, (_, index) => `const ${'a'.repeat(index + 1)} = value;`).join('\n');
-      const folded = renderToStaticMarkup(createElement(CodeBlock, { code: long, language: 'ts' }));
-      assert.match(folded, /pd-code-block-language">ts</);
+      // Long JS/TS blocks fold down to their compact header by default instead of filling the viewport.
+      const medium = Array.from({ length: DEFAULT_COLLAPSE_LINES + 5 }, (_, index) => `const ${'a'.repeat(index + 1)} = value;`).join('\n');
+      const folded = renderToStaticMarkup(createElement(CodeBlock, { code: medium, language: 'js' }));
+      assert.match(folded, /pd-code-block is-collapsed/);
+      assert.match(folded, /pd-code-block-language">js</);
       assert.match(folded, /aria-expanded="false"/);
-      assert.ok(folded.includes(`${'a'.repeat(30)} = value;`));
-      assert.ok(!folded.includes(`${'a'.repeat(40)} = value;`));
-      assert.ok(folded.includes(translate('chat.code.expand', { count: '40' })));
+      assert.ok(!folded.includes('pd-code-block-body'), 'folded blocks omit the scrollable body until expanded');
+      assert.ok(folded.includes('const a = value;'), 'folded header previews the first non-empty line');
+      assert.ok(!folded.includes(`${'a'.repeat(DEFAULT_COLLAPSE_LINES + 5)} = value;`));
+      assert.ok(folded.includes(translate('chat.code.lines', { count: String(DEFAULT_COLLAPSE_LINES + 5) })));
+      assert.ok(folded.includes(translate('chat.code.expandShort')));
+
+      // Single-line minified JS/JSON beyond the character threshold also defaults to folded with a bounded preview.
+      const minified = `const payload = "${'x'.repeat(DEFAULT_COLLAPSE_CHARS + 200)}";`;
+      assert.equal(shouldDefaultCollapse(minified, 1), true);
+      assert.ok((codePreviewLine(minified)?.length ?? 0) <= 121);
+      const foldedMinified = renderToStaticMarkup(createElement(CodeBlock, { code: minified, language: 'js' }));
+      assert.match(foldedMinified, /pd-code-block is-collapsed/);
+      assert.ok(!foldedMinified.includes('pd-code-block-body'));
+      assert.ok(foldedMinified.includes(translate('chat.code.line')));
+
+      // In-conversation find automatically expands a matching folded block so the match is reachable in DOM.
+      const searchExpanded = renderToStaticMarkup(createElement(
+        TranscriptSearchContext.Provider,
+        { value: 'a'.repeat(DEFAULT_COLLAPSE_LINES + 5) },
+        createElement(CodeBlock, { code: medium, language: 'js' }),
+      ));
+      assert.doesNotMatch(searchExpanded, /pd-code-block is-collapsed/);
+      assert.match(searchExpanded, /pd-code-block-body/);
+      assert.ok(searchExpanded.includes(`${'a'.repeat(DEFAULT_COLLAPSE_LINES + 5)} = value;`));
+      assert.ok(searchExpanded.includes('pd-code-block-toggle'), 'expanded long blocks keep a bottom collapse button');
+
+      // Short code blocks stay expanded by default while still offering a header collapse toggle.
       // highlight.js is an on-demand chunk: before it loads, code renders as escaped
       // plain text under its declared language label.
       const plain = renderToStaticMarkup(createElement(CodeBlock, { code: 'const value = 1 < 2;', language: 'ts' }));
       assert.match(plain, /pd-code-block-language">ts</);
+      assert.match(plain, /aria-expanded="true"/);
       assert.ok(plain.includes('const value = 1 &lt; 2;'));
       assert.doesNotMatch(plain, /hljs-/);
       await loadHighlighter();

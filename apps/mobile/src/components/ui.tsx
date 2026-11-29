@@ -27,13 +27,12 @@ export function FadeIn({ children, style }: { children: React.ReactNode; style?:
   return <Animated.View style={[style, { opacity: progress, transform: [{ translateY }] }]}>{children}</Animated.View>;
 }
 
-/** Top bar shared by every page: optional back arrow or leading control, a title that can open something, and trailing actions. */
+/** Top bar shared by every page: optional back arrow or leading control, a title, and trailing actions. */
 export function Header({
   title,
   subtitle,
   left,
   onBack,
-  onTitlePress,
   right,
   large,
 }: {
@@ -41,7 +40,6 @@ export function Header({
   subtitle?: string;
   left?: React.ReactNode;
   onBack?: () => void;
-  onTitlePress?: () => void;
   right?: React.ReactNode;
   /** Root pages use a larger title; pushed pages use a compact one next to the back arrow. */
   large?: boolean;
@@ -77,13 +75,7 @@ export function Header({
       ) : left ? (
         <View style={styles.headerLeft}>{left}</View>
       ) : null}
-      {onTitlePress ? (
-        <Pressable onPress={onTitlePress} style={({ pressed }) => [styles.headerCopy, pressed && { opacity: 0.6 }]}>
-          {titleBlock}
-        </Pressable>
-      ) : (
-        titleBlock
-      )}
+      {titleBlock}
       {right ? <View style={styles.headerRight}>{right}</View> : null}
     </View>
   );

@@ -1,14 +1,18 @@
-import { isValidElement, useContext, useMemo, useState, type ReactNode } from 'react';
+import { isValidElement, useContext, useId, useMemo, useState, type ReactNode } from 'react';
 import { TranscriptSearchContext } from '../transcriptSearch';
 import { useHighlighter } from '../codeHighlighter';
 import { useWorkerHighlight, WORKER_HIGHLIGHT_LINE_LIMIT } from '../codeHighlightWorkerPool';
 import { StreamingContentContext } from '../streamingContent';
 import { useT } from '../i18n';
+import { Icon } from './Icons';
 import { MermaidDiagram } from './MermaidDiagram';
 import { useCodeWrap } from '../codeWrapPreference';
 import './codeBlock.css';
 
-const COLLAPSE_LINES = 30;
+/** Blocks taller or denser than this start folded to their header bar. */
+export const DEFAULT_COLLAPSE_LINES = 10;
+export const DEFAULT_COLLAPSE_CHARS = 600;
+const PREVIEW_MAX_CHARS = 120;
 /** Beyond this size synchronous highlighting is skipped so one huge block cannot block input. */
 const HIGHLIGHT_LINE_LIMIT = 2000;
 
@@ -16,40 +20,71 @@ function escapeHtml(value: string): string {
 	return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-/** Fenced code block with a language label, copy action and long-block folding. */
-export function CodeBlock({ code, language }: { code: string; language?: string }) {
+export function shouldDefaultCollapse(source: string, lineCount: number): boolean {
+	return lineCount > DEFAULT_COLLAPSE_LINES || source.length > DEFAULT_COLLAPSE_CHARS;
+}
+
+/** First non-empty line, bounded so a minified megabyte block stays cheap to summarize. */
+export function codePreviewLine(source: string): string | null {
+	let start = 0;
+	while (start < source.length) {
+		const nextBreak = source.indexOf('\n', start);
+		const end = nextBreak === -1 ? source.length : nextBreak;
+		const normalized = source.slice(start, Math.min(end, start + 512)).trim().replace(/\s+/g, ' ');
+		if (normalized) {
+			return normalized.length > PREVIEW_MAX_CHARS ? `${normalized.slice(0, PREVIEW_MAX_CHARS).trimEnd()}…` : normalized;
+		}
+		if (nextBreak === -1) break;
+		start = nextBreak + 1;
+	}
+	return null;
+}
+
+/** Fenced code block with a language label, copy action, and compact folding. */
+export function CodeBlock({ code, language, defaultCollapsed }: { code: string; language?: string; defaultCollapsed?: boolean }) {
 	const { t, locale } = useT();
+	const bodyId = useId();
 	const source = useMemo(() => code.replace(/\n$/, ''), [code]);
-	const lines = useMemo(() => source.split('\n'), [source]);
-	const collapsible = lines.length > COLLAPSE_LINES;
+	const lines = useMemo(() => (source ? source.split('\n') : []), [source]);
+	const lineCount = lines.length;
+	const isMermaid = (language ?? '').trim().toLowerCase() === 'mermaid';
+	const [view, setView] = useState<'chart' | 'source'>('chart');
+	const foldable = !isMermaid || view === 'source';
+	const autoCollapsed = shouldDefaultCollapse(source, lineCount);
+	const initialCollapsed = defaultCollapsed ?? autoCollapsed;
 	const [userCollapsed, setUserCollapsed] = useState<boolean | null>(null);
 	const findQuery = useContext(TranscriptSearchContext).trim().toLocaleLowerCase();
-	const collapsed = collapsible && (userCollapsed ?? true) && !(findQuery && source.toLocaleLowerCase().includes(findQuery));
-	const shown = collapsed ? lines.slice(0, COLLAPSE_LINES).join('\n') : source;
-	const isMermaid = (language ?? '').trim().toLowerCase() === 'mermaid';
+	const findExpands = Boolean(findQuery && source.toLocaleLowerCase().includes(findQuery));
+	const collapsed = foldable && !findExpands && (userCollapsed ?? initialCollapsed);
+	const needsBody = foldable && !collapsed;
 	const streaming = useContext(StreamingContentContext);
-	// Plain text first: the highlighter chunk loads on demand (codeHighlighter.ts).
-	const hljs = useHighlighter(Boolean(language) && !isMermaid && lines.length <= HIGHLIGHT_LINE_LIMIT);
 	const trimmedLanguage = (language ?? '').trim();
+	// Plain text first: the highlighter chunk loads on demand (codeHighlighter.ts), and stays idle while folded.
+	const hljs = useHighlighter(needsBody && Boolean(trimmedLanguage) && lineCount <= HIGHLIGHT_LINE_LIMIT);
 	const resolved = trimmedLanguage && hljs?.getLanguage(trimmedLanguage) ? trimmedLanguage : '';
-	// Over-limit blocks highlight in a worker — but only once the message stopped
-	// streaming; re-highlighting every streamed token would flicker.
-	const workerHtml = useWorkerHighlight(shown, trimmedLanguage, !streaming && Boolean(language) && !isMermaid && lines.length > HIGHLIGHT_LINE_LIMIT && lines.length <= WORKER_HIGHLIGHT_LINE_LIMIT);
+	// Over-limit blocks highlight in a worker — only when expanded and settled;
+	// re-highlighting every streamed token would flicker.
+	const workerHtml = useWorkerHighlight(
+		source,
+		trimmedLanguage,
+		needsBody && !streaming && Boolean(trimmedLanguage) && lineCount > HIGHLIGHT_LINE_LIMIT && lineCount <= WORKER_HIGHLIGHT_LINE_LIMIT,
+	);
 	const html = useMemo(() => {
-		if (!hljs || !resolved || lines.length > HIGHLIGHT_LINE_LIMIT) {
+		if (!needsBody) return '';
+		if (!hljs || !resolved || lineCount > HIGHLIGHT_LINE_LIMIT) {
 			// Worker markup wraps the same text in spans, so replacing the escaped
 			// plain text never changes line heights; '' keeps the plain rendering.
-			return lines.length > HIGHLIGHT_LINE_LIMIT ? workerHtml || escapeHtml(shown) : escapeHtml(shown);
+			return lineCount > HIGHLIGHT_LINE_LIMIT ? workerHtml || escapeHtml(source) : escapeHtml(source);
 		}
 		try {
-			return hljs.highlight(shown, { language: resolved, ignoreIllegals: true }).value;
+			return hljs.highlight(source, { language: resolved, ignoreIllegals: true }).value;
 		} catch {
-			return escapeHtml(shown);
+			return escapeHtml(source);
 		}
-	}, [hljs, shown, resolved, lines.length, workerHtml]);
+	}, [needsBody, hljs, source, resolved, lineCount, workerHtml]);
+	const previewLine = useMemo(() => (collapsed ? codePreviewLine(source) : null), [collapsed, source]);
 	const [copied, setCopied] = useState(false);
 	const [wrap, setWrap] = useCodeWrap();
-	const [view, setView] = useState<'chart' | 'source'>('chart');
 	const copy = async () => {
 		try {
 			await navigator.clipboard.writeText(source);
@@ -59,22 +94,49 @@ export function CodeBlock({ code, language }: { code: string; language?: string 
 			// Clipboard refusal is non-fatal; the code stays selectable as text.
 		}
 	};
+	const toggleCollapsed = () => setUserCollapsed(!collapsed);
+	const languageLabel = isMermaid ? 'Mermaid' : resolved || (!hljs && trimmedLanguage) || t('chat.code.plain');
+	const lineCountLabel = lineCount > 0 && (lineCount > 1 || collapsed)
+		? (lineCount === 1 ? t('chat.code.line') : t('chat.code.lines', { count: lineCount.toLocaleString(locale) }))
+		: null;
 	return (
-		<div className="pd-code-block">
+		<div className={`pd-code-block${collapsed ? ' is-collapsed' : ''}`}>
 			<div className="pd-code-block-header">
-				<span className="pd-code-block-language">{isMermaid ? 'Mermaid' : resolved || (!hljs && language?.trim()) || t('chat.code.plain')}</span>
+				{foldable ? (
+					<button
+						type="button"
+						className="pd-code-block-summary"
+						aria-expanded={!collapsed}
+						aria-controls={bodyId}
+						onClick={toggleCollapsed}
+					>
+						<Icon name="chevronDown" className={`pd-chevron${collapsed ? '' : ' is-open'}`} width="13" height="13" />
+						<span className="pd-code-block-language">{languageLabel}</span>
+						{lineCountLabel && <span className="pd-code-block-meta">{lineCountLabel}</span>}
+						{collapsed && previewLine && <span className="pd-code-block-preview">{previewLine}</span>}
+						<span className="pd-code-block-summary-action">{t(collapsed ? 'chat.code.expandShort' : 'chat.code.collapse')}</span>
+					</button>
+				) : (
+					<span className="pd-code-block-language">{languageLabel}</span>
+				)}
 				<div className="pd-code-block-actions">
 					{isMermaid && <button type="button" aria-pressed={view === 'source'} onClick={() => setView(current => current === 'chart' ? 'source' : 'chart')}>{t(view === 'chart' ? 'chat.diagram.showSource' : 'chat.diagram.showChart')}</button>}
-					{(!isMermaid || view === 'source') && <button type="button" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>{t(wrap ? 'chat.code.noWrap' : 'chat.code.wrap')}</button>}
+					{foldable && !collapsed && <button type="button" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>{t(wrap ? 'chat.code.noWrap' : 'chat.code.wrap')}</button>}
 					<button type="button" onClick={() => void copy()}>{t(copied ? 'chat.code.copied' : 'chat.code.copy')}</button>
 				</div>
 			</div>
-			{isMermaid && view === 'chart' ? <div className="pd-mermaid-body"><MermaidDiagram source={source} /></div> : <pre className={`pd-code-block-body${wrap ? ' is-wrapped' : ''}`}><code dangerouslySetInnerHTML={{ __html: html }} /></pre>}
-			{collapsible && (!isMermaid || view === 'source') && (
-				<button type="button" className="pd-code-block-toggle" aria-expanded={!collapsed} onClick={() => setUserCollapsed(!collapsed)}>
-					{collapsed ? t('chat.code.expand', { count: lines.length.toLocaleString(locale) }) : t('chat.code.collapse')}
-				</button>
-			)}
+			{isMermaid && view === 'chart' ? (
+				<div className="pd-mermaid-body"><MermaidDiagram source={source} /></div>
+			) : !collapsed ? (
+				<>
+					<pre id={bodyId} className={`pd-code-block-body${wrap ? ' is-wrapped' : ''}`}><code dangerouslySetInnerHTML={{ __html: html }} /></pre>
+					{autoCollapsed && (
+						<button type="button" className="pd-code-block-toggle" aria-expanded={true} aria-controls={bodyId} onClick={toggleCollapsed}>
+							{t('chat.code.collapse')}
+						</button>
+					)}
+				</>
+			) : null}
 		</div>
 	);
 }
@@ -85,8 +147,13 @@ export function extractCodeBlock(children: ReactNode): { code: string; language?
 	if (!isValidElement<{ className?: string; children?: ReactNode }>(child)) return null;
 	const className = child.props.className ?? '';
 	const language = /language-([^\s]+)/.exec(className)?.[1];
-	const text = child.props.children;
-	if (typeof text !== 'string') return null;
+	const raw = child.props.children;
+	const text = typeof raw === 'string'
+		? raw
+		: Array.isArray(raw) && raw.every((part) => typeof part === 'string')
+			? raw.join('')
+			: null;
+	if (text === null) return null;
 	return { code: text, language };
 }
 

@@ -29,10 +29,16 @@ test('worker-backed diff rows and long code blocks degrade to the synchronous re
     const oversized = renderToStaticMarkup(createElement(ToolDiffView, { diff: `+1 ${'x'.repeat(DIFF_PARSE_CHAR_LIMIT)}` }));
     assert.match(oversized, /pd-diff-line is-addition/, 'even over the worker limit the fallback parses inline');
 
-    // Over the synchronous highlight limit the block renders as escaped plain
-    // text first — in SSR no effect runs, exactly like the pre-worker behaviour.
+    // Over-limit blocks default to folded (header-only) and, when expanded, render as
+    // escaped plain text first — in SSR no effect runs, exactly like the pre-worker behaviour.
     const long = `const a = 1;\n${'line();\n'.repeat(2100)}`;
-    const plain = renderToStaticMarkup(createElement(CodeBlock, { code: long, language: 'ts' }));
+    const folded = renderToStaticMarkup(createElement(CodeBlock, { code: long, language: 'ts' }));
+    assert.match(folded, /pd-code-block is-collapsed/);
+    assert.match(folded, /pd-code-block-language">ts</);
+    assert.doesNotMatch(folded, /pd-code-block-body/);
+    assert.doesNotMatch(folded, /hljs-keyword/);
+
+    const plain = renderToStaticMarkup(createElement(CodeBlock, { code: long, language: 'ts', defaultCollapsed: false }));
     assert.match(plain, /pd-code-block-language">ts</);
     assert.ok(plain.includes('line();'));
     assert.doesNotMatch(plain, /hljs-keyword/);
@@ -40,7 +46,7 @@ test('worker-backed diff rows and long code blocks degrade to the synchronous re
     // A streaming message keeps the same plain rendering; only stable content
     // would hand the block to the highlight worker.
     const streaming = renderToStaticMarkup(createElement(StreamingContentContext.Provider, { value: true },
-      createElement(CodeBlock, { code: long, language: 'ts' })));
+      createElement(CodeBlock, { code: long, language: 'ts', defaultCollapsed: false })));
     assert.equal(streaming, plain);
 
     // Small blocks still highlight synchronously once hljs has loaded.

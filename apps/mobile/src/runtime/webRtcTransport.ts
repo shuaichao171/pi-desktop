@@ -1,15 +1,14 @@
-import { hmac } from '@noble/hashes/hmac';
-import { sha256 } from '@noble/hashes/sha256';
-import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
+import { hexToBytes } from '@noble/hashes/utils';
 import { RTCPeerConnection } from 'react-native-webrtc';
 import type { RemoteClientTransport, RemoteFetchResponse, WebSocketLike } from '@pidesktop/shared/remoteClient';
 import {
   createWebRtcFrames,
   gatherWebRtcCandidates,
-  sameWebRtcProof,
   WEBRTC_CHANNEL_LABEL,
   WEBRTC_CONNECT_TIMEOUT_MS,
-  WEBRTC_PUBLIC_JOIN_TOKEN_CONTEXT,
+  WEBRTC_JOIN_TOKEN_CONTEXT,
+  WEBRTC_KEY_PATTERN,
+  WEBRTC_SIGNATURE_PATTERN,
   webRtcPathFromStats,
   webRtcSignalProofInput,
   type IceGatheringPeer,
@@ -18,12 +17,7 @@ import {
   type RemoteWebRtcRoute,
   type WebRtcFrame,
 } from '@pidesktop/shared/remoteWebRtc';
-
-function sign(key: Uint8Array, input: string): string {
-  const encoded = encodeURIComponent(input).replace(/%([0-9A-F]{2})/g, (_, hex: string) =>
-    String.fromCharCode(Number.parseInt(hex, 16)));
-  return bytesToHex(hmac(sha256, key, Uint8Array.from(encoded, (char) => char.charCodeAt(0))));
-}
+import { createWebRtcClientProof, verifyWebRtcHostSignature } from './webRtcIdentity';
 
 export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined): RemoteClientTransport {
   let signaling: WebSocket | undefined;
@@ -78,8 +72,10 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
 
   function connect(): Promise<void> {
     if (connection) return connection;
-    if (!route?.key) return Promise.reject(new Error('WebRTC pairing key missing. Pair with the desktop again.'));
-    const { room, signalingUrl } = route;
+    if (!route?.key || !WEBRTC_KEY_PATTERN.test(route.key) || !WEBRTC_KEY_PATTERN.test(route.hostPublicKey)) {
+      return Promise.reject(new Error('WebRTC desktop identity missing. Pair with the desktop again.'));
+    }
+    const { room, signalingUrl, hostPublicKey } = route;
     const key = hexToBytes(route.key);
     connection = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => dispose(new Error('WebRTC connection timed out')), WEBRTC_CONNECT_TIMEOUT_MS);
@@ -93,7 +89,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
       const relay = new WebSocket(signalingUrl);
       signaling = relay;
       relay.onopen = () => relay.send(JSON.stringify({
-        type: 'join', room, joinToken: sign(key, WEBRTC_PUBLIC_JOIN_TOKEN_CONTEXT),
+        type: 'join', room, joinToken: createWebRtcClientProof(key, WEBRTC_JOIN_TOKEN_CONTEXT),
       }));
       relay.onerror = () => dispose(new Error('WebRTC signaling connection failed'));
       relay.onclose = () => {
@@ -131,15 +127,15 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
             if (disposed) return;
             const sdp = pc.localDescription?.sdp;
             if (!sdp) throw new Error('WebRTC offer unavailable');
-            offerProof = sign(key, webRtcSignalProofInput('offer', room, attempt!, sdp));
+            offerProof = createWebRtcClientProof(key, webRtcSignalProofInput('offer', room, attempt!, sdp));
             relay.send(JSON.stringify({ type: 'offer', attempt, sdp, proof: offerProof }));
           } else if (
             msg.type === 'answer' && !answerReceived && peer && attempt && offerProof && msg.attempt === attempt
           ) {
             const { sdp, proof } = msg;
             if (
-              typeof sdp !== 'string' || typeof proof !== 'string' ||
-              !sameWebRtcProof(proof, sign(key, webRtcSignalProofInput('answer', room, attempt, sdp, offerProof)))
+              typeof sdp !== 'string' || typeof proof !== 'string' || !WEBRTC_SIGNATURE_PATTERN.test(proof) ||
+              !verifyWebRtcHostSignature(hostPublicKey, proof, webRtcSignalProofInput('answer', room, attempt, sdp, offerProof))
             ) throw new Error('Could not authenticate the desktop WebRTC connection');
             answerReceived = true;
             await peer.setRemoteDescription({ type: 'answer', sdp });

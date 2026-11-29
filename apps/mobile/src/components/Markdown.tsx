@@ -1,9 +1,10 @@
-import React, { memo, useMemo } from 'react';
+import React, { memo, useMemo, useState } from 'react';
 import { Linking, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { t } from '../i18n';
 import { font, radius, space, useTheme, type MobileTheme } from '../theme';
 import { copyText } from './copy';
-import { parseMarkdown, type MarkdownBlock } from './parseMarkdown';
-export { parseMarkdown, type MarkdownBlock } from './parseMarkdown';
+import { parseMarkdown, summarizeCodeBlock, type MarkdownBlock } from './parseMarkdown';
+export { parseMarkdown, summarizeCodeBlock, type CodeBlockSummary, type MarkdownBlock } from './parseMarkdown';
 
 /**
  * A small Markdown renderer for assistant replies: paragraphs, headings, lists, quotes, rules, fenced code
@@ -85,12 +86,54 @@ function displayWidth(text: string): number {
 }
 
 function CodeBlock({ lang, text, theme }: { lang: string; text: string; theme: MobileTheme }) {
+  const summary = useMemo(() => summarizeCodeBlock(text), [text]);
+  const [userCollapsed, setUserCollapsed] = useState<boolean | null>(null);
+  const collapsed = userCollapsed ?? summary.defaultCollapsed;
+  const label = lang.trim() || t('chat.code.plain');
+  const lineMeta = summary.lineCount > 0 && (summary.lineCount > 1 || collapsed)
+    ? (summary.lineCount === 1 ? t('chat.code.line') : t('chat.code.lines', { n: summary.lineCount }))
+    : null;
+  const toggle = () => setUserCollapsed(!collapsed);
   return (
-    <Pressable onLongPress={() => copyText(text)} style={[styles.codeBlock, { backgroundColor: theme.surface }]}>
-      {lang ? <Text style={[styles.codeLang, { color: theme.textMuted }]}>{lang}</Text> : null}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-        <Text style={[styles.code, { color: theme.text }]}>{text || ' '}</Text>
-      </ScrollView>
+    <Pressable onLongPress={() => copyText(text)} style={[styles.codeBlock, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+      <View style={[styles.codeHeader, !collapsed ? { borderBottomColor: theme.border, borderBottomWidth: StyleSheet.hairlineWidth } : null]}>
+        <Pressable onPress={toggle} hitSlop={4} style={styles.codeHeaderToggle} accessibilityRole="button" accessibilityState={{ expanded: !collapsed }}>
+          <Text style={[styles.codeLang, { color: theme.textSubtle }]} numberOfLines={1}>
+            {collapsed ? '▸' : '▾'} {label}{lineMeta ? ` · ${lineMeta}` : ''}
+          </Text>
+          <Text style={[styles.codeActionText, { color: theme.textMuted }]}>
+            {t(collapsed ? 'chat.code.expand' : 'chat.code.collapse')}
+          </Text>
+        </Pressable>
+        <Pressable onPress={() => copyText(text)} hitSlop={6} style={styles.codeCopyButton} accessibilityRole="button">
+          <Text style={[styles.codeActionText, { color: theme.textSubtle }]}>{t('chat.code.copy')}</Text>
+        </Pressable>
+      </View>
+      {collapsed ? (
+        summary.preview ? (
+          <Pressable onPress={toggle} style={styles.codePreviewWrap}>
+            <Text style={[styles.codePreview, { color: theme.textMuted }]} numberOfLines={1}>
+              {summary.preview}
+            </Text>
+          </Pressable>
+        ) : null
+      ) : (
+        <>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.codeBody}>
+            <Text style={[styles.code, { color: theme.text }]}>{text || ' '}</Text>
+          </ScrollView>
+          {summary.defaultCollapsed ? (
+            <Pressable
+              onPress={toggle}
+              style={[styles.codeFooterToggle, { borderTopColor: theme.border }]}
+              accessibilityRole="button"
+              accessibilityState={{ expanded: true }}
+            >
+              <Text style={[styles.codeActionText, { color: theme.textMuted }]}>{t('chat.code.collapse')} ▴</Text>
+            </Pressable>
+          ) : null}
+        </>
+      )}
     </Pressable>
   );
 }
@@ -198,9 +241,17 @@ const styles = StyleSheet.create({
   listText: { flex: 1 },
   quote: { borderLeftWidth: 3, paddingLeft: space.md },
   rule: { height: StyleSheet.hairlineWidth, marginVertical: space.xs },
-  codeBlock: { borderRadius: radius.md, paddingHorizontal: space.md, paddingVertical: 10, gap: 4 },
-  codeLang: { fontSize: 11, fontWeight: '600' },
+  codeBlock: { borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth, overflow: 'hidden' },
+  codeHeader: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.md, paddingVertical: 8, gap: space.sm },
+  codeHeaderToggle: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: space.sm },
+  codeCopyButton: { paddingLeft: space.xs },
+  codeLang: { fontSize: 12, fontWeight: '600', flexShrink: 1 },
+  codeActionText: { fontSize: 11.5, fontWeight: '500' },
+  codePreviewWrap: { paddingHorizontal: space.md, paddingBottom: 8 },
+  codePreview: { fontFamily: 'monospace', fontSize: 11.5, lineHeight: 16 },
+  codeBody: { paddingHorizontal: space.md, paddingVertical: 10 },
   code: { fontFamily: 'monospace', fontSize: 12.5, lineHeight: 19 },
+  codeFooterToggle: { alignItems: 'center', paddingVertical: 7, borderTopWidth: StyleSheet.hairlineWidth },
   table: { borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.sm, overflow: 'hidden' },
   tableRow: { flexDirection: 'row' },
   tableRowBorder: { borderTopWidth: StyleSheet.hairlineWidth },

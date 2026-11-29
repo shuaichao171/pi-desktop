@@ -44,6 +44,23 @@ export default async function conversationScenarios(review) {
   })()`);
   await review.waitFor('document.querySelector("[data-message-id=a29]") !== null');
 
+  // Long JS code blocks start folded to a compact header and toggle cleanly; short blocks can fold too.
+  await review.evaluate('(() => { const el=document.querySelector(".pd-transcript"); el.scrollTop=0; el.dispatchEvent(new Event("scroll")); })()');
+  await review.waitFor('document.querySelector("[data-message-id=a0] .pd-code-block") !== null');
+  await review.assert('(() => { const b=document.querySelector("[data-message-id=a0] .pd-code-block"); return b.classList.contains("is-collapsed") && b.getBoundingClientRect().height < 60 && !b.querySelector(".pd-code-block-body"); })()', 'Long JS code block defaults to a compact folded header');
+  await review.screenshot('conversation-code-folded');
+  await review.click('[data-message-id=a0] .pd-code-block-summary');
+  await review.assert('(() => { const b=document.querySelector("[data-message-id=a0] .pd-code-block"); return !b.classList.contains("is-collapsed") && b.querySelector(".pd-code-block-body") !== null && b.querySelector(".pd-code-block-toggle") !== null; })()', 'Clicking the code block header expands the full body and bottom collapse button');
+  await review.screenshot('conversation-code-expanded');
+  await review.click('[data-message-id=a0] .pd-code-block-toggle');
+  await review.assert('document.querySelector("[data-message-id=a0] .pd-code-block").classList.contains("is-collapsed")', 'Clicking the bottom toggle folds the code block back');
+  await review.waitFor('document.querySelector("[data-message-id=a2] .pd-code-block") !== null');
+  await review.assert('!document.querySelector("[data-message-id=a2] .pd-code-block").classList.contains("is-collapsed")', 'Short code blocks remain expanded by default');
+  await review.click('[data-message-id=a2] .pd-code-block-summary');
+  await review.assert('document.querySelector("[data-message-id=a2] .pd-code-block").classList.contains("is-collapsed")', 'Short code blocks can be collapsed from their header');
+  await review.click('[data-message-id=a2] .pd-code-block-summary');
+  await review.assert('!document.querySelector("[data-message-id=a2] .pd-code-block").classList.contains("is-collapsed")', 'Short code blocks expand back cleanly');
+
   // Same rendered answer has three occurrences, including code beyond its fold.
   await review.key('f', { ctrl: true });
   for (const query of ['~~', '|', '---', '[x]', '[ ]', 'foobar']) {
@@ -80,6 +97,8 @@ export default async function conversationScenarios(review) {
   await review.assert('document.querySelector(".pd-composer-shell textarea").value.trim() === "existing draft"', 'Removing a quote leaves the original draft');
 
   // Partial failures remain copyable and regeneration is bound to the original turn.
+  await review.evaluate('(() => { const el=document.querySelector(".pd-transcript"); el.scrollTop=el.scrollHeight; el.dispatchEvent(new Event("scroll")); })()');
+  await review.waitFor('document.querySelector("[data-message-id=a29]") !== null');
   await review.evaluate('document.querySelector("[data-message-id=a29]").scrollIntoView({block:"center"})');
   await review.click('[data-message-id=a29] .pd-message-action[aria-label="复制"]');
   await review.assert('window.__conversationReview.copied.startsWith("Answer 29")', 'Partial failed output can still be copied');
@@ -87,6 +106,8 @@ export default async function conversationScenarios(review) {
   await review.assert('window.__conversationReview.edits[0][0] === "u29"', 'Regeneration targets the original user entry');
 
   // Native modal, keyboard return focus, fit and 100%, same-message image switching.
+  await review.evaluate('(() => { const el=document.querySelector(".pd-transcript"); el.scrollTop=0; el.dispatchEvent(new Event("scroll")); })()');
+  await review.waitFor('document.querySelector("[data-message-id=u0] .pd-message-image button") !== null');
   await review.click('[data-message-id=u0] .pd-message-image button');
   await review.waitFor('document.querySelector(".pd-image-preview[open] img")?.complete === true');
   await review.clickText('.pd-image-preview-toolbar button', '100%');
@@ -106,6 +127,8 @@ export default async function conversationScenarios(review) {
   await review.assert('document.activeElement === document.querySelector("[data-message-id=u0] .pd-message-image button")', 'Escape returns focus to the original thumbnail');
 
   // Reading memory restores the anchor across sessions.
+  await review.evaluate(`(() => { const node=document.querySelector('.pd-transcript'); node.scrollTop=Math.round(node.scrollHeight*0.5); node.dispatchEvent(new Event('scroll')); })()`);
+  await review.waitFor('document.querySelector("[data-message-id=u15]") !== null');
   await review.evaluate(`(() => { const node=document.querySelector('.pd-transcript'); document.querySelector('[data-message-id=u15]').scrollIntoView({block:'start'}); node.dispatchEvent(new Event('scroll')); window.__conversationReview.readOffset=document.querySelector('[data-message-id=u15]').getBoundingClientRect().top-node.getBoundingClientRect().top; })()`);
   await review.settle();
   await review.evaluate(`(() => { const s=window.__conversationReview; const message={id:'live-u30',order:60,role:'user',text:'Background continuation',status:'done'}; s.messages.push(message); window.__modelReview.emitAgent({type:'user-message',id:message.id,order:message.order,text:message.text}); })()`);
@@ -113,7 +136,7 @@ export default async function conversationScenarios(review) {
   await review.evaluate('window.__conversationReview.ready("other-session", [{id:"other-u",order:0,role:"user",text:"Other task",status:"done"}])');
   await review.settle();
   await review.evaluate('window.__conversationReview.ready()');
-  await review.waitFor('Math.abs(document.querySelector("[data-message-id=u15]").getBoundingClientRect().top-document.querySelector(".pd-transcript").getBoundingClientRect().top-window.__conversationReview.readOffset)<6');
+  await review.waitFor('document.querySelector("[data-message-id=u15]") !== null && Math.abs(document.querySelector("[data-message-id=u15]").getBoundingClientRect().top-document.querySelector(".pd-transcript").getBoundingClientRect().top-window.__conversationReview.readOffset)<6');
   await review.record('reading-memory-after-live-append', '({offset:document.querySelector("[data-message-id=u15]").getBoundingClientRect().top-document.querySelector(".pd-transcript").getBoundingClientRect().top,expected:window.__conversationReview.readOffset})');
   await review.screenshot('conversation-reading-restored');
 

@@ -93,12 +93,16 @@ function bridgeChannel(channel: RTCDataChannel, port: number, onClose: () => voi
 }
 
 async function start(config: WebRtcHostConfig): Promise<void> {
-  const key = await crypto.subtle.importKey(
+  const offerKey = await crypto.subtle.importKey(
     'raw', Uint8Array.from(config.key.match(/../g) ?? [], (pair) => Number.parseInt(pair, 16)),
     { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
   );
-  const sign = async (input: string) => {
-    const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(input));
+  const signingKey = await crypto.subtle.importKey(
+    'pkcs8', Uint8Array.from(atob(config.signingKey), (char) => char.charCodeAt(0)), 'Ed25519', false, ['sign'],
+  );
+  const encoder = new TextEncoder();
+  const sign = async (algorithm: 'HMAC' | 'Ed25519', key: CryptoKey, input: string) => {
+    const signature = await crypto.subtle.sign(algorithm, key, encoder.encode(input));
     return Array.from(new Uint8Array(signature), (byte) => byte.toString(16).padStart(2, '0')).join('');
   };
   const peers = new Map<string, RTCPeerConnection>();
@@ -134,7 +138,8 @@ async function start(config: WebRtcHostConfig): Promise<void> {
           msg.type !== 'offer' || typeof attempt !== 'string' || typeof sdp !== 'string' ||
           typeof proof !== 'string' || !Array.isArray(iceServers) || peers.size >= MAX_PEERS
         ) return;
-        if (!sameWebRtcProof(proof, await sign(webRtcSignalProofInput('offer', config.room, attempt, sdp)))) return;
+        const expected = await sign('HMAC', offerKey, webRtcSignalProofInput('offer', config.room, attempt, sdp));
+        if (!sameWebRtcProof(proof, expected)) return;
         const now = Date.now();
         for (const [id, expires] of recent) if (expires < now) recent.delete(id);
         if (recent.has(attempt) || recent.size >= 256 || peers.size >= MAX_PEERS) return;
@@ -166,7 +171,7 @@ async function start(config: WebRtcHostConfig): Promise<void> {
           await gatherWebRtcCandidates(peer);
           const answer = peer.localDescription?.sdp;
           if (!answer || signal.readyState !== WebSocket.OPEN) throw new Error('WebRTC answer unavailable');
-          const signed = await sign(webRtcSignalProofInput('answer', config.room, attempt, answer, proof));
+          const signed = await sign('Ed25519', signingKey, webRtcSignalProofInput('answer', config.room, attempt, answer, proof));
           signal.send(JSON.stringify({ type: 'answer', attempt, sdp: answer, proof: signed }));
         } catch {
           close();

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -13,15 +14,20 @@ const electronStub = `
   export const app = { isPackaged: true, getAppPath: () => process.cwd() };
   export const session = { fromPartition: () => ({ setPermissionCheckHandler() {}, setPermissionRequestHandler() {} }) };
   export class WebContentsView {
-    webContents = {
-      on() {}, setWindowOpenHandler() {}, close() {}, isDestroyed: () => false,
-      loadURL: async () => {},
-      executeJavaScript: async (source) => {
-        const start = 'globalThis.startPiWebRtcHost(';
-        if (source.startsWith(start)) state.registration = JSON.parse(source.slice(start.length, -1));
-        return { status: 'online', error: null };
-      },
-    };
+    constructor() {
+      const listeners = new Map();
+      state.webRtcViewCount = (state.webRtcViewCount ?? 0) + 1;
+      this.webContents = {
+        on: (name, listener) => listeners.set(name, listener),
+        setWindowOpenHandler() {}, close() {}, isDestroyed: () => false,
+        loadURL: async () => state.loadWebRtcView?.(() => listeners.get('render-process-gone')?.()),
+        executeJavaScript: async (source) => {
+          const start = 'globalThis.startPiWebRtcHost(';
+          if (source.startsWith(start)) state.registration = JSON.parse(source.slice(start.length, -1));
+          return { status: 'online', error: null };
+        },
+      };
+    }
   }
   export const net = {
     fetch: async (url, init) => {
@@ -200,6 +206,10 @@ test('installing cloudflared uses Electron networking and surfaces download fail
 
 test('a built-in WebRTC service becomes the pairing default after mobile access is enabled', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-remote-built-in-'));
+  const configPath = join(dir, 'remote-access.json');
+  writeFileSync(configPath, JSON.stringify({
+    ...legacyConfig(''), cloudflareMode: 'off', webRtcKey: 'plain:' + Buffer.from('1'.repeat(64)).toString('base64'),
+  }));
   const endpoint = 'wss://relay.example.com/webrtc';
   const previous = process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL;
   process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL = endpoint;
@@ -209,6 +219,7 @@ test('a built-in WebRTC service becomes the pairing default after mobile access 
   });
   const { registerRemoteAccessIpc } = await import('../packages/desktop/src/main/remote/remoteAccessIpc.ts?built-in');
   const { REMOTE_ACCESS_CHANNELS, parseRemotePairingUrl } = await import('../packages/shared/src/remoteAccess.ts');
+  const { encodeQrMatrix } = await import('../packages/shared/src/qrMatrix.ts');
   const electron = globalThis.__remoteConfigElectron;
   const controller = registerRemoteAccessIpc({
     userDataDir: dir, appVersion: () => '0.0.0-test', getInitialSnapshot: async () => ({}),
@@ -236,12 +247,45 @@ test('a built-in WebRTC service becomes the pairing default after mobile access 
   const parsed = parseRemotePairingUrl(created.pairingUrl);
   assert.equal(parsed.webRtc.signalingUrl, endpoint);
   assert.equal(parsed.webRtc.room, electron.registration.room);
+  const signingKey = electron.registration.signingKey;
+  const privateKey = createPrivateKey({ key: Buffer.from(signingKey, 'base64'), format: 'der', type: 'pkcs8' });
+  const { x } = createPublicKey(privateKey).export({ format: 'jwk' });
+  assert.equal(parsed.webRtc.hostPublicKey, Buffer.from(x, 'base64url').toString('hex'));
+  assert.notEqual(parsed.webRtc.key, '1'.repeat(64));
+  assert.notEqual(parsed.webRtc.key, electron.registration.registrationToken);
+  assert.doesNotThrow(() => encodeQrMatrix(created.pairingUrl));
+  assert.ok(!created.pairingUrl.includes(signingKey));
   assert.ok(!created.pairingUrl.includes(electron.registration.registrationToken));
   assert.ok(!created.pairingUrl.includes(electron.registration.joinToken));
-  const configPath = join(dir, 'remote-access.json');
-  assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).webRtcSignalingUrl, undefined);
+  const savedConfig = JSON.parse(readFileSync(configPath, 'utf8'));
+  assert.equal(savedConfig.webRtcSignalingUrl, undefined);
+  assert.equal(savedConfig.webRtcKey, undefined);
+  assert.match(savedConfig.webRtcSigningKey, /^enc:/);
 
   await setConfig(event, { webRtcSignalingUrl: '' });
   assert.equal(controller.getState().webRtc.status, 'off');
   assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).webRtcSignalingUrl, '');
+});
+
+test('a WebRTC renderer crash during loading cannot leave a restart pending after stop', async (t) => {
+  const { WebRtcHost } = await import('../packages/desktop/src/main/remote/webRtcHost.ts');
+  const electron = globalThis.__remoteConfigElectron;
+  const previousCount = electron.webRtcViewCount ?? 0;
+  electron.loadWebRtcView = (crash) => {
+    crash();
+    throw new Error('Renderer stopped during load');
+  };
+  const host = new WebRtcHost(() => {});
+  t.after(() => {
+    host.stop();
+    delete electron.loadWebRtcView;
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  host.setConfig({ localPort: 47398 });
+  await Promise.resolve();
+  assert.equal(host.getStatus().error, 'WebRTC host process stopped');
+  host.stop();
+  t.mock.timers.tick(5_001);
+  assert.equal(host.getStatus().status, 'off');
+  assert.equal(electron.webRtcViewCount, previousCount + 1);
 });
