@@ -1465,7 +1465,9 @@ export function SidebarSessionPanel({ visible, projectRevealRequest = 0, alterna
 		</div>}
 		<ExitPresence show={Boolean(popup)} surface="pd-sidebar-popover">{popup && <SidebarPopover key={popup.kind} anchor={popup.anchor} trigger={popup.trigger} point={popup.point} label={t(popup.kind === 'rename-loaded-session' ? 'sidebar.rename' : popup.kind === 'filter' ? 'sidebar.viewOptions' : popup.kind === 'rename-project' ? 'sidebar.projectNicknameEdit' : popup.kind === 'add-custom-command' ? 'sidebar.customCommandAdd' : popup.kind === 'add-custom-open' ? 'sidebar.customOpenAdd' : popup.kind === 'rename-custom-entry' ? 'sidebar.customRename' : popup.kind === 'edit-group' ? popup.group ? 'sidebar.renameGroup' : 'sidebar.newGroup' : popup.kind === 'project-group' ? 'sidebar.groupActions' : popup.kind === 'project' ? 'sidebar.projectActions' : 'sidebar.menuTitle')} dialog={popup.kind === 'rename-loaded-session' || popup.kind === 'edit-group' || popup.kind === 'rename-project' || popup.kind === 'add-custom-command' || popup.kind === 'add-custom-open' || popup.kind === 'rename-custom-entry'} className={popup.kind === 'loaded-session' || popup.kind === 'session' || popup.kind === 'project' || popup.kind === 'project-group' ? 'pd-context-menu' : undefined} onClose={() => setPopup(null)}>
 			{popup.kind === 'loaded-session' && <>
+				<div className="pd-sidebar-menu-label">{t('sidebar.projectActions')}</div>
 				{menuItem({ icon: 'terminal', label: t('sidebar.customCommand'), submenu: 'custom' })}
+				<div className="pd-sidebar-menu-label">{t('sidebar.sessionActions')}</div>
 				{menuItem({ icon: 'pencil', label: t('sidebar.rename'), shortcut: 'R', disabled: !popup.path, onSelect: () => { if (!popup.path) return; setRenameDraft(loadedTitle(popup.path)); setFormError(null); setPopup({ kind: 'rename-loaded-session', path: popup.path, anchor: popup.anchor }); } })}
 			</>}
 			{popup.kind === 'rename-loaded-session' && <form onSubmit={(event) => {

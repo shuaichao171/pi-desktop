@@ -978,6 +978,7 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'sidebar.trashSelectedSkipped': { 'zh-CN': '选择已过期，已跳过（会话状态在确认前发生变化）', 'en-US': 'Skipped: the selection went stale before confirming' },
   'sidebar.activateProject': { 'zh-CN': '打开项目 {name}', 'en-US': 'Open project {name}' },
   'sidebar.projectActions': { 'zh-CN': '项目操作', 'en-US': 'Project actions' },
+  'sidebar.sessionActions': { 'zh-CN': '会话操作', 'en-US': 'Session actions' },
   'sidebar.projectMenuLabel': { 'zh-CN': '项目操作：{name}', 'en-US': 'Project actions: {name}' },
   'sidebar.projectNewChat': { 'zh-CN': '在此项目新建对话', 'en-US': 'New chat in this project' },
   'sidebar.projectPin': { 'zh-CN': '置顶项目', 'en-US': 'Pin project' },
