@@ -147,4 +147,37 @@ export default async function conversationCompletionScrollScenarios(review) {
 		const transcript = document.querySelector('.pd-transcript');
 		return transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight <= 24;
 	})()`, 'A following reader stays pinned to the bottom across the resync');
+
+	// Cross into the virtual window while reading above a growing transcript.
+	await review.evaluate(`(() => {
+		const fixture = window.__modelReview;
+		const turn = index => [
+			{ id: 'window-user-' + index, order: index * 2, role: 'user', text: 'Question ' + index, status: 'done' },
+			{ id: 'window-answer-' + index, order: index * 2 + 1, role: 'assistant', text: 'Reading position across a layout change. '.repeat(17), status: 'done' },
+		];
+		const messages = Array.from({ length: 12 }, (_, index) => turn(index)).flat();
+		window.__completionReview.turn = turn;
+		Object.assign(fixture.snapshot, { messages, historyTotal: messages.length });
+		fixture.emitAgent({ ...structuredClone(fixture.snapshot), type: 'ready' });
+	})()`);
+	const windowAnchor = `document.querySelector('[data-message-id="window-user-4"]')`;
+	const held = await review.evaluate(`(() => {
+		const transcript = document.querySelector('.pd-transcript');
+		const row = ${windowAnchor};
+		row.scrollIntoView({ block: 'start' });
+		transcript.dispatchEvent(new Event('scroll'));
+		return row.getBoundingClientRect().top - transcript.getBoundingClientRect().top;
+	})()`);
+	await review.assert('!document.querySelector(".pd-virtual-row")', 'A transcript of 12 turns still renders in normal flow');
+	await review.evaluate(`(() => {
+		const fixture = window.__modelReview;
+		const messages = fixture.snapshot.messages.concat(window.__completionReview.turn(12));
+		Object.assign(fixture.snapshot, { messages, historyTotal: messages.length });
+		fixture.emitAgent({ ...structuredClone(fixture.snapshot), type: 'ready', resync: true });
+	})()`);
+	await review.waitFor('Boolean(document.querySelector(".pd-virtual-row"))');
+	const positionHeld = `Boolean(${windowAnchor}) && Math.abs(${windowAnchor}.getBoundingClientRect().top - document.querySelector('.pd-transcript').getBoundingClientRect().top - ${held}) < 8`;
+	await review.settle();
+	await review.assert(positionHeld, 'Crossing the virtual-window threshold does not move a reader away from their anchored message');
+	await review.assert('document.querySelectorAll(".pd-virtual-row").length < 26', 'The mounted window is smaller than the loaded timeline');
 }

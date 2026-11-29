@@ -41,8 +41,8 @@ import './conversationEnhancements.css';
 
 const BOTTOM_THRESHOLD = 24;
 const SCROLL_TO_BOTTOM_DURATION = 260;
-/** Beyond this many timeline entries the transcript renders through a virtual window. */
-const VIRTUALIZE_THRESHOLD = 250;
+// Mount only nearby rows before a medium-size transcript can parse dozens of Markdown replies at once.
+const VIRTUALIZE_THRESHOLD = 24;
 const EMPTY_FIND_IDS = new Set<string>();
 /** Scrolling closer than this to the top loads one more history page (2.6). */
 const LOAD_OLDER_TRIGGER_PX = 600;
@@ -247,7 +247,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	const memoryKey = readingKey(contentCwd, contentSessionPath, messages.at(-1)?.id ?? 'empty');
 	const memoryKeyRef = useRef(memoryKey);
 	const memoryIdentity = useRef({ scope: disclosureScope, historyGeneration });
-	const restoredReading = useRef<{ scope: string; revision: number } | null>(null);
+	const restoredReading = useRef<{ scope: string; revision: number; virtual: boolean } | null>(null);
 
 	// --- In-conversation find (2.5) ---
 	const [findOpen, setFindOpen] = useState(false);
@@ -587,19 +587,23 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	useLayoutEffect(() => {
 		const searchOwnsRestore = searchTarget?.sessionPath === sessionPath && handledSearchRequest.current !== searchTarget.requestId;
 		const canRestore = contentSessionPath !== null && !keepOverConversation && !searchOwnsRestore;
-		const revision = timelineRevision;
+		const previous = restoredReading.current;
+		const layoutChanged = previous?.scope === disclosureScope && previous.virtual !== virtualize;
 		// A target preview already restored this exact transcript. reset and a
 		// matching ready change runtime metadata, not the reader's viewport.
-		if (canRestore && restoredReading.current?.scope === disclosureScope && restoredReading.current.revision === revision) return;
-		restoredReading.current = canRestore ? { scope: disclosureScope, revision } : null;
+		if (canRestore && previous?.scope === disclosureScope && previous.revision === timelineRevision && !layoutChanged) return;
+		restoredReading.current = canRestore ? { scope: disclosureScope, revision: timelineRevision, virtual: virtualize } : null;
+		// Adding a turn or an older page can swap the row layout in the same session.
+		// Keep the live anchor, unless a search/jump already owns the viewport.
+		if (layoutChanged && (pendingJumpRef.current || (viewport.restoring && !pendingRestoreRef.current))) return;
+		const layoutAnchor = layoutChanged && !followsBottomRef.current ? readingAnchor.current : null;
 		cancelScrollAnimation(); locationRequest.current?.abort(); setLocationStatus(null); setLocationTarget(null); readingAnchor.current = null;
 		cancelPendingRestore();
 		lastScrollTopRef.current = scrollRef.current?.scrollTop ?? 0;
 		memoryKeyRef.current = memoryKey;
 		// Don't write scroll offsets into a keep-over transcript or a search-owned view.
 		if (!canRestore) return;
-		const exact = readReading(memoryKey);
-		const saved = exact ?? recentReading(contentCwd, contentSessionPath)?.position;
+		const saved = layoutChanged ? layoutAnchor : readReading(memoryKey) ?? recentReading(contentCwd, contentSessionPath)?.position;
 		followsBottomRef.current = saved?.followsBottom ?? true;
 		setShowBackToBottom(!followsBottomRef.current);
 		const node = scrollRef.current;
@@ -623,7 +627,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 			pendingRestoreRef.current = { saved, tries: 0, frame: 0, token: viewport.own() };
 			schedulePendingRestore();
 		}
-	}, [contentCwd, contentSessionPath, disclosureScope, keepOverConversation, sessionId, sessionPath, historyGeneration, sessionLoading, applyReadingRow, cancelPendingRestore, viewport]);
+	}, [contentCwd, contentSessionPath, disclosureScope, keepOverConversation, sessionId, sessionPath, historyGeneration, sessionLoading, virtualize, applyReadingRow, cancelPendingRestore, viewport]);
 	useLayoutEffect(() => {
 		const previous = memoryIdentity.current;
 		if (previous.scope === disclosureScope && previous.historyGeneration === historyGeneration && readingAnchor.current && !viewport.restoring) saveReading(memoryKey, readingAnchor.current);

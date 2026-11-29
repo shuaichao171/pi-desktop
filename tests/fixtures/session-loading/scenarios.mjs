@@ -5,21 +5,22 @@ function installSessionLoadingFixture() {
   const fixture = window.__modelReview, bridge = window.piDesktop;
   const clone = value => structuredClone(value);
   const cwd = 'C:/session-loading/project';
-  const sessions = ['first', 'second'].map((id, index) => ({
-    id, path: cwd + '/' + id + '.jsonl', name: index ? '第二段历史对话' : '第一段历史对话',
-    firstMessage: '历史内容：' + id, messageCount: 8, modified: '2026-09-27T00:00:00Z',
+  const turnCount = id => id === 'long' ? 32 : 4;
+  const sessions = ['first', 'second', 'long'].map((id, index) => ({
+    id, path: cwd + '/' + id + '.jsonl', name: ['第一段历史对话', '第二段历史对话', '较长的历史对话'][index],
+    firstMessage: '历史内容：' + id, messageCount: turnCount(id) * 2, modified: '2026-09-27T00:00:00Z',
   }));
   const state = window.__sessionLoadingReview = { cwd, sessions, phase: 'idle', gates: {}, samples: [], sampling: false };
   // Both sessions share the first turn's entry ids, like sessions forked from
   // the same history. The reader's disclosure choice must not cross that boundary.
-  const messages = id => Array.from({ length: 4 }, (_, index) => [
+  const messages = id => Array.from({ length: turnCount(id) }, (_, index) => [
     { id: index ? id + '-user-' + index : 'shared-user', order: index * 3, role: 'user', text: id + ' 的第 ' + (index + 1) + ' 个问题', status: 'done' },
     { id: index ? id + '-assistant-' + index : 'shared-answer', order: index * 3 + 2, role: 'assistant', text: `**${id}** 的历史回复。\n\n` + '切换时输入框应保持在底部，已经显示的正文不应该重新挂载。\n\n'.repeat(8), status: 'done' },
   ]).flat();
   const content = id => ({
     messages: messages(id),
     activities: [{ id: 'shared-tool', order: 1, tool: 'read', title: 'read(test.txt)', detail: 'Process from ' + id, status: 'done' }],
-    runs: [], fileChanges: [], historyTotal: 9,
+    runs: [], fileChanges: [], historyTotal: turnCount(id) * 2 + 1,
   });
   const setSnapshot = session => Object.assign(fixture.snapshot, {
     cwd, sessionId: session.id, sessionPath: session.path, ...content(session.id),
@@ -178,6 +179,41 @@ export default async function sessionLoadingScenarios(review) {
     await review.record(`session-loading-history-frames-${width}`, `${state}.samples`);
     await review.screenshot(`session-loading-ready-${width}`);
   }
+
+  // A medium-length session is windowed on its first cold paint, not just
+  // after loading several more pages. Its offscreen reading anchor still restores.
+  const endOfLong = `document.querySelector('[data-message-id="long-assistant-31"]')`;
+  await review.click(row('long'));
+  await review.waitFor(`${state}.phase === 'before-reset'`);
+  await advance('reset', 'reset');
+  await advance('ready', 'refresh');
+  await review.waitFor(`Boolean(${endOfLong})`);
+  await advance('refresh', 'complete');
+  await review.waitFor(ready('long'));
+  await review.evaluate(`${state}.release('peek')`);
+  await review.assert(`document.querySelectorAll('.pd-virtual-row').length > 0 && !document.querySelector('[data-message-id="shared-user"]')`, 'Opening a 32-turn session mounts only nearby transcript rows');
+  const anchorSelector = '[data-message-id="long-user-13"]';
+  const anchor = `document.querySelector(${q(anchorSelector)})`;
+  const anchorOffset = `${anchor}.getBoundingClientRect().top - ${scroll}.getBoundingClientRect().top`;
+  await review.click('[data-rail-id="long-user-13"]');
+  await review.waitFor(`Boolean(${anchor})`);
+  await review.evaluate(`(() => { ${scroll}.scrollTop += (${anchorOffset}) - 24; ${scroll}.dispatchEvent(new Event('scroll')); })()`);
+  await review.settle();
+  await review.evaluate(`${state}.longOffset = ${anchorOffset}`);
+
+  for (const id of ['first', 'long']) {
+    await review.click(row(id));
+    await review.waitFor(`${state}.phase === 'before-reset'`);
+    if (id === 'long') {
+      await review.waitFor(`Boolean(${anchor}) && Math.abs((${anchorOffset}) - ${state}.longOffset) <= 2`);
+      await review.evaluate(`${state}.longNode = ${anchor}`);
+    }
+    await advance('reset', 'reset');
+    await advance('ready', 'refresh');
+    await advance('refresh', 'complete');
+    await review.waitFor(ready(id));
+  }
+  await review.assert(`${anchor} === ${state}.longNode && Math.abs((${anchorOffset}) - ${state}.longOffset) <= 2`, 'Switching back restores the long conversation anchor, and ready preserves both its DOM node and offset');
 }
 
 if (process.argv.includes('--check')) {
