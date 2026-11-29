@@ -109,7 +109,9 @@ async function start(config: WebRtcHostConfig): Promise<void> {
     const signal = new WebSocket(config.signalingUrl);
     const deadline = setTimeout(() => signal.close(), 10_000);
     signal.onopen = () => {
-      signal.send(JSON.stringify({ type: 'host', room: config.room, token: config.registrationToken }));
+      signal.send(JSON.stringify({
+        type: 'host', room: config.room, token: config.registrationToken, joinToken: config.joinToken,
+      }));
     };
     signal.onclose = () => {
       clearTimeout(deadline);

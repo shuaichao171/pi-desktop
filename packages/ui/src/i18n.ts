@@ -2355,6 +2355,8 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'settings.remote.webRtcUrl': { 'zh-CN': 'WebRTC 信令地址', 'en-US': 'WebRTC signaling URL' },
   'settings.remote.webRtcToken': { 'zh-CN': 'VPS 注册密钥', 'en-US': 'VPS registration token' },
   'settings.remote.webRtcTokenSaved': { 'zh-CN': '密钥已保存，留空继续使用', 'en-US': 'Token saved. Leave empty to reuse it.' },
+  'settings.remote.webRtcUseDefault': { 'zh-CN': '使用内置服务', 'en-US': 'Use built-in service' },
+  'settings.remote.webRtcDefaultHint': { 'zh-CN': '内置信令已预配置。启用手机远控后会自动连接。', 'en-US': 'Built-in signaling connects automatically when mobile remote access is enabled.' },
   'settings.remote.webRtcConnecting': { 'zh-CN': '正在连接 VPS 信令…', 'en-US': 'Connecting to the signaling server…' },
   'settings.remote.webRtcOnline': { 'zh-CN': '信令已连接，可以选择 WebRTC 配对。', 'en-US': 'Signaling connected. Select WebRTC to pair.' },
   'settings.remote.tailscalePort': { 'zh-CN': 'Tailscale Serve 端口', 'en-US': 'Tailscale Serve port' },

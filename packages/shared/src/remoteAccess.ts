@@ -210,6 +210,7 @@ export interface UiRemoteAccessConfig {
   readonly hasCloudflareTunnelToken?: boolean;
   readonly cloudflarePublicHostname: string;
   readonly webRtcSignalingUrl?: string;
+  readonly defaultWebRtcSignalingUrl?: string;
   /** Write-only host registration token for the self-hosted signaling service. */
   readonly webRtcRegistrationToken?: string;
   readonly hasWebRtcRegistrationToken?: boolean;

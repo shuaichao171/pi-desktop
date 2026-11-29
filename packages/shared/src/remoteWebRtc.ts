@@ -15,6 +15,7 @@ export interface RtcIceServer {
 export interface WebRtcHostConfig {
   readonly signalingUrl: string;
   readonly registrationToken: string;
+  readonly joinToken?: string;
   readonly room: string;
   readonly key: string;
   readonly localPort: number;
@@ -24,6 +25,8 @@ export const WEBRTC_ROOM_PATTERN = /^[a-f0-9]{32}$/;
 export const WEBRTC_KEY_PATTERN = /^[a-f0-9]{64}$/;
 export const WEBRTC_CONNECT_TIMEOUT_MS = 35_000;
 export const WEBRTC_CHANNEL_LABEL = 'pi-desktop-remote-v1';
+export const WEBRTC_PUBLIC_HOST_TOKEN_CONTEXT = `${WEBRTC_CHANNEL_LABEL}:host-registration`;
+export const WEBRTC_PUBLIC_JOIN_TOKEN_CONTEXT = `${WEBRTC_CHANNEL_LABEL}:join-authorization`;
 
 export function normalizeWebRtcSignalingUrl(value: string): string {
   const url = new URL(value.trim());

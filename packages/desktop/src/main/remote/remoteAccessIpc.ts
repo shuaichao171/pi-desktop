@@ -9,7 +9,7 @@
  * and managed `cloudflared` tunnel subprocess.
  */
 
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import type { IpcMainInvokeEvent } from 'electron';
@@ -30,7 +30,10 @@ import {
   type UiRemoteTailscaleStatus,
 } from '@pidesktop/shared/remoteAccess';
 import type { AgentEventEnvelope, AgentSnapshot, UiExtensionDialogRequest } from '@pidesktop/shared';
-import { normalizeWebRtcSignalingUrl, webRtcRemoteOrigin, type RemoteWebRtcRoute } from '@pidesktop/shared/remoteWebRtc';
+import {
+  normalizeWebRtcSignalingUrl, webRtcRemoteOrigin,
+  WEBRTC_PUBLIC_HOST_TOKEN_CONTEXT, WEBRTC_PUBLIC_JOIN_TOKEN_CONTEXT, type RemoteWebRtcRoute,
+} from '@pidesktop/shared/remoteWebRtc';
 import { broadcastToRenderers, handleRendererInvoke } from '../rendererIpc.ts';
 import { decryptSecret, encryptSecret, isEncodedSecret } from '../secretStorage.ts';
 import { readStateFile, writeStateFileAsync } from '../stateFiles.ts';
@@ -55,6 +58,12 @@ interface PersistedRemoteAccessConfig {
   readonly webRtcSignalingUrl?: string;
   readonly webRtcRegistrationToken?: string;
   readonly webRtcKey?: string;
+}
+
+const DEFAULT_WEBRTC_SIGNALING_URL = process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL ?? '';
+
+function effectiveWebRtcUrl(config: PersistedRemoteAccessConfig): string {
+  return config.webRtcSignalingUrl ?? DEFAULT_WEBRTC_SIGNALING_URL;
 }
 
 const DEFAULT_CONFIG = (): PersistedRemoteAccessConfig => ({
@@ -205,13 +214,17 @@ function normalizeConfigPatch(
   const webRtcSignalingUrl = typeof input.webRtcSignalingUrl === 'string'
     ? input.webRtcSignalingUrl.trim() && normalizeWebRtcSignalingUrl(input.webRtcSignalingUrl)
     : current.webRtcSignalingUrl;
+  const effectiveUrl = webRtcSignalingUrl ?? DEFAULT_WEBRTC_SIGNALING_URL;
   const tokenInput = typeof input.webRtcRegistrationToken === 'string' ? input.webRtcRegistrationToken.trim() : '';
   if (tokenInput && !/^[A-Za-z0-9_.-]{32,256}$/.test(tokenInput)) {
     throw new Error('WebRTC 注册密钥需要 32–256 个字母、数字、下划线、点或连字符');
   }
-  const webRtcRegistrationToken = tokenInput || current.webRtcRegistrationToken;
-  if (webRtcSignalingUrl && !webRtcRegistrationToken) throw new Error('请填写 VPS 的 WebRTC 注册密钥');
-  const webRtcKey = current.webRtcKey || (webRtcSignalingUrl ? randomBytes(32).toString('hex') : undefined);
+  const savedToken = effectiveUrl === effectiveWebRtcUrl(current) ? current.webRtcRegistrationToken : undefined;
+  const webRtcRegistrationToken = tokenInput || savedToken;
+  if (effectiveUrl && effectiveUrl !== DEFAULT_WEBRTC_SIGNALING_URL && !webRtcRegistrationToken) {
+    throw new Error('请填写 VPS 的 WebRTC 注册密钥');
+  }
+  const webRtcKey = current.webRtcKey || (effectiveUrl ? randomBytes(32).toString('hex') : undefined);
 
   return {
     version: 1,
@@ -227,7 +240,8 @@ function normalizeConfigPatch(
     cloudflareMode,
     cloudflareTunnelToken,
     cloudflarePublicHostname,
-    ...(webRtcSignalingUrl !== undefined ? { webRtcSignalingUrl } : {}),
+    ...(webRtcSignalingUrl !== undefined && !(webRtcSignalingUrl && webRtcSignalingUrl === DEFAULT_WEBRTC_SIGNALING_URL && !webRtcRegistrationToken)
+      ? { webRtcSignalingUrl } : {}),
     ...(webRtcRegistrationToken ? { webRtcRegistrationToken } : {}),
     ...(webRtcKey ? { webRtcKey } : {}),
   };
@@ -271,6 +285,9 @@ export function registerRemoteAccessIpc(options: {
     };
   } catch {
     config = DEFAULT_CONFIG();
+  }
+  if (config.enabled && effectiveWebRtcUrl(config) && !config.webRtcKey) {
+    config = { ...config, webRtcKey: randomBytes(32).toString('hex') };
   }
 
   const authStore = new RemoteAuthStore(authPath);
@@ -336,19 +353,27 @@ export function registerRemoteAccessIpc(options: {
     });
   };
 
-  const webRtcRoute = (): (Required<RemoteWebRtcRoute>) | undefined => {
-    const { webRtcSignalingUrl: signalingUrl, webRtcKey: key } = config;
+  const webRtcRegistration = () => {
+    const signalingUrl = effectiveWebRtcUrl(config);
+    const { webRtcKey: key, webRtcRegistrationToken: token } = config;
     if (!signalingUrl || !key) return undefined;
-    const room = createHash('sha256').update(key, 'hex').digest('hex').slice(0, 32);
-    return { signalingUrl, room, key };
+    if (!token && signalingUrl !== DEFAULT_WEBRTC_SIGNALING_URL) return undefined;
+    const digest = (context: string) => createHmac('sha256', Buffer.from(key, 'hex')).update(context).digest('hex');
+    const registrationToken = token || digest(WEBRTC_PUBLIC_HOST_TOKEN_CONTEXT);
+    const joinToken = token ? undefined : digest(WEBRTC_PUBLIC_JOIN_TOKEN_CONTEXT);
+    const room = createHash('sha256').update(joinToken ? registrationToken : key, 'hex').digest('hex').slice(0, 32);
+    const route: Required<RemoteWebRtcRoute> = { signalingUrl, room, key };
+    return { route, registrationToken, joinToken };
   };
 
   const pairingEndpoints = (): RemoteAdvertisedEndpoint[] => {
-    const endpoints = computeEndpoints();
-    const route = webRtcRoute();
+    let endpoints = computeEndpoints();
+    const route = webRtcRegistration()?.route;
     if (server && route && webRtc.getStatus().status === 'online') {
       const origin = webRtcRemoteOrigin(route.room);
       const hasNetwork = endpoints.some((endpoint) => endpoint.kind !== 'loopback');
+      const preferWebRtc = route.signalingUrl === DEFAULT_WEBRTC_SIGNALING_URL;
+      if (preferWebRtc) endpoints = endpoints.map((endpoint) => ({ ...endpoint, isDefault: false }));
       endpoints.unshift({
         id: `webrtc:${route.room}`,
         kind: 'webrtc',
@@ -356,7 +381,7 @@ export function registerRemoteAccessIpc(options: {
         httpBaseUrl: origin,
         wsBaseUrl: origin.replace(/^https:/, 'wss:'),
         isHttps: true,
-        isDefault: !hasNetwork,
+        isDefault: preferWebRtc || !hasNetwork,
       });
     }
     return endpoints;
@@ -390,7 +415,8 @@ export function registerRemoteAccessIpc(options: {
     cloudflareMode: config.cloudflareMode,
     hasCloudflareTunnelToken: config.cloudflareTunnelToken.length > 0,
     cloudflarePublicHostname: config.cloudflarePublicHostname,
-    webRtcSignalingUrl: config.webRtcSignalingUrl ?? '',
+    webRtcSignalingUrl: effectiveWebRtcUrl(config),
+    defaultWebRtcSignalingUrl: DEFAULT_WEBRTC_SIGNALING_URL,
     hasWebRtcRegistrationToken: Boolean(config.webRtcRegistrationToken),
   });
 
@@ -470,9 +496,10 @@ export function registerRemoteAccessIpc(options: {
     }
 
     if (disposed) return buildState();
-    const route = webRtcRoute();
-    if (route && next.webRtcRegistrationToken) {
-      webRtc.setConfig({ ...route, registrationToken: next.webRtcRegistrationToken, localPort: server.port });
+    const registration = webRtcRegistration();
+    if (registration) {
+      const { route, registrationToken, joinToken } = registration;
+      webRtc.setConfig({ ...route, registrationToken, joinToken, localPort: server.port });
     } else {
       webRtc.stop();
     }
@@ -587,7 +614,7 @@ export function registerRemoteAccessIpc(options: {
           code,
           environmentId: authStore.environmentId,
           label: config.machineLabel,
-          ...(endpoint?.kind === 'webrtc' ? { webRtc: webRtcRoute() } : {}),
+          ...(endpoint?.kind === 'webrtc' ? { webRtc: webRtcRegistration()?.route } : {}),
         }),
       };
     });

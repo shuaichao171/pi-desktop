@@ -9,6 +9,7 @@ import {
   sameWebRtcProof,
   WEBRTC_CHANNEL_LABEL,
   WEBRTC_CONNECT_TIMEOUT_MS,
+  WEBRTC_PUBLIC_JOIN_TOKEN_CONTEXT,
   webRtcPathFromStats,
   webRtcSignalProofInput,
   type IceGatheringPeer,
@@ -91,7 +92,9 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
       let answerReceived = false;
       const relay = new WebSocket(signalingUrl);
       signaling = relay;
-      relay.onopen = () => relay.send(JSON.stringify({ type: 'join', room }));
+      relay.onopen = () => relay.send(JSON.stringify({
+        type: 'join', room, joinToken: sign(key, WEBRTC_PUBLIC_JOIN_TOKEN_CONTEXT),
+      }));
       relay.onerror = () => dispose(new Error('WebRTC signaling connection failed'));
       relay.onclose = () => {
         if (!answerReceived) dispose(new Error('WebRTC signaling was disconnected'));

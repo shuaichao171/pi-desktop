@@ -82,4 +82,4 @@ Notes:
 2. Click **Generate QR** to mint a one-time pairing code (`Full control` or `Read-only`).
 3. In this app, tap **Scan QR** (or paste the `pidesktop://pair?...` link).
 
-For direct WebRTC with TURN fallback, configure the [self-hosted signaling and coturn services](../../deploy/webrtc/README.md) and select **WebRTC** before generating the QR. Use an Android build that includes the native WebRTC module.
+Official desktop builds with a built-in WebRTC service select it once mobile access is enabled and the signaling server is online. Use the Android APK from the same release to scan the QR. For a custom VPS, configure the [self-hosted signaling and coturn services](../../deploy/webrtc/README.md) and select **WebRTC** before generating the QR.

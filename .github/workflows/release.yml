@@ -88,6 +88,7 @@ jobs:
       - name: Build Windows packages and update metadata
         shell: pwsh
         env:
+          PI_DESKTOP_DEFAULT_WEBRTC_URL: ${{ vars.PI_DESKTOP_DEFAULT_WEBRTC_URL }}
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
         run: |
@@ -200,6 +201,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: node scripts/sync-pi.mjs --verify
       - run: pnpm build
+        env:
+          PI_DESKTOP_DEFAULT_WEBRTC_URL: ${{ vars.PI_DESKTOP_DEFAULT_WEBRTC_URL }}
       - name: Embed public update feed
         run: node scripts/prepare-update-config.mjs
       - name: Build signed and notarized native macOS package
@@ -269,6 +272,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: node scripts/sync-pi.mjs --verify
       - name: Build Linux packages and update metadata
+        env:
+          PI_DESKTOP_DEFAULT_WEBRTC_URL: ${{ vars.PI_DESKTOP_DEFAULT_WEBRTC_URL }}
         run: pnpm dist:linux
       - name: Verify update metadata and Pi runtime
         shell: bash

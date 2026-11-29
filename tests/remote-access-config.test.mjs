@@ -10,6 +10,19 @@ import { test } from 'node:test';
 const electronStub = `
   const state = globalThis.__remoteConfigElectron ??= { handlers: new Map(), keychain: true };
   export const ipcMain = { handle: (channel, fn) => state.handlers.set(channel, fn) };
+  export const app = { isPackaged: true, getAppPath: () => process.cwd() };
+  export const session = { fromPartition: () => ({ setPermissionCheckHandler() {}, setPermissionRequestHandler() {} }) };
+  export class WebContentsView {
+    webContents = {
+      on() {}, setWindowOpenHandler() {}, close() {}, isDestroyed: () => false,
+      loadURL: async () => {},
+      executeJavaScript: async (source) => {
+        const start = 'globalThis.startPiWebRtcHost(';
+        if (source.startsWith(start)) state.registration = JSON.parse(source.slice(start.length, -1));
+        return { status: 'online', error: null };
+      },
+    };
+  }
   export const net = {
     fetch: async (url, init) => {
       state.download = { url, init };
@@ -183,4 +196,52 @@ test('installing cloudflared uses Electron networking and surfaces download fail
   assert.equal(init.redirect, 'follow');
   assert.ok(init.signal instanceof AbortSignal);
   assert.deepEqual(readdirSync(dir), []);
+});
+
+test('a built-in WebRTC service becomes the pairing default after mobile access is enabled', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-remote-built-in-'));
+  const endpoint = 'wss://relay.example.com/webrtc';
+  const previous = process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL;
+  process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL = endpoint;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL;
+    else process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL = previous;
+  });
+  const { registerRemoteAccessIpc } = await import('../packages/desktop/src/main/remote/remoteAccessIpc.ts?built-in');
+  const { REMOTE_ACCESS_CHANNELS, parseRemotePairingUrl } = await import('../packages/shared/src/remoteAccess.ts');
+  const electron = globalThis.__remoteConfigElectron;
+  const controller = registerRemoteAccessIpc({
+    userDataDir: dir, appVersion: () => '0.0.0-test', getInitialSnapshot: async () => ({}),
+    getPendingDialogs: () => [], handlers: {}, requireTrustedSender: () => {},
+  });
+  t.after(async () => {
+    await controller.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const frame = {};
+  const event = { sender: { isDestroyed: () => false, mainFrame: frame }, senderFrame: frame };
+  const setConfig = electron.handlers.get(REMOTE_ACCESS_CHANNELS.setConfig);
+  assert.equal(controller.getState().config.webRtcSignalingUrl, endpoint);
+  assert.equal(controller.isRunning(), false);
+  await assert.rejects(() => setConfig(event, { webRtcSignalingUrl: 'wss://other.example.com/webrtc' }), /注册密钥/);
+
+  await setConfig(event, { enabled: true, exposureMode: 'local-only', port: 47398 });
+  for (let i = 0; i < 15 && controller.getState().webRtc.status !== 'online'; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.equal(controller.getState().endpoints.find((route) => route.isDefault)?.kind, 'webrtc');
+  assert.match(electron.registration.registrationToken, /^[a-f0-9]{64}$/);
+  assert.match(electron.registration.joinToken, /^[a-f0-9]{64}$/);
+  const created = await electron.handlers.get(REMOTE_ACCESS_CHANNELS.createPairing)(event, { role: 'full' });
+  const parsed = parseRemotePairingUrl(created.pairingUrl);
+  assert.equal(parsed.webRtc.signalingUrl, endpoint);
+  assert.equal(parsed.webRtc.room, electron.registration.room);
+  assert.ok(!created.pairingUrl.includes(electron.registration.registrationToken));
+  assert.ok(!created.pairingUrl.includes(electron.registration.joinToken));
+  const configPath = join(dir, 'remote-access.json');
+  assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).webRtcSignalingUrl, undefined);
+
+  await setConfig(event, { webRtcSignalingUrl: '' });
+  assert.equal(controller.getState().webRtc.status, 'off');
+  assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).webRtcSignalingUrl, '');
 });

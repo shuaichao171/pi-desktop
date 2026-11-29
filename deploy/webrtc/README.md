@@ -17,6 +17,7 @@ location = /webrtc {
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
+    proxy_set_header X-Real-IP $remote_addr;
     proxy_read_timeout 75s;
 }
 
@@ -41,3 +42,9 @@ docker compose logs --tail=50 signaling coturn
 4. 用蜂窝网络打开一条会话。手机「主机」页在取得 ICE 统计后会显示 `WebRTC · P2P` 或 `WebRTC · TURN`。再用限制 UDP、允许 TURN TLS 出站端口的网络测试应急中转。用实际打开会话及发送消息确认 HTTP 配对和实时通知都已连通。
 
 停止本服务可执行 `docker compose down`。桌面清空 WebRTC 信令地址并应用可关闭该线路。
+
+## 公开版默认服务
+
+将 GitHub 仓库的 `PI_DESKTOP_DEFAULT_WEBRTC_URL` 变量设为完整的 `wss://` 信令地址。桌面发布包会内置这个地址，用户启用手机远控后自动连接并优先使用 WebRTC。手机配对仍需使用二维码和支持公开信令协议的同版 App。
+
+在信令服务上同时启用 `PIDESKTOP_WEBRTC_ALLOW_PUBLIC=true` 和 `PIDESKTOP_WEBRTC_TRUST_LOCAL_PROXY=true`，保持信令只监听回环，并让 Nginx 覆盖 `X-Real-IP`。设备用独立的注册凭据认领自己的房间，手机凭配对信息请求短时 TURN 凭据。为 coturn 配置会话配额和总带宽后再启用公开注册。手动配置的私有服务仍可使用注册密钥。

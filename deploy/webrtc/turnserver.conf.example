@@ -16,6 +16,9 @@ no-tcp-relay
 stale-nonce=600
 user-quota=4
 total-quota=80
+# Set bandwidth caps before enabling public registration.
+# max-bps=32768
+# bps-capacity=262144
 denied-peer-ip=0.0.0.0-0.255.255.255
 denied-peer-ip=10.0.0.0-10.255.255.255
 denied-peer-ip=100.64.0.0-100.127.255.255

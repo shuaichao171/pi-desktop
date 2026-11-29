@@ -67,6 +67,8 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 	const [cfHostnameDraft, setCfHostnameDraft] = useState('');
 	const [rtcUrlDraft, setRtcUrlDraft] = useState('');
 	const [rtcTokenDraft, setRtcTokenDraft] = useState('');
+	const defaultRtcUrl = state?.config.defaultWebRtcSignalingUrl;
+	const usesDefaultRtc = Boolean(defaultRtcUrl && rtcUrlDraft.trim() === defaultRtcUrl);
 	const syncedDraftRef = useRef<{ label: string; port: string; tailscalePort: string; cfHostname: string; rtcUrl: string } | null>(null);
 
 	// Pairing state (ephemeral: raw code stays only in memory while panel is open)
@@ -485,7 +487,7 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 						disabled={busy}
 						onChange={(event) => setRtcUrlDraft(event.target.value)}
 					/>
-					<input
+					{!usesDefaultRtc && <input
 						type="password"
 						autoComplete="new-password"
 						className="pd-remote-input is-wide"
@@ -494,16 +496,26 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 						value={rtcTokenDraft}
 						disabled={busy}
 						onChange={(event) => setRtcTokenDraft(event.target.value)}
-					/>
+					/>}
 					<button
 						type="button"
 						className="pd-btn is-primary"
 						disabled={busy || !state}
-						onClick={() => void saveConfig({ webRtcSignalingUrl: rtcUrlDraft, webRtcRegistrationToken: rtcTokenDraft })}
+						onClick={() => void saveConfig({ webRtcSignalingUrl: rtcUrlDraft, webRtcRegistrationToken: usesDefaultRtc ? '' : rtcTokenDraft })}
 					>
 						{t('settings.remote.apply')}
 					</button>
+					{defaultRtcUrl && !usesDefaultRtc && <button
+						type="button"
+						className="pd-btn"
+						disabled={busy}
+						onClick={() => {
+							setRtcUrlDraft(defaultRtcUrl);
+							void saveConfig({ webRtcSignalingUrl: defaultRtcUrl, webRtcRegistrationToken: '' });
+						}}
+					>{t('settings.remote.webRtcUseDefault')}</button>}
 				</div>
+				{usesDefaultRtc && <p className="pd-remote-hint">{t('settings.remote.webRtcDefaultHint')}</p>}
 				{state?.webRtc?.status === 'connecting' && <p className="pd-remote-hint">{t('settings.remote.webRtcConnecting')}</p>}
 				{state?.webRtc?.status === 'online' && <p className="pd-remote-hint">{t('settings.remote.webRtcOnline')}</p>}
 				{state?.webRtc?.error && <p className="pd-remote-hint" role="alert">{state.webRtc.error}</p>}
