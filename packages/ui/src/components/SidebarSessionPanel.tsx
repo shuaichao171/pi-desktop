@@ -36,6 +36,8 @@ const SUBAGENT_CHILD_TITLE_PATTERN = /^(?:scout|researcher|evidence-auditor|work
 type Popup = { anchor: HTMLElement; trigger?: HTMLElement; point?: ContextMenuPoint } & (
 	| { kind: 'filter' }
 	| { kind: 'session'; session: SidebarSession }
+	| { kind: 'loaded-session'; workspace: string; path: string | null }
+	| { kind: 'rename-loaded-session'; path: string }
 	| { kind: 'project-group'; groupId: string; name: string }
 	| { kind: 'project'; workspace: string }
 	| { kind: 'edit-group'; group?: UiSessionGroup }
@@ -1393,7 +1395,7 @@ export function SidebarSessionPanel({ visible, projectRevealRequest = 0, alterna
 			{dates.map(date => section(`archive:${date.id}`, t(`sidebar.${date.id}`), date.sessions.slice(0, limitOf(`archive:${date.id}`)).map(session => renderSession(session, null)), { icon: 'clock' }))}
 			{!dates.length && <div className="pd-session-empty">{t(loadingSessions ? 'sidebar.loading' : 'sidebar.noArchived')}</div>}
 		</div> : <div className="pd-sidebar-regions" ref={scrollRef}>
-			{bridge?.loadSession && <LoadedSessionsRegion titleFor={loadedTitle} projectNameFor={loadedProjectName} indicatorFor={loadedIndicator} onNavigate={onNavigate} />}
+			{bridge?.loadSession && <LoadedSessionsRegion titleFor={loadedTitle} projectNameFor={loadedProjectName} indicatorFor={loadedIndicator} onNavigate={onNavigate} onMenu={(row, anchor, point) => setPopup({ kind: 'loaded-session', workspace: row.cwd, path: row.path, anchor, point })} />}
 			{(loadingSessions) && sessions.length > 0 && <div className="pd-session-loading-hint" role="status"><Icon name="loader" className="pd-session-spinner" width="14" height="14" />{t('sidebar.refreshing')}</div>}
 			{regionVisible('project-groups') && region('project-groups', t('sidebar.groups'), <>
 				{projectOrganization.groups.map(group => {
@@ -1461,7 +1463,23 @@ export function SidebarSessionPanel({ visible, projectRevealRequest = 0, alterna
 		{drag && (ghostSession || ghostGroup || ghostProject) && <div className="pd-sidebar-drag-ghost" style={{ left: drag.ghost.x, top: drag.ghost.y, width: drag.ghost.width }} aria-hidden>
 			{ghostProject ? <><Icon name={pinnedWorkspaceSet.has(ghostProject) ? 'pin' : 'folder'} width="14" height="14" /><span>{projectDisplayName(ghostProject)}</span></> : ghostGroup ? <><Icon name="hash" width="14" height="14" /><span>{ghostGroup.name}</span></> : <span>{titleOf(ghostSession!)}</span>}
 		</div>}
-		<ExitPresence show={Boolean(popup)} surface="pd-sidebar-popover">{popup && <SidebarPopover key={popup.kind} anchor={popup.anchor} trigger={popup.trigger} point={popup.point} label={t(popup.kind === 'filter' ? 'sidebar.viewOptions' : popup.kind === 'rename-project' ? 'sidebar.projectNicknameEdit' : popup.kind === 'add-custom-command' ? 'sidebar.customCommandAdd' : popup.kind === 'add-custom-open' ? 'sidebar.customOpenAdd' : popup.kind === 'rename-custom-entry' ? 'sidebar.customRename' : popup.kind === 'edit-group' ? popup.group ? 'sidebar.renameGroup' : 'sidebar.newGroup' : popup.kind === 'project-group' ? 'sidebar.groupActions' : popup.kind === 'project' ? 'sidebar.projectActions' : 'sidebar.menuTitle')} dialog={popup.kind === 'edit-group' || popup.kind === 'rename-project' || popup.kind === 'add-custom-command' || popup.kind === 'add-custom-open' || popup.kind === 'rename-custom-entry'} className={popup.kind === 'session' || popup.kind === 'project' || popup.kind === 'project-group' ? 'pd-context-menu' : undefined} onClose={() => setPopup(null)}>
+		<ExitPresence show={Boolean(popup)} surface="pd-sidebar-popover">{popup && <SidebarPopover key={popup.kind} anchor={popup.anchor} trigger={popup.trigger} point={popup.point} label={t(popup.kind === 'rename-loaded-session' ? 'sidebar.rename' : popup.kind === 'filter' ? 'sidebar.viewOptions' : popup.kind === 'rename-project' ? 'sidebar.projectNicknameEdit' : popup.kind === 'add-custom-command' ? 'sidebar.customCommandAdd' : popup.kind === 'add-custom-open' ? 'sidebar.customOpenAdd' : popup.kind === 'rename-custom-entry' ? 'sidebar.customRename' : popup.kind === 'edit-group' ? popup.group ? 'sidebar.renameGroup' : 'sidebar.newGroup' : popup.kind === 'project-group' ? 'sidebar.groupActions' : popup.kind === 'project' ? 'sidebar.projectActions' : 'sidebar.menuTitle')} dialog={popup.kind === 'rename-loaded-session' || popup.kind === 'edit-group' || popup.kind === 'rename-project' || popup.kind === 'add-custom-command' || popup.kind === 'add-custom-open' || popup.kind === 'rename-custom-entry'} className={popup.kind === 'loaded-session' || popup.kind === 'session' || popup.kind === 'project' || popup.kind === 'project-group' ? 'pd-context-menu' : undefined} onClose={() => setPopup(null)}>
+			{popup.kind === 'loaded-session' && <>
+				<div className="pd-sidebar-menu-label">{t('sidebar.projectActions')}</div>
+				{menuItem({ icon: 'terminal', label: t('sidebar.customCommand'), submenu: 'custom' })}
+				<div className="pd-sidebar-menu-label">{t('sidebar.sessionActions')}</div>
+				{menuItem({ icon: 'pencil', label: t('sidebar.rename'), shortcut: 'R', disabled: !popup.path, onSelect: () => { if (!popup.path) return; setRenameDraft(loadedTitle(popup.path)); setFormError(null); setPopup({ kind: 'rename-loaded-session', path: popup.path, anchor: popup.anchor }); } })}
+			</>}
+			{popup.kind === 'rename-loaded-session' && <form onSubmit={(event) => {
+				event.preventDefault(); if (pending) return;
+				const target = popup; setPending(true); setFormError(null);
+				void updateSessionMeta(target.path, { name: renameDraft.trim() }).then(() => { if (popupRef.current === target) setPopup(null); }).catch((error: unknown) => { const message = error instanceof Error ? error.message : String(error); if (popupRef.current === target) setFormError(message); else onError(message); }).finally(() => setPending(false));
+			}}>
+				<label htmlFor="pd-loaded-session-name">{t('sidebar.renameLabel')}</label>
+				<input id="pd-loaded-session-name" autoFocus value={renameDraft} disabled={pending} onChange={(event) => setRenameDraft(event.target.value)} onFocus={(event) => event.currentTarget.select()} onKeyDown={(event) => { if (event.key === 'Enter' && event.nativeEvent.isComposing) event.preventDefault(); }} />
+				{formError && <p role="alert">{formError}</p>}
+				<div className="pd-sidebar-form-actions"><button type="button" disabled={pending} onClick={() => setPopup(null)}>{t('sidebar.cancel')}</button><button type="submit" disabled={pending}>{t(pending ? 'sidebar.saving' : 'sidebar.save')}</button></div>
+			</form>}
 			{popup.kind === 'filter' && <>
 				<div className="pd-sidebar-menu-label">{t('sidebar.showRegions')}</div>
 				{checkbox(t('sidebar.groups'), regionVisible('project-groups'), () => toggleRegionVisibility('project-groups'))}
@@ -1590,7 +1608,7 @@ export function SidebarSessionPanel({ visible, projectRevealRequest = 0, alterna
 					setPopup(null);
 				} })}
 			</>}
-			{submenu && (popup.kind === 'session' || popup.kind === 'project') && <SidebarSubmenu anchor={submenu.anchor} label={t(submenu.key === 'open' ? 'sidebar.openIn' : submenu.key === 'appearance' ? 'sidebar.appearance' : submenu.key === 'custom' ? 'sidebar.customCommand' : 'sidebar.moveToGroup')} autoFocus={submenu.keyboard}
+			{submenu && (popup.kind === 'session' || popup.kind === 'project' || popup.kind === 'loaded-session') && <SidebarSubmenu anchor={submenu.anchor} label={t(submenu.key === 'open' ? 'sidebar.openIn' : submenu.key === 'appearance' ? 'sidebar.appearance' : submenu.key === 'custom' ? 'sidebar.customCommand' : 'sidebar.moveToGroup')} autoFocus={submenu.keyboard}
 				onPointerEnter={clearSubmenuTimer} onClose={(restore) => { const anchor = submenu.anchor; setSubmenu(null); if (restore) anchor.focus(); }}>
 				{submenu.key === 'open' && popup.kind === 'session' && <>
 					{submenuItem({ key: 'new-window', label: t('sidebar.openInNewWindow'), index: 1, icon: 'maximize', disabled: !bridge?.openSessionInNewWindow || sessionBusy(popup.session), onSelect: () => openInNewWindow(popup.session) })}
@@ -1620,7 +1638,7 @@ export function SidebarSessionPanel({ visible, projectRevealRequest = 0, alterna
 					}))}
 					{projectGroupItems.length === 0 && <p className="pd-sidebar-menu-note">{t('sidebar.createGroupFirst')}</p>}
 				</>}
-				{submenu.key === 'custom' && popup.kind === 'project' && <>
+				{submenu.key === 'custom' && (popup.kind === 'project' || popup.kind === 'loaded-session') && <>
 					{(customEntries[sidebarWorkspaceKey(popup.workspace)] ?? []).map((entry) => {
 						const workspace = popup.workspace;
 						return <div key={entry.id} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setCustomEntryFlyout({ entryId: entry.id, anchor: event.currentTarget }); }}>

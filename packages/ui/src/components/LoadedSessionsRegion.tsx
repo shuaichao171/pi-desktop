@@ -19,7 +19,7 @@ interface Row { key: string; kind: 'main' | 'pane'; cwd: string; path: string | 
  * window — loaded main-window conversations and all split panes (shown or hidden). It is
  * also a drop target: dragging a sidebar conversation here loads it.
  */
-export function LoadedSessionsRegion({ titleFor, projectNameFor, indicatorFor, onNavigate }: { titleFor(path: string | null): string; projectNameFor?(cwd: string): string | null; indicatorFor?(path: string | null): LoadedSessionIndicator; onNavigate(): void }) {
+export function LoadedSessionsRegion({ titleFor, projectNameFor, indicatorFor, onNavigate, onMenu }: { titleFor(path: string | null): string; projectNameFor?(cwd: string): string | null; indicatorFor?(path: string | null): LoadedSessionIndicator; onNavigate(): void; onMenu?(row: { cwd: string; path: string | null }, anchor: HTMLElement, point?: { x: number; y: number }): void }) {
 	const { t } = useT();
 	const { main, panes } = useLoadedSessions();
 	const drag = useSessionDrag();
@@ -71,7 +71,9 @@ export function LoadedSessionsRegion({ titleFor, projectNameFor, indicatorFor, o
 						? <span className={`pd-session-indicator is-${indicator.kind}`} />
 						: <Icon name={row.kind === 'pane' ? 'panelRight' : 'message'} width="13" height="13" />;
 				return <div key={row.key} role="listitem" className={`pd-loaded-session${active ? ' is-active' : ''}${row.hidden ? ' is-hidden-pane' : ''}`} data-loaded-kind={row.kind} data-loaded-path={row.path ?? undefined}>
-					<button type="button" className="pd-loaded-session-main" title={project ? `${project} › ${title}` : title} onClick={() => void open(row)} aria-current={active ? 'page' : undefined}>
+					<button type="button" className="pd-loaded-session-main" title={project ? `${project} › ${title}` : title} onClick={() => void open(row)} aria-current={active ? 'page' : undefined} aria-haspopup={onMenu ? 'menu' : undefined}
+						onContextMenu={(event) => { if (!onMenu) return; event.preventDefault(); event.stopPropagation(); onMenu(row, event.currentTarget, { x: event.clientX, y: event.clientY }); }}
+						onKeyDown={(event) => { if (onMenu && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) { event.preventDefault(); event.stopPropagation(); onMenu(row, event.currentTarget); } }}>
 						<span className="pd-session-leading" role={indicator ? 'img' : undefined} aria-label={indicator?.label} aria-hidden={indicator ? undefined : true}>{leading}</span>
 						{project && <span className="pd-loaded-session-project">{project}</span>}
 						{project && <span className="pd-loaded-session-sep" aria-hidden="true">›</span>}
