@@ -182,6 +182,7 @@ export default async function sessionLoadingScenarios(review) {
 
   // A medium-length session is windowed on its first cold paint, not just
   // after loading several more pages. Its offscreen reading anchor still restores.
+  await review.viewport(1440, 1000);
   const endOfLong = `document.querySelector('[data-message-id="long-assistant-31"]')`;
   await review.click(row('long'));
   await review.waitFor(`${state}.phase === 'before-reset'`);
@@ -206,7 +207,7 @@ export default async function sessionLoadingScenarios(review) {
     await review.waitFor(`${state}.phase === 'before-reset'`);
     if (id === 'long') {
       await review.waitFor(`Boolean(${anchor}) && Math.abs((${anchorOffset}) - ${state}.longOffset) <= 2`);
-      await review.evaluate(`${state}.longNode = ${anchor}`);
+      await review.evaluate(`void (${state}.longNode = ${anchor})`);
     }
     await advance('reset', 'reset');
     await advance('ready', 'refresh');
