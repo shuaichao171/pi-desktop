@@ -13,6 +13,8 @@ function installResultFilesFixture() {
     '',
     '[图片预览](C:/renderer-review/project/chart.png) · [缺失文件](C:/renderer-review/project/missing.txt)',
     '',
+    '[查看效果截图](/E:/renderer-review/screenshots/plugin-recommendations.png)',
+    '',
     '长路径：C:/renderer-review/project/results/nested-folder/another-folder/final-export-with-a-long-descriptive-name.md',
     '',
     '[网页资料](https://example.com/docs/report.pdf)，网址 https://example.com/src/main.ts 保持为网页链接。',
@@ -57,6 +59,7 @@ export default async function resultFilesScenarios(review) {
   const link = path => `${body} a.pd-result-file-link[data-result-file=${q(path)}]`;
   const reportPath = 'C:/renderer-review/project/报告 final.md';
   const imagePath = 'C:/renderer-review/project/chart.png';
+  const screenshotPath = 'E:/renderer-review/screenshots/plugin-recommendations.png';
   const missingPath = 'C:/renderer-review/project/missing.txt';
   const menu = '[role="menu"][aria-label="文件操作"]';
   const dialog = 'dialog.pd-result-file-preview[open]';
@@ -64,7 +67,8 @@ export default async function resultFilesScenarios(review) {
   await review.viewport(1440, 1000);
   await review.reducedMotion(true);
   await review.reloadWithFixture(`(${installResultFilesFixture.toString()})();`);
-  await review.waitFor(`document.querySelectorAll(${q(body + ' a.pd-result-file-link')}).length === 6`);
+  await review.waitFor(`document.querySelectorAll(${q(body + ' a.pd-result-file-link')}).length === 7`);
+  await review.assert(`document.querySelector(${q(link(screenshotPath))})?.textContent === '查看效果截图'`, 'Slash-prefixed Windows screenshot links enter the local file preview path');
   await review.assert(`document.querySelector(${q(link(reportPath))})?.textContent === '报告' && document.querySelector(${q(link('src/main.ts'))})?.textContent === 'src/main.ts:12'`, 'Markdown file links and inline code paths become interactive references without losing their labels');
   await review.assert(`document.querySelector(${q(link('C:/renderer-review/project/results/summary.txt'))})?.textContent === 'C:/renderer-review/project/results/summary.txt'`, 'Bare file paths exclude trailing sentence punctuation');
   await review.assert(`document.querySelector(${q(body + ' a[href="https://example.com/docs/report.pdf"]')})?.classList.contains('pd-result-file-link') === false && !document.querySelector(${q(body + ' pre a.pd-result-file-link')}) && document.querySelector(${q(body + ' pre')})?.textContent.includes('src/not-a-link.ts')`, 'Web links remain web links and fenced code is never decorated as a file');
@@ -143,6 +147,22 @@ export default async function resultFilesScenarios(review) {
   await review.screenshot('result-files-image-preview');
   await review.key('Escape');
   await review.waitFor(`!document.querySelector(${q(dialog)})`);
+
+  // Regression: /E:/ destinations must preview rather than become blocked browser navigation.
+  await review.click(link(screenshotPath));
+  await review.waitFor(`(() => { const image = document.querySelector(${q(dialog + ' .pd-result-file-preview-image img')}); return image?.complete && image.naturalWidth > 0; })()`);
+  await review.assert(`(() => { const state = window.__resultFilesReview; const call = state.calls.filter(call => call.name === 'preview').at(-1); return call.target.path === ${q(screenshotPath)} && call.target.cwd === state.cwd && document.querySelector(${q(dialog + ' h2')}).textContent === 'plugin-recommendations.png'; })()`, 'Screenshot clicks send a normalized native drive path and display the image in the app');
+  await review.screenshot('result-files-windows-screenshot-preview');
+  await review.key('Escape');
+  await review.waitFor(`!document.querySelector(${q(dialog)})`);
+  await review.evaluate(`document.querySelector(${q(link(screenshotPath))}).focus()`);
+  await review.key('Enter');
+  await review.waitFor(`Boolean(document.querySelector(${q(dialog + ' .pd-result-file-preview-image img')}))`);
+  await review.key('Escape');
+  await review.waitFor(`!document.querySelector(${q(dialog)})`);
+  await contextMenu(screenshotPath);
+  await review.clickText(menu + ' button', '打开所在位置');
+  await review.assert(`window.__resultFilesReview.calls.filter(call => call.name === 'reveal').at(-1)?.target.path === ${q(screenshotPath)}`, 'Screenshot context actions use the same normalized path');
 
   await review.viewport(680, 1000);
   await review.assert(`document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll(${q(body + ' a.pd-result-file-link')})].every(node => { const box = node.getBoundingClientRect(); return box.right <= innerWidth + 1 && box.left >= -1; })`, 'Long result file paths wrap without page overflow at 680 pixels');

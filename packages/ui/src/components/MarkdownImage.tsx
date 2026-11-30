@@ -1,16 +1,18 @@
-import { useEffect, useState, type ComponentPropsWithoutRef } from 'react';
+import { useEffect, useRef, useState, type ComponentPropsWithoutRef } from 'react';
+import type { ResultFilesBridge } from '@pidesktop/shared';
 import { useT } from '../i18n';
 import { parseResultFileReference } from '../resultFileReferences';
 import { useChatStore } from '../store';
 import { ImagePreviewDialog } from './ImagePreviewDialog';
 import { Icon } from './Icons';
+import { ResultFileLink } from './ResultFileLink';
 
 type ImageProps = ComponentPropsWithoutRef<'img'> & { node?: unknown };
 type LoadedImage = { mimeType: string; data: string };
 
 const INLINE_IMAGE = /^data:(image\/(?:png|jpeg|gif|webp|bmp|avif));base64,([A-Za-z0-9+/=]+)$/i;
-/** Workspace images resolve once per session view; re-renders while streaming reuse them. */
-const workspaceImages = new Map<string, Promise<LoadedImage | null>>();
+/** Streaming re-renders share successful reads, but failures must remain retryable. */
+const workspaceImages = new WeakMap<ResultFilesBridge, Map<string, Promise<LoadedImage | null>>>();
 
 export function classifyMarkdownImage(src: string | undefined): 'remote' | 'inline' | 'local' | 'none' {
 	if (!src) return 'none';
@@ -19,17 +21,21 @@ export function classifyMarkdownImage(src: string | undefined): 'remote' | 'inli
 	return parseResultFileReference(src) ? 'local' : 'none';
 }
 
-function loadWorkspaceImage(cwd: string, path: string): Promise<LoadedImage | null> {
+function loadWorkspaceImage(bridge: ResultFilesBridge, cwd: string, path: string, refresh: boolean): Promise<LoadedImage | null> {
 	const key = `${cwd}\n${path}`;
-	let pending = workspaceImages.get(key);
+	let cache = workspaceImages.get(bridge);
+	if (!cache) { cache = new Map(); workspaceImages.set(bridge, cache); }
+	if (refresh) cache.delete(key);
+	let pending = cache.get(key);
 	if (!pending) {
-		const bridge = useChatStore.getState().bridge;
-		pending = !bridge ? Promise.resolve(null) : bridge.previewResultFile({ cwd, path }).then((preview) => {
+		pending = bridge.previewResultFile({ cwd, path }).then((preview) => {
 			const match = preview.kind === 'image' ? INLINE_IMAGE.exec(preview.dataUrl ?? '') : null;
 			return match ? { mimeType: match[1]!, data: match[2]! } : null;
-		}).catch(() => null);
-		workspaceImages.set(key, pending);
-		if (workspaceImages.size > 64) workspaceImages.delete(workspaceImages.keys().next().value!);
+		});
+		cache.set(key, pending);
+		const evict = () => { if (cache.get(key) === pending) cache.delete(key); };
+		void pending.then((image) => { if (!image) evict(); }, evict);
+		if (cache.size > 64) cache.delete(cache.keys().next().value!);
 	}
 	return pending;
 }
@@ -38,24 +44,38 @@ function loadWorkspaceImage(cwd: string, path: string): Promise<LoadedImage | nu
  * Markdown images (ZCode markdown-image): remote images never load inside the
  * app (the renderer CSP blocks them) and render as an external link card;
  * inline data images and workspace image files display with a click-to-zoom
- * viewer. Everything else falls back to the alt text.
+ * viewer. Local failures keep a file link and retry action; unsafe destinations
+ * fall back to inert alt text.
  */
-export function MarkdownImage({ node: _node, src, alt, title }: ImageProps) {
-	const { t } = useT();
+export function MarkdownImage(props: ImageProps) {
 	const cwd = useChatStore((state) => state.cwd);
+	// A changed destination must never keep the previous thumbnail or zoom dialog.
+	return <MarkdownImageContent key={JSON.stringify([cwd, props.src])} {...props} cwd={cwd} />;
+}
+
+function MarkdownImageContent({ node: _node, src, alt, title, cwd }: ImageProps & { cwd: string }) {
+	const { t } = useT();
+	const bridge = useChatStore((state) => state.bridge);
 	const kind = classifyMarkdownImage(src);
 	const label = alt?.trim() || title?.trim() || '';
 	const reference = kind === 'local' && src ? parseResultFileReference(src) : null;
 	const inline = kind === 'inline' && src ? INLINE_IMAGE.exec(src) : null;
 	const [loaded, setLoaded] = useState<LoadedImage | null | undefined>(inline ? { mimeType: inline[1]!, data: inline[2]! } : undefined);
 	const [preview, setPreview] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+	const [retry, setRetry] = useState(0);
+	const trigger = useRef<HTMLButtonElement>(null);
 	useEffect(() => {
-		if (kind !== 'local' || !reference || !cwd) return;
+		if (kind !== 'local' || !reference) return;
 		let current = true;
 		setLoaded(undefined);
-		void loadWorkspaceImage(cwd, reference.path).then((image) => { if (current) setLoaded(image); });
+		setError(null);
+		if (!bridge || !cwd) { setLoaded(null); return; }
+		void loadWorkspaceImage(bridge, cwd, reference.path, retry > 0).then((image) => { if (current) setLoaded(image); }).catch((cause: unknown) => {
+			if (current) { setLoaded(null); setError(cause instanceof Error ? cause.message : String(cause)); }
+		});
 		return () => { current = false; };
-	}, [kind, reference?.path, cwd]);
+	}, [kind, reference?.path, cwd, bridge, retry]);
 
 	if (kind === 'remote' && src) {
 		let host = '';
@@ -64,10 +84,17 @@ export function MarkdownImage({ node: _node, src, alt, title }: ImageProps) {
 	}
 	if (kind === 'none') return label ? <span className="pd-md-image-alt">[{label}]</span> : null;
 	if (loaded === undefined) return <span className="pd-md-image-alt" role="status">{t('chat.image.loading')}</span>;
-	if (loaded === null) return <span className="pd-md-image-alt">[{label || reference?.path || t('chat.image.unavailable')}]</span>;
+	if (loaded === null || error) return <span className="pd-md-image-error" role="alert">
+		<Icon name="image" width="16" height="16" />
+		<span className="pd-md-image-error-copy">{reference && src ? <ResultFileLink href={src}>{label || reference.path}</ResultFileLink> : <strong>{label}</strong>}<span>{t('chat.image.unavailable')}</span>{error && <small>{error}</small>}</span>
+		{kind === 'local' && <button type="button" disabled={!bridge || !cwd} onClick={() => { setLoaded(undefined); setError(null); setRetry((value) => value + 1); }}>{t('filePreview.retry')}</button>}
+	</span>;
 	const name = label || reference?.path.split(/[\\/]/).pop() || 'image';
 	return <>
-		<button type="button" className="pd-md-image" onClick={() => setPreview(true)} aria-label={name}><img src={`data:${loaded.mimeType};base64,${loaded.data}`} alt={label} /></button>
-		{preview && <ImagePreviewDialog images={[{ id: src ?? name, name, attachment: { kind: 'image', name, mimeType: loaded.mimeType, data: loaded.data } }]} initialIndex={0} returnFocus={null} onClose={() => setPreview(false)} />}
+		<button ref={trigger} type="button" className="pd-md-image" onClick={() => setPreview(true)} aria-label={name}><img src={`data:${loaded.mimeType};base64,${loaded.data}`} alt={label} onError={() => {
+			if (bridge && reference) workspaceImages.get(bridge)?.delete(`${cwd}\n${reference.path}`);
+			setError(t('chat.image.decodeFailed'));
+		}} /></button>
+		{preview && <ImagePreviewDialog images={[{ id: src ?? name, name, attachment: { kind: 'image', name, mimeType: loaded.mimeType, data: loaded.data } }]} initialIndex={0} returnFocus={trigger.current} onClose={() => setPreview(false)} />}
 	</>;
 }

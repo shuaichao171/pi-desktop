@@ -578,6 +578,12 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .pd-md-image-link small { color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
 .pd-md-image-link:hover { border-color: var(--pd-border-strong); }
 .pd-md-image-alt { color: var(--pd-text-weak); font-size: var(--pd-font-sm); }
+.pd-md-image-error { display: inline-flex; align-items: flex-start; gap: 10px; max-width: 100%; margin: 4px 0; padding: 10px 12px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-md); color: var(--pd-text-subtle); font-size: var(--pd-font-sm); vertical-align: top; }
+.pd-md-image-error > svg { flex-shrink: 0; margin-top: 3px; }
+.pd-md-image-error-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.pd-md-image-error-copy small { color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
+.pd-md-image-error > button { flex-shrink: 0; padding: 3px 8px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-sm); background: var(--pd-surface); color: var(--pd-text); font: inherit; }
+.pd-md-image-error > button:hover:not(:disabled) { background: var(--pd-surface-hover); }
 .pd-markdown th, .pd-markdown td { padding: 5px 12px; border: 1px solid var(--pd-border); line-height: 1.55; text-align: left; white-space: nowrap; }
 .pd-markdown th { background: color-mix(in srgb, var(--pd-text) 7%, var(--pd-bg)); color: var(--pd-text); font-weight: var(--pd-weight-semibold); }
 .pd-markdown tbody tr:hover td { background: color-mix(in srgb, var(--pd-text) 3%, transparent); }

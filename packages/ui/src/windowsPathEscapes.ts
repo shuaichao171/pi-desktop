@@ -20,8 +20,8 @@ interface MarkdownNode {
 	position?: { start?: MarkdownPoint; end?: MarkdownPoint };
 }
 
-/** Drive-letter absolute paths and single-backslash UNC remnants. */
-const WINDOWS_DESTINATION = /^(?:[a-zA-Z]:[\\/]|\\)/u;
+/** Drive-letter absolute paths (including /E:/ Markdown form) and single-backslash UNC remnants. */
+const WINDOWS_DESTINATION = /^(?:\/?[a-zA-Z]:[\\/]|\\)/u;
 /** Drive paths inside prose, up to whitespace or characters that end a path in text. */
 const WINDOWS_PATH_IN_TEXT = /[a-zA-Z]:\\[^\s<>"'`|*?]*/gu;
 // CommonMark: `\X` yields X only for ASCII punctuation (!-/ :-@ [-` {-~).

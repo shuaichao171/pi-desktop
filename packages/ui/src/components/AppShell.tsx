@@ -414,7 +414,8 @@ export function AppShell() {
 			}
 			if (matchesShortcut(event, bindingKeysFor('toggleSidebar'))) {
 				event.preventDefault();
-				setSidebarOpen((open) => !open);
+				if (mainView === 'automations') { setMainView('chat'); setSidebarOpen(true); }
+				else setSidebarOpen((open) => !open);
 			}
 		};
 		// Ctrl+Tab / Ctrl+Shift+Tab cycle the main window's loaded conversations. Captured before
@@ -433,7 +434,7 @@ export function AppShell() {
 		window.addEventListener('keydown', onTerminalKeyDown, true);
 		window.addEventListener('keydown', onKeyDown);
 		return () => { window.removeEventListener('keydown', onTerminalKeyDown, true); window.removeEventListener('keydown', onLoadedCycleKeyDown, true); window.removeEventListener('keydown', onKeyDown); };
-	}, [paiMode, paneMode, workbenchOpen, workbenchTab]);
+	}, [paiMode, paneMode, workbenchOpen, workbenchTab, mainView]);
 
 	async function selectSearchSession(result: UiSessionSearchResult) {
 		if (!await useChatStore.getState().selectSession(result.cwd, result.path)) return;
@@ -550,7 +551,7 @@ export function AppShell() {
 		<div className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}`} style={{ '--pd-sidebar-width': `${sidebarWidth}px`, '--pd-workbench-width': `${clampWorkbenchWidth(workbenchWidth, viewportWidth)}px` } as CSSProperties}>
 			<TopBar history={history} searchOpen={searchOpen} searchButtonRef={searchButtonRef} onOpenSearch={() => setSearchOpen(true)} mainView={mainView} isWindows={isWindows} workbenchOpen={workbenchOpen} onToggleWorkbench={() => setWorkbenchOpen((value) => !value)} workbenchToggleRef={workbenchToggleRef} />
 			<div className="pd-app-body">
-			<button type="button" className={`pd-sidebar-scrim${narrow && sidebarOpen ? ' is-open' : ''}`} aria-label={t('app.closeSidebar')} aria-hidden={!narrow || !sidebarOpen} inert={!narrow || !sidebarOpen} tabIndex={-1} onClick={() => setSidebarOpen(false)} />
+			<button type="button" className={`pd-sidebar-scrim${narrow && sidebarOpen && mainView !== 'automations' ? ' is-open' : ''}`} aria-label={t('app.closeSidebar')} aria-hidden={!narrow || !sidebarOpen || mainView === 'automations'} inert={!narrow || !sidebarOpen || mainView === 'automations'} tabIndex={-1} onClick={() => setSidebarOpen(false)} />
 			<ActivityBar
 				mainView={mainView}
 				onOpenView={(view: 'automations' | 'plugins' | 'remote') => { openActivityView(view); if (narrow) setSidebarOpen(false); }}
@@ -559,19 +560,19 @@ export function AppShell() {
 				onOpenSettings={() => { if (narrow) setSidebarOpen(false); setSettingsInitialPage('general'); setSettingsOpen(true); }}
 				onOpenUpdates={() => { if (narrow) setSidebarOpen(false); setSettingsInitialPage('updates'); setSettingsOpen(true); }}
 				navigationPending={navigationPending}
-				sidebarOpen={sidebarOpen}
-				onToggleSidebar={() => setSidebarOpen((open) => !open)}
+				sidebarOpen={sidebarOpen && mainView !== 'automations'}
+				onToggleSidebar={() => { if (mainView === 'automations') { setMainView('chat'); setSidebarOpen(true); } else setSidebarOpen((open) => !open); }}
 			/>
 				<Sidebar
 					projectRevealRequest={projectRevealRequest}
-					open={sidebarOpen}
+					open={sidebarOpen && mainView !== 'automations'}
 					narrow={narrow}
 					onNavigate={() => { setMainView('chat'); if (narrow) setSidebarOpen(false); }}
 					onNewSession={startNewSession}
 					sessionsActive={mainView === 'chat'}
 					onOpenTerminal={() => { setMainView('chat'); setWorkbenchOpen(true); setTerminalRequest(value => value + 1); }}
 				/>
-			{!narrow && sidebarOpen && <div className="pd-sidebar-resize" role="separator" aria-label={t('app.resizeSidebar')} aria-orientation="vertical" aria-valuemin={MIN_SIDEBAR_WIDTH} aria-valuemax={MAX_SIDEBAR_WIDTH} aria-valuenow={sidebarWidth} tabIndex={0} onPointerDown={startResize} onPointerMove={moveResize} onPointerUp={stopResize} onPointerCancel={stopResize} onLostPointerCapture={stopResize} onKeyDown={(event) => {
+			{!narrow && sidebarOpen && mainView !== 'automations' && <div className="pd-sidebar-resize" role="separator" aria-label={t('app.resizeSidebar')} aria-orientation="vertical" aria-valuemin={MIN_SIDEBAR_WIDTH} aria-valuemax={MAX_SIDEBAR_WIDTH} aria-valuenow={sidebarWidth} tabIndex={0} onPointerDown={startResize} onPointerMove={moveResize} onPointerUp={stopResize} onPointerCancel={stopResize} onLostPointerCapture={stopResize} onKeyDown={(event) => {
 				if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
 				event.preventDefault();
 				setSidebarWidth((value) => Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, value + (event.key === 'ArrowRight' ? 16 : -16))));

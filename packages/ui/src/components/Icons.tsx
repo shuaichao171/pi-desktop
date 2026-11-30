@@ -30,6 +30,7 @@ export type IconName =
 	| 'lightbulb'
 	| 'clock'
 	| 'automation'
+	| 'calendarCheck'
 	| 'plugins'
 	| 'search'
 	| 'close'
@@ -121,6 +122,7 @@ const paths: Record<IconName, ReactNode> = {
 	user: <><circle cx="12" cy="8" r="4" /><path d="M4 21a8 8 0 0 1 16 0" /></>,
 	smartphone: <><rect x="6" y="2.5" width="12" height="19" rx="2.5" /><path d="M10.5 18.5h3" /></>,
 	automation: <path d="m13 2-10 12h8l-1 8 11-12h-8l1-8Z" />,
+	calendarCheck: <><rect x="3" y="5" width="18" height="16" rx="3" /><path d="M8 3v5M16 3v5m-9 7 3 3 6-7" /></>,
 	plugins: <path d="M9 5V3a2 2 0 0 1 4 0v2h6a1 1 0 0 1 1 1v4h-2a2 2 0 0 0 0 4h2v5a1 1 0 0 1-1 1h-5v-2a2 2 0 0 0-4 0v2H5a1 1 0 0 1-1-1v-5H3a2 2 0 0 1 0-4h1V6a1 1 0 0 1 1-1Z" />,
 	search: <><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4 4" /></>,
 	close: <><path d="M5 5 19 19M19 5 5 19" /></>,

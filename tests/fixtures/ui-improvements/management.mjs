@@ -79,6 +79,7 @@ export default async function managementScenarios(review) {
   await review.assert('window.__managementReview.deletes.every(path=>path===window.__managementReview.firstPath)', 'A failed delete restores its row and the notice retry deletes the same conversation');
 
   await review.click('.pd-activity-automations');
+  await review.click('.pd-automation-task[data-automation-id=review-task]');
   await review.waitFor("Boolean(document.querySelector('.pd-automation-latest'))");
   await review.assert("document.querySelector('.pd-automation-card-heading .pd-automation-status').textContent.includes('已启用') && document.querySelector('.pd-automation-latest').textContent.includes('失败')", 'Enabled schedule and latest failed result are both visible');
   await review.click('.pd-automation-latest');
@@ -86,14 +87,15 @@ export default async function managementScenarios(review) {
   await review.fill('.pd-automation-history-filter select', 'succeeded');
   await review.assert("document.querySelectorAll('.pd-automation-run').length===1 && document.querySelector('.pd-automation-run').dataset.runId==='older-success'", 'History result filter selects the matching run');
   await review.key('Escape');
-  await review.click('.pd-automation-intro > button');
+  await review.click('.pd-automation-new');
   await review.assert("!document.querySelector('.pd-automation-model-options').open && !document.querySelector('.pd-automation-advanced-options').open && document.querySelector('.pd-automation-schedule-summary').textContent.includes(Intl.DateTimeFormat().resolvedOptions().timeZone)", 'Default editor hides model and advanced schedule details and continuously shows its timezone');
   await review.fill('.pd-automation-editor-section:first-child input', '默认模型任务');
   await review.fill('.pd-automation-editor-section:first-child textarea', '整理今天的项目变更');
   await review.click('.pd-automation-dialog button[type="submit"]');
   await review.waitFor("window.__managementReview.saves.length===1 && !document.querySelector('.pd-automation-dialog')");
   await review.assert('window.__managementReview.saves[0].model===null && window.__managementReview.saves[0].thinkingLevel===null', 'Default task saves without requiring model configuration');
-  await review.click('.pd-automation-card:first-child .pd-automation-card-heading button');
+  await review.click('.pd-automation-task[data-automation-id=review-task]');
+  await review.click('.pd-automation-card .pd-automation-card-heading button');
   await review.assert("document.querySelector('.pd-automation-model-options').open && document.querySelector('.pd-automation-model-options summary').textContent.includes('GPT Review')", 'Editing a nondefault model expands and summarizes the saved configuration');
   await review.viewport(680, 720);
   await review.evaluate("document.documentElement.dataset.theme='light';document.documentElement.style.setProperty('--pd-ui-font-size','20px')");
