@@ -69,7 +69,7 @@ export interface RtcDataChannel {
 }
 
 export type WebRtcFrame =
-  | { kind: 'http'; id: number; path: string; method: 'GET' | 'POST'; authorization?: string; body?: string }
+  | { kind: 'http'; id: number; path: string; method: 'GET' | 'POST'; authorization?: string; body?: string; acceptEncoding?: string }
   | { kind: 'response'; id: number; status: number; body: string }
   | { kind: 'open'; path: string }
   | { kind: 'opened' }
@@ -78,28 +78,50 @@ export type WebRtcFrame =
 
 const CHUNK_CHARS = 12 * 1024;
 const BUFFER_HIGH_WATER = 256 * 1024;
+const SEND_IDLE_TIMEOUT_MS = 20_000;
+const SEND_BUFFER_WAIT_MAX_MS = 120_000;
+
+export interface WebRtcFrameCodec {
+  encode?(data: string): string;
+  decode?(data: string): string;
+}
+
+/** Stable diagnostic codes, never payload fragments or native exception text. */
+export function webRtcFailureCode(error: Error): string {
+  switch (error.message) {
+    case 'WebRTC send stalled': return 'send-stalled';
+    case 'WebRTC send buffer wait timed out': return 'send-buffer-timeout';
+    case 'WebRTC session startup timed out': return 'session-startup-timeout';
+    case 'WebRTC data channel failed': return 'data-channel-failed';
+    case 'WebRTC send queue exceeded limit': return 'send-queue-limit';
+    case 'WebRTC receive frame exceeded limit': return 'receive-frame-limit';
+    default: return 'transport-failed';
+  }
+}
 
 /** Ordered, bounded framing for both browser and React Native data channels. */
 export function createWebRtcFrames(
   channel: RtcDataChannel,
   onFrame: (frame: WebRtcFrame) => void,
-  onClose: () => void,
+  onClose: (error?: Error) => void,
   onReceiveProgress?: () => void,
-): { send(frame: WebRtcFrame): void; close(): void } {
+  codec?: WebRtcFrameCodec,
+): { send(frame: WebRtcFrame): void; close(error?: Error): void } {
   const maxFrameChars = REMOTE_MAX_MESSAGE_BYTES * 2 + 1_024;
   let remaining: string[] = [];
   let receivedChars = 0;
   let queuedChars = 0;
   let sending = Promise.resolve();
   let closed = false;
-  const finish = () => {
+  const finish = (error?: Error) => {
     if (closed) return;
     closed = true;
     remaining = [];
-    onClose();
+    onClose(error);
   };
-  const close = () => {
-    finish();
+  const close = (error?: Error) => {
+    if (closed) return;
+    finish(error);
     channel.close();
   };
 
@@ -112,12 +134,12 @@ export function createWebRtcFrames(
       chunk.length > CHUNK_CHARS + 1 ||
       (chunk[0] !== '+' && chunk[0] !== '.')
     ) {
-      close();
+      close(new Error('Invalid WebRTC chunk'));
       return;
     }
     receivedChars += chunk.length - 1;
     if (receivedChars > maxFrameChars) {
-      close();
+      close(new Error('WebRTC receive frame exceeded limit'));
       return;
     }
     remaining.push(chunk.slice(1));
@@ -127,15 +149,17 @@ export function createWebRtcFrames(
     remaining = [];
     receivedChars = 0;
     try {
-      const frame = JSON.parse(message) as WebRtcFrame;
+      const decoded = codec?.decode ? codec.decode(message) : message;
+      if (decoded.length > maxFrameChars) throw new Error('WebRTC receive frame exceeded limit');
+      const frame = JSON.parse(decoded) as WebRtcFrame;
       if (!frame || typeof frame.kind !== 'string') throw new Error('Invalid WebRTC frame');
       onFrame(frame);
-    } catch {
-      close();
+    } catch (error) {
+      close(error instanceof Error && !(error instanceof SyntaxError) ? error : new Error('Invalid WebRTC frame'));
     }
   });
-  channel.addEventListener('close', finish);
-  channel.addEventListener('error', close);
+  channel.addEventListener('close', () => finish());
+  channel.addEventListener('error', () => close(new Error('WebRTC data channel failed')));
 
   return {
     close,
@@ -144,25 +168,43 @@ export function createWebRtcFrames(
       const data = JSON.stringify(frame);
       queuedChars += data.length;
       if (data.length > maxFrameChars || queuedChars > maxFrameChars * 2) {
-        close();
+        close(new Error('WebRTC send queue exceeded limit'));
         return;
       }
       sending = sending.then(async () => {
-        for (let offset = 0; offset < data.length && !closed;) {
+        if (closed) return;
+        // Compression is negotiated independently of framing. Keep queue limits
+        // based on the original payload and preserve ordering across all frames.
+        const wire = codec?.encode ? codec.encode(data) : data;
+        if (wire.length > maxFrameChars) throw new Error('WebRTC encoded frame exceeded limit');
+        for (let offset = 0; offset < wire.length && !closed;) {
           const started = Date.now();
-          while (!closed && channel.bufferedAmount > BUFFER_HIGH_WATER) {
-            if (Date.now() - started > 20_000) throw new Error('WebRTC send stalled');
+          let lastProgressAt = started;
+          let previousBuffered = channel.bufferedAmount;
+          while (!closed) {
+            const buffered = channel.bufferedAmount;
+            if (buffered <= BUFFER_HIGH_WATER) break;
+            const now = Date.now();
+            // A slow relay can keep the buffer above the high-water mark while
+            // still draining. Only a lack of progress is a stalled send.
+            if (buffered < previousBuffered) lastProgressAt = now;
+            previousBuffered = buffered;
+            if (now - lastProgressAt >= SEND_IDLE_TIMEOUT_MS) throw new Error('WebRTC send stalled');
+            // Bound each continuous wait, not the duration of a healthy large frame.
+            if (now - started >= SEND_BUFFER_WAIT_MAX_MS) throw new Error('WebRTC send buffer wait timed out');
             await new Promise<void>((resolve) => setTimeout(resolve, 20));
           }
           if (closed) return;
-          const limit = Math.min(offset + CHUNK_CHARS, data.length);
-          const last = data.charCodeAt(limit - 1);
+          const limit = Math.min(offset + CHUNK_CHARS, wire.length);
+          const last = wire.charCodeAt(limit - 1);
           // Keep a UTF-16 surrogate pair together when sending through native UTF-8 encoders.
-          const end = limit < data.length && last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
-          channel.send((end === data.length ? '.' : '+') + data.slice(offset, end));
+          const end = limit < wire.length && last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
+          channel.send((end === wire.length ? '.' : '+') + wire.slice(offset, end));
           offset = end;
         }
-      }).catch(close).finally(() => { queuedChars -= data.length; });
+      }).catch((error: unknown) => {
+        close(error instanceof Error ? error : new Error('WebRTC send failed'));
+      }).finally(() => { queuedChars -= data.length; });
     },
   };
 }

@@ -1,10 +1,12 @@
 import type { UiRemoteAccessState } from '@pidesktop/shared/remoteAccess';
+import { createWebRtcDownlinkCodec } from '@pidesktop/shared/remoteWebRtcCompression';
 import {
   createWebRtcFrames,
   gatherWebRtcCandidates,
   sameWebRtcProof,
   WEBRTC_CHANNEL_LABEL,
   webRtcSignalProofInput,
+  webRtcFailureCode,
   type RtcDataChannel,
   type WebRtcHostConfig,
 } from '@pidesktop/shared/remoteWebRtc';
@@ -25,11 +27,12 @@ const ALLOWED_HTTP_ROUTES = new Set([
 const MAX_HTTP_BODY_CHARS = 1024 * 1024;
 const MAX_PEERS = 12;
 
-function bridgeChannel(channel: RTCDataChannel, port: number, onClose: () => void): void {
+export function bridgeChannel(channel: RTCDataChannel, port: number, onClose: () => void): void {
   let socket: WebSocket | undefined;
   let inFlight = 0;
+  const codec = createWebRtcDownlinkCodec();
   const abort = new AbortController();
-  const awaitingSession = setTimeout(() => frames.close(), 25_000);
+  const awaitingSession = setTimeout(() => frames.close(new Error('WebRTC session startup timed out')), 25_000);
   const frames = createWebRtcFrames(channel as unknown as RtcDataChannel, (frame) => {
     switch (frame.kind) {
       case 'http': {
@@ -43,6 +46,7 @@ function bridgeChannel(channel: RTCDataChannel, port: number, onClose: () => voi
           frames.close();
           return;
         }
+        codec.accept(frame.acceptEncoding);
         inFlight += 1;
         const headers = { ...(frame.authorization && { authorization: frame.authorization }), 'content-type': 'application/json' };
         void fetch(`http://127.0.0.1:${port}${frame.path}`, {
@@ -84,12 +88,13 @@ function bridgeChannel(channel: RTCDataChannel, port: number, onClose: () => voi
       default:
         frames.close();
     }
-  }, () => {
+  }, (error) => {
+    if (error) console.warn(`PiWebRtcFailure:${webRtcFailureCode(error)}`);
     clearTimeout(awaitingSession);
     abort.abort();
     socket?.close();
     onClose();
-  });
+  }, undefined, codec);
 }
 
 async function start(config: WebRtcHostConfig): Promise<void> {

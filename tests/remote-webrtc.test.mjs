@@ -146,6 +146,7 @@ test('WebRTC hello progress cannot extend the total transfer deadline', async (t
   t.mock.timers.tick(1);
   await new Promise(setImmediate);
   assert.equal(client.getState().phase, 'reconnecting');
+  assert.match(client.getState().error, /initial transfer exceeded 120 seconds/);
 });
 
 test('ordinary WebSocket keeps the original hello timeout', async (t) => {
@@ -155,4 +156,21 @@ test('ordinary WebSocket keeps the original hello timeout', async (t) => {
   t.mock.timers.tick(2_000);
   await new Promise(setImmediate);
   assert.equal(client.getState().phase, 'reconnecting');
+});
+
+test('WebRTC closure retains the transport reason before and after hello', async (t) => {
+  const { client, socket } = await connectWaitingForHello(t);
+  socket.onclose({ code: 4000, reason: 'WebRTC send stalled' });
+  await new Promise(setImmediate);
+  assert.equal(client.getState().error, 'WebRTC send stalled');
+});
+
+test('connected WebRTC closure retains the transport reason', async (t) => {
+  const { client, socket, descriptor } = await connectWaitingForHello(t);
+  socket.onmessage({ data: JSON.stringify({
+    type: 'hello', environmentId: 'env', descriptor, snapshot: { sequence: 0 }, scopes: [],
+  }) });
+  assert.equal(client.getState().phase, 'connected');
+  socket.onclose({ code: 4000, reason: 'WebRTC data channel failed' });
+  assert.equal(client.getState().error, 'WebRTC data channel failed');
 });

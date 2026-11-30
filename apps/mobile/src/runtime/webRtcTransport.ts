@@ -18,6 +18,7 @@ import {
   type WebRtcFrame,
 } from '@pidesktop/shared/remoteWebRtc';
 import { createWebRtcClientProof, verifyWebRtcHostSignature } from './webRtcIdentity';
+import { decodeWebRtcFrame, WEBRTC_FRAME_ENCODING } from '@pidesktop/shared/remoteWebRtcCompression';
 
 export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined): RemoteClientTransport {
   let signaling: WebSocket | undefined;
@@ -48,7 +49,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
     peer?.close();
     for (const finish of pending.values()) finish(error);
     pending.clear();
-    closeSocket();
+    closeSocket(4000, error.message);
   }
 
   function onFrame(frame: WebRtcFrame): void {
@@ -93,8 +94,8 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
         type: 'join', room, joinToken: createWebRtcClientProof(key, WEBRTC_JOIN_TOKEN_CONTEXT),
       }));
       relay.onerror = () => dispose(new Error('WebRTC signaling connection failed'));
-      relay.onclose = () => {
-        if (!answerReceived) dispose(new Error('WebRTC signaling was disconnected'));
+      relay.onclose = (event) => {
+        if (!answerReceived) dispose(new Error(`WebRTC signaling was disconnected (${event.code})`));
       };
       relay.onmessage = (event) => {
         void (async () => {
@@ -108,12 +109,14 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
             };
             peer = pc;
             pc.addEventListener('connectionstatechange', () => {
-              if (pc.connectionState === 'failed' || pc.connectionState === 'closed') dispose();
+              if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+                dispose(new Error(`WebRTC peer connection ${pc.connectionState}`));
+              }
             });
             const dataChannel = pc.createDataChannel(WEBRTC_CHANNEL_LABEL) as unknown as RtcDataChannel;
             frames = createWebRtcFrames(dataChannel, onFrame, dispose, () => {
               if (socketState === 1) lastReceiveProgressAt = Date.now();
-            });
+            }, { decode: decodeWebRtcFrame });
             dataChannel.addEventListener('open', () => {
               clearTimeout(timer);
               connectionFailure = undefined;
@@ -173,6 +176,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
         init?.signal?.addEventListener('abort', abort, { once: true });
         channel.send({
           kind: 'http',
+          acceptEncoding: WEBRTC_FRAME_ENCODING,
           id,
           path: new URL(input).pathname,
           method: init?.method === 'POST' ? 'POST' : 'GET',

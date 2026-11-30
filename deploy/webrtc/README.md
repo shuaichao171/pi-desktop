@@ -45,6 +45,12 @@ docker compose logs --tail=50 signaling coturn
 
 停止本服务可执行 `docker compose down`。桌面清空 WebRTC 信令地址并应用可关闭该线路。
 
+## 弱网传输
+
+新版手机会在第一条 DataChannel HTTP 请求中声明支持 `deflate-base64-v1`。桌面收到声明后，对超过 8 KiB 且压缩后至少节省 10% 的下行帧使用无损压缩，覆盖连接首包、会话切换和 RPC 返回；消息、工具输出和附件内容保持完整。小帧和不适合压缩的数据继续使用原格式。两端更新后自动启用，任一端为旧版时维持原格式，无需更改信令或 TURN 配置。
+
+发送缓冲持续下降时允许慢速传输，20 秒无进展才判定停滞；单次等待缓冲下降最多 120 秒。手机的首包接收仍有 10 秒无数据和 120 秒总时限。桌面诊断日志中的 `webrtc.transport` 会记录 `send-stalled`、`send-buffer-timeout`、`session-startup-timeout` 等原因码，不记录消息正文、地址或凭据。图片占比较高的会话仍可能传输较慢，后续可通过按需加载附件和历史分页继续降低首包体积。
+
 ## 公开版默认服务
 
 将 GitHub 仓库的 `PI_DESKTOP_DEFAULT_WEBRTC_URL` 变量设为完整的 `wss://` 信令地址。桌面发布包会内置这个地址，用户启用手机远控后自动连接并优先使用 WebRTC。手机配对仍需使用二维码和支持公开信令协议的同版 App。

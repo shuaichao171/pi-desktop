@@ -149,6 +149,10 @@ importers:
         version: 3.3.7
 
   packages/shared:
+    dependencies:
+      fflate:
+        specifier: 0.8.3
+        version: 0.8.3
     devDependencies:
       typescript:
         specifier: ~5.9.3

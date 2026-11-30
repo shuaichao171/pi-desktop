@@ -8,6 +8,9 @@
     ".": "./src/index.ts",
     "./*": "./src/*.ts"
   },
+  "dependencies": {
+    "fflate": "0.8.3"
+  },
   "scripts": {
     "typecheck": "tsc -p .",
     "clean": "rimraf dist"

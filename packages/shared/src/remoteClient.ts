@@ -604,7 +604,9 @@ export class RemoteConnectionClient {
           }
         }
         settled = true;
-        reject(new Error('WebSocket handshake timed out'));
+        const transferLimit = route.kind === 'webrtc' && Date.now() - helloStartedAt >= WEBRTC_HELLO_MAX_TRANSFER_MS;
+        reject(new Error(transferLimit ? 'WebSocket handshake timed out: initial transfer exceeded 120 seconds'
+          : 'WebSocket handshake timed out: no initial data progress for 10 seconds'));
       };
       let openTimeout = setTimeout(checkHelloTimeout, WS_HELLO_IDLE_TIMEOUT_MS);
 
@@ -663,12 +665,12 @@ export class RemoteConnectionClient {
           if (code === 4401) {
             reject(new RemoteAuthRevokedError('Session revoked by desktop'));
           } else {
-            reject(new Error(`WebSocket closed before hello (${code})`));
+            reject(new Error(closeEvent?.reason || `WebSocket closed before hello (${code})`));
           }
           return;
         }
         if (generation !== this.connectGeneration) return;
-        this.handleLiveSocketClose(code);
+        this.handleLiveSocketClose(code, closeEvent?.reason);
       };
     });
   }
@@ -771,7 +773,7 @@ export class RemoteConnectionClient {
     }
   }
 
-  private handleLiveSocketClose(code: number): void {
+  private handleLiveSocketClose(code: number, reason?: string): void {
     this.clearTimers();
     this.teardownSocket();
     this.rejectAllPending(new Error(`Connection closed (${code})`));
@@ -786,7 +788,7 @@ export class RemoteConnectionClient {
       });
       return;
     }
-    this.scheduleReconnect(`Connection closed (${code})`);
+    this.scheduleReconnect(reason || `Connection closed (${code})`);
   }
 
   private scheduleReconnect(reason: string): void {
