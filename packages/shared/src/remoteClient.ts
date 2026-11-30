@@ -86,6 +86,8 @@ export interface RemoteConnectionState {
 export interface WebSocketLike {
   readonly readyState: number;
   readonly webRtcPath?: 'direct' | 'relay';
+  /** Time of the latest validated data channel chunk, even before a complete message arrives. */
+  readonly lastReceiveProgressAt?: number;
   onopen: ((event: unknown) => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
   onerror: ((event: unknown) => void) | null;
@@ -144,6 +146,9 @@ const ROUTE_PRIORITY: Record<RemoteEndpointKind, number> = {
   custom: 3,
   cloudflare: 4,
 };
+
+const WS_HELLO_IDLE_TIMEOUT_MS = 10_000;
+const WEBRTC_HELLO_MAX_TRANSFER_MS = 120_000;
 
 export function classifyEndpointKind(httpBaseUrl: string): RemoteEndpointKind {
   try {
@@ -583,11 +588,25 @@ export class RemoteConnectionClient {
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       const preHelloEvents: RemoteWsPushEvent[] = [];
-      const openTimeout = setTimeout(() => {
+      const helloStartedAt = Date.now();
+      const checkHelloTimeout = () => {
         if (settled) return;
+        const lastProgress = socket.lastReceiveProgressAt;
+        if (route.kind === 'webrtc' && generation === this.connectGeneration && lastProgress !== undefined) {
+          const deadline = Math.min(
+            lastProgress + WS_HELLO_IDLE_TIMEOUT_MS,
+            helloStartedAt + WEBRTC_HELLO_MAX_TRANSFER_MS,
+          );
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            openTimeout = setTimeout(checkHelloTimeout, remaining);
+            return;
+          }
+        }
         settled = true;
         reject(new Error('WebSocket handshake timed out'));
-      }, 10_000);
+      };
+      let openTimeout = setTimeout(checkHelloTimeout, WS_HELLO_IDLE_TIMEOUT_MS);
 
       socket.onmessage = (event) => {
         if (generation !== this.connectGeneration) return;
