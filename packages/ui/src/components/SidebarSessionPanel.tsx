@@ -1392,7 +1392,13 @@ export function SidebarSessionPanel({ visible, projectRevealRequest = 0, alterna
 			<button type="button" data-action="delete-selected-archived" disabled={!selectedArchiveSessions.length || !bridge || navigating || workspaceNavigationPending} onClick={() => { setPopup(null); setBulkTrashTarget(selectedArchiveSessions.map(session => ({ path: session.path, title: titleOf(session) }))); }}>{t('sidebar.deleteSelected')}</button>
 		</div>}
 		{archived ? <div className="pd-project-list pd-organized-list" ref={scrollRef} tabIndex={-1} aria-label={t('sidebar.sessions')} style={scrollMaskStyle}>
-			{dates.map(date => section(`archive:${date.id}`, t(`sidebar.${date.id}`), date.sessions.slice(0, limitOf(`archive:${date.id}`)).map(session => renderSession(session, null)), { icon: 'clock' }))}
+			{dates.map(date => {
+				const key = `archive:${date.id}`;
+				return section(key, t(`sidebar.${date.id}`), <>
+					{date.sessions.slice(0, limitOf(key)).map(session => renderSession(session, null))}
+					{moreButton(key, date.sessions.length)}
+				</>, { icon: 'clock' });
+			})}
 			{!dates.length && <div className="pd-session-empty">{t(loadingSessions ? 'sidebar.loading' : 'sidebar.noArchived')}</div>}
 		</div> : <div className="pd-sidebar-regions" ref={scrollRef}>
 			{bridge?.loadSession && <LoadedSessionsRegion titleFor={loadedTitle} projectNameFor={loadedProjectName} indicatorFor={loadedIndicator} onNavigate={onNavigate} onMenu={(row, anchor, point) => setPopup({ kind: 'loaded-session', workspace: row.cwd, path: row.path, anchor, point })} />}
