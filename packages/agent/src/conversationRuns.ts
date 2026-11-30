@@ -18,21 +18,48 @@ function storedRun(entry: SessionEntry): UiConversationRun | undefined {
   return { id: run.id, startedAt: run.startedAt, finishedAt: run.finishedAt, status: run.status };
 }
 
+/** Old Codex ACP adapters recorded background child notifications as generic
+ * tool calls. Only a complete run containing exclusively those empty receipts
+ * is synthetic; keep errors, actual output, prompts and interrupted branches. */
+function onlyCodexCompletionReceipts(entries: SessionEntry[], start: number, end: number): boolean {
+  if (start >= end || (end - start) % 2 !== 0) return false;
+  // ACP could persist a user input immediately before its run-start record.
+  const preceding = entries[start - 2];
+  if (preceding?.type === 'message' && preceding.message.role === 'user') return false;
+  for (let i = start; i < end; i += 2) {
+    const call = entries[i]!, result = entries[i + 1]!;
+    if (call.type !== 'message' || result.type !== 'message') return false;
+    const request = call.message, receipt = result.message;
+    if (request.role !== 'assistant' || request.provider !== 'acp:codex' || request.api !== 'acp'
+      || request.stopReason !== 'toolUse' || request.content.length !== 1) return false;
+    const part = request.content[0]!;
+    if (part.type !== 'toolCall' || part.name !== 'tool' || !part.id.startsWith('subagent-completed-')
+      || typeof part.arguments?.prompt !== 'string' || !part.arguments.prompt.startsWith('Complete subagent ')) return false;
+    if (receipt.role !== 'toolResult' || receipt.toolName !== 'tool' || receipt.toolCallId !== part.id || receipt.isError
+      || receipt.details != null || !receipt.content.every(block => block.type === 'text' && !block.text.trim())) return false;
+  }
+  return true;
+}
+
 /** Only records on the selected branch establish membership and completion. */
-export function readConversationRuns(entries: SessionEntry[], live?: UiConversationRun | null): { runs: UiConversationRun[]; entryRuns: Map<string, string> } {
-  const runs = new Map<string, UiConversationRun>(), entryRuns = new Map<string, string>(); let current: string | undefined;
-  for (const entry of entries) {
+export function readConversationRuns(entries: SessionEntry[], live?: UiConversationRun | null) {
+  const runs = new Map<string, UiConversationRun>(), entryRuns = new Map<string, string>(), receiptRuns = new Set<string>();
+  let current: string | undefined, start = 0;
+  for (const [index, entry] of entries.entries()) {
     const run = storedRun(entry);
     if (run) {
       const previous = runs.get(run.id);
       if (previous && previous.startedAt !== run.startedAt) continue;
       runs.set(run.id, run);
-      if (run.status === 'running') current = run.id;
-      else if (current === run.id) current = undefined;
+      if (run.status === 'running') { current = run.id; start = index + 1; }
+      else if (current === run.id) {
+        if (run.status === 'completed' && onlyCodexCompletionReceipts(entries, start, index)) receiptRuns.add(run.id);
+        current = undefined;
+      }
     } else if (current) entryRuns.set(entry.id, current);
   }
   if (live) runs.set(live.id, { ...live });
-  return { runs: [...runs.values()].map(run => run.status === 'running' && run.id !== live?.id ? { ...run, status: 'interrupted', finishedAt: null } : run), entryRuns };
+  return { runs: [...runs.values()].filter(run => !receiptRuns.has(run.id)).map(run => run.status === 'running' && run.id !== live?.id ? { ...run, status: 'interrupted' as const, finishedAt: null } : run), entryRuns, receiptRuns };
 }
 
 /** The run whose record is nearest the branch end; its id while still running.

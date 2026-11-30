@@ -181,8 +181,10 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		changeText(suggestion);
 		requestAnimationFrame(() => { const node = textareaRef.current; if (node) { node.focus({ preventScroll: true }); node.setSelectionRange(suggestion.length, suggestion.length); } });
 	};
-	const showStop = busy && !hasContent;
-	const primaryActionLabel = t(showStop ? stopping ? 'composer.stopping' : 'composer.stopTitle' : 'composer.send');
+	const childWork = agent?.hasCancellableSubagents === true;
+	const showStop = (busy || childWork) && !hasContent;
+	const stopLabel = childWork ? 'composer.stopTaskTree' : 'composer.stopTitle';
+	const primaryActionLabel = t(showStop ? stopping ? 'composer.stopping' : stopLabel : 'composer.send');
 	const canSubmit = hasContent && !sending && attachmentJobs.length === 0 && !restoringDraft && !unavailable && status !== 'error' && !missingAttachments.length;
 	const slashCatalogKey = JSON.stringify([cwd, sessionId]);
 	const slashOpen = slashTrigger !== null;
@@ -682,7 +684,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 
 	async function stopCurrentTask() {
 		const current = useChatStore.getState();
-		if (!bridge || current.status !== 'busy' || !current.sessionPreparation && (current.navigationPending || current.sessionLoading) || stopRequestsRef.current.get(stopScopeKey)?.bridge === bridge) return;
+		if (!bridge || (current.status !== 'busy' && !current.agent?.hasCancellableSubagents) || !current.sessionPreparation && (current.navigationPending || current.sessionLoading) || stopRequestsRef.current.get(stopScopeKey)?.bridge === bridge) return;
 		const request = { bridge };
 		stopRequestsRef.current.set(stopScopeKey, request);
 		setStopRequests(new Map(stopRequestsRef.current));

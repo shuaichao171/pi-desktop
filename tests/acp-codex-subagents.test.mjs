@@ -1,0 +1,150 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
+import { AcpConversation } from '../packages/agent/src/acp/conversation.ts';
+import { CodexSubagents } from '../packages/agent/src/acp/codexSubagents.ts';
+
+const agentFile = fileURLToPath(new URL('./fixtures/acp/codex-children.mjs', import.meta.url));
+async function until(check) {
+	const end = Date.now() + 5000;
+	while (Date.now() < end) {
+		if (await check()) return;
+		await wait(20);
+	}
+	assert.fail('timed out waiting for ACP');
+}
+
+test('manual stop interrupts live Codex descendants and a late spawn, scoped to the owning conversation', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'pi-codex-stop-'));
+	const opened = [];
+	t.after(async () => {
+		await Promise.all(opened.map(s => s.dispose()));
+		await rm(dir, { recursive: true, force: true, maxRetries: 10 });
+	});
+	function create(name) {
+		const path = join(dir, name);
+		const logs = () => readFile(path, 'utf8').catch(() => '');
+		const notices = [], permissions = [], messages = [], detached = [], childActivity = [];
+		const session = new AcpConversation({ id: 'codex', displayName: 'Codex', command: process.execPath, args: [agentFile, path], enabled: true, builtin: true }, dir, null, {
+			emit() {}, persist: m => messages.push(m), onConfigOptions() {}, onModels() {}, onPlan() {}, onCommands() {}, onNativeSession() {}, onExit() {}, historyContext: () => null,
+			requestElicitation: async () => ({ action: 'cancel' }),
+			requestPermission: async req => { permissions.push(req.sessionId); return { outcome: 'selected', optionId: 'yes' }; },
+			onUnpromptedStart: () => detached.push('start'), onUnpromptedEnd: () => detached.push('end'), onSubagentNotice: s => notices.push(s),
+			onSubagentWorkChange: active => childActivity.push(active),
+		});
+		opened.push(session);
+		return { session, logs, notices, permissions, messages, detached, childActivity };
+	}
+	const first = create('first'), second = create('second');
+	const run = first.session.prompt({ text: 'delegate' });
+	const other = second.session.prompt({ text: 'delegate and finish' });
+	assert.equal((await other).stopReason, 'end_turn');
+	await until(async () => (await first.logs()).includes('permission 502 cancelled') && (await second.logs()).includes('tick grandchild'));
+	assert.deepEqual(first.permissions, ['grandchild']);
+	assert.deepEqual(first.notices, ['子代理 editor：\nVerified output.']);
+	first.session.cancel();
+	assert.equal((await run).stopReason, 'cancelled');
+	await until(async () => (await first.logs()).includes('stopped late-child'));
+	const after = await first.logs();
+	assert.match(after, /native true/);
+	assert.match(after, /stopped child/);
+	assert.match(after, /stopped grandchild/);
+	assert.match(after, /cancel late-child/);
+	await wait(100);
+	assert.equal(await first.logs(), after, 'all three child timers really stopped');
+	assert.doesNotMatch(await second.logs(), /stopped |cancel root/);
+	assert.equal(second.session.busy, false, 'the other root has finished');
+	assert.equal(second.session.hasCancellableSubagents, true, 'its children can still be stopped');
+	assert.deepEqual(second.childActivity, [true]);
+	assert.deepEqual(first.detached, []);
+	assert.ok(!first.messages.some(m => JSON.stringify(m).includes('Verified output')));
+	assert.equal((await first.session.prompt({ text: 'again' })).stopReason, 'end_turn');
+	second.session.cancel();
+	await until(async () => (await second.logs()).includes('stopped late-child'));
+	assert.equal(second.session.hasCancellableSubagents, false);
+	assert.equal(second.childActivity.at(-1), false);
+});
+
+test('retained associations survive replay without replaying results or cancelling a later assignment', () => {
+	const tree = new CodexSubagents(), cancels = [], notes = [];
+	const consume = (sessionId, update, replay = false) => tree.consume('root', { sessionId, update }, replay, id => cancels.push(id), s => notes.push(s));
+	consume('root', { sessionUpdate: 'subagent_update', sessionId: 'a', title: 'First' }, true);
+	consume('a', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'stale' } }, true);
+	assert.equal(consume('foreign', { sessionUpdate: 'subagent_update', sessionId: 'x' }), false);
+	assert.equal(tree.owns('x'), false);
+	tree.stop();
+	tree.startPrompt();
+	consume('root', { sessionUpdate: 'subagent_update', sessionId: 'a', capabilities: { cancel: {} } });
+	assert.deepEqual(cancels, []);
+	consume('a', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fresh' } });
+	consume('root', { sessionUpdate: 'subagent_update', sessionId: 'a', state: { state: 'idle', stopReason: 'end_turn' } });
+	assert.deepEqual(notes, ['子代理 First：\nfresh']);
+});
+
+test('a fresh prompt preserves a pending interruption until that child settles; its next assignment can run', () => {
+	const tree = new CodexSubagents(), cancels = [];
+	const consume = (id, update) => tree.consume('root', { sessionId: id, update }, false, id => cancels.push(id), () => {});
+	const update = attrs => consume('root', { sessionUpdate: 'subagent_update', sessionId: 'child', ...attrs });
+	update({ title: 'starting child', capabilities: {} });
+	tree.stop();
+	tree.startPrompt();
+	assert.equal(tree.requestSignal('child').aborted, true);
+	update({ state: { state: 'running' } });
+	update({ capabilities: { cancel: {} } });
+	update({ capabilities: { cancel: {} } });
+	assert.deepEqual(cancels, ['child']);
+	update({ state: { state: 'idle', stopReason: 'cancelled' } });
+	assert.equal(tree.requestSignal('child').aborted, false);
+	consume('root', { sessionUpdate: 'session_message', senderSessionId: 'root', recipientSessionId: 'child', content: [{ type: 'text', text: 'New assignment' }] });
+	update({ capabilities: { cancel: {} } });
+	assert.deepEqual(cancels, ['child']);
+	assert.equal(tree.hasWork, true);
+});
+
+test('AgentService stops detached descendants from an idle composer and restores the child result without a new turn', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'pi-codex-stop-service-'));
+	const log = join(dir, 'child-work.log');
+	const vars = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map(k => [k, process.env[k]]));
+	process.env.PI_CODING_AGENT_DIR = join(dir, 'agent');
+	process.env.PI_OFFLINE = '1';
+	let service;
+	t.after(async () => {
+		await service?.dispose();
+		for (const [k, v] of vars) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+		await rm(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 50 });
+	});
+	const { AgentService } = await import('../packages/agent/src/index.ts');
+	service = new AgentService(undefined, async () => true);
+	await service.saveAgent({ id: 'codex', displayName: 'Codex', command: process.execPath, args: [agentFile, log], enabled: true });
+	await service.init({ cwd: dir, fresh: true });
+	await service.setSessionAgent('codex');
+	await service.prompt('delegate and finish');
+	await until(() => {
+		const s = service.getSnapshot();
+		return s.status === 'idle' && s.agent?.hasCancellableSubagents && s.runs.at(-1)?.status === 'completed';
+	});
+	const before = service.getSnapshot();
+	const report = m => m.systemKind === 'subagent-notify' && m.text.includes('Verified output.');
+	const onlyRoot = before.runs.map(r => [r.id, r.status]);
+	assert.equal(before.messages.filter(report).length, 1);
+	await service.abort();
+	await until(async () => (await readFile(log, 'utf8')).includes('stopped late-child'));
+	await until(() => !service.getSnapshot().agent?.hasCancellableSubagents);
+	const originalRuns = () => service.getSnapshot().runs.map(r => [r.id, r.status]);
+	assert.deepEqual(originalRuns(), onlyRoot);
+	const after = await readFile(log, 'utf8');
+	assert.match(after, /stopped child/);
+	assert.match(after, /stopped grandchild/);
+	await wait(100);
+	assert.equal(await readFile(log, 'utf8'), after);
+	assert.equal(service.hasRunningSessions(), false);
+	await service.dispose();
+	service = new AgentService(undefined, async () => true);
+	await service.init({ cwd: dir, sessionPath: before.sessionPath });
+	assert.deepEqual(originalRuns(), onlyRoot);
+	assert.equal(service.getSnapshot().messages.filter(report).length, 1);
+});

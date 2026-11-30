@@ -651,7 +651,7 @@ class SingleAgentService {
 
 	get canEvict(): boolean {
 		return this.activePromptCalls === 0 && this.activeConfigurationCalls === 0 && !this.lifecycleOperation &&
-			this.state.queuedCount === 0 && (this.runtime?.session.isIdle ?? true) && !this.acp?.busy;
+			this.state.queuedCount === 0 && (this.runtime?.session.isIdle ?? true) && !this.acp?.busy && !this.acp?.hasCancellableSubagents;
 	}
 
 	/** Lightweight status projection; never copies transcript or attachment data. */
@@ -668,6 +668,7 @@ class SingleAgentService {
 	 * async fleet (current snapshot, or remembered before a switch away) or an
 	 * in-flight subagent tool call on the loaded branch. */
 	private subagentsRunning(): boolean {
+		if (this.acp?.hasCancellableSubagents) return true;
 		if (this.state.sessionPath && (subagentFleetHasRunning(this.subagentFleet)
 			|| this.subagentLiveSessions.get(sessionPathKey(this.state.sessionPath)) === true)) return true;
 		return this.state.activities.some((activity) => activity.status === 'running' && activity.subagent);
@@ -1780,7 +1781,9 @@ class SingleAgentService {
 	/** Abort the active run. */
 	async abort(): Promise<void> {
 		if (this.agentBinding) {
-			if (this.acp?.busy) { this.conversationRuns?.requestCancel(); this.acp.cancel(); }
+			const conversation = this.acp;
+			if (conversation?.busy) this.conversationRuns?.requestCancel();
+			conversation?.cancel();
 			return;
 		}
 		this.conversationRuns?.requestCancel();
@@ -1893,6 +1896,7 @@ class SingleAgentService {
 			displayName: this.agentName(),
 			accentColor: binding.config?.accentColor ?? null,
 			capabilities: (this.acp?.supportsSteering ?? binding.config?.steer) ? { ...ACP_AGENT_CAPABILITIES, steer: true } : ACP_AGENT_CAPABILITIES,
+			...(this.acp?.hasCancellableSubagents ? { hasCancellableSubagents: true } : {}),
 			...(this.acpModels.length ? { models: this.acpModels.map((model) => ({ ...model })) } : {}),
 			currentModelId: this.acpModelId,
 			// The desktop's approval setting leads the menu, available before the agent has started.
@@ -2144,6 +2148,12 @@ class SingleAgentService {
 		const conversation: AcpConversation = new AcpConversation(config, this.cwd, binding.nativeSessionId, {
 			emit: (event) => { if (owned()) this.onAgentEvent(session, event); },
 			persist: (message) => { if (owned()) manager.appendMessage(message as Parameters<SessionManager['appendMessage']>[0]); },
+			onSubagentWorkChange: () => { if (owned()) this.fire({ type: 'model', ...this.selection(session) }); },
+			onSubagentNotice: (text) => {
+				if (!owned() || !text.trim()) return;
+				const id = manager.appendCustomMessageEntry('subagent-notify', text, false);
+				this.fire({ type: 'system-message', id, order: this.timelineOrder++, text, systemKind: 'subagent-notify', runId: this.conversationRuns?.active?.id });
+			},
 			requestPermission: (params, signal) => this.requestAgentPermission(config, params, signal),
 			requestElicitation: (params, signal) => this.requestAgentElicitation(config, params, signal),
 			onPlan: (entries) => { if (owned()) this.acpPlan = entries.length ? config.displayName + ' 的计划：\n' + planText(entries) : null; },
@@ -4949,7 +4959,7 @@ export class AgentService {
 			// Fleet snapshots and subagent tool calls flip the sidebar's subagent ring:
 			// republish the runtime summary the moment either changes.
 			const subagentTool = event.type === 'tool' && event.activity.subagent;
-			if (event.type === 'subagent-fleet' || subagentTool
+			if (event.type === 'subagent-fleet' || subagentTool || (event.type === 'model' && event.agent?.id === 'codex')
 				|| event.type === 'status' || event.type === 'ready' || event.type === 'error' || event.type === 'assistant-end') this.publishRuntime(service);
 		});
 		this.contexts.set(key, service);
@@ -5417,12 +5427,13 @@ function assistantThinking(message: MessageLike, thinkingStatus: UiThinkingStatu
 }
 
 function historyTimeline(entries: SessionEntry[], liveRun?: UiConversationRun | null): { messages: UiMessage[]; activities: UiToolActivity[]; nextOrder: number; runs: UiConversationRun[] } {
-	const { runs, entryRuns } = readConversationRuns(entries, liveRun);
+	const { runs, entryRuns, receiptRuns } = readConversationRuns(entries, liveRun);
 	const messages: UiMessage[] = [];
 	const activities = new Map<string, UiToolActivity>();
 	let nextOrder = 0;
 	for (const entry of entries) {
 		const runId = entryRuns.get(entry.id);
+		if (runId && receiptRuns.has(runId)) continue;
 		// Project compaction/branch summaries and visible extension notices into system rows (3.6).
 		// pi-goal-x audit streams arrive as display:true custom messages; give them their own
 		// system-row flavor so the timeline labels them as goal audits.

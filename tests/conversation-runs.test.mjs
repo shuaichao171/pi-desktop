@@ -113,6 +113,39 @@ test('panel control commands (subagent inspect, goal pause) open no conversation
   await assert.rejects(f.service.executeSlashCommand({ cwd, sessionId, name: 'inspect-rpc', control: 'yes' }), /指令参数无效/);
 });
 
+test('history and session timing omit old Codex runs containing only empty child-completion receipts', async t => {
+  const f = await fixture(t), manager = f.session.sessionManager;
+  let clock = 1000;
+  const mark = (id, status) => manager.appendCustomEntry('pi-desktop:conversation-run-v1', {
+    version: 1, run: { id, status, startedAt: clock, finishedAt: status === 'running' ? null : clock + 120_000 },
+  });
+  const run = (id, body, status = 'completed') => {
+    mark(id, 'running'); body(); mark(id, status); clock += 150_000;
+  };
+  const receipt = (child, text = '', isError = false) => {
+    const id = 'subagent-completed-' + child;
+    manager.appendMessage({ ...assistant([{ type: 'toolCall', id, name: 'tool', arguments: { prompt: 'Complete subagent ' + child } }], 'toolUse'), api: 'acp', provider: 'acp:codex' });
+    manager.appendMessage({ role: 'toolResult', toolCallId: id, toolName: 'tool', content: [{ type: 'text', text }], isError, timestamp: Date.now() });
+  };
+  run('parent', () => manager.appendMessage({ role: 'user', content: 'start children', timestamp: Date.now() }), 'cancelled');
+  for (const id of ['script', 'voice', 'mix']) run(id, () => receipt(id));
+  run('batched', () => { receipt('first'); receipt('second'); });
+  run('mixed', () => { receipt('with-reply'); manager.appendMessage(assistant([{ type: 'text', text: 'Real follow-up' }])); });
+  run('output', () => receipt('useful', 'Master is ready'));
+  run('failure', () => receipt('errored', '', true));
+  run('cancelled', () => receipt('cancelled-child'), 'cancelled');
+  const path = manager.getSessionFile(), before = await readFile(path, 'utf8');
+  await f.service.dispose(); f.service = new f.AgentService(); await f.service.init({ cwd: f.cwd, sessionPath: path });
+  const page = f.service.getHistoryPage(0, 100), snapshot = f.service.getSnapshot();
+  const ids = ['parent', 'mixed', 'output', 'failure', 'cancelled'];
+  assert.deepEqual(page.runs.map(run => run.id), ids);
+  assert.deepEqual(snapshot.runs, page.runs);
+  assert.deepEqual(page.activities.map(activity => activity.id), ['with-reply', 'useful', 'errored', 'cancelled-child'].map(id => 'subagent-completed-' + id));
+  assert.deepEqual(snapshot.activities, page.activities);
+  assert.equal(f.service.getSessionStats().timing.durationMs, ids.length * 120_000);
+  assert.equal(await readFile(path, 'utf8'), before, 'replaying the old history never rewrites its file');
+});
+
 test('persisted start without end is interrupted with unknown duration and legacy history gains no fabricated timer', async t => {
   const f = await fixture(t), manager = f.session.sessionManager, errors = [];
   const tracker = new ConversationRunTracker(manager, () => {}, error => errors.push(error));

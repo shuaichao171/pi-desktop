@@ -189,6 +189,19 @@ async function prompt(id, params) {
 		update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } });
 		const stopReason = await new Promise((resolve) => { cancelled = resolve; });
 		send({ id, result: { stopReason } });
+		if (text === 'slow child receipts') setTimeout(() => {
+			for (const name of ['latewords', 'qvoice', 'mixcheck']) {
+				const toolCallId = 'subagent-completed-' + name;
+				const rawInput = { agentThreadId: name, agentPath: '/root/' + name, activityKind: 'completed' };
+				const start = { sessionUpdate: 'tool_call', toolCallId, title: 'Complete subagent ' + name, kind: 'other', rawInput };
+				if (name === 'qvoice') {
+					update(sessionId, { ...start, status: 'in_progress' });
+					update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', rawInput });
+				} else update(sessionId, { ...start, status: 'completed' });
+			}
+			// Protocol barrier after all three receipts, independent of machine speed.
+			update(sessionId, { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'receipts-arrived' }] });
+		}, 3050);
 		return;
 	}
 	update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Considering ' } });

@@ -270,6 +270,46 @@ export default async function composerControlsScenarios(review) {
   await submitAndAssert('重载后 Enter 仍然引导', {}, 'steer');
   await review.assert(`${c}.calls.filter(call => call.name === 'abort').length === 0`, 'Keyboard follow-up delivery never invokes stop');
   await review.record('composer-controls-after-reload', `({calls: ${c}.calls, preference: localStorage.getItem('pi-desktop:busy-input-behavior')})`);
+
+  // A foreground child can outlive its parent. The parent stays settled while
+  // both stop controls target the child and an editable draft can start a new turn.
+  await review.evaluate(`(() => {
+    const state = ${c}, fixture = window.__modelReview, s = fixture.snapshot;
+    state.ready('idle');
+    state.setChildren = active => {
+      s.agent = { id: 'codex', kind: 'acp', displayName: 'Codex', hasCancellableSubagents: active,
+        capabilities: { streamsThinking: true, interrupt: true, steer: true, thinkingLevels: false,
+          slashCommands: true, extensions: false, images: true, session: { branch: false, fork: false, editUserMessage: false, rewind: false } } };
+      fixture.emitAgent({ type: 'model', agent: s.agent, model: s.model, modelName: s.modelName, modelProvider: s.modelProvider,
+        thinkingLevel: s.thinkingLevel, availableThinkingLevels: s.availableThinkingLevels, contextUsage: null });
+    };
+  })()`);
+  const parentStillSettled = `document.querySelectorAll('.pd-conversation-turn').length === 1
+    && document.querySelector('[data-run-id="composer-controls-run"].is-completed .pd-turn-duration')?.dataset.elapsedMs === '5000'`;
+  const abortCount = `${c}.calls.filter(call => call.name === 'abort').length`;
+  for (const [index, action] of ['button', 'Escape'].entries()) {
+    await review.evaluate(`${c}.setChildren(true)`);
+    await review.waitFor(`document.querySelector('${stop}')?.ariaLabel === '停止当前任务及其子任务'`);
+    await review.assert(`${parentStillSettled} && !document.querySelector('${stop}').disabled
+      && !document.querySelector('${textarea}').disabled`, 'An idle parent with active children keeps its duration and offers an enabled child stop control');
+    if (action === 'button') {
+      await review.screenshot('composer-idle-parent-active-children');
+      await review.click(stop);
+    } else {
+      await review.click(textarea);
+      await review.key('Escape');
+    }
+    await review.waitFor(`${abortCount} === ${index + 1}`);
+    await review.evaluate(`${c}.setChildren(false)`);
+    await review.waitFor(`document.querySelector('${send}')?.disabled && !document.querySelector('${stop}')`);
+    await review.assert(parentStillSettled, `Child stop via ${action} restores Send and preserves the settled parent`);
+  }
+  await review.key('Escape');
+  await review.fill(textarea, '子任务结束后，开始一个新问题。');
+  await review.click(send);
+  await review.waitFor(`${c}.calls.filter(call => call.name === 'submit').at(-1)?.request.text === '子任务结束后，开始一个新问题。'`);
+  await review.assert(`${abortCount} === 2 && ${c}.calls.filter(call => call.name === 'submit').at(-1).request.behavior == null`,
+    'Escape on a fully idle conversation stays inert and the next prompt uses ordinary send');
 }
 
 if (process.argv.includes('--check')) {

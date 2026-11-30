@@ -371,7 +371,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 			}
 			if (matchesShortcut(event, bindingKeysFor('stopGeneration'))) {
 				const state = useChatStore.getState();
-				if (state.status !== 'busy') return;
+				if (state.status !== 'busy' && !state.agent?.hasCancellableSubagents) return;
 				// zcode escapeStop: events whose path crosses an open dialog are
 				// ignored (the dialog itself consumes Esc to close). Focus inside the
 				// composer must NOT block stopping — typing while a run streams and

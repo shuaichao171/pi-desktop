@@ -160,6 +160,27 @@ function unpromptedRecorder(overrides = {}) {
 const QUICK_QUIET = { unpromptedQuietMs: { reply: 200, waiting: 5000 } };
 const textOf = (message) => message.content.filter((part) => part.type === 'text').map((part) => part.text).join('');
 
+test('late Codex child completion receipts after a manual stop do not run the parent clock', async () => {
+	const r = unpromptedRecorder();
+	const conversation = new AcpConversation({ ...fakeConfig(), id: 'codex' }, process.cwd(), null, r.hooks, QUICK_QUIET);
+	try {
+		const parent = conversation.prompt({ text: 'slow child receipts' });
+		await until(() => r.events.some(event => event.assistantMessageEvent?.delta === 'working'), 'the parent is running');
+		conversation.cancel();
+		assert.equal((await parent).stopReason, 'cancelled');
+		await until(() => r.state.commands?.[0]?.name === 'receipts-arrived', 'all three late completions arrived after the stop grace period');
+		assert.deepEqual(r.work, { starts: [], ends: [] });
+		assert.equal(conversation.busy, false);
+		assert.equal(r.persisted.filter(message => message.role === 'toolResult').length, 0);
+		// A genuine background reply immediately after a receipt still has its own turn.
+		await conversation.prompt({ text: 'wake in same write' });
+		await until(() => r.work.ends.length === 1, 'the genuine reply settles');
+		assert.equal(textOf(r.persisted.at(-1)), 'Detached reply.');
+	} finally {
+		await conversation.dispose();
+	}
+});
+
 test('an ACP update in the same stdout write as the prompt result starts separate work', async () => {
 	const r = unpromptedRecorder();
 	const conversation = new AcpConversation(fakeConfig(), process.cwd(), null, r.hooks, QUICK_QUIET);

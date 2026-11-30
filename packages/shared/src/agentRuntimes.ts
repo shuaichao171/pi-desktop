@@ -91,6 +91,8 @@ export interface UiAgentDescriptor {
 	displayName: string;
 	accentColor?: string | null;
 	capabilities: UiAgentCapabilities;
+	/** This conversation still owns active foreground children which root cancel can stop. */
+	hasCancellableSubagents?: boolean;
 	/** Models the agent reported for this session (ACP only; Pi uses its own catalog). */
 	models?: UiAgentModel[];
 	currentModelId?: string | null;

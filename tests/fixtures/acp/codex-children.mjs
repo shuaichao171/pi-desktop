@@ -1,0 +1,61 @@
+// Minimal ACP v1 peer. Child work runs on a real timer and only stops when the
+// client opts into native subagents and sends the root (or targeted child) cancel.
+import { createInterface } from 'node:readline';
+import { appendFileSync } from 'node:fs';
+
+const root = 'root';
+const [log] = process.argv.slice(2);
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
+const result = (id, value) => send({ id, result: value });
+const update = (sessionId, update) => send({ method: 'session/update', params: { sessionId, update } });
+const mark = text => appendFileSync(log, text + '\n');
+const tasks = new Map();
+let native = false;
+let prompt;
+function start(parent, id) {
+	update(parent, { sessionUpdate: 'subagent_update', sessionId: id, title: id, capabilities: {} });
+	update(parent, { sessionUpdate: 'subagent_update', sessionId: id, state: { state: 'running' } });
+	update(parent, { sessionUpdate: 'subagent_update', sessionId: id, capabilities: { cancel: {} } });
+	tasks.set(id, { parent, timer: setInterval(() => mark('tick ' + id), 30) });
+}
+function stop(id) {
+	const task = tasks.get(id);
+	if (!task) return;
+	clearInterval(task.timer);
+	tasks.delete(id);
+	update(task.parent, { sessionUpdate: 'subagent_update', sessionId: id, state: { state: 'idle', stopReason: 'cancelled' } });
+	mark('stopped ' + id);
+}
+for await (const line of createInterface({ input: process.stdin })) {
+	const { id, method, params, result: reply } = JSON.parse(line);
+	if (method === 'initialize') {
+		native = !!params.clientCapabilities.subagents;
+		mark('native ' + native);
+		result(id, { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: '@agentclientprotocol/codex-acp', version: '2.11.0' } });
+	} else if (method === 'session/new') result(id, { sessionId: root });
+	else if (method === 'session/prompt') {
+		const text = params.prompt[0].text;
+		if (!text.startsWith('delegate')) { result(id, { stopReason: 'end_turn' }); continue; }
+		prompt = id;
+		start(root, 'child');
+		start('child', 'grandchild');
+		update(root, { sessionUpdate: 'subagent_update', sessionId: 'done', title: 'editor', capabilities: {} });
+		update('done', { sessionUpdate: 'agent_message_chunk', messageId: 'answer', content: { type: 'text', text: 'Verified output.' } });
+		update(root, { sessionUpdate: 'subagent_update', sessionId: 'done', state: { state: 'idle', stopReason: 'end_turn' } });
+		for (const [req, sessionId] of [[501, 'grandchild'], [502, 'outsider']]) {
+			send({ method: 'session/request_permission', id: req, params: { sessionId, options: [{ optionId: 'yes', name: 'Allow once', kind: 'allow_once' }], toolCall: { toolCallId: 'read', kind: 'read', title: 'Read' } } });
+		}
+		if (text === 'delegate and finish') {
+			result(id, { stopReason: 'end_turn' });
+			prompt = null;
+		}
+	} else if (method === 'session/cancel') {
+		mark('cancel ' + params.sessionId);
+		if (params.sessionId === root) {
+			if (native) for (const key of [...tasks.keys()]) stop(key);
+			if (prompt != null) result(prompt, { stopReason: 'cancelled' });
+			// Already-spawning child becomes interruptible after the root snapshot.
+			if (native) setTimeout(() => start(root, 'late-child'), 30);
+		} else stop(params.sessionId);
+	} else if (reply) mark('permission ' + id + ' ' + reply.outcome.outcome);
+}
