@@ -1,9 +1,8 @@
-import { useEffect, useState } from 'react';
-import type { UiUpdateState } from '@pidesktop/shared';
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
 import { Icon } from './Icons';
 import { HoverTooltip } from './HoverTooltip';
+import { ActivityUpdate } from './ActivityUpdate';
 
 /** A view the activity bar can switch the sidebar/main area to. Builtin ids are
  * matched against the AppShell main view; contributions are reserved for the
@@ -16,8 +15,6 @@ interface ActivityBarProps {
 	onOpenView(view: ActivityViewId): void;
 	onNewSession(): void;
 	onOpenSettings(): void;
-	/** Opens settings on the updates page; the rail shows this entry only while a newer version exists. */
-	onOpenUpdates(): void;
 	/** True while a session navigation is pending; disables the new-session action. */
 	navigationPending: boolean;
 	/** Sidebar pane visibility; the top rail button toggles it (Ctrl+B twin). */
@@ -27,32 +24,9 @@ interface ActivityBarProps {
 	showRemote?: boolean;
 }
 
-export function ActivityBar({ mainView, onOpenView, onNewSession, onOpenSettings, onOpenUpdates, navigationPending, sidebarOpen, onToggleSidebar, showRemote = false }: ActivityBarProps) {
+export function ActivityBar({ mainView, onOpenView, onNewSession, onOpenSettings, navigationPending, sidebarOpen, onToggleSidebar, showRemote = false }: ActivityBarProps) {
 	const { t } = useT();
-	const bridge = useChatStore((s) => s.bridge);
 	const platform = useChatStore((s) => s.appInfo?.platform);
-	const [updateSnapshot, setUpdateSnapshot] = useState<UiUpdateState | null>(null);
-
-	useEffect(() => {
-		if (!bridge) return;
-		let active = true;
-		let receivedEvent = false;
-		const unsubscribe = bridge.onUpdateStateChanged((next) => {
-			receivedEvent = true;
-			if (active) setUpdateSnapshot(next);
-		});
-		void bridge.getUpdateState().then((next) => { if (active && !receivedEvent) setUpdateSnapshot(next); }).catch(() => {});
-		return () => { active = false; unsubscribe(); };
-	}, [bridge]);
-
-	const updateState = updateSnapshot;
-	const updateAvailable = updateState?.phase === 'available' || updateState?.phase === 'downloading' || updateState?.phase === 'ready' || updateState?.phase === 'installing'
-		|| Boolean(updateState?.availableVersion && (updateState.phase === 'error' || updateState.phase === 'checking'));
-	const updateVersion = updateState?.availableVersion ?? '';
-	const updateTitle = updateState?.phase === 'downloading'
-		? t('activity.updateDownloading', { version: updateVersion, percent: String(Math.round(updateState.progressPercent ?? 0)) })
-		: updateState?.phase === 'ready' || updateState?.phase === 'installing' ? t('activity.updateReady', { version: updateVersion })
-			: t('activity.updateAvailable', { version: updateVersion });
 
 	return (
 		<nav className="pd-activity-bar" aria-label={t('activity.barLabel')}>
@@ -77,11 +51,7 @@ export function ActivityBar({ mainView, onOpenView, onNewSession, onOpenSettings
 				 * opens: each ActivityViewContribution gains an icon below plugins. */}
 			</div>
 			<div className="pd-activity-bar-bottom">
-				{/* A newer version gets its own entry above settings (replacing the old
-				 * red dot on the gear): it names the version and opens the updates page. */}
-				{updateAvailable && <HoverTooltip title={updateTitle}>
-					<button type="button" className="pd-activity-item pd-activity-update has-notice" aria-label={updateTitle} onClick={() => onOpenUpdates()}><Icon name="update" width="20" height="20" /></button>
-				</HoverTooltip>}
+				<ActivityUpdate />
 				<HoverTooltip title={t('sidebar.settings')}>
 					<button type="button" className="pd-activity-item pd-settings-entry" aria-label={t('sidebar.settings')} onClick={() => onOpenSettings()}><Icon name="settings" width="20" height="20" /></button>
 				</HoverTooltip>

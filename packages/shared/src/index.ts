@@ -90,6 +90,7 @@ export const IPC_CHANNELS = {
   updateState: 'update:state',
   updateStateChanged: 'update:state-changed',
   updateCheck: 'update:check',
+  updateDownload: 'update:download',
   updateInstall: 'update:install',
   agentInit: 'agent:init',
   agentPrompt: 'agent:prompt',
@@ -1246,6 +1247,8 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   setAppLocale(locale: AppLocale): Promise<void>;
   getUpdateState(): Promise<UiUpdateState>;
   checkForUpdates(autoInstall?: boolean): Promise<UiUpdateState>;
+  /** Download the available update without installing or restarting. */
+  downloadUpdate(): Promise<void>;
   installUpdate(): Promise<void>;
   onUpdateStateChanged(listener: (state: UiUpdateState) => void): () => void;
   getDesktopSettings(): Promise<UiDesktopSettings>;

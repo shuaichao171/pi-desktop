@@ -95,8 +95,10 @@ export function AppShell() {
 		void restoreLoadedSessions();
 	}, [loadedRestoreReady]);
 	const [sidebarOpen, setSidebarOpen] = useState(() => !window.matchMedia(NARROW_WINDOW_QUERY).matches);
+	const [focusedChats, setFocusedChats] = useState(() => readStoredPreference('pi-desktop.focused-chats') === 'true');
+	useEffect(() => { if (!paiMode && !paneMode) writeStoredPreference('pi-desktop.focused-chats', String(focusedChats)); }, [focusedChats, paiMode, paneMode]);
 	const [projectRevealRequest, setProjectRevealRequest] = useState(0);
-	const revealAddedProjects = () => { setSidebarOpen(true); setProjectRevealRequest(value => value + 1); };
+	const revealAddedProjects = () => { setSidebarOpen(true); setFocusedChats(false); setProjectRevealRequest(value => value + 1); };
 	const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW_WINDOW_QUERY).matches);
 	const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
 	const [sidebarResizing, setSidebarResizing] = useState(false);
@@ -414,8 +416,14 @@ export function AppShell() {
 			}
 			if (matchesShortcut(event, bindingKeysFor('toggleSidebar'))) {
 				event.preventDefault();
-				if (mainView === 'automations') { setMainView('chat'); setSidebarOpen(true); }
+				if (mainView === 'automations' || mainView === 'remote') { setMainView('chat'); setSidebarOpen(true); }
 				else setSidebarOpen((open) => !open);
+			}
+			if (!paneMode && !hasBlockingModal() && event.keyCode !== 229 && !event.repeat && matchesShortcut(event, bindingKeysFor('focusChats'))) {
+				event.preventDefault();
+				setMainView('chat');
+				setSidebarOpen(true);
+				setFocusedChats(value => !value);
 			}
 		};
 		// Ctrl+Tab / Ctrl+Shift+Tab cycle the main window's loaded conversations. Captured before
@@ -551,28 +559,29 @@ export function AppShell() {
 		<div className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}`} style={{ '--pd-sidebar-width': `${sidebarWidth}px`, '--pd-workbench-width': `${clampWorkbenchWidth(workbenchWidth, viewportWidth)}px` } as CSSProperties}>
 			<TopBar history={history} searchOpen={searchOpen} searchButtonRef={searchButtonRef} onOpenSearch={() => setSearchOpen(true)} mainView={mainView} isWindows={isWindows} workbenchOpen={workbenchOpen} onToggleWorkbench={() => setWorkbenchOpen((value) => !value)} workbenchToggleRef={workbenchToggleRef} />
 			<div className="pd-app-body">
-			<button type="button" className={`pd-sidebar-scrim${narrow && sidebarOpen && mainView !== 'automations' ? ' is-open' : ''}`} aria-label={t('app.closeSidebar')} aria-hidden={!narrow || !sidebarOpen || mainView === 'automations'} inert={!narrow || !sidebarOpen || mainView === 'automations'} tabIndex={-1} onClick={() => setSidebarOpen(false)} />
+			<button type="button" className={`pd-sidebar-scrim${narrow && sidebarOpen && mainView !== 'automations' && mainView !== 'remote' ? ' is-open' : ''}`} aria-label={t('app.closeSidebar')} aria-hidden={!narrow || !sidebarOpen || mainView === 'automations' || mainView === 'remote'} inert={!narrow || !sidebarOpen || mainView === 'automations' || mainView === 'remote'} tabIndex={-1} onClick={() => setSidebarOpen(false)} />
 			<ActivityBar
 				mainView={mainView}
 				onOpenView={(view: 'automations' | 'plugins' | 'remote') => { openActivityView(view); if (narrow) setSidebarOpen(false); }}
 				showRemote={!paiMode && !paneMode}
 				onNewSession={startNewSession}
 				onOpenSettings={() => { if (narrow) setSidebarOpen(false); setSettingsInitialPage('general'); setSettingsOpen(true); }}
-				onOpenUpdates={() => { if (narrow) setSidebarOpen(false); setSettingsInitialPage('updates'); setSettingsOpen(true); }}
 				navigationPending={navigationPending}
-				sidebarOpen={sidebarOpen && mainView !== 'automations'}
-				onToggleSidebar={() => { if (mainView === 'automations') { setMainView('chat'); setSidebarOpen(true); } else setSidebarOpen((open) => !open); }}
+				sidebarOpen={sidebarOpen && mainView !== 'automations' && mainView !== 'remote'}
+				onToggleSidebar={() => { if (mainView === 'automations' || mainView === 'remote') { setMainView('chat'); setSidebarOpen(true); } else setSidebarOpen((open) => !open); }}
 			/>
 				<Sidebar
 					projectRevealRequest={projectRevealRequest}
-					open={sidebarOpen && mainView !== 'automations'}
+					open={sidebarOpen && mainView !== 'plugins' && mainView !== 'automations' && mainView !== 'remote'}
+					focusedChats={focusedChats}
+					onFocusedChatsChange={setFocusedChats}
 					narrow={narrow}
 					onNavigate={() => { setMainView('chat'); if (narrow) setSidebarOpen(false); }}
 					onNewSession={startNewSession}
 					sessionsActive={mainView === 'chat'}
 					onOpenTerminal={() => { setMainView('chat'); setWorkbenchOpen(true); setTerminalRequest(value => value + 1); }}
 				/>
-			{!narrow && sidebarOpen && mainView !== 'automations' && <div className="pd-sidebar-resize" role="separator" aria-label={t('app.resizeSidebar')} aria-orientation="vertical" aria-valuemin={MIN_SIDEBAR_WIDTH} aria-valuemax={MAX_SIDEBAR_WIDTH} aria-valuenow={sidebarWidth} tabIndex={0} onPointerDown={startResize} onPointerMove={moveResize} onPointerUp={stopResize} onPointerCancel={stopResize} onLostPointerCapture={stopResize} onKeyDown={(event) => {
+			{!narrow && sidebarOpen && mainView !== 'plugins' && mainView !== 'automations' && mainView !== 'remote' && <div className="pd-sidebar-resize" role="separator" aria-label={t('app.resizeSidebar')} aria-orientation="vertical" aria-valuemin={MIN_SIDEBAR_WIDTH} aria-valuemax={MAX_SIDEBAR_WIDTH} aria-valuenow={sidebarWidth} tabIndex={0} onPointerDown={startResize} onPointerMove={moveResize} onPointerUp={stopResize} onPointerCancel={stopResize} onLostPointerCapture={stopResize} onKeyDown={(event) => {
 				if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
 				event.preventDefault();
 				setSidebarWidth((value) => Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, value + (event.key === 'ArrowRight' ? 16 : -16))));
@@ -589,7 +598,7 @@ export function AppShell() {
 				])}
 			</div>}
 			{automationsMounted && <div className="pd-page-host" hidden={mainView !== 'automations'} inert={mainView !== 'automations'}><ScopedErrorBoundary scope="automation"><Suspense fallback={null}><AutomationPage active={mainView === 'automations'} onOpenSession={async (cwd, path) => { const selected = await useChatStore.getState().selectSession(cwd, path); if (selected) { setSearchMessageTarget(null); setMainView('chat'); if (narrow) setSidebarOpen(false); } return selected; }} /></Suspense></ScopedErrorBoundary></div>}
-			{pluginsMounted && <div className="pd-page-host" hidden={mainView !== 'plugins'} inert={mainView !== 'plugins'}><ScopedErrorBoundary scope="plugins"><Suspense fallback={null}><PluginsPage active={mainView === 'plugins'} /></Suspense></ScopedErrorBoundary></div>}
+			{pluginsMounted && <div className="pd-page-host" hidden={mainView !== 'plugins'} inert={mainView !== 'plugins'}><ScopedErrorBoundary scope="plugins"><Suspense fallback={null}><PluginsPage active={mainView === 'plugins'} navigationOpen={sidebarOpen} narrow={narrow} onNavigate={() => { if (narrow) setSidebarOpen(false); }} /></Suspense></ScopedErrorBoundary></div>}
 			{remoteMounted && <div className="pd-page-host" hidden={mainView !== 'remote'} inert={mainView !== 'remote'}><ScopedErrorBoundary scope="settings"><Suspense fallback={null}><RemoteControlPage /></Suspense></ScopedErrorBoundary></div>}
 			{/* Pages without a composer keep notices at the top of the view. */}
 			<div className="pd-notification-center">{mainView !== 'chat' && <><OperationFeedback /><UpdateNotice /></>}<div ref={setNotificationTarget} className="pd-extension-notification-slot" /></div>

@@ -29,6 +29,9 @@ import { SidebarSubmenu } from './SidebarSubmenu';
 import { ScopedErrorBoundary } from './ScopedErrorBoundary';
 import { SessionTime } from './SessionTime';
 import { SidebarSessionTitle } from './SidebarSessionTitle';
+import { SidebarPriorities, priorityFilterLabels } from './SidebarPriorities';
+import { selectFocusedSessions, type FocusedSessionFilter } from '../focusedSessions';
+import { bindingKeysFor } from '../shortcuts/bindings';
 import './sidebarOrganization.css';
 
 /** pi-subagents builtin child sessions follow "<agent>: <task excerpt>" (deriveChildSessionName). */
@@ -109,7 +112,7 @@ function useRecentlyViewedSessions(viewing: readonly string[]): ReadonlySet<stri
 	return new Set([...viewing, ...committed.current, ...lingering.keys()]);
 }
 
-export function SidebarSessionPanel({ visible, projectRevealRequest = 0, alternateViewOpen = false, newSessionAction, onNavigate, onError, onOpenTerminal }: { visible: boolean; projectRevealRequest?: number; alternateViewOpen?: boolean; /** New-conversation button placed in the heading row, before the view options. */ newSessionAction?: ReactNode; onNavigate(): void; onError(value: string | null): void; onOpenTerminal?: () => void }) {
+export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedChatsChange, projectRevealRequest = 0, alternateViewOpen = false, newSessionAction, onNavigate, onError, onOpenTerminal }: { visible: boolean; focusedChats?: boolean; onFocusedChatsChange?(value: boolean): void; projectRevealRequest?: number; alternateViewOpen?: boolean; /** New-conversation button placed in the heading row, before the view options. */ newSessionAction?: ReactNode; onNavigate(): void; onError(value: string | null): void; onOpenTerminal?: () => void }) {
 	const { t, locale } = useT();
 	const copy = managementCopy(locale);
 	const bridge = useChatStore((s) => s.bridge);
@@ -141,6 +144,11 @@ export function SidebarSessionPanel({ visible, projectRevealRequest = 0, alterna
 	const [groupsLoading, setGroupsLoading] = useState(true);
 	const [groupsError, setGroupsError] = useState(false);
 	const [archived, setArchived] = useState(false);
+	const [priorityFilter, setPriorityFilter] = useState<FocusedSessionFilter>('all');
+	const platform = useChatStore(s => s.appInfo?.platform);
+	const focusKeys = bindingKeysFor('focusChats');
+	const focusShortcut = platform === 'darwin' ? focusKeys.replace(/Ctrl/gi, '⌘').replace(/Alt/gi, '⌥').replace(/Shift/gi, '⇧').replace(/\+/g, '') : focusKeys;
+	useEffect(() => { setPopup(null); setArchiveConfirm(null); if (focusedChats) setArchived(false); }, [focusedChats]);
 	// zcode pendingArchiveTaskId: a single row waits for a second click before
 	// its archive action commits (unarchive stays immediate — it is reversible).
 	const [archiveConfirm, setArchiveConfirm] = useState<string | null>(null);
@@ -342,6 +350,7 @@ export function SidebarSessionPanel({ visible, projectRevealRequest = 0, alterna
 	const orderedWorkspaces = useMemo(() => orderSidebarProjects(projectPaths, preferences.projectOrder, pinnedWorkspaceSet), [projectPaths, preferences.projectOrder, pinnedWorkspaceSet]);
 	const projectOrganization = useMemo(() => groupSidebarProjects(orderedWorkspaces, projectGroupItems), [orderedWorkspaces, projectGroupItems]);
 	const allSessions = useMemo(() => collectSidebarSessions(workspacePaths, sessionsByWorkspace), [workspacePaths, sessionsByWorkspace]);
+	const priorities = useMemo(() => focusedChats ? selectFocusedSessions(allSessions, { runtimes: sessionRuntimes, currentPath: sessionPath, filter: priorityFilter }) : [], [focusedChats, allSessions, sessionRuntimes, sessionPath, priorityFilter]);
 	const sessions = useMemo(() => selectSidebarSessions(allSessions, { archived, filter: preferences.filter, sort: preferences.sort }), [allSessions, archived, preferences.filter, preferences.sort]);
 	const selectedArchiveSessions = archived ? sessions.filter(session => archiveSelection.has(session.path)) : [];
 	const allArchiveSelected = sessions.length > 0 && selectedArchiveSessions.length === sessions.length;
@@ -1368,24 +1377,28 @@ export function SidebarSessionPanel({ visible, projectRevealRequest = 0, alterna
 	const ghostSession = dragItem?.kind === 'session' ? sessionByPath.get(dragItem.path) : null;
 	const ghostGroup = dragItem?.kind === 'group' ? groups.find((group) => group.id === dragItem.id) : null;
 	const ghostProject = dragItem?.kind === 'project' ? dragItem.workspace : null;
+	const focusAction = <HoverTooltip title={t(focusedChats ? 'sidebar.exitFocus' : 'sidebar.focusChats')} shortcut={focusShortcut || undefined}>
+		<button type="button" className="pd-icon-button pd-sidebar-focus-toggle" aria-label={t('sidebar.focusChats')} aria-pressed={focusedChats} aria-keyshortcuts={focusKeys || undefined} aria-controls={focusedChats ? 'pd-sidebar-priorities' : undefined} onClick={() => { setPopup(null); setArchived(false); onFocusedChatsChange?.(!focusedChats); }}><Icon name="filter" width="18" height="18" /></button>
+	</HoverTooltip>;
 	return <div className="pd-sidebar-detail pd-project-section pd-organized-sessions" onDragStart={(event) => event.preventDefault()}>
 		{archived ? <div className="pd-sidebar-organize-toolbar is-archive">
 			{iconButton(t('sidebar.closeArchive'), 'arrowLeft', () => { setArchived(false); setPopup(null); })}
 			<strong className="pd-sidebar-archive-title">{t('sidebar.archived')}</strong><span className="pd-sidebar-archive-count">{sessions.length}</span>
-			<div className="pd-sidebar-organize-actions">{newSessionAction}{iconButton(t('sidebar.viewOptions'), 'more', (anchor) => setPopup(popup?.kind === 'filter' ? null : { kind: 'filter', anchor }), { dot: filtered, expanded: popup?.kind === 'filter' })}</div>
-		</div> : <div className="pd-sidebar-organize-toolbar">
+			<div className="pd-sidebar-organize-actions">{newSessionAction}{focusAction}{iconButton(t('sidebar.viewOptions'), 'more', (anchor) => setPopup(popup?.kind === 'filter' ? null : { kind: 'filter', anchor }), { dot: filtered, expanded: popup?.kind === 'filter' })}</div>
+		</div> : <div className={`pd-sidebar-organize-toolbar${focusedChats ? ' is-focused' : ''}`}>
 			<strong className="pd-sidebar-archive-title">{t('sidebar.projects')}</strong>
 			<div className="pd-sidebar-organize-actions">
 				{newSessionAction}
-				{iconButton(t('sidebar.viewOptions'), 'more', (anchor) => setPopup(popup?.kind === 'filter' ? null : { kind: 'filter', anchor }), { dot: filtered, expanded: popup?.kind === 'filter' })}
+				{focusAction}
+				{iconButton(t('sidebar.viewOptions'), 'more', (anchor) => setPopup(popup?.kind === 'filter' ? null : { kind: 'filter', anchor }), { dot: focusedChats ? priorityFilter !== 'all' : filtered, expanded: popup?.kind === 'filter' })}
 			</div>
 		</div>}
-		{creatingProjectGroup && !archived && <form className="pd-sidebar-inline-group-form" onSubmit={event => { event.preventDefault(); const name = groupDraft.trim(); if (!name) return; setProjectGroupItems(current => [...current, { id: crypto.randomUUID(), name, projects: [] }]); setGroupDraft(''); setCreatingProjectGroup(false); }}>
+		{creatingProjectGroup && !archived && !focusedChats && <form className="pd-sidebar-inline-group-form" onSubmit={event => { event.preventDefault(); const name = groupDraft.trim(); if (!name) return; setProjectGroupItems(current => [...current, { id: crypto.randomUUID(), name, projects: [] }]); setGroupDraft(''); setCreatingProjectGroup(false); }}>
 			<input aria-label={t('sidebar.groupName')} maxLength={80} autoFocus value={groupDraft} placeholder={t('sidebar.groupName')} onChange={event => setGroupDraft(event.target.value)} />
 			<button type="submit" disabled={!groupDraft.trim()} aria-label={t('sidebar.save')}><Icon name="check" width="14" height="14" /></button>
 			<button type="button" aria-label={t('sidebar.cancel')} onClick={() => { setCreatingProjectGroup(false); setGroupDraft(''); }}><Icon name="close" width="14" height="14" /></button>
 		</form>}
-		{filtered && <button type="button" className="pd-sidebar-filter-chip" aria-label={`${t(preferences.filter === 'unread' ? 'sidebar.onlyUnread' : 'sidebar.onlyPinned')} · ${t('sidebar.clearFilter')}`} onClick={() => preference({ filter: 'all' })}>{t(preferences.filter === 'unread' ? 'sidebar.onlyUnread' : 'sidebar.onlyPinned')}<Icon name="close" width="11" height="11" /></button>}
+		{filtered && !focusedChats && <button type="button" className="pd-sidebar-filter-chip" aria-label={`${t(preferences.filter === 'unread' ? 'sidebar.onlyUnread' : 'sidebar.onlyPinned')} · ${t('sidebar.clearFilter')}`} onClick={() => preference({ filter: 'all' })}>{t(preferences.filter === 'unread' ? 'sidebar.onlyUnread' : 'sidebar.onlyPinned')}<Icon name="close" width="11" height="11" /></button>}
 		{archived && <div className="pd-archive-selection-toolbar">
 			<label><input ref={archiveSelectAllRef} type="checkbox" aria-label={t('sidebar.selectAllArchived')} checked={allArchiveSelected} disabled={!sessions.length} onChange={event => setArchiveSelection(new Set(event.currentTarget.checked ? sessions.map(session => session.path) : []))} />{t('sidebar.selectAll')}</label>
 			<span role="status">{t('sidebar.archiveSelectionCount', { count: selectedArchiveSessions.length })}</span>
@@ -1400,7 +1413,7 @@ export function SidebarSessionPanel({ visible, projectRevealRequest = 0, alterna
 				</>, { icon: 'clock' });
 			})}
 			{!dates.length && <div className="pd-session-empty">{t(loadingSessions ? 'sidebar.loading' : 'sidebar.noArchived')}</div>}
-		</div> : <div className="pd-sidebar-regions" ref={scrollRef}>
+		</div> : focusedChats ? <SidebarPriorities items={priorities} currentPath={alternateViewOpen ? null : sessionPath} filter={priorityFilter} loading={loadingSessions} projectNameFor={loadedProjectName} onOpen={openSession} onBack={() => onFocusedChatsChange?.(false)} onOptions={anchor => setPopup({ kind: 'filter', anchor })} errors={workspacePaths.map(workspace => workspaceRequests[workspace]?.phase === 'error' ? <div key={workspace} className="pd-workspace-list-error" role="alert"><strong>{projectDisplayName(workspace)} · {copy.loadFailed}</strong><p>{workspaceRequests[workspace]?.error}</p><button type="button" onClick={() => void refreshWorkspaceSessions(workspace)}>{copy.retry}</button></div> : null)} /> : <div className="pd-sidebar-regions" ref={scrollRef}>
 			{bridge?.loadSession && <LoadedSessionsRegion titleFor={loadedTitle} projectNameFor={loadedProjectName} indicatorFor={loadedIndicator} onNavigate={onNavigate} onMenu={(row, anchor, point) => setPopup({ kind: 'loaded-session', workspace: row.cwd, path: row.path, anchor, point })} />}
 			{(loadingSessions) && sessions.length > 0 && <div className="pd-session-loading-hint" role="status"><Icon name="loader" className="pd-session-spinner" width="14" height="14" />{t('sidebar.refreshing')}</div>}
 			{regionVisible('project-groups') && region('project-groups', t('sidebar.groups'), <>
@@ -1486,7 +1499,12 @@ export function SidebarSessionPanel({ visible, projectRevealRequest = 0, alterna
 				{formError && <p role="alert">{formError}</p>}
 				<div className="pd-sidebar-form-actions"><button type="button" disabled={pending} onClick={() => setPopup(null)}>{t('sidebar.cancel')}</button><button type="submit" disabled={pending}>{t(pending ? 'sidebar.saving' : 'sidebar.save')}</button></div>
 			</form>}
-			{popup.kind === 'filter' && <>
+			{popup.kind === 'filter' && (focusedChats ? <>
+				<div className="pd-sidebar-menu-label">{t('sidebar.priorities')}</div>
+				{(['all', 'attention', 'running', 'pinned'] as const).map(filter => <div key={filter}>{radio(t(priorityFilterLabels[filter]), priorityFilter === filter, () => setPriorityFilter(filter))}</div>)}
+				<hr /><p className="pd-sidebar-menu-note">{t('sidebar.priorityOrderHint')}</p>
+				<button type="button" role="menuitem" onClick={() => { setPopup(null); onFocusedChatsChange?.(false); }}>{t('sidebar.priorityBack')}<Icon name="arrowLeft" width="14" height="14" /></button>
+			</> : <>
 				<div className="pd-sidebar-menu-label">{t('sidebar.showRegions')}</div>
 				{checkbox(t('sidebar.groups'), regionVisible('project-groups'), () => toggleRegionVisibility('project-groups'))}
 				{checkbox(t('sidebar.ungrouped'), regionVisible('ungrouped-projects'), () => toggleRegionVisibility('ungrouped-projects'))}
@@ -1502,7 +1520,7 @@ export function SidebarSessionPanel({ visible, projectRevealRequest = 0, alterna
 					<hr />
 					<button type="button" role="menuitem" onClick={() => { setArchived(true); setPopup(null); }}><span>{t('sidebar.showArchive')}</span><Icon name="archive" width="14" height="14" /></button>
 				</>}
-			</>}
+			</>)}
 			{popup.kind === 'edit-group' && <form onSubmit={(event) => {
 				event.preventDefault();
 				if (!groupDraft.trim() || pendingRef.current) return;

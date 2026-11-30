@@ -106,6 +106,7 @@ export default async function managementScenarios(review) {
   await review.evaluate("document.documentElement.dataset.theme='dark';document.documentElement.style.setProperty('--pd-ui-font-size','13px')");
 
   await review.click('.pd-activity-plugins');
+  await review.clickText('.pd-plugins-tabs button', '已安装');
   await review.waitFor("Boolean(document.querySelector('.pd-plugin-card-main'))");
   await review.assert("document.querySelector('.pd-plugin-card.has-error .pd-plugin-health-badge.is-error')?.textContent.includes('1 个错误')", 'Package card highlights resource loading errors at a glance');
   await review.click('.pd-plugin-card-main');

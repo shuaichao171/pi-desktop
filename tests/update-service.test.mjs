@@ -102,6 +102,111 @@ test('downloads start only after the user clicks and install once ready', async 
   } finally { service.stop(); }
 });
 
+test('download-only clicks share one transfer and wait for an explicit install after readiness', async () => {
+  const service = createService();
+  let downloads = 0;
+  let shutdowns = 0;
+  let installs = 0;
+  service.setBeforeInstall(async () => { shutdowns += 1; });
+  updater.quitAndInstall = () => { installs += 1; };
+  updater.checkForUpdates = async () => { updater.emit('update-available', { version: '0.2.0' }); return {}; };
+  updater.downloadUpdate = async () => { downloads += 1; };
+  try {
+    await assert.rejects(service.download(), /No available update/);
+    await service.check();
+    await Promise.all([service.download(), service.download()]);
+    assert.equal(downloads, 1);
+    assert.equal(service.getState().phase, 'downloading');
+    assert.equal(!!service.getState().installRequested, false);
+    updater.emit('download-progress', { percent: 42 });
+    assert.equal(service.getState().progressPercent, 42);
+    updater.emit('update-downloaded', { version: '0.2.0' });
+    await flush();
+    assert.equal(service.getState().phase, 'ready');
+    assert.equal(service.getState().progressPercent, 100);
+    assert.equal(shutdowns, 0);
+    assert.equal(installs, 0);
+    await service.download();
+    assert.equal(downloads, 1, 'ready updates are never downloaded again');
+    await service.install();
+    assert.equal(shutdowns, 1);
+    assert.equal(installs, 1);
+  } finally { service.stop(); }
+});
+
+test('download-only retries ignore stale failures and remain ready without installation consent', async () => {
+  const service = createService();
+  const first = deferred();
+  let oldDownload;
+  let downloads = 0;
+  let installs = 0;
+  updater.quitAndInstall = () => { installs += 1; };
+  updater.checkForUpdates = async () => { updater.emit('update-available', { version: '0.2.0' }); return {}; };
+  updater.downloadUpdate = () => ++downloads === 1 ? first.promise : Promise.resolve();
+  try {
+    await service.check();
+    oldDownload = service.download();
+    await flush();
+    updater.emit('error', new Error('Connection lost'));
+    assert.equal(service.getState().phase, 'error');
+    await Promise.all([service.download(), service.download()]);
+    assert.equal(downloads, 2, 'concurrent retry clicks share the new transfer');
+    first.reject(new Error('Late first download failure'));
+    await oldDownload;
+    assert.equal(service.getState().phase, 'downloading');
+    assert.equal(!!service.getState().installRequested, false);
+    assert.equal(service.getState().error, undefined);
+    updater.emit('update-downloaded', { version: '0.2.0' });
+    await flush();
+    assert.equal(service.getState().phase, 'ready');
+    assert.equal(installs, 0);
+  } finally { first.resolve(); await oldDownload; service.stop(); }
+});
+
+test('download-only retry waits for failing metadata before starting a new check', async () => {
+  const service = createService();
+  const metadata = deferred();
+  let checks = 0;
+  let downloads = 0;
+  updater.checkForUpdates = () => {
+    updater.emit('update-available', { version: '0.2.0' });
+    return ++checks === 1 ? metadata.promise : Promise.resolve({});
+  };
+  updater.downloadUpdate = async () => { downloads += 1; };
+  try {
+    const checking = service.check();
+    await flush();
+    await service.download();
+    updater.emit('error', new Error('Download failed while metadata was pending'));
+    const retry = service.download();
+    assert.equal(checks, 1);
+    metadata.resolve({});
+    await Promise.all([checking, retry]);
+    assert.equal(checks, 2);
+    assert.equal(downloads, 2);
+    assert.equal(service.getState().phase, 'downloading');
+    assert.equal(!!service.getState().installRequested, false);
+  } finally { metadata.resolve({}); service.stop(); }
+});
+
+test('release metadata accepts inline notes and clears them when a different version is found', async () => {
+  const service = createService();
+  let info = { version: '0.2.0', releaseNotes: '## Improvements\nFaster startup', releaseDate: '2026-12-01T00:00:00Z' };
+  updater.checkForUpdates = async () => { updater.emit('update-available', info); return {}; };
+  try {
+    await service.check();
+    assert.equal(service.getState().releaseNotes, info.releaseNotes);
+    assert.equal(service.getState().releaseDate, info.releaseDate);
+    info = { version: '0.3.0' };
+    await service.check();
+    assert.equal(service.getState().releaseNotes, undefined);
+    assert.equal(service.getState().releaseDate, undefined);
+    info = { version: '0.3.0', releaseNotes: [{ version: '0.3.0', note: 'Download progress' }, { version: '0.2.5', note: null }] };
+    await service.check();
+    assert.equal(service.getState().releaseNotes, '## 0.3.0\nDownload progress');
+  } finally { service.stop(); }
+});
+
 test('clicking during download installs once and ignores duplicate clicks and stale progress', async () => {
   const service = createService();
   const shutdown = deferred();

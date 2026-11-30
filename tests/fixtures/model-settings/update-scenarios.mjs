@@ -50,8 +50,8 @@ export default async function updateScenarios(review) {
     state.setState(state.current);
   })()`);
 
-  // Activity bar: the update entry exists only while a newer version is known,
-  // sits directly above settings, and opens the updates page without acting.
+  // Rail download/hover behavior is exercised by activity-update-scenarios.mjs.
+  // Merely receiving an available release still never checks or installs it.
   await review.assert('!document.querySelector(".pd-activity-update")', 'Idle shows no update entry in the rail');
   await emit({ phase: 'available', availableVersion: '0.1.6' });
   await review.waitFor('Boolean(document.querySelector(".pd-activity-update"))');
@@ -62,11 +62,7 @@ export default async function updateScenarios(review) {
   })()`, 'Update entry sits directly above settings');
   await review.assert('document.querySelector(".pd-activity-update").getAttribute("aria-label").includes("0.1.6")', 'Update entry names the available version');
   await review.screenshot('updates-00-rail-entry');
-  await review.click('.pd-activity-update');
-  await review.waitFor(`Boolean(document.querySelector(${JSON.stringify(check)}))`);
-  await review.assert('window.__updateReview.checks.length===0 && window.__updateReview.installs.length===0', 'The rail entry only navigates; it never checks or installs');
-  await review.key('Escape');
-  await review.waitFor('!document.querySelector(".pd-settings-dialog")');
+  await review.assert('window.__updateReview.checks.length===0 && window.__updateReview.installs.length===0 && !document.querySelector(".pd-settings-dialog")', 'An available update never checks, installs, or opens settings on its own');
   await emit({ phase: 'idle' });
   await review.waitFor('!document.querySelector(".pd-activity-update")');
 
@@ -145,7 +141,7 @@ if (process.argv[1]?.endsWith('update-scenarios.mjs') && process.argv.includes('
     evaluate:async expression=>{compile(expression);return 0;},
     waitFor:async expression=>compile(expression),assert:async expression=>compile(expression),
     record:async(_name,expression)=>compile(expression),
-    click:async()=>{},clickText:async()=>{},screenshot:async()=>{},settle:async()=>{},
+    click:async()=>{},clickText:async()=>{},key:async()=>{},screenshot:async()=>{},settle:async()=>{},
   });
   console.log(`Prepared ${count} update expressions: syntax valid; no browser launched.`);
 }

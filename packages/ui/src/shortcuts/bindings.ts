@@ -20,6 +20,7 @@ export const SHORTCUT_BINDINGS: readonly ShortcutBinding[] = [
 	{ id: 'search', keys: 'Ctrl+K', labelKey: 'settings.shortcutSearch', scope: 'global' },
 	{ id: 'commandPalette', keys: 'Ctrl+Shift+P', labelKey: 'settings.shortcutPalette', scope: 'global' },
 	{ id: 'toggleSidebar', keys: 'Ctrl+B', labelKey: 'settings.shortcutSidebar', scope: 'global' },
+	{ id: 'focusChats', keys: 'Ctrl+Alt+U', labelKey: 'sidebar.focusChats', scope: 'global' },
 	{ id: 'newSession', keys: 'Ctrl+N', labelKey: 'sidebar.newSession', scope: 'global' },
 	{ id: 'openProject', keys: 'Ctrl+O', labelKey: 'sidebar.openProject', scope: 'global' },
 	{ id: 'toggleTerminal', keys: 'Ctrl+`', labelKey: 'settings.shortcutTerminal', scope: 'global' },

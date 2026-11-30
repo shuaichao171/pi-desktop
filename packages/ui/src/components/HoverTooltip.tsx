@@ -29,6 +29,8 @@ export interface HoverTooltipProps {
 	openDelayMs?: number;
 	/** Fires once each time the hint actually opens (lazy content trigger). */
 	onOpen?: () => void;
+	/** Optional surface style for richer hints, without changing placement or dismissal. */
+	className?: string;
 }
 
 type TriggerProps = ButtonHTMLAttributes<HTMLButtonElement> & RefAttributes<HTMLButtonElement>;
@@ -39,7 +41,7 @@ const CLOSE_DELAY = 180;
 const interactivePopoverOpen = () => [...document.querySelectorAll<HTMLElement>('.pd-sidebar-popover, .pd-composer-config-popover, .pd-search-dialog')].some(element => element.getClientRects().length > 0 && getComputedStyle(element).visibility !== 'hidden');
 
 /** A layout-neutral hint for a native button, including aria-disabled buttons. */
-export function HoverTooltip({ children, title, description, shortcut, disabled = false, align = 'center', side: preferredSide = 'top', interactive = false, openDelayMs = 0, onOpen }: HoverTooltipProps) {
+export function HoverTooltip({ children, title, description, shortcut, disabled = false, align = 'center', side: preferredSide = 'top', interactive = false, openDelayMs = 0, onOpen, className }: HoverTooltipProps) {
 	const trigger = children as ReactElement<TriggerProps>;
 	const triggerRef = useRef<HTMLButtonElement | null>(null);
 	const tooltipRef = useRef<HTMLDivElement | null>(null);
@@ -260,7 +262,7 @@ export function HoverTooltip({ children, title, description, shortcut, disabled 
 				ref={tooltipRef}
 				id={tooltipId}
 				role="tooltip"
-				className={`pd-hover-tooltip${description != null ? ' has-description' : ''}`}
+				className={`pd-hover-tooltip${description != null ? ' has-description' : ''}${className ? ` ${className}` : ''}`}
 				data-side={position?.side ?? preferredSide}
 				style={{ left: position?.left ?? 0, top: position?.top ?? 0, zIndex: position?.zIndex, transformOrigin: position?.origin, visibility: position ? 'visible' : 'hidden', pointerEvents: interactive ? undefined : 'none' }}
 				onPointerEnter={() => { pointerInTooltip.current = true; clearCloseTimer(); }}

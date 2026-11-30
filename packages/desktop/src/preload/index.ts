@@ -223,6 +223,7 @@ const bridge: AgentBridge = {
 	setAppLocale: (locale) => invoke(IPC_CHANNELS.appSetLocale, locale),
 	getUpdateState: () => invoke(IPC_CHANNELS.updateState),
 	checkForUpdates: (autoInstall?: boolean) => invoke(IPC_CHANNELS.updateCheck, autoInstall === true),
+	downloadUpdate: () => invoke(IPC_CHANNELS.updateDownload),
 	installUpdate: () => invoke(IPC_CHANNELS.updateInstall),
 	onUpdateStateChanged,
 	getDesktopSettings: () => invoke(IPC_CHANNELS.desktopSettingsGet),

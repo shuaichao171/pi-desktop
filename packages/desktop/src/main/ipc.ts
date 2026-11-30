@@ -1541,7 +1541,7 @@ const mainOnlyChannels = new Set<string>([
 	IPC_CHANNELS.pluginCatalog, IPC_CHANNELS.pluginMutate, IPC_CHANNELS.pluginPreview, IPC_CHANNELS.pluginRevealPath, IPC_CHANNELS.pluginPickDirectory, IPC_CHANNELS.pluginDiscover,
 	IPC_CHANNELS.agentSetExtensionEnabled, PLUGIN_UPDATE_CHANNELS.checkPluginUpdate,
 	AGENT_RUNTIME_CHANNELS.installAgent, AGENT_RUNTIME_CHANNELS.cancelAgentInstall, AGENT_RUNTIME_CHANNELS.listAgentInstalls, AGENT_RUNTIME_CHANNELS.openAgentLogin,
-	IPC_CHANNELS.updateCheck, IPC_CHANNELS.updateInstall,
+	IPC_CHANNELS.updateCheck, IPC_CHANNELS.updateDownload, IPC_CHANNELS.updateInstall,
 	IPC_CHANNELS.automationSnapshot, IPC_CHANNELS.automationSave, IPC_CHANNELS.automationSetEnabled, IPC_CHANNELS.automationDelete, IPC_CHANNELS.automationRun, IPC_CHANNELS.automationCancelRun,
 	IPC_CHANNELS.workspaceOpenFolder, IPC_CHANNELS.workspaceReadFile,
 	IPC_CHANNELS.workspaceCreateEntry, IPC_CHANNELS.workspaceRenameEntry, IPC_CHANNELS.workspaceDeleteEntry,
@@ -2274,6 +2274,10 @@ export function registerIpc(options: {
 	handleRendererInvoke(IPC_CHANNELS.updateCheck, (event, autoInstall?: unknown) => {
 		if (isPaiSender(event) || isPaneSender(event)) throw new Error('Install updates from the main Pi Desktop window');
 		return updateService.check(autoInstall === true);
+	});
+	handleRendererInvoke(IPC_CHANNELS.updateDownload, (event) => {
+		if (isPaiSender(event) || isPaneSender(event)) throw new Error('Install updates from the main Pi Desktop window');
+		return updateService.download();
 	});
 	handleRendererInvoke(IPC_CHANNELS.updateInstall, (event) => {
 		if (isPaiSender(event) || isPaneSender(event)) throw new Error('Install updates from the main Pi Desktop window');

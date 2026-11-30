@@ -84,7 +84,11 @@ test('Activity bar 手机远控 entry and the remote-control page layout (SSR)',
     assert.equal(page.includes('data-setting="remote-access-enabled"'), false, 'page switches do not duplicate Settings data-setting hooks');
     assert.equal(page.includes('data-setting="remote-tailscale"'), false);
     const groups = (html) => [...html.matchAll(/<section class="pd-settings-group" aria-label="([^"]+)"/g)].map((match) => match[1]);
-    assert.deepEqual(groups(page), ['remote.page.groupStatus', 'remote.page.groupApp', 'settings.remote.groupPairing', 'settings.remote.groupDevices', 'remote.page.groupNetwork', 'settings.remote.groupTunnels'].map((key) => translate(key)));
+    assert.deepEqual(groups(page), ['remote.page.groupApp', 'settings.remote.groupPairing', 'settings.remote.groupDevices', 'remote.page.groupNetwork', 'settings.remote.groupTunnels'].map((key) => translate(key)));
+    assert.match(page, /class="pd-remote-overview[^\"]*"[^>]*data-remote-status="loading"/, 'before the state arrives, the overview reports loading rather than an off server');
+    assert.ok(page.includes('pd-remote-metrics'), 'the overview exposes connection and device metrics');
+    assert.match(page, /<details class="pd-remote-advanced"[^>]*>/, 'advanced network settings are available in a disclosure');
+    assert.doesNotMatch(page, /<details class="pd-remote-advanced"[^>]*\sopen(?:=|[ >])/, 'advanced settings begin collapsed');
     assert.match(page, /<div class="pd-remote-connect"><section class="pd-settings-group" aria-label="安装手机 App">/, 'installing the app sits beside pairing');
     const settingsHtml = renderToStaticMarkup(createElement(RemoteAccessPanel));
     assert.deepEqual(groups(settingsHtml), ['settings.remote.groupService', 'settings.remote.groupTunnels', 'settings.remote.groupPairing', 'settings.remote.groupDevices'].map((key) => translate(key)), 'Settings keeps its original order');

@@ -162,9 +162,26 @@ class UpdateService {
 		return !this.installing && !this.servicesClosedForInstall && !this.checkAttempt?.failed;
 	}
 
+	/** Keep release details scoped to their version, including feeds that supply them inline. */
+	private releaseMetadata(info: { version: string; releaseNotes?: unknown; releaseDate?: unknown }): Partial<UiUpdateState> {
+		const patch: Partial<UiUpdateState> = { availableVersion: info.version };
+		if (this.state.availableVersion !== info.version) {
+			patch.releaseNotes = undefined;
+			patch.releaseDate = undefined;
+		}
+		const notes = typeof info.releaseNotes === 'string' ? info.releaseNotes
+			: Array.isArray(info.releaseNotes) ? info.releaseNotes.map((entry: unknown) => {
+				if (!entry || typeof entry !== 'object' || !('note' in entry) || typeof entry.note !== 'string') return '';
+				return 'version' in entry && typeof entry.version === 'string' ? `## ${entry.version}\n${entry.note}` : entry.note;
+			}).filter(Boolean).join('\n\n') : undefined;
+		if (notes?.trim()) patch.releaseNotes = notes.replace(/\0/g, '').slice(0, 20_000);
+		if (typeof info.releaseDate === 'string') patch.releaseDate = info.releaseDate;
+		return patch;
+	}
+
 	/** Best-effort changelog for the hover hint; GitHub feeds publish it as the release body. */
 	private async fetchReleaseNotes(version: string): Promise<void> {
-		if (!this.feedUrl || !isGitHubReleaseFeedUrl(this.feedUrl) || this.notesVersion === version) return;
+		if (!this.feedUrl || !isGitHubReleaseFeedUrl(this.feedUrl) || this.notesVersion === version || this.state.releaseNotes?.trim()) return;
 		this.notesVersion = version;
 		const feed = this.feedUrl.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/releases\//);
 		if (!feed) return;
@@ -186,7 +203,7 @@ class UpdateService {
 		}
 	}
 
-/** Downloads the previously found update; explicit consent is the install() click or the auto-install preference. */
+	/** Downloads the previously found update after a download/install click or the auto-install preference. */
 	private async startDownload(): Promise<void> {
 		const attempt = this.checkAttempt;
 		this.publish({ phase: 'downloading', progressPercent: 0, error: undefined });
@@ -218,9 +235,8 @@ class UpdateService {
 			if (process.platform === 'win32') {
 				(updater as import('electron-updater').NsisUpdater).installDirectory = dirname(process.env.PI_DESKTOP_EXEC_PATH ?? process.execPath);
 			}
-			// Downloads never start from the updater itself: only an explicit install
-			// request (button click or the auto-install preference) chains into one.
-			// (plus release notes) and the download starts when the user consents.
+			// Downloads start only after an explicit download/install request or the
+			// auto-install preference; a background check just fetches metadata.
 			updater.autoDownload = false;
 			updater.autoInstallOnAppQuit = false;
 			updater.allowDowngrade = false;
@@ -231,8 +247,8 @@ class UpdateService {
 			updater.on('update-available', (info) => {
 				if (this.acceptsUpdateEvents() && ['checking', 'available', 'downloading'].includes(this.state.phase)) {
 					// downloadUpdate() re-emits this event mid-download; keep that phase.
-					if (this.state.phase !== 'downloading') this.publish({ phase: 'available', availableVersion: info.version, progressPercent: undefined });
-					else this.publish({ availableVersion: info.version });
+					if (this.state.phase !== 'downloading') this.publish({ phase: 'available', ...this.releaseMetadata(info), progressPercent: undefined });
+					else this.publish(this.releaseMetadata(info));
 					void this.fetchReleaseNotes(info.version);
 				}
 			});
@@ -248,7 +264,7 @@ class UpdateService {
 			});
 			updater.on('update-downloaded', (info) => {
 				if (!this.acceptsUpdateEvents() || !['checking', 'downloading'].includes(this.state.phase)) return;
-				this.publish({ phase: 'ready', availableVersion: info.version, progressPercent: 100, error: undefined });
+				this.publish({ phase: 'ready', ...this.releaseMetadata(info), progressPercent: 100, error: undefined });
 				if (this.state.installRequested) void this.installReadyUpdate().catch(() => { /* Error state is published by installation. */ });
 			});
 			// Installers can report failure through this event without throwing from quitAndInstall.
@@ -290,6 +306,25 @@ class UpdateService {
 			return this.getState();
 		})();
 		return this.checkPromise;
+	}
+
+	/** Sidebar downloads leave the running app alone until the user chooses to install. */
+	async download(): Promise<void> {
+		if (this.installing || this.state.installRequested) return;
+		if (this.servicesClosedForInstall) throw new Error(this.state.error || 'Restart the app before retrying.');
+		if (this.state.phase === 'downloading' || this.state.phase === 'ready') return;
+		if (this.state.phase !== 'available' && !(['checking', 'error'].includes(this.state.phase) && this.state.availableVersion)) {
+			throw new Error('No available update is ready to download.');
+		}
+		const retry = this.state.phase === 'error';
+		if (retry || this.state.phase === 'checking') {
+			// Retire the failed metadata attempt before creating a new one. A late
+			// rejection keeps its old attempt token and cannot fail this retry.
+			if (this.checkPromise) await this.checkPromise;
+			if (retry && this.state.phase === 'error') await this.check();
+		}
+		// Another click or an auto-install request may have started while retrying.
+		if (this.state.phase === 'available' && !this.state.installRequested) await this.startDownload();
 	}
 
 	async install(): Promise<void> {

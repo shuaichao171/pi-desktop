@@ -49,7 +49,7 @@ const stubs = {
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (stubs[specifier]) return { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true };
-    if (specifier.startsWith('./') && context.parentURL && new URL(context.parentURL).pathname.endsWith('.ts') && !/\.[cm]?[jt]s$/.test(specifier)) {
+    if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL && new URL(context.parentURL).pathname.endsWith('.ts') && !/\.[cm]?[jt]s$/.test(specifier)) {
       return nextResolve(`${specifier}.ts`, context);
     }
     return nextResolve(specifier, context);
@@ -279,7 +279,7 @@ test('hosted pai windows route to their own agent and lose main-window-only feat
   assert.equal(call(paiSender, channels.appInfo).windowMode, 'pai');
   assert.equal(call(mainSender, channels.appInfo).windowMode, 'full');
   assert.deepEqual(call(paiSender, channels.updateState), { phase: 'unavailable', unavailableReason: 'unsupported', currentVersion: '0.1.7-test' });
-  for (const channel of [channels.updateCheck, channels.updateInstall]) assert.throws(() => call(paiSender, channel), /主窗口|main Pi Desktop window/);
+  for (const channel of [channels.updateCheck, channels.updateDownload, channels.updateInstall]) assert.throws(() => call(paiSender, channel), /主窗口|main Pi Desktop window/);
   for (const channel of [channels.automationSnapshot, channels.automationSave, channels.automationSetEnabled, channels.automationDelete, channels.automationRun, channels.automationCancelRun]) {
     // Refused either centrally (rendererIpc restriction) or by the handler gate.
     assert.throws(() => call(paiSender, channel), /主窗口|main Pi Desktop window/);

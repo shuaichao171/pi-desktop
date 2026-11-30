@@ -1,5 +1,5 @@
 // Activity bar 手机远控: the phone button sits between the sidebar toggle and Automations,
-// opens the remote-control page (status → install app beside pairing → devices → network/tunnels) and
+// opens the remote-control page (overview → install app beside pairing → devices → advanced settings) and
 // toggles back to the chat on a second click.
 // node tests/fixtures/model-settings/run.mjs --run --theme=dark --scenario=../remote-access/page.mjs
 // node tests/fixtures/model-settings/run.mjs --run --theme=light --scenario=../remote-access/page.mjs
@@ -21,21 +21,50 @@ async function installRunningRemoteAccess() {
       sessionId: 'phone-1', label: 'Pixel 9', deviceType: 'mobile', os: 'android', role: 'full', scopes: ['chat:read', 'chat:operate', 'workspace:read'],
       createdAt: new Date(now - 86400000).toISOString(), lastSeenAt: new Date(now - 60000).toISOString(), expiresAt: new Date(now + 29 * 86400000).toISOString(),
       connected: true, connectedAt: new Date(now - 600000).toISOString(), remoteAddress: '192.168.1.40',
+    }, {
+      sessionId: 'phone-2', label: '备用手机', deviceType: 'mobile', os: 'android', role: 'read-only', scopes: ['chat:read', 'workspace:read'],
+      createdAt: new Date(now - 86400000).toISOString(), lastSeenAt: new Date(now - 3600000).toISOString(), expiresAt: new Date(now + 29 * 86400000).toISOString(),
+      connected: false, connectedAt: null, remoteAddress: null,
     }],
   };
-  window.__remoteReview = { state };
+  // Deliberately put the offline session first; the view should prioritize online phones.
+  state.sessions.reverse();
+  const calls = [];
+  const publish = () => window.__modelReview.emit('onRemoteAccessChanged', structuredClone(state));
+  window.__remoteReview = { state, calls, publish };
   const lan = state.endpoints[0];
+  const loopback = state.endpoints[1];
   bridge.getRemoteAccessState = async () => structuredClone(state);
   bridge.setRemoteAccessConfig = async patch => {
+    calls.push({ action: 'config', patch: structuredClone(patch) });
     Object.assign(state.config, patch);
-    if (patch.exposureMode === 'lan') state.endpoints = [lan, ...state.endpoints.filter(ep => ep.kind === 'loopback')];
+    if (patch.enabled !== undefined) {
+      state.running = patch.enabled;
+      state.endpoints = patch.enabled ? [lan, loopback] : [];
+      if (!patch.enabled) state.sessions = state.sessions.map(session => ({ ...session, connected: false, connectedAt: null }));
+    }
+    if (patch.exposureMode === 'lan') state.endpoints = [lan, loopback];
+    publish();
     return structuredClone(state);
   };
   const create = bridge.createRemotePairing;
-  bridge.createRemotePairing = async input => ({
-    ...await create(input), endpointUrl: input.endpointUrl,
-    pairingUrl: 'pidesktop://pair?url=' + encodeURIComponent(input.endpointUrl) + '&code=fixture-code',
-  });
+  bridge.createRemotePairing = async input => {
+    calls.push({ action: 'pair', input: structuredClone(input) });
+    const base = await create(input);
+    const created = {
+      ...base, grant: { ...base.grant, id: 'grant-' + calls.length, role: input.role }, endpointUrl: input.endpointUrl,
+      pairingUrl: 'pidesktop://pair?url=' + encodeURIComponent(input.endpointUrl) + '&code=fixture-code',
+    };
+    state.pairingGrants.push(created.grant);
+    publish();
+    return created;
+  };
+  bridge.revokeRemoteSession = async sessionId => {
+    calls.push({ action: 'revoke', sessionId });
+    state.sessions = state.sessions.filter(session => session.sessionId !== sessionId);
+    publish();
+    return structuredClone(state);
+  };
   bridge.refreshRemoteNetwork = async () => structuredClone(state);
 }
 
@@ -56,29 +85,41 @@ export default async function remoteControlPageScenarios(review) {
 
   await review.assert(`${railOrder} === 'pd-activity-sessions,pd-activity-remote,pd-activity-automations,pd-activity-plugins'`, 'The phone button sits between the sidebar toggle and Automations');
   await review.assert("document.querySelector('.pd-activity-remote')?.getAttribute('aria-label') === '手机远控'", 'The phone button is labelled 手机远控');
+  await review.assert("document.querySelector('.pd-sidebar').classList.contains('is-open')", 'The wide chat starts with its conversation sidebar open');
   await review.click('.pd-activity-remote');
   await review.waitFor("Boolean(document.querySelector('.pd-remote-page [data-remote-variant=page] .pd-remote-status-card'))");
   await review.assert("document.querySelector('.pd-activity-remote').classList.contains('is-active') && document.querySelector('.pd-chat-view-host').hidden", 'The remote view replaces the chat and marks the rail entry active');
-  await review.assert("[...document.querySelectorAll('.pd-remote-page .pd-settings-group > .pd-settings-group-head h3')].map((h) => h.textContent).join(',') === '服务状态,安装手机 App,手机配对,已配对设备,网络设置,私网与公网穿透'", 'The page leads with status, installing the app, pairing and devices; network and tunnel settings follow');
+  await review.assert("[...document.querySelectorAll('.pd-remote-page .pd-settings-group > .pd-settings-group-head h3')].map((h) => h.textContent).join(',') === '安装手机 App,手机配对,已配对设备,网络设置,私网与公网穿透'", 'The overview leads into app installation, pairing and devices, with network controls in advanced settings');
+  await review.assert("document.querySelector('.pd-remote-overview')?.getAttribute('data-remote-status') === 'connected' && Boolean(document.querySelector('.pd-remote-metrics'))", 'The overview identifies an active phone connection and shows its metrics');
+  await review.assert("!document.querySelector('.pd-remote-advanced').open && Boolean(document.querySelector('.pd-remote-pairing-empty'))", 'Advanced network settings start collapsed and pairing has an explanatory empty state');
+  await review.assert("[...document.querySelectorAll('.pd-remote-page [data-session-id]')].map(node => node.dataset.sessionId).join(',') === 'phone-1,phone-2' && document.querySelector('[data-session-id=phone-2]').textContent.includes('离线')", 'The device list explicitly distinguishes online and offline phones');
+  await review.assert("document.querySelector('.pd-sidebar')?.getBoundingClientRect().width <= 1", 'The remote overview does not compete with the conversation sidebar');
   await review.assert("!document.querySelector('.pd-remote-page [data-role=pairing-needs-server]')", 'No “turn on the service” hint while the service runs');
   await review.assert("!document.querySelector('.pd-remote-page [data-role=unreachable-note]')", 'No reachability warning while a LAN address is advertised');
   await review.assert("Boolean(document.querySelector('.pd-remote-page [data-testid=remote-app-download] svg[aria-label=\"Pi Desktop Remote 下载二维码\"]'))", 'The download card shows its QR');
   await review.assert("document.querySelector('.pd-remote-page [data-testid=remote-app-download]').textContent.includes('Android · 最新版本')", 'A non-release build points at the latest release');
   await review.assert(`${connectLayout} === 'side-by-side'`, 'Installing the app sits beside pairing on a wide page');
+  await review.assert("document.querySelector('.pd-remote-pairing-fields .is-device input').getBoundingClientRect().height <= 44", 'The device note remains a single-line input on a wide page');
   await review.screenshot('remote-page-top');
 
   await review.click('.pd-remote-page [data-action=create-remote-pairing]');
   await review.waitFor("Boolean(document.querySelector('.pd-remote-page [data-testid=remote-pairing-qr] svg'))");
+  await review.assert("!document.querySelector('.pd-remote-pairing-empty') && !document.querySelector('.pd-remote-pairing-link').open", 'The generated QR replaces its empty state and keeps the raw pairing URL collapsed');
   await review.evaluate("document.querySelector('.pd-remote-page [data-testid=remote-pairing-qr]').scrollIntoView({ block: 'center' })");
   await review.screenshot('remote-page-qr');
 
+  await review.click('.pd-remote-advanced > summary');
+  await review.assert("document.querySelector('.pd-remote-advanced').open && Boolean(document.querySelector('.pd-remote-advanced input[aria-label=\"主机名称\"]'))", 'Advanced settings can be expanded to edit the machine and network');
   await review.evaluate("document.querySelector('.pd-remote-page-scroll').scrollTop = 1e6");
   await review.screenshot('remote-page-settings');
+  await review.click('.pd-remote-advanced > summary');
 
   await review.viewport(680, 900);
   await review.settle();
   await review.evaluate("document.querySelector('.pd-remote-page-scroll').scrollTop = 0");
   await review.assert(`${connectLayout} === 'stacked'`, 'A narrow page stacks the download card above pairing');
+  await review.assert("document.querySelector('.pd-remote-pairing-fields .is-device input').getBoundingClientRect().height <= 44", 'The device note does not inherit a tall flex basis in a narrow layout');
+  await review.assert("document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('.pd-remote-page-content, .pd-remote-overview, .pd-remote-connect')].every(node => node.scrollWidth <= node.clientWidth + 1)", 'The overview and connection cards fit a narrow window without horizontal overflow');
   await review.screenshot('remote-page-narrow');
   await review.evaluate("document.querySelector('.pd-remote-page [data-testid=remote-app-download]').closest('.pd-settings-group').scrollIntoView({ block: 'start' })");
   await review.screenshot('remote-page-narrow-connect');
@@ -86,27 +127,59 @@ export default async function remoteControlPageScenarios(review) {
   await review.settle();
 
   // Loopback only: the status card says why a phone cannot connect and offers the fix.
-  await review.evaluate("(() => { const s = window.__remoteReview.state; s.config = { ...s.config, exposureMode: 'local-only' }; s.bindHost = '127.0.0.1'; s.endpoints = s.endpoints.filter((ep) => ep.kind === 'loopback'); window.__modelReview.emit('onRemoteAccessChanged', structuredClone(s)); })()");
+  await review.evaluate("(() => { const s = window.__remoteReview.state; s.config = { ...s.config, exposureMode: 'local-only' }; s.bindHost = '127.0.0.1'; s.endpoints = s.endpoints.filter((ep) => ep.kind === 'loopback'); s.sessions = s.sessions.map(session => ({ ...session, connected: false, connectedAt: null })); window.__remoteReview.publish(); })()");
   await review.waitFor("Boolean(document.querySelector('.pd-remote-page [data-role=unreachable-note] [data-action=remote-use-lan]'))");
+  await review.assert("document.querySelector('.pd-remote-overview').dataset.remoteStatus === 'unreachable'", 'A running loopback-only server is not presented as phone-ready');
   await review.evaluate("document.querySelector('.pd-remote-page-scroll').scrollTop = 0");
   await review.screenshot('remote-page-local-only');
   await review.click('.pd-remote-page [data-action=create-remote-pairing]');
   await review.waitFor("document.querySelector('.pd-remote-page .pd-remote-code-box')?.textContent.includes('127.0.0.1')");
   await review.click('.pd-remote-page [data-action=remote-use-lan]');
   await review.waitFor("!document.querySelector('.pd-remote-page [data-testid=remote-pairing-qr]')");
+  await review.assert("document.querySelector('.pd-remote-overview').dataset.remoteStatus === 'ready'", 'A reachable server with no connected phone is ready to pair');
   await review.click('.pd-remote-page [data-action=create-remote-pairing]');
   await review.waitFor("document.querySelector('.pd-remote-page .pd-remote-code-box')?.textContent.includes('192.168.1.23')");
+  await review.evaluate("window.__remoteReview.state.pairingGrants = []; window.__remoteReview.publish()");
+  await review.waitFor("!document.querySelector('[data-testid=remote-pairing-qr]') && Boolean(document.querySelector('.pd-remote-pairing-empty'))");
+  await review.click('.pd-remote-page [data-action=create-remote-pairing]');
+  await review.waitFor("Boolean(document.querySelector('[data-testid=remote-pairing-qr]'))");
 
   // Service off: pairing explains what to do first.
   await review.evaluate("(() => { const s = window.__remoteReview.state; s.running = false; s.config = { ...s.config, enabled: false }; s.endpoints = []; s.sessions = []; window.__modelReview.emit('onRemoteAccessChanged', structuredClone(s)); })()");
   await review.waitFor("Boolean(document.querySelector('.pd-remote-page [data-role=pairing-needs-server]')) && !document.querySelector('.pd-remote-page [data-testid=remote-pairing-qr]')");
+  await review.assert("document.querySelector('.pd-remote-overview').dataset.remoteStatus === 'off' && document.querySelector('[data-action=create-remote-pairing]').disabled", 'An off server clearly disables pairing');
   await review.assert("!document.querySelector('.pd-remote-page [data-testid=remote-pairing-qr]')", 'Stopping the service drops the QR generated earlier');
   await review.evaluate("document.querySelector('.pd-remote-page-scroll').scrollTop = 0");
   await review.screenshot('remote-page-stopped');
 
+  await review.evaluate("window.__remoteReview.state.config.enabled = true; window.__remoteReview.publish()");
+  await review.waitFor("document.querySelector('.pd-remote-overview').dataset.remoteStatus === 'starting'");
+  await review.evaluate("window.__remoteReview.state.error = '模拟端口被占用'; window.__remoteReview.publish()");
+  await review.waitFor("document.querySelector('.pd-remote-overview').dataset.remoteStatus === 'error'");
+  await review.assert("document.querySelector('.pd-remote-page [role=alert]').textContent.includes('模拟端口被占用')", 'Startup failure remains visible with its reason');
+  await review.screenshot('remote-page-error');
+  await review.evaluate("(() => { const s = window.__remoteReview.state; s.error = null; s.running = true; s.endpoints = [{ id: 'rtc', kind: 'webrtc', label: 'WebRTC', httpBaseUrl: 'webrtc://fixture', wsBaseUrl: 'webrtc://fixture', isHttps: false, isDefault: true }]; s.webRtc = { status: 'online', error: null }; s.cloudflare = { ...s.cloudflare, mode: 'quick', status: 'error', error: '模拟隧道连接失败' }; window.__remoteReview.publish(); })()");
+  await review.waitFor("document.querySelector('.pd-remote-overview').dataset.remoteStatus === 'ready'");
+  await review.assert("Boolean(document.querySelector('.pd-remote-network-warning')) && !document.querySelector('.pd-remote-advanced').open", 'Tunnel issues stay visible even when advanced settings are collapsed');
+  await review.click('.pd-remote-advanced > summary');
+  await review.assert("!document.querySelector('[data-role=plaintext-note]')", 'WebRTC is not incorrectly labelled as unencrypted HTTP');
+
   await review.click('.pd-activity-remote');
   await review.waitFor("!document.querySelector('.pd-chat-view-host').hidden");
   await review.assert("!document.querySelector('.pd-activity-remote').classList.contains('is-active')", 'A second click returns to the chat');
+  await review.assert("document.querySelector('.pd-sidebar').classList.contains('is-open') && document.querySelector('.pd-sidebar').getBoundingClientRect().width > 1", 'Returning from the remote page restores the open conversation sidebar');
+  await review.click('.pd-activity-sessions');
+  await review.waitFor("!document.querySelector('.pd-sidebar').classList.contains('is-open')");
+  await review.click('.pd-activity-remote');
+  await review.waitFor("document.querySelector('.pd-chat-view-host').hidden");
+  await review.click('.pd-activity-remote');
+  await review.waitFor("!document.querySelector('.pd-chat-view-host').hidden");
+  await review.assert("!document.querySelector('.pd-sidebar').classList.contains('is-open') && document.querySelector('.pd-sidebar').getBoundingClientRect().width <= 1", 'A previously closed conversation sidebar stays closed after visiting the remote page');
+  await review.click('.pd-activity-remote');
+  await review.waitFor("document.querySelector('.pd-chat-view-host').hidden");
+  await review.click('.pd-activity-sessions');
+  await review.waitFor("!document.querySelector('.pd-chat-view-host').hidden && document.querySelector('.pd-sidebar').classList.contains('is-open')");
+  await review.assert("!document.querySelector('.pd-activity-remote').classList.contains('is-active')", 'The conversation entry leaves the remote page and explicitly opens its sidebar');
 
   await review.reloadWithFixture(`(() => {
     const bridge = window.piDesktop, info = bridge.getAppInfo;
@@ -115,4 +188,18 @@ export default async function remoteControlPageScenarios(review) {
   await review.click('.pd-activity-remote');
   await review.waitFor("document.querySelector('[data-testid=remote-app-download]')?.textContent.includes('此版本未随附 Android 安装包')");
   await review.assert("!document.querySelector('[data-testid=remote-app-download] svg, [data-action=copy-app-download]') && Boolean(document.querySelector('[data-action=open-app-download]'))", 'A release without an APK offers its release page without an invalid QR or copy link');
+
+  // A first-load failure must leave refresh usable even though there is no state yet.
+  await review.reloadWithFixture(`(() => {
+    const bridge = window.piDesktop, getState = bridge.getRemoteAccessState;
+    const calls = window.__remoteRetryReview = { reads: 0, refreshes: 0 };
+    bridge.getRemoteAccessState = async () => { calls.reads++; throw new Error('模拟首次状态读取失败'); };
+    bridge.refreshRemoteNetwork = async () => { calls.refreshes++; return getState.call(bridge); };
+  })()`);
+  await review.click('.pd-activity-remote');
+  await review.waitFor("document.querySelector('.pd-remote-overview')?.dataset.remoteStatus === 'error'");
+  await review.assert("document.querySelector('.pd-remote-page [role=alert]')?.textContent.includes('模拟首次状态读取失败') && !document.querySelector('.pd-remote-service-actions > button').disabled", 'An initial state-read error shows its reason and leaves refresh enabled');
+  await review.click('.pd-remote-service-actions > button');
+  await review.waitFor("document.querySelector('.pd-remote-overview')?.dataset.remoteStatus === 'off'");
+  await review.assert("window.__remoteRetryReview.reads > 0 && window.__remoteRetryReview.refreshes === 1 && !document.querySelector('.pd-remote-page [role=alert]') && !document.querySelector('.pd-remote-enable-control [role=switch]').disabled", 'Refresh recovers the initial failure, clears its alert and enables the service switch');
 }

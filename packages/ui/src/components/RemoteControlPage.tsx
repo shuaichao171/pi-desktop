@@ -17,7 +17,6 @@ export function RemoteControlPage() {
 					<header className="pd-remote-page-intro">
 						<span className="pd-remote-page-avatar" aria-hidden="true"><Icon name="smartphone" width="26" height="26" /></span>
 						<div>
-							<span className="pd-remote-page-eyebrow">{t('remote.page.eyebrow')}</span>
 							<h1>{t('remote.page.title')}</h1>
 							<p>{t('remote.page.description')}</p>
 						</div>

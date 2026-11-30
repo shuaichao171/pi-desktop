@@ -24,6 +24,7 @@ export default async function automationPluginScenarios(review) {
     bridge.cancelAutomationRun=async id=>{state.cancels.push(id);Object.assign(state.automations.runs.find(run=>run.id===id),{status:'cancelled',finishedAt:'2026-09-26T01:03:00Z',retryAt:null,error:'任务已停止'});state.automations.revision++;return clone(state.automations);};
   })()`);
   await review.click('.pd-activity-plugins');
+  await review.clickText('.pd-plugins-tabs button', '已安装');
   await review.waitFor('Boolean(document.querySelector(".pd-plugin-card-main"))');
   await review.click('.pd-plugin-card-main');
   await review.clickText('.pd-plugin-update-check button','检查更新版本');
