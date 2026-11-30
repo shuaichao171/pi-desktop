@@ -122,6 +122,10 @@
 @media (hover: none) { .pd-model-settings-model-tools { position: static; opacity: 1; transform: none; box-shadow: none; background: transparent; } }
 .pd-model-settings-current-badge { margin-right: 4px; padding: 0 8px; border-radius: var(--pd-radius-pill, 999px); background: color-mix(in srgb, var(--pd-brand) 15%, transparent); color: var(--pd-brand); font-size: var(--pd-font-xs); font-weight: var(--pd-weight-semibold); line-height: 20px; white-space: nowrap; }
 .pd-model-settings-form { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.pd-cc-import-review { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-sm); background: var(--pd-surface); font-size: var(--pd-font-sm); }
+.pd-cc-import-review > p { margin: 0; }
+.pd-cc-import-script { display: block; width: 100%; min-height: 180px; margin-top: 8px; padding: 10px; resize: vertical; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-sm); background: var(--pd-bg); color: var(--pd-text); font: var(--pd-font-xs)/1.6 var(--pd-font-mono); }
+.pd-model-dialog textarea:focus-visible { outline: 2px solid var(--pd-focus-border); outline-offset: 2px; }
 .pd-model-settings-form h3, .pd-model-settings-form h4 { margin: 0; font-size: var(--pd-font-base); font-weight: var(--pd-weight-semibold); }
 .pd-model-settings-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); }
 .pd-model-settings-field input, .pd-model-settings-field select { width: 100%; min-width: 0; height: 33px; padding: 0 8px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-sm); background: var(--pd-bg); color: var(--pd-text); font-size: var(--pd-font-caption); }

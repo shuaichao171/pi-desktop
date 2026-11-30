@@ -373,6 +373,8 @@ export interface UiSaveCustomProviderRequest {
   apiKey?: string;
   headers?: UiProviderHeaders;
   useSystemProxy?: boolean;
+  /** Optional, explicitly reviewed import; saved atomically with a new provider. */
+  usageQuery?: import('./managementFeatures').UiUsageQueryConfig;
   models: UiCustomProviderModel[];
   mode?: 'create' | 'update';
 }
