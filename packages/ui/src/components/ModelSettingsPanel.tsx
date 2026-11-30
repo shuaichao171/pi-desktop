@@ -12,6 +12,7 @@ import { providerInitial, providerMarkStyle } from '../providerMark';
 import './modelSettingsPanel.css';
 import { advertisedThinkingMap, supportedThinkingLevels, THINKING_LEVELS, toggleThinkingLevel } from '../thinkingLevelMapEditor';
 import { CcSwitchImportError, parseCcSwitchLink, type CcSwitchImport } from '../ccSwitchImport';
+import { CcSwitchProtocolControls } from './CcSwitchProtocolControls';
 
 const PROTOCOLS: { value: UiProviderApi; label: string }[] = [
 	{ value: 'openai-completions', label: 'OpenAI Chat Completions' },
@@ -362,6 +363,27 @@ function ModelEditor({ model, api, disabled, onSave, onCancel, onDirtyChange, on
 	</form>;
 }
 
+export function ExternalCcSwitchImportDialog({ request, onClose }: { request: import('@pidesktop/shared').CcSwitchImportRequest; onClose(): void }) {
+	const { t } = useT();
+	const status = useChatStore(state => state.status);
+	const save = useChatStore(state => state.saveCustomProvider);
+	const [parsed] = useState(() => { try { return { value: parseCcSwitchLink(request.link, useChatStore.getState().modelProviders.map(p => p.provider)), error: null }; } catch (error) { return { value: null, error: error instanceof CcSwitchImportError ? error.code : 'link' }; } });
+	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState(false);
+	const [confirmDiscard, setConfirmDiscard] = useState(false);
+	return <ModelSettingsDialog title={t('settings.ccImport.external')} view="external-ccswitch" busy={busy} onClose={() => parsed.value ? setConfirmDiscard(true) : onClose()}>
+		<p className="pd-model-settings-notice">{t('settings.ccImport.externalHint')}</p>
+		{parsed.error && <p className="pd-settings-error" role="alert">{t(`settings.ccImport.error.${parsed.error}`)}</p>}
+		{error && <p className="pd-settings-error" role="alert">{t('settings.ccImport.saveFailed')}</p>}
+		{parsed.value ? <ProviderEditor imported={parsed.value} disabled={busy || status === 'starting' || status === 'uninitialized'} onCancel={() => setConfirmDiscard(true)} onSave={async input => {
+			if (busy) return false; setBusy(true); setError(false);
+			try { await save(input); onClose(); return true; }
+			catch { setError(true); return false; }
+			finally { setBusy(false); }
+		}} /> : <button type="button" className="pd-btn pd-model-settings-button" onClick={onClose}>{t('settings.close')}</button>}
+		{confirmDiscard && <ModelSettingsDialog compact title={t('settings.discardTitle')} onClose={() => setConfirmDiscard(false)}><p>{t('settings.ccImport.discard')}</p><div className="pd-model-settings-form-actions"><button type="button" className="pd-btn pd-model-settings-button" onClick={() => setConfirmDiscard(false)}>{t('personalization.keepEditing')}</button><button type="button" data-action="discard-external-ccswitch" className="pd-btn pd-model-settings-button" onClick={onClose}>{t('personalization.discard')}</button></div></ModelSettingsDialog>}
+	</ModelSettingsDialog>;
+}
 type SettingsEditor = { kind: 'templates' } | { kind: 'cc-import' } | { kind: 'credentials'; provider: string } | { kind: 'edit'; provider: string } | { kind: 'create'; template?: ProviderTemplate; imported?: CcSwitchImport } | { kind: 'discover'; provider: UiModelProvider } | { kind: 'model'; provider: UiModelProvider; model?: UiModelSummary };
 
 export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftStateChange }: {
@@ -696,6 +718,7 @@ export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftSta
 		{editor && <ModelSettingsDialog view={editor.kind} title={t(editor.kind === 'cc-import' ? 'settings.ccImport.title' : editor.kind === 'model' ? editor.model ? 'settings.customModelEdit' : 'settings.customModelAdd' : editor.kind === 'discover' ? 'settings.providerFetchModels' : editor.kind === 'edit' ? 'settings.providerSettingsTitle' : 'settings.providerAdd')} busy={saving} onClose={closeEditor}>
 			{error && <div className="pd-settings-error" role="alert">{error}</div>}
 			{editor.kind === 'templates' ? <section className="pd-model-template-picker" data-template-picker>
+				<CcSwitchProtocolControls />
 				<button type="button" data-template="custom" data-autofocus className="pd-model-template-card is-custom" onClick={() => setEditor({ kind: 'create' })}><span className="pd-model-template-custom-icon" aria-hidden="true"><Icon name="plus" width="24" height="24" /></span><span className="pd-model-template-custom-copy"><strong>{t('settings.providerTemplateCustom')}</strong><span>{t('settings.providerTemplateCustomHint')}</span></span></button>
 				<button type="button" data-action="import-ccswitch" className="pd-model-template-card is-custom" onClick={() => setEditor({ kind: 'cc-import' })}><span className="pd-model-template-custom-icon" aria-hidden="true"><Icon name="copy" width="24" height="24" /></span><span className="pd-model-template-custom-copy"><strong>{t('settings.ccImport.title')}</strong><span>{t('settings.ccImport.cardHint')}</span></span></button>
 				{(setupCards.length > 0 || presetCards.length > 0) && <section className="pd-model-template-options" aria-label={t('settings.providerOtherProviders')}><h4>{t('settings.providerOtherProviders')}</h4><p className="pd-model-settings-notice">{t('settings.providerTemplatesHint')}</p><div className="pd-model-template-grid">

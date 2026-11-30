@@ -29,6 +29,8 @@ import type { DataFeaturesBridge } from './dataFeatures';
 import type { WorkbenchFeaturesBridge } from './workbenchFeatures';
 import type { CloudSyncFeaturesBridge } from './cloudSync';
 import type { UiDebugApiConfig, UiDebugApiState } from './debugApi';
+import type { CcSwitchProtocolBridge } from './ccSwitchProtocol';
+export * from './ccSwitchProtocol.ts';
 export * from './inputFeatures.ts';
 export * from './conversationTree.ts';
 export * from './dataFeatures.ts';
@@ -1221,7 +1223,7 @@ export interface UiWindowClosePromptResponse {
 
 export type UiAppCommand = { type: 'new-session' } | { type: 'switch-session'; path: string; cwd?: string } | { type: 'open-settings' } | { type: 'appearance-changed'; appearance: UiAppearanceState } | { type: 'cycle-loaded-session'; direction: 1 | -1 };
 
-export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBridge, DataFeaturesBridge, WorkbenchFeaturesBridge, ManagementFeaturesBridge, PluginUpdatesBridge, McpFeaturesBridge, ResultFilesBridge, CloudSyncFeaturesBridge, GoalFeaturesBridge, SideQuestionFeatureBridge, RemoteAccessFeaturesBridge {
+export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBridge, DataFeaturesBridge, WorkbenchFeaturesBridge, ManagementFeaturesBridge, PluginUpdatesBridge, McpFeaturesBridge, ResultFilesBridge, CloudSyncFeaturesBridge, GoalFeaturesBridge, SideQuestionFeatureBridge, RemoteAccessFeaturesBridge, CcSwitchProtocolBridge {
   getPersonalization(): Promise<UiInstructionDocument[]>;
   saveInstruction(request: UiSaveInstructionRequest): Promise<UiSaveInstructionResult>;
   getPluginCatalog(cwd: string): Promise<UiPluginCatalog>;

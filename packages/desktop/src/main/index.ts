@@ -1,7 +1,9 @@
 import { applyCaHygiene } from './caHygiene';
 import { initializeDiagnostics, recordDiagnostic } from './diagnostics.ts';
 import { userInfo } from 'node:os';
-import { app, BrowserWindow, dialog, Menu, nativeImage, nativeTheme, session } from 'electron';
+import { app, BrowserWindow, dialog, Menu, nativeImage, nativeTheme, session, shell } from 'electron';
+import { CcSwitchImportInbox, CcSwitchProtocolService, CC_SWITCH_CHANNELS, isCcSwitchLaunch, runProtocolPowerShell } from './ccSwitchProtocol.ts';
+import { handleRendererInvoke } from './rendererIpc.ts';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, stat } from 'node:fs/promises';
@@ -40,7 +42,7 @@ import {
  * window surfaces. Handle those invocations with Node semantics before any lock
  * or window exists.
  */
-if (isHeadlessPiInvocation(process.argv)) {
+if (!isCcSwitchLaunch(process.argv) && isHeadlessPiInvocation(process.argv)) {
 	const engine = readBuiltinEngineInfo();
 	const cli = engine === null ? null : join(engine.dir, 'dist', 'bundle', 'cli.js');
 	if (cli === null || !existsSync(cli)) {
@@ -66,7 +68,7 @@ let baseUserData: string | undefined;
 let pendingPaiLaunch: { cwd: string; sessionPath?: string } | null = null;
 const launch: DesktopLaunch = (() => {
 	try {
-		const parsed = parseDesktopLaunch(process.argv);
+		const parsed = isCcSwitchLaunch(process.argv) ? { windowMode: 'full' as const } : parseDesktopLaunch(process.argv);
 		if (parsed.windowMode === 'multi') {
 			// A second full-size instance with its own profile: skips the app
 			// singleton, tray and updater, and starts a fresh conversation so it
@@ -105,6 +107,14 @@ let startupCancelled = false;
 let startupErrorShown = false;
 const pendingWindowReveals = new WeakMap<BrowserWindow, () => void>();
 const rendererWindows = new Set<BrowserWindow>();
+const ccSwitchInbox = new CcSwitchImportInbox(() => {
+	// Only the main renderer receives the wake signal, never hosted/pane windows.
+	const win = [...rendererWindows].find(win => !win.isDestroyed());
+	if (!win || !mainRevealed) return;
+	if (win.isMinimized()) win.restore();
+	win.show(); win.focus();
+	win.webContents.send(CC_SWITCH_CHANNELS.pending);
+});
 
 // Cold-start phases (audit P2): one structured diagnostics event per phase, plus
 // a single human-readable summary line in dev builds or with PI_STARTUP_LOG=1.
@@ -485,6 +495,7 @@ function createWindow(options: CreateMainWindowOptions): BrowserWindow {
 		startupMetrics.mark('first-frame');
 		startupMetrics.finish();
 		onReady?.();
+		ccSwitchInbox.notifyPending();
 	};
 	pendingWindowReveals.set(win, () => {
 		rendererReady = true;
@@ -639,7 +650,30 @@ if (!hasSingleInstanceLock) {
 	// its request is handed to the holder through the second-instance event.
 	app.quit();
 } else {
+	ccSwitchInbox.receiveArguments(process.argv);
+	app.on('open-url', (event, url) => { event.preventDefault(); ccSwitchInbox.receive(url); });
+	const protocolService = new CcSwitchProtocolService({
+		supported: process.platform === 'win32' && app.isPackaged && launch.windowMode === 'full' && !process.env.PORTABLE_EXECUTABLE_FILE,
+		executable: process.execPath, run: runProtocolPowerShell,
+		isDefault: async () => {
+			// Electron's isDefaultProtocolClient only reads HKCU Classes, not UserChoice.
+			try { const info = await app.getApplicationInfoForProtocol('ccswitch://v1/import'); return info.path.toLowerCase() === process.execPath.toLowerCase(); }
+			catch { return false; }
+		},
+		openDefaults: () => shell.openExternal('ms-settings:defaultapps'),
+	});
+	const requireImportWindow = (event: Electron.IpcMainInvokeEvent) => {
+		if (![...rendererWindows].some(win => !win.isDestroyed() && win.webContents === event.sender)) throw new Error('Main window only');
+	};
+	handleRendererInvoke(CC_SWITCH_CHANNELS.state, event => { requireImportWindow(event); return protocolService.state(); });
+	handleRendererInvoke(CC_SWITCH_CHANNELS.setEnabled, (event, enabled: unknown) => { requireImportWindow(event); if (typeof enabled !== 'boolean') throw new Error('Invalid protocol setting'); return protocolService.setEnabled(enabled); });
+	handleRendererInvoke(CC_SWITCH_CHANNELS.openDefaults, event => { requireImportWindow(event); return protocolService.openDefaults(); });
+	handleRendererInvoke(CC_SWITCH_CHANNELS.take, event => { requireImportWindow(event); return ccSwitchInbox.take(); });
+	handleRendererInvoke(CC_SWITCH_CHANNELS.acknowledge, (event, id: unknown) => { requireImportWindow(event); ccSwitchInbox.acknowledge(id); });
 	app.on('second-instance', (_event, commandLine) => {
+		if (isCcSwitchLaunch(commandLine)) { ccSwitchInbox.receiveArguments(commandLine); return; }
+		if (isHeadlessPiInvocation(commandLine)) return;
+		if (ccSwitchInbox.receiveArguments(commandLine)) return;
 		openPaiHandoff(commandLine);
 	});
 

@@ -1,3 +1,4 @@
+import { CC_SWITCH_CHANNELS } from '@pidesktop/shared/ccSwitchProtocol';
 import { PLUGIN_UPDATE_CHANNELS } from '@pidesktop/shared/pluginUpdates';
 import { MCP_FEATURE_CHANNELS } from '@pidesktop/shared/mcpFeatures';
 import { AGENT_RUNTIME_CHANNELS } from '@pidesktop/shared/agentRuntimes';
@@ -172,6 +173,16 @@ const bridge: AgentBridge = {
 	uploadCloudSyncBackup: () => invoke(CLOUD_SYNC_FEATURE_CHANNELS.upload),
 	inspectCloudSyncBackup: () => invoke(CLOUD_SYNC_FEATURE_CHANNELS.inspect),
 	restoreCloudSyncBackup: () => invoke(CLOUD_SYNC_FEATURE_CHANNELS.restore),
+	getCcSwitchProtocolState: () => invoke(CC_SWITCH_CHANNELS.state),
+	setCcSwitchProtocolEnabled: (enabled) => invoke(CC_SWITCH_CHANNELS.setEnabled, enabled),
+	openCcSwitchDefaultApps: () => invoke(CC_SWITCH_CHANNELS.openDefaults),
+	takeCcSwitchImport: () => invoke(CC_SWITCH_CHANNELS.take),
+	acknowledgeCcSwitchImport: (id) => invoke(CC_SWITCH_CHANNELS.acknowledge, id),
+	onCcSwitchImportPending: (listener) => {
+		const wrapped = () => listener();
+		ipcRenderer.on(CC_SWITCH_CHANNELS.pending, wrapped);
+		return () => ipcRenderer.removeListener(CC_SWITCH_CHANNELS.pending, wrapped);
+	},
 	getDebugApiState: () => invoke(DEBUG_API_CHANNELS.getState) as Promise<UiDebugApiState>,
 	setDebugApiConfig: (config: UiDebugApiConfig) => invoke(DEBUG_API_CHANNELS.setConfig, config) as Promise<UiDebugApiState>,
 	getRemoteAccessState: () => invoke(REMOTE_ACCESS_CHANNELS.getState) as Promise<UiRemoteAccessState>,

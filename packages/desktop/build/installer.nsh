@@ -75,6 +75,14 @@
     ${AndIf} $1 == "$INSTDIR\bin\pai.exe"
       DeleteRegKey SHCTX "${PAI_APP_PATH_KEY}"
     ${EndIf}
+    ; Updates invoke this old uninstaller too: keep the opt-in association then.
+    ${IfNot} ${isUpdated}
+      InitPluginsDir
+      File /oname=$PLUGINSDIR\restore-ccswitch.ps1 "${BUILD_RESOURCES_DIR}\restore-ccswitch.ps1"
+      nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\restore-ccswitch.ps1" -InstallDirectory "$INSTDIR"'
+      Pop $0
+      Pop $1
+    ${EndIf}
     Pop $1
     Pop $0
   !endif

@@ -13,6 +13,7 @@ import type { ThemePreference } from './SettingsPanel';
 import { AutomationPage, ChatCommitDialog, PluginsPage, RemoteControlPage, SearchDialog, SettingsPanel, WorkbenchSidePane, preloadLazySurfaces } from './lazySurfaces';
 import { Sidebar } from './Sidebar';
 import { Icon } from './Icons';
+import { CcSwitchImportReceiver } from './CcSwitchImportReceiver';
 import { HoverTooltip } from './HoverTooltip';
 import { WindowControls } from './WindowControls';
 import { ExtensionDialogHost, useExtensionRequestPending, useAnyExtensionRequestPending } from './ExtensionDialogHost';
@@ -548,6 +549,7 @@ export function AppShell() {
 	return (
 		<ExtensionDialogHost chatVisible={mainView === 'chat'} notificationTarget={notificationTarget} globalNotices={MAIN_GLOBAL_NOTICES}>
 		<div className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}`} style={{ '--pd-sidebar-width': `${sidebarWidth}px`, '--pd-workbench-width': `${clampWorkbenchWidth(workbenchWidth, viewportWidth)}px` } as CSSProperties}>
+			{!paneMode && !paiMode && <CcSwitchImportReceiver />}
 			<TopBar history={history} searchOpen={searchOpen} searchButtonRef={searchButtonRef} onOpenSearch={() => setSearchOpen(true)} mainView={mainView} isWindows={isWindows} workbenchOpen={workbenchOpen} onToggleWorkbench={() => setWorkbenchOpen((value) => !value)} workbenchToggleRef={workbenchToggleRef} />
 			<div className="pd-app-body">
 			<button type="button" className={`pd-sidebar-scrim${narrow && sidebarOpen ? ' is-open' : ''}`} aria-label={t('app.closeSidebar')} aria-hidden={!narrow || !sidebarOpen} inert={!narrow || !sidebarOpen} tabIndex={-1} onClick={() => setSidebarOpen(false)} />
