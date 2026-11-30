@@ -84,6 +84,7 @@ export function createWebRtcFrames(
   channel: RtcDataChannel,
   onFrame: (frame: WebRtcFrame) => void,
   onClose: () => void,
+  onReceiveProgress?: () => void,
 ): { send(frame: WebRtcFrame): void; close(): void } {
   const maxFrameChars = REMOTE_MAX_MESSAGE_BYTES * 2 + 1_024;
   let remaining: string[] = [];
@@ -120,6 +121,7 @@ export function createWebRtcFrames(
       return;
     }
     remaining.push(chunk.slice(1));
+    onReceiveProgress?.();
     if (chunk[0] === '+') return;
     const message = remaining.join('');
     remaining = [];

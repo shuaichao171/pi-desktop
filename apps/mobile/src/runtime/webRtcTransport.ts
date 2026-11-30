@@ -26,6 +26,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
   let connection: Promise<void> | undefined;
   let socket: WebSocketLike | undefined;
   let socketState = 0;
+  let lastReceiveProgressAt: number | undefined;
   let disposed = false;
   let requestId = 0;
   let connectionFailure: ((error: Error) => void) | undefined;
@@ -110,7 +111,9 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
               if (pc.connectionState === 'failed' || pc.connectionState === 'closed') dispose();
             });
             const dataChannel = pc.createDataChannel(WEBRTC_CHANNEL_LABEL) as unknown as RtcDataChannel;
-            frames = createWebRtcFrames(dataChannel, onFrame, dispose);
+            frames = createWebRtcFrames(dataChannel, onFrame, dispose, () => {
+              if (socketState === 1) lastReceiveProgressAt = Date.now();
+            });
             dataChannel.addEventListener('open', () => {
               clearTimeout(timer);
               connectionFailure = undefined;
@@ -185,6 +188,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
       socket = {
         get readyState() { return socketState; },
         get webRtcPath() { return webRtcPath; },
+        get lastReceiveProgressAt() { return lastReceiveProgressAt; },
         onopen: null,
         onmessage: null,
         onerror: null,
