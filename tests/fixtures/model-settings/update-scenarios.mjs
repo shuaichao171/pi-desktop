@@ -95,6 +95,7 @@ export default async function updateScenarios(review) {
   await review.click(install);
   await review.waitFor('window.__updateReview.installs.length===1 && Boolean(window.__updateReview.pendingInstall)');
   await buttonState(true, true, 'Downloading disables check and installation');
+  await review.assert(`!document.querySelector('.pd-update-notice') && document.querySelector('.pd-update-card progress')?.value===12`, 'An install-requested download keeps progress in settings without a floating notice');
   await review.assert('window.__updateReview.checks.length===2 && window.__updateReview.installs[0].length===0', 'Only the explicit install click invokes installUpdate without checking again');
   await emit({ phase: 'installing', availableVersion: '0.1.6', installRequested: true });
   await buttonState(true, true, 'Installing disables both actions');

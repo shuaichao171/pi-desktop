@@ -1012,9 +1012,6 @@ div.pd-hover-tooltip:has(.pd-update-notes-body) { max-width: min(400px, calc(100
 /* Global update toast (startup auto-check visibility) */
 .pd-update-notice { display: flex; flex-direction: column; flex-shrink: 0; gap: 8px; width: 100%; padding: 11px 12px 11px 14px; border: 1px solid var(--pd-border); border-left: 3px solid var(--pd-brand); border-radius: var(--pd-radius-lg); background: var(--pd-surface); box-shadow: var(--pd-shadow-popover); pointer-events: auto; }
 .pd-update-notice p { margin: 0; font-size: var(--pd-font-caption); color: var(--pd-text); }
-.pd-update-notice progress { width: 100%; height: 4px; appearance: none; border: none; background: var(--pd-border); border-radius: var(--pd-radius-xs); overflow: hidden; }
-.pd-update-notice progress::-webkit-progress-bar { background: var(--pd-border); border-radius: var(--pd-radius-xs); }
-.pd-update-notice progress::-webkit-progress-value { background: var(--pd-send-bg); border-radius: var(--pd-radius-xs); }
 .pd-update-notice-error { color: var(--pd-danger) !important; }
 .pd-update-notice-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .pd-chat-title h1 { overflow: visible; }

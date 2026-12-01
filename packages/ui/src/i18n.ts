@@ -1302,7 +1302,6 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'settings.updateNow': { 'zh-CN': '安装更新', 'en-US': 'Install update' },
   'settings.updateProgress': { 'zh-CN': '更新下载进度', 'en-US': 'Update download progress' },
   'settings.updateOpenProject': { 'zh-CN': 'GitHub 项目地址', 'en-US': 'GitHub repository' },
-  'update.noticeDownloading': { 'zh-CN': '正在下载新版本 {version}…（{percent}%）', 'en-US': 'Downloading update {version}… ({percent}%)' },
   'update.noticeReady': { 'zh-CN': '新版本 {version} 已准备就绪，重启后生效', 'en-US': 'Update {version} is ready. Restart to apply it.' },
   'update.noticeInstall': { 'zh-CN': '立即更新', 'en-US': 'Update now' },
   'update.noticeLater': { 'zh-CN': '稍后', 'en-US': 'Later' },

@@ -68,8 +68,14 @@ export default async function activityUpdateScenarios(review) {
   await review.click(button);
   await review.waitFor(`${state}.downloads===1 && Boolean(${state}.pendingDownload)`);
   await review.assert(`${state}.installs===0 && ${state}.checks===0 && !document.querySelector('.pd-settings-dialog')`, 'Click starts a download directly without opening settings or requesting installation');
+  await review.assert(`!document.querySelector('.pd-update-notice')`, 'Starting a download does not show a floating notice');
+  await review.mouseMove(5, 5);
+  await review.fill('.pd-composer-shell textarea', '下载时继续对话');
   await emit({ ...release, phase: 'downloading', progressPercent: 42.4, installRequested: false });
   await review.waitFor(`document.querySelector('.pd-update-percent')?.textContent.includes('42')`);
+  await review.assert(`(() => { const input=document.querySelector('.pd-composer-shell textarea'); return !document.querySelector('.pd-update-notice') && document.activeElement===input && input.value==='下载时继续对话'; })()`, 'Download progress leaves the composer focused and its draft intact without a floating notice');
+  await review.screenshot('activity-update-unobtrusive-download');
+  await review.fill('.pd-composer-shell textarea', '');
   await review.assert(`document.querySelector('${button}').getAttribute('aria-disabled')==='true' && Boolean(document.querySelector('.pd-update-progress'))`, 'Downloading shows its progress ring and disables repeated actions without losing hover access');
   await review.click(button);
   await review.assert(`${state}.downloads===1 && ${state}.installs===0`, 'A second click during download does not create another request');
@@ -86,6 +92,7 @@ export default async function activityUpdateScenarios(review) {
   await review.evaluate(`${state}.finishDownload()`);
   await review.waitFor(`document.querySelector('${button}').getAttribute('aria-disabled')!=='true'`);
   await review.assert(`${state}.installs===0 && ${state}.current.phase==='ready'`, 'A completed download stays ready without automatically restarting');
+  await review.assert(`Boolean(document.querySelector('.pd-update-notice-primary'))`, 'The completed download still offers installation');
   await open();
   await review.screenshot('activity-update-ready');
   await review.click(button);
@@ -125,7 +132,7 @@ if (process.argv[1]?.endsWith('activity-update-scenarios.mjs') && process.argv.i
     evaluate:async expression=>{compile(expression);return {x:0,y:0};},
     waitFor:async expression=>compile(expression),assert:async expression=>compile(expression),
     record:async(_name,expression)=>compile(expression),
-    click:async()=>{},key:async()=>{},mouseMove:async()=>{},wheel:async()=>{},viewport:async()=>{},reducedMotion:async()=>{},screenshot:async()=>{},settle:async()=>{},
+    click:async()=>{},fill:async()=>{},key:async()=>{},mouseMove:async()=>{},wheel:async()=>{},viewport:async()=>{},reducedMotion:async()=>{},screenshot:async()=>{},settle:async()=>{},
   });
   console.log(`Prepared ${count} rail update expressions: syntax valid; no browser launched.`);
 }
