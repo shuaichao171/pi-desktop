@@ -21,6 +21,8 @@ node tests/fixtures/model-settings/run.mjs --run
 
 更新设置的独立检查/安装按钮也复用此驱动：`node tests/fixtures/model-settings/update-scenarios.mjs --check` 仅做静态准备；`node tests/fixtures/model-settings/run.mjs --run --scenario=update-scenarios.mjs` 验证实际按钮状态及 bridge 调用。所有更新状态均为模拟，不下载或安装真实更新。
 
+左下角更新入口的悬停日志、直接下载、进度、失败重试和完成后重启由 `node tests/fixtures/model-settings/run.mjs --run --scenario=activity-update-scenarios.mjs` 验证，同时截图检查长日志滚动和小窗口边界；加 `--theme=light` 可验证浅色主题。`node tests/fixtures/model-settings/activity-update-scenarios.mjs --check` 仅做静态准备，下载与安装调用始终使用模拟状态。
+
 操作结果提示的自动消失时限同样复用此驱动：`node tests/fixtures/model-settings/run.mjs --run --scenario=notice-timeout-scenarios.mjs` 验证 通知与声音 中的时长下拉、写入本地存储、失败提示 6 秒（3 秒 × 2）后自动关闭、悬停期间倒计时暂停、以及选「不限」时仅手动关闭。场景用一次失败的导出操作产生提示，不调用真实导出。
 
 CC Switch 网页导入预览回归：`node tests/fixtures/model-settings/run.mjs --run --scenario=ccswitch-scenarios.mjs`，通过模拟外部链接投递覆盖无效配置脱敏、解析不联网、密钥遮罩、请求头/余额脚本显式选择、取消零写入、重复导入新增 ID、保存失败保留草稿，以及获取模型补全默认能力/空列表保留链接模型；同时断言添加供应商中没有手动粘贴入口。全部链接与密钥均为虚构数据，不控制用户浏览器、不读取真实剪贴板。

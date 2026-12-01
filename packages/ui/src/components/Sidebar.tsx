@@ -9,6 +9,8 @@ import { operationFeedback } from '../operationFeedback';
 
 interface SidebarProps {
 	open: boolean;
+	focusedChats: boolean;
+	onFocusedChatsChange(value: boolean): void;
 	projectRevealRequest?: number;
 	narrow: boolean;
 	onNavigate(): void;
@@ -19,7 +21,7 @@ interface SidebarProps {
 	onOpenTerminal?: () => void;
 }
 
-export function Sidebar({ open, projectRevealRequest = 0, narrow, onNavigate, onNewSession, sessionsActive, onOpenTerminal }: SidebarProps) {
+export function Sidebar({ open, focusedChats, onFocusedChatsChange, projectRevealRequest = 0, narrow, onNavigate, onNewSession, sessionsActive, onOpenTerminal }: SidebarProps) {
 	const { t } = useT();
 	const [actionError, setActionError] = useState<string | null>(null);
 	const navigationPending = useChatStore((state) => state.navigationPending || state.sessionLoading);
@@ -38,9 +40,9 @@ export function Sidebar({ open, projectRevealRequest = 0, narrow, onNavigate, on
 			<span>{t('sidebar.newConversation')}</span>
 		</button>
 	</HoverTooltip>;
-	return <aside className={`pd-sidebar${collapsed ? ' is-collapsed' : ''}${open ? ' is-open' : ''}`} aria-label={t('sidebar.main')} aria-hidden={narrow && !open} inert={narrow && !open}>
+	return <aside id="pd-chat-navigation" className={`pd-sidebar${collapsed ? ' is-collapsed' : ''}${open ? ' is-open' : ''}`} aria-label={t('sidebar.main')} aria-hidden={narrow && !open} inert={narrow && !open}>
 		<div className="pd-sidebar-session-content" aria-hidden={!open} inert={!open}>
-			<SidebarSessionPanel visible={open} newSessionAction={newSession} projectRevealRequest={projectRevealRequest} alternateViewOpen={!sessionsActive} onNavigate={onNavigate} onError={reportActionError} onOpenTerminal={onOpenTerminal} />
+			<SidebarSessionPanel visible={open} focusedChats={focusedChats} onFocusedChatsChange={onFocusedChatsChange} newSessionAction={newSession} projectRevealRequest={projectRevealRequest} alternateViewOpen={!sessionsActive} onNavigate={onNavigate} onError={reportActionError} onOpenTerminal={onOpenTerminal} />
 		</div>
 		{actionError && <div className="pd-sidebar-error pd-sidebar-detail" role="alert">{actionError}</div>}
 	</aside>;

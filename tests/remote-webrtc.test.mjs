@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { test } from 'node:test';
 import { buildRemotePairingUrl, parseRemotePairingUrl } from '../packages/shared/src/remoteAccess.ts';
-import { pairWithDesktop } from '../packages/shared/src/remoteClient.ts';
+import { pairWithDesktop, RemoteConnectionClient } from '../packages/shared/src/remoteClient.ts';
 import { createWebRtcFrames, webRtcRemoteOrigin } from '../packages/shared/src/remoteWebRtc.ts';
 
 test('WebRTC pairing selects its private transport, saves a secure route, and closes the pairing connection', async () => {
@@ -68,11 +68,109 @@ test('WebRTC framing delivers messages beyond the SCTP frame limit without split
     },
   });
   const write = createWebRtcFrames(channel(sender, receiver), () => {}, () => {});
-  const read = createWebRtcFrames(channel(receiver, sender), (msg) => incoming.emit('frame', msg), () => {});
+  let receivedChunks = 0;
+  const read = createWebRtcFrames(channel(receiver, sender), (msg) => incoming.emit('frame', msg), () => {}, () => {
+    receivedChunks++;
+  });
   const result = once(incoming, 'frame');
   write.send(inputs);
   assert.deepEqual((await result)[0], inputs);
   assert.ok(packets > 1);
+  assert.equal(receivedChunks, packets);
   write.close();
   read.close();
+});
+
+async function connectWaitingForHello(t, kind = 'webrtc') {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  const origin = 'https://desktop.example.com';
+  const descriptor = { environmentId: 'env', protocolVersion: 1, directEndpoints: [] };
+  const socket = {
+    readyState: 1,
+    lastReceiveProgressAt: undefined,
+    close() {},
+  };
+  const client = new RemoteConnectionClient({
+    async fetch(url) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => url.endsWith('/websocket-ticket') ? { ticket: 'ticket' } : descriptor,
+      };
+    },
+    createWebSocket() { return socket; },
+  });
+  t.after(() => client.disconnect());
+  client.connect({
+    environmentId: 'env',
+    routes: [{ kind, httpBaseUrl: origin, wsBaseUrl: 'wss://desktop.example.com' }],
+  });
+  await new Promise(setImmediate);
+  assert.equal(client.getState().phase, 'connecting');
+  assert.equal(typeof socket.onmessage, 'function');
+  return { client, socket, descriptor };
+}
+
+test('WebRTC accepts a hello still receiving chunks after the initial timeout', async (t) => {
+  const { client, socket, descriptor } = await connectWaitingForHello(t);
+  t.mock.timers.tick(8_000);
+  socket.lastReceiveProgressAt = Date.now();
+  t.mock.timers.tick(7_000);
+  assert.equal(client.getState().phase, 'connecting');
+  socket.onmessage({ data: JSON.stringify({
+    type: 'hello', environmentId: 'env', descriptor, snapshot: { sequence: 0 }, scopes: [],
+  }) });
+  assert.equal(client.getState().phase, 'connected');
+});
+
+test('WebRTC stops waiting ten seconds after the last hello chunk', async (t) => {
+  const { client, socket } = await connectWaitingForHello(t);
+  t.mock.timers.tick(8_000);
+  socket.lastReceiveProgressAt = Date.now();
+  t.mock.timers.tick(9_999);
+  assert.equal(client.getState().phase, 'connecting');
+  t.mock.timers.tick(1);
+  await new Promise(setImmediate);
+  assert.equal(client.getState().phase, 'reconnecting');
+  assert.match(client.getState().error, /WebSocket handshake timed out/);
+});
+
+test('WebRTC hello progress cannot extend the total transfer deadline', async (t) => {
+  const { client, socket } = await connectWaitingForHello(t);
+  for (let i = 0; i < 14; i++) {
+    t.mock.timers.tick(8_000);
+    socket.lastReceiveProgressAt = Date.now();
+  }
+  t.mock.timers.tick(7_999);
+  assert.equal(client.getState().phase, 'connecting');
+  t.mock.timers.tick(1);
+  await new Promise(setImmediate);
+  assert.equal(client.getState().phase, 'reconnecting');
+  assert.match(client.getState().error, /initial transfer exceeded 120 seconds/);
+});
+
+test('ordinary WebSocket keeps the original hello timeout', async (t) => {
+  const { client, socket } = await connectWaitingForHello(t, 'cloudflare');
+  t.mock.timers.tick(8_000);
+  socket.lastReceiveProgressAt = Date.now();
+  t.mock.timers.tick(2_000);
+  await new Promise(setImmediate);
+  assert.equal(client.getState().phase, 'reconnecting');
+});
+
+test('WebRTC closure retains the transport reason before and after hello', async (t) => {
+  const { client, socket } = await connectWaitingForHello(t);
+  socket.onclose({ code: 4000, reason: 'WebRTC send stalled' });
+  await new Promise(setImmediate);
+  assert.equal(client.getState().error, 'WebRTC send stalled');
+});
+
+test('connected WebRTC closure retains the transport reason', async (t) => {
+  const { client, socket, descriptor } = await connectWaitingForHello(t);
+  socket.onmessage({ data: JSON.stringify({
+    type: 'hello', environmentId: 'env', descriptor, snapshot: { sequence: 0 }, scopes: [],
+  }) });
+  assert.equal(client.getState().phase, 'connected');
+  socket.onclose({ code: 4000, reason: 'WebRTC data channel failed' });
+  assert.equal(client.getState().error, 'WebRTC data channel failed');
 });

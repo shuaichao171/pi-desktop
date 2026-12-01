@@ -10,6 +10,10 @@ const SIGNATURE = /^[a-f0-9]{128}$/;
 const JOIN_LIMIT = 8;
 const SOCKET_LIMIT = 128;
 const MAX_SDP_CHARS = 50_000;
+const ICE_PROTOCOL = 'trickle-v1';
+const MAX_CANDIDATES = 128;
+const MAX_CANDIDATE_CHARS = 4096;
+const MAX_RESTARTS_PER_MINUTE = 6;
 const PUBLIC_ROOMS = 64;
 const PUBLIC_ROOMS_PER_IP = 8;
 const PUBLIC_REQUESTS_PER_MINUTE = 120;
@@ -19,6 +23,27 @@ const hash = (value) => createHash('sha256').update(value).digest();
 
 function send(socket, msg) {
   if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(msg));
+}
+
+function validGeneration(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function validCandidate(value) {
+  if (value === null) return true;
+  return value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).every((key) => ['candidate', 'sdpMid', 'sdpMLineIndex', 'usernameFragment'].includes(key)) &&
+    typeof value.candidate === 'string' && value.candidate.startsWith('candidate:') &&
+    !/[\r\n]/.test(value.candidate) && value.candidate.length <= MAX_CANDIDATE_CHARS &&
+    (value.sdpMid === null || (typeof value.sdpMid === 'string' && value.sdpMid.length <= 256)) &&
+    (value.sdpMLineIndex === null || (validGeneration(value.sdpMLineIndex) && value.sdpMLineIndex <= 65535)) &&
+    (value.sdpMid !== null || value.sdpMLineIndex !== null) &&
+    (value.usernameFragment === undefined || value.usernameFragment === null ||
+      (typeof value.usernameFragment === 'string' && value.usernameFragment.length <= 256));
+}
+
+function candidateState() {
+  return { nextSequence: 0, ended: false };
 }
 
 export function createSignalingServer({ registrationToken, turnSecret, turnUrls, stunUrls, allowPublic = false, trustProxy = false }) {
@@ -78,6 +103,11 @@ export function createSignalingServer({ registrationToken, turnSecret, turnUrls,
     ];
   }
 
+  function forgetAttempt(id) {
+    attempts.get(id)?.clearDeadline();
+    attempts.delete(id);
+  }
+
   wss.on('connection', (client, req) => {
     const address = req.socket.remoteAddress;
     const proxyAddress = req.headers['x-real-ip'];
@@ -101,18 +131,19 @@ export function createSignalingServer({ registrationToken, turnSecret, turnUrls,
       clearInterval(heartbeat);
       const room = rooms.get(roomId);
       if (attemptId) {
-        attempts.delete(attemptId);
+        forgetAttempt(attemptId);
         room?.pending.delete(attemptId);
       }
       if (host && room?.socket === client) {
         rooms.delete(roomId);
         for (const id of room.pending) {
           attempts.get(id)?.socket.close(1012, 'Desktop disconnected');
-          attempts.delete(id);
+          forgetAttempt(id);
         }
       }
     });
     client.on('message', (raw, binary) => {
+      if (client.readyState !== WebSocket.OPEN) return;
       let msg;
       try { msg = JSON.parse(raw.toString()); } catch { /* handled below */ }
       if (binary || !msg || typeof msg.type !== 'string') return client.close(1008, 'Invalid message');
@@ -143,11 +174,14 @@ export function createSignalingServer({ registrationToken, turnSecret, turnUrls,
           if (previous) {
             for (const id of previous.pending) {
               attempts.get(id)?.socket.close(1012, 'Desktop reconnected');
-              attempts.delete(id);
+              forgetAttempt(id);
             }
             previous.socket.close(1012, 'Desktop reconnected');
           }
-          rooms.set(roomId, { socket: client, pending: new Set(), joins: [], ip, joinHash: hash(msg.joinToken), publicRoom: !privateHost });
+          rooms.set(roomId, {
+            socket: client, pending: new Set(), joins: [], ip, joinHash: hash(msg.joinToken), publicRoom: !privateHost,
+            iceProtocol: msg.iceProtocol === ICE_PROTOCOL ? ICE_PROTOCOL : undefined,
+          });
           clearTimeout(timeout);
           send(client, { type: 'registered' });
           return;
@@ -168,19 +202,118 @@ export function createSignalingServer({ registrationToken, turnSecret, turnUrls,
         attemptId = randomBytes(16).toString('hex');
         room.pending.add(attemptId);
         const { publicRoom } = room;
-        attempts.set(attemptId, { socket: client, host: room.socket, phase: 'joined', publicRoom });
+        const iceProtocol = room.iceProtocol === ICE_PROTOCOL && msg.iceProtocol === ICE_PROTOCOL ? ICE_PROTOCOL : undefined;
+        const clearDeadline = () => clearTimeout(timeout);
+        const resetDeadline = () => {
+          clearDeadline();
+          timeout = setTimeout(() => client.close(1008, 'Negotiation expired'), 35_000);
+        };
+        attempts.set(attemptId, {
+          socket: client, host: room.socket, phase: 'joined', publicRoom, iceProtocol,
+          generation: 0, mobileCandidates: candidateState(), hostCandidates: candidateState(),
+          restartTimes: [], restartRequested: false, clearDeadline, resetDeadline,
+        });
         clearTimeout(timeout);
-        timeout = setTimeout(() => client.close(1008, 'Negotiation expired'), 35_000);
-        send(client, { type: 'joined', attempt: attemptId, iceServers: iceServers(attemptId, 'mobile', publicRoom) });
+        resetDeadline();
+        send(client, {
+          type: 'joined', attempt: attemptId, iceServers: iceServers(attemptId, 'mobile', publicRoom),
+          ...(iceProtocol ? { iceProtocol } : {}),
+        });
         return;
       }
 
+      if (typeof msg.attempt !== 'string' || !ROOM.test(msg.attempt)) return client.close(1008, 'Invalid negotiation');
+      const attempt = attempts.get(msg.attempt);
+      // A desktop socket serves multiple attempts. Late messages for a closed attempt
+      // must not disconnect all the other phones using that desktop.
+      if (host && attempt?.host !== client) return;
+      if (!host && (attempt?.socket !== client || attemptId !== msg.attempt)) {
+        return client.close(1008, 'Invalid negotiation');
+      }
+
+      if (attempt.iceProtocol === ICE_PROTOCOL) {
+        if (!validGeneration(msg.generation)) return client.close(1008, 'Invalid generation');
+        if (msg.generation < attempt.generation) return;
+
+        if (msg.type === 'restart') {
+          if (host || attempt.phase !== 'answered' || msg.generation !== attempt.generation + 1) {
+            return client.close(1008, 'Invalid restart');
+          }
+          const now = Date.now();
+          attempt.restartTimes = attempt.restartTimes.filter((time) => now - time < 60_000);
+          if (attempt.restartTimes.length >= MAX_RESTARTS_PER_MINUTE) return client.close(1008, 'Too many restarts');
+          attempt.restartTimes.push(now);
+          attempt.generation = msg.generation;
+          attempt.phase = 'restarting';
+          attempt.mobileCandidates = candidateState();
+          attempt.hostCandidates = candidateState();
+          attempt.restartRequested = false;
+          attempt.offerProof = undefined;
+          attempt.resetDeadline();
+          send(client, {
+            type: 'restart-ready', attempt: msg.attempt, generation: msg.generation,
+            iceServers: iceServers(msg.attempt, 'mobile', attempt.publicRoom),
+          });
+          return;
+        }
+
+        if (msg.generation !== attempt.generation) return client.close(1008, 'Invalid generation');
+        if (msg.type === 'restart-request') {
+          if (!host || attempt.phase !== 'answered' || attempt.restartRequested ||
+            typeof msg.proof !== 'string' || !SIGNATURE.test(msg.proof)) {
+            return client.close(1008, 'Invalid restart request');
+          }
+          attempt.restartRequested = true;
+          send(attempt.socket, { type: 'restart-request', attempt: msg.attempt, generation: msg.generation, proof: msg.proof });
+          return;
+        }
+
+        if (msg.type === 'candidate') {
+          const state = host ? attempt.hostCandidates : attempt.mobileCandidates;
+          if ((host ? attempt.phase !== 'answered' : !['offered', 'answered'].includes(attempt.phase)) ||
+            !Number.isSafeInteger(msg.sequence) || msg.sequence !== state.nextSequence || msg.sequence >= MAX_CANDIDATES ||
+            state.ended || !validCandidate(msg.candidate) ||
+            typeof msg.proof !== 'string' || !(host ? SIGNATURE : PROOF).test(msg.proof)) {
+            return client.close(1008, 'Invalid candidate');
+          }
+          state.nextSequence++;
+          state.ended = msg.candidate === null;
+          send(host ? attempt.socket : attempt.host, {
+            type: 'candidate', attempt: msg.attempt, generation: msg.generation,
+            sequence: msg.sequence, candidate: msg.candidate, proof: msg.proof,
+          });
+          return;
+        }
+
+        if (typeof msg.sdp !== 'string' || !msg.sdp || msg.sdp.length > MAX_SDP_CHARS ||
+          typeof msg.proof !== 'string' || !(host ? SIGNATURE : PROOF).test(msg.proof)) {
+          return client.close(1008, 'Invalid negotiation');
+        }
+        if (!host && msg.type === 'offer' && ['joined', 'restarting'].includes(attempt.phase)) {
+          attempt.phase = 'offered';
+          attempt.offerProof = msg.proof;
+          send(attempt.host, {
+            type: 'offer', attempt: msg.attempt, generation: msg.generation, iceProtocol: ICE_PROTOCOL,
+            sdp: msg.sdp, proof: msg.proof,
+            iceServers: iceServers(msg.attempt, 'desktop', attempt.publicRoom),
+          });
+          return;
+        }
+        if (host && msg.type === 'answer' && attempt.phase === 'offered') {
+          attempt.phase = 'answered';
+          attempt.clearDeadline();
+          send(attempt.socket, {
+            type: 'answer', attempt: msg.attempt, generation: msg.generation, sdp: msg.sdp, proof: msg.proof,
+          });
+          return;
+        }
+        return client.close(1008, 'Invalid negotiation');
+      }
+
       if (
-        typeof msg.attempt !== 'string' || !ROOM.test(msg.attempt) ||
         typeof msg.sdp !== 'string' || !msg.sdp || msg.sdp.length > MAX_SDP_CHARS ||
         typeof msg.proof !== 'string' || !(msg.type === 'answer' ? SIGNATURE : PROOF).test(msg.proof)
       ) return client.close(1008, 'Invalid negotiation');
-      const attempt = attempts.get(msg.attempt);
       if (host && msg.type === 'answer') {
         if (attempt?.host === client && attempt.phase === 'offered') {
           attempt.phase = 'answered';

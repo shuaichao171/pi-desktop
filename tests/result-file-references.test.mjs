@@ -38,6 +38,38 @@ test('result links decode local file URLs and encoded paths once', () => {
   assertReference('C:/reports/percent%2520literal.pdf', { path: 'C:/reports/percent%20literal.pdf' });
 });
 
+test('slash-prefixed Windows Markdown destinations resolve to native drive paths', () => {
+  for (const [input, path] of [
+    ['/E:/project/out/plugin-recommendations.png', 'E:/project/out/plugin-recommendations.png'],
+    ['/c:/My Documents/截图 final.png', 'c:/My Documents/截图 final.png'],
+    ['/E:%5Cproject%5Coutput%5Cchart.png', 'E:\\project\\output\\chart.png'],
+    ['/E%3A%2Foutput%2F%E6%88%AA%E5%9B%BE%20final.png', 'E:/output/截图 final.png'],
+    ['file:///E%3A/output/chart.png', 'E:/output/chart.png'],
+    ['sandbox:/E:/output/chart.png', 'E:/output/chart.png'],
+    ['/E:/output/percent%2520literal.png', 'E:/output/percent%20literal.png'],
+  ]) {
+    assertReference(input, { path });
+    assertReference(input, { path }, 'auto');
+  }
+  assertReference('/E:/project/src/main.ts:12:4', { path: 'E:/project/src/main.ts', line: 12, column: 4 });
+  assertReference('/E:/project/src/main.ts#L12C4-L18', { path: 'E:/project/src/main.ts', line: 12, column: 4 });
+  const text = '查看 /E:/project/out/chart.png。';
+  const [match] = resultFileTextMatches(text);
+  assert.equal(text.slice(match.start, match.end), '/E:/project/out/chart.png');
+  assert.deepEqual(match.reference, { path: 'E:/project/out/chart.png' });
+});
+
+test('drive normalization does not accept remote, device, drive-relative, or stream destinations', () => {
+  for (const input of [
+    '//E:/output/chart.png', '%2F%2FE:/output/chart.png', '/E:chart.png',
+    '/E:/output/chart.png:stream', '/E:/output/chart.png%3Astream',
+    '/E:/output/bad%00name.png', '/E:/output/bad%0Aname.png',
+    '/javascript:alert(1)', '//?/E:/output/chart.png', '/%5Cserver/share/chart.png',
+    'file://server/E:/output/chart.png', 'https://example.com/E:/output/chart.png',
+  ]) assert.equal(parseResultFileReference(input), null, input);
+  assertReference('/home/review/chart.png', { path: '/home/review/chart.png' });
+});
+
 test('result links extract line and column suffixes without confusing Windows drive letters', () => {
   assertReference('C:\\project\\src\\main.ts:12:4', { path: 'C:/project/src/main.ts', line: 12, column: 4 });
   assertReference('src/main.ts:12', { path: 'src/main.ts', line: 12 });

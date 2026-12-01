@@ -104,7 +104,11 @@ const NoticeGroup = memo(function NoticeGroup({ messages }: { messages: readonly
 });
 
 /** Rows keep their own expand state, so opening one tool or thought never re-renders the whole timeline. */
-const MessageRow = memo(function MessageRow({ message }: { message: UiMessage }) {
+const MessageRow = memo(function MessageRow({ message, sessionPath, getMessageAttachment }: {
+  message: UiMessage;
+  sessionPath: string | null;
+  getMessageAttachment: (sessionPath: string, messageId: string, index: number, signal?: AbortSignal) => Promise<UiAttachment>;
+}) {
   const theme = useTheme();
   const [thinkingOpen, setThinkingOpen] = useState(false);
   // Long-press copies the whole message; a code block inside a reply copies just that block.
@@ -118,7 +122,10 @@ const MessageRow = memo(function MessageRow({ message }: { message: UiMessage })
       <Pressable onLongPress={copyMessage} style={[styles.userBubble, { backgroundColor: theme.userBubble }]}>
         {message.text ? <Text style={[styles.messageText, { color: theme.text }]}>{message.text}</Text> : null}
         {message.attachments?.map((attachment, index) => <ChatAttachment key={`attached:${index}`} attachment={attachment} />)}
-        {message.attachmentReferences?.map((attachment) => <ChatAttachment key={`reference:${attachment.index}`} attachment={attachment} />)}
+        {message.attachmentReferences?.map((attachment) => (
+          <ChatAttachment key={`reference:${attachment.index}`} attachment={attachment}
+            loadAttachment={sessionPath ? (signal) => getMessageAttachment(sessionPath, message.id, attachment.index, signal) : undefined} />
+        ))}
         {omitted > 0 ? <Text style={{ color: theme.textSubtle, fontSize: font.small }}>{t('chat.hiddenAttachments', { n: omitted })}</Text> : null}
       </Pressable>
     );
@@ -231,6 +238,11 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
     setThinkingLevel,
     setSessionAgent,
     setAgentOption,
+    getMessageAttachment,
+    busyAction,
+    loadingHistory,
+    historyRefreshFailed,
+    loadOlderHistory,
   } = useRemote();
 
   const [busyMode, setBusyMode] = useState<'followUp' | 'steer'>('followUp');
@@ -240,6 +252,7 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
     void refreshNavigationData();
   }, [refreshNavigationData]);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [dismissedSnapshotError, setDismissedSnapshotError] = useState<string | null>(null);
   const [newConversationSettings, setNewConversationSettings] = useState<NewConversationSettings>({});
 
@@ -270,6 +283,7 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
   useEffect(() => {
     setPickerOpen(false);
     setSendError(null);
+    setHistoryError(null);
     setDismissedSnapshotError(null);
   }, [sessionKey]);
 
@@ -450,6 +464,18 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
         />
       ) : null}
 
+      {!isNew && historyRefreshFailed ? (
+        <Banner
+          tone="warning"
+          text={historyError ?? t('chat.historyRefreshFailed')}
+          actionLabel={connected && !busyAction && !loadingHistory ? t('chat.retryHistory') : undefined}
+          onPress={connected && !busyAction && !loadingHistory ? () => {
+            setHistoryError(null);
+            void loadOlderHistory().catch((error) => setHistoryError(error instanceof Error ? error.message : String(error)));
+          } : undefined}
+        />
+      ) : null}
+
       <FlatList<TimelineRow>
         key={`timeline:${sessionKey}`}
         ref={listRef}
@@ -478,13 +504,28 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
             </View>
           ) : null
         }
+        ListFooterComponent={!isNew && ((snapshot.historyOffset ?? 0) > 0 || historyRefreshFailed) ? (
+          <View style={styles.olderHistory}>
+            {historyError ? <Text style={[styles.errorText, { color: theme.danger }]}>{historyError}</Text> : null}
+            <Pressable accessibilityRole="button" disabled={!connected || busyAction || loadingHistory}
+              onPress={() => {
+                setHistoryError(null);
+                void loadOlderHistory().catch((error) => setHistoryError(error instanceof Error ? error.message : String(error)));
+              }} style={styles.historyButton}>
+              {loadingHistory ? <ActivityIndicator size="small" color={theme.textMuted} /> : null}
+              <Text style={{ color: !connected || busyAction ? theme.textMuted : theme.brand, fontSize: font.small }}>
+                {t(loadingHistory ? 'chat.loadingHistory' : historyError || historyRefreshFailed ? 'chat.retryHistory' : 'chat.loadOlderHistory')}
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
         renderItem={({ item }) =>
           item.kind === 'tool' ? (
             <ToolRow activity={item.activity} />
           ) : item.kind === 'notices' ? (
             <NoticeGroup messages={item.messages} />
           ) : (
-            <MessageRow message={item.message} />
+            <MessageRow message={item.message} sessionPath={sessionPath} getMessageAttachment={getMessageAttachment} />
           )
         }
       />
@@ -593,6 +634,8 @@ const styles = StyleSheet.create({
   centerEmpty: { flexGrow: 1, justifyContent: 'center' },
   listContent: { paddingHorizontal: space.lg, paddingVertical: space.md, gap: space.md },
   running: { flexDirection: 'row', alignItems: 'center', gap: space.sm, paddingTop: space.md },
+  olderHistory: { alignItems: 'center', gap: space.sm, paddingVertical: space.sm },
+  historyButton: { flexDirection: 'row', alignItems: 'center', gap: space.sm, padding: space.sm },
   userBubble: {
     alignSelf: 'flex-end',
     maxWidth: '86%',

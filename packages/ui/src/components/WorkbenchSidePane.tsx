@@ -20,14 +20,56 @@ import { runWithFeedback } from '../operationFeedback';
 import { contextMenuPosition, type ContextMenuPoint } from '../contextMenuPosition';
 import { WorkbenchGitFeatures } from './WorkbenchGitFeatures';
 import { WorkspaceTerminalPane } from './WorkspaceTerminalPane';
+import { WorkbenchLauncherView, WorkbenchPageView, WorkbenchWebView } from './WorkbenchTabViews';
 import { useWorkbenchMemory } from '../useWorkbenchMemory';
+import {
+	closeWorkbenchTab,
+	getActiveWorkbenchTab,
+	openFileWorkbenchTab,
+	openNewLauncherWorkbenchTab,
+	openPageWorkbenchTab,
+	openSingletonWorkbenchTab,
+	openWebWorkbenchTab,
+	updateWorkbenchTab,
+	webTabTitle,
+	WORKBENCH_TABS_STORAGE_KEY,
+	WorkbenchTabsStore,
+	type WorkbenchTabItem,
+	type WorkbenchTabKind,
+	type WorkbenchTabsState,
+} from '../workbenchTabs';
 import './workbenchReading.css';
+import './workbenchTabs.css';
 
 const OfficeFilePreview = lazy(() => import('./OfficeFilePreview'));
 
-type WorkbenchTab = 'files' | 'git' | 'command' | 'terminal';
+export type WorkbenchTab = WorkbenchTabKind;
 type CommandRun = { id: string; command: string; cwd: string };
 export interface WorkbenchOpenRequest { cwd: string; path: string; requestId: number }
+export interface WorkbenchTabRequest { kind: 'git' | 'launcher' | 'files' | 'terminal' | 'command' | 'page'; requestId: number }
+
+let sharedTabsStore: WorkbenchTabsStore | undefined;
+function getTabsStore(launcherTitle: string): WorkbenchTabsStore {
+	if (!sharedTabsStore) {
+		let saved: string | null = null;
+		try { saved = localStorage.getItem(WORKBENCH_TABS_STORAGE_KEY); } catch {}
+		sharedTabsStore = new WorkbenchTabsStore(saved, launcherTitle);
+	}
+	return sharedTabsStore;
+}
+
+function tabIcon(item: WorkbenchTabItem) {
+	switch (item.kind) {
+		case 'launcher': return <Icon name="plus" width="14" height="14" />;
+		case 'git': return <Icon name="diffSquare" width="14" height="14" />;
+		case 'terminal': return <Icon name="terminal" width="14" height="14" />;
+		case 'files': return <Icon name="folder" width="14" height="14" />;
+		case 'file': return <FileDisplayIcon name={item.title} />;
+		case 'command': return <Icon name="play" width="13" height="13" />;
+		case 'page': return <Icon name="fileText" width="14" height="14" />;
+		case 'web': return <Icon name="globe" width="14" height="14" />;
+	}
+}
 
 const COMMAND_HISTORY_KEY = 'pi-desktop.workbench-command-history';
 const COMMAND_HISTORY_LIMIT = 8;
@@ -43,8 +85,39 @@ function readableSize(size?: number): string {
 	return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function WorkbenchSidePane({ open, onClose, openRequest, terminalRequest, onTabChange, modal = false, suspended = false, width = 420, onWidthChange, onResizing }: { open: boolean; onClose(): void; openRequest?: WorkbenchOpenRequest | null; terminalRequest?: number; onTabChange?(tab: WorkbenchTab): void; modal?: boolean; suspended?: boolean; width?: number; onWidthChange?(width: number): void; onResizing?(resizing: boolean): void }) {
+export function WorkbenchSidePane({
+	open,
+	onClose,
+	openRequest,
+	terminalRequest,
+	tabRequest,
+	onTabChange,
+	onOpenSideChat,
+	expanded = false,
+	onToggleExpanded,
+	modal = false,
+	suspended = false,
+	width = 420,
+	onWidthChange,
+	onResizing,
+}: {
+	open: boolean;
+	onClose(): void;
+	openRequest?: WorkbenchOpenRequest | null;
+	terminalRequest?: number;
+	tabRequest?: WorkbenchTabRequest | null;
+	onTabChange?(tab: WorkbenchTab): void;
+	onOpenSideChat?(): void;
+	expanded?: boolean;
+	onToggleExpanded?(): void;
+	modal?: boolean;
+	suspended?: boolean;
+	width?: number;
+	onWidthChange?(width: number): void;
+	onResizing?(resizing: boolean): void;
+}) {
 	const { t } = useT();
+	const launcherTitle = t('workbenchTabs.newTab');
 	const pane = useRef<HTMLElement>(null);
 	const fileList = useRef<HTMLDivElement>(null);
 	const menu = useRef<HTMLDivElement>(null);
@@ -64,9 +137,33 @@ export function WorkbenchSidePane({ open, onClose, openRequest, terminalRequest,
 	const cwd = useChatStore((state) => state.cwd);
 	const navigationPending = useChatStore((state) => state.navigationPending);
 	const { state: remembered, update: remember } = useWorkbenchMemory(cwd);
-	const { tab, directory, selectedFile, diffPath, diffSource } = remembered;
+	const { directory, selectedFile, diffPath, diffSource } = remembered;
+	const [tabsState, setTabsState] = useState<WorkbenchTabsState>(() => getTabsStore(launcherTitle).read(cwd, launcherTitle));
+	const lastTabsCwdRef = useRef(cwd);
+	useLayoutEffect(() => {
+		if (lastTabsCwdRef.current === cwd) return;
+		lastTabsCwdRef.current = cwd;
+		setTabsState(getTabsStore(launcherTitle).read(cwd, launcherTitle));
+	}, [cwd, launcherTitle]);
+	function mutateTabs(updater: (current: WorkbenchTabsState) => WorkbenchTabsState) {
+		setTabsState((current) => {
+			const next = updater(current);
+			if (next === current) return current;
+			const store = getTabsStore(launcherTitle);
+			store.write(currentCwdRef.current, next);
+			try { localStorage.setItem(WORKBENCH_TABS_STORAGE_KEY, store.serialize()); } catch {}
+			return next;
+		});
+	}
+	const activeTab = getActiveWorkbenchTab(tabsState);
+	const tab = activeTab.kind;
+	const previewFilePath = activeTab.kind === 'file' ? (activeTab.path ?? null) : activeTab.kind === 'files' ? selectedFile : null;
 	useEffect(() => { onTabChange?.(tab); }, [tab, onTabChange]);
-	const setTab = (value: WorkbenchTab) => remember('tab', value);
+	const openSingletonTab = (kind: 'git' | 'terminal' | 'files' | 'command') => {
+		const label = kind === 'git' ? t('workbenchTabs.changes') : kind === 'terminal' ? t('workbenchTabs.terminal') : kind === 'files' ? t('workbench.files') : t('workbench.command');
+		if (kind === 'terminal') setTerminalVisited(true);
+		mutateTabs((state) => openSingletonWorkbenchTab(state, kind, label));
+	};
 	const setDirectory = (value: string) => remember('directory', value);
 	const setSelectedFile = (value: string | null) => remember('selectedFile', value);
 	const setDiffPath = (value: string | null) => remember('diffPath', value);
@@ -77,11 +174,25 @@ export function WorkbenchSidePane({ open, onClose, openRequest, terminalRequest,
 	// the diff preview, passed to "open in editor" so it lands where the user reads.
 	const [previewTopLine, setPreviewTopLine] = useState(1);
 	const [diffTopLine, setDiffTopLine] = useState(1);
-	useEffect(() => { setPreviewTopLine(1); }, [selectedFile]);
+	useEffect(() => { setPreviewTopLine(1); }, [previewFilePath]);
 	useEffect(() => { setDiffTopLine(1); }, [diffPath, diffSource]);
 	const [terminalVisited, setTerminalVisited] = useState(false);
 	const handledTerminalRequest = useRef<number | undefined>(undefined);
-	useEffect(() => { if (terminalRequest && terminalRequest !== handledTerminalRequest.current) { handledTerminalRequest.current = terminalRequest; setTerminalVisited(true); setTab('terminal'); } }, [terminalRequest]);
+	useEffect(() => {
+		if (terminalRequest && terminalRequest !== handledTerminalRequest.current) {
+			handledTerminalRequest.current = terminalRequest;
+			setTerminalVisited(true);
+			mutateTabs((state) => openSingletonWorkbenchTab(state, 'terminal', t('workbenchTabs.terminal')));
+		}
+	}, [terminalRequest]);
+	const handledTabRequest = useRef<number | undefined>(undefined);
+	useEffect(() => {
+		if (!tabRequest || tabRequest.requestId === handledTabRequest.current) return;
+		handledTabRequest.current = tabRequest.requestId;
+		if (tabRequest.kind === 'launcher') mutateTabs((state) => openNewLauncherWorkbenchTab(state, launcherTitle));
+		else if (tabRequest.kind === 'page') mutateTabs((state) => openPageWorkbenchTab(state, t('workbenchTabs.untitledPage')));
+		else openSingletonTab(tabRequest.kind);
+	}, [tabRequest]);
 	useEffect(() => { if (tab === 'terminal') setTerminalVisited(true); }, [tab]);
 	const [entries, setEntries] = useState<WorkspaceEntry[]>([]);
 	const [fileSearch, setFileSearch] = useState('');
@@ -274,9 +385,9 @@ export function WorkbenchSidePane({ open, onClose, openRequest, terminalRequest,
 	useEffect(() => {
 		if (!open || !bridge || !openRequest || openRequest.cwd !== cwd || handledOpenRequest.current === openRequest.requestId) return;
 		handledOpenRequest.current = openRequest.requestId;
-		setTab('files');
 		setDirectory(parentDirectory(openRequest.path));
-		void openFile({ kind: 'file', path: openRequest.path, name: openRequest.path.split('/').at(-1) ?? openRequest.path });
+		mutateTabs((state) => openFileWorkbenchTab(state, openRequest.path));
+		setFileRevision((value) => value + 1);
 	}, [open, bridge, cwd, openRequest]);
 
 	useEffect(() => {
@@ -362,20 +473,22 @@ export function WorkbenchSidePane({ open, onClose, openRequest, terminalRequest,
 	}, [bridge, cwd, open, tab, fileSearch]);
 
 	useEffect(() => {
-		if (!bridge || !cwd || !open || tab !== 'git') return;
+		if (!bridge || !cwd || !open || (tab !== 'git' && tab !== 'launcher')) return;
 		const request = ++gitRequest.current;
-		const quiet = quietGitRef.current;
+		const quiet = quietGitRef.current || tab === 'launcher';
 		quietGitRef.current = false;
 		if (!quiet) setGitLoading(true);
-		setGitError(null);
+		if (tab === 'git') setGitError(null);
 		void bridge.getWorkspaceGitStatus().then((status) => {
 			if (request === gitRequest.current) setGitStatus(status);
 		}).catch((cause: unknown) => {
-			if (request === gitRequest.current) setGitError(cause instanceof Error ? cause.message : String(cause));
+			if (request === gitRequest.current && tab === 'git') setGitError(cause instanceof Error ? cause.message : String(cause));
 		}).finally(() => { if (request === gitRequest.current) setGitLoading(false); });
-		void bridge.getWorkspaceGitGraph(60).then((commits) => {
-			if (request === gitRequest.current) setGitLog(commits);
-		}).catch(() => { /* history stays empty when unavailable */ });
+		if (tab === 'git') {
+			void bridge.getWorkspaceGitGraph(60).then((commits) => {
+				if (request === gitRequest.current) setGitLog(commits);
+			}).catch(() => { /* history stays empty when unavailable */ });
+		}
 		return () => { gitRequest.current += 1; };
 	}, [bridge, cwd, open, tab, gitRevision]);
 
@@ -433,20 +546,20 @@ export function WorkbenchSidePane({ open, onClose, openRequest, terminalRequest,
 	}
 
 	useEffect(() => {
-		if (!bridge || !cwd || !open || tab !== 'files' || !selectedFile) return;
+		if (!bridge || !cwd || !open || (tab !== 'files' && tab !== 'file') || !previewFilePath) return;
 		const request = ++fileRequest.current;
 		const current = () => request === fileRequest.current && currentCwdRef.current === cwd;
 		setFileLoading(true); setFileError(null); setFileText(''); setOfficePreview(null);
 		// Images, PDFs and Office documents preview through the bounded binary reader;
 		// markdown renders as conversation markdown; everything else stays text.
-		const load = /\.(?:docx|xlsx|pptx|png|jpe?g|gif|webp|bmp|ico|avif|pdf)$/i.test(selectedFile)
-			? bridge.previewResultFile({ cwd, path: selectedFile }).then(preview => { if (current()) setOfficePreview(preview); })
-			: bridge.readWorkspaceFile(selectedFile).then(text => { if (current()) setFileText(text); });
+		const load = /\.(?:docx|xlsx|pptx|png|jpe?g|gif|webp|bmp|ico|avif|pdf)$/i.test(previewFilePath)
+			? bridge.previewResultFile({ cwd, path: previewFilePath }).then(preview => { if (current()) setOfficePreview(preview); })
+			: bridge.readWorkspaceFile(previewFilePath).then(text => { if (current()) setFileText(text); });
 		void load
 			.catch((cause: unknown) => { if (current()) setFileError(cause instanceof Error ? cause.message : String(cause)); })
 			.finally(() => { if (current()) setFileLoading(false); });
 		return () => { fileRequest.current++; };
-	}, [bridge, cwd, open, tab, selectedFile, fileRevision]);
+	}, [bridge, cwd, open, tab, previewFilePath, fileRevision]);
 
 	useEffect(() => {
 		if (!bridge || !cwd || !open || tab !== 'git' || !diffPath) return;
@@ -671,26 +784,170 @@ export function WorkbenchSidePane({ open, onClose, openRequest, terminalRequest,
 	</>;
 	const expandButton = <HoverTooltip title={previewExpanded ? t('workbenchPane.backToList') : t('workbenchPane.expandPreview')}><button type="button" className="pd-icon-button pd-workbench-preview-expand" aria-pressed={previewExpanded} aria-label={previewExpanded ? t('workbenchPane.backToList') : t('workbenchPane.expandPreview')} onClick={() => setPreviewExpanded(value => !value)}><Icon name={previewExpanded ? 'restore' : 'maximize'} width="13" height="13" /></button></HoverTooltip>;
 
+	const renderFilePreviewBody = (targetPath: string) => (
+		fileLoading
+			? <div className="pd-workbench-empty">{t('workbench.loadingFile')}</div>
+			: fileError
+				? <div className="pd-workbench-error" role="alert">{fileError}</div>
+				: <ScopedErrorBoundary scope="preview" resetKeys={[cwd, targetPath]}>
+					{officePreview?.kind === 'office' && officePreview.officeFormat && officePreview.bytesBase64
+						? <Suspense fallback={<div className="pd-workbench-empty">{t('workbench.loadingFile')}</div>}><OfficeFilePreview bytesBase64={officePreview.bytesBase64} format={officePreview.officeFormat} /></Suspense>
+						: officePreview?.kind === 'image' && officePreview.dataUrl
+							? <div className="pd-workbench-preview-image"><img src={officePreview.dataUrl} alt={targetPath} /></div>
+							: officePreview?.kind === 'pdf' && officePreview.dataUrl
+								? <iframe className="pd-workbench-preview-pdf" title={`${t('workbench.preview')}: ${targetPath}`} src={officePreview.dataUrl} />
+								: officePreview
+									? <div className="pd-workbench-empty">{officePreview.reason === 'too-large' ? t('workbenchPane.tooLarge') : t('workbenchPane.cannotPreview')}<button type="button" onClick={() => { if (bridge) void runWithFeedback({ id: `open:${cwd}:${targetPath}`, title: t('workbenchPane.openFile'), run: () => bridge.openResultFile({ cwd, path: targetPath }) }); }}>{t('workbenchPane.openDefault')}</button></div>
+									: /\.(?:md|markdown)$/i.test(targetPath)
+										? <div className="pd-workbench-preview-markdown" tabIndex={0}><ConversationMarkdown>{fileText}</ConversationMarkdown></div>
+										: <WorkbenchTextView key={targetPath} text={fileText} path={targetPath} onTopLineChange={setPreviewTopLine} onQuote={cwd ? (quote) => requestCodeQuote({ cwd, path: targetPath, ...quote }) : undefined} />}
+				</ScopedErrorBoundary>
+	);
+
+	function handleCloseTab(id: string) {
+		let closePane = false;
+		mutateTabs((current) => {
+			const result = closeWorkbenchTab(current, id, launcherTitle);
+			closePane = result.shouldClosePane;
+			return result.state;
+		});
+		if (closePane) onClose();
+	}
+
+	const showAddTabButton = !(tabsState.tabs.length === 1 && tabsState.tabs[0]?.kind === 'launcher');
+
 	return (
-		<aside ref={pane} className={`pd-workbench${open ? ' is-open' : ''}`} role={modal && open ? 'dialog' : 'complementary'} aria-modal={modal && open || undefined} aria-label={t('workbench.panel')} aria-hidden={!open} inert={!open || suspended} onKeyDown={paneKeyDown} style={{ '--pd-preview-ratio': `${previewRatio}%` } as CSSProperties}>
+		<aside ref={pane} className={`pd-workbench${open ? ' is-open' : ''}${expanded ? ' is-expanded' : ''}`} role={modal && open ? 'dialog' : 'complementary'} aria-modal={modal && open || undefined} aria-label={t('workbench.panel')} aria-hidden={!open} inert={!open || suspended} onKeyDown={paneKeyDown} style={{ '--pd-preview-ratio': `${previewRatio}%` } as CSSProperties}>
 			<div className="pd-workbench-resize" role="separator" aria-label={t('workbenchPane.resize')} aria-orientation="vertical" aria-valuemin={320} aria-valuemax={800} aria-valuenow={Math.round(width)} tabIndex={0}
 				onPointerDown={event => { if (event.button !== 0) return; widthDrag.current = { x: event.clientX, width }; onResizing?.(true); event.currentTarget.setPointerCapture(event.pointerId); event.preventDefault(); }}
 				onPointerMove={event => { const drag = widthDrag.current; if (drag) onWidthChange?.(drag.width + drag.x - event.clientX); }}
 				onPointerUp={event => { widthDrag.current = null; onResizing?.(false); if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId); }} onLostPointerCapture={() => { widthDrag.current = null; onResizing?.(false); }}
 				onKeyDown={event => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) { event.preventDefault(); onWidthChange?.(event.key === 'Home' ? 320 : event.key === 'End' ? 800 : width + (event.key === 'ArrowLeft' ? 16 : -16)); } }} />
 			<div className="pd-workbench-content">
-			<header className="pd-workbench-header">
-				<div className="pd-workbench-heading"><h2>{t('workbench.workspace')}</h2>{cwd && <HoverTooltip title={cwd}><span className="pd-workbench-project">{cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? cwd}</span></HoverTooltip>}</div>
-				<button type="button" className="pd-icon-button pd-workbench-close" onClick={onClose} aria-label={t('workbench.close')}><Icon name="close" width="16" height="16" /></button>
+			<header className="pd-workbench-tabbar" aria-label={t('workbench.tabs')}>
+				<div className="pd-workbench-tabstrip" role="tablist">
+					{tabsState.tabs.map((item) => {
+						const isActive = item.id === activeTab.id;
+						const label = item.kind === 'launcher' ? launcherTitle : item.title;
+						return (
+							<div key={item.id} className={`pd-workbench-tab${isActive ? ' is-active' : ''}`} data-tab-kind={item.kind}>
+								<button
+									type="button"
+									role="tab"
+									aria-selected={isActive}
+									aria-current={isActive ? 'page' : undefined}
+									data-segment-key={item.kind}
+									className="pd-workbench-tab-main"
+									title={item.path ?? item.url ?? label}
+									onClick={() => mutateTabs((state) => ({ ...state, activeId: item.id }))}
+								>
+									{tabIcon(item)}
+									<span className="pd-workbench-tab-label">{label}</span>
+									{item.dirty && <span className="pd-workbench-tab-dirty" aria-hidden="true" />}
+								</button>
+								<button
+									type="button"
+									className="pd-workbench-tab-close"
+									aria-label={`${t('workbenchTabs.closeTab')}: ${label}`}
+									onClick={(event) => { event.stopPropagation(); handleCloseTab(item.id); }}
+								>
+									<Icon name="close" width="12" height="12" />
+								</button>
+							</div>
+						);
+					})}
+					{showAddTabButton && (
+						<HoverTooltip title={launcherTitle}>
+							<button
+								type="button"
+								className="pd-workbench-tab-add"
+								aria-label={launcherTitle}
+								onClick={() => mutateTabs((state) => openNewLauncherWorkbenchTab(state, launcherTitle))}
+							>
+								<Icon name="plus" width="14" height="14" />
+							</button>
+						</HoverTooltip>
+					)}
+				</div>
+				<div className="pd-workbench-tabbar-actions">
+					{onToggleExpanded && !modal && (
+						<HoverTooltip title={t(expanded ? 'workbenchTabs.restorePane' : 'workbenchTabs.expandPane')}>
+							<button
+								type="button"
+								className={`pd-workbench-tabbar-btn${expanded ? ' is-active' : ''}`}
+								aria-label={t(expanded ? 'workbenchTabs.restorePane' : 'workbenchTabs.expandPane')}
+								aria-pressed={expanded}
+								onClick={onToggleExpanded}
+							>
+								<Icon name={expanded ? 'restore' : 'expandCorners'} width="15" height="15" />
+							</button>
+						</HoverTooltip>
+					)}
+					<HoverTooltip title={t('app.hideTabs')}>
+						<button
+							type="button"
+							className="pd-workbench-tabbar-btn is-active pd-workbench-close"
+							onClick={onClose}
+							aria-label={t('app.hideTabs')}
+						>
+							<Icon name="panelRight" width="15" height="15" />
+						</button>
+					</HoverTooltip>
+				</div>
 			</header>
-			<SegmentedIndicator as="nav" activeKey={tab} className="pd-workbench-tabs pd-seg is-fill" label={t('workbench.tabs')}>
-				<button data-segment-key="files" type="button" className={tab === 'files' ? 'is-active' : ''} aria-current={tab === 'files' ? 'page' : undefined} onClick={() => setTab('files')}><Icon name="file" width="15" height="15" />{t('workbench.files')}</button>
-				<button data-segment-key="git" type="button" className={tab === 'git' ? 'is-active' : ''} aria-current={tab === 'git' ? 'page' : undefined} onClick={() => setTab('git')}><Icon name="gitBranch" width="15" height="15" />{t('workbench.git')}</button>
-				<button data-segment-key="command" type="button" className={tab === 'command' ? 'is-active' : ''} aria-current={tab === 'command' ? 'page' : undefined} onClick={() => setTab('command')}><Icon name="play" width="14" height="14" />{t('workbench.command')}</button>
-				<button data-segment-key="terminal" type="button" className={tab === 'terminal' ? 'is-active' : ''} aria-current={tab === 'terminal' ? 'page' : undefined} onClick={() => { setTerminalVisited(true); setTab('terminal'); }}><Icon name="terminal" width="15" height="15" />{t('workbench.terminal')}</button>
-			</SegmentedIndicator>
 			<div className={`pd-workbench-body${previewExpanded && (tab === 'files' && selectedFile || tab === 'git' && diffPath) ? ' is-preview-expanded' : ''}`}>
-				{!cwd && <div className="pd-workbench-empty">{t('workbench.emptyWorkspace')}</div>}
+				{tab === 'launcher' && (
+					<WorkbenchLauncherView
+						cwd={cwd}
+						gitChangeCount={gitStatus?.isRepository ? gitStatus.entries.length : 0}
+						onOpenFile={(path) => {
+							mutateTabs((state) => openFileWorkbenchTab(state, path));
+							setFileRevision((value) => value + 1);
+						}}
+						onOpenUrl={(url) => mutateTabs((state) => openWebWorkbenchTab(state, url))}
+						onOpenSideChat={() => onOpenSideChat?.()}
+						onOpenChanges={() => openSingletonTab('git')}
+						onOpenTerminal={() => openSingletonTab('terminal')}
+						onOpenNewPage={() => mutateTabs((state) => openPageWorkbenchTab(state, t('workbenchTabs.untitledPage')))}
+						onOpenFilesBrowser={() => openSingletonTab('files')}
+						onOpenCommand={() => openSingletonTab('command')}
+					/>
+				)}
+
+				{tab === 'page' && (
+					<WorkbenchPageView
+						key={activeTab.id}
+						cwd={cwd}
+						tab={activeTab}
+						onUpdate={(patch) => mutateTabs((state) => updateWorkbenchTab(state, activeTab.id, patch))}
+						onSaved={() => { setListingRevision((value) => value + 1); setGitRevision((value) => value + 1); }}
+					/>
+				)}
+
+				{tab === 'web' && (
+					<WorkbenchWebView
+						key={activeTab.id}
+						tab={activeTab}
+						onNavigate={(url) => mutateTabs((state) => updateWorkbenchTab(state, activeTab.id, { url, title: webTabTitle(url) }))}
+					/>
+				)}
+
+				{tab === 'file' && activeTab.path && (
+					<section className="pd-workbench-file-tab" aria-label={activeTab.path}>
+						<div className="pd-workbench-file-tab-head">
+							<strong className="pd-workbench-file-tab-path" title={activeTab.path}>{activeTab.path}</strong>
+							<span className="pd-workbench-preview-actions">
+								<HoverTooltip title={t('workbench.refresh')}><button type="button" className="pd-icon-button" onClick={() => setFileRevision((value) => value + 1)} aria-label={t('workbench.refresh')}><Icon name="refresh" width="14" height="14" /></button></HoverTooltip>
+								{cwd && <HoverTooltip title={t('workbench.addToChat')}><button type="button" className="pd-icon-button" onClick={() => requestAddContext({ kind: 'file', workspace: cwd, path: activeTab.path! })} aria-label={t('workbench.addToChat')}><Icon name="plus" width="14" height="14" /></button></HoverTooltip>}
+								<HoverTooltip title={t('workbench.openInEditor')}><button type="button" className="pd-icon-button" onClick={() => void openInEditor(activeTab.path!, !officePreview && !/\.(?:md|markdown)$/i.test(activeTab.path!) ? previewTopLine : undefined)} aria-label={t('workbench.openInEditor')}><Icon name="code" width="14" height="14" /></button></HoverTooltip>
+								<HoverTooltip title={t('workbench.revealInFolder')}><button type="button" className="pd-icon-button" onClick={() => void revealPath(activeTab.path!)} aria-label={t('workbench.revealInFolder')}><Icon name="folder" width="14" height="14" /></button></HoverTooltip>
+							</span>
+						</div>
+						<div className="pd-workbench-file-tab-body">{renderFilePreviewBody(activeTab.path)}</div>
+					</section>
+				)}
+
+				{!cwd && (tab === 'files' || tab === 'git' || tab === 'command' || tab === 'terminal') && <div className="pd-workbench-empty">{t('workbench.emptyWorkspace')}</div>}
 
 				{cwd && tab === 'files' && <>
 					<div className="pd-workbench-toolbar">
@@ -748,7 +1005,7 @@ export function WorkbenchSidePane({ open, onClose, openRequest, terminalRequest,
 					{selectedFile && <section className="pd-workbench-preview" aria-label={t('workbench.preview')}>
 						{previewControls}
 						<div className="pd-workbench-preview-head"><strong title={selectedFile}>{selectedFile}</strong><span className="pd-workbench-preview-actions">{expandButton}<HoverTooltip title={t('workbench.openInEditor')}><button type="button" className="pd-icon-button" onClick={() => void openInEditor(selectedFile, !officePreview && !/\.(?:md|markdown)$/i.test(selectedFile) ? previewTopLine : undefined)} aria-label={t('workbench.openInEditor')}><Icon name="code" width="14" height="14" /></button></HoverTooltip><HoverTooltip title={t('workbench.revealInFolder')}><button type="button" className="pd-icon-button" onClick={() => void revealPath(selectedFile)} aria-label={t('workbench.revealInFolder')}><Icon name="folder" width="14" height="14" /></button></HoverTooltip><button type="button" className="pd-icon-button" onClick={() => { setSelectedFile(null); setFileText(''); }} aria-label={t('workbench.closePreview')}><Icon name="close" width="14" height="14" /></button></span></div>
-						{fileLoading ? <div className="pd-workbench-empty">{t('workbench.loadingFile')}</div> : fileError ? <div className="pd-workbench-error" role="alert">{fileError}</div> : <ScopedErrorBoundary scope="preview" resetKeys={[cwd, selectedFile]}>{officePreview?.kind === 'office' && officePreview.officeFormat && officePreview.bytesBase64 ? <Suspense fallback={<div className="pd-workbench-empty">{t('workbench.loadingFile')}</div>}><OfficeFilePreview bytesBase64={officePreview.bytesBase64} format={officePreview.officeFormat} /></Suspense> : officePreview?.kind === 'image' && officePreview.dataUrl ? <div className="pd-workbench-preview-image"><img src={officePreview.dataUrl} alt={selectedFile} /></div> : officePreview?.kind === 'pdf' && officePreview.dataUrl ? <iframe className="pd-workbench-preview-pdf" title={`${t('workbench.preview')}: ${selectedFile}`} src={officePreview.dataUrl} /> : officePreview ? <div className="pd-workbench-empty">{officePreview.reason === 'too-large' ? t('workbenchPane.tooLarge') : t('workbenchPane.cannotPreview')}<button type="button" onClick={() => { if (bridge) void runWithFeedback({ id: `open:${cwd}:${selectedFile}`, title: t('workbenchPane.openFile'), run: () => bridge.openResultFile({ cwd, path: selectedFile }) }); }}>{t('workbenchPane.openDefault')}</button></div> : /\.(?:md|markdown)$/i.test(selectedFile) ? <div className="pd-workbench-preview-markdown" tabIndex={0}><ConversationMarkdown>{fileText}</ConversationMarkdown></div> : <WorkbenchTextView key={selectedFile} text={fileText} path={selectedFile} onTopLineChange={setPreviewTopLine} onQuote={cwd ? (quote) => requestCodeQuote({ cwd, path: selectedFile, ...quote }) : undefined} />}</ScopedErrorBoundary>}
+						{renderFilePreviewBody(selectedFile)}
 					</section>}
 				</>}
 

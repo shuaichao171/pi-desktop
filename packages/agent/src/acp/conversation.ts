@@ -2,6 +2,7 @@ import type { UiAgentConfig, UiAgentModel, UiAgentOption } from '@pidesktop/shar
 import { agentProxyProbeUrl, resolveAgentSystemProxy } from './agentProxy.ts';
 import { claudeExecutableError } from './claudeExecutable.ts';
 import { AcpConnection } from './connection.ts';
+import { CodexSubagents } from './codexSubagents.ts';
 import { antigravitySettingsPath, isAntigravityOrchestratorModel, readAntigravityOrchestratorSettings, type AntigravityOrchestratorSettings } from './antigravityOrchestrator.ts';
 import { parseElicitationForm, type AcpElicitationResponse, type AcpFormRequest } from './elicitation.ts';
 import {
@@ -10,6 +11,19 @@ import {
 	type AcpPromptResult, type AcpRequestPermissionOutcome, type AcpRequestPermissionParams, type AcpSessionNotification, type AcpSessionUpdate, type AcpSteeringResult, type AcpStopReason, type AcpToolCall,
 } from './protocol.ts';
 import { AcpTurnAssembler, contentText, type PiImageContent, type PiMessage, type PiShapedEvent } from './turnAssembler.ts';
+
+/** Codex's legacy adapter represents a child finishing as an empty pseudo-tool.
+ * A real result, error, or tool that already opened still goes through the assembler. */
+function isEmptyCodexChildReceipt(update: AcpSessionUpdate): boolean {
+	if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') return false;
+	const call = update as AcpToolCall;
+	if (typeof call.toolCallId !== 'string' || (call.kind && call.kind !== 'other') || call.status === 'failed' || call.content?.length ||
+		call.locations?.length || (call.rawOutput != null && call.rawOutput !== '')) return false;
+	if (call.rawInput == null) return /^subagent-(completed|interrupted)-.+/.test(call.toolCallId);
+	const input = call.rawInput as { activityKind?: unknown; agentThreadId?: unknown; agentPath?: unknown };
+	return typeof input.agentPath === 'string' && typeof input.agentThreadId === 'string'
+		&& (input.activityKind === 'completed' || input.activityKind === 'interrupted');
+}
 
 export interface AcpConversationOptions {
 	/**
@@ -45,8 +59,12 @@ export interface AcpConversationHooks {
 	persist(message: PiMessage): void;
 	requestPermission(params: AcpRequestPermissionParams, signal: AbortSignal): Promise<AcpRequestPermissionOutcome>;
 	requestElicitation(params: AcpFormRequest, signal: AbortSignal): Promise<AcpElicitationResponse>;
+	/** A child session's work is displayed separately from the parent's assistant reply and timer. */
+	onSubagentNotice?(message: string): void;
 	onPlan(entries: AcpPlanEntry[]): void;
 	onCommands(commands: AcpAvailableCommand[]): void;
+	/** Work or cancellation availability changed, even if the other stayed unchanged. */
+	onSubagentWorkChange?(active: boolean): void;
 	onModels(models: UiAgentModel[], currentModelId: string | null): void;
 	/** Full `(model + effort)` variant list from `session.models.availableModels`, even when `configOptions` is present. */
 	onVariantModels?(models: UiAgentModel[]): void;
@@ -114,6 +132,7 @@ export class AcpConversation {
 	private replaying = false;
 	private contextLost = false;
 	private readonly assembler: AcpTurnAssembler;
+	private readonly codexChildren: CodexSubagents | null;
 	private turn: Promise<unknown> = Promise.resolve();
 	private nativeSteering: Promise<unknown> = Promise.resolve();
 	private activeTurns = 0;
@@ -147,6 +166,7 @@ export class AcpConversation {
 		this.config = config;
 		this.cwd = cwd;
 		this.nativeSessionId = nativeSessionId;
+		this.codexChildren = config.id === 'codex' ? new CodexSubagents(hooks.onSubagentWorkChange) : null;
 		this.hooks = hooks;
 		this.assembler = new AcpTurnAssembler({ cwd, provider: `acp:${config.id}`, model: config.displayName });
 		this.replyQuietMs = options.unpromptedQuietMs?.reply ?? UNPROMPTED_REPLY_QUIET_MS;
@@ -155,6 +175,8 @@ export class AcpConversation {
 
 	/** A prompt of ours runs or waits, or the agent works on its own. */
 	get busy(): boolean { return this.activeTurns > 0 || this.unprompted !== null; }
+	get hasSubagentWork(): boolean { return this.codexChildren?.hasWork ?? false; }
+	get hasCancellableSubagents(): boolean { return this.codexChildren?.hasCancellableWork ?? false; }
 	/** A prompt of ours runs or waits (not counting work the agent started on its own). */
 	get prompting(): boolean { return this.activeTurns > 0; }
 	get supportsImages(): boolean { return this.initialize?.agentCapabilities?.promptCapabilities?.image === true; }
@@ -185,9 +207,10 @@ export class AcpConversation {
 	 * started on its own; pending permission questions resolve as cancelled.
 	 */
 	cancel(): void {
-		if (!this.busy) return;
+		if (!this.busy && !this.hasCancellableSubagents) return;
 		this.generation += 1;
 		this.permissionAbort?.abort();
+		this.codexChildren?.stop();
 		if (this.sessionId) this.connection?.notify('session/cancel', { sessionId: this.sessionId });
 		// No prompt response will report this work's end: it ends now.
 		this.endUnprompted('cancelled');
@@ -234,6 +257,7 @@ export class AcpConversation {
 
 	async dispose(): Promise<void> {
 		this.disposed = true;
+		this.codexChildren?.clear();
 		const work = this.unprompted;
 		this.unprompted = null;
 		if (work?.timer) clearTimeout(work.timer);
@@ -340,6 +364,7 @@ export class AcpConversation {
 
 	/** `withHistory`: a turn that starts the conversation again carries the transcript when the agent lost it. */
 	private async sendPrompt(input: AcpTurnInput, cancelled: () => boolean, withHistory: boolean): Promise<AcpTurnResult> {
+		this.codexChildren?.startPrompt();
 		const turn = { superseded: false };
 		const permission = new AbortController();
 		try {
@@ -486,7 +511,7 @@ export class AcpConversation {
 			onRequest: (method, params, signal) => this.onRequest(method, params, signal),
 			onExit: ({ expected, code, stderr }) => {
 				const current = this.connection === connection;
-				if (current) { this.connection = null; this.sessionId = null; }
+				if (current) { this.connection = null; this.sessionId = null; this.codexChildren?.clear(); }
 				if (!current || expected || this.disposed) return;
 				const message = `${this.config.displayName} 进程已退出（${code ?? '未知'}）${stderr ? `：${stderr.split('\n').at(-1)}` : ''}`;
 				// Work the agent ran on its own has no prompt to fail: it fails here.
@@ -495,10 +520,13 @@ export class AcpConversation {
 			},
 		});
 		this.connection = connection;
+		this.codexChildren?.clear();
 		try {
 			this.initialize = await connection.request<AcpInitializeResult>('initialize', {
 				protocolVersion: ACP_PROTOCOL_VERSION,
-				clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} } },
+				clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} },
+					// On ACP v1 this enables the adapter's recursive root session/cancel.
+					...(this.codexChildren ? { subagents: {} } : {}) },
 				clientInfo: { name: 'pi-desktop', title: 'Pi Desktop' },
 			});
 			let session: AcpNewSessionResult | null = null;
@@ -511,6 +539,7 @@ export class AcpConversation {
 			}
 			this.contextLost = this.nativeSessionId !== null && !session;
 			if (!session) {
+				this.codexChildren?.clear();
 				session = await connection.request<AcpNewSessionResult>('session/new', { cwd: this.cwd, mcpServers: [] });
 				if (!session || typeof session.sessionId !== 'string') throw new Error(`${this.config.displayName} 没有返回会话 ID`);
 				// Keep the old binding until a prompt has delivered its history to the replacement.
@@ -612,7 +641,12 @@ export class AcpConversation {
 	private onNotification(method: string, params: unknown): void {
 		if (this.disposed || method !== 'session/update' || !params || typeof params !== 'object') return;
 		const notification = params as AcpSessionNotification;
-		if (!notification.update || (this.sessionId && notification.sessionId !== this.sessionId && !this.replaying)) return;
+		if (!notification.update) return;
+		const rootId = this.replaying ? this.nativeSessionId : this.sessionId;
+		if (rootId && this.codexChildren?.consume(rootId, notification, this.replaying,
+			(id) => this.connection?.notify('session/cancel', { sessionId: id }),
+			(message) => this.hooks.onSubagentNotice?.(message))) return;
+		if (this.sessionId && notification.sessionId !== this.sessionId && !this.replaying) return;
 		const settings = notification.update as { sessionUpdate?: unknown; configOptions?: unknown; currentModeId?: unknown };
 		if (settings.sessionUpdate === 'config_option_update') {
 			if (Array.isArray(settings.configOptions)) this.applyConfigOptions(settings.configOptions);
@@ -630,6 +664,8 @@ export class AcpConversation {
 			}
 			return;
 		}
+		if (this.config.id === 'codex' && isEmptyCodexChildReceipt(notification.update)
+			&& !this.assembler.isOpenTool((notification.update as AcpToolCall).toolCallId)) return;
 		const output = this.workOutput(notification.update);
 		if (output && !this.sessionId) return;
 		if (output && this.activeTurns === 0 && !this.unprompted) {
@@ -670,11 +706,13 @@ export class AcpConversation {
 		if (method === 'session/request_permission') {
 			const request = params as AcpRequestPermissionParams;
 			if (!request || !Array.isArray(request.options) || !request.toolCall) throw new AcpRequestError({ code: -32602, message: 'Invalid params' });
-			if (!this.sessionId || request.sessionId !== this.sessionId || this.replaying || this.disposed || requestSignal.aborted) return { outcome: { outcome: 'cancelled' } };
-			const work = this.questionWork();
-			const signal = this.permissionAbort ? AbortSignal.any([this.permissionAbort.signal, requestSignal]) : AbortSignal.abort();
+			const child = this.codexChildren?.owns(request.sessionId) ? this.codexChildren : null;
+			if (!this.sessionId || (request.sessionId !== this.sessionId && !child) || this.replaying || this.disposed || requestSignal.aborted) return { outcome: { outcome: 'cancelled' } };
+			const work = child ? null : this.questionWork();
+			const parentSignal = child?.requestSignal(request.sessionId) ?? this.permissionAbort?.signal;
+			const signal = parentSignal ? AbortSignal.any([parentSignal, requestSignal]) : AbortSignal.abort();
 			if (signal.aborted) return { outcome: { outcome: 'cancelled' } };
-			const bypass = this.hooks.bypassApprovals?.() ? bypassOption(request, this.assembler.toolForPermission(request.toolCall)) : null;
+			const bypass = this.hooks.bypassApprovals?.() ? bypassOption(request, child ? request.toolCall : this.assembler.toolForPermission(request.toolCall)) : null;
 			if (bypass) return { outcome: { outcome: 'selected', optionId: bypass } };
 			const permission = this.config.id === 'antigravity' ? { ...request, toolCall: this.assembler.toolForPermission(request.toolCall) } : request;
 			const outcome = await this.whileAsked(work, () => this.hooks.requestPermission(permission, signal)).catch((): AcpRequestPermissionOutcome => ({ outcome: 'cancelled' }));
@@ -682,10 +720,11 @@ export class AcpConversation {
 		}
 		if (method === 'elicitation/create') {
 			const request = parseElicitationForm(params);
-			if (!this.sessionId || request.sessionId !== this.sessionId || this.replaying || this.disposed || requestSignal.aborted) return { action: 'cancel' };
+			const child = this.codexChildren?.owns(request.sessionId) ? this.codexChildren : null;
+			if (!this.sessionId || (request.sessionId !== this.sessionId && !child) || this.replaying || this.disposed || requestSignal.aborted) return { action: 'cancel' };
 			// Codex's async questions belong to the session, even after the prompt ends.
-			const work = request.async ? null : this.questionWork();
-			const signal = request.async ? requestSignal : this.permissionAbort
+			const work = request.async || child ? null : this.questionWork();
+			const signal = child ? AbortSignal.any([child.requestSignal(request.sessionId), requestSignal]) : request.async ? requestSignal : this.permissionAbort
 				? AbortSignal.any([requestSignal, this.permissionAbort.signal]) : AbortSignal.abort();
 			if (signal.aborted) return { action: 'cancel' };
 			// A synchronous MCP approval also starts work when it is the first frame, even if bypass answers it.

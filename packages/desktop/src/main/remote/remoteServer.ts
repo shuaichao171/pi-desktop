@@ -14,8 +14,11 @@ import type { Duplex } from 'node:stream';
 import {
   REMOTE_PROTOCOL_VERSION,
   REMOTE_RPC_REQUIRED_SCOPE,
+  isRemoteMessageAttachmentRequest,
   toPublicEnvironmentDescriptor,
   type RemoteAccessScope,
+  type RemoteAttachmentMode,
+  type RemoteHistoryMode,
   type RemoteEnvironmentDescriptor,
   type RemotePairExchangeRequest,
   type RemotePairExchangeResponse,
@@ -28,7 +31,9 @@ import {
   type RemoteWsServerMessage,
   type RemoteWsTicketResponse,
 } from '@pidesktop/shared/remoteAccess';
-import type { AgentSnapshot, UiExtensionDialogRequest } from '@pidesktop/shared';
+import type { AgentSnapshot, UiExtensionDialogRequest, UiHistoryPage } from '@pidesktop/shared';
+import { referenceRemoteEventAttachments, referenceRemoteTimelineAttachments } from '@pidesktop/shared/remoteAttachments';
+import { recentRemoteHistory, recentRemoteHistoryEvent } from '@pidesktop/shared/remoteHistory';
 import type { AuthenticatedRemoteSession, RemoteAuthStore } from './authStore.ts';
 import { acceptWebSocketUpgrade, rejectHttpUpgrade, type RemoteWebSocketConnection } from './wsServer.ts';
 
@@ -106,6 +111,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 interface ConnectedSocketEntry {
   readonly ws: RemoteWebSocketConnection;
   readonly session: AuthenticatedRemoteSession;
+  readonly attachmentMode?: RemoteAttachmentMode;
+  readonly historyMode?: RemoteHistoryMode;
   lastActivityAt: number;
   helloSent: boolean;
   pendingEvents: string[];
@@ -216,7 +223,18 @@ export async function createRemoteServer(
         sendJson(response, 401, { error: 'Unauthorized' });
         return;
       }
-      const ticket = deps.authStore.mintWebSocketTicket(session.sessionId);
+      let body: unknown;
+      try { body = await readJsonBody(request); }
+      catch { sendJson(response, 400, { error: 'Invalid ticket request' }); return; }
+      if (!isRecord(body) || (body.attachmentMode !== undefined && body.attachmentMode !== 'on-demand-v1') ||
+          (body.historyMode !== undefined && body.historyMode !== 'recent-v1')) {
+        sendJson(response, 400, { error: 'Invalid snapshot mode' });
+        return;
+      }
+      const ticket = deps.authStore.mintWebSocketTicket(session.sessionId, {
+        ...(body.attachmentMode === 'on-demand-v1' ? { attachmentMode: body.attachmentMode } : {}),
+        ...(body.historyMode === 'recent-v1' ? { historyMode: body.historyMode } : {}),
+      });
       if (!ticket) {
         sendJson(response, 401, { error: 'Session is no longer active' });
         return;
@@ -276,6 +294,8 @@ export async function createRemoteServer(
     const entry: ConnectedSocketEntry = {
       ws,
       session,
+      ...(session.attachmentMode ? { attachmentMode: session.attachmentMode } : {}),
+      ...(session.historyMode ? { historyMode: session.historyMode } : {}),
       lastActivityAt: Date.now(),
       helloSent: false,
       pendingEvents: [],
@@ -358,6 +378,11 @@ export async function createRemoteServer(
         return;
       }
 
+      if (method === 'agent.getMessageAttachment' && !isRemoteMessageAttachmentRequest(msg.params)) {
+        sendRpcError(msg.id, 'invalid_params', 'Invalid message attachment request');
+        return;
+      }
+
       const handler = deps.handlers[method] as (
         params: unknown,
         auth: AuthenticatedRemoteSession,
@@ -367,7 +392,10 @@ export async function createRemoteServer(
         .then(() => handler(msg.params, session))
         .then(
           (result) => {
-            sendServerMessage({ type: 'rpc-result', id: msg.id, ok: true, result });
+            let projected = entry.attachmentMode && (method === 'agent.getSnapshot' || method === 'agent.getHistoryPage')
+              ? referenceRemoteTimelineAttachments(result as AgentSnapshot | UiHistoryPage) : result;
+            if (entry.historyMode && method === 'agent.getSnapshot') projected = recentRemoteHistory(projected as AgentSnapshot);
+            sendServerMessage({ type: 'rpc-result', id: msg.id, ok: true, result: projected });
           },
           (error: unknown) => {
             sendRpcError(
@@ -385,6 +413,8 @@ export async function createRemoteServer(
       .then((snapshot) => {
         if (!ws.isOpen()) return;
         const descriptor = deps.getDescriptor();
+        let projected = entry.attachmentMode ? referenceRemoteTimelineAttachments(snapshot) : snapshot;
+        if (entry.historyMode) projected = recentRemoteHistory(projected);
         sendServerMessage({
           type: 'hello',
           protocolVersion: REMOTE_PROTOCOL_VERSION,
@@ -394,7 +424,7 @@ export async function createRemoteServer(
           role: session.role,
           scopes: session.scopeList,
           descriptor,
-          snapshot,
+          snapshot: projected,
           pendingDialogs: deps.getPendingDialogs(),
         });
         entry.helloSent = true;
@@ -465,10 +495,20 @@ export async function createRemoteServer(
     bindHost: options.bindHost,
     broadcastEvent(event: RemoteWsPushEvent) {
       if (connectedSockets.size === 0) return;
-      const frame = JSON.stringify({ type: 'event', ...event } satisfies RemoteWsServerMessage);
+      const frames = new Map<string, string>();
       for (const entry of connectedSockets) {
         if (!entry.ws.isOpen()) continue;
         if (!entry.session.scopes.has('chat:read')) continue;
+        // The same broadcast can reach old and opted-in clients simultaneously.
+        // Cache each representation separately, including events queued before hello.
+        const key = `${entry.attachmentMode ?? ''}:${entry.historyMode ?? ''}`;
+        let frame = frames.get(key);
+        if (frame === undefined) {
+          let projected = entry.attachmentMode ? referenceRemoteEventAttachments(event) : event;
+          if (entry.historyMode) projected = recentRemoteHistoryEvent(projected);
+          frame = JSON.stringify({ type: 'event', ...projected } satisfies RemoteWsServerMessage);
+          frames.set(key, frame);
+        }
         if (!entry.helloSent) {
           if (entry.pendingEvents.length < MAX_PRE_HELLO_EVENTS) {
             entry.pendingEvents.push(frame);

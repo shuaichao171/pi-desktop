@@ -86,6 +86,11 @@ export interface RemoteConnectionState {
 export interface WebSocketLike {
   readonly readyState: number;
   readonly webRtcPath?: 'direct' | 'relay';
+  /** Time of the latest validated data channel chunk, even before a complete message arrives. */
+  readonly lastReceiveProgressAt?: number;
+  /** Fixed deadline for an in-place ICE restart; not evidence of received data. */
+  readonly recoveryUntil?: number;
+  readonly recoveryGeneration?: number;
   onopen: ((event: unknown) => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
   onerror: ((event: unknown) => void) | null;
@@ -144,6 +149,10 @@ const ROUTE_PRIORITY: Record<RemoteEndpointKind, number> = {
   custom: 3,
   cloudflare: 4,
 };
+
+const WS_HELLO_IDLE_TIMEOUT_MS = 10_000;
+const WEBRTC_HELLO_MAX_TRANSFER_MS = 120_000;
+const CONNECTION_PROBE_TIMEOUT_MS = 4_000;
 
 export function classifyEndpointKind(httpBaseUrl: string): RemoteEndpointKind {
   try {
@@ -383,18 +392,34 @@ export class RemoteConnectionClient {
     timer: ReturnType<typeof setTimeout>;
   }>();
   private lastPongAt = 0;
+  private recoveryDeadline = 0;
+  private recoveryGeneration: number | undefined;
+  private recoveryNeedsProbe = false;
+  private lastProbeTimestamp = 0;
+  private connectionProbe: {
+    readonly socket: WebSocketLike;
+    readonly generation: number;
+    readonly timestamp: number;
+    readonly promise: Promise<boolean>;
+    readonly resolve: (alive: boolean) => void;
+    readonly timer: ReturnType<typeof setTimeout>;
+  } | null = null;
   private readonly heartbeatIntervalMs: number;
   private readonly betterRouteCheckIntervalMs: number;
+  private readonly onDemandAttachments: boolean;
+  private readonly recentHistory: boolean;
 
   constructor(
     transport: RemoteClientTransport,
     callbacks: RemoteConnectionCallbacks = {},
-    options?: { readonly heartbeatIntervalMs?: number; readonly betterRouteCheckIntervalMs?: number },
+    options?: { readonly heartbeatIntervalMs?: number; readonly betterRouteCheckIntervalMs?: number; readonly onDemandAttachments?: boolean; readonly recentHistory?: boolean },
   ) {
     this.transport = transport;
     this.callbacks = callbacks;
     this.heartbeatIntervalMs = options?.heartbeatIntervalMs ?? 25_000;
     this.betterRouteCheckIntervalMs = options?.betterRouteCheckIntervalMs ?? 60_000;
+    this.onDemandAttachments = options?.onDemandAttachments === true;
+    this.recentHistory = options?.recentHistory === true;
   }
 
   getState(): RemoteConnectionState {
@@ -444,47 +469,112 @@ export class RemoteConnectionClient {
   async probeOrReconnect(): Promise<void> {
     if (!this.desired || !this.env) return;
     if (this.state.phase === 'reconnecting') {
+      // A missing timer means an attempt is already running. Foreground and
+      // network notifications must not repeatedly cancel that same handshake.
+      if (!this.reconnectTimer) return;
       this.clearTimers();
       this.teardownSocket(1000, 'reconnect triggered');
       void this.runConnectAttempt(++this.connectGeneration);
       return;
     }
-    if (this.state.phase === 'connected') {
+    const socket = this.socket;
+    const generation = this.connectGeneration;
+    if (this.state.phase !== 'connected' || !socket) return;
+    if (this.isWebRtcRecovering()) return;
+    this.recoveryNeedsProbe = false;
+    const alive = await this.probeConnection(socket, generation);
+    if (!this.desired || generation !== this.connectGeneration || this.socket !== socket || this.state.phase !== 'connected') return;
+    if (this.isWebRtcRecovering()) return;
+    if (alive) {
+      this.lastPongAt = Date.now();
       await this.checkForBetterRoute();
+      return;
     }
+    this.clearTimers();
+    this.teardownSocket(4000, 'connection probe timeout');
+    this.rejectAllPending(new Error('Connection lost; reconnecting'));
+    this.setState({ ...this.state, phase: 'reconnecting', activeRoute: null, error: 'Connection probe timed out', attempt: 1 });
+    void this.runConnectAttempt(++this.connectGeneration);
+  }
+
+  private probeConnection(socket: WebSocketLike, generation: number): Promise<boolean> {
+    const existing = this.connectionProbe;
+    if (existing?.socket === socket && existing.generation === generation) return existing.promise;
+    this.finishConnectionProbe(false);
+    const timestamp = Math.max(Date.now(), this.lastProbeTimestamp + 1);
+    this.lastProbeTimestamp = timestamp;
+    const initialProgress = socket.lastReceiveProgressAt ?? 0;
+    let resolve!: (alive: boolean) => void;
+    const promise = new Promise<boolean>((done) => { resolve = done; });
+    const timer = setTimeout(() => {
+      // An ordered WebRTC pong can sit behind a large message. New validated
+      // chunks show that the connection is alive even before that pong arrives.
+      const progress = socket.lastReceiveProgressAt;
+      this.finishConnectionProbe(typeof progress === 'number' && progress > initialProgress && Date.now() - progress < CONNECTION_PROBE_TIMEOUT_MS);
+    }, CONNECTION_PROBE_TIMEOUT_MS);
+    this.connectionProbe = { socket, generation, timestamp, promise, resolve, timer };
+    try {
+      const ping: RemoteWsClientMessage = { type: 'ping', ts: timestamp };
+      socket.send(JSON.stringify(ping));
+    } catch {
+      this.finishConnectionProbe(false);
+    }
+    return promise;
+  }
+
+  private finishConnectionProbe(alive: boolean): void {
+    const probe = this.connectionProbe;
+    if (!probe) return;
+    this.connectionProbe = null;
+    clearTimeout(probe.timer);
+    probe.resolve(alive);
   }
 
   async call<M extends RemoteRpcMethod>(
     method: M,
     ...args: RemoteRpcMethodMap[M]['params'] extends void ? [] : [RemoteRpcMethodMap[M]['params']]
   ): Promise<RemoteRpcMethodMap[M]['result']> {
+    return this.callWithOptions(method, args[0] as RemoteRpcMethodMap[M]['params']);
+  }
+
+  async callWithOptions<M extends RemoteRpcMethod>(
+    method: M,
+    params: RemoteRpcMethodMap[M]['params'],
+    options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {},
+  ): Promise<RemoteRpcMethodMap[M]['result']> {
     const socket = this.socket;
     if (!socket || this.state.phase !== 'connected') {
       throw new Error('Not connected to desktop');
     }
+    if (options.signal?.aborted) throw new Error('RPC cancelled');
     const id = `rpc-${++this.rpcSeq}`;
     const payload: RemoteWsClientMessage = {
       type: 'rpc',
       id,
       method,
-      ...(args.length > 0 ? { params: args[0] } : {}),
+      ...(params !== undefined ? { params } : {}),
     };
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const cleanup = () => {
+        clearTimeout(timer);
         this.pendingRpcs.delete(id);
-        reject(new Error(`RPC ${method} timed out`));
-      }, 30_000);
+        options.signal?.removeEventListener('abort', abort);
+      };
+      const fail = (error: Error) => { cleanup(); reject(error); };
+      const abort = () => fail(new Error('RPC cancelled'));
+      const timer = setTimeout(() => {
+        fail(new Error(`RPC ${method} timed out`));
+      }, options.timeoutMs ?? 30_000);
       this.pendingRpcs.set(id, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
+        resolve: (value) => { cleanup(); resolve(value as RemoteRpcMethodMap[M]['result']); },
+        reject: fail,
         timer,
       });
+      options.signal?.addEventListener('abort', abort, { once: true });
       try {
         socket.send(JSON.stringify(payload));
       } catch (error) {
-        clearTimeout(timer);
-        this.pendingRpcs.delete(id);
-        reject(error instanceof Error ? error : new Error(String(error)));
+        fail(error instanceof Error ? error : new Error(String(error)));
       }
     });
   }
@@ -495,6 +585,7 @@ export class RemoteConnectionClient {
   }
 
   private clearTimers(): void {
+    this.finishConnectionProbe(false);
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -514,6 +605,9 @@ export class RemoteConnectionClient {
     const transport = this.routeTransport;
     this.socket = null;
     this.routeTransport = null;
+    this.recoveryDeadline = 0;
+    this.recoveryGeneration = undefined;
+    this.recoveryNeedsProbe = false;
     if (active) {
       active.onopen = null;
       active.onmessage = null;
@@ -537,6 +631,11 @@ export class RemoteConnectionClient {
   }
 
   private async mintWsTicket(transport: RemoteClientTransport, route: SavedRemoteRoute, accessToken: string): Promise<RemoteWsTicketResponse> {
+    const preferences = {
+      ...(this.onDemandAttachments ? { attachmentMode: 'on-demand-v1' } : {}),
+      ...(this.recentHistory ? { historyMode: 'recent-v1' } : {}),
+    };
+    const hasPreferences = Object.keys(preferences).length > 0;
     const response = await fetchWithTimeout(
       transport.fetch,
       `${normalizeOrigin(route.httpBaseUrl)}/api/auth/websocket-ticket`,
@@ -545,7 +644,9 @@ export class RemoteConnectionClient {
         headers: {
           authorization: `Bearer ${accessToken}`,
           accept: 'application/json',
+          ...(hasPreferences ? { 'content-type': 'application/json' } : {}),
         },
+        ...(hasPreferences ? { body: JSON.stringify(preferences) } : {}),
       },
       8_000,
     );
@@ -583,11 +684,27 @@ export class RemoteConnectionClient {
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       const preHelloEvents: RemoteWsPushEvent[] = [];
-      const openTimeout = setTimeout(() => {
+      const helloStartedAt = Date.now();
+      const checkHelloTimeout = () => {
         if (settled) return;
+        const lastProgress = socket.lastReceiveProgressAt;
+        if (route.kind === 'webrtc' && generation === this.connectGeneration && lastProgress !== undefined) {
+          const deadline = Math.min(
+            lastProgress + WS_HELLO_IDLE_TIMEOUT_MS,
+            helloStartedAt + WEBRTC_HELLO_MAX_TRANSFER_MS,
+          );
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            openTimeout = setTimeout(checkHelloTimeout, remaining);
+            return;
+          }
+        }
         settled = true;
-        reject(new Error('WebSocket handshake timed out'));
-      }, 10_000);
+        const transferLimit = route.kind === 'webrtc' && Date.now() - helloStartedAt >= WEBRTC_HELLO_MAX_TRANSFER_MS;
+        reject(new Error(transferLimit ? 'WebSocket handshake timed out: initial transfer exceeded 120 seconds'
+          : 'WebSocket handshake timed out: no initial data progress for 10 seconds'));
+      };
+      let openTimeout = setTimeout(checkHelloTimeout, WS_HELLO_IDLE_TIMEOUT_MS);
 
       socket.onmessage = (event) => {
         if (generation !== this.connectGeneration) return;
@@ -644,12 +761,12 @@ export class RemoteConnectionClient {
           if (code === 4401) {
             reject(new RemoteAuthRevokedError('Session revoked by desktop'));
           } else {
-            reject(new Error(`WebSocket closed before hello (${code})`));
+            reject(new Error(closeEvent?.reason || `WebSocket closed before hello (${code})`));
           }
           return;
         }
         if (generation !== this.connectGeneration) return;
-        this.handleLiveSocketClose(code);
+        this.handleLiveSocketClose(code, closeEvent?.reason);
       };
     });
   }
@@ -729,8 +846,18 @@ export class RemoteConnectionClient {
   }
 
   private handleSocketMessage(msg: RemoteWsServerMessage): void {
+    const path = this.socket?.webRtcPath;
+    const active = this.state.activeRoute;
+    if (active?.kind === 'webrtc' && path) {
+      const label = path === 'relay' ? 'WebRTC · TURN' : 'WebRTC · P2P';
+      if (label !== active.label) this.setState({ ...this.state, activeRoute: { ...active, label } });
+    }
     if (msg.type === 'pong') {
       this.lastPongAt = Date.now();
+      const probe = this.connectionProbe;
+      if (probe && probe.socket === this.socket && probe.generation === this.connectGeneration && msg.ts === probe.timestamp) {
+        this.finishConnectionProbe(true);
+      }
       return;
     }
     if (msg.type === 'rpc-result') {
@@ -752,7 +879,7 @@ export class RemoteConnectionClient {
     }
   }
 
-  private handleLiveSocketClose(code: number): void {
+  private handleLiveSocketClose(code: number, reason?: string): void {
     this.clearTimers();
     this.teardownSocket();
     this.rejectAllPending(new Error(`Connection closed (${code})`));
@@ -767,7 +894,7 @@ export class RemoteConnectionClient {
       });
       return;
     }
-    this.scheduleReconnect(`Connection closed (${code})`);
+    this.scheduleReconnect(reason || `Connection closed (${code})`);
   }
 
   private scheduleReconnect(reason: string): void {
@@ -788,11 +915,43 @@ export class RemoteConnectionClient {
     }, jittered);
   }
 
+  private isWebRtcRecovering(): boolean {
+    const until = this.state.activeRoute?.kind === 'webrtc' ? this.socket?.recoveryUntil : undefined;
+    if (typeof until !== 'number' || !Number.isFinite(until) || until <= 0) {
+      this.recoveryDeadline = 0;
+      this.recoveryGeneration = undefined;
+      return false;
+    }
+    const now = Date.now();
+    const generation = this.socket?.recoveryGeneration;
+    const window = typeof generation === 'number' && Number.isSafeInteger(generation) && generation >= 0
+      ? generation : undefined;
+    // A buggy transport cannot extend the same recovery window indefinitely.
+    // Separate native recoveries can finish and restart between heartbeat ticks.
+    if (!this.recoveryDeadline || window !== this.recoveryGeneration) {
+      this.recoveryDeadline = Math.min(until, now + WEBRTC_CONNECT_TIMEOUT_MS);
+      this.recoveryGeneration = window;
+    }
+    if (now >= Math.min(until, this.recoveryDeadline)) return false;
+    this.recoveryNeedsProbe = true;
+    return true;
+  }
+
   private startLiveTimers(): void {
     this.clearTimers();
     this.heartbeatTimer = setInterval(() => {
       if (!this.socket || this.state.phase !== 'connected') return;
-      if (Date.now() - this.lastPongAt > this.heartbeatIntervalMs * 2.5) {
+      if (this.isWebRtcRecovering()) return;
+      if (this.recoveryNeedsProbe) {
+        void this.probeOrReconnect();
+        return;
+      }
+      if (this.connectionProbe) return;
+      const now = Date.now();
+      const progress = this.state.activeRoute?.kind === 'webrtc' ? this.socket.lastReceiveProgressAt : undefined;
+      const lastActivity = typeof progress === 'number' && Number.isFinite(progress) && progress <= now
+        ? Math.max(this.lastPongAt, progress) : this.lastPongAt;
+      if (now - lastActivity > this.heartbeatIntervalMs * 2.5) {
         this.teardownSocket(4000, 'heartbeat timeout');
         this.handleLiveSocketClose(4000);
         return;
@@ -817,6 +976,7 @@ export class RemoteConnectionClient {
     const active = this.state.activeRoute;
     const gen = this.connectGeneration;
     if (!this.desired || !env || !active || this.state.phase !== 'connected') return;
+    if (this.isWebRtcRecovering()) return;
     this.checkingBetterRoute = true;
     try {
       const sorted = sortRemoteRoutes(env.routes);
@@ -835,7 +995,8 @@ export class RemoteConnectionClient {
             !this.desired ||
             gen !== this.connectGeneration ||
             this.env?.environmentId !== env.environmentId ||
-            this.state.phase !== 'connected'
+            this.state.phase !== 'connected' ||
+            this.isWebRtcRecovering()
           ) {
             return;
           }
@@ -908,6 +1069,7 @@ export function applyRemoteAgentEvent(snapshot: AgentSnapshot | null, envelope: 
       fileChangeTurns: event.fileChangeTurns ?? [],
       fileChangeActiveRunId: event.fileChangeActiveRunId ?? null,
       ...(event.historyTotal !== undefined ? { historyTotal: event.historyTotal } : {}),
+      historyOffset: event.historyOffset,
       error: null,
       errorInfo: null,
     };
@@ -944,6 +1106,7 @@ export function applyRemoteAgentEvent(snapshot: AgentSnapshot | null, envelope: 
         subagentFleet: null,
         backgroundTasks: [],
         historyTotal: 0,
+        historyOffset: 0,
         error: null,
         errorInfo: null,
       };

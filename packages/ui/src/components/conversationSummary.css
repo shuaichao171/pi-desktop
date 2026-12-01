@@ -1,0 +1,315 @@
+/* Conversation header right-aligned circular action buttons (Codex style). */
+.pd-conversation-header-actions {
+	display: flex;
+	flex: 0 0 auto;
+	align-items: center;
+	gap: 4px;
+	margin-left: auto;
+	-webkit-app-region: no-drag;
+}
+
+.pd-conversation-action-btn {
+	position: relative;
+	display: inline-grid;
+	flex: 0 0 auto;
+	place-items: center;
+	width: 30px;
+	height: 30px;
+	padding: 0;
+	border: 0;
+	border-radius: 50%;
+	background: transparent;
+	color: var(--pd-text-subtle);
+	cursor: pointer;
+	transition: background-color var(--pd-motion-fast), color var(--pd-motion-fast);
+}
+
+.pd-conversation-action-btn:hover:not(:disabled) {
+	background: var(--pd-surface-hover);
+	color: var(--pd-text);
+}
+
+.pd-conversation-action-btn.is-active,
+.pd-conversation-action-btn[aria-expanded='true'],
+.pd-conversation-action-btn[aria-pressed='true'] {
+	background: var(--pd-selected);
+	color: var(--pd-text);
+}
+
+.pd-conversation-action-btn:focus-visible {
+	outline: 2px solid var(--pd-focus-border);
+	outline-offset: -2px;
+}
+
+.pd-conversation-summary-btn.has-live-subagents::after {
+	content: '';
+	position: absolute;
+	top: 5px;
+	right: 5px;
+	width: 6px;
+	height: 6px;
+	border: 1.5px solid var(--pd-header);
+	border-radius: 50%;
+	background: var(--pd-status-subagent);
+}
+
+/* Codex-style floating summary card popover. */
+.pd-sidebar-popover.pd-summary-popover {
+	width: min(296px, calc(100vw - 16px));
+	padding: 12px;
+	border-radius: var(--pd-radius-xl);
+}
+
+.pd-summary-sections {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.pd-summary-section {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.pd-summary-heading {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	min-height: 24px;
+	padding: 2px 8px;
+	color: var(--pd-text-weak);
+	font-size: var(--pd-font-sm);
+	font-weight: var(--pd-weight-medium);
+}
+
+.pd-summary-divider {
+	height: 1px;
+	margin: 8px 4px;
+	border: 0;
+	background: var(--pd-border-soft);
+}
+
+.pd-sidebar-popover.pd-summary-popover button.pd-summary-row {
+	display: flex;
+	align-items: center;
+	justify-content: flex-start;
+	gap: 10px;
+	width: 100%;
+	min-height: 34px;
+	padding: 6px 8px;
+	border-radius: var(--pd-radius-md);
+	color: var(--pd-text);
+	font-size: var(--pd-font-base);
+	font-weight: var(--pd-weight-medium);
+}
+
+.pd-sidebar-popover.pd-summary-popover button.pd-summary-row.is-subtle {
+	color: var(--pd-text-subtle);
+	font-weight: var(--pd-weight-regular);
+}
+
+.pd-sidebar-popover.pd-summary-popover button.pd-summary-row > svg:first-child {
+	flex: 0 0 auto;
+	color: var(--pd-text-subtle);
+}
+
+.pd-summary-row-label {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.pd-summary-row-meta {
+	flex: 0 0 auto;
+	color: var(--pd-text-weak);
+	font-size: var(--pd-font-xs);
+	font-weight: var(--pd-weight-regular);
+}
+
+.pd-summary-chevron {
+	flex: 0 0 auto;
+	margin-left: auto;
+	color: var(--pd-text-weak);
+}
+
+.pd-summary-badge {
+	flex: 0 0 auto;
+	padding: 1px 7px;
+	border-radius: var(--pd-radius-pill);
+	background: color-mix(in srgb, var(--pd-text) 9%, transparent);
+	color: var(--pd-text-subtle);
+	font-size: var(--pd-font-xs);
+	font-variant-numeric: tabular-nums;
+	line-height: 16px;
+}
+
+.pd-summary-subagent-pill {
+	display: inline-flex;
+	flex: 0 0 auto;
+	align-items: center;
+	gap: 5px;
+	padding: 1px 8px;
+	border-radius: var(--pd-radius-pill);
+	background: color-mix(in srgb, var(--pd-status-subagent) 16%, transparent);
+	color: var(--pd-status-subagent);
+	font-size: var(--pd-font-xs);
+	font-weight: var(--pd-weight-medium);
+	line-height: 17px;
+}
+
+.pd-summary-subagent-pill > i {
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: currentColor;
+}
+
+.pd-sidebar-popover.pd-summary-popover button.pd-summary-icon-btn {
+	display: inline-grid;
+	flex: 0 0 auto;
+	place-items: center;
+	width: 24px;
+	height: 24px;
+	min-height: 24px;
+	padding: 0;
+	border-radius: var(--pd-radius-sm);
+	color: var(--pd-text-weak);
+}
+
+.pd-sidebar-popover.pd-summary-popover button.pd-summary-icon-btn:hover {
+	color: var(--pd-text);
+}
+
+.pd-summary-source-dot {
+	flex: 0 0 auto;
+	width: 8px;
+	height: 8px;
+	margin: 0 3px;
+	border-radius: 50%;
+	background: var(--pd-text-weak);
+}
+
+.pd-summary-source-dot.is-connected { background: var(--pd-success); }
+.pd-summary-source-dot.is-connecting { background: var(--pd-warning); }
+.pd-summary-source-dot.is-error { background: var(--pd-danger); }
+.pd-summary-source-dot.is-cli { background: var(--pd-brand); }
+
+.pd-summary-empty {
+	padding: 6px 8px;
+	color: var(--pd-text-weak);
+	font-size: var(--pd-font-sm);
+	line-height: 1.45;
+}
+
+/* Subagents drill-down subview */
+.pd-summary-subview {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.pd-summary-subhead {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	padding-bottom: 6px;
+	border-bottom: 1px solid var(--pd-border-soft);
+}
+
+.pd-sidebar-popover.pd-summary-popover button.pd-summary-back {
+	display: inline-flex;
+	flex: 0 1 auto;
+	align-items: center;
+	justify-content: flex-start;
+	gap: 4px;
+	width: auto;
+	min-height: 28px;
+	padding: 4px 8px 4px 4px;
+	border-radius: var(--pd-radius-sm);
+	color: var(--pd-text);
+	font-size: var(--pd-font-sm);
+	font-weight: var(--pd-weight-semibold);
+}
+
+.pd-sidebar-popover.pd-summary-popover button.pd-summary-open-panel {
+	flex: 0 0 auto;
+	width: auto;
+	min-height: 26px;
+	padding: 3px 9px;
+	border-radius: var(--pd-radius-pill);
+	background: color-mix(in srgb, var(--pd-brand) 14%, transparent);
+	color: var(--pd-brand);
+	font-size: var(--pd-font-xs);
+	font-weight: var(--pd-weight-medium);
+}
+
+.pd-sidebar-popover.pd-summary-popover button.pd-summary-open-panel:hover {
+	background: color-mix(in srgb, var(--pd-brand) 22%, transparent);
+}
+
+.pd-summary-sublist {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	max-height: 280px;
+	overflow-y: auto;
+}
+
+.pd-sidebar-popover.pd-summary-popover button.pd-summary-subrow {
+	display: flex;
+	align-items: center;
+	justify-content: flex-start;
+	gap: 9px;
+	width: 100%;
+	min-height: 40px;
+	padding: 6px 8px;
+	border-radius: var(--pd-radius-md);
+}
+
+.pd-sidebar-popover.pd-summary-popover button.pd-summary-subrow:disabled {
+	opacity: 0.85;
+	cursor: default;
+}
+
+.pd-summary-subdot {
+	flex: 0 0 auto;
+	width: 8px;
+	height: 8px;
+	margin: 0 2.5px;
+	border-radius: 50%;
+}
+
+.pd-summary-subdot.is-done { background: var(--pd-success); }
+.pd-summary-subdot.is-error { background: var(--pd-danger); }
+.pd-summary-subdot.is-warning { background: var(--pd-warning); }
+
+.pd-summary-subcopy {
+	display: flex;
+	flex: 1 1 auto;
+	flex-direction: column;
+	gap: 1px;
+	min-width: 0;
+}
+
+.pd-summary-subcopy > strong,
+.pd-summary-subcopy > small {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.pd-summary-subcopy > strong {
+	color: var(--pd-text);
+	font-size: var(--pd-font-caption);
+	font-weight: var(--pd-weight-semibold);
+}
+
+.pd-summary-subcopy > small {
+	color: var(--pd-text-weak);
+	font-size: var(--pd-font-xs);
+}

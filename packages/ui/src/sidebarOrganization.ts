@@ -154,6 +154,18 @@ export function moveProjectToGroupPosition(groups: SidebarProjectGroup[], projec
   });
 }
 
+/** Reorders a project group relative to an anchor group edge without mutating the input. */
+export function moveSidebarProjectGroup(groups: readonly SidebarProjectGroup[], groupId: string, targetId: string, edge: 'before' | 'after'): SidebarProjectGroup[] {
+  if (groupId === targetId) return [...groups];
+  const sourceIndex = groups.findIndex(group => group.id === groupId);
+  const targetIndex = groups.findIndex(group => group.id === targetId);
+  if (sourceIndex < 0 || targetIndex < 0) return [...groups];
+  const next = groups.filter(group => group.id !== groupId);
+  const anchorIndex = next.findIndex(group => group.id === targetId);
+  next.splice(anchorIndex + Number(edge === 'after'), 0, groups[sourceIndex]!);
+  return next;
+}
+
 export function groupSidebarProjects(projects: readonly string[], groups: SidebarProjectGroup[]): { groups: { id: string; name: string; projects: string[] }[]; ungrouped: string[] } {
   const available = new Map(sidebarProjectPaths(projects, null).map(project => [sidebarWorkspaceKey(project), project]));
   const claimed = new Set<string>();

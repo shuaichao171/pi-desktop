@@ -92,6 +92,7 @@ export const IPC_CHANNELS = {
   updateState: 'update:state',
   updateStateChanged: 'update:state-changed',
   updateCheck: 'update:check',
+  updateDownload: 'update:download',
   updateInstall: 'update:install',
   agentInit: 'agent:init',
   agentPrompt: 'agent:prompt',
@@ -182,6 +183,7 @@ export const IPC_CHANNELS = {
   workspaceSearchFiles: 'workspace:search-files',
   workspaceReadFile: 'workspace:read-file',
   workspaceCreateEntry: 'workspace:create-entry',
+  workspaceWriteFile: 'workspace:write-file',
   workspaceRenameEntry: 'workspace:rename-entry',
   workspaceDeleteEntry: 'workspace:delete-entry',
   resultFileOpen: 'result-file:open',
@@ -719,7 +721,7 @@ export interface UiSubagentActivity {
 export type AgentUiEvent =
   | { type: 'reset'; cwd: string }
   | { type: 'status'; status: AgentStatus; message?: string; attempt?: number; maxAttempts?: number }
-  | { type: 'ready'; /** Runtime that owns the conversation; absent means Pi (older hosts). */ agent?: UiAgentDescriptor; /** Agent a fresh interactive conversation will start with (`pi` or an enabled external agent id). */ defaultAgentId?: string; /** Same branch re-published as-is (settled-turn id swap, idle notice): a content change, not navigation — reading positions are not restored. */ resync?: boolean; resumeKind?: 'cold' | 'warm'; model: string; modelName?: string | null; modelProvider: string; thinkingLevel: UiThinkingLevel; availableThinkingLevels: UiThinkingLevel[]; contextUsage: UiContextUsage | null; cwd: string; sessionId: string; sessionPath: string | null; messages: UiMessage[]; activities: UiToolActivity[]; fileChanges: UiFileChange[]; fileChangeTurns?: UiFileChangeTurn[]; fileChangeActiveRunId?: string | null; historyTotal?: number; runs?: UiConversationRun[] }
+  | { type: 'ready'; /** Runtime that owns the conversation; absent means Pi (older hosts). */ agent?: UiAgentDescriptor; /** Agent a fresh interactive conversation will start with (`pi` or an enabled external agent id). */ defaultAgentId?: string; /** Same branch re-published as-is (settled-turn id swap, idle notice): a content change, not navigation — reading positions are not restored. */ resync?: boolean; resumeKind?: 'cold' | 'warm'; model: string; modelName?: string | null; modelProvider: string; thinkingLevel: UiThinkingLevel; availableThinkingLevels: UiThinkingLevel[]; contextUsage: UiContextUsage | null; cwd: string; sessionId: string; sessionPath: string | null; messages: UiMessage[]; activities: UiToolActivity[]; fileChanges: UiFileChange[]; fileChangeTurns?: UiFileChangeTurn[]; fileChangeActiveRunId?: string | null; historyTotal?: number; /** Index of the contiguous recent suffix; earlier in-flight entries may also be included. */ historyOffset?: number; runs?: UiConversationRun[] }
   | { type: 'model'; agent?: UiAgentDescriptor; model: string; modelName?: string | null; modelProvider: string; thinkingLevel: UiThinkingLevel; availableThinkingLevels: UiThinkingLevel[]; contextUsage: UiContextUsage | null }
   | { type: 'context-usage'; contextUsage: UiContextUsage | null }
   | { type: 'thinking-level'; level: UiThinkingLevel }
@@ -794,6 +796,8 @@ export interface AgentSnapshot {
   fileChangeActiveRunId: string | null;
   /** Full timeline entry count of the loaded branch; absent or equal to messages+activities means no older pages. */
   historyTotal?: number;
+  /** Index of the contiguous recent suffix. Earlier in-flight entries may also be included; page before this index, not total minus displayed count. */
+  historyOffset?: number;
   error: string | null;
   errorInfo?: UiAgentError | null;
 }
@@ -847,7 +851,7 @@ export interface UiSessionTreeNode {
 export interface UiSessionRuntimeState {
   phase: 'idle' | 'running' | 'waiting-input' | 'waiting-approval' | 'failed';
   message?: string;
-  /** True while pi-subagents children of this conversation are still running (async fleet or an in-flight subagent tool call). */
+  /** Known pending/running child work (ACP or pi-subagents); cancellation capability alone does not count. */
   subagentRunning?: boolean;
 }
 
@@ -1251,6 +1255,8 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   setAppLocale(locale: AppLocale): Promise<void>;
   getUpdateState(): Promise<UiUpdateState>;
   checkForUpdates(autoInstall?: boolean): Promise<UiUpdateState>;
+  /** Download the available update without installing or restarting. */
+  downloadUpdate(): Promise<void>;
   installUpdate(): Promise<void>;
   onUpdateStateChanged(listener: (state: UiUpdateState) => void): () => void;
   getDesktopSettings(): Promise<UiDesktopSettings>;
@@ -1297,6 +1303,8 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   readWorkspaceFile(relativePath: string): Promise<string>;
   /** Creates an empty file or folder inside a workspace directory (4.6). */
   createWorkspaceEntry(parentPath: string, name: string, kind: 'file' | 'directory'): Promise<void>;
+  /** Writes UTF-8 text content into a file inside the active workspace (creating parent folders only within the root). */
+  writeWorkspaceFile?(relativePath: string, content: string): Promise<void>;
   /** Renames a file or folder within its directory (4.6). */
   renameWorkspaceEntry(path: string, newName: string): Promise<void>;
   /** Moves a file or folder to the OS trash (4.6). */

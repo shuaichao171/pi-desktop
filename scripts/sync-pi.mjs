@@ -175,7 +175,7 @@ function replaceWorkspaceVersion(text, oldVersion, newVersion) {
   return updated;
 }
 
-/** Plan a source-only update; pnpm install --lockfile-only must follow it. */
+/** Plan a source-only update. Regenerate the lockfile with npm run pi:lockfile. */
 export function updateSources(sources, targetVersion) {
   const { version: oldVersion } = verifySources(sources);
   const newVersion = assertStableVersion(targetVersion);
@@ -260,7 +260,7 @@ async function main(args = process.argv.slice(2)) {
   if (result.changed) writeUpdatedSources(ROOT, result.sources);
   writeGithubOutput(result.changed, result.oldVersion, result.newVersion);
   console.log(result.changed
-    ? `Pi SDK ${result.oldVersion} → ${result.newVersion}. Run pnpm install --lockfile-only, then --verify and CI before merging.`
+    ? `Pi SDK ${result.oldVersion} → ${result.newVersion}. Run npm run pi:lockfile, then node scripts/sync-pi.mjs --verify and CI before merging.`
     : `Pi SDK ${current} is already at the requested version.`);
 }
 

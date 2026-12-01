@@ -595,6 +595,9 @@ class SingleAgentService {
 	/** Pending restart after an Orchestrator change so `agy acp` reloads its settings.json. */
 	private acpOrchestratorRestartTimer: ReturnType<typeof setTimeout> | null = null;
 	private readonly agents: AgentRegistry;
+	/** Original attachment references for temporary live message ids, until ready
+	 * replaces them with persisted ids. Strings are shared, never copied. */
+	private readonly liveMessageAttachments = new Map<string, UiAttachment[]>();
 	private state: Omit<AgentSnapshot, 'sequence'> = {
 		status: 'uninitialized',
 		model: '',
@@ -651,7 +654,7 @@ class SingleAgentService {
 
 	get canEvict(): boolean {
 		return this.activePromptCalls === 0 && this.activeConfigurationCalls === 0 && !this.lifecycleOperation &&
-			this.state.queuedCount === 0 && (this.runtime?.session.isIdle ?? true) && !this.acp?.busy;
+			this.state.queuedCount === 0 && (this.runtime?.session.isIdle ?? true) && !this.acp?.busy && !this.acp?.hasSubagentWork;
 	}
 
 	/** Lightweight status projection; never copies transcript or attachment data. */
@@ -664,10 +667,10 @@ class SingleAgentService {
 		return { cwd: this.cwd, path: this.state.sessionPath, runtime: { ...runtime, subagentRunning: this.subagentsRunning() } };
 	}
 
-	/** True while this conversation's pi-subagents children are working: a live
-	 * async fleet (current snapshot, or remembered before a switch away) or an
-	 * in-flight subagent tool call on the loaded branch. */
+	/** Known pending/running ACP work, a live pi-subagents fleet, or an in-flight
+	 * subagent tool call. Cancellation availability alone does not imply activity. */
 	private subagentsRunning(): boolean {
+		if (this.acp?.hasSubagentWork) return true;
 		if (this.state.sessionPath && (subagentFleetHasRunning(this.subagentFleet)
 			|| this.subagentLiveSessions.get(sessionPathKey(this.state.sessionPath)) === true)) return true;
 		return this.state.activities.some((activity) => activity.status === 'running' && activity.subagent);
@@ -716,11 +719,11 @@ class SingleAgentService {
 		if (key === SUBAGENT_ASYNC_WIDGET_KEY) {
 			if (!line?.startsWith(SUBAGENT_ASYNC_WIDGET_PREFIX)) {
 				// Undefined content means the widget was cleared: no active runs.
+				this.rememberSubagentLiveness(false);
 				if (this.subagentFleet) {
 					this.subagentFleet = null;
 					this.fireSubagentFleet(null);
 				}
-				this.rememberSubagentLiveness(false);
 				return;
 			}
 			try {
@@ -729,18 +732,19 @@ class SingleAgentService {
 					if (!subagentFleetHasActive(projected)) {
 						// All subagents have finished (or only terminal snapshots remain): clear the
 						// fleet immediately so finished runs never linger if the plugin retains them.
+						this.rememberSubagentLiveness(false);
 						if (this.subagentFleet) {
 							this.subagentFleet = null;
 							this.fireSubagentFleet(null);
 						}
-						this.rememberSubagentLiveness(false);
 						return;
 					}
 					// Keep rows where they first appeared; the plugin re-sorts by recency on every tick.
 					const fleet = stabilizeSubagentFleetOrder(projected, this.subagentFleet);
 					this.subagentFleet = fleet;
-					this.fireSubagentFleet(fleet);
+					// Publishing synchronously reads the liveness cache for the runtime summary.
 					this.rememberSubagentLiveness(subagentFleetHasRunning(fleet));
+					this.fireSubagentFleet(fleet);
 				}
 			} catch {
 				// Malformed payload — keep the last known snapshot.
@@ -794,7 +798,22 @@ class SingleAgentService {
 		if (!Number.isInteger(offset) || !Number.isInteger(limit) || offset < 0 || limit < 1 || limit > HISTORY_PAGE_MAX) {
 			throw new Error('历史分页参数无效');
 		}
-		return historyPageSlice(historyTimeline(session.sessionManager.getBranch(), this.conversationRuns?.active), offset, limit);
+		const persisted = historyTimeline(session.sessionManager.getBranch(), this.conversationRuns?.active);
+		// The ready window and subsequent live events use one timeline until the next
+		// ready resync. Rebuilding its tail from disk would drop tool-only assistant
+		// placeholders, replace temporary ids, and shift the mobile paging cursor.
+		// Only the older prefix is absent from state; live additions increment both
+		// historyTotal and the loaded count, keeping this boundary fixed.
+		const loaded = this.state.messages.length + this.state.activities.length;
+		const prefixLength = Math.max(0, (this.state.historyTotal ?? loaded) - loaded);
+		const prefix = timelineEntries(persisted).slice(0, prefixLength);
+		const runs = new Map(persisted.runs.map(run => [run.id, run]));
+		for (const run of this.state.runs ?? []) runs.set(run.id, run);
+		return historyPageSlice({
+			messages: [...prefix.flatMap(entry => entry.message ? [entry.message] : []), ...this.state.messages],
+			activities: [...prefix.flatMap(entry => entry.activity ? [entry.activity] : []), ...this.state.activities],
+			runs: [...runs.values()],
+		}, offset, limit);
 	}
 
 	/** Aggregate usage of the loaded session, matching Pi CLI /session. */
@@ -802,8 +821,16 @@ class SingleAgentService {
 		if (this.lifecycleOperation || this.state.sessionPath !== sessionPath) throw new Error('会话已切换，请重新打开图片');
 		if (!Number.isInteger(index) || index < 0 || index > 999) throw new Error('附件索引无效');
 		const entry = this.runtime?.session.sessionManager.getBranch().find((item) => item.id === messageId);
-		if (!entry || entry.type !== 'message' || entry.message.role !== 'user') throw new Error('当前分支未找到该附件');
-		const attachment = userAttachments(entry.message)?.[index];
+		let attachment: UiAttachment | undefined;
+		if (entry) {
+			if (entry.type !== 'message' || entry.message.role !== 'user') throw new Error('当前分支未找到该附件');
+			attachment = userAttachments(entry.message)?.[index];
+		} else {
+			const live = this.state.messages.find(message => message.id === messageId && message.role === 'user');
+			const originals = live && this.liveMessageAttachments.get(messageId);
+			if (!originals) throw new Error('当前分支未找到该附件');
+			attachment = originals[index];
+		}
 		if (!attachment) throw new Error('附件不存在');
 		const size = attachment.kind === 'image' ? attachment.data.length : Buffer.byteLength(attachment.text, 'utf8');
 		if (size > 20 * 1024 * 1024) throw new Error('图片超过单次预览的 20 MiB 限制');
@@ -1780,7 +1807,9 @@ class SingleAgentService {
 	/** Abort the active run. */
 	async abort(): Promise<void> {
 		if (this.agentBinding) {
-			if (this.acp?.busy) { this.conversationRuns?.requestCancel(); this.acp.cancel(); }
+			const conversation = this.acp;
+			if (conversation?.busy) this.conversationRuns?.requestCancel();
+			conversation?.cancel();
 			return;
 		}
 		this.conversationRuns?.requestCancel();
@@ -1893,6 +1922,7 @@ class SingleAgentService {
 			displayName: this.agentName(),
 			accentColor: binding.config?.accentColor ?? null,
 			capabilities: (this.acp?.supportsSteering ?? binding.config?.steer) ? { ...ACP_AGENT_CAPABILITIES, steer: true } : ACP_AGENT_CAPABILITIES,
+			...(this.acp?.hasCancellableSubagents ? { hasCancellableSubagents: true } : {}),
 			...(this.acpModels.length ? { models: this.acpModels.map((model) => ({ ...model })) } : {}),
 			currentModelId: this.acpModelId,
 			// The desktop's approval setting leads the menu, available before the agent has started.
@@ -2043,12 +2073,16 @@ class SingleAgentService {
 	async stopIdleAgent(): Promise<boolean> {
 		const conversation = this.acp;
 		if (!conversation) return false;
-		if (this.closing || this.lifecycleOperation || this.activePromptCalls > 0 || this.activeConfigurationCalls > 0 || conversation.busy) return false;
+		if (this.closing || this.lifecycleOperation || this.activePromptCalls > 0 || this.activeConfigurationCalls > 0
+			|| conversation.busy || conversation.hasSubagentWork) return false;
 		// The next start reads Antigravity's settings.json anyway, so a pending Orchestrator restart is moot.
 		this.clearOrchestratorRestartTimer();
 		this.acp = null;
 		this.acpToolChanges.clear();
 		this.acpConfigStale = false;
+		// The detached conversation's clear hook no longer owns this service.
+		// Remove any cancel control retained for unknown child work before disposal.
+		if (conversation.hasCancellableSubagents && this.runtime) this.fire({ type: 'model', ...this.selection(this.runtime.session) });
 		await conversation.dispose().catch(() => {});
 		return true;
 	}
@@ -2144,6 +2178,12 @@ class SingleAgentService {
 		const conversation: AcpConversation = new AcpConversation(config, this.cwd, binding.nativeSessionId, {
 			emit: (event) => { if (owned()) this.onAgentEvent(session, event); },
 			persist: (message) => { if (owned()) manager.appendMessage(message as Parameters<SessionManager['appendMessage']>[0]); },
+			onSubagentWorkChange: () => { if (owned()) this.fire({ type: 'model', ...this.selection(session) }); },
+			onSubagentNotice: (text) => {
+				if (!owned() || !text.trim()) return;
+				const id = manager.appendCustomMessageEntry('subagent-notify', text, false);
+				this.fire({ type: 'system-message', id, order: this.timelineOrder++, text, systemKind: 'subagent-notify', runId: this.conversationRuns?.active?.id });
+			},
 			requestPermission: (params, signal) => this.requestAgentPermission(config, params, signal),
 			requestElicitation: (params, signal) => this.requestAgentElicitation(config, params, signal),
 			onPlan: (entries) => { if (owned()) this.acpPlan = entries.length ? config.displayName + ' 的计划：\n' + planText(entries) : null; },
@@ -2789,6 +2829,7 @@ class SingleAgentService {
 		this.deliveredEmptyQueued = { steer: 0, followUp: 0 };
 		this.unsubscribe?.();
 		this.unsubscribe = null;
+		this.liveMessageAttachments.clear();
 		this.assistantId = null;
 		this.toolTitles.clear();
 		this.toolUpdateAt.clear();
@@ -2948,6 +2989,7 @@ class SingleAgentService {
 	private reduce(event: AgentUiEvent): void {
 		switch (event.type) {
 			case 'reset':
+				this.liveMessageAttachments.clear();
 				this.queuedMessages = [];
 				this.deliveredEmptyQueued = { steer: 0, followUp: 0 };
 				this.state = {
@@ -2981,6 +3023,7 @@ class SingleAgentService {
 				this.state.retryMaxAttempts = event.maxAttempts;
 				break;
 			case 'ready':
+				this.liveMessageAttachments.clear();
 				this.state = {
 					...this.state,
 					agent: event.agent,
@@ -3223,7 +3266,9 @@ class SingleAgentService {
 							this.publishQueue({ steering: session.getSteeringMessages(), followUp: session.getFollowUpMessages() });
 						}
 					}
-					const preview = limitHistoryAttachments([{ id: this.nextId('user'), order: this.timelineOrder++, role: 'user', status: 'done', text: userText(message), attachments: userAttachments(message) }])[0]!;
+					const attachments = userAttachments(message);
+					const preview = limitHistoryAttachments([{ id: this.nextId('user'), order: this.timelineOrder++, role: 'user', status: 'done', text: userText(message), attachments }])[0]!;
+					if (attachments?.length) this.liveMessageAttachments.set(preview.id, attachments);
 					this.fire({ type: 'user-message', id: preview.id, order: preview.order, runId: run?.id, text: preview.text, attachments: preview.attachments, attachmentsOmitted: preview.attachmentsOmitted, attachmentReferences: preview.attachmentReferences });
 				} else if (message.role === 'assistant') {
 					this.finishInterruptedAssistant();
@@ -4953,7 +4998,7 @@ export class AgentService {
 			// Fleet snapshots and subagent tool calls flip the sidebar's subagent ring:
 			// republish the runtime summary the moment either changes.
 			const subagentTool = event.type === 'tool' && event.activity.subagent;
-			if (event.type === 'subagent-fleet' || subagentTool
+			if (event.type === 'subagent-fleet' || subagentTool || (event.type === 'model' && event.agent?.id === 'codex')
 				|| event.type === 'status' || event.type === 'ready' || event.type === 'error' || event.type === 'assistant-end') this.publishRuntime(service);
 		});
 		this.contexts.set(key, service);
@@ -5421,12 +5466,13 @@ function assistantThinking(message: MessageLike, thinkingStatus: UiThinkingStatu
 }
 
 function historyTimeline(entries: SessionEntry[], liveRun?: UiConversationRun | null): { messages: UiMessage[]; activities: UiToolActivity[]; nextOrder: number; runs: UiConversationRun[] } {
-	const { runs, entryRuns } = readConversationRuns(entries, liveRun);
+	const { runs, entryRuns, receiptRuns } = readConversationRuns(entries, liveRun);
 	const messages: UiMessage[] = [];
 	const activities = new Map<string, UiToolActivity>();
 	let nextOrder = 0;
 	for (const entry of entries) {
 		const runId = entryRuns.get(entry.id);
+		if (runId && receiptRuns.has(runId)) continue;
 		// Project compaction/branch summaries and visible extension notices into system rows (3.6).
 		// pi-goal-x audit streams arrive as display:true custom messages; give them their own
 		// system-row flavor so the timeline labels them as goal audits.

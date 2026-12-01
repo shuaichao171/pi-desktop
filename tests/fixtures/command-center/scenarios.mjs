@@ -33,8 +33,20 @@ export default async function commandCenterScenarios(review) {
 	for (const view of ['automations', 'plugins']) {
 		await review.click(`.pd-activity-${view}`);
 		await review.assert(`Math.abs(document.querySelector('${button}').getBoundingClientRect().left-${originalLeft})<1`, `The search button stays in place on the ${view} page`);
-		await review.click(`.pd-activity-${view}`);
+		await review.click('.pd-activity-home');
 	}
+	const draft = '通过主页命令返回后继续编辑';
+	await review.fill('.pd-composer-shell textarea', draft);
+	await review.click('.pd-activity-automations');
+	await review.click(button);
+	await review.waitFor(`Boolean(document.querySelector('${dialog}'))`);
+	await review.fill(input, '> 主页');
+	await review.waitFor(`Boolean(document.querySelector('.pd-search-result[id$="result-command%3Ahome"]'))`);
+	await review.assert(`document.querySelector('.pd-chat-view-host').hidden && document.querySelector('.pd-activity-automations').getAttribute('aria-current')==='page'`, 'Searching for Home leaves the current page open until the command is chosen');
+	await review.key('Enter');
+	await review.waitFor(`!document.querySelector('${dialog}') && !document.querySelector('.pd-chat-view-host').hidden`);
+	await review.assert(`document.querySelector('.pd-activity-home').getAttribute('aria-current')==='page' && document.querySelector('.pd-composer-shell textarea').value===${JSON.stringify(draft)} && window.__modelReview.snapshot.sessionId==='command-center'`, 'The Home command closes search and returns to the same conversation and draft');
+	await review.fill('.pd-composer-shell textarea', '');
 	await review.click(button);
 	await review.waitFor(`document.activeElement===document.querySelector('${input}')`);
 	await review.assert(expandsFromTrigger, 'The widget expands in place of the small button into a wide search field');
@@ -54,6 +66,9 @@ export default async function commandCenterScenarios(review) {
 	await review.waitFor(`document.querySelector('[data-segment-key=commands]').getAttribute('aria-pressed')==='true' && document.querySelector('.pd-search-result')?.textContent.includes('设置')`);
 	await review.key('Enter');
 	await review.waitFor(`Boolean(document.querySelector('.pd-settings-dialog')) && !document.querySelector('${dialog}')`);
+	const sidebarBeforeSettingsShortcut = await review.evaluate(`document.querySelector('.pd-sidebar').classList.contains('is-open')`);
+	await review.key('b', { ctrl: true });
+	await review.assert(`Boolean(document.querySelector('.pd-settings-dialog')) && document.querySelector('.pd-sidebar').classList.contains('is-open')===${sidebarBeforeSettingsShortcut}`, 'Ctrl+B inside Settings does not change the underlying sidebar');
 	await review.key('Escape');
 	await review.waitFor(`!document.querySelector('.pd-settings-dialog')`);
 	await review.key('k', { ctrl: true });

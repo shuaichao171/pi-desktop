@@ -1,5 +1,5 @@
 import { existsSync, rmSync } from 'node:fs';
-import type { UiInterruptedRun } from '@pidesktop/shared';
+import type { UiInterruptedRun, UiSessionRuntimeState } from '@pidesktop/shared';
 import { readStateFile, writeStateFile } from './stateFiles';
 
 /**
@@ -97,7 +97,8 @@ function dedupe(runs: unknown): UiInterruptedRun[] {
 	return [...byPath.values()];
 }
 
-/** Pi's runtime phases that mean a turn was still in flight. */
-export function isRunningPhase(phase: string): boolean {
-	return phase === 'running' || phase === 'waiting-input' || phase === 'waiting-approval';
+/** A parent can finish its turn while detached children still need recovery. */
+export function isRunningRuntime(runtime: UiSessionRuntimeState): boolean {
+	return runtime.subagentRunning === true || runtime.phase === 'running'
+		|| runtime.phase === 'waiting-input' || runtime.phase === 'waiting-approval';
 }

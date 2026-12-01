@@ -69,9 +69,11 @@ function summarizeAccessibilityState(states: RemoteSessionStateSummary): string 
 const DrawerStateIndicators = memo(function DrawerStateIndicators({
   states,
   pulseOpacity,
+  spinRotate,
 }: {
   readonly states: RemoteSessionStateSummary;
   readonly pulseOpacity: Animated.Value;
+  readonly spinRotate: Animated.AnimatedInterpolation<string>;
 }) {
   const theme = useTheme();
   const hasAny =
@@ -88,7 +90,17 @@ const DrawerStateIndicators = memo(function DrawerStateIndicators({
         <Animated.View style={[styles.dot, { backgroundColor: theme.brand, opacity: pulseOpacity }]} />
       ) : null}
       {states.subagents > 0 ? (
-        <Animated.View style={[styles.ringDot, { borderColor: theme.brand, opacity: pulseOpacity }]} />
+        <Animated.View
+          style={[
+            styles.ringDot,
+            {
+              borderColor: theme.subagent,
+              borderTopColor: 'transparent',
+              borderBottomColor: 'transparent',
+              transform: [{ rotate: spinRotate }],
+            },
+          ]}
+        />
       ) : null}
       {states.running > 0 ? <View style={[styles.dot, { backgroundColor: theme.warning }]} /> : null}
       {states.failed > 0 ? <View style={[styles.dot, { backgroundColor: theme.danger }]} /> : null}
@@ -101,11 +113,13 @@ const DrawerRow = memo(function DrawerRow({
   item,
   selected,
   pulseOpacity,
+  spinRotate,
   onSelect,
 }: {
   readonly item: ProjectDrawerItem;
   readonly selected: boolean;
   readonly pulseOpacity: Animated.Value;
+  readonly spinRotate: Animated.AnimatedInterpolation<string>;
   readonly onSelect: (scope: RemoteSessionScope) => void;
 }) {
   const theme = useTheme();
@@ -138,7 +152,7 @@ const DrawerRow = memo(function DrawerRow({
         >
           {item.label}
         </Text>
-        <DrawerStateIndicators states={item.states} pulseOpacity={pulseOpacity} />
+        <DrawerStateIndicators states={item.states} pulseOpacity={pulseOpacity} spinRotate={spinRotate} />
       </Pressable>
     </>
   );
@@ -158,9 +172,18 @@ export function ProjectDrawer({
 }: ProjectDrawerProps) {
   const theme = useTheme();
   const pulseOpacity = useRef(new Animated.Value(1)).current;
+  const spinProgress = useRef(new Animated.Value(0)).current;
+  const spinRotate = useMemo(
+    () => spinProgress.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] }),
+    [spinProgress],
+  );
 
   const hasPulsingIndicator = useMemo(
-    () => items.some((item) => item.states.waiting > 0 || item.states.subagents > 0),
+    () => items.some((item) => item.states.waiting > 0),
+    [items],
+  );
+  const hasSubagentIndicator = useMemo(
+    () => items.some((item) => item.states.subagents > 0),
     [items],
   );
 
@@ -188,6 +211,24 @@ export function ProjectDrawer({
     loop.start();
     return () => loop.stop();
   }, [rendered, hasPulsingIndicator, pulseOpacity]);
+
+  useEffect(() => {
+    if (!rendered || !hasSubagentIndicator) {
+      spinProgress.setValue(0);
+      return;
+    }
+    spinProgress.setValue(0);
+    const loop = Animated.loop(
+      Animated.timing(spinProgress, {
+        toValue: 1,
+        duration: 1600,
+        easing: Easing.linear,
+        useNativeDriver: true,
+      }),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [rendered, hasSubagentIndicator, spinProgress]);
 
   if (!rendered || width <= 0) return null;
 
@@ -256,6 +297,7 @@ export function ProjectDrawer({
                 item={item}
                 selected={item.key === selectedKey}
                 pulseOpacity={pulseOpacity}
+                spinRotate={spinRotate}
                 onSelect={onSelect}
               />
               {index === 0 && !hasProjects ? (

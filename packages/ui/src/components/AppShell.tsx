@@ -4,7 +4,7 @@ import { buildConversationTreeIndex } from '@pidesktop/shared';
 import type { UiAppearanceState, UiSessionSearchResult, UiWindowClosePrompt, UiWindowClosePromptResponse, WorkspaceEntry } from '@pidesktop/shared';
 import { ChatView, type SearchMessageTarget } from './ChatView';
 import { ConversationHeader } from './ConversationHeader';
-import { useSplitPaneRegions } from './splitPaneRegions';
+import { SPLIT_PANE_OPENED_EVENT, useSplitPaneRegions } from './splitPaneRegions';
 import { ScopedErrorBoundary } from './ScopedErrorBoundary';
 import { ActivityBar } from './ActivityBar';
 import { TopBar } from './TopBar';
@@ -25,7 +25,8 @@ import { WindowCloseDialog } from './WindowCloseDialog';
 import { installResultFilePressRescue } from '../resultFilePressRescue';
 import { installInputModality } from '../inputModality';
 import { clampWorkbenchWidth } from '../workbenchReading';
-import type { WorkbenchOpenRequest } from './WorkbenchSidePane';
+import type { WorkbenchOpenRequest, WorkbenchTab, WorkbenchTabRequest } from './WorkbenchSidePane';
+import { operationFeedback, runWithFeedback } from '../operationFeedback';
 import { useChatStore } from '../store';
 import { bindingKeysFor, matchesShortcut } from '../shortcuts/bindings';
 import { useT } from '../i18n';
@@ -48,6 +49,8 @@ const PAI_GLOBAL_NOTICES = <OperationFeedback />;
 const MAIN_GLOBAL_NOTICES = <><OperationFeedback /><UpdateNotice /></>;
 const MIN_SIDEBAR_WIDTH = 232;
 const MAX_SIDEBAR_WIDTH = 420;
+type MainView = 'chat' | 'automations' | 'plugins' | 'remote';
+type SidebarView = Exclude<MainView, 'remote'>;
 
 function readStoredPreference(key: string): string | null {
 	try { return localStorage.getItem(key); }
@@ -95,9 +98,14 @@ export function AppShell() {
 		loadedRestored.current = true;
 		void restoreLoadedSessions();
 	}, [loadedRestoreReady]);
-	const [sidebarOpen, setSidebarOpen] = useState(() => !window.matchMedia(NARROW_WINDOW_QUERY).matches);
+	// Each page owns its desktop sidebar preference. Narrow drawers are temporary
+	// and must never overwrite those preferences or carry over to another page.
+	const [desktopSidebars, setDesktopSidebars] = useState<Record<SidebarView, boolean>>({ chat: true, plugins: true, automations: true });
+	const [sidebarDrawer, setSidebarDrawer] = useState<SidebarView | null>(null);
+	const [focusedChats, setFocusedChats] = useState(() => readStoredPreference('pi-desktop.focused-chats') === 'true');
+	useEffect(() => { if (!paiMode && !paneMode) writeStoredPreference('pi-desktop.focused-chats', String(focusedChats)); }, [focusedChats, paiMode, paneMode]);
 	const [projectRevealRequest, setProjectRevealRequest] = useState(0);
-	const revealAddedProjects = () => { setSidebarOpen(true); setProjectRevealRequest(value => value + 1); };
+	const revealAddedProjects = () => { setMainView('chat'); showChatSidebar(); setFocusedChats(false); setProjectRevealRequest(value => value + 1); };
 	const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW_WINDOW_QUERY).matches);
 	const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
 	const [sidebarResizing, setSidebarResizing] = useState(false);
@@ -113,7 +121,7 @@ export function AppShell() {
 	const [searchOpen, setSearchOpen] = useState(false);
 	const [windowClosePrompt, setWindowClosePrompt] = useState<UiWindowClosePrompt | null>(null);
 	const searchButtonRef = useRef<HTMLButtonElement>(null);
-	const [mainView, setMainView] = useState<'chat' | 'automations' | 'plugins' | 'remote'>('chat');
+	const [mainView, setMainView] = useState<MainView>('chat');
 	const [automationsMounted, setAutomationsMounted] = useState(false);
 	const [pluginsMounted, setPluginsMounted] = useState(false);
 	const [remoteMounted, setRemoteMounted] = useState(false);
@@ -122,19 +130,34 @@ export function AppShell() {
 		else if (mainView === 'plugins') setPluginsMounted(true);
 		else if (mainView === 'remote') setRemoteMounted(true);
 	}, [mainView]);
-	// Activity bar: clicking a builtin view icon switches the sidebar/main area; clicking
-	// the already-active icon returns to the session list ('chat'). The rail itself never
-	// collapses — Ctrl+B toggles only the sidebar pane to its right.
-	function openActivityView(view: 'automations' | 'plugins' | 'remote') {
-		setMainView((current) => (current === view ? 'chat' : view));
+	const sidebarView = mainView === 'remote' ? null : mainView;
+	const sidebarAvailable = sidebarView !== null;
+	const sidebarOpen = sidebarView !== null && (narrow ? sidebarDrawer === sidebarView : desktopSidebars[sidebarView]);
+	const chatSidebarOpen = mainView === 'chat' && sidebarOpen;
+	// Page navigation is explicit and idempotent. Home reveals the mounted chat,
+	// preserving its session, draft and scroll position; it never starts a session.
+	function openActivityView(view: MainView) {
+		setMainView(view);
+		setSidebarDrawer(null);
+	}
+	function toggleSidebar() {
+		if (sidebarView === null) return;
+		if (narrow) setSidebarDrawer((view) => view === sidebarView ? null : sidebarView);
+		else setDesktopSidebars((open) => ({ ...open, [sidebarView]: !open[sidebarView] }));
+	}
+	function showChatSidebar() {
+		if (narrow) setSidebarDrawer('chat');
+		else setDesktopSidebars((open) => ({ ...open, chat: true }));
 	}
 	const preparationRequestId = useChatStore((state) => state.sessionPreparation?.requestId ?? state.draftTransfer?.requestId ?? null);
 	const [searchMessageTarget, setSearchMessageTarget] = useState<SearchMessageTarget | null>(null);
 	const [workbenchRequest, setWorkbenchRequest] = useState<WorkbenchOpenRequest | null>(null);
+	const [workbenchTabRequest, setWorkbenchTabRequest] = useState<WorkbenchTabRequest | null>(null);
 	const [terminalRequest, setTerminalRequest] = useState(0);
-	const [workbenchTab, setWorkbenchTab] = useState<'files' | 'git' | 'command' | 'terminal'>('files');
+	const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>('launcher');
+	const [workbenchExpanded, setWorkbenchExpanded] = useState(false);
 	const navigationRequest = useRef(0);
-	const [settingsInitialPage, setSettingsInitialPage] = useState<'general' | 'model' | 'updates' | 'agents'>('general');
+	const [settingsInitialPage, setSettingsInitialPage] = useState<'general' | 'model' | 'updates' | 'agents' | 'mcp'>('general');
 	const [modelManagementTarget, setModelManagementTarget] = useState<ModelManagementTarget>({ kind: 'manage' });
 	const [workbenchOpen, setWorkbenchOpen] = useState(readWorkbenchOpen);
 	// 工作台按首次打开挂载：未打开时文件树/Git 图/终端连同组件代码都不进启动渲染，
@@ -180,12 +203,12 @@ export function AppShell() {
 		if (!previous && anyExtensionRequestPending && !document.hasFocus()) void playTaskNotificationSound();
 	}, [anyExtensionRequestPending]);
 	useEffect(() => { if (!paiMode) writeStoredPreference('pi-desktop.workbench-width', String(workbenchWidth)); }, [paiMode, workbenchWidth]);
-	useEffect(() => { if (workbenchOpen && narrow) setSidebarOpen(false); }, [workbenchOpen, narrow]);
+	useEffect(() => { if (workbenchOpen && narrow) setSidebarDrawer(null); }, [workbenchOpen, narrow]);
 	// 打开、文件定位或终端请求任一到达即挂载工作台，让 openRequest/terminalRequest
 	// 在未挂载时也照常生效（useLayoutEffect 在绘制前完成挂载，首开不闪、行为不回退）。
 	useLayoutEffect(() => {
-		if (workbenchOpen || workbenchRequest !== null || terminalRequest > 0) setWorkbenchMounted(true);
-	}, [workbenchOpen, workbenchRequest, terminalRequest]);
+		if (workbenchOpen || workbenchRequest !== null || workbenchTabRequest !== null || terminalRequest > 0) setWorkbenchMounted(true);
+	}, [workbenchOpen, workbenchRequest, workbenchTabRequest, terminalRequest]);
 	const resizeStart = useRef<{ x: number; width: number } | null>(null);
 	const workbenchToggleRef = useRef<HTMLButtonElement>(null);
 	const platform = useChatStore((state) => state.appInfo?.platform);
@@ -319,7 +342,7 @@ export function AppShell() {
 		const media = window.matchMedia(NARROW_WINDOW_QUERY);
 		const onChange = () => {
 			setNarrow(media.matches);
-			setSidebarOpen(!media.matches);
+			setSidebarDrawer(null);
 		};
 		media.addEventListener('change', onChange);
 		return () => media.removeEventListener('change', onChange);
@@ -328,7 +351,7 @@ export function AppShell() {
 	useEffect(() => {
 		if (!narrow || !sidebarOpen || settingsOpen || searchOpen || windowClosePrompt) return;
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key === 'Escape' && !hasBlockingModal()) setSidebarOpen(false);
+			if (event.key === 'Escape' && !hasBlockingModal()) setSidebarDrawer(null);
 		};
 		window.addEventListener('keydown', onKeyDown);
 		return () => window.removeEventListener('keydown', onKeyDown);
@@ -402,38 +425,46 @@ export function AppShell() {
 				return;
 			}
 			if (matchesShortcut(event, bindingKeysFor('toggleSidebar'))) {
+				if (hasBlockingModal()) return;
 				event.preventDefault();
-				setSidebarOpen((open) => !open);
+				toggleSidebar();
+			}
+			if (!paneMode && !hasBlockingModal() && event.keyCode !== 229 && !event.repeat && matchesShortcut(event, bindingKeysFor('focusChats'))) {
+				event.preventDefault();
+				setMainView('chat');
+				showChatSidebar();
+				setFocusedChats(value => !value);
 			}
 		};
 		window.addEventListener('keydown', onTerminalKeyDown, true);
 		window.addEventListener('keydown', onKeyDown);
 		return () => { window.removeEventListener('keydown', onTerminalKeyDown, true); window.removeEventListener('keydown', onKeyDown); };
-	}, [paiMode, paneMode, workbenchOpen, workbenchTab]);
+	}, [paiMode, paneMode, workbenchOpen, workbenchTab, mainView, narrow]);
 
 	async function selectSearchSession(result: UiSessionSearchResult) {
 		if (!await useChatStore.getState().selectSession(result.cwd, result.path)) return;
 		if ('otherBranch' in result && result.otherBranch && 'branchLeafId' in result && typeof result.branchLeafId === 'string') await useChatStore.getState().switchConversationBranch(result.branchLeafId);
 		setMainView('chat');
 		if (result.messageId || result.snippet) setSearchMessageTarget({ sessionPath: result.path, messageId: result.messageId ?? '', snippet: result.snippet, requestId: ++navigationRequest.current });
-		if (narrow) setSidebarOpen(false);
+		setSidebarDrawer(null);
 	}
 
 	function selectSearchFile(entry: WorkspaceEntry) {
 		setMainView('chat');
 		setWorkbenchRequest({ cwd: useChatStore.getState().cwd, path: entry.path, requestId: ++navigationRequest.current });
 		setWorkbenchOpen(true);
-		if (narrow) setSidebarOpen(false);
+		setSidebarDrawer(null);
 	}
 
 	const searchCommands: SearchCommand[] = [
-		{ id: 'new-session', label: t('sidebar.newSession'), icon: 'plus', keywords: 'new chat session 新建对话', run: () => { void useChatStore.getState().newSession().catch(() => {}); setMainView('chat'); setSearchMessageTarget(null); if (narrow) setSidebarOpen(false); } },
+		{ id: 'home', label: t('activity.homeHint'), icon: 'homeSolid', keywords: 'home chat conversation 主页 首页 返回对话', run: () => openActivityView('chat') },
+		{ id: 'new-session', label: t('sidebar.newSession'), icon: 'plus', keywords: 'new chat session 新建对话', run: () => { void useChatStore.getState().newSession().catch(() => {}); openActivityView('chat'); setSearchMessageTarget(null); } },
 		{ id: 'open-project', label: t('sidebar.openProject'), icon: 'folder', keywords: 'open folder workspace 项目 文件夹 工作区', run: async () => { await useChatStore.getState().pickWorkspace(); setMainView('chat'); } },
-		...(!paiMode && !paneMode ? [{ id: 'remote', label: t('activity.remoteView'), icon: 'smartphone' as const, keywords: 'remote phone mobile qr 手机 远控 远程 二维码', run: () => { setMainView('remote'); if (narrow) setSidebarOpen(false); } }] : []),
-		{ id: 'automations', label: t('sidebar.automation'), icon: 'automation', keywords: 'automation schedule recurring 自动化 定时 计划', run: () => { setMainView('automations'); if (narrow) setSidebarOpen(false); } },
-		{ id: 'plugins', label: t('sidebar.plugins'), icon: 'plugins', keywords: 'plugins extensions skills prompts 插件 扩展 技能 提示词', run: () => { setMainView('plugins'); if (narrow) setSidebarOpen(false); } },
+		...(!paiMode && !paneMode ? [{ id: 'remote', label: t('activity.remoteView'), icon: 'smartphone' as const, keywords: 'remote phone mobile qr 手机 远控 远程 二维码', run: () => openActivityView('remote') }] : []),
+		{ id: 'automations', label: t('sidebar.automation'), icon: 'automation', keywords: 'automation schedule recurring 自动化 定时 计划', run: () => openActivityView('automations') },
+		{ id: 'plugins', label: t('sidebar.plugins'), icon: 'plugins', keywords: 'plugins extensions skills prompts 插件 扩展 技能 提示词', run: () => openActivityView('plugins') },
 		{ id: 'settings', label: t('sidebar.settings'), icon: 'settings', keywords: 'preferences general appearance model language 设置 常规 偏好 模型 语言', run: () => { setSettingsInitialPage('general'); setSettingsOpen(true); } },
-		{ id: 'sidebar', label: t('settings.shortcutSidebar'), icon: 'panel', shortcut: platform === 'darwin' ? '⌘B' : 'Ctrl+B', keywords: 'sidebar toggle 侧栏', run: () => setSidebarOpen((open) => !open) },
+		...(sidebarAvailable ? [{ id: 'sidebar', label: t('settings.shortcutSidebar'), icon: 'panel' as const, shortcut: platform === 'darwin' ? '⌘B' : 'Ctrl+B', keywords: 'sidebar toggle 侧栏', run: toggleSidebar }] : []),
 		{ id: 'workbench', label: t('app.openWorkbench'), icon: 'panelRight', keywords: 'files git terminal workbench 文件 工作台', run: () => { setMainView('chat'); setWorkbenchOpen(true); } },
 	];
 
@@ -461,6 +492,27 @@ export function AppShell() {
 		setWorkbenchOpen(false);
 		window.requestAnimationFrame(() => workbenchToggleRef.current?.focus());
 	}
+	function openWorkbenchTab(kind: WorkbenchTabRequest['kind']): void {
+		setMainView('chat');
+		setWorkbenchOpen(true);
+		setWorkbenchTabRequest({ kind, requestId: ++navigationRequest.current });
+	}
+	function openSideChat(): void {
+		const state = useChatStore.getState();
+		const targetCwd = state.cwd;
+		if (!targetCwd || typeof state.bridge?.openSplitPane !== 'function') {
+			operationFeedback.show({ id: 'side-chat:unsupported', kind: 'warning', title: t('workbenchTabs.sideChat'), detail: t('workbenchTabs.sideChatUnsupported') });
+			return;
+		}
+		void runWithFeedback({
+			id: `side-chat:${targetCwd}`,
+			title: t('workbenchTabs.sideChat'),
+			run: async () => {
+				const paneId = await state.bridge!.openSplitPane!(targetCwd);
+				window.dispatchEvent(new CustomEvent(SPLIT_PANE_OPENED_EVENT, { detail: paneId }));
+			},
+		});
+	}
 	function openModelManagement(target: ModelManagementTarget): void {
 		setModelManagementTarget(target);
 		setSettingsInitialPage(target.kind === 'agents' ? 'agents' : 'model');
@@ -468,7 +520,7 @@ export function AppShell() {
 	}
 	const navigationPending = useChatStore((state) => state.navigationPending || state.sessionLoading);
 	/** New conversation from the sidebar (or the rail while the sidebar is collapsed). */
-	const startNewSession = () => { setMainView('chat'); if (narrow) setSidebarOpen(false); void useChatStore.getState().newSession().catch(() => { /* Navigation errors are shown by the store. */ }); };
+	const startNewSession = () => { openActivityView('chat'); void useChatStore.getState().newSession().catch(() => { /* Navigation errors are shown by the store. */ }); };
 	const conversationCwd = useChatStore((state) => state.cwd);
 	const conversationId = useChatStore((state) => state.sessionId);
 	const conversationPath = useChatStore((state) => state.sessionPath);
@@ -522,41 +574,47 @@ export function AppShell() {
 		</ExtensionDialogHost>
 	);
 
+	const effectiveWorkbenchWidth = clampWorkbenchWidth(
+		workbenchExpanded ? Math.max(workbenchWidth, Math.min(800, Math.round(viewportWidth * 0.56))) : workbenchWidth,
+		viewportWidth,
+	);
 	return (
 		<ExtensionDialogHost chatVisible={mainView === 'chat'} notificationTarget={notificationTarget} globalNotices={MAIN_GLOBAL_NOTICES}>
-		<div className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}`} style={{ '--pd-sidebar-width': `${sidebarWidth}px`, '--pd-workbench-width': `${clampWorkbenchWidth(workbenchWidth, viewportWidth)}px` } as CSSProperties}>
+		<div className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}`} style={{ '--pd-sidebar-width': `${sidebarWidth}px`, '--pd-workbench-width': `${effectiveWorkbenchWidth}px` } as CSSProperties}>
 			{!paneMode && !paiMode && <CcSwitchImportReceiver />}
 			<LoadedSessionSwitcher onNavigate={() => setMainView('chat')} />
-			<TopBar history={history} searchOpen={searchOpen} searchButtonRef={searchButtonRef} onOpenSearch={() => setSearchOpen(true)} mainView={mainView} isWindows={isWindows} workbenchOpen={workbenchOpen} onToggleWorkbench={() => setWorkbenchOpen((value) => !value)} workbenchToggleRef={workbenchToggleRef} />
+			<TopBar history={history} searchOpen={searchOpen} searchButtonRef={searchButtonRef} onOpenSearch={() => setSearchOpen(true)} isWindows={isWindows} />
 			<div className="pd-app-body">
-			<button type="button" className={`pd-sidebar-scrim${narrow && sidebarOpen ? ' is-open' : ''}`} aria-label={t('app.closeSidebar')} aria-hidden={!narrow || !sidebarOpen} inert={!narrow || !sidebarOpen} tabIndex={-1} onClick={() => setSidebarOpen(false)} />
+			<button type="button" className={`pd-sidebar-scrim${narrow && sidebarOpen ? ' is-open' : ''}`} aria-label={t('app.closeSidebar')} aria-hidden={!narrow || !sidebarOpen} inert={!narrow || !sidebarOpen} tabIndex={-1} onClick={() => setSidebarDrawer(null)} />
 			<ActivityBar
 				mainView={mainView}
-				onOpenView={(view: 'automations' | 'plugins' | 'remote') => { openActivityView(view); if (narrow) setSidebarOpen(false); }}
+				onOpenView={openActivityView}
 				showRemote={!paiMode && !paneMode}
 				onNewSession={startNewSession}
-				onOpenSettings={() => { if (narrow) setSidebarOpen(false); setSettingsInitialPage('general'); setSettingsOpen(true); }}
-				onOpenUpdates={() => { if (narrow) setSidebarOpen(false); setSettingsInitialPage('updates'); setSettingsOpen(true); }}
+				onOpenSettings={() => { setSidebarDrawer(null); setSettingsInitialPage('general'); setSettingsOpen(true); }}
 				navigationPending={navigationPending}
-				sidebarOpen={sidebarOpen}
-				onToggleSidebar={() => setSidebarOpen((open) => !open)}
+				sidebarOpen={sidebarOpen && sidebarAvailable}
+				sidebarAvailable={sidebarAvailable}
+				onToggleSidebar={toggleSidebar}
 			/>
 				<Sidebar
 					projectRevealRequest={projectRevealRequest}
-					open={sidebarOpen}
+					open={chatSidebarOpen}
+					focusedChats={focusedChats}
+					onFocusedChatsChange={setFocusedChats}
 					narrow={narrow}
-					onNavigate={() => { setMainView('chat'); if (narrow) setSidebarOpen(false); }}
+					onNavigate={() => openActivityView('chat')}
 					onNewSession={startNewSession}
 					sessionsActive={mainView === 'chat'}
 					onOpenTerminal={() => { setMainView('chat'); setWorkbenchOpen(true); setTerminalRequest(value => value + 1); }}
 				/>
-			{!narrow && sidebarOpen && <div className="pd-sidebar-resize" role="separator" aria-label={t('app.resizeSidebar')} aria-orientation="vertical" aria-valuemin={MIN_SIDEBAR_WIDTH} aria-valuemax={MAX_SIDEBAR_WIDTH} aria-valuenow={sidebarWidth} tabIndex={0} onPointerDown={startResize} onPointerMove={moveResize} onPointerUp={stopResize} onPointerCancel={stopResize} onLostPointerCapture={stopResize} onKeyDown={(event) => {
+			{!narrow && chatSidebarOpen && <div className="pd-sidebar-resize" role="separator" aria-label={t('app.resizeSidebar')} aria-orientation="vertical" aria-valuemin={MIN_SIDEBAR_WIDTH} aria-valuemax={MAX_SIDEBAR_WIDTH} aria-valuenow={sidebarWidth} tabIndex={0} onPointerDown={startResize} onPointerMove={moveResize} onPointerUp={stopResize} onPointerCancel={stopResize} onLostPointerCapture={stopResize} onKeyDown={(event) => {
 				if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
 				event.preventDefault();
 				setSidebarWidth((value) => Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, value + (event.key === 'ArrowRight' ? 16 : -16))));
 			}} />}
 			<div className="pd-main-view">
-			<div className="pd-chat-view-host" hidden={mainView !== 'chat'} inert={mainView !== 'chat'}><ConversationHeader cwd={conversationCwd} title={currentTitle} sessionPath={conversationPath} branches={branchCount} onOpenCommit={() => setCommitOpen(true)} /><ScopedErrorBoundary scope="conversation" resetKeys={[conversationCwd, conversationId, conversationPath]}><ChatView onOpenModelManagement={openModelManagement} searchTarget={searchMessageTarget} navigationError={navigation.error} /></ScopedErrorBoundary><SplitDropZone /></div>
+			<div className="pd-chat-view-host" hidden={mainView !== 'chat'} inert={mainView !== 'chat'}><ConversationHeader cwd={conversationCwd} title={currentTitle} sessionPath={conversationPath} branches={branchCount} onOpenCommit={() => setCommitOpen(true)} workbenchOpen={workbenchOpen} onToggleWorkbench={() => setWorkbenchOpen((value) => !value)} workbenchToggleRef={workbenchToggleRef} onOpenChanges={() => openWorkbenchTab('git')} onOpenMcpSettings={() => { setSidebarDrawer(null); setSettingsInitialPage('mcp'); setSettingsOpen(true); }} onOpenPlugins={() => openActivityView('plugins')} /><ScopedErrorBoundary scope="conversation" resetKeys={[conversationCwd, conversationId, conversationPath]}><ChatView onOpenModelManagement={openModelManagement} searchTarget={searchMessageTarget} navigationError={navigation.error} /></ScopedErrorBoundary><SplitDropZone /></div>
 			<SessionDragGhost />
 			{/* Split pane placeholders: the chat and every pane share the row evenly;
 			   each native pane view is glued to its region by useSplitPaneRegions. */}
@@ -566,14 +624,14 @@ export function AppShell() {
 					<div key={paneId} data-pane-id={paneId} className="pd-split-pane-region" />,
 				])}
 			</div>}
-			{automationsMounted && <div className="pd-page-host" hidden={mainView !== 'automations'} inert={mainView !== 'automations'}><ScopedErrorBoundary scope="automation"><Suspense fallback={null}><AutomationPage active={mainView === 'automations'} onOpenSession={async (cwd, path) => { const selected = await useChatStore.getState().selectSession(cwd, path); if (selected) { setSearchMessageTarget(null); setMainView('chat'); if (narrow) setSidebarOpen(false); } return selected; }} /></Suspense></ScopedErrorBoundary></div>}
-			{pluginsMounted && <div className="pd-page-host" hidden={mainView !== 'plugins'} inert={mainView !== 'plugins'}><ScopedErrorBoundary scope="plugins"><Suspense fallback={null}><PluginsPage active={mainView === 'plugins'} /></Suspense></ScopedErrorBoundary></div>}
+			{automationsMounted && <div className="pd-page-host" hidden={mainView !== 'automations'} inert={mainView !== 'automations'}><ScopedErrorBoundary scope="automation"><Suspense fallback={null}><AutomationPage active={mainView === 'automations'} navigationOpen={mainView === 'automations' && sidebarOpen} narrow={narrow} onNavigate={() => setSidebarDrawer(null)} onOpenSession={async (cwd, path) => { const selected = await useChatStore.getState().selectSession(cwd, path); if (selected) { setSearchMessageTarget(null); openActivityView('chat'); } return selected; }} /></Suspense></ScopedErrorBoundary></div>}
+			{pluginsMounted && <div className="pd-page-host" hidden={mainView !== 'plugins'} inert={mainView !== 'plugins'}><ScopedErrorBoundary scope="plugins"><Suspense fallback={null}><PluginsPage active={mainView === 'plugins'} navigationOpen={mainView === 'plugins' && sidebarOpen} narrow={narrow} onNavigate={() => setSidebarDrawer(null)} /></Suspense></ScopedErrorBoundary></div>}
 			{remoteMounted && <div className="pd-page-host" hidden={mainView !== 'remote'} inert={mainView !== 'remote'}><ScopedErrorBoundary scope="settings"><Suspense fallback={null}><RemoteControlPage /></Suspense></ScopedErrorBoundary></div>}
 			{/* Pages without a composer keep notices at the top of the view. */}
 			<div className="pd-notification-center">{mainView !== 'chat' && <><OperationFeedback /><UpdateNotice /></>}<div ref={setNotificationTarget} className="pd-extension-notification-slot" /></div>
 			</div>
 			<button type="button" className={`pd-workbench-scrim${workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-label={t('app.closeWorkbench')} aria-hidden={!workbenchOpen || mainView !== 'chat'} inert={!workbenchOpen || mainView !== 'chat'} tabIndex={-1} onClick={closeWorkbench} />
-			<ScopedErrorBoundary scope="workbench" resetKeys={[workbenchRequest?.cwd, workbenchRequest?.requestId]}>{workbenchMounted && <Suspense fallback={null}><WorkbenchSidePane open={workbenchOpen && mainView === 'chat'} modal={workbenchOverlay && !settingsOpen && !searchOpen} suspended={settingsOpen} width={clampWorkbenchWidth(workbenchWidth, viewportWidth)} onWidthChange={value => setWorkbenchWidth(clampWorkbenchWidth(value, viewportWidth))} onResizing={setWorkbenchResizing} onClose={closeWorkbench} openRequest={workbenchRequest} terminalRequest={terminalRequest} onTabChange={setWorkbenchTab} /></Suspense>}</ScopedErrorBoundary>
+			<ScopedErrorBoundary scope="workbench" resetKeys={[workbenchRequest?.cwd, workbenchRequest?.requestId]}>{workbenchMounted && <Suspense fallback={null}><WorkbenchSidePane open={workbenchOpen && mainView === 'chat'} modal={workbenchOverlay && !settingsOpen && !searchOpen} suspended={settingsOpen} width={effectiveWorkbenchWidth} expanded={workbenchExpanded} onToggleExpanded={() => setWorkbenchExpanded((value) => !value)} onWidthChange={value => { setWorkbenchExpanded(false); setWorkbenchWidth(clampWorkbenchWidth(value, viewportWidth)); }} onResizing={setWorkbenchResizing} onClose={closeWorkbench} openRequest={workbenchRequest} terminalRequest={terminalRequest} tabRequest={workbenchTabRequest} onTabChange={setWorkbenchTab} onOpenSideChat={openSideChat} /></Suspense>}</ScopedErrorBoundary>
 			</div>
 			{commitOpen && mainView === 'chat' && <Suspense fallback={null}><ChatCommitDialog onClose={() => setCommitOpen(false)} /></Suspense>}
 			<ExitPresence show={settingsOpen} surface="pd-settings-overlay">{settingsOpen && <Suspense fallback={null}><SettingsPanel initialPage={settingsInitialPage} modelManagementTarget={settingsInitialPage === 'model' ? modelManagementTarget : undefined} onClose={() => setSettingsOpen(false)} themePreference={themePreference} onThemePreferenceChange={setThemePreference} colorPreferences={colorPreferences} onColorPreferencesChange={setColorPreferences} colorSaveFailed={colorSaveFailed} /></Suspense>}</ExitPresence>

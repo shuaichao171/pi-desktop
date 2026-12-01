@@ -685,3 +685,23 @@ test('checkout failures caused by local edits name the files and the way forward
   assert.match(message, /git stash/);
   assert.equal(describeCheckoutFailure('fatal: invalid reference: x'), '切换分支失败：fatal: invalid reference: x');
 });
+
+test('writeWorkspaceFile saves UTF-8 notes inside the workspace and rejects escapes or directories', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'pi-desktop-write-file-'));
+  const workspace = join(tempRoot, 'workspace');
+  mkdirSync(join(workspace, 'docs'), { recursive: true });
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => workspace, () => {});
+  try {
+    await service.writeWorkspaceFile('notes.md', '# Hello\n\nSaved note.');
+    assert.equal(await service.readFile('notes.md'), '# Hello\n\nSaved note.');
+    await service.writeWorkspaceFile('docs/plan.md', 'Updated plan');
+    assert.equal(await service.readFile('docs/plan.md'), 'Updated plan');
+    await assert.rejects(service.writeWorkspaceFile('../escape.md', 'nope'), /无效|工作区/);
+    await assert.rejects(service.writeWorkspaceFile('docs', 'nope'), /不是可写文件/);
+    await assert.rejects(service.writeWorkspaceFile('   ', 'nope'), /不能为空/);
+  } finally {
+    await service.dispose();
+    removeSafeTemp(tempRoot);
+  }
+});

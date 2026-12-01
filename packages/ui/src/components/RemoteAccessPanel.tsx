@@ -75,9 +75,10 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 	const [pairRole, setPairRole] = useState<RemoteAccessRole>('full');
 	const [selectedEndpoint, setSelectedEndpoint] = useState('');
 	const endpoints = state?.endpoints;
-	const pairEndpoint = (endpoints?.find((ep) => ep.httpBaseUrl === selectedEndpoint)
+	const pairingEndpoint = endpoints?.find((ep) => ep.httpBaseUrl === selectedEndpoint)
 		?? endpoints?.find((ep) => ep.isDefault) ?? endpoints?.find((ep) => ep.kind !== 'loopback')
-		?? endpoints?.[0])?.httpBaseUrl ?? '';
+		?? endpoints?.[0];
+	const pairEndpoint = pairingEndpoint?.httpBaseUrl ?? '';
 	const [pairDeviceLabel, setPairDeviceLabel] = useState('');
 	const [createdPairing, setCreatedPairing] = useState<RemotePairingCreated | null>(null);
 	const busyRef = useRef(false);
@@ -159,9 +160,9 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 			setCopiedKey(key);
 			setTimeout(() => setCopiedKey((curr) => (curr === key ? null : curr)), 1800);
 		} catch {
-			// clipboard unavailable
+			setError(t('remote.page.copyFailed'));
 		}
-	}, []);
+	}, [t]);
 
 	const runAction = useCallback(async (action: () => Promise<void>) => {
 		if (busyRef.current) return;
@@ -280,25 +281,31 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 		});
 	}, [bridge, runAction]);
 
-	const onlineCount = state?.sessions.filter((s) => s.connected).length ?? 0;
+	const onlineCount = state?.running ? state.sessions.filter((s) => s.connected).length : 0;
 	const cf = state?.cloudflare;
 	const ts = state?.tailscale;
+	const reachable = state?.endpoints.some((ep) => ep.kind !== 'loopback');
+	const connectionStatus = !state ? (error ? 'error' : 'loading') : state.error ? 'error' : !state.running
+		? (state.config.enabled ? 'starting' : 'off') : !reachable ? 'unreachable' : onlineCount ? 'connected' : 'ready';
+	const networkError = state?.webRtc?.error || cf?.error || ts?.error;
+	const connectionKinds = [...new Set(state?.running ? state.endpoints.filter((ep) => ep.kind !== 'loopback').map((ep) => ep.kind) : [])];
 
 	const statusCard = (
-		<div className="pd-remote-status-card">
+		<div className="pd-remote-status-card" data-remote-status={connectionStatus}>
 			<div className="pd-remote-status-main">
 				<span
-					className={`pd-remote-dot${state?.running ? ' is-online' : state?.error ? ' is-error' : ''}`}
+					className={`pd-remote-dot${connectionStatus === 'error' ? ' is-error' : connectionStatus === 'unreachable' ? ' is-warn' : state?.running ? ' is-online' : ''}`}
 					aria-hidden="true"
 				/>
 				<div className="pd-remote-status-copy">
-					<strong>
-						{state?.running
+					{isPage && <span className="pd-remote-machine-name">{state?.config.machineLabel || t('remote.page.thisComputer')}</span>}
+					<strong role="status">
+						{isPage ? t(`remote.page.status.${connectionStatus}`) : state?.running
 							? t('settings.remote.statusRunning', { port: String(state.port ?? state.config.port) })
 							: t('settings.remote.statusStopped')}
 					</strong>
 					<span>
-						{state
+						{isPage ? t(`remote.page.statusHint.${connectionStatus}`) : state
 							? t('settings.remote.statusMeta', {
 									envId: state.environmentId.slice(0, 8),
 									online: String(onlineCount),
@@ -308,26 +315,34 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 					</span>
 				</div>
 			</div>
-			<div className="pd-remote-inline-inputs">
+			<div className="pd-remote-inline-inputs pd-remote-service-actions">
 				<button
 					type="button"
 					className="pd-btn"
-					disabled={busy || !state}
+					disabled={busy || !bridge?.refreshRemoteNetwork}
 					onClick={() => void refreshNetwork()}
 				>
 					<Icon name="refresh" width="14" height="14" />
 					{t('settings.remote.refresh')}
 				</button>
-				<SettingsSwitch
+				<div className="pd-remote-enable-control">{isPage && <span>{t('remote.page.serviceToggle')}</span>}<SettingsSwitch
 					setting={isPage ? undefined : 'remote-access-enabled'}
 					label={t('settings.remote.enable')}
 					checked={state?.config.enabled ?? false}
 					disabled={busy || !state}
 					onChange={(enabled) => void saveConfig({ enabled })}
-				/>
+				/></div>
 			</div>
 		</div>
 	);
+	const overview = <section className="pd-remote-overview" data-remote-status={connectionStatus} aria-label={t('remote.page.groupStatus')}>
+		{statusCard}
+		<dl className="pd-remote-metrics">
+			<div><dt><Icon name="smartphone" width="15" height="15" />{t('remote.page.onlineDevices')}</dt><dd>{state ? onlineCount : '—'}<small>{t('remote.page.devicesUnit')}</small></dd></div>
+			<div><dt><Icon name="shield" width="15" height="15" />{t('settings.remote.groupDevices')}</dt><dd>{state ? state.sessions.length : '—'}<small>{t('remote.page.devicesUnit')}</small></dd></div>
+			<div><dt><Icon name="globe" width="15" height="15" />{t('remote.page.connectionMethods')}</dt><dd className="pd-remote-route-summary">{connectionKinds.length ? connectionKinds.map((kind) => <span key={kind}>{t(`remote.page.route.${kind}`)}</span>) : t('remote.page.noConnection')}</dd></div>
+		</dl>
+	</section>;
 	// Running but only reachable from this computer: say why a phone cannot connect and how to fix it.
 	const localOnly = state?.config.exposureMode === 'local-only';
 	const unreachableNote = state?.running && !state.endpoints.some((ep) => ep.kind !== 'loopback') ? (
@@ -466,7 +481,7 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 								</div>
 							))}
 						</div>
-						{state.endpoints.some((ep) => !ep.isHttps && ep.kind !== 'loopback') && (
+						{state.endpoints.some((ep) => !ep.isHttps && ep.kind !== 'loopback' && ep.kind !== 'webrtc') && (
 							<p className="pd-remote-plaintext-note" role="note" data-role="plaintext-note">{t('settings.remote.plaintextNote')}</p>
 						)}
 					</div>
@@ -665,7 +680,8 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 		<SettingsGroup title={t('settings.remote.groupPairing')} description={t('settings.remote.groupPairingDesc')}>
 			{state && !state.running && <p className="pd-remote-hint" data-role="pairing-needs-server">{t('settings.remote.pairNeedsServer')}</p>}
 			<SettingsRow title={t('settings.remote.createPairing')} stacked>
-				<div className="pd-remote-inline-inputs">
+				<div className="pd-remote-inline-inputs pd-remote-pairing-fields">
+					<label className="pd-remote-pair-field"><span>{t('settings.remote.pairRole')}</span>
 					<select
 						className="pd-settings-select"
 						aria-label={t('settings.remote.pairRole')}
@@ -676,7 +692,9 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 						<option value="full">{t('settings.remote.roleFull')}</option>
 						<option value="read-only">{t('settings.remote.roleReadOnly')}</option>
 					</select>
+					</label>
 					{state && state.endpoints.length > 0 && (
+						<label className="pd-remote-pair-field is-endpoint"><span>{t('settings.remote.pairEndpoint')}</span>
 						<select
 							className="pd-settings-select"
 							aria-label={t('settings.remote.pairEndpoint')}
@@ -690,7 +708,9 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 								</option>
 							))}
 						</select>
+						</label>
 					)}
+					<label className="pd-remote-pair-field is-device"><span>{t('remote.page.deviceLabel')}</span>
 					<input
 						type="text"
 						className="pd-remote-input is-wide"
@@ -699,6 +719,7 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 						disabled={busy || !state?.running}
 						onChange={(e) => setPairDeviceLabel(e.target.value)}
 					/>
+					</label>
 					<button
 						type="button"
 						data-action="create-remote-pairing"
@@ -706,10 +727,13 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 						disabled={busy || !state?.running}
 						onClick={() => void createPairing()}
 					>
+						<Icon name="plus" width="15" height="15" />
 						{t('settings.remote.generateQr')}
 					</button>
 				</div>
 			</SettingsRow>
+			{isPage && state?.running && pairingEndpoint && !pairingEndpoint.isHttps && !['loopback', 'webrtc'].includes(pairingEndpoint.kind) && <p className="pd-remote-pairing-transport"><Icon name="shield" width="14" height="14" />{t('remote.page.httpPairingHint')}</p>}
+			{isPage && !createdPairing && <div className="pd-remote-pairing-empty"><span><Icon name="smartphone" width="32" height="32" /></span><strong>{t(state?.running ? 'remote.page.readyToPair' : 'remote.page.prepareToPair')}</strong><p>{t(state?.running ? 'remote.page.readyToPairHint' : 'settings.remote.pairNeedsServer')}</p></div>}
 
 			{createdPairing && (
 				<div className="pd-settings-group-pad">
@@ -717,13 +741,14 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 						{createdQr && <QrCodeSvg qr={createdQr} label={t('settings.remote.qrAlt')} />}
 						<div className="pd-remote-qr-details">
 							<strong>{t('settings.remote.scanPrompt')}</strong>
+							{isPage && <p className="pd-remote-pairing-expiry"><Icon name="clock" width="14" height="14" />{t('settings.remote.expiresAt', { time: formatDate(createdPairing.grant.expiresAt, locale, { time: true }) || createdPairing.grant.expiresAt })}</p>}
 							<p>{t('settings.remote.oneTimeHint')}</p>
 							{!createdQr && (
 								<p className="pd-remote-plaintext-note" role="note" data-role="qr-unavailable">
 									{t('settings.remote.qrUnavailable')}
 								</p>
 							)}
-							<div className="pd-remote-code-box">{createdPairing.pairingUrl}</div>
+							{isPage ? <details className="pd-remote-pairing-link"><summary>{t('remote.page.manualPairing')}</summary><div className="pd-remote-code-box">{createdPairing.pairingUrl}</div></details> : <div className="pd-remote-code-box">{createdPairing.pairingUrl}</div>}
 							<div className="pd-remote-qr-actions">
 								<button
 									type="button"
@@ -792,8 +817,9 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 			{state && state.sessions.length > 0 ? (
 				<>
 					<div className="pd-remote-list">
-						{state.sessions.map((session) => (
-							<div key={session.sessionId} className="pd-remote-list-row">
+						{[...state.sessions].sort((a, b) => Number(b.connected) - Number(a.connected)).map((session) => (
+							<div key={session.sessionId} className="pd-remote-list-row" data-session-id={session.sessionId}>
+								{isPage && <span className="pd-remote-device-avatar"><Icon name="smartphone" width="22" height="22" /></span>}
 								<div className="pd-remote-list-copy">
 									<div className="pd-remote-list-title">
 										<span
@@ -804,6 +830,7 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 										{session.connected && (
 											<span className="pd-remote-badge is-online">{t('settings.remote.online')}</span>
 										)}
+										{!session.connected && <span className="pd-remote-badge">{t('remote.page.offline')}</span>}
 										<span className={`pd-remote-badge${session.role === 'read-only' ? ' is-readonly' : ''}`}>
 											{t(session.role === 'read-only' ? 'settings.remote.roleReadOnly' : 'settings.remote.roleFull')}
 										</span>
@@ -839,7 +866,7 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 					</div>
 				</>
 			) : (
-				<div className="pd-remote-empty">{t('settings.remote.noDevices')}</div>
+				<div className="pd-remote-empty">{isPage && <Icon name="smartphone" width="25" height="25" />}<span>{t('settings.remote.noDevices')}</span></div>
 			)}
 		</SettingsGroup>
 	);
@@ -852,21 +879,23 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 	return (
 		<div className={`pd-remote-panel${isPage ? ' is-page' : ''}`} data-setting={isPage ? undefined : 'remote-access'} data-remote-variant={variant}>
 			{isPage ? (
-				// Remote-control page: status first, then installing the app beside pairing (the two steps of
-				// connecting a phone), then devices; network and tunnel settings below.
+				// Lead with connection health; keep setup details available without crowding pairing.
 				<>
-					<SettingsGroup title={t('remote.page.groupStatus')}>
-						{statusCard}
-						{unreachableNote}
-					</SettingsGroup>
+					{overview}
+					{unreachableNote}
 					{feedback}
 					<div className="pd-remote-connect">
 						{appGroup}
 						{pairingGroup}
 					</div>
 					{devicesGroup}
-					<SettingsGroup title={t('remote.page.groupNetwork')} description={t('remote.page.groupNetworkDesc')}>{networkRows}</SettingsGroup>
-					{tunnelsGroup}
+					<details className="pd-remote-advanced">
+						<summary><Icon name="settings" width="20" height="20" /><span><strong>{t('remote.page.advancedTitle')}</strong><small>{t('remote.page.advancedHint')}</small></span>{networkError && <span className="pd-remote-network-warning"><Icon name="alert" width="14" height="14" />{t('remote.page.networkWarning')}</span>}<Icon name="chevronDown" width="16" height="16" /></summary>
+						{networkError && <p className="pd-remote-feedback is-error" role="alert">{networkError}</p>}
+						<SettingsGroup title={t('remote.page.groupNetwork')} description={t('remote.page.groupNetworkDesc')}>{networkRows}</SettingsGroup>
+						{state && <p className="pd-remote-environment-id">{t('remote.page.environmentId')}<code>{state.environmentId}</code></p>}
+						{tunnelsGroup}
+					</details>
 				</>
 			) : (
 				<>

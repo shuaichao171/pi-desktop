@@ -67,13 +67,13 @@ test('Activity bar 手机远控 entry and the remote-control page layout (SSR)',
     const noop = () => {};
     const bar = (props) => renderToStaticMarkup(createElement(ActivityBar, {
       mainView: 'chat', onOpenView: noop, onNewSession: noop, onOpenSettings: noop, onOpenUpdates: noop,
-      navigationPending: false, sidebarOpen: true, onToggleSidebar: noop, ...props,
+      navigationPending: false, sidebarOpen: true, sidebarAvailable: true, onToggleSidebar: noop, ...props,
     }));
     const railOrder = (html) => [...html.matchAll(/pd-activity-item (pd-activity-[a-z-]+)/g)].map((match) => match[1]);
 
-    assert.deepEqual(railOrder(bar({ showRemote: true })).slice(0, 4), ['pd-activity-sessions', 'pd-activity-remote', 'pd-activity-automations', 'pd-activity-plugins'], 'the phone button sits between the sidebar toggle and Automations');
+    assert.deepEqual(railOrder(bar({ showRemote: true })).slice(0, 5), ['pd-activity-home', 'pd-activity-sessions', 'pd-activity-remote', 'pd-activity-automations', 'pd-activity-plugins'], 'Home leads the rail, followed by the sidebar toggle and feature pages');
     assert.equal(bar({}).includes('pd-activity-remote'), false, 'pai windows and split panes (showRemote off) get no phone button');
-    const active = bar({ showRemote: true, mainView: 'remote' });
+    const active = bar({ showRemote: true, mainView: 'remote', sidebarAvailable: false, sidebarOpen: false });
     assert.match(active, /pd-activity-remote is-active" aria-label="手机远控" aria-current="page"/);
 
     const page = renderToStaticMarkup(createElement(RemoteControlPage));
@@ -84,7 +84,11 @@ test('Activity bar 手机远控 entry and the remote-control page layout (SSR)',
     assert.equal(page.includes('data-setting="remote-access-enabled"'), false, 'page switches do not duplicate Settings data-setting hooks');
     assert.equal(page.includes('data-setting="remote-tailscale"'), false);
     const groups = (html) => [...html.matchAll(/<section class="pd-settings-group" aria-label="([^"]+)"/g)].map((match) => match[1]);
-    assert.deepEqual(groups(page), ['remote.page.groupStatus', 'remote.page.groupApp', 'settings.remote.groupPairing', 'settings.remote.groupDevices', 'remote.page.groupNetwork', 'settings.remote.groupTunnels'].map((key) => translate(key)));
+    assert.deepEqual(groups(page), ['remote.page.groupApp', 'settings.remote.groupPairing', 'settings.remote.groupDevices', 'remote.page.groupNetwork', 'settings.remote.groupTunnels'].map((key) => translate(key)));
+    assert.match(page, /class="pd-remote-overview[^\"]*"[^>]*data-remote-status="loading"/, 'before the state arrives, the overview reports loading rather than an off server');
+    assert.ok(page.includes('pd-remote-metrics'), 'the overview exposes connection and device metrics');
+    assert.match(page, /<details class="pd-remote-advanced"[^>]*>/, 'advanced network settings are available in a disclosure');
+    assert.doesNotMatch(page, /<details class="pd-remote-advanced"[^>]*\sopen(?:=|[ >])/, 'advanced settings begin collapsed');
     assert.match(page, /<div class="pd-remote-connect"><section class="pd-settings-group" aria-label="安装手机 App">/, 'installing the app sits beside pairing');
     const settingsHtml = renderToStaticMarkup(createElement(RemoteAccessPanel));
     assert.deepEqual(groups(settingsHtml), ['settings.remote.groupService', 'settings.remote.groupTunnels', 'settings.remote.groupPairing', 'settings.remote.groupDevices'].map((key) => translate(key)), 'Settings keeps its original order');

@@ -5,8 +5,8 @@ import { useChatStore } from '../store';
 
 /**
  * Global update toast: makes the background startup check visible outside the
- * settings dialog. Shows download progress while fetching, then a one-click
- * "update now" action that installs and restarts without further prompts.
+ * settings dialog. Offers a one-click "update now" action once ready, then
+ * confirms installation. Download progress stays in the activity rail/settings.
  */
 // Dismissal outlives remounts: the toast moves between the composer stack and
 // the page notice center as views change, and "later" must stay later.
@@ -45,18 +45,12 @@ export function UpdateNotice() {
 	}, [state]);
 
 	if (!bridge || !state || dismissed || pending) return null;
+	// Keep downloads unobtrusive, including downloads requested by "update now".
+	if (state.phase === 'downloading') return null;
 	if (state.phase === 'installing' || state.installRequested) {
 		return (
 			<aside className="pd-update-notice" role="status" aria-live="polite">
 				<p>{t('settings.updateRequestedNotice')}</p>
-			</aside>
-		);
-	}
-	if (state.phase === 'downloading') {
-		return (
-			<aside className="pd-update-notice" role="status" aria-live="polite">
-				<p>{t('update.noticeDownloading', { version: state.availableVersion ?? '', percent: String(Math.round(state.progressPercent ?? 0)) })}</p>
-				<progress max={100} value={state.progressPercent ?? 0} aria-label={t('settings.updateProgress')} />
 			</aside>
 		);
 	}

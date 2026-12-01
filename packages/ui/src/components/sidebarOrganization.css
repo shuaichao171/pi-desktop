@@ -4,7 +4,7 @@
 .pd-session-state-counts b { width: 7px; height: 7px; border-radius: 50%; }
 .pd-session-state-counts b.is-running { background: var(--pd-warning); }
 .pd-session-state-counts b.is-waiting { background: var(--pd-brand); animation: pd-pulse 1.6s ease-in-out infinite; }
-.pd-session-state-counts b.is-subagents { background: transparent; border: 2px solid var(--pd-brand); animation: pd-pulse 1.6s ease-in-out infinite; }
+.pd-session-state-counts b.is-subagents { width: 8px; height: 8px; background: transparent; border: 1.75px solid var(--pd-status-subagent); border-top-color: transparent; border-bottom-color: transparent; animation: pd-spin 1.6s linear infinite; }
 .pd-session-state-counts b.is-failed { background: var(--pd-danger); }
 .pd-session-state-counts b.is-unread { background: var(--pd-status-unread); }
 .pd-workspace-list-error { margin: 8px; padding: 8px; font-size: var(--pd-font-sm); line-height: 1.5; color: var(--pd-text-subtle); overflow-wrap: anywhere; }
@@ -163,12 +163,16 @@ body.pd-sidebar-dragging * { cursor: grabbing !important; }
 .pd-session-drop-zone { min-height: 12px; margin: 0 0 2px; border-radius: var(--pd-radius-xs); }
 .pd-session-drop-zone:hover { background: var(--pd-sidebar-hover); }
 .pd-organized-sessions .pd-sidebar-group-heading[data-drag-container] { border-radius: var(--pd-radius-sm); }
-.pd-sidebar-group-toggle.is-project-draggable { cursor: grab; touch-action: none; }
-.pd-sidebar-group.is-project-drag-source { opacity: 0.4; }
-.pd-sidebar-group[data-project-drop] { position: relative; }
+.pd-sidebar-group-toggle.is-project-draggable, .pd-sidebar-group-toggle.is-project-group-draggable { cursor: grab; touch-action: none; }
+.pd-sidebar-group.is-project-drag-source, .pd-sidebar-project-subgroup.is-project-group-drag-source { opacity: 0.4; }
+.pd-sidebar-group[data-project-drop], .pd-sidebar-project-subgroup[data-project-group-drop] { position: relative; }
 .pd-sidebar-group[data-project-drop]::after { content: ''; position: absolute; left: 7px; right: 7px; height: 2px; border-radius: var(--pd-radius-xs); background: var(--pd-brand); pointer-events: none; }
 .pd-sidebar-group[data-project-drop='before']::after { top: -4px; }
 .pd-sidebar-group[data-project-drop='after']::after { bottom: -4px; }
+.pd-sidebar-project-subgroup[data-project-group-drop]::after { content: ''; position: absolute; left: 3px; right: 7px; z-index: 1; height: 2px; border-radius: var(--pd-radius-xs); background: var(--pd-brand); pointer-events: none; }
+.pd-sidebar-project-subgroup[data-project-group-drop='before']::after { top: -2px; }
+.pd-sidebar-project-subgroup:first-child[data-project-group-drop='before']::after { top: 0; }
+.pd-sidebar-project-subgroup[data-project-group-drop='after']::after { bottom: -3px; }
 
 /* zcode workspaceTaskPagination + TaskListLoadingHint. */
 /* "Show N more" is one 22px list row like the conversations above it; the empty

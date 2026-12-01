@@ -26,7 +26,15 @@ const UNIT_BOUNDS: Record<IntervalUnit, { min: number; max: number }> = {
 	days: { min: 1, max: 30 },
 };
 type Frequency = 'daily' | 'weekdays' | 'weekly' | 'interval' | 'once';
-type Filter = 'all' | 'active' | 'paused';
+type TaskGroup = 'active' | 'paused' | 'completed';
+type Filter = 'all' | TaskGroup;
+const TEMPLATES = [
+	{ id: 'review', emoji: '🔎' }, { id: 'summary', emoji: '📝' },
+	{ id: 'tests', emoji: '🧪' }, { id: 'docs', emoji: '📚' },
+	{ id: 'dependencies', emoji: '📦' }, { id: 'planning', emoji: '🗓️' },
+] as const;
+type Template = typeof TEMPLATES[number]['id'];
+const taskGroup = (task: UiAutomation): TaskGroup => task.completedAt ? 'completed' : task.enabled ? 'active' : 'paused';
 const pathLeaf = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) || path;
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const localZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -237,7 +245,7 @@ function AutomationEditor({ initial, workspaces, models, busy, active, error, on
 	</Modal>;
 }
 
-export function AutomationPage({ onOpenSession, active = true }: { onOpenSession(cwd: string, path: string): Promise<boolean>; active?: boolean }) {
+export function AutomationPage({ onOpenSession, active = true, navigationOpen = true, narrow = false, onNavigate }: { onOpenSession(cwd: string, path: string): Promise<boolean>; active?: boolean; navigationOpen?: boolean; narrow?: boolean; onNavigate?(): void }) {
 	const { t, locale } = useT();
 	const copy = managementCopy(locale);
 	const bridge = useChatStore((state) => state.bridge);
@@ -255,6 +263,11 @@ export function AutomationPage({ onOpenSession, active = true }: { onOpenSession
 	const [editorError, setEditorError] = useState<string | null>(null);
 	const [query, setQuery] = useState('');
 	const [filter, setFilter] = useState<Filter>('all');
+	const [searchOpen, setSearchOpen] = useState(false);
+	const [filterOpen, setFilterOpen] = useState(false);
+	const [collapsed, setCollapsed] = useState<Record<TaskGroup, boolean>>({ active: false, paused: true, completed: true });
+	const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+	const searchRef = useRef<HTMLInputElement>(null);
 	const [pendingKey, setPendingKey] = useState<string | null>(null);
 	const [editor, setEditor] = useState<UiAutomationInput | null>(null);
 	const [deleteTarget, setDeleteTarget] = useState<UiAutomation | null>(null);
@@ -299,9 +312,10 @@ export function AutomationPage({ onOpenSession, active = true }: { onOpenSession
 		} catch (cause) { if (mounted.current) (editing ? setEditorError : setError)(errorText(cause)); }
 		finally { busyRef.current = false; if (mounted.current) setPendingKey(null); }
 	}
-	function create(template?: 'review' | 'summary' | 'tests') {
+	function create(template?: Template) {
 		setEditorError(null);
 		setEditor({ name: template ? t(`automation.template.${template}.name`) : '', prompt: template ? t(`automation.template.${template}.prompt`) : '', cwd: projects.includes(cwd) ? cwd : projects[0] || '', model: null, thinkingLevel: null, schedule: { kind: 'weekly', days: WEEKDAYS, time: '09:00' }, timeZone: localZone(), enabled: true });
+		onNavigate?.();
 	}
 	async function openRun(run: UiAutomationRun) {
 		if (!run.sessionPath || run.status === 'running' || busyRef.current) return;
@@ -318,10 +332,14 @@ export function AutomationPage({ onOpenSession, active = true }: { onOpenSession
 
 	const taskById = useMemo(() => new Map(snapshot.automations.map((task) => [task.id, task])), [snapshot.automations]);
 	const modelByKey = useMemo(() => new Map(models.map((model) => [JSON.stringify([model.provider, model.id]), model])), [models]);
-	const visible = snapshot.automations.filter((task) => (filter === 'all' || (filter === 'active' ? task.enabled : !task.enabled)) && `${task.name} ${task.prompt} ${task.cwd}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
+	const visible = snapshot.automations.filter((task) => (filter === 'all' || taskGroup(task) === filter) && `${task.name} ${task.prompt} ${task.cwd}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
+	const selectedTask = selectedTaskId ? taskById.get(selectedTaskId) : undefined;
+	useEffect(() => { if (searchOpen && active && navigationOpen) searchRef.current?.focus(); }, [searchOpen, active, navigationOpen]);
+	useEffect(() => { if (query.trim() || filter !== 'all') setCollapsed({ active: false, paused: false, completed: false }); }, [query, filter]);
+	useEffect(() => { if (selectedTaskId && !loading && !taskById.has(selectedTaskId)) setSelectedTaskId(null); }, [selectedTaskId, taskById, loading]);
 	const historyTask = historyId && historyId !== 'all' ? taskById.get(historyId) : undefined;
 	const history = automationRuns(snapshot.runs, historyId ?? 'all', historyFilter);
-	function showHistory(id: string, runId?: string) { setHistoryFilter('all'); setSelectedRunId(runId ?? null); setHistoryId(id); }
+	function showHistory(id: string, runId?: string) { setHistoryFilter('all'); setSelectedRunId(runId ?? null); setHistoryId(id); onNavigate?.(); }
 	useEffect(() => {
 		if (!historyId || !selectedRunId || !active) return;
 		const row = [...(historyBody.current?.querySelectorAll<HTMLElement>('[data-run-id]') ?? [])].find((entry) => entry.dataset.runId === selectedRunId);
@@ -329,12 +347,41 @@ export function AutomationPage({ onOpenSession, active = true }: { onOpenSession
 	}, [historyId, selectedRunId, active]);
 
 	return <main className="pd-main pd-automation-page">
-		<div className="pd-automation-scroll"><div className="pd-automation-content">
-			<div className="pd-automation-intro"><div><span className="pd-automation-eyebrow">{t('automation.eyebrow')}</span><h1>{t('automation.title')}</h1><p>{t('automation.description')}</p></div><button type="button" className="pd-btn pd-automation-button is-primary" onClick={() => create()} disabled={!bridge || loading || busy}><Icon name="plus" width="16" height="16" />{t('automation.create')}</button></div>
-			<div className="pd-automation-toolbar"><SegmentedIndicator className="pd-automation-filters pd-seg" label={t('automation.filter')} activeKey={filter}>{(['all', 'active', 'paused'] as Filter[]).map((value) => <button key={value} type="button" data-segment-key={value} className={filter === value ? 'is-active' : ''} aria-pressed={filter === value} onClick={() => setFilter(value)}>{t(`automation.${value}`)}<span>{snapshot.automations.filter((task) => value === 'all' || (value === 'active' ? task.enabled : !task.enabled)).length}</span></button>)}</SegmentedIndicator><label className="pd-automation-search"><Icon name="search" width="15" height="15" /><input type="search" aria-label={t('automation.search')} placeholder={t('automation.search')} value={query} onChange={(event) => setQuery(event.target.value)} /></label><button type="button" className="pd-btn pd-automation-button is-ghost" onClick={() => showHistory('all')} disabled={loading}><Icon name="clock" width="15" height="15" />{t('automation.history')}</button></div>
+		<aside id="pd-automation-navigation" className={`pd-automation-sidebar${navigationOpen ? ' is-open' : ''}${narrow ? ' is-narrow' : ''}`} hidden={!navigationOpen} inert={!navigationOpen} aria-label={t('automation.taskList')}>
+			<header className="pd-automation-sidebar-heading">
+				<h1>{t('automation.taskList')}</h1>
+				<HoverTooltip title={t('automation.filter')}><button type="button" className={'pd-icon-button pd-automation-filter-toggle' + (filter !== 'all' ? ' is-active' : '')} aria-label={t('automation.filter')} aria-expanded={filterOpen} onClick={() => setFilterOpen((value) => !value)}><Icon name="filter" width="17" height="17" /></button></HoverTooltip>
+				<HoverTooltip title={t('automation.search')}><button type="button" className="pd-icon-button pd-automation-search-toggle" aria-label={t('automation.search')} aria-expanded={searchOpen} onClick={() => { setSearchOpen((value) => !value); setQuery(''); }}><Icon name="search" width="17" height="17" /></button></HoverTooltip>
+			</header>
+			<button type="button" className="pd-automation-new" onClick={() => create()} disabled={!bridge || loading || busy}><Icon name="plus" width="18" height="18" />{t('automation.newTask')}</button>
+			{searchOpen && <label className="pd-automation-search"><Icon name="search" width="15" height="15" /><input ref={searchRef} type="search" aria-label={t('automation.search')} placeholder={t('automation.search')} value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Escape') { setQuery(''); setSearchOpen(false); } }} /></label>}
+			{filterOpen && <SegmentedIndicator className="pd-automation-filters pd-seg" label={t('automation.filter')} activeKey={filter}>{(['all', 'active', 'paused', 'completed'] as Filter[]).map((value) => <button key={value} type="button" data-segment-key={value} className={filter === value ? 'is-active' : ''} aria-pressed={filter === value} onClick={() => setFilter(value)}>{t('automation.' + value)}</button>)}</SegmentedIndicator>}
+			<div className="pd-automation-task-list">
+				{loading ? <p className="pd-automation-list-note" role="status">{t('automation.loading')}</p> : <>
+					{(['active', 'paused', 'completed'] as TaskGroup[]).map((group) => {
+						const tasks = visible.filter((task) => taskGroup(task) === group);
+						if ((filter !== 'all' && filter !== group) || (group === 'completed' && !tasks.length)) return null;
+						const expanded = !collapsed[group];
+						return <section className="pd-automation-group" data-automation-group={group} key={group}>
+							<button type="button" className="pd-automation-group-heading" aria-expanded={expanded} onClick={() => setCollapsed((value) => ({ ...value, [group]: expanded }))}><span>{t('automation.' + group)}</span><Icon name={expanded ? 'chevronDown' : 'chevronRight'} width="14" height="14" /><span className="pd-automation-group-count">{tasks.length}</span></button>
+							{expanded && tasks.map((task) => {
+								const run = snapshot.runs.find((entry) => entry.automationId === task.id && (entry.status === 'running' || entry.status === 'retrying'));
+								return <button type="button" key={task.id} data-automation-id={task.id} className={'pd-automation-task' + (selectedTaskId === task.id ? ' is-selected' : '')} aria-current={selectedTaskId === task.id ? 'page' : undefined} onClick={() => { setSelectedTaskId(task.id); onNavigate?.(); }}>
+									<strong>{task.name}</strong><span>{run ? t('automation.status.' + run.status) : task.nextRunAt ? dateLabel(task.nextRunAt, locale, task.timeZone) : t(task.completedAt ? 'automation.completed' : task.enabled ? 'automation.noNext' : 'automation.paused')} · {scheduleLabel(task.schedule, locale, t, task.timeZone)}</span>
+								</button>;
+							})}
+						</section>;
+					})}
+					{!visible.length && <p className="pd-automation-list-note">{t(query || filter !== 'all' ? 'automation.noMatches' : 'automation.emptyList')}</p>}
+				</>}
+			</div>
+			<button type="button" className="pd-automation-sidebar-history" onClick={() => showHistory('all')} disabled={loading}><Icon name="clock" width="16" height="16" />{t('automation.history')}</button>
+		</aside>
+		<div className="pd-automation-scroll"><div className={'pd-automation-content' + (selectedTask ? ' has-selection' : '')}>
 			{(error || snapshot.error || catalogError) && <div className="pd-automation-error" role="alert">{error || snapshot.error || catalogError}<button type="button" onClick={() => setRetry((value) => value + 1)} disabled={busy}>{t('automation.retry')}</button></div>}
-			{loading ? <div className="pd-automation-empty" role="status">{t('automation.loading')}</div> : <>
-				{!visible.length ? <div className="pd-automation-empty"><span className="pd-automation-empty-icon"><Icon name={snapshot.automations.length ? 'search' : 'automation'} width="26" height="26" /></span><h2>{t(snapshot.automations.length ? 'automation.noMatches' : 'automation.emptyTitle')}</h2><p>{t(snapshot.automations.length ? 'automation.noMatchesHint' : 'automation.emptyHint')}</p>{!snapshot.automations.length && <button type="button" className="pd-btn pd-automation-button" onClick={() => create()} disabled={!bridge || busy}>{t('automation.createFirst')}<Icon name="arrowRight" width="15" height="15" /></button>}</div> : <div className="pd-automation-grid">{visible.map((task) => {
+			{selectedTask ? <>
+				<button type="button" className="pd-automation-home" onClick={() => { setSelectedTaskId(null); onNavigate?.(); }}><Icon name="arrowLeft" width="16" height="16" />{t('automation.home')}</button>
+				<div className="pd-automation-detail">{[selectedTask].map((task) => {
 					const taskRuns = automationRuns(snapshot.runs, task.id);
 					const run = taskRuns.find((entry) => (entry.status === 'running' || entry.status === 'retrying'));
 					const latest = taskRuns.find((entry) => (entry.status !== 'running' && entry.status !== 'retrying'));
@@ -347,7 +394,7 @@ export function AutomationPage({ onOpenSession, active = true }: { onOpenSession
 							<span className="pd-automation-card-icon"><Icon name="automation" /></span>
 							<span className={`pd-automation-status is-${task.completedAt ? 'completed' : task.enabled ? 'active' : 'paused'}`}><i />{t(task.completedAt ? 'automation.completed' : task.enabled ? 'automation.active' : 'automation.paused')}</span>
 							<HoverTooltip title={t('automation.edit')} align="end">
-								<button type="button" className="pd-icon-button pd-automation-card-edit" aria-label={t('automation.edit')} onClick={() => { setEditorError(null); setEditor(task); }} disabled={busy}><Icon name="pencil" width="14" height="14" /></button>
+								<button type="button" className="pd-icon-button pd-automation-card-edit" aria-label={t('automation.edit')} onClick={() => { setEditorError(null); setEditor(task); onNavigate?.(); }} disabled={busy}><Icon name="pencil" width="14" height="14" /></button>
 							</HoverTooltip>
 						</div>
 						<button type="button" className="pd-automation-card-title" onClick={() => showHistory(task.id)}><h2>{task.name}</h2><Icon name="chevronRight" width="16" height="16" /></button>
@@ -374,9 +421,11 @@ export function AutomationPage({ onOpenSession, active = true }: { onOpenSession
 							</HoverTooltip>
 						</footer>
 					</article>;
-				})}</div>}
-				{!query && filter === 'all' && <section className="pd-automation-templates"><div><h2>{t('automation.templates')}</h2><p>{t('automation.templatesHint')}</p></div><div className="pd-automation-template-grid">{(['review', 'summary', 'tests'] as const).map((template) => <button className="pd-automation-template" type="button" key={template} onClick={() => create(template)} disabled={!bridge || busy}><Icon name={template === 'review' ? 'gitBranch' : template === 'summary' ? 'file' : 'terminal'} width="20" height="20" /><strong>{t(`automation.template.${template}.name`)}</strong><span>{t(`automation.template.${template}.description`)}</span><Icon className="pd-automation-template-arrow" name="arrowUp" width="14" height="14" /></button>)}</div></section>}
-			</>}
+				})}</div>
+			</> : <div className="pd-automation-welcome">
+				<div className="pd-automation-intro"><Icon name="calendarCheck" width="48" height="48" /><h2>{t('automation.welcomeTitle')}</h2><p>{t('automation.welcomeDescription')}</p></div>
+				<section className="pd-automation-templates" aria-label={t('automation.templates')}><div className="pd-automation-template-grid">{TEMPLATES.map(({ id, emoji }) => <button className="pd-automation-template" type="button" key={id} onClick={() => create(id)} disabled={!bridge || loading || busy}><span className="pd-automation-template-emoji" aria-hidden="true">{emoji}</span><span className="pd-automation-template-copy"><strong>{t('automation.template.' + id + '.name')}</strong><span>{t('automation.template.' + id + '.description')}</span></span></button>)}</div></section>
+			</div>}
 			<p className="pd-automation-local-note"><Icon name="clock" width="14" height="14" />{t('automation.localHint')}</p>
 		</div></div>
 		{editor && <AutomationEditor initial={editor} workspaces={projects} models={models} error={editorError} busy={busy} active={active} onClose={() => setEditor(null)} onSave={(input) => bridge && void perform(() => bridge.saveAutomation(input), 'save', () => setEditor(null), true)} />}

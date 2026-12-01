@@ -14,6 +14,7 @@ import {
   isSessionOngoingOrUnread,
   mergeSidebarProjectOrder,
   moveProjectToGroupPosition,
+  moveSidebarProjectGroup,
   normalizeSidebarProjectGroups,
   orderSidebarProjects,
   readSidebarPreferences,
@@ -133,6 +134,36 @@ test('project drag placement enters, reorders inside, and leaves groups at the d
   assert.deepEqual(lists(moveProjectToGroupPosition(groups(), 'C:/New', 'work', 'D:/Missing', 'before')), [['D:/One', 'D:/Two', 'C:/New'], ['E:/Game']]);
   assert.deepEqual(lists(moveProjectToGroupPosition(groups(), 'C:/New', 'work', null, 'after')), [['D:/One', 'D:/Two', 'C:/New'], ['E:/Game']]);
   assert.deepEqual(lists(moveProjectToGroupPosition(groups(), 'D:/One', 'missing', 'D:/Two', 'before')), [['D:/Two'], ['E:/Game']]);
+});
+
+test('project group reordering moves groups in both directions, preserves members, and never mutates input', () => {
+  const initial = Object.freeze([
+    Object.freeze({ id: 'work', name: 'Work', projects: ['D:/One', 'D:/Two'] }),
+    Object.freeze({ id: 'play', name: 'Play', projects: ['E:/Game'] }),
+    Object.freeze({ id: 'empty', name: 'Empty', projects: [] }),
+  ]);
+  const ids = (list) => list.map(group => group.id);
+  const movedDown = moveSidebarProjectGroup(initial, 'work', 'empty', 'after');
+  assert.deepEqual(ids(movedDown), ['play', 'empty', 'work']);
+  assert.deepEqual(movedDown.map(group => [group.name, group.projects]), [
+    ['Play', ['E:/Game']],
+    ['Empty', []],
+    ['Work', ['D:/One', 'D:/Two']],
+  ]);
+  assert.deepEqual(ids(moveSidebarProjectGroup(initial, 'empty', 'work', 'before')), ['empty', 'work', 'play']);
+  assert.deepEqual(ids(moveSidebarProjectGroup(initial, 'work', 'empty', 'before')), ['play', 'work', 'empty']);
+  assert.deepEqual(ids(moveSidebarProjectGroup(initial, 'empty', 'work', 'after')), ['work', 'empty', 'play']);
+  // Dropping on an adjacent no-op edge, itself, or an unknown id keeps the existing order.
+  assert.deepEqual(ids(moveSidebarProjectGroup(initial, 'work', 'play', 'before')), ['work', 'play', 'empty']);
+  assert.deepEqual(ids(moveSidebarProjectGroup(initial, 'play', 'work', 'after')), ['work', 'play', 'empty']);
+  assert.deepEqual(ids(moveSidebarProjectGroup(initial, 'work', 'work', 'after')), ['work', 'play', 'empty']);
+  assert.deepEqual(ids(moveSidebarProjectGroup(initial, 'missing', 'work', 'before')), ['work', 'play', 'empty']);
+  assert.deepEqual(ids(moveSidebarProjectGroup(initial, 'work', 'missing', 'after')), ['work', 'play', 'empty']);
+  assert.deepEqual(ids(initial), ['work', 'play', 'empty']);
+  let stored;
+  const storage = { getItem: () => stored, setItem: (_key, value) => { stored = value; } };
+  saveSidebarProjectGroups(movedDown, storage);
+  assert.deepEqual(ids(readSidebarProjectGroups(storage)), ['play', 'empty', 'work']);
 });
 test('plugin sidebar section registry namespaces IDs, sorts contributions, and unregisters cleanly', () => {
   const registry = createSidebarSectionRegistry();

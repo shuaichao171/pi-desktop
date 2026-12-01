@@ -82,7 +82,8 @@ html.pd-search-widget-open .is-frameless .pd-top-bar { -webkit-app-region: no-dr
   --pd-brand-mark-bg: #ffffff12;
   --pd-danger: #f87171;
   --pd-warning: #fbbf24;
-  --pd-status-unread: #38bdf8;
+  --pd-status-unread: #4ade80;
+  --pd-status-subagent: #a78bfa;
   --pd-success: #4ade80;
   --pd-chrome-border: #2b2b2b;
   --pd-surface-raised: #2b2b2b;
@@ -218,7 +219,8 @@ html.pd-search-widget-open .is-frameless .pd-top-bar { -webkit-app-region: no-dr
   --pd-brand-mark-bg: #00000012;
   --pd-danger: #ef4444;
   --pd-warning: #d97706;
-  --pd-status-unread: #0ea5e9;
+  --pd-status-unread: #16a34a;
+  --pd-status-subagent: #7c3aed;
   --pd-success: #16a34a;
   --pd-chrome-border: #e0e0e0;
   --pd-surface-raised: #ffffff;
@@ -578,6 +580,12 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .pd-md-image-link small { color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
 .pd-md-image-link:hover { border-color: var(--pd-border-strong); }
 .pd-md-image-alt { color: var(--pd-text-weak); font-size: var(--pd-font-sm); }
+.pd-md-image-error { display: inline-flex; align-items: flex-start; gap: 10px; max-width: 100%; margin: 4px 0; padding: 10px 12px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-md); color: var(--pd-text-subtle); font-size: var(--pd-font-sm); vertical-align: top; }
+.pd-md-image-error > svg { flex-shrink: 0; margin-top: 3px; }
+.pd-md-image-error-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.pd-md-image-error-copy small { color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
+.pd-md-image-error > button { flex-shrink: 0; padding: 3px 8px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-sm); background: var(--pd-surface); color: var(--pd-text); font: inherit; }
+.pd-md-image-error > button:hover:not(:disabled) { background: var(--pd-surface-hover); }
 .pd-markdown th, .pd-markdown td { padding: 5px 12px; border: 1px solid var(--pd-border); line-height: 1.55; text-align: left; white-space: nowrap; }
 .pd-markdown th { background: color-mix(in srgb, var(--pd-text) 7%, var(--pd-bg)); color: var(--pd-text); font-weight: var(--pd-weight-semibold); }
 .pd-markdown tbody tr:hover td { background: color-mix(in srgb, var(--pd-text) 3%, transparent); }
@@ -588,9 +596,11 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 }
 
 @media (max-width: 880px) {
-  .pd-sidebar { position: absolute; top: var(--pd-top-bar-height, 48px); bottom: 0; left: 0; z-index: var(--pd-z-drawer); width: 264px; transform: translateX(-100%); transition: transform .18s ease; box-shadow: var(--pd-shadow-dialog); }
+  .pd-sidebar { position: absolute; top: var(--pd-top-bar-height, 48px); bottom: 0; left: 48px; z-index: var(--pd-z-drawer); width: min(var(--pd-sidebar-width, 274px), calc(100vw - 64px)); transform: translateX(calc(-100% - 48px)); transition: transform .18s ease; box-shadow: var(--pd-shadow-dialog); }
   .pd-sidebar.is-open { transform: translateX(0); }
-  .pd-sidebar-scrim.is-open { position: absolute; inset: 0; z-index: var(--pd-z-drawer-scrim); display: block; width: 100%; height: 100%; padding: 0; border: 0; background: var(--pd-overlay); }
+  /* Keep the activity rail reachable while a drawer is open, including its
+     collapse button and Home. All page drawers start to the right of the rail. */
+  .pd-sidebar-scrim.is-open { position: absolute; inset: var(--pd-top-bar-height, 36px) 0 0 48px; z-index: var(--pd-z-drawer-scrim); display: block; padding: 0; border: 0; background: var(--pd-overlay); }
   .pd-header-sidebar-toggle { display: grid; }
   .pd-chat-header { padding: 0 14px; }
 }
@@ -806,7 +816,7 @@ div.pd-hover-tooltip:has(.pd-update-notes-body) { max-width: min(400px, calc(100
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pd-spinning, .pd-session-spinner, .pd-session-indicator.is-waiting, .pd-session-indicator.is-subagents, .pd-session-state-counts b.is-waiting, .pd-session-state-counts b.is-subagents { animation: none; }
+  .pd-spinning, .pd-session-spinner, .pd-session-indicator.is-waiting, .pd-session-state-counts b.is-waiting, .pd-session-state-counts b.is-subagents { animation: none; }
   .pd-chevron { transition: none; }
 }
 
@@ -878,16 +888,16 @@ div.pd-hover-tooltip:has(.pd-update-notes-body) { max-width: min(400px, calc(100
 .pd-session-item .pd-session-copy strong { font-size: var(--pd-font-caption); }
 /* zcode-style leading slot: one vocabulary for rows and group headings. */
 .pd-session-leading { flex: 0 0 16px; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; }
-/* Status dots read from a distance: 8px core + a soft same-hue halo, one hue per
-   meaning, and only action-demanding states animate (breathing = "needs you"). */
+/* Status indicators: five orthogonal hues + shape/motion double encoding
+   (spinning = active work, breathing = needs attention, solid static = settled). */
 .pd-session-indicator { width: 8px; height: 8px; border-radius: 50%; }
 .pd-session-indicator.is-failed { background: var(--pd-danger); box-shadow: 0 0 0 3px color-mix(in srgb, var(--pd-danger) 18%, transparent); }
 .pd-session-indicator.is-unread { background: var(--pd-status-unread); box-shadow: 0 0 0 3px color-mix(in srgb, var(--pd-status-unread) 18%, transparent); }
 .pd-session-indicator.is-waiting { background: var(--pd-brand); box-shadow: 0 0 0 3px color-mix(in srgb, var(--pd-brand) 20%, transparent); animation: pd-pulse 1.6s ease-in-out infinite; }
-/* Sub-agent work in progress: a hollow blue ring (圈) rather than a filled dot —
-   visibly distinct from the amber own-turn spinner and the blue waiting dot. */
-.pd-session-indicator.is-subagents { background: transparent; border: 2px solid var(--pd-brand); box-shadow: 0 0 0 3px color-mix(in srgb, var(--pd-brand) 15%, transparent); animation: pd-pulse 1.6s ease-in-out infinite; }
 .pd-session-spinner { color: var(--pd-warning); animation: pd-spin 1.2s linear infinite; }
+/* Sub-agent work in progress: violet spinning dual-arc orbit, distinct in hue and
+   silhouette from the amber own-turn spinner and the static green unread dot. */
+.pd-session-spinner.is-subagents { color: var(--pd-status-subagent); animation-duration: 1.6s; }
 /* Failed and waiting rows carry a faint full-row tint so peripheral vision
    catches them before the eye reaches the leading dot. */
 .pd-session-item.has-indicator.is-failed-row { --pd-session-background: color-mix(in srgb, var(--pd-danger) 7%, var(--pd-sidebar)); }
@@ -1002,9 +1012,6 @@ div.pd-hover-tooltip:has(.pd-update-notes-body) { max-width: min(400px, calc(100
 /* Global update toast (startup auto-check visibility) */
 .pd-update-notice { display: flex; flex-direction: column; flex-shrink: 0; gap: 8px; width: 100%; padding: 11px 12px 11px 14px; border: 1px solid var(--pd-border); border-left: 3px solid var(--pd-brand); border-radius: var(--pd-radius-lg); background: var(--pd-surface); box-shadow: var(--pd-shadow-popover); pointer-events: auto; }
 .pd-update-notice p { margin: 0; font-size: var(--pd-font-caption); color: var(--pd-text); }
-.pd-update-notice progress { width: 100%; height: 4px; appearance: none; border: none; background: var(--pd-border); border-radius: var(--pd-radius-xs); overflow: hidden; }
-.pd-update-notice progress::-webkit-progress-bar { background: var(--pd-border); border-radius: var(--pd-radius-xs); }
-.pd-update-notice progress::-webkit-progress-value { background: var(--pd-send-bg); border-radius: var(--pd-radius-xs); }
 .pd-update-notice-error { color: var(--pd-danger) !important; }
 .pd-update-notice-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .pd-chat-title h1 { overflow: visible; }
@@ -1134,7 +1141,7 @@ html:has(dialog[open]) .pd-app-shell.is-frameless .pd-settings-overlay::before {
 .pd-composer-agent-setting > .pd-composer-provider-heading { flex: 0 0 auto; min-height: 24px; padding: 2px 9px 4px; }
 /* External agents: the model trigger also shows the reasoning effort, and one panel
    holds both — models on the left, effort on the right. */
-.pd-composer-model-effort { flex: 0 0 auto; max-width: 96px; overflow: hidden; color: var(--pd-text-weak); font-size: var(--pd-font-xs); text-overflow: ellipsis; white-space: nowrap; }
+.pd-composer-model-effort { flex: 0 0 auto; max-width: 96px; overflow: hidden; color: var(--pd-text-weak); font-size: inherit; text-overflow: ellipsis; white-space: nowrap; }
 .pd-composer-model-effort::before { margin-right: 4px; content: '·'; }
 .pd-composer-config-popover.is-agentModel.has-effort { width: min(520px, calc(100vw - 16px)); }
 .pd-composer-agent-model-browser { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); flex: 1 1 auto; min-height: 0; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-md); overflow: hidden; }
@@ -1346,10 +1353,6 @@ html:has(dialog[open]) .pd-app-shell.is-frameless .pd-settings-overlay::before {
 .pd-workbench-header h2 { margin: 0; color: var(--pd-text); font-size: var(--pd-font-base); font-weight: var(--pd-weight-semibold); white-space: nowrap; }
 .pd-workbench-heading { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .pd-workbench-project { display: inline-block; min-width: 0; max-width: 200px; overflow: hidden; padding: 1px 8px; border-radius: var(--pd-radius-pill); background: color-mix(in srgb, var(--pd-text) 8%, transparent); color: var(--pd-text-subtle); font-size: var(--pd-font-xs); line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
-/* In the docked layout the window controls sit over the header's right end and the
-   title-bar toggle already closes the panel, so the header leaves room and drops its own ✕. */
-.is-frameless .pd-workbench[role='complementary'] .pd-workbench-header { padding-right: 152px; }
-.is-frameless .pd-workbench[role='complementary'] .pd-workbench-close { display: none; }
 .pd-workbench-header button { -webkit-app-region: no-drag; }
 .pd-workbench-tabs { margin: 8px 10px; }
 .pd-workbench-body { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; border-top: 1px solid var(--pd-border-soft); }

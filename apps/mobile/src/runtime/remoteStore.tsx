@@ -23,7 +23,6 @@ import { PI_AGENT_ID } from '@pidesktop/shared';
 import { httpToWsUrl } from '@pidesktop/shared/remoteAccess';
 import {
   RemoteConnectionClient,
-  applyRemoteAgentEvent,
   classifyEndpointKind,
   mergeRemotePendingDialog,
   pairWithDesktop,
@@ -37,7 +36,11 @@ import {
   type WebSocketLike,
 } from '@pidesktop/shared/remoteClient';
 import { loadSavedEnvironments, removeSavedEnvironment, saveEnvironment } from './storage';
-import { createMobileWebRtcTransport } from './webRtcTransport';
+import { createMobileWebRtcTransport, isMobileWebRtcRecovering, recoverMobileWebRtcConnections } from './webRtcTransport';
+import { createMobileNetworkChangeDetector } from './remoteNetwork';
+import { loadRemoteNavigationData, RemoteSessionListRequests } from './remoteNavigation';
+import { loadRemoteMessageAttachment, RemoteAttachmentScopeError } from './remoteAttachments';
+import { normalizeRemoteHistory, RemoteHistoryChangedError, RemoteHistoryPager } from './remoteHistory';
 import { t } from '../i18n';
 
 export interface NewConversationSettings {
@@ -70,6 +73,9 @@ interface RemoteContextValue {
   readonly models: readonly UiModelSummary[];
   readonly agents: readonly UiAgentStatus[];
   readonly busyAction: boolean;
+  readonly loadingHistory: boolean;
+  readonly historyRefreshFailed: boolean;
+  readonly loadOlderHistory: () => Promise<boolean>;
   readonly pairHost: (input: { pairingUrlOrAddress: string; code?: string }) => Promise<SavedRemoteEnvironment>;
   readonly connectHost: (env: SavedRemoteEnvironment) => void;
   readonly disconnectHost: () => void;
@@ -77,7 +83,7 @@ interface RemoteContextValue {
   readonly addRouteToHost: (environmentId: string, rawUrl: string) => Promise<void>;
   readonly refreshNavigationData: () => Promise<void>;
   /** Lists sessions of these folders in one batch; folders that fail to list remain unset for retry. */
-  readonly refreshSessionsForCwds: (cwds: readonly string[]) => Promise<void>;
+  readonly refreshSessionsForCwds: (cwds: readonly string[], options?: { onlyMissing?: boolean }) => Promise<void>;
   readonly switchWorkspace: (cwd: string, fresh?: boolean) => Promise<void>;
   readonly switchSession: (path: string) => Promise<void>;
   readonly selectSession: (cwd: string, path: string) => Promise<void>;
@@ -99,6 +105,7 @@ interface RemoteContextValue {
   readonly getGitDiff: (cwd: string, relativePath: string, source?: 'staged' | 'unstaged' | 'all') => Promise<string>;
   readonly getBranches: () => Promise<WorkspaceBranches>;
   readonly getFileChangeDiffs: (sessionId: string, scope: UiFileDiffScope) => Promise<UiFileDiff[]>;
+  readonly getMessageAttachment: (sessionPath: string, messageId: string, index: number, signal?: AbortSignal) => Promise<UiAttachment>;
 }
 
 const RemoteContext = createContext<RemoteContextValue | null>(null);
@@ -192,51 +199,52 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   const [models, setModels] = useState<UiModelSummary[]>([]);
   const [agents, setAgents] = useState<UiAgentStatus[]>([]);
   const [busyAction, setBusyAction] = useState(false);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historyRefreshFailed, setHistoryRefreshFailed] = useState(false);
 
   const clientRef = useRef<RemoteConnectionClient | null>(null);
   const workspaceKeysRef = useRef(new Set<string>());
   const sessionLoadsRef = useRef(new Set<string>());
-  const sessionRequestsRef = useRef(new Map<string, number>());
+  const sessionRequestsRef = useRef(new RemoteSessionListRequests<UiSessionSummary[]>(remoteWorkspaceKey, (update) => {
+    setSessionsByCwd((prev) => upsertSessionsByCwd(prev, [[update.cwd, update.list]]));
+  }));
   const connectionGenRef = useRef(0);
   const navRefreshGenRef = useRef(0);
   const busyCountRef = useRef(0);
   const snapshotRef = useRef<AgentSnapshot | null>(null);
+  const historyPagerRef = useRef(new RemoteHistoryPager(setLoadingHistory, setHistoryRefreshFailed));
+  const attachmentSessionGenRef = useRef(0);
   const environmentsRef = useRef<SavedRemoteEnvironment[]>([]);
   const activeEnvIdRef = useRef<string | null>(null);
   const forgottenIdsRef = useRef(new Set<string>());
 
   environmentsRef.current = environments;
   activeEnvIdRef.current = activeEnvId;
-  snapshotRef.current = snapshot;
 
-  // An event-driven refresh can overtake the bulk load. Only the latest
-  // request for each workspace may update that workspace's cache.
-  const fetchWorkspaceSessions = useCallback(async (client: RemoteConnectionClient, cwd: string) => {
-    const key = remoteWorkspaceKey(cwd);
-    const version = (sessionRequestsRef.current.get(key) ?? 0) + 1;
-    sessionRequestsRef.current.set(key, version);
-    const list = await client.call('agent.listSessions', { cwd });
-    return { cwd, key, version, list };
+  const fetchWorkspaceSessions = useCallback((client: RemoteConnectionClient, cwd: string, changed = false) => {
+    return sessionRequestsRef.current.load(cwd, () => client.call('agent.listSessions', { cwd }), changed);
   }, []);
 
-  const refreshWorkspaceSessions = useCallback(async (cwd: string) => {
+  const refreshWorkspaceSessions = useCallback(async (cwd: string, changed = true) => {
     const client = clientRef.current;
     if (!client || !cwd) return;
     const gen = connectionGenRef.current;
     try {
-      const update = await fetchWorkspaceSessions(client, cwd);
-      if (gen !== connectionGenRef.current || sessionRequestsRef.current.get(update.key) !== update.version) return;
+      const update = await fetchWorkspaceSessions(client, cwd, changed);
+      if (gen !== connectionGenRef.current || !sessionRequestsRef.current.isCurrent(update)) return;
       setSessionsByCwd((prev) => upsertSessionsByCwd(prev, [[cwd, update.list]]));
     } catch { /* Keep the previous list; reconnect or manual refresh retries it. */ }
   }, [fetchWorkspaceSessions]);
 
   const setSnapshotSynced = useCallback(
     (updater: AgentSnapshot | null | ((prev: AgentSnapshot | null) => AgentSnapshot | null)) => {
-      setSnapshot((prev) => {
-        const next = typeof updater === 'function' ? updater(prev) : updater;
-        snapshotRef.current = next;
-        return next;
-      });
+      // Advance request scope synchronously, including when React batches two
+      // session changes before rendering the timeline.
+      const prev = snapshotRef.current;
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      if (next?.sessionPath !== prev?.sessionPath || next?.sessionId !== prev?.sessionId) attachmentSessionGenRef.current += 1;
+      snapshotRef.current = next;
+      setSnapshot(next);
     },
     [],
   );
@@ -247,40 +255,40 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     if (!client || client.getState().phase !== 'connected') return;
     const connGen = connectionGenRef.current;
     const navGen = ++navRefreshGenRef.current;
-    const [wsList, conversationList, modelList, agentList] = await Promise.all([
-      client.call('agent.listWorkspaces').catch(() => null),
-      client.call('agent.listConversationWorkspaces').catch(() => null),
-      client.call('agent.listModels').catch(() => null),
-      client.call('agent.listAgents').catch(() => null),
-    ]);
-    if (connGen !== connectionGenRef.current || navGen !== navRefreshGenRef.current) return;
-    if (wsList !== null) {
-      workspaceKeysRef.current = new Set(wsList.map(remoteWorkspaceKey));
-      setWorkspaces(wsList);
-    }
-    if (conversationList !== null) {
-      setConversationWorkspaces(conversationList);
-    }
-    if (modelList !== null) {
-      setModels(modelList);
-    }
-    if (agentList !== null) {
-      setAgents(agentList);
-    }
+    await loadRemoteNavigationData(client, {
+      workspaces: (wsList) => {
+        workspaceKeysRef.current = new Set(wsList.map(remoteWorkspaceKey));
+        setWorkspaces(wsList);
+      },
+      conversationWorkspaces: setConversationWorkspaces,
+      models: setModels,
+      agents: setAgents,
+    }, () => connGen === connectionGenRef.current && navGen === navRefreshGenRef.current);
   }, []);
 
   if (!clientRef.current) {
     clientRef.current = new RemoteConnectionClient(nativeTransport, {
-      onStateChange: (next) => setConnection(next),
+      onStateChange: (next) => {
+        if (next.phase !== 'connected') historyPagerRef.current.invalidate();
+        setConnection(next);
+      },
       onHello: (hello) => {
-        setSnapshotSynced(hello.snapshot);
+        // A reconnect can miss change events. Keep visible lists, but mark all
+        // folders for revalidation and reject results from the old connection.
+        connectionGenRef.current += 1;
+        sessionRequestsRef.current.clear();
+        sessionLoadsRef.current.clear();
+        historyPagerRef.current.invalidate();
+        setSnapshotSynced(normalizeRemoteHistory(hello.snapshot));
         setPendingDialogs([...hello.pendingDialogs]);
         void refreshNavigationData();
-        void refreshWorkspaceSessions(hello.snapshot.cwd);
+        void refreshWorkspaceSessions(hello.snapshot.cwd, false);
       },
       onEvent: (event) => {
         if (event.channel === 'agent-event') {
-          setSnapshotSynced((prev) => applyRemoteAgentEvent(prev, event.payload));
+          void historyPagerRef.current.applyEvent(() => snapshotRef.current, event.payload,
+            (params, signal) => clientRef.current!.callWithOptions('agent.getHistoryPage', params, { timeoutMs: 120_000, signal }),
+            setSnapshotSynced).catch(() => { /* Keep visible history; the history footer offers a retry. */ });
           const agentEvent = event.payload.event;
           if (agentEvent.type === 'sessions-changed') {
             // The host queues unread metadata before this event. No timing guess is needed.
@@ -312,7 +320,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
           })
           .catch(() => {});
       },
-    });
+    }, { onDemandAttachments: true, recentHistory: true });
   }
 
   const connectHost = useCallback(
@@ -379,13 +387,21 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
 
   // Re-probe routes when returning to foreground or switching Wi-Fi / Cellular (LAN promotion)
   useEffect(() => {
+    const networkChanged = createMobileNetworkChangeDetector();
     const appSub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active') {
+      if (nextState === 'active' && !isMobileWebRtcRecovering()) {
         void clientRef.current?.probeOrReconnect();
       }
     });
-    const netUnsub = NetInfo.addEventListener(() => {
-      void clientRef.current?.probeOrReconnect();
+    const netUnsub = NetInfo.addEventListener((state) => {
+      if (networkChanged(state)) {
+        // Keep the same data channel while native ICE moves to the new route.
+        // A bounded failure closes the transport and its existing supervisor
+        // performs a fresh connection, including with legacy peers.
+        void recoverMobileWebRtcConnections().then(() => clientRef.current?.probeOrReconnect());
+      } else if (!isMobileWebRtcRecovering() && state.isConnected !== false) {
+        void clientRef.current?.probeOrReconnect();
+      }
     });
     return () => {
       appSub.remove();
@@ -486,7 +502,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     [connectHost],
   );
 
-  const refreshSessionsForCwds = useCallback(async (cwds: readonly string[]) => {
+  const refreshSessionsForCwds = useCallback(async (cwds: readonly string[], options?: { onlyMissing?: boolean }) => {
     const client = clientRef.current;
     if (!client || client.getState().phase !== 'connected') return;
     const connGen = connectionGenRef.current;
@@ -496,7 +512,8 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     for (const cwd of cwds) {
       if (!cwd) continue;
       const key = remoteWorkspaceKey(cwd);
-      if (!key || seen.has(key) || sessionLoadsRef.current.has(key)) continue;
+      if (!key || seen.has(key) || (options?.onlyMissing && sessionLoadsRef.current.has(key))) continue;
+      if (options?.onlyMissing && sessionRequestsRef.current.hasLoaded(cwd)) continue;
       seen.add(key);
       targets.push({ cwd, key });
     }
@@ -514,7 +531,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         pendingUpdates.length = 0;
         return;
       }
-      const batch = pendingUpdates.splice(0).filter(({ key, version }) => sessionRequestsRef.current.get(key) === version);
+      const batch = pendingUpdates.splice(0).filter((update) => sessionRequestsRef.current.isCurrent(update));
       setSessionsByCwd((prev) => upsertSessionsByCwd(prev, batch.map(({ cwd, list }) => [cwd, list])));
     };
     const scheduleFlush = () => {
@@ -529,8 +546,9 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         while (connGen === connectionGenRef.current) {
           const item = targets[cursor++];
           if (!item) break;
+          if (options?.onlyMissing && sessionRequestsRef.current.hasLoaded(item.cwd)) continue;
           try {
-            const update = await fetchWorkspaceSessions(client, item.cwd);
+            const update = await fetchWorkspaceSessions(client, item.cwd, !options?.onlyMissing);
             if (connGen !== connectionGenRef.current) return;
             pendingUpdates.push(update);
             scheduleFlush();
@@ -569,12 +587,18 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
 
   const switchWorkspace = useCallback(
     (cwd: string, fresh?: boolean) =>
-      runAction((c) => c.call('agent.switchWorkspace', { cwd, fresh }).then(() => undefined)),
+      runAction((c) => {
+        historyPagerRef.current.invalidate();
+        return c.call('agent.switchWorkspace', { cwd, fresh }).then(() => undefined);
+      }),
     [runAction],
   );
 
   const switchSession = useCallback(
-    (path: string) => runAction((c) => c.call('agent.switchSession', { path }).then(() => undefined)),
+    (path: string) => runAction((c) => {
+      historyPagerRef.current.invalidate();
+      return c.call('agent.switchSession', { path }).then(() => undefined);
+    }),
     [runAction],
   );
 
@@ -583,6 +607,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       if (!cwd || !path) return;
       const gen = connectionGenRef.current;
       await runAction(async (client) => {
+        historyPagerRef.current.invalidate();
         try {
           // Single-RPC cross-project jump into the desktop's dedicated remote slot (avoids loading an unwanted session in `cwd`).
           await client.call('agent.switchSession', { path, cwd });
@@ -737,6 +762,36 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     [requireClient],
   );
 
+  const getMessageAttachment = useCallback(async (sessionPath: string, messageId: string, index: number, signal?: AbortSignal) => {
+    try {
+      return await loadRemoteMessageAttachment({ sessionPath, messageId, index }, () => ({
+        connected: clientRef.current?.getState().phase === 'connected',
+        connectionGeneration: connectionGenRef.current,
+        sessionGeneration: attachmentSessionGenRef.current,
+        environmentId: activeEnvIdRef.current,
+        sessionPath: snapshotRef.current?.sessionPath ?? null,
+      }), (request) => requireClient().callWithOptions('agent.getMessageAttachment', request, { timeoutMs: 120_000, signal }), signal);
+    } catch (error) {
+      if (error instanceof RemoteAttachmentScopeError) {
+        throw new Error(t(error.reason === 'disconnected' ? 'chat.notConnected' : 'chat.sessionChanged'));
+      }
+      throw error;
+    }
+  }, [requireClient]);
+
+  const loadOlderHistory = useCallback(async () => {
+    if (clientRef.current?.getState().phase !== 'connected') throw new Error(t('chat.notConnected'));
+    if (busyCountRef.current > 0) return false;
+    try {
+      return await historyPagerRef.current.load(() => snapshotRef.current,
+        (params, signal) => requireClient().callWithOptions('agent.getHistoryPage', params, { timeoutMs: 120_000, signal }),
+        setSnapshotSynced);
+    } catch (error) {
+      if (error instanceof RemoteHistoryChangedError) throw new Error(t('chat.historyChanged'));
+      throw error;
+    }
+  }, [requireClient, setSnapshotSynced]);
+
   const activeEnvironment = useMemo(
     () => environments.find((item) => item.environmentId === activeEnvId) ?? null,
     [environments, activeEnvId],
@@ -758,6 +813,9 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       models,
       agents,
       busyAction,
+      loadingHistory,
+      historyRefreshFailed,
+      loadOlderHistory,
       pairHost,
       connectHost,
       disconnectHost,
@@ -786,6 +844,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       getGitDiff,
       getBranches,
       getFileChangeDiffs,
+      getMessageAttachment,
     }),
     [
       hydrated,
@@ -801,6 +860,9 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       models,
       agents,
       busyAction,
+      loadingHistory,
+      historyRefreshFailed,
+      loadOlderHistory,
       pairHost,
       connectHost,
       disconnectHost,
@@ -829,6 +891,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       getGitDiff,
       getBranches,
       getFileChangeDiffs,
+      getMessageAttachment,
     ],
   );
 

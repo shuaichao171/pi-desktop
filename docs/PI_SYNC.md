@@ -20,7 +20,7 @@ node scripts/sync-pi.mjs --check-latest
 ```bash
 node scripts/sync-pi.mjs --update-latest
 # 或指定目标已发布版本，例如：node scripts/sync-pi.mjs --update 0.87.1
-pnpm install --lockfile-only
+npm run pi:lockfile
 node scripts/sync-pi.mjs --verify
 pnpm install --frozen-lockfile
 pnpm typecheck
@@ -28,7 +28,11 @@ pnpm test
 pnpm build
 ```
 
-`--update-latest` / `--update VERSION` 会统一修改三个 `package.json` 和 `pnpm-workspace.yaml`，但不会生成锁文件。因此，必须在更新后运行 `pnpm install --lockfile-only`，再运行 `--verify`。指定版本必须是 npm 已发布的精确稳定版本。确认 `pnpm-lock.yaml` 中 Pi 相关包的解析版本，以及必要时的 esbuild 版本变化；不要只改其中一个清单文件。安装和构建时不需要本地 `reference/pi`。
+`--update-latest` / `--update VERSION` 会统一修改三个 `package.json` 和 `pnpm-workspace.yaml`。指定版本必须是 npm 已发布的精确稳定版本。
+
+`npm run pi:lockfile` 使用 pnpm 12.6.0 生成锁文件，避开 pnpm 11.11.0 在解析 `electron-builder` 的 peer 依赖时可能出现的死锁。随后运行 `--verify` 检查 Pi 版本和打包所需的 esbuild，再用项目固定的 pnpm 11.11.0 执行冻结安装。自动同步也会在提交升级分支前执行这两项检查。
+
+审查升级时，核对 `pnpm-lock.yaml` 中 Pi 相关包的解析版本以及 esbuild 的版本变化。安装和构建时不需要本地 `reference/pi`。
 
 ## 自动发现与人工合并
 

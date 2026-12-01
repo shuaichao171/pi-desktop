@@ -1,14 +1,20 @@
 // Activity bar regression scenario (VS Code style icon rail left of the sidebar).
 // node tests/fixtures/model-settings/run.mjs --run --scenario=../activity-bar/scenarios.mjs
 // Verifies: rail renders leftmost with expected width; new-session opens a
-// conversation; view icons toggle automations/plugins and back; settings entry
-// opens the settings dialog; Ctrl+B hides the sidebar but keeps the rail.
+// conversation; Home returns to the preserved conversation; view icons select
+// pages idempotently; each page owns its sidebar state; rail and Ctrl+B only
+// toggle the current pane; narrow plugin/automation panes behave as drawers.
 export default async function activityBarScenarios(review) {
   const check = async (value, message) => { if (value !== true) throw new Error(`Scenario check failed: ${message} (got ${JSON.stringify(value)})`); };
 
   await review.waitFor('window.__modelReview?.ready === true && Boolean(document.querySelector(".pd-activity-bar, .pd-app-shell.is-pai"))');
   await review.viewport(1440, 900);
   await review.reducedMotion(true);
+  await review.evaluate(`(() => {
+    const task = { id: 'daily-review', name: '每日项目审查', prompt: '检查项目变更。', cwd: window.__modelReview.snapshot.cwd, model: null, thinkingLevel: null, schedule: { kind: 'interval', minutes: 60 }, timeZone: 'Asia/Shanghai', enabled: true, createdAt: '2026-11-28T00:00:00Z', updatedAt: '2026-11-30T00:00:00Z', nextRunAt: '2026-12-02T01:00:00Z', lastRunAt: null, scheduledRunCount: 0, dispatchRetryLimit: 2 };
+    const snapshot = { revision: 1, automations: [task, { ...task, id: 'weekly-summary', name: '每周摘要' }], runs: [] };
+    window.piDesktop.getAutomationSnapshot = async () => structuredClone(snapshot);
+  })()`);
 
   const rail = 'document.querySelector(".pd-activity-bar")';
   const sidebar = 'document.querySelector(".pd-sidebar")';
@@ -25,8 +31,11 @@ export default async function activityBarScenarios(review) {
   await check(await review.evaluate('document.querySelectorAll(".pd-chat-header").length === 0'), 'The app uses one global top bar instead of per-panel title bars');
   await check(await review.evaluate('!document.querySelector(".pd-window-controls") || document.querySelector(".pd-window-controls").closest(".pd-top-bar") !== null'), 'Window controls live inside the global top bar when available');
 
-  // The sessions toggle sits at the top of the rail.
-  await check(await review.evaluate(`(() => { const sessions = ${rail}.querySelector(".pd-activity-sessions"); const first = ${rail}.querySelector(".pd-activity-bar-top button"); return sessions === first; })()`), 'Sessions toggle is the topmost rail button');
+  // Home is the stable destination; the separate panel button only controls layout.
+  await check(await review.evaluate(`(() => { const home = ${rail}.querySelector(".pd-activity-home"); const first = ${rail}.querySelector(".pd-activity-bar-top button"); return home === first; })()`), 'Home is the topmost rail button');
+  const activeView = view => `${rail}.querySelectorAll('[aria-current="page"]').length === 1 && ${rail}.querySelectorAll('.is-active').length === 1 && ${rail}.querySelector('.pd-activity-${view}').getAttribute('aria-current') === 'page'`;
+  await review.assert(activeView('home'), 'Only Home is active while the conversation is visible');
+  await review.assert(`${rail}.querySelector('.pd-activity-sessions').getAttribute('aria-expanded') === 'true' && !${rail}.querySelector('.pd-activity-sessions').hasAttribute('aria-current')`, 'The sidebar control exposes expansion rather than a second current page');
 
   // The rail exists and sits left of the sidebar.
   await review.waitFor(`Boolean(${rail})`);
@@ -46,16 +55,78 @@ export default async function activityBarScenarios(review) {
   await check(await review.evaluate(`!${sidebar}.querySelector(".pd-nav-row") && !${sidebar}.querySelector(".pd-settings-entry") && !${sidebar}.querySelector(".pd-sidebar-brand")`), 'Sidebar no longer carries nav rows, brand row, or its own settings entry');
   await review.screenshot('activity-bar-default');
 
-  // Switching views: automations, plugins, then back via the same icon.
-  // The review fixture bridge has no automation backend, so the automation page
-  // errors after mounting; the switch itself is observable via the chat view
-  // hiding and the rail icon state.
+  // Switching pages must retain both the loaded conversation and its unsent draft.
+  const composer = '.pd-composer-shell > textarea';
+  const draft = '回到主页后继续编辑这段草稿';
+  await review.fill(composer, draft);
+  await review.evaluate(`void (window.__activityComposer = document.querySelector(${JSON.stringify(composer)}))`);
+  await review.click('.pd-activity-home');
+  await review.assert(`document.querySelector(${JSON.stringify(composer)}).value === ${JSON.stringify(draft)}`, 'Clicking Home while already home leaves the draft unchanged');
+
+  // Independent desktop states: closing chat cannot hide a feature's navigation.
+  const plugins = 'document.querySelector(".pd-plugins-nav")';
+  const automations = 'document.querySelector(".pd-automation-sidebar")';
+  const toggle = `${rail}.querySelector('.pd-activity-sessions')`;
+  await review.click('.pd-activity-sessions');
+  await review.waitFor(`${sidebar}.classList.contains('is-collapsed')`);
+  await review.click('.pd-activity-plugins');
+  await review.waitFor(`Boolean(${plugins}) && !${plugins}.hidden`);
+  await review.assert(activeView('plugins'), 'Only Plugins is active while its navigation is open');
+  await review.assert(`${toggle}.getAttribute('aria-expanded') === 'true'`, 'Plugins starts with its own open sidebar despite a collapsed conversation sidebar');
+  await review.assert(`Boolean(${rail}.querySelector('.pd-activity-new-session'))`, 'New conversation remains available while plugin navigation replaces the conversation list');
+  await review.click('.pd-activity-plugins');
+  await review.assert('document.querySelector(".pd-chat-view-host").hidden', 'Clicking Plugins again keeps its page open');
+  await review.click('.pd-activity-sessions');
+  await review.waitFor(`${plugins}.hidden`);
+  await review.assert(`${activeView('plugins')} && ${toggle}.getAttribute('aria-expanded') === 'false'`, 'The rail only collapses plugin navigation and keeps Plugins selected');
+  await review.screenshot('activity-bar-plugins-collapsed');
+
   await review.click('.pd-activity-automations');
-  await review.waitFor('document.querySelector(".pd-chat-view-host")?.getAttribute("hidden") !== null');
-  await check(await review.evaluate('document.querySelector(".pd-activity-automations").classList.contains("is-active")'), 'Automations icon highlights while its page is open');
+  await review.waitFor(`Boolean(${automations}) && !${automations}.hidden && Boolean(document.querySelector('[data-automation-id="daily-review"]'))`);
+  await review.assert(`${activeView('automations')} && ${toggle}.getAttribute('aria-expanded') === 'true'`, 'Automations starts with its own open task list despite the other collapsed panes');
   await review.click('.pd-activity-automations');
-  await review.waitFor('document.querySelector(".pd-chat-view-host")?.getAttribute("hidden") === null');
-  await check(await review.evaluate(`!document.querySelector(".pd-activity-automations")?.classList.contains("is-active")`), 'Clicking the active icon again returns to the session list');
+  await review.assert(activeView('automations'), 'Clicking Automations again keeps its page selected');
+  await review.click('[data-automation-id="daily-review"]');
+  await review.click('.pd-automation-search-toggle');
+  await review.fill('.pd-automation-search input', '每日');
+  await review.key('b', { ctrl: true });
+  await review.waitFor(`${automations}.hidden`);
+  await review.assert(`${activeView('automations')} && ${toggle}.getAttribute('aria-expanded') === 'false' && document.querySelector('.pd-automation-card h2').textContent === '每日项目审查'`, 'Ctrl+B collapses the task list without leaving Automations or clearing its selected task');
+  await review.assert(`(() => { const content=document.querySelector('.pd-automation-scroll').getBoundingClientRect(), bar=${rail}.getBoundingClientRect(); return Math.abs(content.left-bar.right)<2 && content.width>innerWidth-60; })()`, 'The automation detail expands into the space released by its sidebar');
+  await review.screenshot('activity-bar-automations-collapsed');
+  await review.click('.pd-activity-home');
+  await review.waitFor('!document.querySelector(".pd-chat-view-host").hidden');
+  await review.assert(`${sidebar}.classList.contains('is-collapsed') && ${activeView('home')}`, 'Returning Home restores only the conversation sidebar preference');
+  await review.assert(`document.querySelector(${JSON.stringify(composer)}) === window.__activityComposer && window.__activityComposer.value === ${JSON.stringify(draft)}`, 'Returning Home preserves the mounted composer and unsent draft');
+  await review.click('.pd-activity-sessions');
+  await review.waitFor(`${sidebar}.classList.contains('is-open')`);
+
+  await review.click('.pd-activity-plugins');
+  await review.waitFor(`${plugins}.hidden`);
+  await review.assert(activeView('plugins'), 'Returning to Plugins restores its collapsed navigation rather than the open chat preference');
+  await review.key('b', { ctrl: true });
+  await review.waitFor(`!${plugins}.hidden`);
+  await review.assert(activeView('plugins'), 'Ctrl+B reopens plugin navigation without navigating away');
+  await review.click('.pd-activity-automations');
+  await review.waitFor(`${automations}.hidden`);
+  await review.assert(activeView('automations'), 'Reopening Plugins does not reopen the remembered collapsed task list');
+  await review.click('.pd-activity-sessions');
+  await review.waitFor(`!${automations}.hidden`);
+  await review.assert(`document.querySelector('.pd-automation-search input').value === '每日' && document.querySelector('.pd-automation-card h2').textContent === '每日项目审查'`, 'Reopening the task list preserves both the filter query and task selection');
+  await review.fill('.pd-automation-search input', '');
+  await review.screenshot('activity-bar-automations-open');
+  await review.click('.pd-activity-home');
+  await review.waitFor('!document.querySelector(".pd-chat-view-host").hidden');
+  await review.assert(`${sidebar}.classList.contains('is-open') && window.__activityComposer.value === ${JSON.stringify(draft)}`, 'Home keeps the explicitly reopened conversation sidebar and its draft');
+
+  await review.click('.pd-activity-remote');
+  await review.assert(`${activeView('remote')} && !${toggle}`, 'Remote has no sidebar and does not offer a misleading panel toggle');
+  await review.key('b', { ctrl: true });
+  await review.assert(activeView('remote'), 'Ctrl+B on Remote does not navigate to another page');
+  await review.click('.pd-activity-remote');
+  await review.assert(activeView('remote'), 'Clicking Remote again keeps its page selected');
+  await review.click('.pd-activity-home');
+  await review.assert(`${sidebar}.classList.contains('is-open')`, 'Visiting Remote leaves the conversation sidebar preference unchanged');
 
   // Settings entry opens the settings dialog.
   await review.click('.pd-settings-entry');
@@ -73,27 +144,79 @@ export default async function activityBarScenarios(review) {
   await review.waitFor(`!${sidebar}.classList.contains("is-collapsed")`);
   await check(await review.evaluate(`document.querySelector(".pd-sidebar").getBoundingClientRect().width > 100`), 'Ctrl+B restores the sidebar pane');
 
-  // The sessions toggle in the rail opens/closes the sidebar pane too.
-  await review.click('.pd-activity-sessions');
-  await review.waitFor(`${sidebar}.classList.contains("is-collapsed")`);
-  await check(await review.evaluate(`(() => { const r = document.querySelector(".pd-activity-bar").getBoundingClientRect(); const s = ${sidebar}.getBoundingClientRect(); return r.width > 0 && s.width === 0; })()`), 'Sessions toggle collapses the sidebar but keeps the rail');
-  // Opening a main view while the sidebar is collapsed keeps the sidebar collapsed.
-  await review.click('.pd-activity-automations');
-  await review.waitFor('document.querySelector(".pd-activity-automations").classList.contains("is-active")');
-  await check(await review.evaluate(`${sidebar}.classList.contains("is-collapsed")`), 'Opening automations keeps a collapsed sidebar collapsed');
-  await review.click('.pd-activity-automations');
-  await review.waitFor('!document.querySelector(".pd-activity-automations").classList.contains("is-active")');
-  await review.click('.pd-activity-sessions');
-  await review.waitFor(`!${sidebar}.classList.contains("is-collapsed")`);
-  await check(await review.evaluate(`document.querySelector(".pd-sidebar").getBoundingClientRect().width > 100`), 'Sessions toggle restores the sidebar pane');
+  // Keep different desktop preferences before exercising temporary drawers.
+  for (const [view, pane] of [['plugins', plugins], ['automations', automations]]) {
+    await review.click(`.pd-activity-${view}`);
+    await review.waitFor(`!${pane}.hidden`);
+    await review.click('.pd-activity-sessions');
+    await review.waitFor(`${pane}.hidden`);
+  }
+  await review.click('.pd-activity-home');
+  await review.assert(`${sidebar}.classList.contains('is-open')`, 'The desktop baseline keeps chat open and both feature sidebars collapsed');
 
   await review.viewport(540, 820);
   if (!await review.evaluate(`${sidebar}.classList.contains("is-open")`)) await review.click('.pd-activity-sessions');
   await review.assert(`(() => { const bar=${topBar}.getBoundingClientRect(); const pane=${sidebar}.getBoundingClientRect(); const heading=document.querySelector('.pd-sidebar-organize-toolbar').getBoundingClientRect(); const button=document.querySelector('.pd-sidebar-organize-toolbar .pd-sidebar-new-session').getBoundingClientRect(); return Math.abs(pane.top-bar.bottom)<1 && Math.abs(heading.top-pane.top)<1 && Math.abs(heading.height-36)<1 && button.right <= pane.right - 8; })()`, 'The narrow sidebar begins directly below the top bar with its one-row heading, new conversation included');
   await review.screenshot('activity-bar-compact-narrow');
-  // Switching to automations on a narrow viewport keeps the sidebar drawer closed instead of covering the page.
   await review.key('Escape');
   await review.waitFor(`!${sidebar}.classList.contains("is-open")`);
-  await review.click('.pd-activity-automations');
-  await review.waitFor(`document.querySelector(".pd-activity-automations").classList.contains("is-active") && !${sidebar}.classList.contains("is-open")`);
+  const scrim = 'document.querySelector(".pd-sidebar-scrim")';
+  for (const [view, pane, selection] of [
+    ['plugins', plugins, '.pd-plugins-nav-skills'],
+    ['automations', automations, '[data-automation-id="weekly-summary"]'],
+  ]) {
+    await review.click(`.pd-activity-${view}`);
+    await review.waitFor(`${pane}.hidden`);
+    await review.assert(`${activeView(view)} && !${scrim}.classList.contains('is-open')`, `The narrow ${view} page starts without a drawer covering its content`);
+    await review.click('.pd-activity-sessions');
+    await review.waitFor(`!${pane}.hidden && ${scrim}.classList.contains('is-open')`);
+    await review.assert(`(() => { const panel=${pane}.getBoundingClientRect(), bar=${topBar}.getBoundingClientRect(); return Math.abs(panel.top-bar.bottom)<2 && panel.bottom<=innerHeight+1 && panel.height>600 && panel.right<innerWidth && document.documentElement.scrollWidth<=innerWidth; })()`, `The ${view} drawer fills the body height instead of becoming a stacked page section`);
+    await review.screenshot(`activity-bar-${view}-drawer`);
+    await review.assert(`(() => { const button=${toggle},box=button.getBoundingClientRect(),hit=document.elementFromPoint(box.left+box.width/2,box.top+box.height/2); return hit===button || button.contains(hit); })()`, `The open ${view} drawer and scrim leave the rail toggle reachable`);
+    await review.click('.pd-activity-sessions');
+    await review.waitFor(`${pane}.hidden && !${scrim}.classList.contains('is-open')`);
+    await review.assert(activeView(view), `A second rail click closes the ${view} drawer without leaving its page`);
+    await review.click('.pd-activity-sessions');
+    await review.waitFor(`!${pane}.hidden && ${scrim}.classList.contains('is-open')`);
+    if (view === 'automations') {
+      await review.viewport(800, 820);
+      await review.assert(`!${pane}.hidden && ${scrim}.classList.contains('is-open') && ${pane}.getBoundingClientRect().height>600 && document.documentElement.scrollWidth<=innerWidth`, 'The automation drawer also fills an 800px window without overflow');
+      await review.screenshot('activity-bar-automations-drawer-medium');
+      await review.viewport(540, 820);
+    }
+    const dismiss = await review.evaluate(`(() => { const panel=${pane}.getBoundingClientRect(); const x=(panel.right+innerWidth)/2,y=innerHeight/2; return {x,y,onScrim:document.elementFromPoint(x,y)===${scrim}}; })()`);
+    await check(dismiss.onScrim, `The ${view} drawer leaves a clickable outside scrim`);
+    await review.mouseDown(dismiss.x, dismiss.y);
+    await review.mouseUp();
+    await review.waitFor(`${pane}.hidden && !${scrim}.classList.contains('is-open')`);
+    await review.assert(activeView(view), `Dismissing the ${view} drawer does not change pages`);
+    await review.key('b', { ctrl: true });
+    await review.waitFor(`!${pane}.hidden`);
+    await review.key('Escape');
+    await review.waitFor(`${pane}.hidden && !${scrim}.classList.contains('is-open')`);
+    await review.assert(activeView(view), `Escape closes only the ${view} drawer`);
+    await review.click('.pd-activity-sessions');
+    await review.waitFor(`!${pane}.hidden`);
+    await review.click(selection);
+    await review.waitFor(`${pane}.hidden && !${scrim}.classList.contains('is-open')`);
+    await review.assert(activeView(view), `Choosing ${view} navigation closes its drawer and retains the page`);
+    if (view === 'automations') await review.assert(`document.querySelector('.pd-automation-card h2').textContent === '每周摘要'`, 'A task selected in the drawer is immediately visible in the automation detail');
+  }
+  await review.click('.pd-activity-home');
+  await review.waitFor('!document.querySelector(".pd-chat-view-host").hidden');
+  await review.assert(`${sidebar}.classList.contains('is-open') === false && !document.querySelector('.pd-sidebar-scrim').classList.contains('is-open')`, 'Returning Home in a narrow window exposes the conversation without an open drawer');
+  await review.assert(`${activeView('home')} && window.__activityComposer.value === ${JSON.stringify(draft)}`, 'Narrow Home navigation retains the draft and sole active page');
+  await review.screenshot('activity-bar-home-narrow');
+  await review.viewport(800, 820);
+  await review.assert(`!${sidebar}.classList.contains('is-open') && !${scrim}.classList.contains('is-open')`, 'Resizing within the narrow breakpoint keeps the dismissed chat drawer closed');
+  await review.viewport(1440, 900);
+  await review.waitFor(`${sidebar}.classList.contains('is-open')`);
+  await review.assert(`${activeView('home')} && window.__activityComposer.value === ${JSON.stringify(draft)}`, 'Returning to desktop restores the open chat preference and keeps its draft');
+  for (const [view, pane] of [['plugins', plugins], ['automations', automations]]) {
+    await review.click(`.pd-activity-${view}`);
+    await review.waitFor(`${pane}.hidden`);
+    await review.assert(`${activeView(view)} && ${toggle}.getAttribute('aria-expanded') === 'false'`, `Narrow drawer interactions do not overwrite the desktop ${view} collapsed preference`);
+  }
+  await review.click('.pd-activity-home');
+  await review.assert(`${sidebar}.classList.contains('is-open')`, 'The final desktop state restores chat open with both feature sidebars independently collapsed');
 }

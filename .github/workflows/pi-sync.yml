@@ -22,6 +22,7 @@ concurrency:
 jobs:
   propose:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,7 +50,13 @@ jobs:
           fi
       - name: Regenerate pnpm lockfile
         if: steps.pi.outputs.changed == 'true'
-        run: pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org/ --reporter=append-only
+        timeout-minutes: 10
+        run: npm run pi:lockfile
+      - name: Verify Pi SDK pins and frozen install
+        if: steps.pi.outputs.changed == 'true'
+        run: |
+          node scripts/sync-pi.mjs --verify
+          pnpm install --frozen-lockfile --ignore-scripts
       - name: Commit update to the automation branch
         id: branch
         if: steps.pi.outputs.changed == 'true'

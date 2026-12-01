@@ -19,6 +19,8 @@ import {
   scopesForRemoteRole,
   type RemoteAccessRole,
   type RemoteAccessScope,
+  type RemoteAttachmentMode,
+  type RemoteHistoryMode,
   type RemoteClientSession,
   type RemotePairingGrant,
 } from '@pidesktop/shared/remoteAccess';
@@ -71,6 +73,8 @@ interface PendingWsTicket {
   readonly ticketHash: string;
   readonly sessionId: string;
   readonly expiresAtMs: number;
+  readonly attachmentMode?: RemoteAttachmentMode;
+  readonly historyMode?: RemoteHistoryMode;
 }
 
 export interface AuthenticatedRemoteSession {
@@ -80,6 +84,11 @@ export interface AuthenticatedRemoteSession {
   readonly scopes: ReadonlySet<RemoteAccessScope>;
   readonly scopeList: readonly RemoteAccessScope[];
   readonly expiresAt: string;
+}
+
+export interface AuthenticatedRemoteSocketSession extends AuthenticatedRemoteSession {
+  readonly attachmentMode?: RemoteAttachmentMode;
+  readonly historyMode?: RemoteHistoryMode;
 }
 
 function sha256Hex(value: string): string {
@@ -306,7 +315,7 @@ export class RemoteAuthStore {
     return null;
   }
 
-  mintWebSocketTicket(sessionId: string): { readonly ticket: string; readonly expiresAt: string } | null {
+  mintWebSocketTicket(sessionId: string, options?: { readonly attachmentMode?: RemoteAttachmentMode; readonly historyMode?: RemoteHistoryMode }): { readonly ticket: string; readonly expiresAt: string } | null {
     this.pruneExpired();
     const exists = this.state.sessions.some((s) => s.sessionId === sessionId);
     if (!exists) return null;
@@ -334,11 +343,14 @@ export class RemoteAuthStore {
     const ticket = randomBytes(24).toString('base64url');
     const ticketHash = sha256Hex(ticket);
     const expiresAtMs = now + WS_TICKET_TTL_MS;
-    this.tickets.set(ticketHash, { ticketHash, sessionId, expiresAtMs });
+    this.tickets.set(ticketHash, { ticketHash, sessionId, expiresAtMs,
+      ...(options?.attachmentMode === 'on-demand-v1' ? { attachmentMode: options.attachmentMode } : {}),
+      ...(options?.historyMode === 'recent-v1' ? { historyMode: options.historyMode } : {}),
+    });
     return { ticket, expiresAt: new Date(expiresAtMs).toISOString() };
   }
 
-  consumeWebSocketTicket(ticket: string): AuthenticatedRemoteSession | null {
+  consumeWebSocketTicket(ticket: string): AuthenticatedRemoteSocketSession | null {
     const trimmed = ticket.trim();
     if (!trimmed || trimmed.length > 256) return null;
     const now = Date.now();
@@ -354,7 +366,10 @@ export class RemoteAuthStore {
     const session = this.state.sessions.find((s) => s.sessionId === entry.sessionId);
     if (!session || Date.parse(session.expiresAt) <= now) return null;
     this.slideExpiry(session, now);
-    return this.toAuthenticated(session);
+    return { ...this.toAuthenticated(session),
+      ...(entry.attachmentMode ? { attachmentMode: entry.attachmentMode } : {}),
+      ...(entry.historyMode ? { historyMode: entry.historyMode } : {}),
+    };
   }
 
   /**

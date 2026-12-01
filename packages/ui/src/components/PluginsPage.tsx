@@ -7,7 +7,7 @@ import { useT } from '../i18n';
 import { managementCopy } from '../managementCopy';
 import { pluginResourceGroups } from '../managementState';
 import { createPluginCatalogCache } from '../pluginCatalogCache';
-import { PLUGIN_RECOMMENDATIONS, installedNpmPackage, installedRecommendation, pluginSourceUrl } from '../pluginRecommendations';
+import { PLUGIN_RECOMMENDATIONS, installedNpmPackage, installedRecommendation, npmPackageName, pluginSourceUrl } from '../pluginRecommendations';
 import { technicalInputAttributes } from '../technicalInputAttributes';
 import { ConversationMarkdown } from './ConversationMarkdown';
 import { HoverTooltip } from './HoverTooltip';
@@ -29,6 +29,13 @@ const SEARCH_LABEL: Record<PluginTab, string> = { installed: 'plugins.searchInst
 type InstallDraft = { source: string; scope: UiPluginScope };
 type ConfirmAction = { action: 'remove' | 'update'; item: UiPluginPackage };
 type PreviewState = { resource: UiPluginResource; loading: boolean; data: UiPluginResourcePreview | null; error: string | null };
+
+function PluginAvatar({ source, small = false, large = false }: { source: string; small?: boolean; large?: boolean }) {
+	const name = npmPackageName(source) || source;
+	const recommendation = PLUGIN_RECOMMENDATIONS.find((item) => npmPackageName(item.source) === name);
+	const tone = [...name].reduce((hash, char) => (hash * 31 + char.charCodeAt(0)) >>> 0, 0) % 6;
+	return <span aria-hidden="true" data-tone={tone} className={`pd-plugin-avatar${small ? ' is-small' : ''}${large ? ' is-large' : ''}`}><Icon name={recommendation?.icon || 'plugins'} width={small ? 16 : large ? 28 : 22} height={small ? 16 : large ? 28 : 22} /></span>;
+}
 
 function PluginDialog({ title, onClose, busy = false, active = true, children, className = '' }: { title: string; onClose(): void; busy?: boolean; active?: boolean; children: ReactNode; className?: string }) {
 	const { t } = useT();
@@ -123,7 +130,7 @@ function ResourceGroups({ resources, expanded, renderResource }: { resources: Ui
 	})}</div>;
 }
 
-export function PluginsPage({ active = true }: { active?: boolean }) {
+export function PluginsPage({ active = true, navigationOpen = true, narrow = false, onNavigate }: { active?: boolean; navigationOpen?: boolean; narrow?: boolean; onNavigate?(): void }) {
 	const { t, locale } = useT();
 	const copy = managementCopy(locale);
 	const bridge = useChatStore((state) => state.bridge);
@@ -138,7 +145,9 @@ export function PluginsPage({ active = true }: { active?: boolean }) {
 	const [refreshing, setRefreshing] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [feedback, setFeedback] = useState<string | null>(null);
-	const [tab, setTab] = useState<PluginTab>('installed');
+	const [tab, setTab] = useState<PluginTab>('recommended');
+	const [bannerDismissed, setBannerDismissed] = useState(false);
+	const [filtersOpen, setFiltersOpen] = useState(false);
 	const [query, setQuery] = useState('');
 	const [scope, setScope] = useState<'all' | UiPluginScope>('all');
 	const [kind, setKind] = useState<'all' | UiPluginResourceKind>('all');
@@ -312,9 +321,11 @@ export function PluginsPage({ active = true }: { active?: boolean }) {
 		// Preserve search terms when moving between Recommended and Discover so users can widen a search seamlessly.
 		const keepQuery = (tab === 'recommended' && next === 'discover') || (tab === 'discover' && next === 'recommended');
 		setTab(next);
+		setDetailKey(null);
 		if (!keepQuery) setQuery('');
 	}
-	function showDetail(item: UiPluginPackage) { listScroll.current = scrollRef.current?.scrollTop ?? 0; setDetailQuery(''); setDetailPathCopied(false); setDetailKey(packageKey(item)); scrollRef.current?.scrollTo({ top: 0 }); }
+	function showDetail(item: UiPluginPackage) { if (!detailKey) listScroll.current = scrollRef.current?.scrollTop ?? 0; setDetailQuery(''); setDetailPathCopied(false); setDetailKey(packageKey(item)); scrollRef.current?.scrollTo({ top: 0 }); onNavigate?.(); }
+	function navigateLibrary(skills = false) { switchTab('installed'); clearFilters(); setKind(skills ? 'skills' : 'all'); setFiltersOpen(skills); onNavigate?.(); scrollRef.current?.scrollTo({ top: 0 }); }
 	function backToList() { setDetailKey(null); requestAnimationFrame(() => { if (scrollRef.current) scrollRef.current.scrollTop = listScroll.current; }); }
 	function toggleResource(resource: UiPluginResource) { void mutate({ cwd, action: 'set-enabled', path: resource.path, kind: resource.kind, scope: resource.scope, enabled: !resource.enabled }, `toggle:${resourceKey(resource)}`); }
 
@@ -340,29 +351,34 @@ export function PluginsPage({ active = true }: { active?: boolean }) {
 	function clearFilters() { setQuery(''); setScope('all'); setKind('all'); setEnabledFilter('all'); }
 	const renderResource = (resource: UiPluginResource) => <ResourceRow key={resourceKey(resource)} resource={resource} canChange={canInstall && (resource.scope === 'user' || Boolean(catalog?.projectTrusted))} busy={busy} pending={pendingKey === `toggle:${resourceKey(resource)}`} onToggle={() => toggleResource(resource)} onPreview={() => void showPreview(resource)} onReveal={canReveal ? () => void revealPluginPath(resource.path) : undefined} />;
 	const recommendations = PLUGIN_RECOMMENDATIONS.filter((item) => matches(`${item.name} ${item.author} ${item.category[locale]} ${item.description[locale]} ${item.source}`));
-	const installedRecommendations = PLUGIN_RECOMMENDATIONS.filter((item) => installedRecommendation(catalog?.packages, item)).length;
-	const renderRecommended = () => <><p className="pd-plugin-discovery-note"><Icon name="spark" width="14" height="14" />{t('plugins.recommendedHint')}</p>
-		<section className="pd-plugin-list-section"><div className="pd-plugin-section-heading"><h2>{t('plugins.recommendedHeading')}</h2><span>{t('plugins.recommendedCount', { count: PLUGIN_RECOMMENDATIONS.length, installed: installedRecommendations })}</span></div>
-			{recommendations.length ? <div className="pd-plugin-grid">{recommendations.map((item) => {
+	const installedPackages = catalog?.packages.filter((item) => item.installed) ?? [];
+	const renderRecommended = () => <>
+		{!bannerDismissed && !normalizedQuery && <section className="pd-plugin-banner"><span className="pd-plugin-banner-icon"><Icon name="plugins" width="25" height="25" /></span><div><h2>{t('plugins.bannerTitle')}</h2><p>{t('plugins.bannerDescription')}</p></div><button type="button" className="pd-btn pd-plugin-button" onClick={() => switchTab('discover')}>{t('plugins.browse')}<Icon name="arrowRight" width="14" height="14" /></button><button type="button" className="pd-icon-button" aria-label={t('plugins.dismissBanner')} onClick={() => setBannerDismissed(true)}><Icon name="close" width="16" height="16" /></button></section>}
+		{recommendations.length ? [recommendations.slice(0, 6), recommendations.slice(6)].filter((items) => items.length).map((items, index) => <section className="pd-plugin-list-section" key={index}><div className="pd-plugin-section-heading"><h2>{t(index ? 'plugins.moreRecommended' : 'plugins.recommendedHeading')}</h2><Icon name="chevronRight" width="15" height="15" /></div><div className="pd-plugin-grid">{items.map((item) => {
 				const installed = installedRecommendation(catalog?.packages, item);
 				const sourceUrl = pluginSourceUrl(item.source);
 				return <article className="pd-plugin-card pd-plugin-discovery-card pd-plugin-recommended-card" key={item.source}>
-					<div className="pd-plugin-card-main"><span className="pd-plugin-avatar"><Icon name={item.icon} width="22" height="22" /></span><div className="pd-plugin-card-copy"><h2 className="pd-plugin-card-title">{item.name}</h2><p className="pd-plugin-card-description">{item.description[locale]}</p></div></div>
-					<div className="pd-plugin-card-meta"><span className="pd-plugin-tag">{item.category[locale]}</span><span title={item.author}>{item.author}</span>{installed && <span className="pd-plugin-status is-enabled"><Icon name="check" width="12" height="12" />{t('plugins.installed')}</span>}</div>
+					<div className="pd-plugin-card-main"><PluginAvatar source={item.source} /><div className="pd-plugin-card-copy"><h2 className="pd-plugin-card-title">{item.name}</h2><p className="pd-plugin-card-description">{item.description[locale]}</p></div></div>
+					<div className="pd-plugin-card-meta"><span>{item.category[locale]}</span>{installed && <span className="pd-plugin-status is-enabled"><Icon name="check" width="12" height="12" />{t('plugins.installed')}</span>}</div>
 					<div className="pd-plugin-discovery-actions">
-						{installed ? <button type="button" className="pd-btn pd-plugin-button is-ghost" onClick={() => { setTab('installed'); setQuery(''); showDetail(installed); }}>{t('plugins.viewInstalled')}<Icon name="arrowRight" width="13" height="13" /></button>
-							: <button type="button" className="pd-btn pd-plugin-button" disabled={!canInstall || busy} onClick={() => showInstall(item.source)}>{t('plugins.install')}<Icon name="plus" width="13" height="13" /></button>}
+						<HoverTooltip title={t(installed ? 'plugins.viewInstalled' : 'plugins.install')} align="end"><button type="button" className="pd-icon-button pd-plugin-row-action" aria-label={`${t(installed ? 'plugins.viewInstalled' : 'plugins.install')} · ${item.name}`} disabled={!installed && (!canInstall || busy)} onClick={() => installed ? showDetail(installed) : showInstall(item.source)}><Icon name={installed ? 'more' : 'plus'} width="20" height="20" /></button></HoverTooltip>
 						{sourceUrl && <a className="pd-icon-button pd-plugin-external-link" href={sourceUrl} target="_blank" rel="noreferrer" aria-label={`${item.name} · ${t('plugins.openSource')}`} title={t('plugins.openSource')}><Icon name="globe" width="14" height="14" /></a>}
 					</div>
 				</article>;
-			})}</div> : <div className="pd-plugin-empty"><Icon name="search" width="25" height="25" /><h2>{t('plugins.noMatches')}</h2><p>{t('plugins.recommendedEmptyHint')}</p>{query.trim() && <button type="button" className="pd-btn pd-plugin-button" onClick={() => setTab('discover')}>{t('plugins.searchInDiscover', { query: query.trim() })}<Icon name="arrowRight" width="14" height="14" /></button>}</div>}
-		</section></>;
+			})}</div></section>) : <div className="pd-plugin-empty"><Icon name="search" width="25" height="25" /><h2>{t('plugins.noMatches')}</h2><p>{t('plugins.recommendedEmptyHint')}</p>{query.trim() && <button type="button" className="pd-btn pd-plugin-button" onClick={() => setTab('discover')}>{t('plugins.searchInDiscover', { query: query.trim() })}<Icon name="arrowRight" width="14" height="14" /></button>}</div>}
+		</>;
 
 	return <main className="pd-main pd-plugins-page">
+		<aside id="pd-plugins-navigation" className={`pd-plugins-nav${navigationOpen ? ' is-open' : ''}${narrow ? ' is-narrow' : ''}`} hidden={!navigationOpen} inert={!navigationOpen} aria-label={t('plugins.customize')}>
+			<h2>{t('plugins.customize')}</h2>
+			<nav aria-label={t('plugins.views')}><button type="button" className={`pd-plugins-nav-catalog${!detail && (tab !== 'installed' || kind !== 'skills') ? ' is-active' : ''}`} onClick={() => { switchTab('recommended'); onNavigate?.(); }}><Icon name="plugins" width="18" height="18" /><span>{t('plugins.title')}</span></button><button type="button" className={`pd-plugins-nav-skills${!detail && tab === 'installed' && kind === 'skills' ? ' is-active' : ''}`} onClick={() => navigateLibrary(true)}><Icon name="box" width="18" height="18" /><span>{t('plugins.kind.skills')}</span></button></nav>
+			<button type="button" className="pd-plugins-nav-installed" onClick={() => navigateLibrary()}><span>{t('plugins.installed')}</span><span>{installedPackages.length}</span></button>
+			<div className="pd-plugins-nav-packages">{installedPackages.map((item) => <button type="button" key={packageKey(item)} className={`pd-plugins-nav-package${detailKey === packageKey(item) ? ' is-active' : ''}`} aria-current={detailKey === packageKey(item) ? 'page' : undefined} title={`${item.name} · ${t(`plugins.scope.${item.scope}`)}`} onClick={() => showDetail(item)}><PluginAvatar source={item.source} small /><span>{item.name}</span>{item.scope === 'project' && <Icon name="folder" width="12" height="12" />}</button>)}{!installedPackages.length && <p className="pd-plugins-nav-empty">{t(loading ? 'plugins.loading' : 'plugins.navEmpty')}</p>}</div>
+		</aside>
 		<div className="pd-plugins-scroll" ref={scrollRef}><div className="pd-plugins-content">
 			{detail ? <>
 				<button type="button" className="pd-btn pd-plugin-button is-ghost pd-plugin-back" onClick={backToList}><Icon name="arrowLeft" width="15" height="15" />{t('plugins.back')}</button>
-				<div className="pd-plugin-detail-heading"><span className="pd-plugin-avatar is-large"><Icon name="plugins" width="28" height="28" /></span><div className="pd-plugin-detail-copy"><div className="pd-plugin-detail-title"><h1>{detail.name}</h1><span className="pd-plugin-tag">{t(`plugins.scope.${detail.scope}`)}</span></div><p>{detail.description || t('plugins.noDescription')}</p>
+				<div className="pd-plugin-detail-heading"><PluginAvatar source={detail.source} large /><div className="pd-plugin-detail-copy"><div className="pd-plugin-detail-title"><h1>{detail.name}</h1><span className="pd-plugin-tag">{t(`plugins.scope.${detail.scope}`)}</span></div><p>{detail.description || t('plugins.noDescription')}</p>
 					<div className="pd-plugin-detail-meta"><span className={`pd-plugin-status${detail.installed ? ' is-enabled' : ' is-warning'}`}>{t(detail.installed ? 'plugins.installed' : 'plugins.missing')}</span>{detail.version && <span className="pd-plugin-detail-version">{detail.version}</span>}</div></div>
 				<div className="pd-plugin-detail-actions">
 					{detailSourceUrl && <a className="pd-btn pd-plugin-button is-ghost" href={detailSourceUrl} target="_blank" rel="noreferrer"><Icon name="globe" width="14" height="14" />{t('plugins.openSource')}</a>}
@@ -372,11 +388,13 @@ export function PluginsPage({ active = true }: { active?: boolean }) {
 				</div></div>
 				{detail.source.startsWith('npm:') && <PluginUpdateControls key={`${cwd}:${detail.scope}:${detail.source}`} item={detail} cwd={cwd} canInstall={canChange && detailWritable && !busy} install={(previewId) => mutate({ cwd, action: 'update-target', scope: detail.scope, previewId }, 'update-target')} />}
 				{detail.installed && !detailUpdatable && <div className="pd-plugin-local-bar"><p className="pd-plugin-note">{t('plugins.localUpdateHint')}</p><button type="button" className={`pd-btn is-sm pd-plugin-button${pendingKey === 'reload' ? ' is-pending' : ''}`} aria-busy={pendingKey === 'reload' || undefined} onClick={() => void mutate({ cwd, action: 'reload' }, 'reload')} disabled={!canChange || busy}><Icon name={pendingKey === 'reload' ? 'loader' : 'refresh'} width="13" height="13" />{t('plugins.reload')}</button></div>}
-			</> : <div className="pd-plugins-intro"><div><span className="pd-plugins-eyebrow">{t('plugins.eyebrow')}</span><h1>{t('plugins.title')}</h1><p>{t('plugins.description')}</p></div><div className="pd-plugins-intro-actions">
+			</> : <div className="pd-plugins-intro"><div><h1>{t(tab === 'installed' && kind === 'skills' ? 'plugins.kind.skills' : 'plugins.title')}</h1><p>{t('plugins.description')}</p></div><div className="pd-plugins-intro-actions">
+				<label className="pd-plugins-search"><Icon name="search" width="16" height="16" /><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label={t(SEARCH_LABEL[tab])} placeholder={t(SEARCH_LABEL[tab])} /></label>
 				<HoverTooltip title={t(refreshing ? 'plugins.refreshing' : 'plugins.refresh')} align="end">
 					<button type="button" className={`pd-btn pd-plugin-button is-ghost${refreshing ? ' is-refreshing' : ''}`} onClick={refreshCatalog} disabled={!ready || loading || refreshing || busy} aria-label={t(refreshing ? 'plugins.refreshing' : 'plugins.refresh')} aria-busy={refreshing || undefined}><Icon name="refresh" width="16" height="16" /></button>
 				</HoverTooltip>
-				<button type="button" className="pd-btn pd-plugin-button is-primary" onClick={() => showInstall()} disabled={!canInstall || busy}><Icon name="plus" width="16" height="16" />{t('plugins.add')}</button>
+				<HoverTooltip title={t('plugins.manage')} align="end"><button type="button" className="pd-icon-button pd-plugin-manage" aria-label={t('plugins.manage')} aria-expanded={tab === 'installed' && filtersOpen} onClick={() => { if (tab !== 'installed') { switchTab('installed'); setFiltersOpen(true); } else setFiltersOpen((value) => !value); }}><Icon name="settings" width="17" height="17" /></button></HoverTooltip>
+				<button type="button" className="pd-btn pd-plugin-button is-primary pd-plugin-add" aria-label={t('plugins.add')} onClick={() => showInstall()} disabled={!canInstall || busy}>{t('plugins.addShort')}<Icon name="plus" width="15" height="15" /></button>
 			</div></div>}
 			{error && <div className="pd-plugin-alert is-error" role="alert">{error}<button type="button" onClick={refreshCatalog} disabled={loading || busy}>{t('plugins.retry')}</button></div>}
 			{feedback && <p className="pd-plugin-feedback" role="status"><Icon name="check" width="14" height="14" />{feedback}</p>}
@@ -385,16 +403,16 @@ export function PluginsPage({ active = true }: { active?: boolean }) {
 			{catalog && !catalog.projectTrusted && <p className="pd-plugin-note"><Icon name="folder" width="14" height="14" />{t('plugins.trustHint')}</p>}
 			{catalog?.warnings.length ? <details className="pd-plugin-warnings"><summary>{t('plugins.warnings', { count: catalog.warnings.length })}</summary>{catalog.warnings.map((warning, index) => <p key={index}>{warning}</p>)}</details> : null}
 			{detail && catalog ? <><section className="pd-plugin-detail-section"><h2>{t('plugins.includes')}</h2><p className="pd-plugin-note">{t('plugins.resourceHint')}</p>{resourcesFor(catalog, detail).length ? <><label className="pd-plugins-search pd-plugin-detail-search"><Icon name="search" width="15" height="15" /><input type="search" value={detailQuery} onChange={(event) => setDetailQuery(event.target.value)} aria-label={t('plugins.searchInstalled')} placeholder={t('plugins.searchInstalled')} /></label><ResourceGroups key={detailKey} resources={detailResources} expanded={Boolean(detailQuery.trim())} renderResource={renderResource} />{!detailResources.length && <p className="pd-plugin-note">{t('plugins.noMatches')}</p>}</> : <div className="pd-plugin-empty is-compact">{t('plugins.noResources')}</div>}{resourcesFor(catalog, detail).some((resource) => resource.kind === 'themes') && <p className="pd-plugin-note">{t('plugins.themeHint')}</p>}</section><section className="pd-plugin-detail-section"><h2>{t('plugins.information')}</h2><dl className="pd-plugin-info"><div><dt>{t('plugins.source')}</dt><dd>{detailSourceUrl ? <a className="pd-plugin-info-link" href={detailSourceUrl} target="_blank" rel="noreferrer">{detail.source}</a> : detail.source}</dd></div><div><dt>{t('plugins.scopeLabel')}</dt><dd>{t(`plugins.scope.${detail.scope}`)}</dd></div>{detail.path && <div><dt>{t('plugins.path')}</dt><dd className="pd-plugin-info-path"><code>{detail.path}</code><span className="pd-plugin-path-actions"><button type="button" className="pd-btn is-sm pd-plugin-button is-ghost" onClick={() => void copyDetailPath(detail.path!)}><Icon name={detailPathCopied ? 'check' : 'copy'} width="13" height="13" />{detailPathCopied ? copy.copied : copy.copyPath}</button>{canReveal && <button type="button" className="pd-btn is-sm pd-plugin-button is-ghost" onClick={() => void revealPluginPath(detail.path!)}><Icon name="folder" width="13" height="13" />{t('plugins.revealFolder')}</button>}</span></dd></div>}</dl></section></> : <>
-				<div className="pd-plugins-toolbar"><SegmentedIndicator className="pd-plugins-tabs pd-seg" label={t('plugins.views')} activeKey={tab}>{TABS.map((value) => <button type="button" data-segment-key={value} key={value} className={tab === value ? 'is-active' : ''} aria-pressed={tab === value} onClick={() => switchTab(value)}>{t(`plugins.${value}`)}</button>)}</SegmentedIndicator><label className="pd-plugins-search"><Icon name="search" width="15" height="15" /><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label={t(SEARCH_LABEL[tab])} placeholder={t(SEARCH_LABEL[tab])} /></label></div>
+				<div className="pd-plugins-toolbar"><div className="pd-plugins-tabs" role="group" aria-label={t('plugins.views')}>{TABS.map((value) => <button type="button" key={value} className={tab === value ? 'is-active' : ''} aria-pressed={tab === value} onClick={() => switchTab(value)}>{t(`plugins.${value}`)}</button>)}</div></div>
 				{tab === 'installed' ? <>
-					<div className="pd-plugin-filters"><label>{t('plugins.scopeLabel')}<select value={scope} onChange={(event) => setScope(event.target.value as typeof scope)}><option value="all">{t('plugins.allScopes')}</option><option value="user">{t('plugins.scope.user')}</option><option value="project">{t('plugins.scope.project')}</option></select></label><label>{t('plugins.kindLabel')}<select value={kind} onChange={(event) => setKind(event.target.value as typeof kind)}><option value="all">{t('plugins.allKinds')}</option>{KINDS.map((value) => <option key={value} value={value}>{t(`plugins.kind.${value}`)}</option>)}</select></label><label>{t('plugins.stateLabel')}<select value={enabledFilter} onChange={(event) => setEnabledFilter(event.target.value as typeof enabledFilter)}><option value="all">{t('plugins.allStates')}</option><option value="enabled">{t('plugins.enabled')}</option><option value="disabled">{t('plugins.disabled')}</option></select></label><button type="button" className={`pd-btn pd-plugin-button is-ghost${pendingKey === 'reload' ? ' is-pending' : ''}`} aria-busy={pendingKey === 'reload' || undefined} onClick={() => void mutate({ cwd, action: 'reload' }, 'reload')} disabled={!canChange || busy}><Icon name={pendingKey === 'reload' ? 'loader' : 'refresh'} width="13" height="13" />{t('plugins.reload')}</button></div>
+					<div className="pd-plugin-filters" hidden={!filtersOpen}><label>{t('plugins.scopeLabel')}<select value={scope} onChange={(event) => setScope(event.target.value as typeof scope)}><option value="all">{t('plugins.allScopes')}</option><option value="user">{t('plugins.scope.user')}</option><option value="project">{t('plugins.scope.project')}</option></select></label><label>{t('plugins.kindLabel')}<select value={kind} onChange={(event) => setKind(event.target.value as typeof kind)}><option value="all">{t('plugins.allKinds')}</option>{KINDS.map((value) => <option key={value} value={value}>{t(`plugins.kind.${value}`)}</option>)}</select></label><label>{t('plugins.stateLabel')}<select value={enabledFilter} onChange={(event) => setEnabledFilter(event.target.value as typeof enabledFilter)}><option value="all">{t('plugins.allStates')}</option><option value="enabled">{t('plugins.enabled')}</option><option value="disabled">{t('plugins.disabled')}</option></select></label><button type="button" className={`pd-btn pd-plugin-button is-ghost${pendingKey === 'reload' ? ' is-pending' : ''}`} aria-busy={pendingKey === 'reload' || undefined} onClick={() => void mutate({ cwd, action: 'reload' }, 'reload')} disabled={!canChange || busy}><Icon name={pendingKey === 'reload' ? 'loader' : 'refresh'} width="13" height="13" />{t('plugins.reload')}</button></div>
 					{!cwd ? <div className="pd-plugin-empty"><Icon name="folder" width="28" height="28" /><h2>{t('plugins.openProjectTitle')}</h2><p>{t('plugins.openProjectHint')}</p><button type="button" className="pd-btn pd-plugin-button" onClick={() => void useChatStore.getState().pickWorkspace().catch((cause) => setError(errorMessage(cause)))}>{t('sidebar.openProject')}</button></div> : loading && !catalog ? <div className="pd-plugin-empty" role="status">{t('plugins.loading')}</div> : catalog && !visiblePackages.length && !standaloneResources.length ? <div className="pd-plugin-empty"><span className="pd-plugin-avatar is-large"><Icon name="plugins" width="25" height="25" /></span><h2>{t(hasFilters ? 'plugins.noMatches' : 'plugins.emptyTitle')}</h2><p>{t(hasFilters ? 'plugins.noMatchesHint' : 'plugins.emptyHint')}</p>{hasFilters ? <button type="button" className="pd-btn pd-plugin-button" onClick={clearFilters}>{t('plugins.clearFilters')}</button> : <button type="button" className="pd-btn pd-plugin-button" onClick={() => { setTab('discover'); setQuery(''); }}>{t('plugins.browse')}<Icon name="arrowRight" width="14" height="14" /></button>}</div> : <>
 						{visiblePackages.length > 0 && <section className="pd-plugin-list-section"><div className="pd-plugin-section-heading"><h2>{t('plugins.packages')}</h2><span>{visiblePackages.length}</span></div><div className="pd-plugin-grid">{visiblePackages.map((item) => {
 							const resources = resourcesFor(catalog!, item);
 							const enabledCount = resources.filter((resource) => resource.enabled).length;
 							const errorCount = resources.filter((resource) => Boolean(resource.error)).length;
 							return <article className={`pd-plugin-card${errorCount ? ' has-error' : ''}`} key={packageKey(item)}>
-								<button type="button" className="pd-plugin-card-main" onClick={() => showDetail(item)}><span className="pd-plugin-avatar"><Icon name="plugins" width="23" height="23" /></span><span className="pd-plugin-card-copy"><span className="pd-plugin-card-title">{item.name}</span><span className="pd-plugin-card-description">{item.description || t('plugins.noDescription')}</span></span><Icon name="chevronRight" width="16" height="16" /></button>
+								<button type="button" className="pd-plugin-card-main" onClick={() => showDetail(item)}><PluginAvatar source={item.source} /><span className="pd-plugin-card-copy"><span className="pd-plugin-card-title">{item.name}</span><span className="pd-plugin-card-description">{item.description || t('plugins.noDescription')}</span></span><Icon name="chevronRight" width="16" height="16" /></button>
 								<div className="pd-plugin-card-meta">
 									<span className="pd-plugin-tag">{t(`plugins.scope.${item.scope}`)}</span>
 									{item.version && <span>{item.version}</span>}
@@ -413,11 +431,10 @@ export function PluginsPage({ active = true }: { active?: boolean }) {
 					const installed = installedNpmPackage(catalog?.packages, item.source);
 					const sourceUrl = pluginSourceUrl(item.source);
 					return <article className="pd-plugin-card pd-plugin-discovery-card" key={item.source}>
-						<div className="pd-plugin-card-main"><span className="pd-plugin-avatar"><Icon name="plugins" width="23" height="23" /></span><div className="pd-plugin-card-copy"><h2 className="pd-plugin-card-title">{item.name}</h2><p className="pd-plugin-card-description">{item.description || t('plugins.noDescription')}</p></div></div>
+						<div className="pd-plugin-card-main"><PluginAvatar source={item.source} /><div className="pd-plugin-card-copy"><h2 className="pd-plugin-card-title">{item.name}</h2><p className="pd-plugin-card-description">{item.description || t('plugins.noDescription')}</p></div></div>
 						<div className="pd-plugin-card-meta"><span className="pd-plugin-tag">npm</span><span>{item.version}</span>{item.author && <span title={item.author}>{item.author}</span>}{installed && <span className="pd-plugin-status is-enabled"><Icon name="check" width="12" height="12" />{t('plugins.installed')}</span>}</div>
 						<div className="pd-plugin-discovery-actions">
-							{installed ? <button type="button" className="pd-btn pd-plugin-button is-ghost" onClick={() => { setTab('installed'); setQuery(''); showDetail(installed); }}>{t('plugins.viewInstalled')}<Icon name="arrowRight" width="13" height="13" /></button>
-								: <button type="button" className="pd-btn pd-plugin-button" disabled={!canInstall || busy} onClick={() => showInstall(item.source)}>{t('plugins.install')}<Icon name="plus" width="13" height="13" /></button>}
+							<HoverTooltip title={t(installed ? 'plugins.viewInstalled' : 'plugins.install')} align="end"><button type="button" className="pd-icon-button pd-plugin-row-action" aria-label={`${t(installed ? 'plugins.viewInstalled' : 'plugins.install')} · ${item.name}`} disabled={!installed && (!canInstall || busy)} onClick={() => installed ? showDetail(installed) : showInstall(item.source)}><Icon name={installed ? 'more' : 'plus'} width="20" height="20" /></button></HoverTooltip>
 							{sourceUrl && <a className="pd-icon-button pd-plugin-external-link" href={sourceUrl} target="_blank" rel="noreferrer" aria-label={`${item.name} · ${t('plugins.openSource')}`} title={t('plugins.openSource')}><Icon name="globe" width="14" height="14" /></a>}
 						</div>
 					</article>;

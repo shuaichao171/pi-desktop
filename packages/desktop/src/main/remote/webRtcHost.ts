@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url';
 import * as electron from 'electron';
 import type { UiRemoteAccessState } from '@pidesktop/shared/remoteAccess';
 import type { WebRtcHostConfig } from '@pidesktop/shared/remoteWebRtc';
+import { recordDiagnostic } from '../diagnostics.ts';
 
 type Status = NonNullable<UiRemoteAccessState['webRtc']>;
 
@@ -66,6 +67,10 @@ export class WebRtcHost {
       });
       this.view = view;
       const contents = view.webContents;
+      contents.on('console-message', (event) => {
+        const match = /^PiWebRtcFailure:(send-stalled|send-buffer-timeout|session-startup-timeout|data-channel-failed|send-queue-limit|receive-frame-limit|transport-failed)$/.exec(event.message);
+        if (match) recordDiagnostic({ stage: 'host', action: 'webrtc.transport', outcome: 'failure', code: match[1] });
+      });
       const recover = () => retry('WebRTC host process stopped', 3_000);
       contents.setWindowOpenHandler(() => ({ action: 'deny' }));
       contents.on('will-navigate', (event) => event.preventDefault());

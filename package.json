@@ -1,7 +1,7 @@
 {
   "name": "pi-desktop",
   "private": true,
-  "version": "0.5.20",
+  "version": "0.5.25",
   "description": "Desktop workbench for the Pi coding agent (Electron + React), inspired by ZCode's architecture",
   "license": "MIT",
   "type": "module",
@@ -13,6 +13,7 @@
     "dev": "pnpm --filter @pidesktop/desktop dev",
     "build": "pnpm --filter @pidesktop/desktop build",
     "install:pai": "node scripts/install-pai.mjs",
+    "pi:lockfile": "npx --yes --registry=https://registry.npmjs.org/ pnpm@12.6.0 install --lockfile-only --no-frozen-lockfile --ignore-scripts --pm-on-fail=ignore --registry=https://registry.npmjs.org/ --reporter=append-only",
     "pack:dir": "pnpm --filter @pidesktop/desktop pack:dir",
     "dist:win": "pnpm --filter @pidesktop/desktop dist:win",
     "dist:mac": "pnpm --filter @pidesktop/desktop dist:mac",

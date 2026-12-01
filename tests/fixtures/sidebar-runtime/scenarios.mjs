@@ -63,7 +63,7 @@ export default async function sidebarRuntimeScenarios(review) {
   await check(await rowProp('正在运行的对话', `Boolean(item.querySelector('.pd-session-leading svg.pd-session-spinner')) && !item.querySelector('.pd-session-runtime')`), 'Running rows show the zcode spinner and no text label');
   await check(await rowProp('等待输入的对话', `item.querySelector('.pd-session-indicator.is-waiting') instanceof HTMLElement`), 'Waiting rows show the yellow waiting dot');
   await check(await rowProp('失败的对话', `item.querySelector('.pd-session-indicator.is-failed') instanceof HTMLElement`), 'Failed rows show the red dot');
-  await check(await rowProp('未读的对话', `item.querySelector('.pd-session-indicator.is-unread') instanceof HTMLElement`), 'Unread rows show the sky dot');
+  await check(await rowProp('未读的对话', `item.querySelector('.pd-session-indicator.is-unread') instanceof HTMLElement`), 'Unread rows show the green dot');
   await check(await rowProp('已完成的对话', `item.querySelector('.pd-session-leading') && !item.querySelector('.pd-session-indicator') && !item.querySelector('svg.pd-session-spinner')`), 'Idle rows keep the leading slot empty');
   // Pin action lives on the left; the right side keeps archive only.
   await check(await rowProp('已完成的对话', `Boolean(item.querySelector('.pd-session-pin[data-session-action="pin"]')) && ![...item.querySelectorAll('.pd-session-actions [data-session-action]')].some(button => button.dataset.sessionAction === 'pin') && [...item.querySelectorAll('.pd-session-actions [data-session-action]')].every(button => button.dataset.sessionAction === 'archive')`), 'Pin moved to the left slot; only archive remains on the right');

@@ -4,6 +4,61 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+test('live temporary message ids retain on-demand attachments until persisted ready, and stay bound to their session', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-live-attachments-'));
+  const workspace = join(root, 'workspace');
+  mkdirSync(workspace);
+  const environment = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map(name => [name, process.env[name]]));
+  process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+  process.env.PI_OFFLINE = '1';
+  let service;
+  try {
+    const [{ AgentService, HISTORY_ATTACHMENT_BUDGET }, { SessionManager }] = await Promise.all([
+      import('../packages/agent/src/index.ts'), import('@earendil-works/pi-coding-agent'),
+    ]);
+    const saved = SessionManager.create(workspace);
+    saved.appendMessage({ role: 'user', content: 'Earlier question', timestamp: Date.now() });
+    service = new AgentService();
+    await service.init({ cwd: workspace, sessionPath: saved.getSessionFile() });
+    service.getRemoteSnapshot();
+    const liveService = service.active;
+    const data = 'a'.repeat(HISTORY_ATTACHMENT_BUDGET + 1);
+    const input = { role: 'user', content: [{ type: 'text', text: 'New image' }, { type: 'image', mimeType: 'image/png', data }], timestamp: Date.now() };
+    const events = [];
+    service.onRemoteEvent(({ event }) => events.push(event));
+    liveService.onSessionEvent({ type: 'message_start', message: input });
+    const live = events.find(event => event.type === 'user-message');
+    assert.ok(live.id.startsWith('user-'));
+    assert.equal(live.attachments.length, 0, 'the live preview already omits this over-budget attachment');
+    assert.equal(live.attachmentReferences[0].index, 0);
+    assert.equal(service.getRemoteMessageAttachment(saved.getSessionFile(), live.id, 0).data, data);
+    assert.throws(() => service.getRemoteMessageAttachment('different-session', live.id, 0), /会话已切换/);
+    assert.throws(() => service.getRemoteMessageAttachment(saved.getSessionFile(), 'user-missing', 0), /未找到/);
+    assert.throws(() => service.getRemoteMessageAttachment(saved.getSessionFile(), live.id, 1), /不存在/);
+
+    const storedId = liveService.runtime.session.sessionManager.appendMessage(input);
+    liveService.fireReady(true);
+    assert.equal(liveService.liveMessageAttachments.size, 0, 'ready releases temporary attachment references');
+    assert.equal(service.getRemoteMessageAttachment(saved.getSessionFile(), storedId, 0).data, data);
+    assert.throws(() => service.getRemoteMessageAttachment(saved.getSessionFile(), live.id, 0), /未找到/);
+
+    liveService.onSessionEvent({ type: 'message_start', message: input });
+    const nextLive = events.filter(event => event.type === 'user-message').at(-1);
+    await service.remoteNewSession(workspace);
+    assert.throws(() => service.getRemoteMessageAttachment(saved.getSessionFile(), nextLive.id, 0), /会话已切换/);
+    await service.dispose();
+    assert.equal(liveService.liveMessageAttachments.size, 0, 'dispose releases the remaining temporary references');
+    service = undefined;
+  } finally {
+    await service?.dispose().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+    for (const [name, value] of environment) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
 test('bounded history previews preserve original attachments when editing and regenerating', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-history-attachments-'));
   const workspace = join(root, 'workspace');
@@ -36,6 +91,10 @@ test('bounded history previews preserve original attachments when editing and re
       assert.equal(message.attachmentReferences[0].size, data.length);
     }
     assert.equal(service.getMessageAttachment(saved.getSessionFile(), user, 1).data, data);
+    service.getRemoteSnapshot();
+    assert.equal(service.getRemoteMessageAttachment(saved.getSessionFile(), user, 1).data, data);
+    assert.throws(() => service.getRemoteMessageAttachment('other-session', user, 1), /会话已切换/);
+    assert.throws(() => service.getRemoteMessageAttachment(saved.getSessionFile(), 'missing', 0), /未找到/);
     assert.throws(() => service.getMessageAttachment('other-session', user, 1), /会话已切换/);
     assert.throws(() => service.getMessageAttachment(saved.getSessionFile(), user, -1), /索引/);
     assert.throws(() => service.getMessageAttachment(saved.getSessionFile(), 'missing', 0), /未找到/);

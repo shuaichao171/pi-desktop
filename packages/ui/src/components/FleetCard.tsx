@@ -9,6 +9,10 @@ import './fleetCard.css';
 
 type Command = 'subagents-stop' | 'subagents-steer' | 'subagents-inspect-rpc';
 type Selection = { rootId: string; nodeId: string };
+export const SUBAGENT_PANEL_OPEN_EVENT = 'pi-subagent-panel-open';
+export function requestOpenSubagentPanel(target?: Selection): void {
+	window.dispatchEvent(new CustomEvent(SUBAGENT_PANEL_OPEN_EVENT, { detail: target ?? null }));
+}
 const FleetContext = createContext<{ open: boolean; panelId: string; targets: Map<string, Selection>; toggle(): void; openRun(target: Selection): void } | null>(null);
 const isLive = isSubagentFleetNodeActive;
 const glyphs: Record<UiSubagentFleetNode['state'], IconName> = {
@@ -203,6 +207,23 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 		setSelection(target); setRequest(null); setSteering(false); setMessage('');
 		if (node.kind !== 'host-step') void inspect(target);
 	};
+	const chooseRef = useRef(choose);
+	chooseRef.current = choose;
+	useEffect(() => {
+		const onOpenRequest = (event: Event) => {
+			if (runs.length === 0) return;
+			const detail = (event as CustomEvent<Selection | null>).detail;
+			triggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+			setOpen(true);
+			if (detail?.rootId && detail?.nodeId) {
+				const rootNode = runs.find((run) => run.id === detail.rootId);
+				const node = rootNode && findNode([rootNode], detail.nodeId);
+				if (node) chooseRef.current(node, detail.rootId);
+			}
+		};
+		window.addEventListener(SUBAGENT_PANEL_OPEN_EVENT, onOpenRequest);
+		return () => window.removeEventListener(SUBAGENT_PANEL_OPEN_EVENT, onOpenRequest);
+	}, [runs]);
 	const batchCount = (node: UiSubagentFleetNode) => t(node.kind === 'workflow' ? 'fleet.batchSteps' : 'fleet.batchAgents', { count: agentsOf(node).length });
 	const renderRow = (node: UiSubagentFleetNode, rootId: string, live: boolean): ReactNode => {
 		const lane = soleLane(node);

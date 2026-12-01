@@ -8,6 +8,7 @@ export type IconName =
 	| 'box'
 	| 'code'
 	| 'home'
+	| 'homeSolid'
 	| 'plus'
 	| 'minusCircle'
 	| 'rotateCcw'
@@ -30,6 +31,7 @@ export type IconName =
 	| 'lightbulb'
 	| 'clock'
 	| 'automation'
+	| 'calendarCheck'
 	| 'plugins'
 	| 'search'
 	| 'close'
@@ -49,6 +51,7 @@ export type IconName =
 	| 'gitBranch'
 	| 'terminal'
 	| 'loader'
+	| 'subagents'
 	| 'hash'
 	| 'filter'
 	| 'expandAll'
@@ -68,13 +71,20 @@ export type IconName =
 	| 'palette'
 	| 'cloud'
 	| 'cpu'
-	| 'user';
+	| 'user'
+	| 'summary'
+	| 'messagePlus'
+	| 'diffSquare'
+	| 'fileText'
+	| 'expandCorners'
+	| 'externalLink';
 
 const paths: Record<IconName, ReactNode> = {
 	image: <><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8" cy="8" r="1.5" /><path d="m21 15-5-5L5 21" /></>,
 	eye: <><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" /><circle cx="12" cy="12" r="3" /></>,
 	eyeOff: <><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" /><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242" /><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" /><path d="m2 2 20 20" /></>,
 	loader: <path d="M21 12a9 9 0 1 1-9-9" />,
+	subagents: <><path d="M12 3a9 9 0 0 1 9 9M12 21a9 9 0 0 1-9-9" /><circle cx="12" cy="12" r="2.3" fill="currentColor" stroke="none" /></>,
 	globe: <><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" /></>,
 	hash: <path d="m10 3-4 18M18 3l-4 18M4 9h17M3 15h17" />,
 	filter: <path d="M4 6h16M7 12h10M10 18h4" />,
@@ -91,6 +101,7 @@ const paths: Record<IconName, ReactNode> = {
 	box: <><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5" /><path d="M12 22V12" /></>,
 	code: <><path d="m16 18 6-6-6-6" /><path d="m8 6-6 6 6 6" /></>,
 	home: <><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8" /><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></>,
+	homeSolid: <path d="M10.1 3.4a3 3 0 0 1 3.8 0l6 5A3 3 0 0 1 21 10.7V19a2 2 0 0 1-2 2h-3a1 1 0 0 1-1-1v-5a3 3 0 0 0-6 0v5a1 1 0 0 1-1 1H5a2 2 0 0 1-2-2v-8.3a3 3 0 0 1 1.1-2.3z" fill="currentColor" stroke="none" />,
 	plus: <><path d="M12 5v14" /><path d="M5 12h14" /></>,
 	minusCircle: <><circle cx="12" cy="12" r="10" /><path d="M8 12h8" /></>,
 	rotateCcw: <><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /></>,
@@ -121,6 +132,7 @@ const paths: Record<IconName, ReactNode> = {
 	user: <><circle cx="12" cy="8" r="4" /><path d="M4 21a8 8 0 0 1 16 0" /></>,
 	smartphone: <><rect x="6" y="2.5" width="12" height="19" rx="2.5" /><path d="M10.5 18.5h3" /></>,
 	automation: <path d="m13 2-10 12h8l-1 8 11-12h-8l1-8Z" />,
+	calendarCheck: <><rect x="3" y="5" width="18" height="16" rx="3" /><path d="M8 3v5M16 3v5m-9 7 3 3 6-7" /></>,
 	plugins: <path d="M9 5V3a2 2 0 0 1 4 0v2h6a1 1 0 0 1 1 1v4h-2a2 2 0 0 0 0 4h2v5a1 1 0 0 1-1 1h-5v-2a2 2 0 0 0-4 0v2H5a1 1 0 0 1-1-1v-5H3a2 2 0 0 1 0-4h1V6a1 1 0 0 1 1-1Z" />,
 	search: <><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4 4" /></>,
 	close: <><path d="M5 5 19 19M19 5 5 19" /></>,
@@ -139,6 +151,12 @@ const paths: Record<IconName, ReactNode> = {
 	file: <><path d="M6 3h8l4 4v14H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z" /><path d="M14 3v5h5" /></>,
 	gitBranch: <><circle cx="6" cy="5" r="2" /><circle cx="6" cy="19" r="2" /><circle cx="18" cy="7" r="2" /><path d="M6 7v10M18 9a8 8 0 0 1-8 8H8" /></>,
 	terminal: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="m7 9 3 3-3 3M12 15h5" /></>,
+	summary: <><circle cx="6" cy="8" r="2.2" /><circle cx="6" cy="16" r="2.2" /><path d="M11.5 8h7.5M11.5 16h7.5" /></>,
+	messagePlus: <><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2v-9.5A7.5 7.5 0 0 1 10.5 4h2A7.5 7.5 0 0 1 20 11.5Z" /><path d="M11.5 8.5v6M8.5 11.5h6" /></>,
+	diffSquare: <><rect x="4" y="4" width="16" height="16" rx="3" /><path d="M9 10h6M12 7v6M9 16h6" /></>,
+	fileText: <><path d="M6 3h8l4 4v14H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z" /><path d="M14 3v4h4M8 12h8M8 16h6" /></>,
+	expandCorners: <><path d="M9 4H4v5M15 20h5v-5" /></>,
+	externalLink: <><path d="M14 4h6v6M10 14 20 4M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" /></>,
 };
 
 export function Icon({ name, ...props }: SVGProps<SVGSVGElement> & { name: IconName }) {

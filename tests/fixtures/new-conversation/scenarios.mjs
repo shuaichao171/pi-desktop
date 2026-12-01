@@ -185,7 +185,7 @@ export default async function newConversationScenarios(review) {
 
   await review.click('.pd-activity-automations');
   await review.waitFor(`!(${chatVisible})`);
-  await review.click('.pd-sidebar-new-session');
+  await review.click('.pd-activity-new-session');
   await assertDraft('New conversation from Automations switches to chat before preparation completes');
   await review.fill(input, '失败以后仍然保留这段新草稿');
   await review.evaluate(`${state}.fail()`);
@@ -221,6 +221,7 @@ export default async function newConversationScenarios(review) {
   await complete();
 
   await review.click('.pd-activity-automations');
+  await review.click('.pd-activity-home');
   await review.click('.pd-sidebar-group[data-project-path="C:/new-conversation/project"] .pd-group-more:not([aria-haspopup])');
   await assertDraft('A project New conversation entry shows its draft before backend preparation');
   await review.assert(`${state}.creations.at(-1).options.cwd === ${state}.project`, 'Project creation retains its explicit workspace');

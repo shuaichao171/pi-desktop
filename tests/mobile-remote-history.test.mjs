@@ -1,0 +1,415 @@
+import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import { test } from 'node:test';
+import { applyRemoteAgentEvent } from '../packages/shared/src/remoteClient.ts';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('@pidesktop/shared/')) {
+      return nextResolve(new URL(`../packages/shared/src/${specifier.split('/').at(-1)}.ts`, import.meta.url).href, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+const { normalizeRemoteHistory, mergeRemoteHistoryPage, RemoteHistoryPager, RemoteHistoryChangedError } = await import('../apps/mobile/src/runtime/remoteHistory.ts');
+
+function timeline(offset, count) {
+  const messages = [], activities = [];
+  for (let order = offset; order < offset + count; order++) {
+    if (order % 2 === 0) messages.push({ id: `message-${order}`, order, role: 'assistant', text: `Original ${order}`, status: 'done' });
+    else activities.push({ id: `tool-${order}`, order, tool: 'read', title: `Read ${order}`, status: 'done' });
+  }
+  return { messages, activities };
+}
+const snapshot = (offset = 80, total = 100) => ({
+  sequence: 1, cwd: '/work', sessionId: 'session', sessionPath: '/session.jsonl',
+  ...timeline(offset, total - offset), historyTotal: total, historyOffset: offset,
+});
+const page = (offset, limit, total = 100) => ({ offset, limit, total, ...timeline(offset, limit) });
+const deferred = () => {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+};
+
+test('new explicit cursors account for earlier running entries and legacy cursors are pinned once', () => {
+  const current = snapshot();
+  current.activities.unshift({ id: 'tool-5', order: 5, tool: 'bash', status: 'running' });
+  assert.equal(normalizeRemoteHistory(current).historyOffset, 80);
+  const legacy = { ...snapshot(), historyOffset: undefined };
+  const normalized = normalizeRemoteHistory(legacy);
+  assert.equal(normalized.historyOffset, 80);
+  normalized.messages.push({ id: 'live', order: 101, role: 'user', text: 'New message', status: 'done' });
+  assert.equal(normalizeRemoteHistory(normalized).historyOffset, 80);
+  assert.equal(normalizeRemoteHistory({ ...legacy, historyTotal: undefined }).historyOffset, 0);
+});
+
+test('each explicit load fetches one older page; repeated clicks share the pending request', async () => {
+  let current = snapshot();
+  let fetches = 0;
+  const response = deferred();
+  const loading = [];
+  const pager = new RemoteHistoryPager((value) => loading.push(value));
+  const fetch = (params) => { fetches++; assert.deepEqual(params, { offset: 60, limit: 20 }); return response.promise; };
+  assert.equal(fetches, 0);
+  const first = pager.load(() => current, fetch, (next) => { current = next; });
+  const second = pager.load(() => current, fetch, (next) => { current = next; });
+  assert.equal(first, second);
+  await Promise.resolve();
+  assert.equal(fetches, 1);
+  response.resolve(page(60, 20));
+  assert.equal(await first, true);
+  assert.equal(current.historyOffset, 60);
+  assert.equal(current.messages.length + current.activities.length, 40);
+  assert.deepEqual(loading, [true, false]);
+  await Promise.resolve();
+  assert.equal(fetches, 1); // No automatic prefetch of the next page.
+});
+
+test('live appends and deltas neither shift the older cursor nor get overwritten by a page', async () => {
+  let current = snapshot();
+  const response = deferred();
+  const pager = new RemoteHistoryPager(() => {});
+  const request = pager.load(() => current, async ({ offset, limit }) => {
+    assert.deepEqual({ offset, limit }, { offset: 60, limit: 20 });
+    return response.promise;
+  }, (next) => { current = next; });
+  await Promise.resolve();
+  current = applyRemoteAgentEvent(current, { sequence: 2, event: { type: 'assistant-start', id: 'live', order: 101 } });
+  current = applyRemoteAgentEvent(current, { sequence: 3, event: { type: 'assistant-delta', id: 'live', delta: 'Newest live text' } });
+  response.resolve(page(60, 20, 101));
+  await request;
+  assert.equal(current.sequence, 3);
+  assert.equal(current.messages.find((item) => item.id === 'live').text, 'Newest live text');
+  assert.equal(current.historyOffset, 60);
+  await pager.load(() => current, async ({ offset, limit }) => {
+    assert.deepEqual({ offset, limit }, { offset: 40, limit: 20 });
+    return page(offset, limit, 101);
+  }, (next) => { current = next; });
+});
+
+test('overlapping old running activities and runs keep current status and do not duplicate', () => {
+  const current = snapshot();
+  current.activities.unshift({ id: 'tool-65', order: 65, tool: 'bash', status: 'running', detail: 'Latest output' });
+  current.runs = [{ id: 'run', status: 'running', startedAt: 10, finishedAt: null }];
+  const older = page(60, 20);
+  older.runs = [{ id: 'run', status: 'interrupted', startedAt: 10, finishedAt: null }];
+  const merged = mergeRemoteHistoryPage(current, older);
+  assert.equal(merged.activities.filter((item) => item.id === 'tool-65').length, 1);
+  assert.equal(merged.activities.find((item) => item.id === 'tool-65').detail, 'Latest output');
+  assert.equal(merged.runs[0].status, 'running');
+  assert.equal(merged.historyOffset, 60);
+});
+
+test('successive explicit pages recover every original entry and finish at the beginning', async () => {
+  let current = snapshot(43, 50);
+  const pager = new RemoteHistoryPager(() => {});
+  let requests = 0;
+  const fetch = async ({ offset, limit }) => { requests++; return page(offset, limit, 50); };
+  const publish = (next) => { current = next; };
+  while (current.historyOffset > 0) assert.equal(await pager.load(() => current, fetch, publish), true);
+  assert.equal(requests, 3);
+  const orders = [...current.messages, ...current.activities].map((item) => item.order).sort((a, b) => a - b);
+  assert.deepEqual(orders, Array.from({ length: 50 }, (_, index) => index));
+  assert.equal(await pager.load(() => current, fetch, publish), false);
+  assert.equal(requests, 3);
+});
+
+for (const reason of ['new hello after reconnect', 'same-session ready resync', 'reset or session navigation']) {
+  test(`${reason} aborts old history without publishing or clearing a newer request`, async () => {
+    let current = snapshot();
+    const firstResponse = deferred(), secondResponse = deferred();
+    const loading = [];
+    const pager = new RemoteHistoryPager((value) => loading.push(value));
+    let firstSignal;
+    const first = pager.load(() => current, (_params, signal) => { firstSignal = signal; return firstResponse.promise; }, (next) => { current = next; });
+    await Promise.resolve();
+    pager.invalidate();
+    assert.equal(firstSignal.aborted, true);
+    current = snapshot();
+    const second = pager.load(() => current, () => secondResponse.promise, (next) => { current = next; });
+    await Promise.resolve();
+    firstResponse.resolve(page(60, 20));
+    assert.equal(await first, false);
+    assert.equal(current.historyOffset, 80);
+    assert.equal(loading.at(-1), true);
+    secondResponse.resolve(page(60, 20));
+    assert.equal(await second, true);
+    assert.equal(loading.at(-1), false);
+    assert.equal(current.historyOffset, 60);
+  });
+}
+
+test('even without a reset notification a different current session rejects a late page', async () => {
+  let current = snapshot();
+  const response = deferred();
+  const pager = new RemoteHistoryPager(() => {});
+  const request = pager.load(() => current, () => response.promise, () => assert.fail('Published another session history'));
+  await Promise.resolve();
+  current = { ...snapshot(), sessionId: 'other' };
+  response.resolve(page(60, 20));
+  assert.equal(await request, false);
+});
+
+test('failed or incomplete history pages retain the cursor and remain retryable', async () => {
+  let current = snapshot();
+  const pager = new RemoteHistoryPager(() => {});
+  const publish = (next) => { current = next; };
+  await assert.rejects(pager.load(() => current, async () => { throw new Error('Connection lost'); }, publish), /Connection lost/);
+  assert.equal(current.historyOffset, 80);
+  await assert.rejects(pager.load(() => current, async () => page(60, 19), publish), RemoteHistoryChangedError);
+  assert.equal(current.historyOffset, 80);
+  assert.equal(await pager.load(() => current, async () => page(60, 20), publish), true);
+});
+
+test('ready carries the server cursor and legacy ready/reset cannot inherit the previous branch cursor', () => {
+  const initial = snapshot();
+  const ready = { ...snapshot(95), type: 'ready', fileChanges: [] };
+  const next = applyRemoteAgentEvent(initial, { sequence: 2, event: ready });
+  assert.equal(next.historyOffset, 95);
+  const legacyReady = { ...ready, historyOffset: undefined };
+  const legacy = normalizeRemoteHistory(applyRemoteAgentEvent(initial, { sequence: 2, event: legacyReady }));
+  assert.equal(legacy.historyOffset, 95);
+  const reset = applyRemoteAgentEvent(initial, { sequence: 2, event: { type: 'reset', cwd: '/another' } });
+  assert.equal(reset.historyOffset, 0);
+});
+
+const entries = (value) => [...value.messages, ...value.activities].sort((a, b) => a.order - b.order);
+const ready = (value, sequence = 2, extra = {}) => ({
+  sequence, event: { ...value, type: 'ready', resync: true, fileChanges: [], ...extra },
+});
+
+test('loading an older page then finishing a turn keeps the reader on that page throughout resync', async () => {
+  let current = snapshot();
+  const pager = new RemoteHistoryPager(() => {});
+  const publish = (next) => { current = next; };
+  await pager.load(() => current, async ({ offset, limit }) => page(offset, limit), publish);
+  assert.equal(current.historyOffset, 60);
+  current = applyRemoteAgentEvent(current, { sequence: 2, event: { type: 'assistant-start', id: 'temporary-answer', order: 100 } });
+  current = applyRemoteAgentEvent(current, { sequence: 3, event: { type: 'assistant-delta', id: 'temporary-answer', delta: 'Reply' } });
+  const oldMessage = current.messages.find((item) => item.id === 'message-60');
+  const response = deferred();
+  let fetches = 0;
+  const visible = [];
+  const refreshed = pager.applyEvent(() => current, ready(snapshot(82, 102), 4), async ({ offset, limit }) => {
+    assert.ok(limit <= 20);
+    if (++fetches === 1) await response.promise;
+    return page(offset, limit, 102);
+  }, (next) => { visible.push(next); current = next; });
+  assert.ok(current.messages.includes(oldMessage), 'the existing row remains mounted while loading');
+  assert.equal(current.historyOffset, 60);
+  response.resolve();
+  assert.equal(await refreshed, true);
+  assert.equal(current.sequence, 4);
+  assert.equal(current.historyOffset, 60);
+  assert.equal(current.historyTotal, 102);
+  assert.deepEqual(entries(current), entries(timeline(60, 42)));
+  assert.ok(visible.every((value) => value.messages.some((item) => item.id === 'message-60')), 'no intermediate publish removes the reading anchor');
+  assert.ok(!current.messages.some((item) => item.id === 'temporary-answer'));
+  await pager.load(() => current, async ({ offset, limit }) => {
+    assert.deepEqual({ offset, limit }, { offset: 40, limit: 20 });
+    return page(offset, limit, 102);
+  }, publish);
+  assert.equal(current.historyOffset, 40, 'the next explicit page continues before the retained range');
+});
+
+test('a long settled turn replaces temporary rows outside the recent window and accepts a smaller total', async () => {
+  let current = snapshot(60, 160);
+  current.messages = current.messages.map((item) => item.order < 100 ? item : { ...item, id: `temporary-${item.id}` });
+  current.activities = current.activities.map((item) => item.order < 100 ? item : { ...item, id: `temporary-${item.id}` });
+  const pager = new RemoteHistoryPager(() => {});
+  const fresh = snapshot(100, 120);
+  fresh.runs = [{ id: 'settled', status: 'completed', startedAt: 1, finishedAt: 2 }];
+  const publications = [];
+  await pager.applyEvent(() => current, ready(fresh), async ({ offset, limit }) => page(offset, limit, 120), (next) => {
+    publications.push(next);
+    current = next;
+  });
+  assert.equal(current.historyTotal, 120, 'old live placeholders must not inflate the persisted total');
+  assert.equal(current.historyOffset, 60);
+  assert.deepEqual(entries(current), entries(timeline(60, 60)), 'there are no stale ids, duplicates or holes');
+  assert.deepEqual(current.runs, fresh.runs);
+  assert.ok(publications.every((value) => value.messages.some((item) => item.id === 'message-60')));
+});
+
+test('new live messages and deltas during resync survive the atomic history replacement', async () => {
+  let current = snapshot(60);
+  const pager = new RemoteHistoryPager(() => {});
+  const response = deferred();
+  const publish = (next) => { current = next; };
+  const fetch = async ({ offset, limit }) => { await response.promise; return page(offset, limit); };
+  const refresh = pager.applyEvent(() => current, ready(snapshot()), fetch, publish);
+  await Promise.resolve();
+  await pager.applyEvent(() => current, { sequence: 3, event: { type: 'assistant-start', id: 'next-turn', order: 100 } }, fetch, publish);
+  await pager.applyEvent(() => current, { sequence: 4, event: { type: 'assistant-delta', id: 'next-turn', delta: 'Newest text' } }, fetch, publish);
+  assert.equal(current.messages.find((item) => item.id === 'next-turn')?.text, 'Newest text');
+  response.resolve();
+  assert.equal(await refresh, true);
+  assert.equal(current.sequence, 4);
+  assert.equal(current.historyOffset, 60);
+  assert.equal(current.messages.find((item) => item.id === 'next-turn')?.text, 'Newest text');
+  assert.equal(current.messages.filter((item) => item.id === 'next-turn').length, 1);
+  assert.deepEqual(entries(current).filter((item) => item.id !== 'next-turn'), entries(timeline(60, 40)));
+});
+
+for (const [label, change] of [
+  ['branch', { resync: undefined }],
+  ['session id', { sessionId: 'other' }],
+  ['session path', { sessionPath: '/other.jsonl' }],
+  ['workspace', { cwd: '/other-work' }],
+]) {
+  test(`a ready for another ${label} clears the old pages instead of merging`, async () => {
+    let current = snapshot(60);
+    const pager = new RemoteHistoryPager(() => {});
+    const next = snapshot(10, 30);
+    await pager.applyEvent(() => current, ready(next, 2, change), async () => assert.fail('Navigation must not refresh the old branch'), (value) => { current = value; });
+    assert.equal(current.historyOffset, 10);
+    assert.deepEqual(entries(current), entries(next));
+    assert.ok(!current.messages.some((item) => item.id === 'message-60'));
+  });
+}
+
+test('resync aborts an older pending page and its late result cannot replace the retained cursor', async () => {
+  let current = snapshot(60);
+  const loading = [];
+  const pager = new RemoteHistoryPager((value) => loading.push(value));
+  const oldPage = deferred(), newPage = deferred();
+  const publish = (next) => { current = next; };
+  let oldSignal;
+  const oldRequest = pager.load(() => current, (_params, signal) => { oldSignal = signal; return oldPage.promise; }, publish);
+  await Promise.resolve();
+  const refresh = pager.applyEvent(() => current, ready(snapshot(82, 102)), async ({ offset, limit }) => {
+    await newPage.promise;
+    return page(offset, limit, 102);
+  }, publish);
+  await Promise.resolve();
+  assert.equal(oldSignal.aborted, true);
+  oldPage.resolve(page(40, 20));
+  assert.equal(await oldRequest, false);
+  assert.equal(current.historyOffset, 60);
+  assert.equal(loading.at(-1), true, 'the cancelled request does not clear the new refresh spinner');
+  newPage.resolve();
+  assert.equal(await refresh, true);
+  assert.equal(current.historyOffset, 60);
+  assert.equal(loading.at(-1), false);
+  assert.deepEqual(entries(current), entries(timeline(60, 42)));
+});
+
+test('branch navigation during a resync cancels the refresh and rejects its late page', async () => {
+  let current = snapshot(60);
+  const pager = new RemoteHistoryPager(() => {});
+  const response = deferred();
+  let refreshSignal;
+  const publish = (next) => { current = next; };
+  const refresh = pager.applyEvent(() => current, ready(snapshot()), (_params, signal) => { refreshSignal = signal; return response.promise; }, publish);
+  await Promise.resolve();
+  const branch = snapshot(10, 30);
+  await pager.applyEvent(() => current, ready(branch, 3, { resync: undefined }), async () => assert.fail('Unexpected refresh'), publish);
+  assert.equal(refreshSignal.aborted, true);
+  response.resolve(page(60, 20));
+  assert.equal(await refresh, false);
+  assert.deepEqual(entries(current), entries(branch));
+  assert.equal(current.historyOffset, 10);
+});
+
+test('a failed resync retains visible history and an explicit load retries the same range', async () => {
+  let current = snapshot(60);
+  const original = entries(current);
+  const pager = new RemoteHistoryPager(() => {});
+  const publish = (next) => { current = next; };
+  await assert.rejects(pager.applyEvent(() => current, ready(snapshot()), async () => { throw new Error('Connection lost'); }, publish), /Connection lost/);
+  assert.deepEqual(entries(current), original);
+  assert.equal(current.historyOffset, 60);
+  assert.equal(await pager.load(() => current, async ({ offset, limit }) => {
+    assert.deepEqual({ offset, limit }, { offset: 60, limit: 20 });
+    return page(offset, limit);
+  }, publish), true);
+  assert.equal(current.historyOffset, 60, 'retry completes the existing refresh rather than loading an additional old page');
+  assert.deepEqual(entries(current), entries(timeline(60, 40)));
+});
+
+test('a fully loaded history retains its zero cursor and exposes a failed refresh for retry', async () => {
+  let current = snapshot(0, 40);
+  const failures = [];
+  const pager = new RemoteHistoryPager(() => {}, (value) => failures.push(value));
+  const publish = (next) => { current = next; };
+  await assert.rejects(pager.applyEvent(() => current, ready(snapshot(22, 42)), async () => { throw new Error('Connection lost'); }, publish), /Connection lost/);
+  assert.equal(current.historyOffset, 0);
+  assert.deepEqual(entries(current), entries(timeline(0, 40)));
+  assert.equal(failures.at(-1), true, 'a failed refresh is retryable even without earlier pages');
+  const response = deferred();
+  const retry = pager.load(() => current, async ({ offset, limit }) => {
+    await response.promise;
+    return page(offset, limit, 42);
+  }, publish);
+  assert.equal(failures.at(-1), true, 'the retry footer remains mounted while its spinner is active');
+  response.resolve();
+  await retry;
+  assert.equal(failures.at(-1), false);
+  assert.equal(current.historyOffset, 0);
+  assert.deepEqual(entries(current), entries(timeline(0, 42)));
+  assert.equal(await pager.load(() => current, async () => assert.fail('No earlier history'), publish), false);
+});
+
+test('a stale ready cannot cancel the active resync or overwrite newer content', async () => {
+  let current = snapshot(60);
+  const pager = new RemoteHistoryPager(() => {});
+  const response = deferred();
+  let signal;
+  const publish = (next) => { current = next; };
+  const refresh = pager.applyEvent(() => current, ready(snapshot(), 3), (_params, requestSignal) => { signal = requestSignal; return response.promise; }, publish);
+  await Promise.resolve();
+  await pager.applyEvent(() => current, ready(snapshot(10, 30), 2, { resync: undefined }), async () => assert.fail('Stale ready started a request'), publish);
+  assert.equal(signal.aborted, false);
+  assert.equal(current.sequence, 3);
+  response.resolve(page(60, 20));
+  assert.equal(await refresh, true);
+  assert.deepEqual(entries(current), entries(timeline(60, 40)));
+  assert.equal(current.sequence, 3);
+});
+
+test('resync rejects a page from a shorter timeline even if it still covers the requested range', async () => {
+  let current = snapshot(60);
+  const original = entries(current);
+  const pager = new RemoteHistoryPager(() => {});
+  await assert.rejects(pager.applyEvent(() => current, ready(snapshot()),
+    async ({ offset, limit }) => page(offset, limit, 90),
+    next => { current = next; }), RemoteHistoryChangedError);
+  assert.deepEqual(entries(current), original);
+  assert.equal(current.historyOffset, 60);
+});
+
+test('resync without a session id publishes immediately instead of leaving refresh stuck', async () => {
+  let current = { ...snapshot(60), sessionId: null };
+  const pager = new RemoteHistoryPager(() => {});
+  const next = { ...snapshot(80, 100), sessionId: null };
+  const refreshed = await pager.applyEvent(() => current, ready(next),
+    async () => assert.fail('Missing sessionId must not fetch pages'),
+    (value) => { current = value; });
+  assert.equal(refreshed, false);
+  assert.equal(current.historyOffset, 80);
+  assert.deepEqual(entries(current), entries(next));
+});
+
+test('streaming deltas and thinking updates coalesce during resync and replay losslessly', async () => {
+  let current = snapshot(60);
+  const pager = new RemoteHistoryPager(() => {});
+  const response = deferred();
+  const publish = (next) => { current = next; };
+  const fetch = async ({ offset, limit }) => { await response.promise; return page(offset, limit); };
+  const refresh = pager.applyEvent(() => current, ready(snapshot()), fetch, publish);
+  await Promise.resolve();
+  await pager.applyEvent(() => current, { sequence: 3, event: { type: 'assistant-start', id: 'stream', order: 100 } }, fetch, publish);
+  await pager.applyEvent(() => current, { sequence: 4, event: { type: 'assistant-thinking', id: 'stream', thinking: 'Step 1', thinkingStatus: 'streaming' } }, fetch, publish);
+  await pager.applyEvent(() => current, { sequence: 5, event: { type: 'assistant-thinking', id: 'stream', thinking: 'Step 1 -> 2', thinkingStatus: 'done' } }, fetch, publish);
+  await pager.applyEvent(() => current, { sequence: 6, event: { type: 'assistant-delta', id: 'stream', delta: 'Hello ' } }, fetch, publish);
+  await pager.applyEvent(() => current, { sequence: 7, event: { type: 'assistant-delta', id: 'stream', delta: 'world' } }, fetch, publish);
+  await pager.applyEvent(() => current, { sequence: 8, event: { type: 'assistant-delta', id: 'stream', delta: '!' } }, fetch, publish);
+  response.resolve();
+  assert.equal(await refresh, true);
+  assert.equal(current.sequence, 8);
+  const reply = current.messages.find((item) => item.id === 'stream');
+  assert.equal(reply?.text, 'Hello world!');
+  assert.equal(reply?.thinking, 'Step 1 -> 2');
+  assert.equal(reply?.thinkingStatus, 'done');
+});
