@@ -482,6 +482,11 @@
 }
 
 .pd-workbench-page-status {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
 	padding: 6px 12px;
 	border-bottom: 1px solid var(--pd-border-soft);
 	color: var(--pd-success);
@@ -489,6 +494,39 @@
 }
 
 .pd-workbench-page-status.is-error {
+	color: var(--pd-danger);
+}
+
+.pd-workbench-page-status.is-warning {
+	background: color-mix(in srgb, var(--pd-warning) 10%, transparent);
+	color: var(--pd-warning);
+}
+
+.pd-workbench-page-status-actions {
+	display: inline-flex;
+	flex: 0 0 auto;
+	align-items: center;
+	gap: 6px;
+}
+
+.pd-workbench-page-status-btn {
+	height: 22px;
+	padding: 0 8px;
+	border: 1px solid var(--pd-border);
+	border-radius: var(--pd-radius-xs);
+	background: var(--pd-surface);
+	color: var(--pd-text);
+	font-size: var(--pd-font-xs);
+	cursor: pointer;
+}
+
+.pd-workbench-page-status-btn:hover:not(:disabled) {
+	background: var(--pd-surface-hover);
+}
+
+.pd-workbench-page-status-btn.is-danger {
+	border-color: var(--pd-danger-border);
+	background: var(--pd-danger-surface);
 	color: var(--pd-danger);
 }
 

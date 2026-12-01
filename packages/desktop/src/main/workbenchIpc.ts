@@ -98,9 +98,14 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 		if (typeof parentPath !== 'string' || typeof name !== 'string' || (kind !== 'file' && kind !== 'directory')) throw new Error('新建参数无效');
 		return service.createEntry(parentPath, name, kind);
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceWriteFile, (_event, relativePath: unknown, content: unknown) => {
+	handleRendererInvoke(IPC_CHANNELS.workspaceWriteFile, (_event, relativePath: unknown, content: unknown, options?: unknown) => {
 		if (typeof relativePath !== 'string' || typeof content !== 'string') throw new Error('写入参数无效');
-		return service.writeWorkspaceFile(relativePath, content);
+		if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+			throw new Error('写入参数无效');
+		}
+		const overwrite = (options as { overwrite?: unknown } | undefined)?.overwrite;
+		if (overwrite !== undefined && typeof overwrite !== 'boolean') throw new Error('写入参数无效');
+		return service.writeWorkspaceFile(relativePath, content, overwrite === undefined ? undefined : { overwrite });
 	});
 	handleRendererInvoke(IPC_CHANNELS.workspaceRenameEntry, (_event, path: unknown, newName: unknown) => {
 		if (typeof path !== 'string' || typeof newName !== 'string') throw new Error('重命名参数无效');

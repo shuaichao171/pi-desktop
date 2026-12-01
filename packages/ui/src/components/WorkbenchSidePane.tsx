@@ -139,19 +139,45 @@ export function WorkbenchSidePane({
 	const { state: remembered, update: remember } = useWorkbenchMemory(cwd);
 	const { directory, selectedFile, diffPath, diffSource } = remembered;
 	const [tabsState, setTabsState] = useState<WorkbenchTabsState>(() => getTabsStore(launcherTitle).read(cwd, launcherTitle));
+	const [storageWarningTabIds, setStorageWarningTabIds] = useState<string[]>([]);
+	const storageWarningKeyRef = useRef('');
 	const lastTabsCwdRef = useRef(cwd);
 	useLayoutEffect(() => {
 		if (lastTabsCwdRef.current === cwd) return;
 		lastTabsCwdRef.current = cwd;
 		setTabsState(getTabsStore(launcherTitle).read(cwd, launcherTitle));
 	}, [cwd, launcherTitle]);
+	function updateStorageWarnings(ids: string[]) {
+		const key = ids.join('\0');
+		if (key === storageWarningKeyRef.current) return;
+		storageWarningKeyRef.current = key;
+		queueMicrotask(() => setStorageWarningTabIds(ids));
+	}
+	function persistTabsStore(store: WorkbenchTabsStore, state: WorkbenchTabsState) {
+		const primary = store.serializeWithStatus();
+		try {
+			localStorage.setItem(WORKBENCH_TABS_STORAGE_KEY, primary.json);
+			updateStorageWarnings(primary.truncatedTabIds);
+			return;
+		} catch {
+			// Quota exceeded across workspaces: retry with a smaller draft cap and explicitly warn affected tabs.
+		}
+		const fallback = store.serializeWithStatus({ maxDraftChars: 65_536 });
+		try {
+			localStorage.setItem(WORKBENCH_TABS_STORAGE_KEY, fallback.json);
+			updateStorageWarnings(fallback.truncatedTabIds);
+		} catch {
+			const pageIds = state.tabs.filter((item) => item.kind === 'page' && (item.dirty || !item.path)).map((item) => item.id);
+			updateStorageWarnings(pageIds);
+		}
+	}
 	function mutateTabs(updater: (current: WorkbenchTabsState) => WorkbenchTabsState) {
 		setTabsState((current) => {
 			const next = updater(current);
 			if (next === current) return current;
 			const store = getTabsStore(launcherTitle);
 			store.write(currentCwdRef.current, next);
-			try { localStorage.setItem(WORKBENCH_TABS_STORAGE_KEY, store.serialize()); } catch {}
+			persistTabsStore(store, next);
 			return next;
 		});
 	}
@@ -919,6 +945,7 @@ export function WorkbenchSidePane({
 						key={activeTab.id}
 						cwd={cwd}
 						tab={activeTab}
+						storageWarning={storageWarningTabIds.includes(activeTab.id)}
 						onUpdate={(patch) => mutateTabs((state) => updateWorkbenchTab(state, activeTab.id, patch))}
 						onSaved={() => { setListingRevision((value) => value + 1); setGitRevision((value) => value + 1); }}
 					/>

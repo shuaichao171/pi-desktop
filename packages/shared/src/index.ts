@@ -1298,8 +1298,12 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   readWorkspaceFile(relativePath: string): Promise<string>;
   /** Creates an empty file or folder inside a workspace directory (4.6). */
   createWorkspaceEntry(parentPath: string, name: string, kind: 'file' | 'directory'): Promise<void>;
-  /** Writes UTF-8 text content into a file inside the active workspace (creating parent folders only within the root). */
-  writeWorkspaceFile?(relativePath: string, content: string): Promise<void>;
+  /** Writes UTF-8 text content into a file inside the active workspace. Pass `{ overwrite: false }` to refuse replacing an existing file atomically. */
+  writeWorkspaceFile?(
+    relativePath: string,
+    content: string,
+    options?: { overwrite?: boolean },
+  ): Promise<{ saved: true } | { saved: false; reason: 'exists' } | void>;
   /** Renames a file or folder within its directory (4.6). */
   renameWorkspaceEntry(path: string, newName: string): Promise<void>;
   /** Moves a file or folder to the OS trash (4.6). */
