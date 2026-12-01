@@ -24,7 +24,7 @@ export function validateProjectName(value: unknown, locale: AppLocale): string {
 	return value;
 }
 
-type DirectoryIdentity = { dev: number; ino: number; birthtimeMs: number };
+type DirectoryIdentity = { dev: bigint; ino: bigint; birthtimeNs: bigint };
 
 /** Creates only new folders. A failed registration can retry its own unchanged folder. */
 export function createProjectCreator(options: {
@@ -47,8 +47,8 @@ export function createProjectCreator(options: {
 				let reuse = false;
 				if (pending) {
 					try {
-						const current = await lstat(target);
-						reuse = current.isDirectory() && current.dev === pending.dev && current.ino === pending.ino && current.birthtimeMs === pending.birthtimeMs;
+						const current = await lstat(target, { bigint: true });
+						reuse = current.isDirectory() && current.dev === pending.dev && current.ino === pending.ino && current.birthtimeNs === pending.birthtimeNs;
 						if (!reuse) throw conflict();
 					} catch (error) {
 						if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -57,8 +57,8 @@ export function createProjectCreator(options: {
 				}
 				if (!reuse) {
 					await mkdir(target);
-					const created = await lstat(target);
-					pendingRegistrations.set(target, { dev: created.dev, ino: created.ino, birthtimeMs: created.birthtimeMs });
+					const created = await lstat(target, { bigint: true });
+					pendingRegistrations.set(target, { dev: created.dev, ino: created.ino, birthtimeNs: created.birthtimeNs });
 				}
 			} catch (error) {
 				const code = (error as NodeJS.ErrnoException).code;
