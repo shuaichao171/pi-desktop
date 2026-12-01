@@ -26,9 +26,6 @@
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.6.0",
-    "@noble/curves": "1.9.7",
-    "@noble/hashes": "1.8.0",
-    "ws": "8.23.1",
     "yaml": "2.9.0"
   }
 }

@@ -18,6 +18,9 @@ registerHooks({
       return nextResolve(new URL(`../../../packages/shared/src/${specifier.split('/').at(-1)}.ts`, import.meta.url).href, context);
     }
     if (specifier === './webRtcIdentity') return nextResolve(new URL(`${specifier}.ts`, context.parentURL).href, context);
+    // CI installs only the mobile project's dependencies. The shared source is
+    // outside that subtree, so resolve its compression library from this project.
+    if (specifier === 'fflate') return nextResolve(specifier, { ...context, parentURL: import.meta.url });
     return nextResolve(specifier, context);
   },
 });
