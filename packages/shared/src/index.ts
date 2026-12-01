@@ -181,6 +181,7 @@ export const IPC_CHANNELS = {
   workspaceSearchFiles: 'workspace:search-files',
   workspaceReadFile: 'workspace:read-file',
   workspaceCreateEntry: 'workspace:create-entry',
+  workspaceWriteFile: 'workspace:write-file',
   workspaceRenameEntry: 'workspace:rename-entry',
   workspaceDeleteEntry: 'workspace:delete-entry',
   resultFileOpen: 'result-file:open',
@@ -1297,6 +1298,8 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   readWorkspaceFile(relativePath: string): Promise<string>;
   /** Creates an empty file or folder inside a workspace directory (4.6). */
   createWorkspaceEntry(parentPath: string, name: string, kind: 'file' | 'directory'): Promise<void>;
+  /** Writes UTF-8 text content into a file inside the active workspace (creating parent folders only within the root). */
+  writeWorkspaceFile?(relativePath: string, content: string): Promise<void>;
   /** Renames a file or folder within its directory (4.6). */
   renameWorkspaceEntry(path: string, newName: string): Promise<void>;
   /** Moves a file or folder to the OS trash (4.6). */

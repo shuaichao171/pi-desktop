@@ -445,6 +445,32 @@ export class WorkbenchService {
 		}
 	}
 
+	/** Writes UTF-8 text content to a workspace file (new or existing), guarding workspace boundaries. */
+	async writeWorkspaceFile(relativePath: string, content: string): Promise<void> {
+		if (typeof relativePath !== 'string' || !relativePath.trim()) throw new Error('文件路径不能为空');
+		if (typeof content !== 'string') throw new Error('文件内容无效');
+		if (Buffer.byteLength(content, 'utf8') > MAX_PREVIEW_BYTES) throw new Error('文件内容超过保存限制（1 MB）');
+		const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+		const segments = normalized.split('/');
+		if (segments.length === 0) throw new Error('文件路径无效');
+		for (const segment of segments) WorkbenchService.validateEntryName(segment);
+		const fileName = segments.pop()!;
+		const parentRelative = segments.join('/');
+		const generation = this.commandGeneration;
+		const approvedCwd = this.getWorkspace();
+		const { root, path: parent } = await this.resolveEntry(parentRelative);
+		if (!(await stat(parent)).isDirectory()) throw new Error('目标目录不是文件夹');
+		const target = resolve(parent, fileName);
+		if (!isBeneath(root, target)) throw new Error('目标不属于当前工作区');
+		const existing = await lstat(target).catch((error: unknown) => {
+			if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+			throw error;
+		});
+		if (existing && (existing.isSymbolicLink() || !existing.isFile())) throw new Error('目标不是可写文件');
+		await this.mutateGuard(generation, approvedCwd, root);
+		await writeFile(target, content, 'utf8');
+	}
+
 	/** Renames a file or folder inside its directory (4.6). */
 	async renameEntry(relativePath: string, newName: string): Promise<void> {
 		WorkbenchService.validateEntryName(newName);

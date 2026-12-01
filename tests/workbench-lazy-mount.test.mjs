@@ -122,6 +122,7 @@ function mountShell(storage, chatState = { appInfo: { platform: 'win32' }, cwd: 
 	// 各组件以唯一 symbol 作为元素类型，测试据此在渲染树里定位元素。
 	const WORKBENCH = Symbol('WorkbenchSidePane');
 	const TOP_BAR = Symbol('TopBar');
+	const CONVERSATION_HEADER = Symbol('ConversationHeader');
 	const SIDEBAR = Symbol('Sidebar');
 	const SEARCH_DIALOG = Symbol('SearchDialog');
 	const context = {
@@ -155,6 +156,7 @@ function mountShell(storage, chatState = { appInfo: { platform: 'win32' }, cwd: 
 				writeColorPreferences: (prefs) => themeColors.writeColorPreferences(prefs, storage),
 			};
 			if (specifier === './TopBar') return { TopBar: TOP_BAR };
+			if (specifier === './ConversationHeader') return { ConversationHeader: CONVERSATION_HEADER };
 			if (specifier === './Sidebar') return { Sidebar: SIDEBAR };
 			if (specifier === './ChatView') return { ChatView: Symbol('ChatView') };
 			if (specifier === './ScopedErrorBoundary') return { ScopedErrorBoundary: Symbol('ScopedErrorBoundary') };
@@ -165,6 +167,7 @@ function mountShell(storage, chatState = { appInfo: { platform: 'win32' }, cwd: 
 			if (specifier === './WindowControls') return { WindowControls: Symbol('WindowControls') };
 			if (specifier === './UpdateNotice') return { UpdateNotice: Symbol('UpdateNotice') };
 			if (specifier === './OperationFeedback') return { OperationFeedback: Symbol('OperationFeedback') };
+			if (specifier === '../operationFeedback') return { operationFeedback: { show() {} }, runWithFeedback: async ({ run }) => run() };
 			if (specifier === './FolderProjectDropZone') return { FolderProjectDropZone: Symbol('FolderProjectDropZone') };
 			if (specifier === './ResultFilePreviewDialog') return { ResultFilePreviewDialogRoot: Symbol('ResultFilePreviewDialogRoot') };
 			if (specifier === '../resultFilePressRescue') return { installResultFilePressRescue: () => {} };
@@ -174,7 +177,7 @@ function mountShell(storage, chatState = { appInfo: { platform: 'win32' }, cwd: 
 	};
 	vm.runInNewContext(source, context);
 	return {
-		types: { WORKBENCH, TOP_BAR, SIDEBAR, SEARCH_DIALOG },
+		types: { WORKBENCH, TOP_BAR, CONVERSATION_HEADER, SIDEBAR, SEARCH_DIALOG },
 		keydownCapture,
 		// 每次调用都重新渲染并冲刷副作用；无状态变化时结果与上次一致。
 		getTree: () => render(() => context.exports.AppShell()),
@@ -186,8 +189,8 @@ test('工作台按首次打开挂载，关闭再打开不卸载重置', () => {
 	// 未打开：懒加载的工作台不在渲染树中（连同文件树/Git 图/终端子树）。
 	assert.equal(findAll(getTree(), types.WORKBENCH).length, 0, '未打开时工作台不应挂载');
 
-	// 顶栏开关首次打开：同一次提交内完成挂载且 open=true。
-	const toggle = () => findAll(getTree(), types.TOP_BAR)[0].props.onToggleWorkbench();
+	// 对话右上角「显示标签页」按钮首次打开：同一次提交内完成挂载且 open=true。
+	const toggle = () => findAll(getTree(), types.CONVERSATION_HEADER)[0].props.onToggleWorkbench();
 	toggle();
 	let pane = findAll(getTree(), types.WORKBENCH);
 	assert.equal(pane.length, 1, '首次打开后工作台应挂载');
@@ -204,6 +207,17 @@ test('工作台按首次打开挂载，关闭再打开不卸载重置', () => {
 	pane = findAll(getTree(), types.WORKBENCH);
 	assert.equal(pane.length, 1);
 	assert.equal(pane[0].props.open, true);
+});
+
+test('未挂载时从摘要弹层点击「更改」会挂载工作台并切到变更标签页', () => {
+	const { types, getTree } = mountShell(memoryStorage());
+	assert.equal(findAll(getTree(), types.WORKBENCH).length, 0);
+	findAll(getTree(), types.CONVERSATION_HEADER)[0].props.onOpenChanges();
+	const pane = findAll(getTree(), types.WORKBENCH);
+	assert.equal(pane.length, 1);
+	assert.equal(pane[0].props.open, true);
+	assert.equal(pane[0].props.tabRequest.kind, 'git');
+	assert.equal(pane[0].props.tabRequest.requestId, 1);
 });
 
 test('未挂载时 terminalRequest（侧栏打开终端与快捷键）仍生效', () => {

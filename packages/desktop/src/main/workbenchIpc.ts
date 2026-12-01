@@ -98,6 +98,10 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 		if (typeof parentPath !== 'string' || typeof name !== 'string' || (kind !== 'file' && kind !== 'directory')) throw new Error('新建参数无效');
 		return service.createEntry(parentPath, name, kind);
 	});
+	handleRendererInvoke(IPC_CHANNELS.workspaceWriteFile, (_event, relativePath: unknown, content: unknown) => {
+		if (typeof relativePath !== 'string' || typeof content !== 'string') throw new Error('写入参数无效');
+		return service.writeWorkspaceFile(relativePath, content);
+	});
 	handleRendererInvoke(IPC_CHANNELS.workspaceRenameEntry, (_event, path: unknown, newName: unknown) => {
 		if (typeof path !== 'string' || typeof newName !== 'string') throw new Error('重命名参数无效');
 		return service.renameEntry(path, newName);

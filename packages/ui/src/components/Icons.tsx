@@ -71,7 +71,13 @@ export type IconName =
 	| 'palette'
 	| 'cloud'
 	| 'cpu'
-	| 'user';
+	| 'user'
+	| 'summary'
+	| 'messagePlus'
+	| 'diffSquare'
+	| 'fileText'
+	| 'expandCorners'
+	| 'externalLink';
 
 const paths: Record<IconName, ReactNode> = {
 	image: <><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8" cy="8" r="1.5" /><path d="m21 15-5-5L5 21" /></>,
@@ -145,6 +151,12 @@ const paths: Record<IconName, ReactNode> = {
 	file: <><path d="M6 3h8l4 4v14H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z" /><path d="M14 3v5h5" /></>,
 	gitBranch: <><circle cx="6" cy="5" r="2" /><circle cx="6" cy="19" r="2" /><circle cx="18" cy="7" r="2" /><path d="M6 7v10M18 9a8 8 0 0 1-8 8H8" /></>,
 	terminal: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="m7 9 3 3-3 3M12 15h5" /></>,
+	summary: <><circle cx="6" cy="8" r="2.2" /><circle cx="6" cy="16" r="2.2" /><path d="M11.5 8h7.5M11.5 16h7.5" /></>,
+	messagePlus: <><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2v-9.5A7.5 7.5 0 0 1 10.5 4h2A7.5 7.5 0 0 1 20 11.5Z" /><path d="M11.5 8.5v6M8.5 11.5h6" /></>,
+	diffSquare: <><rect x="4" y="4" width="16" height="16" rx="3" /><path d="M9 10h6M12 7v6M9 16h6" /></>,
+	fileText: <><path d="M6 3h8l4 4v14H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z" /><path d="M14 3v4h4M8 12h8M8 16h6" /></>,
+	expandCorners: <><path d="M9 4H4v5M15 20h5v-5" /></>,
+	externalLink: <><path d="M14 4h6v6M10 14 20 4M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" /></>,
 };
 
 export function Icon({ name, ...props }: SVGProps<SVGSVGElement> & { name: IconName }) {

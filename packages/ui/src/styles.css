@@ -1353,10 +1353,6 @@ html:has(dialog[open]) .pd-app-shell.is-frameless .pd-settings-overlay::before {
 .pd-workbench-header h2 { margin: 0; color: var(--pd-text); font-size: var(--pd-font-base); font-weight: var(--pd-weight-semibold); white-space: nowrap; }
 .pd-workbench-heading { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .pd-workbench-project { display: inline-block; min-width: 0; max-width: 200px; overflow: hidden; padding: 1px 8px; border-radius: var(--pd-radius-pill); background: color-mix(in srgb, var(--pd-text) 8%, transparent); color: var(--pd-text-subtle); font-size: var(--pd-font-xs); line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
-/* In the docked layout the window controls sit over the header's right end and the
-   title-bar toggle already closes the panel, so the header leaves room and drops its own ✕. */
-.is-frameless .pd-workbench[role='complementary'] .pd-workbench-header { padding-right: 152px; }
-.is-frameless .pd-workbench[role='complementary'] .pd-workbench-close { display: none; }
 .pd-workbench-header button { -webkit-app-region: no-drag; }
 .pd-workbench-tabs { margin: 8px 10px; }
 .pd-workbench-body { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; border-top: 1px solid var(--pd-border-soft); }

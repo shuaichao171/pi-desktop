@@ -1,0 +1,280 @@
+import { workspaceMemoryKey } from './workbenchMemory.ts';
+
+export type WorkbenchTabKind = 'launcher' | 'git' | 'terminal' | 'files' | 'file' | 'command' | 'page' | 'web';
+
+export interface WorkbenchTabItem {
+	id: string;
+	kind: WorkbenchTabKind;
+	title: string;
+	/** Workspace-relative file path for `file` tabs and saved `page` tabs. */
+	path?: string;
+	/** Normalized http(s) URL for `web` tabs. */
+	url?: string;
+	/** Draft text body for `page` tabs. */
+	content?: string;
+	/** Whether a `page` tab has unsaved edits. */
+	dirty?: boolean;
+}
+
+export interface WorkbenchTabsState {
+	tabs: WorkbenchTabItem[];
+	activeId: string;
+}
+
+export const WORKBENCH_TABS_STORAGE_KEY = 'pi-desktop.workbench-tabs.v1';
+const MAX_STORED_WORKSPACES = 30;
+const MAX_TABS_PER_WORKSPACE = 16;
+const MAX_STORED_PAGE_CHARS = 32_768;
+
+const KNOWN_WEB_TLDS = new Set([
+	'com', 'org', 'net', 'io', 'dev', 'app', 'ai', 'cn', 'co', 'me', 'gov', 'edu',
+	'gg', 'xyz', 'site', 'cloud', 'tech', 'page', 'sh', 'tv', 'uk', 'jp', 'de',
+	'fr', 'au', 'ca', 'in', 'info', 'biz', 'cc', 'pro', 'run', 'tools', 'local',
+]);
+
+let tabSequence = 0;
+function nextTabId(prefix: string): string {
+	tabSequence += 1;
+	return `${prefix}-${Date.now().toString(36)}-${tabSequence.toString(36)}`;
+}
+
+function isSafeRelativePath(value: unknown): value is string {
+	return typeof value === 'string'
+		&& value.length > 0
+		&& value.length <= 4096
+		&& !/^(?:[a-z]:|[\\/])|(?:^|[\\/])\.\.(?:[\\/]|$)|[\u0000-\u001f]/i.test(value);
+}
+
+/**
+ * Recognizes explicit http(s) URLs, localhost/loopback addresses, www.* domains,
+ * and standard web domains (without confusing source filenames like `App.tsx`
+ * or `styles.css` for URLs).
+ */
+export function normalizeWebUrlInput(raw: string): string | null {
+	const trimmed = raw.trim();
+	if (!trimmed || /\s/.test(trimmed)) return null;
+	if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https?:/i.test(trimmed)) {
+		// Allow host:port such as localhost:5173 or 127.0.0.1:3000; reject other schemes (file:, javascript:, data:).
+		if (!/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})(?:[/?#].*)?$/i.test(trimmed)) return null;
+	}
+	let candidate: string | null = null;
+	if (/^https?:\/\//i.test(trimmed)) {
+		candidate = trimmed;
+	} else if (/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?(?:[/?#].*)?$/i.test(trimmed)) {
+		candidate = `http://${trimmed}`;
+	} else if (/^www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/:?#].*)?$/i.test(trimmed)) {
+		candidate = `https://${trimmed}`;
+	} else {
+		const match = /^([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d{1,5})?(?:[/?#].*)?$/i.exec(trimmed);
+		if (match) {
+			const host = match[1]!;
+			const tld = host.split('.').at(-1)?.toLowerCase() ?? '';
+			if (KNOWN_WEB_TLDS.has(tld)) candidate = `https://${trimmed}`;
+		}
+	}
+	if (!candidate) return null;
+	try {
+		const parsed = new URL(candidate);
+		if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+		if (!parsed.hostname) return null;
+		return parsed.toString();
+	} catch {
+		return null;
+	}
+}
+
+export function webTabTitle(url: string): string {
+	try {
+		const parsed = new URL(url);
+		const host = parsed.hostname.replace(/^www\./i, '');
+		return parsed.port ? `${host}:${parsed.port}` : host;
+	} catch {
+		return url;
+	}
+}
+
+export function fileTabTitle(path: string): string {
+	return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+}
+
+export function createLauncherTab(title: string): WorkbenchTabItem {
+	return { id: nextTabId('new'), kind: 'launcher', title };
+}
+
+export function createInitialWorkbenchTabs(launcherTitle: string): WorkbenchTabsState {
+	const tab = createLauncherTab(launcherTitle);
+	return { tabs: [tab], activeId: tab.id };
+}
+
+export function getActiveWorkbenchTab(state: WorkbenchTabsState): WorkbenchTabItem {
+	return state.tabs.find((item) => item.id === state.activeId) ?? state.tabs[0]!;
+}
+
+/**
+ * Replaces the active launcher tab in-place when launching a tool/file/URL from
+ * it, so empty "New tab" pills do not pile up. Otherwise appends a new tab
+ * (bounded to MAX_TABS_PER_WORKSPACE).
+ */
+function insertTab(state: WorkbenchTabsState, tab: WorkbenchTabItem): WorkbenchTabsState {
+	const active = getActiveWorkbenchTab(state);
+	if (active?.kind === 'launcher') {
+		const nextTabs = state.tabs.map((item) => (item.id === active.id ? tab : item));
+		return { tabs: nextTabs, activeId: tab.id };
+	}
+	const nextTabs = [...state.tabs, tab];
+	while (nextTabs.length > MAX_TABS_PER_WORKSPACE) nextTabs.shift();
+	return { tabs: nextTabs, activeId: tab.id };
+}
+
+export function openSingletonWorkbenchTab(
+	state: WorkbenchTabsState,
+	kind: 'git' | 'terminal' | 'files' | 'command',
+	title: string,
+): WorkbenchTabsState {
+	const existing = state.tabs.find((item) => item.kind === kind);
+	if (existing) return { ...state, activeId: existing.id };
+	return insertTab(state, { id: nextTabId(kind), kind, title });
+}
+
+export function openFileWorkbenchTab(state: WorkbenchTabsState, path: string): WorkbenchTabsState {
+	const normalized = path.replace(/\\/g, '/').replace(/^\/+/, '');
+	const existing = state.tabs.find((item) => item.kind === 'file' && item.path === normalized);
+	if (existing) return { ...state, activeId: existing.id };
+	return insertTab(state, { id: nextTabId('file'), kind: 'file', title: fileTabTitle(normalized), path: normalized });
+}
+
+export function openWebWorkbenchTab(state: WorkbenchTabsState, url: string): WorkbenchTabsState {
+	const normalized = normalizeWebUrlInput(url);
+	if (!normalized) return state;
+	const existing = state.tabs.find((item) => item.kind === 'web' && item.url === normalized);
+	if (existing) return { ...state, activeId: existing.id };
+	return insertTab(state, { id: nextTabId('web'), kind: 'web', title: webTabTitle(normalized), url: normalized });
+}
+
+export function openPageWorkbenchTab(state: WorkbenchTabsState, defaultTitle: string): WorkbenchTabsState {
+	return insertTab(state, { id: nextTabId('page'), kind: 'page', title: defaultTitle, content: '', dirty: false });
+}
+
+export function openNewLauncherWorkbenchTab(state: WorkbenchTabsState, launcherTitle: string): WorkbenchTabsState {
+	const existing = state.tabs.find((item) => item.kind === 'launcher');
+	if (existing) return { ...state, activeId: existing.id };
+	const tab = createLauncherTab(launcherTitle);
+	const nextTabs = [...state.tabs, tab];
+	while (nextTabs.length > MAX_TABS_PER_WORKSPACE) nextTabs.shift();
+	return { tabs: nextTabs, activeId: tab.id };
+}
+
+export function updateWorkbenchTab(
+	state: WorkbenchTabsState,
+	id: string,
+	patch: Partial<Pick<WorkbenchTabItem, 'title' | 'path' | 'url' | 'content' | 'dirty'>>,
+): WorkbenchTabsState {
+	let changed = false;
+	const tabs = state.tabs.map((item) => {
+		if (item.id !== id) return item;
+		changed = true;
+		return { ...item, ...patch };
+	});
+	return changed ? { ...state, tabs } : state;
+}
+
+/**
+ * Closes a tab. Closing a non-launcher last tab resets to a fresh launcher tab;
+ * closing the sole launcher tab signals `{ shouldClosePane: true }` so the
+ * right-side workbench folds away cleanly.
+ */
+export function closeWorkbenchTab(
+	state: WorkbenchTabsState,
+	id: string,
+	launcherTitle: string,
+): { state: WorkbenchTabsState; shouldClosePane: boolean } {
+	const index = state.tabs.findIndex((item) => item.id === id);
+	if (index < 0) return { state, shouldClosePane: false };
+	const target = state.tabs[index]!;
+	if (state.tabs.length === 1) {
+		if (target.kind === 'launcher') {
+			return { state, shouldClosePane: true };
+		}
+		return { state: createInitialWorkbenchTabs(launcherTitle), shouldClosePane: false };
+	}
+	const remaining = state.tabs.filter((item) => item.id !== id);
+	const nextActive = state.activeId === id
+		? remaining[Math.min(index, remaining.length - 1)]!.id
+		: state.activeId;
+	return { state: { tabs: remaining, activeId: nextActive }, shouldClosePane: false };
+}
+
+function sanitizeTab(raw: unknown): WorkbenchTabItem | null {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	const item = raw as Record<string, unknown>;
+	const kind = item.kind;
+	if (kind !== 'launcher' && kind !== 'git' && kind !== 'terminal' && kind !== 'files' && kind !== 'file' && kind !== 'command' && kind !== 'page' && kind !== 'web') {
+		return null;
+	}
+	const id = typeof item.id === 'string' && item.id.trim() ? item.id.slice(0, 64) : nextTabId(kind);
+	const title = typeof item.title === 'string' && item.title.trim() ? item.title.slice(0, 200) : kind;
+	if (kind === 'file') {
+		if (!isSafeRelativePath(item.path)) return null;
+		return { id, kind, title: fileTabTitle(item.path), path: item.path };
+	}
+	if (kind === 'web') {
+		const url = typeof item.url === 'string' ? normalizeWebUrlInput(item.url) : null;
+		if (!url) return null;
+		return { id, kind, title: webTabTitle(url), url };
+	}
+	if (kind === 'page') {
+		const content = typeof item.content === 'string' ? item.content.slice(0, MAX_STORED_PAGE_CHARS) : '';
+		const path = isSafeRelativePath(item.path) ? item.path : undefined;
+		return { id, kind, title, ...(path ? { path } : {}), content, dirty: Boolean(item.dirty) };
+	}
+	return { id, kind, title };
+}
+
+export function sanitizeWorkbenchTabsState(raw: unknown, launcherTitle: string): WorkbenchTabsState {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return createInitialWorkbenchTabs(launcherTitle);
+	const record = raw as Record<string, unknown>;
+	const list = Array.isArray(record.tabs) ? record.tabs.map(sanitizeTab).filter((item): item is WorkbenchTabItem => item !== null).slice(0, MAX_TABS_PER_WORKSPACE) : [];
+	if (list.length === 0) return createInitialWorkbenchTabs(launcherTitle);
+	const activeId = typeof record.activeId === 'string' && list.some((item) => item.id === record.activeId)
+		? record.activeId
+		: list[0]!.id;
+	return { tabs: list, activeId };
+}
+
+export class WorkbenchTabsStore {
+	private entries = new Map<string, WorkbenchTabsState>();
+
+	constructor(serialized?: string | null, launcherTitle = '新标签页') {
+		try {
+			const parsed = JSON.parse(serialized ?? '[]');
+			if (Array.isArray(parsed)) {
+				for (const pair of parsed) {
+					if (Array.isArray(pair) && typeof pair[0] === 'string') {
+						this.write(pair[0], sanitizeWorkbenchTabsState(pair[1], launcherTitle));
+					}
+				}
+			}
+		} catch {
+			// Damaged storage starts cleanly with a launcher tab.
+		}
+	}
+
+	read(cwd: string, launcherTitle: string): WorkbenchTabsState {
+		const key = workspaceMemoryKey(cwd);
+		return (key ? this.entries.get(key) : undefined) ?? createInitialWorkbenchTabs(launcherTitle);
+	}
+
+	write(cwd: string, state: WorkbenchTabsState): void {
+		const key = workspaceMemoryKey(cwd);
+		if (!key) return;
+		this.entries.delete(key);
+		this.entries.set(key, state);
+		while (this.entries.size > MAX_STORED_WORKSPACES) {
+			this.entries.delete(this.entries.keys().next().value!);
+		}
+	}
+
+	serialize(): string {
+		return JSON.stringify([...this.entries]);
+	}
+}
