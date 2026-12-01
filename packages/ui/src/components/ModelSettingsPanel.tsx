@@ -11,6 +11,8 @@ import { HoverTooltip } from './HoverTooltip';
 import { providerInitial, providerMarkStyle } from '../providerMark';
 import './modelSettingsPanel.css';
 import { advertisedThinkingMap, supportedThinkingLevels, THINKING_LEVELS, toggleThinkingLevel } from '../thinkingLevelMapEditor';
+import { CcSwitchImportError, parseCcSwitchLink, type CcSwitchImport } from '../ccSwitchImport';
+import { CcSwitchProtocolControls } from './CcSwitchProtocolControls';
 
 const PROTOCOLS: { value: UiProviderApi; label: string }[] = [
 	{ value: 'openai-completions', label: 'OpenAI Chat Completions' },
@@ -127,23 +129,26 @@ function ModelFields({ draft, onChange, disabled, t, idReadOnly = false }: { dra
 	</>;
 }
 
-function ProviderEditor({ provider, template, disabled, onSave, onCancel, autoDiscover = false, mode = 'create', onDirtyChange, onSaveReady }: { provider?: UiModelProvider; template?: ProviderTemplate; disabled: boolean; onSave(request: UiSaveCustomProviderRequest): Promise<boolean>; onCancel(): void; autoDiscover?: boolean; mode?: 'create' | 'connection' | 'discover'; onDirtyChange?(dirty: boolean): void; onSaveReady?(save: DraftSaver | null): void }) {
+function ProviderEditor({ provider, template, imported, disabled, onSave, onCancel, autoDiscover = false, mode = 'create', onDirtyChange, onSaveReady }: { provider?: UiModelProvider; template?: ProviderTemplate; imported?: CcSwitchImport; disabled: boolean; onSave(request: UiSaveCustomProviderRequest): Promise<boolean>; onCancel(): void; autoDiscover?: boolean; mode?: 'create' | 'connection' | 'discover'; onDirtyChange?(dirty: boolean): void; onSaveReady?(save: DraftSaver | null): void }) {
 	const { t } = useT();
 	const bridge = useChatStore((state) => state.bridge);
-	const [id, setId] = useState(provider?.provider ?? template?.id ?? '');
-	const [name, setName] = useState(provider?.name ?? template?.name ?? '');
-	const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? template?.baseUrl ?? '');
-	const [api, setApi] = useState<UiProviderApi>((provider?.api as UiProviderApi) ?? template?.api ?? 'openai-completions');
+	const [id, setId] = useState(provider?.provider ?? imported?.id ?? template?.id ?? '');
+	const [name, setName] = useState(provider?.name ?? imported?.name ?? template?.name ?? '');
+	const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? imported?.baseUrl ?? template?.baseUrl ?? '');
+	const [api, setApi] = useState<UiProviderApi>((provider?.api as UiProviderApi) ?? imported?.api ?? template?.api ?? 'openai-completions');
 	const [keyVisible, setKeyVisible] = useState(false);
-	const [apiKey, setApiKey] = useState('');
-	const [headers, setHeaders] = useState<HeaderDraft[]>(() => (provider?.headerNames ?? []).map((name, key) => ({ key, name, value: '', stored: true })));
-	const [headersChanged, setHeadersChanged] = useState(false);
+	const [apiKey, setApiKey] = useState(imported?.apiKey ?? '');
+	const [headers, setHeaders] = useState<HeaderDraft[]>(() => imported ? Object.entries(imported.headers).map(([name, value], key) => ({ key, name, value, stored: false })) : (provider?.headerNames ?? []).map((name, key) => ({ key, name, value: '', stored: true })));
+	const [headersChanged, setHeadersChanged] = useState(Boolean(imported));
+	const [includeHeaders, setIncludeHeaders] = useState(!imported);
+	const [includeUsage, setIncludeUsage] = useState(false);
+	const [headersVisible, setHeadersVisible] = useState(false);
 	const nextHeaderKey = useRef(headers.length);
 	const [useSystemProxy, setUseSystemProxy] = useState<boolean | undefined>(provider ? provider.useSystemProxy : true);
 	const proxyRef = useRef<HTMLInputElement>(null);
 	const [manualEnabled, setManualEnabled] = useState(false);
 	const [firstModel, setFirstModel] = useState(() => modelDraft());
-	const [imports, setImports] = useState<ImportedDraft[]>([]);
+	const [imports, setImports] = useState<ImportedDraft[]>(() => (imported?.models ?? []).map(id => discoveredDraft({ id })));
 	const [importSearch, setImportSearch] = useState('');
 	const [expandedImport, setExpandedImport] = useState<string | null>(null);
 	const [discovery, setDiscovery] = useState<{ count: number; preserved: number; warnings: string[] } | null>(null);
@@ -155,10 +160,10 @@ function ProviderEditor({ provider, template, disabled, onSave, onCancel, autoDi
 	const busy = disabled || discovering;
 	const selectedImports = imports.filter((item) => item.selected);
 	const matchingImports = imports.filter((item) => `${item.draft.id} ${item.draft.name}`.toLocaleLowerCase().includes(importSearch.trim().toLocaleLowerCase()));
-	const draftValue = JSON.stringify({ id, name, baseUrl, api, apiKey, headers, headersChanged, useSystemProxy, manualEnabled, firstModel, imports });
+	const draftValue = JSON.stringify({ id, name, baseUrl, api, apiKey, headers, headersChanged, includeHeaders, includeUsage, useSystemProxy, manualEnabled, firstModel, imports });
 	const initialValue = useRef(draftValue);
 	const initialConnection = useRef(provider ? connectionIdentity(provider) : null);
-	const dirty = initialValue.current !== draftValue;
+	const dirty = Boolean(imported) || initialValue.current !== draftValue;
 	useEffect(() => { onDirtyChange?.(dirty); return () => onDirtyChange?.(false); }, [dirty, onDirtyChange]);
 	useLayoutEffect(() => { if (proxyRef.current) proxyRef.current.indeterminate = useSystemProxy === undefined; }, [useSystemProxy]);
 	useEffect(() => {
@@ -180,10 +185,10 @@ function ProviderEditor({ provider, template, disabled, onSave, onCancel, autoDi
 	function invalidateDiscovery() {
 		// 调用者先捕获输入值，再清理目录状态，避免同步渲染后读取到旧 DOM 值。
 		requestGeneration.current += 1;
-		setDiscovering(false); setImports([]); setDiscovery(null); setExpandedImport(null); setError(null);
+		setDiscovering(false); setImports(previous => imported ? previous.filter(item => imported.models.includes(item.id)) : []); setDiscovery(null); setExpandedImport(null); setError(null);
 	}
 	function headerValues(): UiProviderHeaders | undefined {
-		if (!headersChanged) return undefined;
+		if (!headersChanged || (imported && !includeHeaders)) return undefined;
 		const values: UiProviderHeaders = Object.create(null);
 		const seen = new Set<string>();
 		for (const header of headers) {
@@ -220,7 +225,14 @@ function ProviderEditor({ provider, template, disabled, onSave, onCancel, autoDi
 			const additions = [...unique.values()].filter((model) => !existing.has(model.id));
 			setImports((previous) => {
 				const drafts = new Map(previous.map((item) => [item.id, item]));
-				return additions.map((model) => drafts.get(model.id) ?? discoveredDraft(model));
+				const next = additions.map((model) => {
+					const previous = drafts.get(model.id);
+					// Link models start as capability-free placeholders, not user edits.
+					// Fill untouched placeholders from discovery, but preserve edited drafts.
+					if (previous && imported?.models.includes(model.id) && JSON.stringify(previous.draft) === JSON.stringify(modelDraft({ id: model.id }))) return { ...discoveredDraft(model), selected: previous.selected };
+					return previous ?? discoveredDraft(model);
+				});
+				return [...next, ...previous.filter(item => imported?.models.includes(item.id) && !unique.has(item.id))];
 			});
 			setDiscovery({ count: unique.size, preserved: unique.size - additions.length, warnings: result.warnings });
 		} catch (reason) {
@@ -255,13 +267,16 @@ function ProviderEditor({ provider, template, disabled, onSave, onCancel, autoDi
 		const models = [...(provider?.models.map(serializeModel) ?? []), ...additions as UiCustomProviderModel[]];
 		if (!models.length) { setError(t('settings.providerChooseModels')); return false; }
 		if (new Set(models.map((model) => model.id)).size !== models.length) { setError(t('settings.customModelDuplicate')); return false; }
-		const saved = await onSave({ ...connection, provider: id.trim(), name: name.trim() || undefined, baseUrl: baseUrl.trim(), api, models, mode: provider ? 'update' : 'create' });
+		const saved = await onSave({ ...connection, provider: id.trim(), name: name.trim() || undefined, baseUrl: baseUrl.trim(), api, models, mode: provider ? 'update' : 'create', ...(includeUsage && imported?.usage ? { usageQuery: { enabled: false, template: 'general', ...imported.usage } } : {}) });
 		if (saved) setApiKey('');
 		return saved;
 	}
 	useEffect(() => { onSaveReady?.(() => submit()); return () => onSaveReady?.(null); });
 	return <form className={`pd-model-settings-form is-${mode}`} data-provider-editor={provider ? 'edit' : 'create'} onSubmit={(event) => void submit(event)}>
 		{error && <div className="pd-settings-error" role="alert">{error}</div>}
+		{imported && <section className="pd-cc-import-review" aria-label={t('settings.ccImport.review')}><strong>{t('settings.ccImport.review')}</strong><p className="pd-model-settings-notice">{t('settings.ccImport.reviewHint')}</p>{imported.warnings.map(warning => <p key={warning} className="pd-model-settings-notice">{t(`settings.ccImport.warning.${warning}`)}</p>)}</section>}
+		{imported && headers.length > 0 && <label className="pd-model-settings-check"><input type="checkbox" data-field="ccswitch.headers" checked={includeHeaders} disabled={busy} onChange={(event) => setIncludeHeaders(event.target.checked)} />{t('settings.ccImport.headers')}</label>}
+		{imported?.usage && <section className="pd-cc-import-review"><label className="pd-model-settings-check"><input type="checkbox" data-field="ccswitch.usage" checked={includeUsage} disabled={busy} onChange={(event) => setIncludeUsage(event.target.checked)} />{t('settings.ccImport.usage')}</label><p className="pd-model-settings-notice">{t('settings.ccImport.usageHint')}</p><details><summary>{t('settings.ccImport.script')}</summary><textarea className="pd-cc-import-script" readOnly value={imported.usage.script} aria-label={t('settings.ccImport.script')} /></details></section>}
 		{mode !== 'discover' && <>
 		{mode === 'create' && <label className="pd-model-settings-field">{t('settings.providerId')}<input data-field="provider.id" required value={id} onChange={(event) => { const value = event.target.value; invalidateDiscovery(); setId(value); }} disabled={busy || Boolean(provider)} spellCheck={false} autoComplete="off" placeholder="my-provider" /><small>{t('settings.providerIdHint')}</small></label>}
 		<label className="pd-model-settings-field">{t('settings.providerName')}<input data-field="provider.name" value={name} onChange={(event) => setName(event.target.value)} disabled={busy} placeholder={id || 'My provider'} /></label>
@@ -270,13 +285,14 @@ function ProviderEditor({ provider, template, disabled, onSave, onCancel, autoDi
 		{mode === 'create' && <label className="pd-model-settings-field">{t('settings.apiKey')}<span className="pd-model-key-row"><input data-field="provider.apiKey" type={keyVisible ? 'text' : 'password'} value={apiKey} onChange={(event) => { const value = event.target.value; invalidateDiscovery(); setApiKey(value); }} disabled={busy} autoComplete="new-password" spellCheck={false} placeholder={t(provider?.configured ? 'settings.replaceKey' : 'settings.enterKey')} /><button type="button" className="pd-model-key-reveal" data-action="toggle-key-visibility" disabled={busy} aria-label={t(keyVisible ? 'settings.hideApiKey' : 'settings.showApiKey')} aria-pressed={keyVisible} onClick={() => setKeyVisible(!keyVisible)}><Icon name={keyVisible ? 'eyeOff' : 'eye'} width="14" height="14" /></button></span><small>{t('settings.providerKeyOptional')}</small></label>}
 		</>}
 		{(mode !== 'discover' || !provider?.custom) && <>
-		<details className="pd-model-advanced"><summary>{t('settings.providerAdvanced')}</summary>
+		<details className="pd-model-advanced" open={imported ? true : undefined}><summary>{t('settings.providerAdvanced')}</summary>
 		<section className="pd-model-headers" aria-label={t('settings.providerHeaders')}>
 			<div className="pd-model-settings-subhead"><h4>{t('settings.providerHeaders')}</h4><button type="button" className="pd-btn pd-model-settings-button" data-action="add-header" disabled={busy} onClick={() => changeHeaders([...headers, { key: nextHeaderKey.current++, name: '', value: '', stored: false }])}><Icon name="plus" width="13" height="13" />{t('settings.providerHeaderAdd')}</button></div>
 			<p className="pd-model-settings-notice">{t('settings.providerHeadersHint')}</p>
+			{imported && headers.length > 0 && <label className="pd-model-settings-check"><input type="checkbox" data-field="ccswitch.revealHeaders" checked={headersVisible} onChange={(event) => setHeadersVisible(event.target.checked)} />{t('settings.ccImport.revealHeaders')}</label>}
 			{headers.map((header) => <div key={header.key} className="pd-model-header-row">
 				<label className="pd-model-settings-field"><span>{t('settings.providerHeaderName')}</span><input data-field="header.name" value={header.name} readOnly={header.stored} disabled={busy} placeholder="X-API-Version" spellCheck={false} autoComplete="off" onChange={(event) => changeHeaders(headers.map((item) => item.key === header.key ? { ...item, name: event.target.value } : item))} /></label>
-				<label className="pd-model-settings-field"><span>{t('settings.providerHeaderValue')}</span><input data-field="header.value" type="password" value={header.value} disabled={busy} placeholder={t(header.stored ? 'settings.providerHeaderKeep' : 'settings.providerHeaderEnter')} spellCheck={false} autoComplete="new-password" onChange={(event) => changeHeaders(headers.map((item) => item.key === header.key ? { ...item, value: event.target.value } : item))} /></label>
+				<label className="pd-model-settings-field"><span>{t('settings.providerHeaderValue')}</span><input data-field="header.value" type={headersVisible ? 'text' : 'password'} value={header.value} disabled={busy} placeholder={t(header.stored ? 'settings.providerHeaderKeep' : 'settings.providerHeaderEnter')} spellCheck={false} autoComplete="new-password" onChange={(event) => changeHeaders(headers.map((item) => item.key === header.key ? { ...item, value: event.target.value } : item))} /></label>
 				<button type="button" className="pd-btn pd-model-settings-button is-danger" disabled={busy} aria-label={t('settings.providerHeaderRemove', { name: header.name || t('settings.providerHeaderName') })} onClick={() => changeHeaders(headers.filter((item) => item.key !== header.key))}><Icon name="close" width="13" height="13" /></button>
 			</div>)}
 		</section>
@@ -328,6 +344,27 @@ function ModelEditor({ model, api, disabled, onSave, onCancel, onDirtyChange, on
 	</form>;
 }
 
+export function ExternalCcSwitchImportDialog({ request, onClose }: { request: import('@pidesktop/shared').CcSwitchImportRequest; onClose(): void }) {
+	const { t } = useT();
+	const status = useChatStore(state => state.status);
+	const save = useChatStore(state => state.saveCustomProvider);
+	const [parsed] = useState(() => { try { return { value: parseCcSwitchLink(request.link, useChatStore.getState().modelProviders.map(p => p.provider)), error: null }; } catch (error) { return { value: null, error: error instanceof CcSwitchImportError ? error.code : 'link' }; } });
+	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState(false);
+	const [confirmDiscard, setConfirmDiscard] = useState(false);
+	return <ModelSettingsDialog title={t('settings.ccImport.external')} view="external-ccswitch" busy={busy} onClose={() => parsed.value ? setConfirmDiscard(true) : onClose()}>
+		<p className="pd-model-settings-notice">{t('settings.ccImport.externalHint')}</p>
+		{parsed.error && <p className="pd-settings-error" role="alert">{t(`settings.ccImport.error.${parsed.error}`)}</p>}
+		{error && <p className="pd-settings-error" role="alert">{t('settings.ccImport.saveFailed')}</p>}
+		{parsed.value ? <ProviderEditor imported={parsed.value} disabled={busy || status === 'starting' || status === 'uninitialized'} onCancel={() => setConfirmDiscard(true)} onSave={async input => {
+			if (busy) return false; setBusy(true); setError(false);
+			try { await save(input); onClose(); return true; }
+			catch { setError(true); return false; }
+			finally { setBusy(false); }
+		}} /> : <button type="button" className="pd-btn pd-model-settings-button" onClick={onClose}>{t('settings.close')}</button>}
+		{confirmDiscard && <ModelSettingsDialog compact title={t('settings.discardTitle')} onClose={() => setConfirmDiscard(false)}><p>{t('settings.ccImport.discard')}</p><div className="pd-model-settings-form-actions"><button type="button" className="pd-btn pd-model-settings-button" onClick={() => setConfirmDiscard(false)}>{t('personalization.keepEditing')}</button><button type="button" data-action="discard-external-ccswitch" className="pd-btn pd-model-settings-button" onClick={onClose}>{t('personalization.discard')}</button></div></ModelSettingsDialog>}
+	</ModelSettingsDialog>;
+}
 type SettingsEditor = { kind: 'templates' } | { kind: 'credentials'; provider: string } | { kind: 'edit'; provider: string } | { kind: 'create'; template?: ProviderTemplate } | { kind: 'discover'; provider: UiModelProvider } | { kind: 'model'; provider: UiModelProvider; model?: UiModelSummary };
 
 export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftStateChange }: {
@@ -662,6 +699,7 @@ export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftSta
 		{editor && <ModelSettingsDialog view={editor.kind} title={t(editor.kind === 'model' ? editor.model ? 'settings.customModelEdit' : 'settings.customModelAdd' : editor.kind === 'discover' ? 'settings.providerFetchModels' : editor.kind === 'edit' ? 'settings.providerSettingsTitle' : 'settings.providerAdd')} busy={saving} onClose={closeEditor}>
 			{error && <div className="pd-settings-error" role="alert">{error}</div>}
 			{editor.kind === 'templates' ? <section className="pd-model-template-picker" data-template-picker>
+				<CcSwitchProtocolControls />
 				<button type="button" data-template="custom" data-autofocus className="pd-model-template-card is-custom" onClick={() => setEditor({ kind: 'create' })}><span className="pd-model-template-custom-icon" aria-hidden="true"><Icon name="plus" width="24" height="24" /></span><span className="pd-model-template-custom-copy"><strong>{t('settings.providerTemplateCustom')}</strong><span>{t('settings.providerTemplateCustomHint')}</span></span></button>
 				{(setupCards.length > 0 || presetCards.length > 0) && <section className="pd-model-template-options" aria-label={t('settings.providerOtherProviders')}><h4>{t('settings.providerOtherProviders')}</h4><p className="pd-model-settings-notice">{t('settings.providerTemplatesHint')}</p><div className="pd-model-template-grid">
 					{setupCards.map((item) => <button key={item.provider} type="button" data-add-provider={item.provider} className="pd-model-template-card" onClick={() => setEditor({ kind: 'credentials', provider: item.provider })}><strong>{item.name || item.provider}</strong><span>{t('settings.providerCount', { count: item.models.length })}</span></button>)}

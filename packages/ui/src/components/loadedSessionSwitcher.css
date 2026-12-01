@@ -1,0 +1,16 @@
+.pd-loaded-switcher-overlay { position: fixed; inset: 0; z-index: var(--pd-z-modal); display: grid; place-items: start center; padding: min(16vh, 110px) 12px 12px; -webkit-app-region: no-drag; }
+.pd-loaded-switcher-overlay * { -webkit-app-region: no-drag; }
+.pd-loaded-switcher { display: flex; flex-direction: column; width: min(580px, 100%); max-height: 70dvh; overflow: hidden; border: 1px solid var(--pd-dialog-border); border-radius: var(--pd-radius-lg); background: var(--pd-dialog); color: var(--pd-text); box-shadow: var(--pd-shadow-popover); transform-origin: center; }
+.pd-loaded-switcher header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px 9px; font-size: var(--pd-font-sm); }
+.pd-loaded-switcher header strong { font-weight: var(--pd-weight-medium); }
+.pd-loaded-switcher header > span { color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
+.pd-loaded-switcher-list { min-height: 0; padding: 4px 6px; overflow-y: auto; overscroll-behavior: contain; outline: none; }
+.pd-loaded-switcher-row { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 7px 10px; border: 1px solid transparent; border-radius: var(--pd-radius-sm); font-size: var(--pd-font-sm); cursor: pointer; }
+.pd-loaded-switcher-row > svg, .pd-loaded-switcher-row > .pd-session-indicator { flex: 0 0 auto; }
+.pd-loaded-switcher-row > svg { color: var(--pd-text-weak); }
+.pd-loaded-switcher-row:hover { background: var(--pd-surface-hover); }
+.pd-loaded-switcher-row.is-selected { border-color: var(--pd-focus-border); background: var(--pd-sidebar-selected); }
+.pd-loaded-switcher-project { flex: 0 0 auto; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--pd-text-subtle); }
+.pd-loaded-switcher-sep { flex: 0 0 auto; color: var(--pd-text-weak); }
+.pd-loaded-switcher-title { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pd-loaded-switcher footer { padding: 9px 14px 11px; border-top: 1px solid var(--pd-border-soft); color: var(--pd-text-weak); font-size: var(--pd-font-xs); }

@@ -939,3 +939,25 @@ test('listModelProviders reflects a deletion immediately (no one-refresh lag)', 
     await f.cleanup();
   }
 });
+
+test('CC Switch import saves disabled usage script with provider and credentials offline and survives restart', async () => {
+  const f = await fixture();
+  try {
+    const usageQuery = { enabled: false, template: 'general', intervalMinutes: 30, script: '(() => { throw new Error("MUST NOT EXECUTE ON IMPORT"); })()' };
+    const key = '!literal-$imported-key';
+    await f.service.saveCustomProvider(request('import-fixture', { api: 'openai-responses', apiKey: key, headers: { 'x-import-fixture': 'header-value' }, usageQuery }));
+    let document = JSON.parse(contents(f.modelsPath));
+    assert.deepEqual(document.providers['import-fixture'].desktopUsageQuery, usageQuery);
+    assert.equal(document.providers['import-fixture'].apiKey, undefined);
+    assert.equal(document.providers['import-fixture'].headers['x-import-fixture'], 'header-value');
+    await f.reopen();
+    const summary = (await f.service.listModelProviders()).find(p => p.provider === 'import-fixture');
+    assert.equal(summary.usageQuery.enabled, false);
+    assert.equal(summary.usageQuery.script, usageQuery.script);
+    assert.equal((await f.service.active.runtime.session.modelRuntime.getAuth('import-fixture')).auth.apiKey, key);
+    await assert.rejects(f.service.saveCustomProvider(request('import-fixture', { usageQuery })), /已存在/);
+    document = JSON.parse(contents(f.modelsPath));
+    assert.deepEqual(document.providers['import-fixture'].desktopUsageQuery, usageQuery);
+    f.assertOffline();
+  } finally { await f.cleanup(); }
+});

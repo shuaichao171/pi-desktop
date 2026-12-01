@@ -29,6 +29,8 @@ import type { DataFeaturesBridge } from './dataFeatures';
 import type { WorkbenchFeaturesBridge } from './workbenchFeatures';
 import type { CloudSyncFeaturesBridge } from './cloudSync';
 import type { UiDebugApiConfig, UiDebugApiState } from './debugApi';
+import type { CcSwitchProtocolBridge } from './ccSwitchProtocol';
+export * from './ccSwitchProtocol.ts';
 export * from './inputFeatures.ts';
 export * from './conversationTree.ts';
 export * from './dataFeatures.ts';
@@ -375,6 +377,8 @@ export interface UiSaveCustomProviderRequest {
   apiKey?: string;
   headers?: UiProviderHeaders;
   useSystemProxy?: boolean;
+  /** Optional, explicitly reviewed import; saved atomically with a new provider. */
+  usageQuery?: import('./managementFeatures').UiUsageQueryConfig;
   models: UiCustomProviderModel[];
   mode?: 'create' | 'update';
 }
@@ -1221,9 +1225,10 @@ export interface UiWindowClosePromptResponse {
   remember?: boolean;
 }
 
-export type UiAppCommand = { type: 'new-session' } | { type: 'switch-session'; path: string; cwd?: string } | { type: 'open-settings' } | { type: 'appearance-changed'; appearance: UiAppearanceState } | { type: 'cycle-loaded-session'; direction: 1 | -1 };
+export type UiLoadedSessionSwitchModifier = 'Control' | 'Meta' | 'Alt' | 'Shift';
+export type UiAppCommand = { type: 'new-session' } | { type: 'switch-session'; path: string; cwd?: string } | { type: 'open-settings' } | { type: 'appearance-changed'; appearance: UiAppearanceState } | { type: 'cycle-loaded-session'; direction: 1 | -1; phase?: 'step' | 'accept' | 'cancel'; modifier?: UiLoadedSessionSwitchModifier | null; sourceSessionPath?: string };
 
-export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBridge, DataFeaturesBridge, WorkbenchFeaturesBridge, ManagementFeaturesBridge, PluginUpdatesBridge, McpFeaturesBridge, ResultFilesBridge, CloudSyncFeaturesBridge, GoalFeaturesBridge, SideQuestionFeatureBridge, RemoteAccessFeaturesBridge {
+export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBridge, DataFeaturesBridge, WorkbenchFeaturesBridge, ManagementFeaturesBridge, PluginUpdatesBridge, McpFeaturesBridge, ResultFilesBridge, CloudSyncFeaturesBridge, GoalFeaturesBridge, SideQuestionFeatureBridge, RemoteAccessFeaturesBridge, CcSwitchProtocolBridge {
   getPersonalization(): Promise<UiInstructionDocument[]>;
   saveInstruction(request: UiSaveInstructionRequest): Promise<UiSaveInstructionResult>;
   getPluginCatalog(cwd: string): Promise<UiPluginCatalog>;
@@ -1432,8 +1437,8 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   setSplitPaneHidden?(hidden: boolean, paneId?: number): Promise<void>;
   /** Every pane of this window (shown or hidden) with what it hosts. */
   describeSplitPanes?(): Promise<UiSplitPaneState[]>;
-  /** From a focused pane: hand Ctrl+Tab / Ctrl+Shift+Tab to the window hosting it, which cycles its loaded conversations. */
-  cycleLoadedSessionFromPane?(direction: 1 | -1): Promise<void>;
+  /** From a focused pane: forward the loaded-session chooser gesture, including modifier release/cancel. */
+  cycleLoadedSessionFromPane?(direction: 1 | -1, phase?: 'step' | 'accept' | 'cancel', modifier?: UiLoadedSessionSwitchModifier | null): Promise<void>;
   /** Push notification: a pane was hidden/shown, switched conversation or changed busy state. */
   onSplitPaneChanged?(listener: (panes: UiSplitPaneState[]) => void): () => void;
   /** Main window: keep a conversation warm in a background context and exempt it from eviction. */

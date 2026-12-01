@@ -176,7 +176,7 @@ export function validateDiscoveryRequest(value: unknown): UiDiscoverProviderMode
 }
 
 export function validateProviderRequest(value: unknown): UiSaveCustomProviderRequest {
-	if (!record(value) || Object.keys(value).some((key) => !['provider', 'name', 'baseUrl', 'api', 'apiKey', 'models', 'mode', 'headers', 'useSystemProxy'].includes(key))) throw new Error('供应商参数无效');
+	if (!record(value) || Object.keys(value).some((key) => !['provider', 'name', 'baseUrl', 'api', 'apiKey', 'models', 'mode', 'headers', 'useSystemProxy', 'usageQuery'].includes(key))) throw new Error('供应商参数无效');
 	const provider = validateProviderId(value.provider);
 	const baseUrl = text(value.baseUrl, '供应商 URL', 2048);
 	if (!safeProviderUrl(baseUrl)) throw new Error('URL 只支持 HTTP/HTTPS，不能包含用户名、密码、查询参数或片段');
@@ -185,11 +185,22 @@ export function validateProviderRequest(value: unknown): UiSaveCustomProviderReq
 	if (value.apiKey !== undefined && (typeof value.apiKey !== 'string' || !value.apiKey.trim() || value.apiKey.length > 16_384 || /[\u0000-\u001f\u007f]/u.test(value.apiKey))) throw new Error('API Key 无效');
 	if (value.useSystemProxy !== undefined && typeof value.useSystemProxy !== 'boolean') throw new Error('代理设置无效');
 	const headers = value.headers === undefined ? undefined : validateProviderHeaders(value.headers);
+	// Imported scripts stay disabled; enabling is a separate, deliberate usage-settings action.
+	let usageQuery: UiUsageQueryConfig | undefined;
+	if (value.usageQuery !== undefined) {
+		const source = record(value.usageQuery) ? value.usageQuery : {};
+		const normalized = normalizeUsageQueryConfig(source);
+		if (value.mode !== 'create' || source.enabled !== false || source.template !== 'general' || !normalized?.script?.trim()
+			|| source.script !== normalized.script || Object.keys(source).some(key => !['enabled', 'template', 'script', 'intervalMinutes'].includes(key))
+			|| (source.intervalMinutes !== undefined && source.intervalMinutes !== normalized.intervalMinutes)) throw new Error('导入的用量查询配置无效');
+		usageQuery = normalized;
+	}
 	if (!Array.isArray(value.models) || value.models.length < 1 || value.models.length > 1000) throw new Error('请配置 1–1000 个模型');
 	const models = validateModels(value.models);
 	for (const model of models) checkModelLimits(model, value.api);
 	return { provider, name: value.name === undefined ? provider : text(value.name, '供应商名称', 200), baseUrl, api: value.api as UiProviderApi,
 		models, ...(headers === undefined ? {} : { headers }), ...(value.useSystemProxy === undefined ? {} : { useSystemProxy: value.useSystemProxy }),
+		...(usageQuery === undefined ? {} : { usageQuery }),
 		...(value.apiKey === undefined ? {} : { apiKey: (value.apiKey as string).trim() }), ...(value.mode === undefined ? {} : { mode: value.mode }) };
 }
 
@@ -270,6 +281,7 @@ export function mergeProvider(document: ProviderDocument, request: UiSaveCustomP
 		...previous, name: request.name, baseUrl: request.baseUrl, api: request.api,
 		...(request.headers === undefined ? {} : { headers: mergeProviderHeaders(previous.headers, request.headers) }),
 		...(request.useSystemProxy === undefined ? {} : { desktopUseSystemProxy: request.useSystemProxy }),
+		...(request.usageQuery === undefined ? {} : { desktopUsageQuery: request.usageQuery }),
 		models: request.models.map((model) => ({ ...previousModels.get(model.id), ...model })),
 	} } };
 }

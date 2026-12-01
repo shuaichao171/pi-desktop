@@ -81,6 +81,11 @@ export function installModelSettingsFixture(options = {}) {
     getSessionStats: () => clone(state.sessionStats ?? { sessionId: state.snapshot.sessionId, userMessages: 0, assistantMessages: 0, toolCalls: 0, toolResults: 0, totalMessages: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0, timing: { sampledAt: Date.now(), durationMs: state.snapshot.messages.length ? null : 0, running: false, latestRun: null } }),
     getAppInfo: () => ({ appVersion: '0.1.5-review', nodeVersion: '24', electronVersion: 'renderer-fixture', platform: 'win32' }),
     notifyRendererReady: () => { state.ready = true; },
+    getCcSwitchProtocolState: () => clone(state.ccSwitchProtocol ?? { supported: false, registered: false, isDefault: false, canRestore: false }),
+    setCcSwitchProtocolEnabled: (enabled) => { state.ccSwitchProtocol = { supported: true, registered: enabled, isDefault: enabled, canRestore: enabled }; return clone(state.ccSwitchProtocol); },
+    openCcSwitchDefaultApps: () => undefined,
+    takeCcSwitchImport: () => clone(state.ccSwitchImport ?? null),
+    acknowledgeCcSwitchImport: (id) => { if (state.ccSwitchImport?.id === id) state.ccSwitchImport = null; },
     setAppLocale: () => {},
     listWorkspaces: () => [state.snapshot.cwd],
     listConversationWorkspaces: async () => [await window.piDesktop.getDefaultWorkspace()],
@@ -308,6 +313,8 @@ export function installModelSettingsFixture(options = {}) {
     respondWindowClosePrompt: () => undefined,
   };
   const subscriptions = ['onAgentEvent', 'onUpdateStateChanged', 'onAppCommand', 'onWindowChromeStateChanged', 'onExtensionDialog', 'onExtensionDialogClosed', 'onWorkspaceCommandEvent', 'onAutomationChanged', 'onWorkspaceChanged', 'onGoalChanged', 'onCloudSyncChanged', 'onRemoteAccessChanged', 'onWorkspaceTerminalEvent', 'onSplitPaneChanged', 'onSplitPaneClosed', 'onSideQuestionsChanged', 'onAgentInstallEvent', 'onWindowClosePrompt'];
+  subscriptions.push('onCcSwitchImportPending');
+  state.emitCcSwitchImport = value => { state.ccSwitchImport = value; listeners.get('onCcSwitchImportPending')?.forEach(listener => listener()); };
   const bridge = {};
   for (const name of subscriptions) bridge[name] = (listener) => {
     if (!listeners.has(name)) listeners.set(name, new Set());
