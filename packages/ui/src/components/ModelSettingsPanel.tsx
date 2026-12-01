@@ -129,25 +129,6 @@ function ModelFields({ draft, onChange, disabled, t, idReadOnly = false }: { dra
 	</>;
 }
 
-function CcSwitchLinkForm({ disabled, onPrepare, onCancel, onDirtyChange, onSaveReady }: { disabled: boolean; onPrepare(value: CcSwitchImport): void; onCancel(): void; onDirtyChange(dirty: boolean): void; onSaveReady(save: DraftSaver | null): void }) {
-	const { t } = useT();
-	const providers = useChatStore((state) => state.modelProviders);
-	const [link, setLink] = useState('');
-	const [visible, setVisible] = useState(false);
-	const [error, setError] = useState<string | null>(null);
-	useEffect(() => { onDirtyChange(Boolean(link)); return () => onDirtyChange(false); }, [link, onDirtyChange]);
-	useEffect(() => { onSaveReady(async () => false); return () => onSaveReady(null); }, [onSaveReady]);
-	return <form className="pd-model-settings-form" data-ccswitch-import onSubmit={(event) => {
-		event.preventDefault(); if (disabled) return;
-		try { const value = parseCcSwitchLink(link, providers.map(p => p.provider)); setLink(''); onPrepare(value); }
-		catch (reason) { setError(t(`settings.ccImport.error.${reason instanceof CcSwitchImportError ? reason.code : 'link'}`)); }
-	}}>
-		<p className="pd-model-settings-notice">{t('settings.ccImport.hint')}</p>
-		<label className="pd-model-settings-field">{t('settings.ccImport.link')}<span className="pd-model-key-row"><input data-field="ccswitch.link" type={visible ? 'text' : 'password'} value={link} maxLength={256000} disabled={disabled} autoComplete="off" spellCheck={false} placeholder="ccswitch://v1/import?resource=provider&…" onChange={(event) => { setLink(event.target.value); setError(null); }} /><button type="button" className="pd-model-key-reveal" aria-label={t(visible ? 'settings.hideApiKey' : 'settings.showApiKey')} aria-pressed={visible} onClick={() => setVisible(!visible)}><Icon name={visible ? 'eyeOff' : 'eye'} width="14" height="14" /></button></span></label>
-		{error && <p className="pd-settings-error" role="alert">{error}</p>}
-		<div className="pd-model-settings-form-actions"><button type="button" className="pd-btn pd-model-settings-button" disabled={disabled} onClick={onCancel}>{t('settings.modelSettingsCancel')}</button><button type="submit" data-action="parse-ccswitch" className="pd-btn is-primary pd-settings-primary" disabled={disabled || !link.trim()}>{t('settings.ccImport.prepare')}</button></div>
-	</form>;
-}
 function ProviderEditor({ provider, template, imported, disabled, onSave, onCancel, autoDiscover = false, mode = 'create', onDirtyChange, onSaveReady }: { provider?: UiModelProvider; template?: ProviderTemplate; imported?: CcSwitchImport; disabled: boolean; onSave(request: UiSaveCustomProviderRequest): Promise<boolean>; onCancel(): void; autoDiscover?: boolean; mode?: 'create' | 'connection' | 'discover'; onDirtyChange?(dirty: boolean): void; onSaveReady?(save: DraftSaver | null): void }) {
 	const { t } = useT();
 	const bridge = useChatStore((state) => state.bridge);
@@ -384,7 +365,7 @@ export function ExternalCcSwitchImportDialog({ request, onClose }: { request: im
 		{confirmDiscard && <ModelSettingsDialog compact title={t('settings.discardTitle')} onClose={() => setConfirmDiscard(false)}><p>{t('settings.ccImport.discard')}</p><div className="pd-model-settings-form-actions"><button type="button" className="pd-btn pd-model-settings-button" onClick={() => setConfirmDiscard(false)}>{t('personalization.keepEditing')}</button><button type="button" data-action="discard-external-ccswitch" className="pd-btn pd-model-settings-button" onClick={onClose}>{t('personalization.discard')}</button></div></ModelSettingsDialog>}
 	</ModelSettingsDialog>;
 }
-type SettingsEditor = { kind: 'templates' } | { kind: 'cc-import' } | { kind: 'credentials'; provider: string } | { kind: 'edit'; provider: string } | { kind: 'create'; template?: ProviderTemplate; imported?: CcSwitchImport } | { kind: 'discover'; provider: UiModelProvider } | { kind: 'model'; provider: UiModelProvider; model?: UiModelSummary };
+type SettingsEditor = { kind: 'templates' } | { kind: 'credentials'; provider: string } | { kind: 'edit'; provider: string } | { kind: 'create'; template?: ProviderTemplate } | { kind: 'discover'; provider: UiModelProvider } | { kind: 'model'; provider: UiModelProvider; model?: UiModelSummary };
 
 export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftStateChange }: {
 	initialTarget?: ModelManagementTarget;
@@ -476,7 +457,7 @@ export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftSta
 	// request, so they stay available while a conversation turn is running.
 	const canChange = (status === 'idle' || status === 'busy') && !loading && !saving;
 	const canCreateProvider = canChange;
-	const canSaveDrafts = editor?.kind !== 'cc-import' && (canChange || (canCreateProvider && editor?.kind === 'create' && !connectionDirty && !setupConnectionDirty && !credentialState.dirty));
+	const canSaveDrafts = canChange || (canCreateProvider && editor?.kind === 'create' && !connectionDirty && !setupConnectionDirty && !credentialState.dirty);
 	const waitingForAgent = status === 'starting' || status === 'uninitialized';
 	const authByProvider = useMemo(() => new Map(providerAuth.map((item) => [item.provider, item])), [providerAuth]);
 	const configured = (item: UiModelProvider) => authByProvider.get(item.provider)?.configured ?? item.configured;
@@ -715,18 +696,16 @@ export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftSta
 				{feedback && <p className="pd-model-settings-feedback pd-model-detail-feedback" role="status">{feedback}</p>}
 			</div>
 		</div>
-		{editor && <ModelSettingsDialog view={editor.kind} title={t(editor.kind === 'cc-import' ? 'settings.ccImport.title' : editor.kind === 'model' ? editor.model ? 'settings.customModelEdit' : 'settings.customModelAdd' : editor.kind === 'discover' ? 'settings.providerFetchModels' : editor.kind === 'edit' ? 'settings.providerSettingsTitle' : 'settings.providerAdd')} busy={saving} onClose={closeEditor}>
+		{editor && <ModelSettingsDialog view={editor.kind} title={t(editor.kind === 'model' ? editor.model ? 'settings.customModelEdit' : 'settings.customModelAdd' : editor.kind === 'discover' ? 'settings.providerFetchModels' : editor.kind === 'edit' ? 'settings.providerSettingsTitle' : 'settings.providerAdd')} busy={saving} onClose={closeEditor}>
 			{error && <div className="pd-settings-error" role="alert">{error}</div>}
 			{editor.kind === 'templates' ? <section className="pd-model-template-picker" data-template-picker>
 				<CcSwitchProtocolControls />
 				<button type="button" data-template="custom" data-autofocus className="pd-model-template-card is-custom" onClick={() => setEditor({ kind: 'create' })}><span className="pd-model-template-custom-icon" aria-hidden="true"><Icon name="plus" width="24" height="24" /></span><span className="pd-model-template-custom-copy"><strong>{t('settings.providerTemplateCustom')}</strong><span>{t('settings.providerTemplateCustomHint')}</span></span></button>
-				<button type="button" data-action="import-ccswitch" className="pd-model-template-card is-custom" onClick={() => setEditor({ kind: 'cc-import' })}><span className="pd-model-template-custom-icon" aria-hidden="true"><Icon name="copy" width="24" height="24" /></span><span className="pd-model-template-custom-copy"><strong>{t('settings.ccImport.title')}</strong><span>{t('settings.ccImport.cardHint')}</span></span></button>
 				{(setupCards.length > 0 || presetCards.length > 0) && <section className="pd-model-template-options" aria-label={t('settings.providerOtherProviders')}><h4>{t('settings.providerOtherProviders')}</h4><p className="pd-model-settings-notice">{t('settings.providerTemplatesHint')}</p><div className="pd-model-template-grid">
 					{setupCards.map((item) => <button key={item.provider} type="button" data-add-provider={item.provider} className="pd-model-template-card" onClick={() => setEditor({ kind: 'credentials', provider: item.provider })}><strong>{item.name || item.provider}</strong><span>{t('settings.providerCount', { count: item.models.length })}</span></button>)}
 					{presetCards.map((template) => <button key={template.id} type="button" data-template={template.id} className="pd-model-template-card" onClick={() => openPreset(template)}><strong>{template.name}</strong><code>{template.baseUrl}</code></button>)}
 				</div></section>}
 			</section>
-			: editor.kind === 'cc-import' ? <CcSwitchLinkForm disabled={!canCreateProvider} onDirtyChange={setModalDirty} onSaveReady={reportModalSaver} onCancel={closeEditor} onPrepare={(imported) => { setError(null); setModalDirty(false); setEditor({ kind: 'create', imported }); }} />
 			: editor.kind === 'credentials' ? <section className="pd-model-provider-setup">
 				{setupProvider && setupAuth ? <>
 					<div className="pd-model-provider-detail-head"><h3>{setupProvider.name || setupProvider.provider}</h3>{setupProvider.custom && setupProvider.editable && <button type="button" data-action="remove-provider" className="pd-icon-button is-danger" disabled={!canChange} aria-label={t('settings.providerRemove')} onClick={() => navigate(() => setConfirmRemove({ kind: 'provider', provider: setupProvider }))}><Icon name="trash" width="16" height="16" /></button>}</div>
@@ -745,7 +724,7 @@ export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftSta
 				{feedback && <p className="pd-model-settings-feedback" role="status">{feedback}</p>}
 			</section> : <p className="pd-model-settings-notice">{t('settings.modelCatalogChanged')}</p>)
 			: editor.kind === 'model' ? <ModelEditor key={editor.model?.id ?? 'new'} model={editor.model} api={editor.provider.api} disabled={!canChange} onDirtyChange={setModalDirty} onSaveReady={reportModalSaver} onSave={saveModel} onCancel={closeEditor} />
-			: <ProviderEditor key={editor.kind === 'create' ? editor.imported?.id ?? editor.template?.id ?? 'custom' : editor.provider.provider} mode={editor.kind} provider={editor.kind === 'discover' ? editor.provider : undefined} template={editor.kind === 'create' ? editor.template : undefined} imported={editor.kind === 'create' ? editor.imported : undefined} autoDiscover={editor.kind === 'discover'} disabled={editor.kind === 'create' ? !canCreateProvider : !canChange} onDirtyChange={setModalDirty} onSaveReady={reportModalSaver} onCancel={editor.kind === 'create' ? () => navigate(() => { setModalDirty(false); setEditor({ kind: 'templates' }); }) : closeEditor} onSave={editor.kind === 'discover' ? saveImport : async (request) => {
+			: <ProviderEditor key={editor.kind === 'create' ? editor.template?.id ?? 'custom' : editor.provider.provider} mode={editor.kind} provider={editor.kind === 'discover' ? editor.provider : undefined} template={editor.kind === 'create' ? editor.template : undefined} autoDiscover={editor.kind === 'discover'} disabled={editor.kind === 'create' ? !canCreateProvider : !canChange} onDirtyChange={setModalDirty} onSaveReady={reportModalSaver} onCancel={editor.kind === 'create' ? () => navigate(() => { setModalDirty(false); setEditor({ kind: 'templates' }); }) : closeEditor} onSave={editor.kind === 'discover' ? saveImport : async (request) => {
 				if (!canCreateProvider || !await run(() => saveProvider(request), 'settings.providerSaved')) return false;
 				setModalDirty(false); setEditor(null); setSelectedId(request.provider); setSearch(''); setModelSearch(''); return true;
 			}} />}

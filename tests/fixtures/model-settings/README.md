@@ -23,6 +23,6 @@ node tests/fixtures/model-settings/run.mjs --run
 
 操作结果提示的自动消失时限同样复用此驱动：`node tests/fixtures/model-settings/run.mjs --run --scenario=notice-timeout-scenarios.mjs` 验证 通知与声音 中的时长下拉、写入本地存储、失败提示 6 秒（3 秒 × 2）后自动关闭、悬停期间倒计时暂停、以及选「不限」时仅手动关闭。场景用一次失败的导出操作产生提示，不调用真实导出。
 
-CC Switch 链接导入回归：`node tests/fixtures/model-settings/run.mjs --run --scenario=ccswitch-scenarios.mjs`，覆盖无效链接脱敏、解析不联网、密钥遮罩、请求头/余额脚本显式选择、取消零写入、重复导入新增 ID、保存失败保留草稿，以及获取模型补全默认能力/空列表保留链接模型。全部链接与密钥均为虚构数据，不控制用户浏览器、不读取真实剪贴板。
+CC Switch 网页导入预览回归：`node tests/fixtures/model-settings/run.mjs --run --scenario=ccswitch-scenarios.mjs`，通过模拟外部链接投递覆盖无效配置脱敏、解析不联网、密钥遮罩、请求头/余额脚本显式选择、取消零写入、重复导入新增 ID、保存失败保留草稿，以及获取模型补全默认能力/空列表保留链接模型；同时断言添加供应商中没有手动粘贴入口。全部链接与密钥均为虚构数据，不控制用户浏览器、不读取真实剪贴板。
 
 网页导入接收与可选系统关联：`node tests/fixtures/model-settings/run.mjs --run --scenario=ccswitch-protocol-scenarios.mjs`，覆盖冷/热链接交付、显式开启/恢复关联、独立预览不覆盖设置草稿、失败脱敏与取消零写入。`node tests/fixtures/model-settings/ccswitch-electron-smoke.mjs` 使用临时 profile 和无窗口 Electron 验证真实单实例转交，不修改系统协议关联；`node --test tests/ccswitch-protocol.test.mjs` 在随机注册表沙箱中验证完整备份/恢复、路径变更、他人接管保护及卸载清理。
