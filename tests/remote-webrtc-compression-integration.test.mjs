@@ -69,7 +69,12 @@ for (const [label, acceptEncoding, decode] of [
       assert.equal(url, 'http://127.0.0.1:47910/.well-known/pidesktop/environment');
       return { status: 200, text: async () => '{"environmentId":"desktop"}' };
     });
-    t.mock.property(globalThis, 'WebSocket', LocalWebSocket);
+    const webSocketDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket');
+    Object.defineProperty(globalThis, 'WebSocket', { configurable: true, writable: true, value: LocalWebSocket });
+    t.after(() => {
+      if (webSocketDescriptor) Object.defineProperty(globalThis, 'WebSocket', webSocketDescriptor);
+      else delete globalThis.WebSocket;
+    });
     bridgeChannel(channels.desktop, 47910, () => {});
     const phone = createWebRtcFrames(channels.mobile, (frame) => {
       received.emit(frame.kind, frame);
