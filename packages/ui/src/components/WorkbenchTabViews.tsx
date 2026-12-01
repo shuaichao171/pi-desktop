@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 
 import type { WorkspaceEntry } from '@pidesktop/shared';
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
-import { normalizeWebUrlInput, webTabTitle, type WorkbenchTabItem } from '../workbenchTabs';
+import { normalizeWebUrlInput, normalizeWorkspaceRelativePath, webTabTitle, type WorkbenchTabItem } from '../workbenchTabs';
 import { ConversationMarkdown } from './ConversationMarkdown';
 import { ExitPresence } from './ExitPresence';
 import { FileDisplayIcon } from './FileDisplayIcon';
@@ -236,35 +236,95 @@ export function WorkbenchLauncherView({
 	);
 }
 
-/** Editable Markdown draft / new-file tab with live preview and workspace save. */
+/** Editable Markdown draft / new-file tab with live preview, overwrite protection, and disk hydration. */
 export function WorkbenchPageView({
 	cwd,
 	tab,
+	storageWarning = false,
 	onUpdate,
 	onSaved,
 }: {
 	cwd: string;
 	tab: WorkbenchTabItem;
-	onUpdate(patch: Partial<Pick<WorkbenchTabItem, 'title' | 'path' | 'content' | 'dirty'>>): void;
+	storageWarning?: boolean;
+	onUpdate(patch: Partial<Pick<WorkbenchTabItem, 'title' | 'path' | 'content' | 'dirty' | 'truncated'>>): void;
 	onSaved?(path: string): void;
 }) {
 	const { t } = useT();
 	const bridge = useChatStore((s) => s.bridge);
 	const [mode, setMode] = useState<'edit' | 'preview'>('edit');
 	const [saving, setSaving] = useState(false);
+	const [confirmOverwritePath, setConfirmOverwritePath] = useState<string | null>(null);
 	const [status, setStatus] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+	const [loadingDisk, setLoadingDisk] = useState(Boolean(tab.path && tab.content === undefined));
+	const [loadError, setLoadError] = useState<string | null>(null);
+	const onUpdateRef = useRef(onUpdate);
+	onUpdateRef.current = onUpdate;
+	const needsDiskLoad = Boolean(tab.path && tab.content === undefined);
 	const canWrite = Boolean(cwd && typeof bridge?.writeWorkspaceFile === 'function');
 	const content = tab.content ?? '';
 
-	async function saveToWorkspace() {
-		if (!canWrite || saving) return;
-		const target = (tab.path || tab.title).trim();
+	useEffect(() => {
+		if (!needsDiskLoad || !tab.path) {
+			setLoadingDisk(false);
+			return;
+		}
+		if (!cwd || typeof bridge?.readWorkspaceFile !== 'function') {
+			setLoadingDisk(false);
+			return;
+		}
+		let cancelled = false;
+		setLoadingDisk(true);
+		setLoadError(null);
+		void bridge.readWorkspaceFile(tab.path).then(
+			(loaded) => {
+				if (cancelled) return;
+				onUpdateRef.current({ content: loaded, dirty: false, truncated: false });
+				setLoadingDisk(false);
+			},
+			(error) => {
+				if (cancelled) return;
+				setLoadError(error instanceof Error ? error.message : String(error));
+				setLoadingDisk(false);
+			},
+		);
+		return () => { cancelled = true; };
+	}, [bridge, cwd, needsDiskLoad, tab.path]);
+
+	async function reloadFromDisk() {
+		if (!tab.path || !cwd || typeof bridge?.readWorkspaceFile !== 'function' || loadingDisk) return;
+		setLoadingDisk(true);
+		setLoadError(null);
+		setStatus(null);
+		setConfirmOverwritePath(null);
+		try {
+			const loaded = await bridge.readWorkspaceFile(tab.path);
+			onUpdate({ content: loaded, dirty: false, truncated: false });
+		} catch (error) {
+			setLoadError(error instanceof Error ? error.message : String(error));
+		} finally {
+			setLoadingDisk(false);
+		}
+	}
+
+	async function saveToWorkspace(forceOverwrite = false) {
+		if (!canWrite || saving || loadingDisk || needsDiskLoad) return;
+		const target = normalizeWorkspaceRelativePath(tab.title);
 		if (!target) return;
+		const sameSavedTarget = Boolean(tab.path && normalizeWorkspaceRelativePath(tab.path) === target);
+		// First save, saving under a different path, or saving a truncated draft
+		// must never silently clobber an existing file on disk.
+		const allowOverwrite = forceOverwrite || (sameSavedTarget && !tab.truncated);
 		setSaving(true);
 		setStatus(null);
 		try {
-			await bridge!.writeWorkspaceFile!(target, content);
-			onUpdate({ path: target, title: target, dirty: false });
+			const result = await bridge!.writeWorkspaceFile!(target, content, { overwrite: allowOverwrite });
+			if (result && result.saved === false && result.reason === 'exists') {
+				setConfirmOverwritePath(target);
+				return;
+			}
+			setConfirmOverwritePath(null);
+			onUpdate({ path: target, title: target, content, dirty: false, truncated: false });
 			setStatus({ kind: 'ok', text: t('workbenchTabs.pageSaved', { path: target }) });
 			onSaved?.(target);
 		} catch (error) {
@@ -282,9 +342,11 @@ export function WorkbenchPageView({
 					value={tab.title}
 					aria-label={t('workbenchTabs.pageTitleLabel')}
 					spellCheck={false}
+					disabled={loadingDisk || needsDiskLoad}
 					onChange={(event) => {
 						const next = event.target.value;
-						onUpdate({ title: next, path: next.trim() || undefined, dirty: true });
+						onUpdate({ title: next, dirty: true });
+						setConfirmOverwritePath(null);
 						setStatus(null);
 					}}
 					onKeyDown={(event) => {
@@ -302,20 +364,95 @@ export function WorkbenchPageView({
 				<button
 					type="button"
 					className="pd-workbench-page-save"
-					disabled={!canWrite || saving || !tab.title.trim()}
+					disabled={!canWrite || saving || loadingDisk || needsDiskLoad || !tab.title.trim()}
 					onClick={() => void saveToWorkspace()}
 				>
 					{t(saving ? 'workbenchTabs.pageSaving' : 'workbenchTabs.pageSave')}
 				</button>
 			</div>
-			{status && <div className={`pd-workbench-page-status${status.kind === 'error' ? ' is-error' : ''}`} role={status.kind === 'error' ? 'alert' : 'status'}>{status.text}</div>}
+			{loadingDisk && (
+				<div className="pd-workbench-page-status is-warning" role="status">
+					<span>{t('workbenchTabs.pageLoadingDisk')}</span>
+				</div>
+			)}
+			{loadError && tab.path && (
+				<div className="pd-workbench-page-status is-error" role="alert">
+					<span>{t('workbenchTabs.pageLoadFailed', { path: tab.path, error: loadError })}</span>
+					<span className="pd-workbench-page-status-actions">
+						<button type="button" className="pd-workbench-page-status-btn" disabled={loadingDisk} onClick={() => void reloadFromDisk()}>{t('workbenchTabs.pageReloadDisk')}</button>
+						<button
+							type="button"
+							className="pd-workbench-page-status-btn"
+							onClick={() => {
+								setLoadError(null);
+								const existingContent = tab.content ?? '';
+								onUpdate({
+									path: undefined,
+									content: existingContent,
+									dirty: Boolean(existingContent),
+									truncated: Boolean(tab.truncated),
+								});
+							}}
+						>
+							{t('workbenchTabs.pageDetachDraft')}
+						</button>
+					</span>
+				</div>
+			)}
+			{confirmOverwritePath && (
+				<div className="pd-workbench-page-status is-warning" role="alert">
+					<span>{t('workbenchTabs.pageExistsConfirm', { path: confirmOverwritePath })}</span>
+					<span className="pd-workbench-page-status-actions">
+						<button
+							type="button"
+							className="pd-workbench-page-status-btn is-danger"
+							disabled={saving}
+							onClick={() => void saveToWorkspace(true)}
+						>
+							{t('workbenchTabs.pageConfirmOverwrite')}
+						</button>
+						<button
+							type="button"
+							className="pd-workbench-page-status-btn"
+							disabled={saving}
+							onClick={() => setConfirmOverwritePath(null)}
+						>
+							{t('workbenchTabs.pageCancelOverwrite')}
+						</button>
+					</span>
+				</div>
+			)}
+			{tab.truncated && (
+				<div className="pd-workbench-page-status is-warning" role="alert">
+					<span>{t('workbenchTabs.pageTruncatedWarning')}</span>
+					{tab.path && (
+						<span className="pd-workbench-page-status-actions">
+							<button type="button" className="pd-workbench-page-status-btn" disabled={loadingDisk} onClick={() => void reloadFromDisk()}>
+								{t('workbenchTabs.pageReloadDisk')}
+							</button>
+						</span>
+					)}
+				</div>
+			)}
+			{!tab.truncated && storageWarning && (
+				<div className="pd-workbench-page-status is-warning" role="status">
+					<span>{t('workbenchTabs.pageCacheLimitWarning')}</span>
+				</div>
+			)}
+			{status && !confirmOverwritePath && (
+				<div className={`pd-workbench-page-status${status.kind === 'error' ? ' is-error' : ''}`} role={status.kind === 'error' ? 'alert' : 'status'}>
+					<span>{status.text}</span>
+				</div>
+			)}
 			{mode === 'edit' ? (
 				<textarea
 					className="pd-workbench-page-editor"
 					value={content}
+					disabled={loadingDisk || needsDiskLoad}
 					placeholder={t('workbenchTabs.pagePlaceholder')}
 					onChange={(event) => {
 						onUpdate({ content: event.target.value, dirty: true });
+						if (confirmOverwritePath) setConfirmOverwritePath(null);
 						if (status?.kind === 'ok') setStatus(null);
 					}}
 					onKeyDown={(event) => {

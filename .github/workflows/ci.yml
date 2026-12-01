@@ -96,6 +96,21 @@ jobs:
       - run: npm test
         working-directory: apps/mobile
 
+  # The WebRTC signaling server lives outside the pnpm workspace with its own lockfile.
+  webrtc-signaling:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+          cache: npm
+          cache-dependency-path: deploy/webrtc/package-lock.json
+      - run: npm ci --no-audit --no-fund --ignore-scripts
+        working-directory: deploy/webrtc
+      - run: npm test
+        working-directory: deploy/webrtc
+
   package-macos:
     # Full packaging stays on main and pull requests; feature branches use the verify job.
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'

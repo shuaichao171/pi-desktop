@@ -6,14 +6,16 @@ export interface WorkbenchTabItem {
 	id: string;
 	kind: WorkbenchTabKind;
 	title: string;
-	/** Workspace-relative file path for `file` tabs and saved `page` tabs. */
+	/** Workspace-relative file path for `file` tabs and actually-saved `page` tabs. */
 	path?: string;
 	/** Normalized http(s) URL for `web` tabs. */
 	url?: string;
-	/** Draft text body for `page` tabs. */
+	/** Draft text body for `page` tabs; `undefined` on a clean saved page signals disk hydration on reopen. */
 	content?: string;
 	/** Whether a `page` tab has unsaved edits. */
 	dirty?: boolean;
+	/** True when a draft exceeded local storage capacity and was truncated on persistence/restore. */
+	truncated?: boolean;
 }
 
 export interface WorkbenchTabsState {
@@ -24,7 +26,12 @@ export interface WorkbenchTabsState {
 export const WORKBENCH_TABS_STORAGE_KEY = 'pi-desktop.workbench-tabs.v1';
 const MAX_STORED_WORKSPACES = 30;
 const MAX_TABS_PER_WORKSPACE = 16;
-const MAX_STORED_PAGE_CHARS = 32_768;
+/** Align persisted draft recovery cap with the 1 MiB workspace file write limit. */
+export const MAX_STORED_PAGE_CHARS = 1_048_576;
+
+export function normalizeWorkspaceRelativePath(raw: string): string {
+	return raw.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+}
 
 const KNOWN_WEB_TLDS = new Set([
 	'com', 'org', 'net', 'io', 'dev', 'app', 'ai', 'cn', 'co', 'me', 'gov', 'edu',
@@ -151,8 +158,33 @@ export function openWebWorkbenchTab(state: WorkbenchTabsState, url: string): Wor
 	return insertTab(state, { id: nextTabId('web'), kind: 'web', title: webTabTitle(normalized), url: normalized });
 }
 
+function uniquePageTitle(tabs: readonly WorkbenchTabItem[], defaultTitle: string): string {
+	const used = new Set(
+		tabs
+			.filter((item) => item.kind === 'page')
+			.flatMap((item) => [item.title, item.path].filter((value): value is string => Boolean(value)))
+			.map((value) => normalizeWorkspaceRelativePath(value).toLowerCase()),
+	);
+	const normalizedDefault = normalizeWorkspaceRelativePath(defaultTitle) || defaultTitle;
+	if (!used.has(normalizedDefault.toLowerCase())) return defaultTitle;
+	const dot = defaultTitle.lastIndexOf('.');
+	const hasExt = dot > 0 && dot < defaultTitle.length - 1;
+	const stem = hasExt ? defaultTitle.slice(0, dot) : defaultTitle;
+	const ext = hasExt ? defaultTitle.slice(dot) : '';
+	for (let index = 2; ; index += 1) {
+		const candidate = `${stem}-${index}${ext}`;
+		if (!used.has(normalizeWorkspaceRelativePath(candidate).toLowerCase())) return candidate;
+	}
+}
+
 export function openPageWorkbenchTab(state: WorkbenchTabsState, defaultTitle: string): WorkbenchTabsState {
-	return insertTab(state, { id: nextTabId('page'), kind: 'page', title: defaultTitle, content: '', dirty: false });
+	return insertTab(state, {
+		id: nextTabId('page'),
+		kind: 'page',
+		title: uniquePageTitle(state.tabs, defaultTitle),
+		content: '',
+		dirty: false,
+	});
 }
 
 export function openNewLauncherWorkbenchTab(state: WorkbenchTabsState, launcherTitle: string): WorkbenchTabsState {
@@ -167,7 +199,7 @@ export function openNewLauncherWorkbenchTab(state: WorkbenchTabsState, launcherT
 export function updateWorkbenchTab(
 	state: WorkbenchTabsState,
 	id: string,
-	patch: Partial<Pick<WorkbenchTabItem, 'title' | 'path' | 'url' | 'content' | 'dirty'>>,
+	patch: Partial<Pick<WorkbenchTabItem, 'title' | 'path' | 'url' | 'content' | 'dirty' | 'truncated'>>,
 ): WorkbenchTabsState {
 	let changed = false;
 	const tabs = state.tabs.map((item) => {
@@ -223,11 +255,65 @@ function sanitizeTab(raw: unknown): WorkbenchTabItem | null {
 		return { id, kind, title: webTabTitle(url), url };
 	}
 	if (kind === 'page') {
-		const content = typeof item.content === 'string' ? item.content.slice(0, MAX_STORED_PAGE_CHARS) : '';
-		const path = isSafeRelativePath(item.path) ? item.path : undefined;
-		return { id, kind, title, ...(path ? { path } : {}), content, dirty: Boolean(item.dirty) };
+		const path = isSafeRelativePath(item.path) ? normalizeWorkspaceRelativePath(item.path) : undefined;
+		const dirty = Boolean(item.dirty);
+		// Saved clean pages always hydrate fresh from disk on reopen instead of trusting a cached copy.
+		if (path && !dirty) {
+			return { id, kind, title, path, dirty: false };
+		}
+		const rawContent = typeof item.content === 'string' ? item.content : '';
+		const exceeded = rawContent.length > MAX_STORED_PAGE_CHARS;
+		const content = exceeded ? rawContent.slice(0, MAX_STORED_PAGE_CHARS) : rawContent;
+		const truncated = Boolean(item.truncated) || exceeded;
+		return {
+			id,
+			kind,
+			title,
+			...(path ? { path } : {}),
+			content,
+			dirty,
+			...(truncated ? { truncated: true } : {}),
+		};
 	}
 	return { id, kind, title };
+}
+
+function prepareTabForStorage(tab: WorkbenchTabItem, maxDraftChars: number): { tab: WorkbenchTabItem; truncated: boolean } {
+	if (tab.kind !== 'page') return { tab, truncated: false };
+	// Never cache saved clean file contents in localStorage; reopen reads authoritative content from disk.
+	if (tab.path && !tab.dirty) {
+		return {
+			tab: { id: tab.id, kind: 'page', title: tab.title, path: tab.path, dirty: false },
+			truncated: false,
+		};
+	}
+	const content = tab.content ?? '';
+	if (content.length > maxDraftChars) {
+		return {
+			tab: {
+				id: tab.id,
+				kind: 'page',
+				title: tab.title,
+				...(tab.path ? { path: tab.path } : {}),
+				content: content.slice(0, maxDraftChars),
+				dirty: Boolean(tab.dirty),
+				truncated: true,
+			},
+			truncated: true,
+		};
+	}
+	return {
+		tab: {
+			id: tab.id,
+			kind: 'page',
+			title: tab.title,
+			...(tab.path ? { path: tab.path } : {}),
+			content,
+			dirty: Boolean(tab.dirty),
+			...(tab.truncated ? { truncated: true } : {}),
+		},
+		truncated: Boolean(tab.truncated),
+	};
 }
 
 export function sanitizeWorkbenchTabsState(raw: unknown, launcherTitle: string): WorkbenchTabsState {
@@ -274,7 +360,22 @@ export class WorkbenchTabsStore {
 		}
 	}
 
-	serialize(): string {
-		return JSON.stringify([...this.entries]);
+	serialize(options?: { maxDraftChars?: number }): string {
+		return this.serializeWithStatus(options).json;
+	}
+
+	serializeWithStatus(options?: { maxDraftChars?: number }): { json: string; truncatedTabIds: string[] } {
+		const limit = options?.maxDraftChars ?? MAX_STORED_PAGE_CHARS;
+		const truncatedTabIds: string[] = [];
+		const payload: Array<[string, WorkbenchTabsState]> = [];
+		for (const [key, state] of this.entries) {
+			const tabs = state.tabs.map((item) => {
+				const prepared = prepareTabForStorage(item, limit);
+				if (prepared.truncated) truncatedTabIds.push(item.id);
+				return prepared.tab;
+			});
+			payload.push([key, { activeId: state.activeId, tabs }]);
+		}
+		return { json: JSON.stringify(payload), truncatedTabIds };
 	}
 }

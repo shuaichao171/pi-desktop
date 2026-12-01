@@ -446,7 +446,11 @@ export class WorkbenchService {
 	}
 
 	/** Writes UTF-8 text content to a workspace file (new or existing), guarding workspace boundaries. */
-	async writeWorkspaceFile(relativePath: string, content: string): Promise<void> {
+	async writeWorkspaceFile(
+		relativePath: string,
+		content: string,
+		options?: { overwrite?: boolean },
+	): Promise<{ saved: true } | { saved: false; reason: 'exists' }> {
 		if (typeof relativePath !== 'string' || !relativePath.trim()) throw new Error('文件路径不能为空');
 		if (typeof content !== 'string') throw new Error('文件内容无效');
 		if (Buffer.byteLength(content, 'utf8') > MAX_PREVIEW_BYTES) throw new Error('文件内容超过保存限制（1 MB）');
@@ -468,7 +472,24 @@ export class WorkbenchService {
 		});
 		if (existing && (existing.isSymbolicLink() || !existing.isFile())) throw new Error('目标不是可写文件');
 		await this.mutateGuard(generation, approvedCwd, root);
+		if (options?.overwrite === false) {
+			if (existing) return { saved: false, reason: 'exists' };
+			let handle;
+			try {
+				handle = await open(target, 'wx');
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === 'EEXIST') return { saved: false, reason: 'exists' };
+				throw error;
+			}
+			try {
+				await handle.writeFile(content, 'utf8');
+			} finally {
+				await handle.close();
+			}
+			return { saved: true };
+		}
 		await writeFile(target, content, 'utf8');
+		return { saved: true };
 	}
 
 	/** Renames a file or folder inside its directory (4.6). */

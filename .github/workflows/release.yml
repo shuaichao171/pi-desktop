@@ -330,6 +330,9 @@ jobs:
       - name: Typecheck mobile app
         working-directory: apps/mobile
         run: npm run typecheck
+      - name: Test mobile app
+        working-directory: apps/mobile
+        run: npm test
       - name: Generate the native Android project
         working-directory: apps/mobile
         run: npx expo prebuild --platform android --no-install
