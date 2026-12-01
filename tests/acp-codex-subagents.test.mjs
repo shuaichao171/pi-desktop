@@ -210,6 +210,28 @@ test('an empty or cleared capability set removes the stop control for unknown wo
 	}
 });
 
+test('a stopped unknown child is cancelled when it becomes observable with an unchanged capability', () => {
+	for (const state of ['running', 'requires_action']) {
+		for (const capabilities of [undefined, { cancel: {} }]) {
+			const cancels = [];
+			const tree = new CodexSubagents();
+			const update = attrs => tree.consume('root', { sessionId: 'root', update: { sessionUpdate: 'subagent_update', sessionId: 'child', ...attrs } }, false, id => cancels.push(id), () => {});
+			update({ state: { state: 'running' }, capabilities: { cancel: {} } });
+			update({ state: { state: 'unknown' } });
+			tree.stop();
+			tree.startPrompt();
+			assert.equal(tree.requestSignal('child').aborted, true);
+			update({ state: { state }, ...(capabilities ? { capabilities } : {}) });
+			assert.deepEqual(cancels, ['child'], 'the retained stop intent covers a child missed by the root cancellation');
+			update({ state: { state }, capabilities: { cancel: {} } });
+			assert.deepEqual(cancels, ['child'], 'repeated state and capability updates do not resend cancellation');
+			update({ state: { state: 'idle', stopReason: 'cancelled' } });
+			update({ state: { state: 'running' }, capabilities: { cancel: {} } });
+			assert.deepEqual(cancels, ['child'], 'a later assignment is allowed after the cancelled turn settles');
+		}
+	}
+});
+
 test('one unknown child does not hide another child that is still working', () => {
 	const activity = [];
 	const tree = new CodexSubagents(active => activity.push(active));

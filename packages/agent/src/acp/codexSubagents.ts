@@ -73,13 +73,16 @@ export class CodexSubagents {
 			if (typeof u.title === 'string' && u.title.trim()) child.title = u.title;
 			if (replay) return true;
 			let message: string | undefined;
+			const couldCancel = child.canCancel;
 			if ('capabilities' in u) {
-				const ready = !!u.capabilities?.cancel;
-				if (ready && !child.canCancel && (child.stopping || this.approvals.signal.aborted)) {
-					child.stopping = true;
-					cancel(u.sessionId);
-				}
-				child.canCancel = ready;
+				child.canCancel = !!u.capabilities?.cancel;
+			}
+			const startsTurn = !child.running && (u.state?.state === 'running' || u.state?.state === 'requires_action');
+			// A child can become observable again without changing its retained cancel
+			// capability. The earlier root cancel may not have included that child.
+			if (child.canCancel && (!couldCancel || startsTurn) && (child.stopping || this.approvals.signal.aborted)) {
+				child.stopping = true;
+				cancel(u.sessionId);
 			}
 			switch (u.state?.state) {
 				case 'running':

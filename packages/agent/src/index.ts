@@ -798,7 +798,22 @@ class SingleAgentService {
 		if (!Number.isInteger(offset) || !Number.isInteger(limit) || offset < 0 || limit < 1 || limit > HISTORY_PAGE_MAX) {
 			throw new Error('历史分页参数无效');
 		}
-		return historyPageSlice(historyTimeline(session.sessionManager.getBranch(), this.conversationRuns?.active), offset, limit);
+		const persisted = historyTimeline(session.sessionManager.getBranch(), this.conversationRuns?.active);
+		// The ready window and subsequent live events use one timeline until the next
+		// ready resync. Rebuilding its tail from disk would drop tool-only assistant
+		// placeholders, replace temporary ids, and shift the mobile paging cursor.
+		// Only the older prefix is absent from state; live additions increment both
+		// historyTotal and the loaded count, keeping this boundary fixed.
+		const loaded = this.state.messages.length + this.state.activities.length;
+		const prefixLength = Math.max(0, (this.state.historyTotal ?? loaded) - loaded);
+		const prefix = timelineEntries(persisted).slice(0, prefixLength);
+		const runs = new Map(persisted.runs.map(run => [run.id, run]));
+		for (const run of this.state.runs ?? []) runs.set(run.id, run);
+		return historyPageSlice({
+			messages: [...prefix.flatMap(entry => entry.message ? [entry.message] : []), ...this.state.messages],
+			activities: [...prefix.flatMap(entry => entry.activity ? [entry.activity] : []), ...this.state.activities],
+			runs: [...runs.values()],
+		}, offset, limit);
 	}
 
 	/** Aggregate usage of the loaded session, matching Pi CLI /session. */
