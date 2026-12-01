@@ -519,7 +519,7 @@ export function AppShell() {
 		setSettingsOpen(true);
 	}
 	const navigationPending = useChatStore((state) => state.navigationPending || state.sessionLoading);
-	/** New conversation from the sidebar (or the rail while the sidebar is collapsed). */
+	/** New conversation from the activity rail. */
 	const startNewSession = () => { openActivityView('chat'); void useChatStore.getState().newSession().catch(() => { /* Navigation errors are shown by the store. */ }); };
 	const conversationCwd = useChatStore((state) => state.cwd);
 	const conversationId = useChatStore((state) => state.sessionId);
@@ -604,7 +604,6 @@ export function AppShell() {
 					onFocusedChatsChange={setFocusedChats}
 					narrow={narrow}
 					onNavigate={() => openActivityView('chat')}
-					onNewSession={startNewSession}
 					sessionsActive={mainView === 'chat'}
 					onOpenTerminal={() => { setMainView('chat'); setWorkbenchOpen(true); setTerminalRequest(value => value + 1); }}
 				/>

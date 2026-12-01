@@ -1,5 +1,6 @@
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
+import { bindingKeysFor } from '../shortcuts/bindings';
 import { Icon } from './Icons';
 import { HoverTooltip } from './HoverTooltip';
 import { ActivityUpdate } from './ActivityUpdate';
@@ -31,6 +32,8 @@ export function ActivityBar({ mainView, onOpenView, onNewSession, onOpenSettings
 	const sidebarName = t(mainView === 'plugins' ? 'plugins.views' : mainView === 'automations' ? 'automation.taskList' : 'activity.sessionsView');
 	const sidebarLabel = t(sidebarOpen ? 'activity.collapseNavigation' : 'activity.expandNavigation', { name: sidebarName });
 	const sidebarId = mainView === 'plugins' ? 'pd-plugins-navigation' : mainView === 'automations' ? 'pd-automation-navigation' : 'pd-chat-navigation';
+	const newSessionKeys = bindingKeysFor('newSession');
+	const newSessionShortcut = platform === 'darwin' ? newSessionKeys.replace(/Ctrl/gi, '⌘').replace(/Shift/gi, '⇧').replace(/Alt/gi, '⌥').replace(/\+/g, '') : newSessionKeys;
 
 	return (
 		<nav className="pd-activity-bar" aria-label={t('activity.barLabel')}>
@@ -41,10 +44,10 @@ export function ActivityBar({ mainView, onOpenView, onNewSession, onOpenSettings
 				{sidebarAvailable && <HoverTooltip title={sidebarLabel} shortcut={platform === 'darwin' ? '⌘B' : 'Ctrl+B'}>
 					<button type="button" className="pd-activity-item pd-activity-sessions" aria-label={sidebarLabel} aria-controls={sidebarId} aria-expanded={sidebarOpen} onClick={onToggleSidebar}><Icon name="panel" width="20" height="20" /></button>
 				</HoverTooltip>}
-				{/* Keep new conversation reachable whenever the conversation sidebar is not visible. */}
-				{(mainView !== 'chat' || !sidebarOpen) && <HoverTooltip title={t('sidebar.newConversation')}>
-					<button type="button" className="pd-activity-item pd-activity-new-session" disabled={navigationPending} aria-label={t('sidebar.newConversation')} onClick={() => void onNewSession()}><Icon name="plus" width="20" height="20" /></button>
-				</HoverTooltip>}
+				{/* New conversation stays pinned on the rail regardless of sidebar state. */}
+				<HoverTooltip title={t('sidebar.newConversation')} shortcut={newSessionShortcut || undefined}>
+					<button type="button" className="pd-activity-item pd-activity-new-session" disabled={navigationPending} aria-label={t('sidebar.newConversation')} aria-keyshortcuts={newSessionKeys || undefined} onClick={() => void onNewSession()}><Icon name="plus" width="20" height="20" /></button>
+				</HoverTooltip>
 				{showRemote && <HoverTooltip title={t('activity.remoteView')}>
 					<button type="button" className={`pd-activity-item pd-activity-remote${mainView === 'remote' ? ' is-active' : ''}`} aria-label={t('activity.remoteView')} aria-current={mainView === 'remote' ? 'page' : undefined} onClick={() => onOpenView('remote')}><Icon name="smartphone" width="20" height="20" /></button>
 				</HoverTooltip>}

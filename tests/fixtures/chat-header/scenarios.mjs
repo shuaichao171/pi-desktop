@@ -62,7 +62,7 @@ export default async function chatHeaderScenarios(review) {
   await review.screenshot('chat-header-tabs-launcher');
   await review.click('.pd-workbench .pd-workbench-close');
   await review.waitFor('!document.querySelector(".pd-workbench.is-open")');
-  await review.click('.pd-sidebar-new-session');
+  await review.click('.pd-activity-new-session');
   await review.waitFor(`window.__headerReview.creations.length===1 && Boolean(document.querySelector('.pd-main.is-empty')) && document.querySelector('.pd-composer-shell textarea')?.disabled===false`);
   await review.assert(headerAligned, 'An empty new conversation retains the same top header alignment');
   await review.assert(`!document.querySelector('.pd-pane-toolbar') && document.querySelector('.pd-composer-shell textarea').value==='' && !document.querySelector('.pd-turn-answer')`, 'New conversations stay blank and editable without split controls');

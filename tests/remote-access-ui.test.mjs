@@ -71,7 +71,9 @@ test('Activity bar 手机远控 entry and the remote-control page layout (SSR)',
     }));
     const railOrder = (html) => [...html.matchAll(/pd-activity-item (pd-activity-[a-z-]+)/g)].map((match) => match[1]);
 
-    assert.deepEqual(railOrder(bar({ showRemote: true })).slice(0, 5), ['pd-activity-home', 'pd-activity-sessions', 'pd-activity-remote', 'pd-activity-automations', 'pd-activity-plugins'], 'Home leads the rail, followed by the sidebar toggle and feature pages');
+    assert.deepEqual(railOrder(bar({ showRemote: true })).slice(0, 6), ['pd-activity-home', 'pd-activity-sessions', 'pd-activity-new-session', 'pd-activity-remote', 'pd-activity-automations', 'pd-activity-plugins'], 'Home leads the rail, followed by the sidebar toggle, pinned new conversation, and feature pages');
+    assert.match(bar({ sidebarOpen: true }), /pd-activity-new-session"[^>]*aria-keyshortcuts="Ctrl\+N"/, 'New conversation stays pinned on the rail while the chat sidebar is open');
+    assert.match(bar({ sidebarOpen: false }), /pd-activity-new-session"[^>]*aria-keyshortcuts="Ctrl\+N"/, 'New conversation remains pinned on the rail when the chat sidebar is collapsed');
     assert.equal(bar({}).includes('pd-activity-remote'), false, 'pai windows and split panes (showRemote off) get no phone button');
     const active = bar({ showRemote: true, mainView: 'remote', sidebarAvailable: false, sidebarOpen: false });
     assert.match(active, /pd-activity-remote is-active" aria-label="手机远控" aria-current="page"/);

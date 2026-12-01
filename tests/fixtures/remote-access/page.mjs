@@ -83,7 +83,7 @@ export default async function remoteControlPageScenarios(review) {
   await review.reducedMotion(true);
   await review.evaluate(`(${installRunningRemoteAccess.toString()})()`);
 
-  await review.assert(`${railOrder} === 'pd-activity-home,pd-activity-sessions,pd-activity-remote,pd-activity-automations,pd-activity-plugins'`, 'Home leads the rail and the phone button sits between the sidebar toggle and Automations');
+  await review.assert(`${railOrder} === 'pd-activity-home,pd-activity-sessions,pd-activity-new-session,pd-activity-remote,pd-activity-automations,pd-activity-plugins'`, 'Home leads the rail and the phone button sits between the pinned new-conversation button and Automations');
   await review.assert("document.querySelector('.pd-activity-remote')?.getAttribute('aria-label') === '手机远控'", 'The phone button is labelled 手机远控');
   await review.assert("document.querySelector('.pd-sidebar').classList.contains('is-open')", 'The wide chat starts with its conversation sidebar open');
   await review.click('.pd-activity-remote');

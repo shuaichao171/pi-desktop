@@ -4,8 +4,6 @@
 .pd-sidebar-organize-toolbar > .pd-sidebar-archive-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .pd-sidebar-organize-actions { min-width: 0; }
 .pd-sidebar-organize-actions .pd-icon-button { flex: 0 0 auto; }
-.pd-sidebar-organize-actions .pd-sidebar-new-session { flex: 0 1 auto; min-width: 0; }
-.pd-sidebar-new-session > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .pd-sidebar-organize-toolbar.is-focused > .pd-sidebar-archive-title { visibility: hidden; width: 0; overflow: hidden; }
 .pd-sidebar-priorities { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 12px 7px 14px; scrollbar-width: thin; scrollbar-color: var(--pd-scrollbar-thumb) transparent; }
 .pd-priorities-heading { display: flex; align-items: center; gap: 7px; padding: 0 7px; }

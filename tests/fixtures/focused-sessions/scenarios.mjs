@@ -82,8 +82,8 @@ export default async function focusedSessionsScenarios(review) {
   await review.assert(`(() => {
     const actions = document.querySelector('.pd-sidebar-organize-actions');
     const buttons = [...actions.querySelectorAll('button')];
-    return buttons.findIndex(button => button.matches('.pd-sidebar-new-session')) < buttons.findIndex(button => button.matches('${toggle}')) && buttons.findIndex(button => button.matches('${toggle}')) < buttons.findIndex(button => button.getAttribute('aria-label') === '视图选项');
-  })()`, 'Focus action sits between new conversation and view options');
+    return !actions.querySelector('.pd-sidebar-new-session') && buttons.findIndex(button => button.matches('${toggle}')) === 0 && buttons.findIndex(button => button.matches('${toggle}')) < buttons.findIndex(button => button.getAttribute('aria-label') === '视图选项');
+  })()`, 'Focus action sits just before view options in the sidebar header');
   await review.click(toggle);
   await review.waitFor(`document.querySelector('${toggle}')?.getAttribute('aria-pressed') === 'true' && document.querySelectorAll('${items}').length >= 8`);
   await review.waitFor(`Boolean(document.querySelector(${q(item('project-unread'))}))`);
@@ -140,7 +140,7 @@ export default async function focusedSessionsScenarios(review) {
   // The base fixture's locale initialization runs first. These overrides run
   // afterward, still before React mounts, and exercise real persisted settings.
   await review.reloadWithFixture(`${source()}\nlocalStorage.setItem('pi-desktop.locale', 'en-US'); localStorage.setItem('pi-desktop.focused-chats', 'false'); localStorage.setItem('pi-desktop.sidebar-width', '232');`);
-  await review.waitFor(`document.querySelector('${toggle}')?.getAttribute('aria-pressed') === 'false' && document.querySelector('.pd-sidebar-new-session')?.getAttribute('aria-label') === 'New conversation'`);
+  await review.waitFor(`document.querySelector('${toggle}')?.getAttribute('aria-pressed') === 'false' && document.querySelector('.pd-activity-new-session')?.getAttribute('aria-label') === 'New conversation'`);
   await review.assert(`Number(document.querySelector('.pd-sidebar-resize').getAttribute('aria-valuenow')) === 232`, 'English project view uses the minimum supported sidebar width');
   await review.assert(`(() => {
     const side = document.querySelector('.pd-sidebar').getBoundingClientRect();
