@@ -916,6 +916,8 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'pane.close': { 'zh-CN': '关闭窗格', 'en-US': 'Close pane' },
   'pane.hide': { 'zh-CN': '隐藏窗格（在“已加载会话”中可恢复或关闭）', 'en-US': 'Hide pane (restore or close it from Loaded sessions)' },
   'loaded.title': { 'zh-CN': '已加载会话', 'en-US': 'Loaded sessions' },
+  'loaded.switchTitle': { 'zh-CN': '切换已加载会话', 'en-US': 'Switch loaded conversation' },
+  'loaded.switchHint': { 'zh-CN': 'Tab / ↑↓ 选择 · 松开修饰键或 Enter 切换 · Esc 取消', 'en-US': 'Tab / ↑↓ to choose · Release modifier or Enter to switch · Esc to cancel' },
   'loaded.hint': { 'zh-CN': '常驻在本窗口的会话', 'en-US': 'Conversations kept ready in this window' },
   'loaded.hintDetail': { 'zh-CN': '右键会话选择“加载到已加载会话”，或把会话拖到这里；Ctrl+Tab 在已加载会话间切换。分屏窗格关闭后也会留在这里，可再次显示或彻底关闭。', 'en-US': 'Right-click a conversation and choose Load, or drag it here; Ctrl+Tab cycles loaded conversations. Hidden split panes stay listed here to show again or close for good.' },
   'loaded.empty': { 'zh-CN': '右键或拖动会话到这里加载', 'en-US': 'Right-click or drag a conversation here to load it' },

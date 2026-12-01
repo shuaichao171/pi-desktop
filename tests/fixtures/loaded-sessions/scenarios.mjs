@@ -9,6 +9,9 @@ function installLoadedSessionsFixture() {
   const rows = [row('login-flow', '调研登录流程'), row('release-notes', '整理发布说明'), row('build-script', '修复构建脚本')];
   const state = window.__loadedReview = { rows, loads: [], unloads: [], switches: [], opened: [], hidden: [], closed: [], panes: [], nextPane: 7 };
   const changed = new Set(), closed = new Set();
+  const appCommands = new Set(), subscribeAppCommand = bridge.onAppCommand;
+  bridge.onAppCommand = listener => { const stop = subscribeAppCommand(listener); appCommands.add(listener); return () => { stop(); appCommands.delete(listener); }; };
+  state.emitCommand = command => { for (const listener of appCommands) listener(command); };
   const emitPanes = () => { for (const listener of changed) listener(clone(state.panes)); };
   bridge.getDefaultWorkspace = async () => home;
   bridge.listWorkspaces = async () => [home];
@@ -98,20 +101,48 @@ export default async function loadedSessionsScenarios(review) {
   await review.assert(compactLoadedRegion, 'The loaded region grows only by the added conversation row');
   await review.screenshot('loaded-03-two-loaded');
 
-  // Ctrl+Tab cycles the loaded conversations.
+  // Holding Ctrl opens a chooser; only release commits. Repeated Tabs highlight
+  // without loading intermediate transcripts or changing the shown conversation.
+  const selected = `document.querySelector('[data-loaded-switcher] [aria-selected="true"]')?.textContent`;
   await review.evaluate(`document.activeElement?.blur?.()`);
   await review.key('Tab', { ctrl: true });
-  await review.waitFor(`window.__loadedReview.switches.length === 1`);
-  await review.assert(`window.__loadedReview.switches[0].endsWith('login-flow.jsonl')`, 'Ctrl+Tab from an unlisted conversation enters at the first loaded one');
+  await review.waitFor(`Boolean(document.querySelector('[data-loaded-switcher]'))`);
+  await review.assert(`${selected}.includes('调研登录流程') && window.__loadedReview.switches.length === 0`, 'Holding Ctrl+Tab highlights the first loaded conversation without navigating');
+  await review.key('Tab', { ctrl: true });
+  await review.assert(`${selected}.includes('整理发布说明') && window.__loadedReview.switches.length === 0`, 'Another Tab moves only the highlight');
+  await review.key('Tab', { ctrl: true, shift: true });
+  await review.assert(`${selected}.includes('调研登录流程')`, 'Ctrl+Shift+Tab selects backwards while the chooser remains open');
+  await review.screenshot('loaded-04-ctrl-tab-chooser');
+  await review.key('Control');
+  await review.waitFor(`window.__loadedReview.switches.length === 1 && !document.querySelector('[data-loaded-switcher]')`);
+  await review.assert(`window.__loadedReview.switches[0].endsWith('login-flow.jsonl')`, 'Releasing Ctrl navigates exactly once to the highlighted conversation');
   await review.waitFor(`document.querySelector('.pd-loaded-session.is-active .pd-loaded-session-title')?.textContent === '调研登录流程'`);
   await review.key('Tab', { ctrl: true });
+  await review.key('Escape');
+  await review.key('Control');
+  await review.assert(`!document.querySelector('[data-loaded-switcher]') && window.__loadedReview.switches.length === 1`, 'Esc cancels and subsequent Ctrl release does not navigate');
+  await review.key('Tab', { ctrl: true });
+  await review.key('ArrowDown', { ctrl: true });
+  await review.key('ArrowUp', { ctrl: true });
+  await review.key('Enter');
   await review.waitFor(`window.__loadedReview.switches.length === 2`);
-  await review.assert(`window.__loadedReview.switches[1].endsWith('release-notes.jsonl')`, 'Ctrl+Tab moves to the next loaded conversation');
-  await review.waitFor(`document.querySelector('.pd-loaded-session.is-active .pd-loaded-session-title')?.textContent === '整理发布说明'`);
+  await review.assert(`window.__loadedReview.switches[1].endsWith('release-notes.jsonl')`, 'Arrow keys change the selection and Enter confirms');
   await review.key('Tab', { ctrl: true, shift: true });
+  await review.key('Control');
   await review.waitFor(`window.__loadedReview.switches.length === 3`);
-  await review.assert(`window.__loadedReview.switches[2].endsWith('login-flow.jsonl')`, 'Ctrl+Shift+Tab goes back');
-  await review.screenshot('loaded-04-ctrl-tab');
+  await review.assert(`window.__loadedReview.switches[2].endsWith('login-flow.jsonl')`, 'Reverse cycling starts from the current conversation');
+  // Native-pane handoff can deliver step+accept before React paints the popup.
+  await review.evaluate(`window.__loadedReview.emitCommand({type:'cycle-loaded-session',direction:1,phase:'step'}); window.__loadedReview.emitCommand({type:'cycle-loaded-session',direction:1,phase:'accept'});`);
+  await review.waitFor(`window.__loadedReview.switches.length === 4`);
+  await review.assert(`!document.querySelector('[data-loaded-switcher]') && window.__loadedReview.switches[3].endsWith('release-notes.jsonl')`, 'A fast Ctrl release from a native pane commits once even before popup paint');
+  await review.evaluate(`window.__loadedReview.emitCommand({type:'cycle-loaded-session',direction:-1,phase:'step'});`);
+  await review.waitFor(`Boolean(document.querySelector('[data-loaded-switcher]'))`);
+  await review.evaluate(`window.__loadedReview.emitCommand({type:'cycle-loaded-session',direction:-1,phase:'cancel'});`);
+  await review.assert(`!document.querySelector('[data-loaded-switcher]') && window.__loadedReview.switches.length === 4`, 'Cancel forwarded from a native pane never navigates');
+  await review.key('Tab', { ctrl: true });
+  await review.evaluate(`window.dispatchEvent(new Event('blur'))`);
+  await review.key('Control');
+  await review.assert(`!document.querySelector('[data-loaded-switcher]') && window.__loadedReview.switches.length === 4`, 'Alt-Tab or lost focus cancels without switching');
 
   // Drag a row onto the right part of the chat area → split pane.
   const third = await center(rowOf('修复构建脚本'));

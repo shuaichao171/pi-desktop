@@ -2551,12 +2551,17 @@ export function registerIpc(options: {
 		if (!pane) throw new Error('没有可操作的窗格');
 		setPaneHidden(pane, hidden);
 	});
-	// A focused pane receives Ctrl+Tab itself; only its host window cycles loaded conversations.
-	handleRendererInvoke(IPC_CHANNELS.splitPaneCycleLoaded, (event, direction: unknown) => {
-		if (direction !== 1 && direction !== -1) throw new Error('窗格参数无效');
+	// A pane hands the whole chooser gesture to its host, including a fast Ctrl
+	// release before focus moved. Never navigate on each Tab keydown.
+	handleRendererInvoke(IPC_CHANNELS.splitPaneCycleLoaded, (event, direction: unknown, phase: unknown = 'step', modifier: unknown = 'Control') => {
+		if ((direction !== 1 && direction !== -1) || (phase !== 'step' && phase !== 'accept' && phase !== 'cancel')) throw new Error('窗格参数无效');
+		if (modifier !== null && modifier !== 'Control' && modifier !== 'Meta' && modifier !== 'Alt' && modifier !== 'Shift') throw new Error('窗格参数无效');
 		const pane = paneSlotForSender(event.sender);
 		if (!pane || pane.parentWin.isDestroyed()) throw new Error('没有可操作的窗格');
-		pane.parentWin.webContents.send(IPC_CHANNELS.appCommand, { type: 'cycle-loaded-session', direction } satisfies UiAppCommand);
+		pane.parentWin.webContents.send(IPC_CHANNELS.appCommand, { type: 'cycle-loaded-session', direction, phase, modifier, sourceSessionPath: pane.liveSessionPath ?? pane.sessionPath } satisfies UiAppCommand);
+		// The main renderer owns the popup: subsequent keyups must reach it even
+		// though the gesture started inside a separate native WebContentsView.
+		if (phase === 'step' && pane.parentWin.isFocused()) pane.parentWin.webContents.focus();
 	});
 	handleRendererInvoke(IPC_CHANNELS.agentLoadSession, (_event, cwd: unknown, path: unknown) => {
 		if (typeof cwd !== 'string' || typeof path !== 'string') throw new Error('会话参数无效');

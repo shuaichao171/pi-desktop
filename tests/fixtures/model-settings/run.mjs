@@ -232,7 +232,7 @@ try {
       Object.assign(mouse, { x, y }); logs.steps.push({ wheel: { x, y, deltaY, count } });
     },
     key: async (key, options = {}) => {
-      const codes = { Tab: ['Tab', 9], Enter: ['Enter', 13], Escape: ['Escape', 27], ArrowLeft: ['ArrowLeft', 37], ArrowUp: ['ArrowUp', 38], ArrowRight: ['ArrowRight', 39], ArrowDown: ['ArrowDown', 40], Home: ['Home', 36], End: ['End', 35], Backspace: ['Backspace', 8], F10: ['F10', 121], ' ': ['Space', 32] };
+      const codes = { Control: ['ControlLeft', 17], Meta: ['MetaLeft', 91], Alt: ['AltLeft', 18], Shift: ['ShiftLeft', 16], Tab: ['Tab', 9], Enter: ['Enter', 13], Escape: ['Escape', 27], ArrowLeft: ['ArrowLeft', 37], ArrowUp: ['ArrowUp', 38], ArrowRight: ['ArrowRight', 39], ArrowDown: ['ArrowDown', 40], Home: ['Home', 36], End: ['End', 35], Backspace: ['Backspace', 8], F10: ['F10', 121], ' ': ['Space', 32] };
       const [code, windowsVirtualKeyCode] = codes[key] ?? [`Key${key.toUpperCase()}`, key.toUpperCase().charCodeAt(0)];
       const modifiers = (options.alt ? 1 : 0) | (options.ctrl ? 2 : 0) | (options.meta ? 4 : 0) | (options.shift ? 8 : 0);
       logs.steps.push({ key, modifiers });

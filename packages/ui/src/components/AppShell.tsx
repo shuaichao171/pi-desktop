@@ -31,7 +31,7 @@ import { bindingKeysFor, matchesShortcut } from '../shortcuts/bindings';
 import { useT } from '../i18n';
 import { useSessionNavigation } from '../useSessionNavigation';
 import { useInterruptedRunResume } from '../useInterruptedRunResume';
-import { getLoadedSessions, nextLoadedSession } from '../loadedSessions';
+import { LoadedSessionSwitcher } from './LoadedSessionSwitcher';
 import { restoreLoadedSessions } from '../loadedSessionActions';
 import { SessionDragGhost, SplitDropZone } from './SessionDropOverlays';
 import { playTaskNotificationSound, shouldPlayTaskCompletionSound } from '../taskNotificationSound';
@@ -246,15 +246,6 @@ export function AppShell() {
 		return () => window.removeEventListener('keydown', onKeyDown);
 	}, [navigation.goBack, navigation.goForward]);
 
-	/** Ctrl+Tab target: the next loaded conversation of the main window (no-op while one is opening). */
-	function cycleLoadedConversation(direction: 1 | -1): void {
-		const state = useChatStore.getState();
-		const { main, panes } = getLoadedSessions();
-		const target = nextLoadedSession(main, panes, state.sessionPath, direction);
-		if (!target || state.navigationPending) return;
-		setMainView('chat');
-		void state.selectSession(target.cwd, target.path).catch(() => { /* Navigation errors are shown by the store. */ });
-	}
 
 	// Tray menu / notification-click commands from the main process (4.1).
 	useEffect(() => {
@@ -277,10 +268,7 @@ export function AppShell() {
 				applySharedAppearance(command.appearance);
 				return;
 			}
-			if (command.type === 'cycle-loaded-session') {
-				if (!paneMode && !paiMode) cycleLoadedConversation(command.direction);
-				return;
-			}
+			if (command.type === 'cycle-loaded-session') return; // LoadedSessionSwitcher owns this gesture.
 			if (command.type === 'open-settings') {
 				setSearchOpen(false);
 				setSettingsInitialPage('general');
@@ -418,22 +406,9 @@ export function AppShell() {
 				setSidebarOpen((open) => !open);
 			}
 		};
-		// Ctrl+Tab / Ctrl+Shift+Tab cycle the main window's loaded conversations. Captured before
-		// focused widgets (the terminal's xterm, editors) consume it; a focused split pane hands
-		// the keys to the window hosting it.
-		const onLoadedCycleKeyDown = (event: KeyboardEvent) => {
-			if (paiMode || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-			const direction = matchesShortcut(event, bindingKeysFor('nextLoadedSession')) ? 1 : matchesShortcut(event, bindingKeysFor('previousLoadedSession')) ? -1 : 0;
-			if (!direction || hasBlockingModal()) return;
-			event.preventDefault(); event.stopPropagation();
-			if (event.repeat) return;
-			if (paneMode) void useChatStore.getState().bridge?.cycleLoadedSessionFromPane?.(direction).catch(() => {});
-			else cycleLoadedConversation(direction);
-		};
-		window.addEventListener('keydown', onLoadedCycleKeyDown, true);
 		window.addEventListener('keydown', onTerminalKeyDown, true);
 		window.addEventListener('keydown', onKeyDown);
-		return () => { window.removeEventListener('keydown', onTerminalKeyDown, true); window.removeEventListener('keydown', onLoadedCycleKeyDown, true); window.removeEventListener('keydown', onKeyDown); };
+		return () => { window.removeEventListener('keydown', onTerminalKeyDown, true); window.removeEventListener('keydown', onKeyDown); };
 	}, [paiMode, paneMode, workbenchOpen, workbenchTab]);
 
 	async function selectSearchSession(result: UiSessionSearchResult) {
@@ -515,6 +490,7 @@ export function AppShell() {
 	if (paneMode) return (
 		<ExtensionDialogHost chatVisible notificationTarget={notificationTarget} globalNotices={PAI_GLOBAL_NOTICES}>
 			<div className="pd-app-shell is-pane">
+				<LoadedSessionSwitcher paneMode onNavigate={() => {}} />
 				<ConversationHeader cwd={conversationCwd} title={currentTitle} sessionPath={conversationPath} branches={branchCount} paneMode closeLabel={t('pane.hide')} onClose={() => {
 					// Closing a pane only hides it; it is closed for real from "Loaded sessions".
 					const bridge = useChatStore.getState().bridge;
@@ -550,6 +526,7 @@ export function AppShell() {
 		<ExtensionDialogHost chatVisible={mainView === 'chat'} notificationTarget={notificationTarget} globalNotices={MAIN_GLOBAL_NOTICES}>
 		<div className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}`} style={{ '--pd-sidebar-width': `${sidebarWidth}px`, '--pd-workbench-width': `${clampWorkbenchWidth(workbenchWidth, viewportWidth)}px` } as CSSProperties}>
 			{!paneMode && !paiMode && <CcSwitchImportReceiver />}
+			<LoadedSessionSwitcher onNavigate={() => setMainView('chat')} />
 			<TopBar history={history} searchOpen={searchOpen} searchButtonRef={searchButtonRef} onOpenSearch={() => setSearchOpen(true)} mainView={mainView} isWindows={isWindows} workbenchOpen={workbenchOpen} onToggleWorkbench={() => setWorkbenchOpen((value) => !value)} workbenchToggleRef={workbenchToggleRef} />
 			<div className="pd-app-body">
 			<button type="button" className={`pd-sidebar-scrim${narrow && sidebarOpen ? ' is-open' : ''}`} aria-label={t('app.closeSidebar')} aria-hidden={!narrow || !sidebarOpen} inert={!narrow || !sidebarOpen} tabIndex={-1} onClick={() => setSidebarOpen(false)} />

@@ -1340,3 +1340,42 @@ test('remote access IPC routes mobile traffic to the independent remote focus wi
   await globalThis.__ipcHandlers.get(REMOTE_ACCESS_CHANNELS.setConfig)(eventFor, { enabled: false });
   assert.equal(remoteCleared, 1);
 });
+
+
+test('native panes forward chooser steps and release/cancel only to their parent renderer', async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'pi-ipc-loaded-switch-'));
+  const win = createIpcWindow();
+  let focused = true, focusCalls = 0;
+  win.isFocused = () => focused;
+  win.webContents.focus = () => { focusCalls++; };
+  globalThis.__ipcUserData = root;
+  globalThis.__ipcWindows = [win];
+  globalThis.__ipcHandlers = new Map();
+  globalThis.__ipcAgent = { onEvent() {}, onBackgroundActivity() {}, async dispose() {} };
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?loaded-switcher');
+  ipc.registerIpc();
+  const { registerPaneSlot, unregisterPaneSlot } = await import('../packages/desktop/src/main/paneRegistry.ts');
+  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  const sender = { mainFrame: {}, isDestroyed: () => false };
+  registerPaneSlot({ paneId: 77, parentWin: win, webContents: sender, cwd: root, sessionPath: 'requested.jsonl', liveSessionPath: 'live.jsonl' });
+  t.after(async () => { unregisterPaneSlot(sender); await ipc.disposeServices(); await rm(root, { recursive: true, force: true }); });
+  const invoke = globalThis.__ipcHandlers.get(IPC_CHANNELS.splitPaneCycleLoaded);
+  const event = { sender, senderFrame: sender.mainFrame };
+  invoke(event, 1);
+  invoke(event, -1, 'step');
+  invoke(event, -1, 'accept');
+  invoke(event, 1, 'cancel');
+  assert.deepEqual(win.sent.map(([, command]) => command), [
+    { type: 'cycle-loaded-session', direction: 1, phase: 'step', modifier: 'Control', sourceSessionPath: 'live.jsonl' },
+    { type: 'cycle-loaded-session', direction: -1, phase: 'step', modifier: 'Control', sourceSessionPath: 'live.jsonl' },
+    { type: 'cycle-loaded-session', direction: -1, phase: 'accept', modifier: 'Control', sourceSessionPath: 'live.jsonl' },
+    { type: 'cycle-loaded-session', direction: 1, phase: 'cancel', modifier: 'Control', sourceSessionPath: 'live.jsonl' },
+  ]);
+  assert.equal(focusCalls, 2, 'only opening/stepping moves keyboard ownership to the parent');
+  focused = false;
+  invoke(event, 1, 'step');
+  assert.equal(focusCalls, 2, 'background windows never steal focus');
+  assert.throws(() => invoke(event, 0, 'step'), /窗格参数无效/);
+  assert.throws(() => invoke(event, 1, 'invalid'), /窗格参数无效/);
+  assert.throws(() => invoke({ sender: win.webContents, senderFrame: win.webContents.mainFrame }, 1), /没有可操作的窗格/);
+});
