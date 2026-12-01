@@ -6,8 +6,8 @@ import { test } from 'node:test';
 import {
   WEBRTC_ICE_PROTOCOL, normalizeWebRtcIceCandidate, webRtcCandidateProofInput,
   webRtcNegotiationProofInput, webRtcRestartProofInput, webRtcSignalProofInput,
-} from '../packages/shared/src/remoteWebRtc.ts';
-import { createMobileNetworkChangeDetector } from '../apps/mobile/src/runtime/remoteNetwork.ts';
+} from '../../../packages/shared/src/remoteWebRtc.ts';
+import { createMobileNetworkChangeDetector } from '../src/runtime/remoteNetwork.ts';
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -15,13 +15,13 @@ registerHooks({
       return { url: 'data:text/javascript,export function RTCPeerConnection(config) { return new globalThis.__mobileRtcPeer(config); }', shortCircuit: true };
     }
     if (specifier.startsWith('@pidesktop/shared/')) {
-      return nextResolve(new URL(`../packages/shared/src/${specifier.split('/').at(-1)}.ts`, import.meta.url).href, context);
+      return nextResolve(new URL(`../../../packages/shared/src/${specifier.split('/').at(-1)}.ts`, import.meta.url).href, context);
     }
     if (specifier === './webRtcIdentity') return nextResolve(new URL(`${specifier}.ts`, context.parentURL).href, context);
     return nextResolve(specifier, context);
   },
 });
-const { createMobileWebRtcTransport, recoverMobileWebRtcConnections, isMobileWebRtcRecovering } = await import('../apps/mobile/src/runtime/webRtcTransport.ts');
+const { createMobileWebRtcTransport, recoverMobileWebRtcConnections, isMobileWebRtcRecovering } = await import('../src/runtime/webRtcTransport.ts');
 const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(setImmediate); };
 const sdp = (fragment) => `v=0\r\na=ice-ufrag:${fragment}\r\na=ice-pwd:test-password\r\n`;
 const candidate = (fragment = 'desktop0') => normalizeWebRtcIceCandidate({
