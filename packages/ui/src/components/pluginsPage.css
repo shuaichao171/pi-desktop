@@ -187,7 +187,7 @@
 .pd-plugins-nav-installed > span:last-child { color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
 .pd-plugins-nav-packages { margin-top: 6px; }
 .pd-plugins-nav-empty { padding: 0 12px; color: var(--pd-text-weak); font-size: var(--pd-font-sm); line-height: 1.8; }
-.pd-plugins-nav.is-narrow { position: absolute; top: 0; bottom: 0; left: 0; z-index: var(--pd-z-drawer); width: min(var(--pd-sidebar-width, 274px), 90vw); box-shadow: var(--pd-shadow-dialog); }
+.pd-plugins-nav.is-narrow { position: absolute; top: 0; bottom: 0; left: 0; z-index: var(--pd-z-drawer); width: min(var(--pd-sidebar-width, 274px), 90vw); max-width: calc(100% - 16px); box-shadow: var(--pd-shadow-dialog); }
 .pd-plugin-avatar.is-small { width: 20px; height: 20px; border: 0; border-radius: 5px; background: transparent; }
 .pd-plugin-avatar[data-tone='0'] { color: light-dark(#4266bb, #92b4ff); }
 .pd-plugin-avatar[data-tone='1'] { color: light-dark(#986219, #e9bd73); }

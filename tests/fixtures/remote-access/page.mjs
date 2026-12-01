@@ -1,6 +1,6 @@
-// Activity bar 手机远控: the phone button sits between the sidebar toggle and Automations,
+// Activity bar 手机远控: Home leads the rail; the phone button sits between the sidebar toggle and Automations,
 // opens the remote-control page (overview → install app beside pairing → devices → advanced settings) and
-// toggles back to the chat on a second click.
+// keeps its page on a second click; Home returns to the preserved chat.
 // node tests/fixtures/model-settings/run.mjs --run --theme=dark --scenario=../remote-access/page.mjs
 // node tests/fixtures/model-settings/run.mjs --run --theme=light --scenario=../remote-access/page.mjs
 async function installRunningRemoteAccess() {
@@ -83,12 +83,13 @@ export default async function remoteControlPageScenarios(review) {
   await review.reducedMotion(true);
   await review.evaluate(`(${installRunningRemoteAccess.toString()})()`);
 
-  await review.assert(`${railOrder} === 'pd-activity-sessions,pd-activity-remote,pd-activity-automations,pd-activity-plugins'`, 'The phone button sits between the sidebar toggle and Automations');
+  await review.assert(`${railOrder} === 'pd-activity-home,pd-activity-sessions,pd-activity-remote,pd-activity-automations,pd-activity-plugins'`, 'Home leads the rail and the phone button sits between the sidebar toggle and Automations');
   await review.assert("document.querySelector('.pd-activity-remote')?.getAttribute('aria-label') === '手机远控'", 'The phone button is labelled 手机远控');
   await review.assert("document.querySelector('.pd-sidebar').classList.contains('is-open')", 'The wide chat starts with its conversation sidebar open');
   await review.click('.pd-activity-remote');
   await review.waitFor("Boolean(document.querySelector('.pd-remote-page [data-remote-variant=page] .pd-remote-status-card'))");
   await review.assert("document.querySelector('.pd-activity-remote').classList.contains('is-active') && document.querySelector('.pd-chat-view-host').hidden", 'The remote view replaces the chat and marks the rail entry active');
+  await review.assert("document.querySelectorAll('.pd-activity-bar [aria-current=page]').length === 1 && document.querySelectorAll('.pd-activity-bar .is-active').length === 1 && !document.querySelector('.pd-activity-sessions') && Boolean(document.querySelector('.pd-activity-new-session'))", 'Remote is the sole current page and offers new conversation without an unrelated sidebar toggle');
   await review.assert("[...document.querySelectorAll('.pd-remote-page .pd-settings-group > .pd-settings-group-head h3')].map((h) => h.textContent).join(',') === '安装手机 App,手机配对,已配对设备,网络设置,私网与公网穿透'", 'The overview leads into app installation, pairing and devices, with network controls in advanced settings');
   await review.assert("document.querySelector('.pd-remote-overview')?.getAttribute('data-remote-status') === 'connected' && Boolean(document.querySelector('.pd-remote-metrics'))", 'The overview identifies an active phone connection and shows its metrics');
   await review.assert("!document.querySelector('.pd-remote-advanced').open && Boolean(document.querySelector('.pd-remote-pairing-empty'))", 'Advanced network settings start collapsed and pairing has an explanatory empty state');
@@ -165,21 +166,29 @@ export default async function remoteControlPageScenarios(review) {
   await review.assert("!document.querySelector('[data-role=plaintext-note]')", 'WebRTC is not incorrectly labelled as unencrypted HTTP');
 
   await review.click('.pd-activity-remote');
+  await review.assert("document.querySelector('.pd-chat-view-host').hidden && document.querySelector('.pd-activity-remote').classList.contains('is-active')", 'Clicking the current remote entry keeps the remote page open');
+  await review.key('b', { ctrl: true });
+  await review.assert("document.querySelector('.pd-chat-view-host').hidden", 'Ctrl+B does not leave the remote page');
+  await review.click('.pd-activity-home');
   await review.waitFor("!document.querySelector('.pd-chat-view-host').hidden");
-  await review.assert("!document.querySelector('.pd-activity-remote').classList.contains('is-active')", 'A second click returns to the chat');
+  await review.assert("!document.querySelector('.pd-activity-remote').classList.contains('is-active') && document.querySelector('.pd-activity-home').getAttribute('aria-current') === 'page'", 'Home explicitly returns to the chat');
   await review.assert("document.querySelector('.pd-sidebar').classList.contains('is-open') && document.querySelector('.pd-sidebar').getBoundingClientRect().width > 1", 'Returning from the remote page restores the open conversation sidebar');
   await review.click('.pd-activity-sessions');
   await review.waitFor("!document.querySelector('.pd-sidebar').classList.contains('is-open')");
   await review.click('.pd-activity-remote');
   await review.waitFor("document.querySelector('.pd-chat-view-host').hidden");
-  await review.click('.pd-activity-remote');
+  await review.key('b', { ctrl: true });
+  await review.assert("document.querySelector('.pd-chat-view-host').hidden", 'Ctrl+B preserves the remote page with a remembered collapsed sidebar');
+  await review.click('.pd-activity-home');
   await review.waitFor("!document.querySelector('.pd-chat-view-host').hidden");
   await review.assert("!document.querySelector('.pd-sidebar').classList.contains('is-open') && document.querySelector('.pd-sidebar').getBoundingClientRect().width <= 1", 'A previously closed conversation sidebar stays closed after visiting the remote page');
   await review.click('.pd-activity-remote');
   await review.waitFor("document.querySelector('.pd-chat-view-host').hidden");
-  await review.click('.pd-activity-sessions');
-  await review.waitFor("!document.querySelector('.pd-chat-view-host').hidden && document.querySelector('.pd-sidebar').classList.contains('is-open')");
-  await review.assert("!document.querySelector('.pd-activity-remote').classList.contains('is-active')", 'The conversation entry leaves the remote page and explicitly opens its sidebar');
+  await review.viewport(680, 900);
+  await review.click('.pd-activity-home');
+  await review.waitFor("!document.querySelector('.pd-chat-view-host').hidden");
+  await review.assert("!document.querySelector('.pd-sidebar').classList.contains('is-open') && !document.querySelector('.pd-sidebar-scrim').classList.contains('is-open')", 'Home on a narrow window returns directly to the conversation without covering it with the sidebar');
+  await review.viewport(1440, 1000);
 
   await review.reloadWithFixture(`(() => {
     const bridge = window.piDesktop, info = bridge.getAppInfo;

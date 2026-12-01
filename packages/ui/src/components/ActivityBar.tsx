@@ -7,7 +7,7 @@ import { ActivityUpdate } from './ActivityUpdate';
 /** A view the activity bar can switch the sidebar/main area to. Builtin ids are
  * matched against the AppShell main view; contributions are reserved for the
  * future extension/plugin system (stable interface, see shared/src/activity.ts). */
-export type ActivityViewId = 'automations' | 'plugins' | 'remote' | (string & {});
+export type ActivityViewId = 'chat' | 'automations' | 'plugins' | 'remote' | (string & {});
 
 interface ActivityBarProps {
 	/** Active main view: 'chat' means the sidebar shows the session list. */
@@ -17,25 +17,32 @@ interface ActivityBarProps {
 	onOpenSettings(): void;
 	/** True while a session navigation is pending; disables the new-session action. */
 	navigationPending: boolean;
-	/** Sidebar pane visibility; the top rail button toggles it (Ctrl+B twin). */
+	/** Sidebar pane visibility; independent of the selected main view. */
 	sidebarOpen: boolean;
+	sidebarAvailable: boolean;
 	onToggleSidebar(): void;
 	/** Shows the 手机远控 entry; remote access is main-window only (hidden in pai windows and split panes). */
 	showRemote?: boolean;
 }
 
-export function ActivityBar({ mainView, onOpenView, onNewSession, onOpenSettings, navigationPending, sidebarOpen, onToggleSidebar, showRemote = false }: ActivityBarProps) {
+export function ActivityBar({ mainView, onOpenView, onNewSession, onOpenSettings, navigationPending, sidebarOpen, sidebarAvailable, onToggleSidebar, showRemote = false }: ActivityBarProps) {
 	const { t } = useT();
 	const platform = useChatStore((s) => s.appInfo?.platform);
+	const sidebarName = t(mainView === 'plugins' ? 'plugins.views' : mainView === 'automations' ? 'automation.taskList' : 'activity.sessionsView');
+	const sidebarLabel = t(sidebarOpen ? 'activity.collapseNavigation' : 'activity.expandNavigation', { name: sidebarName });
+	const sidebarId = mainView === 'plugins' ? 'pd-plugins-navigation' : mainView === 'automations' ? 'pd-automation-navigation' : 'pd-chat-navigation';
 
 	return (
 		<nav className="pd-activity-bar" aria-label={t('activity.barLabel')}>
 			<div className="pd-activity-bar-top">
-				<HoverTooltip title={t(sidebarOpen ? 'sidebar.collapse' : 'sidebar.expand')} shortcut={platform === 'darwin' ? '⌘B' : 'Ctrl+B'}>
-					<button type="button" className={`pd-activity-item pd-activity-sessions${sidebarOpen ? ' is-active' : ''}`} aria-label={t('activity.sessionsView')} aria-current={sidebarOpen ? 'page' : undefined} onClick={onToggleSidebar}><Icon name="message" width="20" height="20" /></button>
+				<HoverTooltip title={t('activity.homeHint')}>
+					<button type="button" className={`pd-activity-item pd-activity-home${mainView === 'chat' ? ' is-active' : ''}`} aria-label={t('activity.homeView')} aria-current={mainView === 'chat' ? 'page' : undefined} onClick={() => onOpenView('chat')}><Icon name="homeSolid" width="22" height="22" /></button>
 				</HoverTooltip>
-				{/* New conversation lives at the top of the sidebar; the rail offers it only while the sidebar is collapsed. */}
-				{!sidebarOpen && <HoverTooltip title={t('sidebar.newConversation')}>
+				{sidebarAvailable && <HoverTooltip title={sidebarLabel} shortcut={platform === 'darwin' ? '⌘B' : 'Ctrl+B'}>
+					<button type="button" className="pd-activity-item pd-activity-sessions" aria-label={sidebarLabel} aria-controls={sidebarId} aria-expanded={sidebarOpen} onClick={onToggleSidebar}><Icon name="panel" width="20" height="20" /></button>
+				</HoverTooltip>}
+				{/* Keep new conversation reachable whenever the conversation sidebar is not visible. */}
+				{(mainView !== 'chat' || !sidebarOpen) && <HoverTooltip title={t('sidebar.newConversation')}>
 					<button type="button" className="pd-activity-item pd-activity-new-session" disabled={navigationPending} aria-label={t('sidebar.newConversation')} onClick={() => void onNewSession()}><Icon name="plus" width="20" height="20" /></button>
 				</HoverTooltip>}
 				{showRemote && <HoverTooltip title={t('activity.remoteView')}>

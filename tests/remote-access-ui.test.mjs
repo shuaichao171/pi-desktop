@@ -67,13 +67,13 @@ test('Activity bar 手机远控 entry and the remote-control page layout (SSR)',
     const noop = () => {};
     const bar = (props) => renderToStaticMarkup(createElement(ActivityBar, {
       mainView: 'chat', onOpenView: noop, onNewSession: noop, onOpenSettings: noop, onOpenUpdates: noop,
-      navigationPending: false, sidebarOpen: true, onToggleSidebar: noop, ...props,
+      navigationPending: false, sidebarOpen: true, sidebarAvailable: true, onToggleSidebar: noop, ...props,
     }));
     const railOrder = (html) => [...html.matchAll(/pd-activity-item (pd-activity-[a-z-]+)/g)].map((match) => match[1]);
 
-    assert.deepEqual(railOrder(bar({ showRemote: true })).slice(0, 4), ['pd-activity-sessions', 'pd-activity-remote', 'pd-activity-automations', 'pd-activity-plugins'], 'the phone button sits between the sidebar toggle and Automations');
+    assert.deepEqual(railOrder(bar({ showRemote: true })).slice(0, 5), ['pd-activity-home', 'pd-activity-sessions', 'pd-activity-remote', 'pd-activity-automations', 'pd-activity-plugins'], 'Home leads the rail, followed by the sidebar toggle and feature pages');
     assert.equal(bar({}).includes('pd-activity-remote'), false, 'pai windows and split panes (showRemote off) get no phone button');
-    const active = bar({ showRemote: true, mainView: 'remote' });
+    const active = bar({ showRemote: true, mainView: 'remote', sidebarAvailable: false, sidebarOpen: false });
     assert.match(active, /pd-activity-remote is-active" aria-label="手机远控" aria-current="page"/);
 
     const page = renderToStaticMarkup(createElement(RemoteControlPage));

@@ -72,7 +72,7 @@ export default async function pluginRecommendationScenarios(review) {
   await review.clickText('.pd-plugin-info-path button', '在文件夹中显示');
   await review.waitFor('window.__pluginRecState.revealed.length === 1 && window.__pluginRecState.revealed[0].path === "C:/renderer-review/plugins/pi-subagents"');
   // Switching back to Chat and returning to Plugins preserves the open detail view.
-  await review.click('.pd-activity-plugins');
+  await review.click('.pd-activity-home');
   await review.waitFor('document.querySelector(".pd-chat-view-host")?.getAttribute("hidden") === null');
   await review.assert('document.querySelector(".pd-sidebar")?.getClientRects().length > 0', 'Returning to Chat restores its conversation sidebar');
   await review.click('.pd-activity-plugins');

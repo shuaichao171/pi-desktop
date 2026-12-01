@@ -135,6 +135,8 @@ export default async function automationLayoutScenarios(review) {
   await review.viewport(480, 760);
   await contained();
   await review.screenshot('automation-home-narrow');
+  await review.click('.pd-activity-sessions');
+  await review.waitFor('!document.querySelector(".pd-automation-sidebar").hidden');
   await expand('active');
   await review.click(task('active-plan'));
   await contained();

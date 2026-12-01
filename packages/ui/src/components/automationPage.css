@@ -129,6 +129,8 @@
 /* Task navigation and a quiet, centered starting point. */
 .pd-main.pd-automation-page { flex-direction: row; background: var(--pd-sidebar); }
 .pd-automation-sidebar { display: flex; flex: 0 0 var(--pd-sidebar-width, 264px); flex-direction: column; min-width: 0; padding: 18px 12px 12px; overflow: hidden; }
+.pd-automation-sidebar[hidden] { display: none; }
+.pd-automation-sidebar.is-narrow { position: absolute; top: 0; bottom: 0; left: 0; z-index: var(--pd-z-drawer); width: min(var(--pd-sidebar-width, 274px), 90vw); max-width: calc(100% - 16px); background: var(--pd-sidebar); box-shadow: var(--pd-shadow-dialog); }
 .pd-automation-sidebar-heading { display: flex; align-items: center; gap: 5px; padding: 0 4px 12px 8px; }
 .pd-automation-sidebar-heading h1 { flex: 1; margin: 0; font-size: var(--pd-font-xl); font-weight: var(--pd-weight-semibold); }
 .pd-automation-sidebar-heading .pd-icon-button { color: var(--pd-text-subtle); }
@@ -187,13 +189,6 @@
   .pd-automation-intro { margin-bottom: 30px; }
 }
 @media (max-width: 600px) {
-  .pd-main.pd-automation-page { flex-direction: column; }
-  .pd-automation-sidebar { flex: 0 0 auto; max-height: 260px; padding: 12px; border-bottom: 1px solid var(--pd-border-soft); }
-  .pd-automation-sidebar-heading { padding-bottom: 4px; }
-  .pd-automation-new { min-height: 32px; margin-bottom: 4px; }
-  .pd-automation-group { margin-bottom: 6px; }
-  .pd-automation-sidebar-history { position: absolute; right: 18px; top: 51px; min-height: 32px; margin: 0; }
-  .pd-automation-sidebar { position: relative; }
   .pd-automation-scroll { border: 0; border-radius: 0; }
   .pd-automation-content, .pd-automation-content.has-selection { padding: 24px 18px; }
   .pd-automation-template { padding: 18px; border-radius: 18px; }

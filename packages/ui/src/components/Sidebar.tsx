@@ -40,7 +40,7 @@ export function Sidebar({ open, focusedChats, onFocusedChatsChange, projectRevea
 			<span>{t('sidebar.newConversation')}</span>
 		</button>
 	</HoverTooltip>;
-	return <aside className={`pd-sidebar${collapsed ? ' is-collapsed' : ''}${open ? ' is-open' : ''}`} aria-label={t('sidebar.main')} aria-hidden={narrow && !open} inert={narrow && !open}>
+	return <aside id="pd-chat-navigation" className={`pd-sidebar${collapsed ? ' is-collapsed' : ''}${open ? ' is-open' : ''}`} aria-label={t('sidebar.main')} aria-hidden={narrow && !open} inert={narrow && !open}>
 		<div className="pd-sidebar-session-content" aria-hidden={!open} inert={!open}>
 			<SidebarSessionPanel visible={open} focusedChats={focusedChats} onFocusedChatsChange={onFocusedChatsChange} newSessionAction={newSession} projectRevealRequest={projectRevealRequest} alternateViewOpen={!sessionsActive} onNavigate={onNavigate} onError={reportActionError} onOpenTerminal={onOpenTerminal} />
 		</div>

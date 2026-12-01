@@ -369,7 +369,7 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 		</>;
 
 	return <main className="pd-main pd-plugins-page">
-		<aside className={`pd-plugins-nav${navigationOpen ? ' is-open' : ''}${narrow ? ' is-narrow' : ''}`} hidden={!navigationOpen} aria-label={t('plugins.customize')}>
+		<aside id="pd-plugins-navigation" className={`pd-plugins-nav${navigationOpen ? ' is-open' : ''}${narrow ? ' is-narrow' : ''}`} hidden={!navigationOpen} inert={!navigationOpen} aria-label={t('plugins.customize')}>
 			<h2>{t('plugins.customize')}</h2>
 			<nav aria-label={t('plugins.views')}><button type="button" className={`pd-plugins-nav-catalog${!detail && (tab !== 'installed' || kind !== 'skills') ? ' is-active' : ''}`} onClick={() => { switchTab('recommended'); onNavigate?.(); }}><Icon name="plugins" width="18" height="18" /><span>{t('plugins.title')}</span></button><button type="button" className={`pd-plugins-nav-skills${!detail && tab === 'installed' && kind === 'skills' ? ' is-active' : ''}`} onClick={() => navigateLibrary(true)}><Icon name="box" width="18" height="18" /><span>{t('plugins.kind.skills')}</span></button></nav>
 			<button type="button" className="pd-plugins-nav-installed" onClick={() => navigateLibrary()}><span>{t('plugins.installed')}</span><span>{installedPackages.length}</span></button>

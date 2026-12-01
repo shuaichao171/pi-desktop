@@ -834,6 +834,10 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'sidebar.newSessionFailed': { 'zh-CN': '新建对话失败', 'en-US': 'Could not create conversation' },
   // ActivityBar
   'activity.barLabel': { 'zh-CN': '活动栏', 'en-US': 'Activity bar' },
+  'activity.homeView': { 'zh-CN': '主页', 'en-US': 'Home' },
+  'activity.homeHint': { 'zh-CN': '主页 · 返回对话', 'en-US': 'Home · Back to conversation' },
+  'activity.collapseNavigation': { 'zh-CN': '收起{name}侧栏', 'en-US': 'Collapse {name} sidebar' },
+  'activity.expandNavigation': { 'zh-CN': '展开{name}侧栏', 'en-US': 'Expand {name} sidebar' },
   'activity.sessionsView': { 'zh-CN': '会话', 'en-US': 'Sessions' },
   'activity.updateAvailable': { 'zh-CN': '点击下载新版本 {version}', 'en-US': 'Click to download version {version}' },
   'activity.updateDownloading': { 'zh-CN': '正在下载新版本 {version}（{percent}%）', 'en-US': 'Downloading update {version} ({percent}%)' },

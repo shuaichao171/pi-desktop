@@ -8,6 +8,7 @@ export type IconName =
 	| 'box'
 	| 'code'
 	| 'home'
+	| 'homeSolid'
 	| 'plus'
 	| 'minusCircle'
 	| 'rotateCcw'
@@ -92,6 +93,7 @@ const paths: Record<IconName, ReactNode> = {
 	box: <><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5" /><path d="M12 22V12" /></>,
 	code: <><path d="m16 18 6-6-6-6" /><path d="m8 6-6 6 6 6" /></>,
 	home: <><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8" /><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></>,
+	homeSolid: <path d="M10.1 3.4a3 3 0 0 1 3.8 0l6 5A3 3 0 0 1 21 10.7V19a2 2 0 0 1-2 2h-3a1 1 0 0 1-1-1v-5a3 3 0 0 0-6 0v5a1 1 0 0 1-1 1H5a2 2 0 0 1-2-2v-8.3a3 3 0 0 1 1.1-2.3z" fill="currentColor" stroke="none" />,
 	plus: <><path d="M12 5v14" /><path d="M5 12h14" /></>,
 	minusCircle: <><circle cx="12" cy="12" r="10" /><path d="M8 12h8" /></>,
 	rotateCcw: <><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /></>,
