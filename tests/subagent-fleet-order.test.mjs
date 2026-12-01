@@ -146,8 +146,13 @@ test('subagent widget clears the fleet automatically once all runs settle', asyn
   const service = new AgentService();
   try {
     const context = service.newContext('active');
+    context.state.sessionPath = join(root, 'conversation.jsonl');
+    context.state.status = 'idle';
+    service.active = context;
+    const runtimes = [];
     const fleetEvents = [];
-    context.onEvent(({ event }) => {
+    service.onEvent(({ event }) => {
+      if (event.type === 'session-runtime') runtimes.push(event.runtime);
       if (event.type === 'subagent-fleet') fleetEvents.push(event);
     });
     const widget = (runs, generatedAt) => [`PI_SUBAGENT_ASYNC_JSON:${JSON.stringify({
@@ -167,6 +172,7 @@ test('subagent widget clears the fleet automatically once all runs settle', asyn
       { id: 'run-b', kind: 'subagent', label: 'auditor', state: 'running', startedAt: 20 },
     ], 200));
     assert.deepEqual(ids(context.getSnapshot().subagentFleet.runs), ['run-a', 'run-b']);
+    assert.deepEqual(runtimes.at(-1), { phase: 'idle', subagentRunning: true });
 
     context.consumeSubagentWidget('subagent-async', widget([
       { id: 'run-a', kind: 'subagent', label: 'analyst', state: 'complete', startedAt: 10, endedAt: 250 },
@@ -184,6 +190,7 @@ test('subagent widget clears the fleet automatically once all runs settle', asyn
     assert.equal(context.getSnapshot().subagentFleet, null);
     assert.equal(fleetEvents.length, 1);
     assert.equal(fleetEvents[0].fleet, null);
+    assert.deepEqual(runtimes.at(-1), { phase: 'idle', subagentRunning: false }, 'completion publishes settled liveness immediately');
 
     // Subsequent stale all-completed ticks stay silent.
     context.consumeSubagentWidget('subagent-async', allDone);
@@ -194,6 +201,16 @@ test('subagent widget clears the fleet automatically once all runs settle', asyn
       { id: 'run-c', kind: 'subagent', label: 'reviewer', state: 'queued', startedAt: 500 },
     ], 500));
     assert.deepEqual(ids(context.getSnapshot().subagentFleet.runs), ['run-c']);
+
+    // A cleared widget and a transition back to queued must not reuse cached running state.
+    for (const ending of [undefined, widget([{ id: 'run-c', kind: 'subagent', label: 'reviewer', state: 'queued' }], 700)]) {
+      context.consumeSubagentWidget('subagent-async', widget([
+        { id: 'run-c', kind: 'subagent', label: 'reviewer', state: 'running', startedAt: 500 },
+      ], 600));
+      assert.equal(runtimes.at(-1).subagentRunning, true);
+      context.consumeSubagentWidget('subagent-async', ending);
+      assert.deepEqual(runtimes.at(-1), { phase: 'idle', subagentRunning: false });
+    }
   } finally {
     await service.dispose();
     for (const [name, value] of [['PI_CODING_AGENT_DIR', saved.dir], ['PI_OFFLINE', saved.offline]]) {

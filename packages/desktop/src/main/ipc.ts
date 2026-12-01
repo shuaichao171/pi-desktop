@@ -18,7 +18,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { IPC_CHANNELS, PROJECT_BAR_ANIM_IDS, isValidProjectBarValue, normalizeProjectBarValue, type AgentEventEnvelope, type AppLocale, type UiAppCommand, type UiAttachment, type UiExtensionDialogRequest, type UiNewSessionReceipt, type UiSessionMetaPatch, type UiSessionSummary, type UiSidebarGroupChange, type UiSlashCommandRequest, type UiThinkingLevel, type UiWindowClosePrompt, type UiWindowClosePromptResponse } from '@pidesktop/shared';
 import { createIsolatedAgentService } from './agentClient';
 import { guardExternalNavigation } from './externalLinks';
-import { InterruptedRunTracker, isRunningPhase } from './interruptedRuns';
+import { InterruptedRunTracker, isRunningRuntime } from './interruptedRuns';
 import { hostedHeldSessionPaths, isPaiSender, isPaiWindow, isPaneSender, paiHeldSessionPaths, paiSlotForSender, paiWindowSlots, paneHeldSessionPaths, paneSlotForSender, paneSlots, registerPaiWindowSlot, unregisterPaiWindowSlot } from './paiWindows';
 import { initSplitPanes, openSplitPane, closeSplitPane, setPaneBounds, setPaneHidden, describePanes, notifyPaneRendererReady, disposeAllPanes, panePendingDialogRequests, paneById, paneIdsFor, resolvePanePendingDialog } from './splitPanes';
 import { getAppLocale, setAppLocale } from './appLocale';
@@ -197,7 +197,7 @@ function trackRuntime(source: string, event: AgentEventEnvelope['event'] | null)
 	if (!interruptedRuns) return;
 	if (!event) { interruptedRuns.clearSource(source); return; }
 	if (event.type !== 'session-runtime') return;
-	interruptedRuns.update(source, { cwd: event.cwd, path: event.path, running: isRunningPhase(event.runtime.phase) });
+	interruptedRuns.update(source, { cwd: event.cwd, path: event.path, running: isRunningRuntime(event.runtime) });
 }
 
 /** Pai windows keep their own agent host; every other window shares the main service. */
@@ -718,7 +718,7 @@ export async function isAgentWorkActive(): Promise<boolean> {
 	try {
 		const snapshot = await agentService.getSnapshot();
 		if (snapshot.status === 'busy') return true;
-		if (snapshot.sessionRuntimes?.some((item) => isRunningPhase(item.runtime.phase) || item.runtime.subagentRunning === true)) return true;
+		if (snapshot.sessionRuntimes?.some((item) => isRunningRuntime(item.runtime))) return true;
 	} catch { /* snapshot unavailable — treat as idle */ }
 	if (paneSlots().some((pane) => !pane.closing && !pane.disposed && pane.busy)) return true;
 	try {

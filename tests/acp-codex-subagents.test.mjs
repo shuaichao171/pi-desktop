@@ -156,6 +156,7 @@ test('AgentService stops an assigned Codex child before it starts after the pare
 	assert.match(await readFile(log, 'utf8'), /assigned pending-child/);
 	assert.doesNotMatch(await readFile(log, 'utf8'), /tick |cancel |stopped /);
 	assert.equal(before.agent?.hasCancellableSubagents, true, 'the stop action remains available while the child waits to start');
+	assert.equal(await service.stopIdleAgents(), 0, 'hiding to tray preserves pending child work after the parent finishes');
 	const runs = before.runs.map(run => [run.id, run.status]);
 	await service.abort();
 	await until(async () => (await readFile(log, 'utf8')).includes('stopped pending-child'));
@@ -167,6 +168,7 @@ test('AgentService stops an assigned Codex child before it starts after the pare
 	await wait(100);
 	assert.equal(await readFile(log, 'utf8'), after, 'the late-starting child remains stopped');
 	assert.equal(service.hasRunningSessions(), false);
+	assert.equal(await service.stopIdleAgents(), 1, 'the idle process can be released once child work has stopped');
 });
 
 test('AgentService stops detached descendants from an idle composer and restores the child result without a new turn', async t => {
@@ -195,6 +197,7 @@ test('AgentService stops detached descendants from an idle composer and restores
 	const report = m => m.systemKind === 'subagent-notify' && m.text.includes('Verified output.');
 	const onlyRoot = before.runs.map(r => [r.id, r.status]);
 	assert.equal(before.messages.filter(report).length, 1);
+	assert.equal(await service.stopIdleAgents(), 0, 'hiding to tray preserves running descendants after the parent finishes');
 	await service.abort();
 	await until(async () => (await readFile(log, 'utf8')).includes('stopped late-child'));
 	await until(() => !service.getSnapshot().agent?.hasCancellableSubagents);

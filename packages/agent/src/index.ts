@@ -717,11 +717,11 @@ class SingleAgentService {
 		if (key === SUBAGENT_ASYNC_WIDGET_KEY) {
 			if (!line?.startsWith(SUBAGENT_ASYNC_WIDGET_PREFIX)) {
 				// Undefined content means the widget was cleared: no active runs.
+				this.rememberSubagentLiveness(false);
 				if (this.subagentFleet) {
 					this.subagentFleet = null;
 					this.fireSubagentFleet(null);
 				}
-				this.rememberSubagentLiveness(false);
 				return;
 			}
 			try {
@@ -730,18 +730,19 @@ class SingleAgentService {
 					if (!subagentFleetHasActive(projected)) {
 						// All subagents have finished (or only terminal snapshots remain): clear the
 						// fleet immediately so finished runs never linger if the plugin retains them.
+						this.rememberSubagentLiveness(false);
 						if (this.subagentFleet) {
 							this.subagentFleet = null;
 							this.fireSubagentFleet(null);
 						}
-						this.rememberSubagentLiveness(false);
 						return;
 					}
 					// Keep rows where they first appeared; the plugin re-sorts by recency on every tick.
 					const fleet = stabilizeSubagentFleetOrder(projected, this.subagentFleet);
 					this.subagentFleet = fleet;
-					this.fireSubagentFleet(fleet);
+					// Publishing synchronously reads the liveness cache for the runtime summary.
 					this.rememberSubagentLiveness(subagentFleetHasRunning(fleet));
+					this.fireSubagentFleet(fleet);
 				}
 			} catch {
 				// Malformed payload — keep the last known snapshot.
@@ -2047,7 +2048,8 @@ class SingleAgentService {
 	async stopIdleAgent(): Promise<boolean> {
 		const conversation = this.acp;
 		if (!conversation) return false;
-		if (this.closing || this.lifecycleOperation || this.activePromptCalls > 0 || this.activeConfigurationCalls > 0 || conversation.busy) return false;
+		if (this.closing || this.lifecycleOperation || this.activePromptCalls > 0 || this.activeConfigurationCalls > 0
+			|| conversation.busy || conversation.hasCancellableSubagents) return false;
 		// The next start reads Antigravity's settings.json anyway, so a pending Orchestrator restart is moot.
 		this.clearOrchestratorRestartTimer();
 		this.acp = null;

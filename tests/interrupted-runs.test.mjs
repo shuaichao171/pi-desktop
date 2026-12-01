@@ -14,7 +14,7 @@ registerHooks({
 		return nextResolve(specifier, context);
 	},
 });
-const { InterruptedRunTracker, isRunningPhase } = await import('../packages/desktop/src/main/interruptedRuns.ts');
+const { InterruptedRunTracker, isRunningRuntime } = await import('../packages/desktop/src/main/interruptedRuns.ts');
 import { INTERRUPTED_RUN_RESUME_PROMPT, resumeInterruptedRuns } from '../packages/ui/src/interruptedRunResume.ts';
 
 function fixture() {
@@ -69,11 +69,50 @@ test('corrupt records are ignored instead of blocking startup', () => {
 });
 
 test('turns waiting on an extension question count as running', () => {
-	assert.equal(isRunningPhase('running'), true);
-	assert.equal(isRunningPhase('waiting-input'), true);
-	assert.equal(isRunningPhase('waiting-approval'), true);
-	assert.equal(isRunningPhase('idle'), false);
-	assert.equal(isRunningPhase('failed'), false);
+	assert.equal(isRunningRuntime({ phase: 'running' }), true);
+	assert.equal(isRunningRuntime({ phase: 'waiting-input' }), true);
+	assert.equal(isRunningRuntime({ phase: 'waiting-approval' }), true);
+	assert.equal(isRunningRuntime({ phase: 'idle' }), false);
+	assert.equal(isRunningRuntime({ phase: 'failed' }), false);
+});
+
+test('background subagents keep an idle or failed parent recoverable after quit or crash', async () => {
+	for (const source of ['main', 'pai:1', 'pane:1']) {
+		for (const phase of ['idle', 'failed']) {
+			for (const cleanQuit of [false, true]) {
+				const { file, sessions: [path] } = fixture();
+				const tracker = new InterruptedRunTracker(file);
+				const update = (runtime) => tracker.update(source, { cwd: 'C:/p', path, running: isRunningRuntime(runtime) });
+				update({ phase: 'running' });
+				update({ phase, subagentRunning: true });
+				if (cleanQuit) {
+					tracker.freeze();
+					update({ phase: 'idle', subagentRunning: false });
+					tracker.clearSource(source);
+				}
+				const next = new InterruptedRunTracker(file);
+				const sent = [];
+				const result = await resumeInterruptedRuns(next.take(), {
+					current: () => ({ cwd: 'C:/p', path }), select: async () => true,
+					send: async (text) => { sent.push(text); },
+				});
+				assert.deepEqual(result.resumed, [{ cwd: 'C:/p', path }], `${source}, ${phase}, cleanQuit=${cleanQuit}`);
+				assert.deepEqual(sent, [INTERRUPTED_RUN_RESUME_PROMPT]);
+				assert.deepEqual(next.take(), []);
+			}
+		}
+	}
+});
+
+test('finished or explicitly stopped subagents are removed from restart recovery', () => {
+	const { file, sessions: [path] } = fixture();
+	const tracker = new InterruptedRunTracker(file);
+	const update = (runtime) => tracker.update('main', { cwd: 'C:/p', path, running: isRunningRuntime(runtime) });
+	update({ phase: 'idle', subagentRunning: true });
+	assert.equal(existsSync(file), true);
+	update({ phase: 'idle', subagentRunning: false });
+	tracker.freeze();
+	assert.deepEqual(new InterruptedRunTracker(file).take(), []);
 });
 
 test('each interrupted conversation receives the continue prompt and the start session ends focused', async () => {
@@ -106,6 +145,7 @@ test('the window returns to its startup conversation when that one was not inter
 test('main process wires the tracker into every agent host and freezes on shutdown', () => {
 	const ipc = readFileSync(new URL('../packages/desktop/src/main/ipc.ts', import.meta.url), 'utf8');
 	assert.match(ipc, /trackRuntime\('main', event\.event\)/);
+	assert.match(ipc, /running: isRunningRuntime\(event\.runtime\)/);
 	assert.match(ipc, /trackRuntime\(paiRuntimeSource\(entry\), event\)/);
 	assert.match(ipc, /disposingServices = true;\n\t\/\/[^\n]*\n\tinterruptedRuns\?\.freeze\(\);/);
 	const panes = readFileSync(new URL('../packages/desktop/src/main/splitPanes.ts', import.meta.url), 'utf8');
