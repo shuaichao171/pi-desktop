@@ -22,7 +22,8 @@ export class CodexSubagents {
 	constructor(onWorkChange?: (active: boolean) => void) { this.onWorkChange = onWorkChange; }
 
 	get hasWork(): boolean {
-		return Array.from(this.children.values()).some(child => child.running || child.canCancel);
+		// Assigned work remains stoppable before the adapter exposes its first turn.
+		return Array.from(this.children.values()).some(child => child.awaitingTurn || child.running || child.canCancel);
 	}
 
 	owns(sessionId: string): boolean { return this.children.has(sessionId); }
@@ -57,6 +58,7 @@ export class CodexSubagents {
 		if (update.sessionUpdate === 'subagent_update') {
 			const u = update as { sessionId?: string; title?: string; capabilities?: { cancel?: object | null }; state?: { state?: string; stopReason?: string; error?: { message?: string } } };
 			if (typeof u.sessionId !== 'string' || !u.sessionId || u.sessionId === rootId || u.sessionId === parent) return true;
+			const hadWork = this.hasWork;
 			let child = this.children.get(u.sessionId);
 			if (!child) {
 				child = { title: u.sessionId, reply: '', canCancel: false, running: false, awaitingTurn: !replay, stopping: this.approvals.signal.aborted };
@@ -64,7 +66,6 @@ export class CodexSubagents {
 			}
 			if (typeof u.title === 'string' && u.title.trim()) child.title = u.title;
 			if (replay) return true;
-			const hadWork = this.hasWork;
 			let message: string | undefined;
 			if (u.capabilities && 'cancel' in u.capabilities) {
 				const ready = !!u.capabilities.cancel;
@@ -109,8 +110,10 @@ export class CodexSubagents {
 			const u = update as { senderSessionId?: string; recipientSessionId?: string; content?: unknown[] };
 			const recipient = u.recipientSessionId && this.children.get(u.recipientSessionId);
 			if (u.senderSessionId === parent && parent !== u.recipientSessionId && u.content?.length && recipient && !recipient.running && !recipient.canCancel) {
+				const hadWork = this.hasWork;
 				recipient.awaitingTurn = true;
 				recipient.stopping ||= this.approvals.signal.aborted;
+				if (hadWork !== this.hasWork) this.onWorkChange?.(!hadWork);
 			}
 		}
 		const child = this.children.get(parent);

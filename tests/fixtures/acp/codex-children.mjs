@@ -12,6 +12,7 @@ const mark = text => appendFileSync(log, text + '\n');
 const tasks = new Map();
 let native = false;
 let prompt;
+let pendingChild = false;
 function start(parent, id) {
 	update(parent, { sessionUpdate: 'subagent_update', sessionId: id, title: id, capabilities: {} });
 	update(parent, { sessionUpdate: 'subagent_update', sessionId: id, state: { state: 'running' } });
@@ -36,6 +37,14 @@ for await (const line of createInterface({ input: process.stdin })) {
 	else if (method === 'session/prompt') {
 		const text = params.prompt[0].text;
 		if (!text.startsWith('delegate')) { result(id, { stopReason: 'end_turn' }); continue; }
+		if (text === 'delegate pending and finish') {
+			pendingChild = true;
+			update(root, { sessionUpdate: 'subagent_update', sessionId: 'pending-child', capabilities: {}, state: { state: 'idle' } });
+			update(root, { sessionUpdate: 'session_message', senderSessionId: root, recipientSessionId: 'pending-child', content: [{ type: 'text', text: 'Assigned work' }] });
+			mark('assigned pending-child');
+			result(id, { stopReason: 'end_turn' });
+			continue;
+		}
 		prompt = id;
 		start(root, 'child');
 		start('child', 'grandchild');
@@ -55,7 +64,11 @@ for await (const line of createInterface({ input: process.stdin })) {
 			if (native) for (const key of [...tasks.keys()]) stop(key);
 			if (prompt != null) result(prompt, { stopReason: 'cancelled' });
 			// Already-spawning child becomes interruptible after the root snapshot.
-			if (native) setTimeout(() => start(root, 'late-child'), 30);
+			if (native) {
+				const child = pendingChild ? 'pending-child' : 'late-child';
+				pendingChild = false;
+				setTimeout(() => start(root, child), 30);
+			}
 		} else stop(params.sessionId);
 	} else if (reply) mark('permission ' + id + ' ' + reply.outcome.outcome);
 }

@@ -1140,7 +1140,7 @@ html:has(dialog[open]) .pd-app-shell.is-frameless .pd-settings-overlay::before {
 .pd-composer-agent-setting > .pd-composer-provider-heading { flex: 0 0 auto; min-height: 24px; padding: 2px 9px 4px; }
 /* External agents: the model trigger also shows the reasoning effort, and one panel
    holds both — models on the left, effort on the right. */
-.pd-composer-model-effort { flex: 0 0 auto; max-width: 96px; overflow: hidden; color: var(--pd-text-weak); font-size: var(--pd-font-xs); text-overflow: ellipsis; white-space: nowrap; }
+.pd-composer-model-effort { flex: 0 0 auto; max-width: 96px; overflow: hidden; color: var(--pd-text-weak); font-size: inherit; text-overflow: ellipsis; white-space: nowrap; }
 .pd-composer-model-effort::before { margin-right: 4px; content: '·'; }
 .pd-composer-config-popover.is-agentModel.has-effort { width: min(520px, calc(100vw - 16px)); }
 .pd-composer-agent-model-browser { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); flex: 1 1 auto; min-height: 0; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-md); overflow: hidden; }

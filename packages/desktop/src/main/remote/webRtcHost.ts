@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 import * as electron from 'electron';
 import type { UiRemoteAccessState } from '@pidesktop/shared/remoteAccess';
 import type { WebRtcHostConfig } from '@pidesktop/shared/remoteWebRtc';
-import { recordDiagnostic } from '../diagnostics';
+import { recordDiagnostic } from '../diagnostics.ts';
 
 type Status = NonNullable<UiRemoteAccessState['webRtc']>;
 

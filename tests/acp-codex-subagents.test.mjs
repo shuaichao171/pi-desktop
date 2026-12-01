@@ -85,6 +85,32 @@ test('retained associations survive replay without replaying results or cancelli
 	assert.deepEqual(notes, ['子代理 First：\nfresh']);
 });
 
+test('pending child work notifies on discovery and reassignment without activating replayed history', () => {
+	const activity = [], cancels = [];
+	const tree = new CodexSubagents(active => activity.push(active));
+	const consume = (update, replay = false) => tree.consume('root', { sessionId: 'root', update }, replay, id => cancels.push(id), () => {});
+	const update = (attrs, replay = false) => consume({ sessionUpdate: 'subagent_update', sessionId: 'child', ...attrs }, replay);
+	update({ title: 'Historical child' }, true);
+	assert.equal(tree.hasWork, false);
+	assert.deepEqual(activity, []);
+	consume({ sessionUpdate: 'session_message', senderSessionId: 'root', recipientSessionId: 'child', content: [{ type: 'text', text: 'New assignment' }] });
+	assert.equal(tree.hasWork, true, 'an assigned child is stoppable before it reports running');
+	assert.deepEqual(activity, [true], 'the composer receives the pending-work transition');
+	tree.stop();
+	assert.equal(tree.requestSignal('child').aborted, true);
+	update({ capabilities: { cancel: {} } });
+	assert.deepEqual(cancels, ['child']);
+	update({ state: { state: 'idle', stopReason: 'cancelled' } });
+	assert.equal(tree.hasWork, false);
+	assert.deepEqual(activity, [true, false]);
+	consume({ sessionUpdate: 'subagent_update', sessionId: 'new-child', capabilities: {}, state: { state: 'idle' } });
+	assert.equal(tree.hasWork, true, 'a newly announced child is waiting for its first turn');
+	assert.deepEqual(activity, [true, false, true], 'new associations notify before any running state');
+	tree.clear();
+	assert.equal(tree.hasWork, false);
+	assert.deepEqual(activity, [true, false, true, false]);
+});
+
 test('a fresh prompt preserves a pending interruption until that child settles; its next assignment can run', () => {
 	const tree = new CodexSubagents(), cancels = [];
 	const consume = (id, update) => tree.consume('root', { sessionId: id, update }, false, id => cancels.push(id), () => {});
@@ -103,6 +129,44 @@ test('a fresh prompt preserves a pending interruption until that child settles; 
 	update({ capabilities: { cancel: {} } });
 	assert.deepEqual(cancels, ['child']);
 	assert.equal(tree.hasWork, true);
+});
+
+test('AgentService stops an assigned Codex child before it starts after the parent has completed', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'pi-codex-pending-stop-'));
+	const log = join(dir, 'child-work.log');
+	const vars = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map(k => [k, process.env[k]]));
+	process.env.PI_CODING_AGENT_DIR = join(dir, 'agent');
+	process.env.PI_OFFLINE = '1';
+	let service;
+	t.after(async () => {
+		await service?.dispose();
+		for (const [k, v] of vars) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+		await rm(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 50 });
+	});
+	const { AgentService } = await import('../packages/agent/src/index.ts');
+	service = new AgentService(undefined, async () => true);
+	await service.saveAgent({ id: 'codex', displayName: 'Codex', command: process.execPath, args: [agentFile, log], enabled: true });
+	await service.init({ cwd: dir, fresh: true });
+	await service.setSessionAgent('codex');
+	await service.prompt('delegate pending and finish');
+	await until(() => service.getSnapshot().status === 'idle' && service.getSnapshot().runs.at(-1)?.status === 'completed');
+	const before = service.getSnapshot();
+	assert.equal(before.status, 'idle');
+	assert.equal(before.runs.at(-1)?.status, 'completed');
+	assert.match(await readFile(log, 'utf8'), /assigned pending-child/);
+	assert.doesNotMatch(await readFile(log, 'utf8'), /tick |cancel |stopped /);
+	assert.equal(before.agent?.hasCancellableSubagents, true, 'the stop action remains available while the child waits to start');
+	const runs = before.runs.map(run => [run.id, run.status]);
+	await service.abort();
+	await until(async () => (await readFile(log, 'utf8')).includes('stopped pending-child'));
+	await until(() => !service.getSnapshot().agent?.hasCancellableSubagents);
+	const after = await readFile(log, 'utf8');
+	assert.match(after, /cancel root/);
+	assert.match(after, /cancel pending-child/);
+	assert.deepEqual(service.getSnapshot().runs.map(run => [run.id, run.status]), runs, 'stopping pending work does not reopen or cancel the completed parent');
+	await wait(100);
+	assert.equal(await readFile(log, 'utf8'), after, 'the late-starting child remains stopped');
+	assert.equal(service.hasRunningSessions(), false);
 });
 
 test('AgentService stops detached descendants from an idle composer and restores the child result without a new turn', async t => {
