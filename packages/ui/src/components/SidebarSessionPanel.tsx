@@ -20,7 +20,7 @@ import { SessionDeleteDialog } from './SessionDeleteDialog';
 import { SessionBulkDeleteDialog, type SessionDeleteTarget } from './SessionBulkDeleteDialog';
 import { ProjectCreationDialog } from './ProjectCreationDialog';
 import { ProjectRemovalDialog, type ProjectRemovalSummary } from './ProjectRemovalDialog';
-import { advanceRecentlyViewed, assignProjectToGroup, buildSidebarGroups, buildSidebarProjectGroups, clearPinnedProjects, collectSidebarSessions, groupSidebarProjects, groupSessionsByDate, mergeSidebarProjectOrder, moveProjectToGroupPosition, orderSidebarProjects, readPinnedProjects, readSidebarPreferences, readSidebarProjectGroups, readSidebarSectionLayout, reorderSidebarProjectPositions, saveSidebarPreferences, saveSidebarProjectGroups, saveSidebarSectionLayout, selectProjectSessionRows, selectSidebarSessions, sidebarProjectPaths, sidebarWorkspaceKey, splitSidebarProjects, type SidebarPreferences, type SidebarSession } from '../sidebarOrganization';
+import { advanceRecentlyViewed, assignProjectToGroup, buildSidebarGroups, buildSidebarProjectGroups, clearPinnedProjects, collectSidebarSessions, groupSidebarProjects, groupSessionsByDate, mergeSidebarProjectOrder, moveProjectToGroupPosition, moveSidebarProjectGroup, orderSidebarProjects, readPinnedProjects, readSidebarPreferences, readSidebarProjectGroups, readSidebarSectionLayout, reorderSidebarProjectPositions, saveSidebarPreferences, saveSidebarProjectGroups, saveSidebarSectionLayout, selectProjectSessionRows, selectSidebarSessions, sidebarProjectPaths, sidebarWorkspaceKey, splitSidebarProjects, type SidebarPreferences, type SidebarSession } from '../sidebarOrganization';
 import { HoverTooltip } from './HoverTooltip';
 import { SESSION_PREVIEW_OPEN_DELAY_MS, SessionHoverPreview } from './SessionHoverPreview';
 import { Icon, type IconName } from './Icons';
@@ -56,7 +56,8 @@ type DragSection = { key: string; sessions: SidebarSession[] };
 type DragItem =
 	| { kind: 'session'; path: string; from: string }
 	| { kind: 'group'; id: string }
-	| { kind: 'project'; workspace: string };
+	| { kind: 'project'; workspace: string }
+	| { kind: 'project-group'; id: string };
 
 /**
  * Live drag arrangement following zcode's sidebar logic: rows reorder in
@@ -75,6 +76,8 @@ type DragState = {
 	/** Project rows stay in place until drop, with a precise insertion indicator. */
 	projectOrder: string[] | null;
 	projectDrop: { workspace: string; edge: 'before' | 'after'; group: string | null } | null;
+	/** Project group containers stay in place until drop, with an insertion line. */
+	projectGroupDrop: { groupId: string; edge: 'before' | 'after' } | null;
 	ghost: { x: number; y: number; width: number };
 };
 
@@ -378,6 +381,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const recentlyViewed = useRecentlyViewedSessions(viewingPaths);
 	const dragMode = false;
 	const projectDragMode = !archived;
+	const projectGroupDragMode = projectDragMode && projectOrganization.groups.length > 1;
 	const dragSections = useMemo<DragSection[]>(() => {
 		if (!dragMode) return [];
 		return [...grouped.groups.map((group) => ({ key: groupKey(group.id), sessions: group.sessions })),
@@ -633,6 +637,37 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		return best ? { ...best, group: groupContainer?.dataset.projectGroupContainer ?? null } : null;
 	}
 
+	/**
+	 * Resolve a project-group drag target inside the Groups region: hitting any
+	 * group container splits on its own heading midline, and pointer positions in
+	 * margins or trailing space snap to the nearest group edge.
+	 */
+	function resolveProjectGroupDrop(): { groupId: string; edge: 'before' | 'after' } | null {
+		const element = document.elementFromPoint(pointerRef.current.x, pointerRef.current.y);
+		if (!element || !scrollRef.current?.contains(element)) return null;
+		const container = element.closest<HTMLElement>('[data-project-group-container]');
+		if (container) {
+			const heading = container.querySelector<HTMLElement>(':scope > .pd-sidebar-group-heading');
+			const rect = (heading ?? container).getBoundingClientRect();
+			return {
+				groupId: container.dataset.projectGroupContainer!,
+				edge: pointerRef.current.y < rect.top + rect.height / 2 ? 'before' : 'after',
+			};
+		}
+		const region = element.closest<HTMLElement>('[data-region-id="project-groups"]');
+		if (!region || element.closest('.pd-sidebar-region-heading-row')) return null;
+		let best: { groupId: string; edge: 'before' | 'after'; distance: number } | null = null;
+		for (const candidate of region.querySelectorAll<HTMLElement>('[data-project-group-container]')) {
+			const heading = candidate.querySelector<HTMLElement>(':scope > .pd-sidebar-group-heading');
+			const headingRect = (heading ?? candidate).getBoundingClientRect();
+			const containerRect = candidate.getBoundingClientRect();
+			const edge: 'before' | 'after' = pointerRef.current.y < headingRect.top + headingRect.height / 2 ? 'before' : 'after';
+			const distance = Math.abs(pointerRef.current.y - (edge === 'before' ? headingRect.top : containerRect.bottom));
+			if (!best || distance < best.distance) best = { groupId: candidate.dataset.projectGroupContainer!, edge, distance };
+		}
+		return best ? { groupId: best.groupId, edge: best.edge } : null;
+	}
+
 	function applyDropPreview(state: DragState): DragState {
 		const item = state.item;
 		if (item.kind === 'project') {
@@ -643,6 +678,11 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 				return { ...state, projectOrder: null, projectDrop: null };
 			}
 			return { ...state, projectOrder: moveSidebarProject(initial, item.workspace, drop.workspace, drop.edge, pinnedWorkspaceSet), projectDrop: drop };
+		}
+		if (item.kind === 'project-group') {
+			const drop = resolveProjectGroupDrop();
+			if (!drop || drop.groupId === item.id) return { ...state, projectGroupDrop: null };
+			return { ...state, projectGroupDrop: drop };
 		}
 		if (item.kind === 'group') {
 			const element = document.elementFromPoint(pointerRef.current.x, pointerRef.current.y);
@@ -666,14 +706,22 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	function edgeScroll(): void {
 		const container = scrollRef.current;
 		if (!dragRef.current || !container) { scrollFrameRef.current = null; return; }
-		const rect = container.getBoundingClientRect();
 		const y = pointerRef.current.y;
-		const previous = container.scrollTop;
-		if (pointerRef.current.x >= rect.left && pointerRef.current.x <= rect.right) {
-			if (y < rect.top + EDGE_SCROLL_MARGIN) container.scrollTop -= EDGE_SCROLL_STEP;
-			else if (y > rect.bottom - EDGE_SCROLL_MARGIN) container.scrollTop += EDGE_SCROLL_STEP;
+		const targets = dragRef.current.item.kind === 'project-group'
+			? [container.querySelector<HTMLElement>('[data-region-id="project-groups"] > .pd-sidebar-region-content'), container]
+			: [container];
+		let scrolled = false;
+		for (const target of targets) {
+			if (!target || target.scrollHeight <= target.clientHeight + 1) continue;
+			const rect = target.getBoundingClientRect();
+			const previous = target.scrollTop;
+			if (pointerRef.current.x >= rect.left && pointerRef.current.x <= rect.right) {
+				if (y < rect.top + EDGE_SCROLL_MARGIN) target.scrollTop -= EDGE_SCROLL_STEP;
+				else if (y > rect.bottom - EDGE_SCROLL_MARGIN) target.scrollTop += EDGE_SCROLL_STEP;
+			}
+			if (target.scrollTop !== previous) { scrolled = true; break; }
 		}
-		if (container.scrollTop !== previous && dragRef.current) {
+		if (scrolled && dragRef.current) {
 			const next = applyDropPreview(dragRef.current);
 			dragRef.current = next; setDrag(next);
 		}
@@ -681,9 +729,11 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	}
 
 	function beginDrag(item: DragItem, event: ReactPointerEvent): void {
-		if (event.button !== 0 || !event.isPrimary || !(item.kind === 'project' ? projectDragMode : dragMode)) return;
+		const isProjectItem = item.kind === 'project' || item.kind === 'project-group';
+		const enabled = item.kind === 'project' ? projectDragMode : item.kind === 'project-group' ? projectGroupDragMode : dragMode;
+		if (event.button !== 0 || !event.isPrimary || !enabled) return;
 		if (pressRef.current && pressRef.current.pointerId !== event.pointerId) return;
-		if (status === 'starting' || navigating || dragRef.current || savingDragRef.current || pendingRef.current || (item.kind !== 'project' && (groupsLoading || groupsError))) return;
+		if (status === 'starting' || navigating || dragRef.current || savingDragRef.current || pendingRef.current || (!isProjectItem && (groupsLoading || groupsError))) return;
 		if (item.kind === 'session' && renaming === item.path) return;
 		if ((event.target as Element).closest('.pd-session-actions, .pd-session-pin, input, textarea')) return;
 		const row = event.currentTarget as HTMLElement;
@@ -697,7 +747,8 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		if ((event.buttons & 1) === 0) { finishDrag(false, event.pointerId); return; }
 		pointerRef.current = { x: event.clientX, y: event.clientY };
 		if (press) {
-			const threshold = press.item.kind === 'project' ? PROJECT_DRAG_THRESHOLD : DRAG_THRESHOLD;
+			const isProjectItem = press.item.kind === 'project' || press.item.kind === 'project-group';
+			const threshold = isProjectItem ? PROJECT_DRAG_THRESHOLD : DRAG_THRESHOLD;
 			if (Math.abs(event.clientX - press.startX) < threshold && Math.abs(event.clientY - press.startY) < threshold) return;
 			pressRef.current = null;
 			suppressDragClick.current = true;
@@ -705,7 +756,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 			setArchiveConfirm(null);
 			dragSnapshot.current = new Map(dragSections.map((section) => [section.key, section.sessions.map((session) => session.path)]));
 			projectDragOrder.current = press.item.kind === 'project' ? [...orderedWorkspaces] : null;
-			if (press.item.kind === 'project') {
+			if (isProjectItem) {
 				press.element.setPointerCapture(event.pointerId);
 				dragCapture.current = { element: press.element, pointerId: event.pointerId };
 			}
@@ -717,6 +768,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 				groupOrder: null,
 				projectOrder: null,
 				projectDrop: null,
+				projectGroupDrop: null,
 				ghost: { x: event.clientX, y: event.clientY, width: press.width },
 			};
 			next = applyDropPreview(next);
@@ -776,6 +828,15 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 			} else if (element?.closest('[data-region-id="ungrouped-projects"]') && !element.closest('[data-project-path]')) {
 				setProjectGroupItems(current => assignProjectToGroup(current, item.workspace, null));
 			}
+			return;
+		}
+		if (item.kind === 'project-group') {
+			const drop = state.projectGroupDrop;
+			if (!drop) return;
+			setProjectGroupItems(current => {
+				const next = moveSidebarProjectGroup(current, item.id, drop.groupId, drop.edge);
+				return next.length === current.length && next.every((group, index) => group.id === current[index]?.id) ? current : next;
+			});
 			return;
 		}
 		if (item.kind === 'group') {
@@ -876,7 +937,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		up: (event) => {
 			endSessionDrop(true, event.pointerId);
 			const state = dragRef.current;
-			if (state?.pointerId === event.pointerId && state.item.kind === 'project') {
+			if (state?.pointerId === event.pointerId && (state.item.kind === 'project' || state.item.kind === 'project-group')) {
 				pointerRef.current = { x: event.clientX, y: event.clientY };
 				dragRef.current = applyDropPreview(state);
 			}
@@ -927,10 +988,11 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	}, []);
 	const projectMembership = JSON.stringify([...projectPaths].sort());
 	const projectPins = JSON.stringify([...pinnedProjects].sort());
+	const projectGroupIds = JSON.stringify(projectGroupItems.map(group => group.id).sort());
 	useEffect(() => {
 		finishDrag(false);
 		setArchiveConfirm(null);
-	}, [visible, preferences.mode, preferences.projectView, preferences.filter, preferences.sort, archived, projectMembership, projectPins]);
+	}, [visible, preferences.mode, preferences.projectView, preferences.filter, preferences.sort, archived, projectMembership, projectPins, projectGroupIds]);
 
 	function preference(patch: Partial<SidebarPreferences>) { setPreferences((current) => ({ ...current, ...patch })); }
 	function toggleSection(key: string) {
@@ -1358,6 +1420,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const ghostSession = dragItem?.kind === 'session' ? sessionByPath.get(dragItem.path) : null;
 	const ghostGroup = dragItem?.kind === 'group' ? groups.find((group) => group.id === dragItem.id) : null;
 	const ghostProject = dragItem?.kind === 'project' ? dragItem.workspace : null;
+	const ghostProjectGroup = dragItem?.kind === 'project-group' ? projectGroupItems.find((group) => group.id === dragItem.id) ?? null : null;
 	const focusAction = <HoverTooltip title={t(focusedChats ? 'sidebar.exitFocus' : 'sidebar.focusChats')} shortcut={focusShortcut || undefined}>
 		<button type="button" className="pd-icon-button pd-sidebar-focus-toggle" aria-label={t('sidebar.focusChats')} aria-pressed={focusedChats} aria-keyshortcuts={focusKeys || undefined} aria-controls={focusedChats ? 'pd-sidebar-priorities' : undefined} onClick={() => { setPopup(null); setArchived(false); onFocusedChatsChange?.(!focusedChats); }}><Icon name="filter" width="18" height="18" /></button>
 	</HoverTooltip>;
@@ -1401,9 +1464,11 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 				{projectOrganization.groups.map(group => {
 					const groupKey = `pgroup:${group.id}`;
 					const groupExpanded = !collapsed.has(groupKey);
-					return <div key={group.id} className="pd-sidebar-project-subgroup" data-project-group-container={group.id}>
+					const isDraggedProjectGroup = dragItem?.kind === 'project-group' && dragItem.id === group.id;
+					const projectGroupDrop = drag?.projectGroupDrop?.groupId === group.id ? drag.projectGroupDrop.edge : undefined;
+					return <div key={group.id} className={`pd-sidebar-project-subgroup${isDraggedProjectGroup ? ' is-project-group-drag-source' : ''}`} data-project-group-container={group.id} data-project-group-drop={projectGroupDrop}>
 						<div className="pd-sidebar-group-heading" data-project-group-target={group.id} onContextMenu={event => { event.preventDefault(); event.stopPropagation(); setPopup({ kind: 'project-group', groupId: group.id, name: group.name, anchor: event.currentTarget, trigger: event.currentTarget, point: { x: event.clientX, y: event.clientY } }); }}>
-							<button type="button" className="pd-sidebar-group-toggle" aria-expanded={groupExpanded} onClick={() => toggleSection(groupKey)}>
+							<button type="button" className={`pd-sidebar-group-toggle${projectGroupDragMode ? ' is-project-group-draggable' : ''}`} aria-expanded={groupExpanded} onPointerDown={projectGroupDragMode ? (event) => beginDrag({ kind: 'project-group', id: group.id }, event) : undefined} onClick={() => toggleSection(groupKey)}>
 								<Icon name="layers" width="14" height="14" /><span>{group.name}</span><Icon name="chevronRight" width="12" height="12" className={groupExpanded ? 'is-expanded' : ''} /><small>{group.projects.length}</small>
 							</button>
 							<HoverTooltip title={t('sidebar.addProjectToGroup')}><button type="button" className="pd-icon-button pd-group-add" aria-label={t('sidebar.addProjectToGroup')} onClick={event => { event.stopPropagation(); openProjectCreation(group.id); }}><Icon name="plus" width="13" height="13" /></button></HoverTooltip>
@@ -1460,8 +1525,8 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 			setBulkTrashTarget(null);
 		}} />}
 		</ScopedErrorBoundary>
-		{drag && (ghostSession || ghostGroup || ghostProject) && <div className="pd-sidebar-drag-ghost" style={{ left: drag.ghost.x, top: drag.ghost.y, width: drag.ghost.width }} aria-hidden>
-			{ghostProject ? <><Icon name={pinnedWorkspaceSet.has(ghostProject) ? 'pin' : 'folder'} width="14" height="14" /><span>{projectDisplayName(ghostProject)}</span></> : ghostGroup ? <><Icon name="hash" width="14" height="14" /><span>{ghostGroup.name}</span></> : <span>{titleOf(ghostSession!)}</span>}
+		{drag && (ghostSession || ghostGroup || ghostProject || ghostProjectGroup) && <div className="pd-sidebar-drag-ghost" style={{ left: drag.ghost.x, top: drag.ghost.y, width: drag.ghost.width }} aria-hidden>
+			{ghostProject ? <><Icon name={pinnedWorkspaceSet.has(ghostProject) ? 'pin' : 'folder'} width="14" height="14" /><span>{projectDisplayName(ghostProject)}</span></> : ghostProjectGroup ? <><Icon name="layers" width="14" height="14" /><span>{ghostProjectGroup.name}</span></> : ghostGroup ? <><Icon name="hash" width="14" height="14" /><span>{ghostGroup.name}</span></> : <span>{titleOf(ghostSession!)}</span>}
 		</div>}
 		<ExitPresence show={Boolean(popup)} surface="pd-sidebar-popover">{popup && <SidebarPopover key={popup.kind} anchor={popup.anchor} trigger={popup.trigger} point={popup.point} label={t(popup.kind === 'rename-loaded-session' ? 'sidebar.rename' : popup.kind === 'filter' ? 'sidebar.viewOptions' : popup.kind === 'rename-project' ? 'sidebar.projectNicknameEdit' : popup.kind === 'add-custom-command' ? 'sidebar.customCommandAdd' : popup.kind === 'add-custom-open' ? 'sidebar.customOpenAdd' : popup.kind === 'rename-custom-entry' ? 'sidebar.customRename' : popup.kind === 'edit-group' ? popup.group ? 'sidebar.renameGroup' : 'sidebar.newGroup' : popup.kind === 'project-group' ? 'sidebar.groupActions' : popup.kind === 'project' ? 'sidebar.projectActions' : 'sidebar.menuTitle')} dialog={popup.kind === 'rename-loaded-session' || popup.kind === 'edit-group' || popup.kind === 'rename-project' || popup.kind === 'add-custom-command' || popup.kind === 'add-custom-open' || popup.kind === 'rename-custom-entry'} className={popup.kind === 'loaded-session' || popup.kind === 'session' || popup.kind === 'project' || popup.kind === 'project-group' ? 'pd-context-menu' : undefined} onClose={() => setPopup(null)}>
 			{popup.kind === 'loaded-session' && <>
