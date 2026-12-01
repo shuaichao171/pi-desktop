@@ -324,6 +324,81 @@ test('Pi extension dialogs reach the desktop callback and a background session k
   }
 });
 
+test('restoring loaded sessions never marks them unread, while a real background turn still does', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'pi-desktop-loaded-unread-'));
+  const workspace = join(tempRoot, 'workspace');
+  mkdirSync(workspace, { recursive: true });
+  const previous = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map((key) => [key, process.env[key]]));
+  seedTestModel(join(tempRoot, 'agent'));
+  process.env.PI_CODING_AGENT_DIR = join(tempRoot, 'agent');
+  process.env.PI_OFFLINE = '1';
+  let service;
+  const backgroundActivities = [];
+  try {
+    const [{ AgentService }, { SessionManager }] = await Promise.all([
+      import('../packages/agent/src/index.ts'),
+      import('@earendil-works/pi-coding-agent'),
+    ]);
+    // Seed two real transcripts without a model request or extension command.
+    const paths = ['Background', 'Foreground'].map((name) => {
+      const manager = SessionManager.create(workspace);
+      manager.appendMessage({ role: 'user', content: name, timestamp: Date.now() });
+      manager.appendMessage({
+        role: 'assistant', content: [{ type: 'text', text: `Reply to ${name}` }],
+        api: 'anthropic-messages', provider: 'anthropic', model: 'claude-sonnet-4',
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: 'stop', timestamp: Date.now(),
+      });
+      return manager.getSessionFile();
+    });
+    const [firstPath, secondPath] = paths;
+    // Cold startup: foreground is already open; persisted loaded entries restore
+    // in the background through the real loadSession -> init starting/idle path.
+    service = new AgentService();
+    service.onBackgroundActivity((_cwd, path) => { backgroundActivities.push(path); });
+    await service.init({ cwd: workspace, sessionPath: secondPath });
+    await service.loadSession(workspace, firstPath);
+    assert.deepEqual(backgroundActivities, [], 'cold re-warming must not look like a finished background turn');
+    assert.equal(service.getSnapshot().sessionPath, secondPath, 'restore never changes the shown conversation');
+    await service.loadSession(workspace, firstPath);
+    assert.deepEqual(backgroundActivities, [], 'repeated warm loads do not mark unread either');
+
+    // Drive status events through the real context listener, without depending
+    // on SDK-specific extension-command ACK/settle timing or a network request.
+    const context = [...service.contexts.values()].find((entry) => entry.getSnapshot().sessionPath === firstPath);
+    assert.ok(context);
+    context.fire({ type: 'status', status: 'starting' });
+    context.fire({ type: 'status', status: 'error' });
+    assert.deepEqual(backgroundActivities, [], 'initialization failure is not a completed background turn');
+    context.fire({ type: 'status', status: 'idle' });
+    await service.switchSession(firstPath);
+    context.fire({ type: 'status', status: 'busy' });
+    context.fire({ type: 'status', status: 'idle' });
+    assert.deepEqual(backgroundActivities, [], 'a run watched to completion stays read');
+    context.fire({ type: 'status', status: 'busy' });
+    await service.switchSession(secondPath);
+    assert.deepEqual(backgroundActivities, [], 'switching away mid-run does not mark unread yet');
+    context.fire({ type: 'status', status: 'starting' });
+    assert.deepEqual(backgroundActivities, [], 'a lifecycle transition inside a running turn is not a settle');
+    context.fire({ type: 'status', status: 'idle' });
+    context.fire({ type: 'status', status: 'idle' });
+    assert.deepEqual(backgroundActivities, [firstPath], 'a background turn marks unread exactly once at completion');
+    context.fire({ type: 'status', status: 'busy' });
+    context.fire({ type: 'status', status: 'error' });
+    context.fire({ type: 'status', status: 'idle' });
+    assert.deepEqual(backgroundActivities, [firstPath, firstPath], 'a failed background run also marks unread once');
+  } finally {
+    await service?.dispose();
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    const resolvedTemp = realpathSync.native(tempRoot);
+    if (!resolvedTemp.startsWith(realpathSync.native(tmpdir()) + sep)) throw new Error('Unsafe temporary path');
+    rmSync(resolvedTemp, { recursive: true, force: true });
+  }
+});
 test('removed projects dispose their idle cached runtimes without deleting sessions', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'pi-desktop-forget-workspace-'));
   const workspace = join(tempRoot, 'workspace');

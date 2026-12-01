@@ -3364,7 +3364,7 @@ export class AgentService {
 	private readonly personalization = createPersonalizationService({ userDirectory: homedir(), agentDirectory: getAgentDir() });
 	private readonly contexts = new Map<string, SingleAgentService>();
 	private readonly waitingContexts = new Map<SingleAgentService, Map<symbol, UiSessionRuntimeState>>();
-	/** Background services that reported a busy/starting turn and have not settled yet. */
+	/** Background services with a busy turn that has not settled yet (load/switch `starting` is not a turn). */
 	private readonly backgroundBusyContexts = new WeakSet<SingleAgentService>();
 	private readonly reservedSessionPaths = new Map<string, SingleAgentService>();
 	/** Held across the main-process trash move, including cross-volume copies. */
@@ -4896,12 +4896,16 @@ export class AgentService {
 		service.onEvent(({ event }) => {
 			// Busy tracking covers every context: a foreground run that the user
 			// switches away from must still light the unread dot when it settles.
+			// Only a `busy` turn counts: `starting` is the load/switch lifecycle of a
+			// conversation (init, newSession, switchSession, background warm-up) and
+			// is followed by `idle` without any turn having run. Treating it as a turn
+			// marked every re-warmed loaded session unread on restart.
 			let foregroundSettled = false;
 			if (event.type === 'status') {
 				if (event.status === 'idle') { this.schedulePluginReload(); this.scheduleProviderResync(PROVIDER_RESYNC_RETRY_MS); }
-				if (event.status === 'busy' || event.status === 'starting') {
+				if (event.status === 'busy') {
 					this.backgroundBusyContexts.add(service);
-				} else if (this.backgroundBusyContexts.delete(service)) {
+				} else if (event.status !== 'starting' && this.backgroundBusyContexts.delete(service)) {
 					if (this.active === service) foregroundSettled = true;
 					else {
 						// zcode semantics: the unread dot appears when a background turn
