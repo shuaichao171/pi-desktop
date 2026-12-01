@@ -131,6 +131,99 @@ test('a fresh prompt preserves a pending interruption until that child settles; 
 	assert.equal(tree.hasWork, true);
 });
 
+test('unknown invalidates pending child work without fabricating completion or requiring another update', () => {
+	for (const assigned of [false, true]) {
+		const activity = [], notices = [];
+		const tree = new CodexSubagents(active => activity.push(active));
+		const consume = update => tree.consume('root', { sessionId: 'root', update }, false, () => assert.fail('unexpected cancel'), text => notices.push(text));
+		const update = attrs => consume({ sessionUpdate: 'subagent_update', sessionId: 'child', ...attrs });
+		update({ state: { state: 'idle' } });
+		if (assigned) consume({ sessionUpdate: 'session_message', senderSessionId: 'root', recipientSessionId: 'child', content: [{ type: 'text', text: 'Assigned work' }] });
+		assert.equal(tree.hasWork, true);
+		update({ state: { state: 'unknown' } });
+		assert.equal(tree.hasWork, false);
+		assert.equal(tree.hasCancellableWork, false);
+		assert.equal(tree.owns('child'), true, 'loss of observability does not remove the association');
+		assert.deepEqual(activity, [true, false]);
+		assert.deepEqual(notices, [], 'unknown is not completion, failure, or cancellation');
+		update({ title: 'Still unavailable' });
+		assert.equal(tree.hasWork, false, 'metadata cannot restore stale pending work');
+		assert.deepEqual(activity, [true, false]);
+		update({ state: { state: 'requires_action' } });
+		assert.equal(tree.hasWork, true, 'fresh state can restore work for the same child');
+		assert.deepEqual(activity, [true, false, true]);
+	}
+});
+
+test('cancel capability survives unknown without keeping the child active, and new assignments restore work', () => {
+	const activity = [];
+	const tree = new CodexSubagents(() => activity.push([tree.hasWork, tree.hasCancellableWork]));
+	const consume = update => tree.consume('root', { sessionId: 'root', update }, false, () => {}, () => assert.fail('unexpected notice'));
+	const update = attrs => consume({ sessionUpdate: 'subagent_update', sessionId: 'child', ...attrs });
+	update({ state: { state: 'running' }, capabilities: { cancel: {} } });
+	update({ state: { state: 'unknown' } });
+	assert.equal(tree.hasCancellableWork, true);
+	assert.equal(tree.hasWork, false);
+	assert.deepEqual(activity, [[true, true], [false, true]], 'work changes notify even while cancel remains available');
+	update({ capabilities: { cancel: {} } });
+	assert.equal(tree.hasWork, false, 'capability updates alone do not restore activity');
+	consume({ sessionUpdate: 'session_message', senderSessionId: 'root', recipientSessionId: 'child', content: [{ type: 'text', text: 'New assignment' }] });
+	assert.equal(tree.hasWork, true, 'a cancellable child can receive a new pending assignment');
+	update({ capabilities: { cancel: {} } });
+	assert.equal(tree.hasWork, true, 'cancel availability does not settle a pending assignment');
+	update({ state: { state: 'unknown' }, capabilities: { cancel: null } });
+	assert.equal(tree.hasWork, false);
+	assert.equal(tree.hasCancellableWork, false);
+	assert.deepEqual(activity, [[true, true], [false, true], [true, true], [false, false]]);
+});
+
+test('unknown preserves a pending stop across a new parent prompt and a late child start', () => {
+	const cancels = [], notices = [];
+	const tree = new CodexSubagents();
+	const update = attrs => tree.consume('root', { sessionId: 'root', update: { sessionUpdate: 'subagent_update', sessionId: 'child', ...attrs } }, false, id => cancels.push(id), text => notices.push(text));
+	update({ state: { state: 'idle' } });
+	tree.stop();
+	update({ state: { state: 'unknown' } });
+	tree.startPrompt();
+	assert.equal(tree.hasWork, false);
+	assert.equal(tree.requestSignal('child').aborted, true, 'unknown must not erase the user stop intent');
+	update({ state: { state: 'running' }, capabilities: { cancel: {} } });
+	assert.deepEqual(cancels, ['child']);
+	update({ state: { state: 'idle', stopReason: 'cancelled' } });
+	assert.equal(tree.requestSignal('child').aborted, false);
+	assert.equal(tree.hasWork, false);
+	assert.deepEqual(notices, ['子代理 child 已停止。']);
+});
+
+test('an empty or cleared capability set removes the stop control for unknown work', () => {
+	for (const capabilities of [{}, null, { cancel: null }]) {
+		const activity = [];
+		const tree = new CodexSubagents(active => activity.push(active));
+		const update = attrs => tree.consume('root', { sessionId: 'root', update: { sessionUpdate: 'subagent_update', sessionId: 'child', ...attrs } }, false, () => {}, () => {});
+		update({ state: { state: 'running' }, capabilities: { cancel: {} } });
+		update({ state: { state: 'unknown' } });
+		assert.equal(tree.hasCancellableWork, true);
+		update({ capabilities });
+		assert.equal(tree.hasWork, false);
+		assert.equal(tree.hasCancellableWork, false);
+		assert.deepEqual(activity, [true, true, false]);
+	}
+});
+
+test('one unknown child does not hide another child that is still working', () => {
+	const activity = [];
+	const tree = new CodexSubagents(active => activity.push(active));
+	const update = (sessionId, state) => tree.consume('root', { sessionId: 'root', update: { sessionUpdate: 'subagent_update', sessionId, state: { state } } }, false, () => {}, () => {});
+	update('first', 'running');
+	update('second', 'running');
+	update('first', 'unknown');
+	assert.equal(tree.hasWork, true);
+	assert.deepEqual(activity, [true]);
+	update('second', 'idle');
+	assert.equal(tree.hasWork, false);
+	assert.deepEqual(activity, [true, false]);
+});
+
 test('AgentService stops an assigned Codex child before it starts after the parent has completed', async t => {
 	const dir = await mkdtemp(join(tmpdir(), 'pi-codex-pending-stop-'));
 	const log = join(dir, 'child-work.log');

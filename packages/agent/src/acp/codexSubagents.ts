@@ -22,8 +22,13 @@ export class CodexSubagents {
 	constructor(onWorkChange?: (active: boolean) => void) { this.onWorkChange = onWorkChange; }
 
 	get hasWork(): boolean {
-		// Assigned work remains stoppable before the adapter exposes its first turn.
-		return Array.from(this.children.values()).some(child => child.awaitingTurn || child.running || child.canCancel);
+		// Pending assignments count as work until a state update confirms or invalidates them.
+		return Array.from(this.children.values()).some(child => child.awaitingTurn || child.running);
+	}
+
+	get hasCancellableWork(): boolean {
+		// A cancel capability can survive loss of observability; it is not evidence of work.
+		return this.hasWork || Array.from(this.children.values()).some(child => child.canCancel);
 	}
 
 	owns(sessionId: string): boolean { return this.children.has(sessionId); }
@@ -44,7 +49,7 @@ export class CodexSubagents {
 	}
 
 	clear(): void {
-		const hadWork = this.hasWork;
+		const hadWork = this.hasCancellableWork;
 		this.approvals.abort();
 		this.approvals = new AbortController();
 		this.children.clear();
@@ -56,9 +61,10 @@ export class CodexSubagents {
 		const update = notification.update;
 		if (parent !== rootId && !this.children.has(parent)) return false;
 		if (update.sessionUpdate === 'subagent_update') {
-			const u = update as { sessionId?: string; title?: string; capabilities?: { cancel?: object | null }; state?: { state?: string; stopReason?: string; error?: { message?: string } } };
+			const u = update as { sessionId?: string; title?: string; capabilities?: { cancel?: object | null } | null; state?: { state?: string; stopReason?: string; error?: { message?: string } } };
 			if (typeof u.sessionId !== 'string' || !u.sessionId || u.sessionId === rootId || u.sessionId === parent) return true;
 			const hadWork = this.hasWork;
+			const hadCancellableWork = this.hasCancellableWork;
 			let child = this.children.get(u.sessionId);
 			if (!child) {
 				child = { title: u.sessionId, reply: '', canCancel: false, running: false, awaitingTurn: !replay, stopping: this.approvals.signal.aborted };
@@ -67,14 +73,13 @@ export class CodexSubagents {
 			if (typeof u.title === 'string' && u.title.trim()) child.title = u.title;
 			if (replay) return true;
 			let message: string | undefined;
-			if (u.capabilities && 'cancel' in u.capabilities) {
-				const ready = !!u.capabilities.cancel;
+			if ('capabilities' in u) {
+				const ready = !!u.capabilities?.cancel;
 				if (ready && !child.canCancel && (child.stopping || this.approvals.signal.aborted)) {
 					child.stopping = true;
 					cancel(u.sessionId);
 				}
 				child.canCancel = ready;
-				if (ready) child.awaitingTurn = false;
 			}
 			switch (u.state?.state) {
 				case 'running':
@@ -82,16 +87,21 @@ export class CodexSubagents {
 					child.awaitingTurn = false;
 					child.running = true;
 					break;
-				case 'idle':
-				case 'unknown': {
+				case 'unknown':
+					// Lost observability invalidates pending work too. Keep cancellation
+					// capabilities and stop intent in case the same child becomes visible again.
+					child.awaitingTurn = false;
+					child.running = false;
+					break;
+				case 'idle': {
 					const reason = u.state.stopReason;
 					const output = child.reply.trim();
-					if (u.state.state === 'idle' && (output || child.running)) {
+					if (output || child.running) {
 						if (reason === 'cancelled') message = `子代理 ${child.title} 已停止。`;
 						else if (reason === 'error') message = `子代理 ${child.title} 出错：${u.state.error?.message || output || '执行失败'}`;
 						else if (output) message = `子代理 ${child.title}：\n${output}`;
 					}
-					if (u.state.state === 'idle' && (child.running || child.canCancel || output || reason)) {
+					if (child.running || child.canCancel || output || reason) {
 						child.awaitingTurn = false;
 						child.stopping = false;
 					}
@@ -102,18 +112,18 @@ export class CodexSubagents {
 					break;
 				}
 			}
-			if (hadWork !== this.hasWork) this.onWorkChange?.(!hadWork);
+			if (hadWork !== this.hasWork || hadCancellableWork !== this.hasCancellableWork) this.onWorkChange?.(this.hasCancellableWork);
 			if (message) notice(message);
 			return true;
 		}
 		if (!replay && update.sessionUpdate === 'session_message') {
 			const u = update as { senderSessionId?: string; recipientSessionId?: string; content?: unknown[] };
 			const recipient = u.recipientSessionId && this.children.get(u.recipientSessionId);
-			if (u.senderSessionId === parent && parent !== u.recipientSessionId && u.content?.length && recipient && !recipient.running && !recipient.canCancel) {
+			if (u.senderSessionId === parent && parent !== u.recipientSessionId && u.content?.length && recipient && !recipient.running) {
 				const hadWork = this.hasWork;
 				recipient.awaitingTurn = true;
 				recipient.stopping ||= this.approvals.signal.aborted;
-				if (hadWork !== this.hasWork) this.onWorkChange?.(!hadWork);
+				if (hadWork !== this.hasWork) this.onWorkChange?.(this.hasCancellableWork);
 			}
 		}
 		const child = this.children.get(parent);

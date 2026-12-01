@@ -651,7 +651,7 @@ class SingleAgentService {
 
 	get canEvict(): boolean {
 		return this.activePromptCalls === 0 && this.activeConfigurationCalls === 0 && !this.lifecycleOperation &&
-			this.state.queuedCount === 0 && (this.runtime?.session.isIdle ?? true) && !this.acp?.busy && !this.acp?.hasCancellableSubagents;
+			this.state.queuedCount === 0 && (this.runtime?.session.isIdle ?? true) && !this.acp?.busy && !this.acp?.hasSubagentWork;
 	}
 
 	/** Lightweight status projection; never copies transcript or attachment data. */
@@ -664,11 +664,10 @@ class SingleAgentService {
 		return { cwd: this.cwd, path: this.state.sessionPath, runtime: { ...runtime, subagentRunning: this.subagentsRunning() } };
 	}
 
-	/** True while this conversation's pi-subagents children are working: a live
-	 * async fleet (current snapshot, or remembered before a switch away) or an
-	 * in-flight subagent tool call on the loaded branch. */
+	/** Known pending/running ACP work, a live pi-subagents fleet, or an in-flight
+	 * subagent tool call. Cancellation availability alone does not imply activity. */
 	private subagentsRunning(): boolean {
-		if (this.acp?.hasCancellableSubagents) return true;
+		if (this.acp?.hasSubagentWork) return true;
 		if (this.state.sessionPath && (subagentFleetHasRunning(this.subagentFleet)
 			|| this.subagentLiveSessions.get(sessionPathKey(this.state.sessionPath)) === true)) return true;
 		return this.state.activities.some((activity) => activity.status === 'running' && activity.subagent);
@@ -2049,12 +2048,15 @@ class SingleAgentService {
 		const conversation = this.acp;
 		if (!conversation) return false;
 		if (this.closing || this.lifecycleOperation || this.activePromptCalls > 0 || this.activeConfigurationCalls > 0
-			|| conversation.busy || conversation.hasCancellableSubagents) return false;
+			|| conversation.busy || conversation.hasSubagentWork) return false;
 		// The next start reads Antigravity's settings.json anyway, so a pending Orchestrator restart is moot.
 		this.clearOrchestratorRestartTimer();
 		this.acp = null;
 		this.acpToolChanges.clear();
 		this.acpConfigStale = false;
+		// The detached conversation's clear hook no longer owns this service.
+		// Remove any cancel control retained for unknown child work before disposal.
+		if (conversation.hasCancellableSubagents && this.runtime) this.fire({ type: 'model', ...this.selection(this.runtime.session) });
 		await conversation.dispose().catch(() => {});
 		return true;
 	}

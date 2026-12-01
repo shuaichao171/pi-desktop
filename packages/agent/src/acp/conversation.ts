@@ -63,7 +63,7 @@ export interface AcpConversationHooks {
 	onSubagentNotice?(message: string): void;
 	onPlan(entries: AcpPlanEntry[]): void;
 	onCommands(commands: AcpAvailableCommand[]): void;
-	/** Independent child work can still be stopped after the root prompt completes. */
+	/** Work or cancellation availability changed, even if the other stayed unchanged. */
 	onSubagentWorkChange?(active: boolean): void;
 	onModels(models: UiAgentModel[], currentModelId: string | null): void;
 	/** Full `(model + effort)` variant list from `session.models.availableModels`, even when `configOptions` is present. */
@@ -175,7 +175,8 @@ export class AcpConversation {
 
 	/** A prompt of ours runs or waits, or the agent works on its own. */
 	get busy(): boolean { return this.activeTurns > 0 || this.unprompted !== null; }
-	get hasCancellableSubagents(): boolean { return this.codexChildren?.hasWork ?? false; }
+	get hasSubagentWork(): boolean { return this.codexChildren?.hasWork ?? false; }
+	get hasCancellableSubagents(): boolean { return this.codexChildren?.hasCancellableWork ?? false; }
 	/** A prompt of ours runs or waits (not counting work the agent started on its own). */
 	get prompting(): boolean { return this.activeTurns > 0; }
 	get supportsImages(): boolean { return this.initialize?.agentCapabilities?.promptCapabilities?.image === true; }

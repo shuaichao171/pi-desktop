@@ -844,7 +844,7 @@ export interface UiSessionTreeNode {
 export interface UiSessionRuntimeState {
   phase: 'idle' | 'running' | 'waiting-input' | 'waiting-approval' | 'failed';
   message?: string;
-  /** True while pi-subagents children of this conversation are still running (async fleet or an in-flight subagent tool call). */
+  /** Known pending/running child work (ACP or pi-subagents); cancellation capability alone does not count. */
   subagentRunning?: boolean;
 }
 

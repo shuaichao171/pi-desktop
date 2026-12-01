@@ -1,15 +1,16 @@
 // Minimal ACP v1 peer. Child work runs on a real timer and only stops when the
 // client opts into native subagents and sends the root (or targeted child) cancel.
 import { createInterface } from 'node:readline';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync } from 'node:fs';
 
 const root = 'root';
-const [log] = process.argv.slice(2);
+const [log, control] = process.argv.slice(2);
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
 const result = (id, value) => send({ id, result: value });
 const update = (sessionId, update) => send({ method: 'session/update', params: { sessionId, update } });
 const mark = text => appendFileSync(log, text + '\n');
 const tasks = new Map();
+const controls = new Set();
 let native = false;
 let prompt;
 let pendingChild = false;
@@ -37,6 +38,26 @@ for await (const line of createInterface({ input: process.stdin })) {
 	else if (method === 'session/prompt') {
 		const text = params.prompt[0].text;
 		if (!text.startsWith('delegate')) { result(id, { stopReason: 'end_turn' }); continue; }
+		if (text === 'delegate pending then unknown' || text === 'delegate running then unknown') {
+			const child = 'unobserved-child';
+			if (text === 'delegate running then unknown') start(root, child);
+			else {
+				update(root, { sessionUpdate: 'subagent_update', sessionId: child, capabilities: {}, state: { state: 'idle' } });
+				update(root, { sessionUpdate: 'session_message', senderSessionId: root, recipientSessionId: child, content: [{ type: 'text', text: 'Assigned work' }] });
+			}
+			// Wait for the test to observe the idle parent and persist its child work.
+			// After unknown, emit no more child updates: silence cannot settle the state.
+			const timer = setInterval(() => {
+				if (!control || !existsSync(control)) return;
+				clearInterval(timer);
+				controls.delete(timer);
+				update(root, { sessionUpdate: 'subagent_update', sessionId: child, state: { state: 'unknown' } });
+				mark('unknown ' + child);
+			}, 10);
+			controls.add(timer);
+			result(id, { stopReason: 'end_turn' });
+			continue;
+		}
 		if (text === 'delegate pending and finish') {
 			pendingChild = true;
 			update(root, { sessionUpdate: 'subagent_update', sessionId: 'pending-child', capabilities: {}, state: { state: 'idle' } });
@@ -72,3 +93,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 		} else stop(params.sessionId);
 	} else if (reply) mark('permission ' + id + ' ' + reply.outcome.outcome);
 }
+// Closing the adapter's stdin ends this fake peer, including unobserved workers.
+// Do not depend on platform-specific process-tree termination in the test sandbox.
+for (const task of tasks.values()) clearInterval(task.timer);
+for (const timer of controls) clearInterval(timer);
