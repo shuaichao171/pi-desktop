@@ -23,7 +23,6 @@ import { PI_AGENT_ID } from '@pidesktop/shared';
 import { httpToWsUrl } from '@pidesktop/shared/remoteAccess';
 import {
   RemoteConnectionClient,
-  applyRemoteAgentEvent,
   classifyEndpointKind,
   mergeRemotePendingDialog,
   pairWithDesktop,
@@ -74,6 +73,7 @@ interface RemoteContextValue {
   readonly agents: readonly UiAgentStatus[];
   readonly busyAction: boolean;
   readonly loadingHistory: boolean;
+  readonly historyRefreshFailed: boolean;
   readonly loadOlderHistory: () => Promise<boolean>;
   readonly pairHost: (input: { pairingUrlOrAddress: string; code?: string }) => Promise<SavedRemoteEnvironment>;
   readonly connectHost: (env: SavedRemoteEnvironment) => void;
@@ -199,6 +199,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   const [agents, setAgents] = useState<UiAgentStatus[]>([]);
   const [busyAction, setBusyAction] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historyRefreshFailed, setHistoryRefreshFailed] = useState(false);
 
   const clientRef = useRef<RemoteConnectionClient | null>(null);
   const workspaceKeysRef = useRef(new Set<string>());
@@ -210,7 +211,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   const navRefreshGenRef = useRef(0);
   const busyCountRef = useRef(0);
   const snapshotRef = useRef<AgentSnapshot | null>(null);
-  const historyPagerRef = useRef(new RemoteHistoryPager(setLoadingHistory));
+  const historyPagerRef = useRef(new RemoteHistoryPager(setLoadingHistory, setHistoryRefreshFailed));
   const attachmentSessionGenRef = useRef(0);
   const environmentsRef = useRef<SavedRemoteEnvironment[]>([]);
   const activeEnvIdRef = useRef<string | null>(null);
@@ -284,14 +285,9 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       },
       onEvent: (event) => {
         if (event.channel === 'agent-event') {
-          setSnapshotSynced((prev) => {
-            const next = applyRemoteAgentEvent(prev, event.payload);
-            if (next && next !== prev && (event.payload.event.type === 'ready' || event.payload.event.type === 'reset')) {
-              historyPagerRef.current.invalidate();
-              return normalizeRemoteHistory(next);
-            }
-            return next;
-          });
+          void historyPagerRef.current.applyEvent(() => snapshotRef.current, event.payload,
+            (params, signal) => clientRef.current!.callWithOptions('agent.getHistoryPage', params, { timeoutMs: 120_000, signal }),
+            setSnapshotSynced).catch(() => { /* Keep visible history; the history footer offers a retry. */ });
           const agentEvent = event.payload.event;
           if (agentEvent.type === 'sessions-changed') {
             // The host queues unread metadata before this event. No timing guess is needed.
@@ -809,6 +805,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       agents,
       busyAction,
       loadingHistory,
+      historyRefreshFailed,
       loadOlderHistory,
       pairHost,
       connectHost,
@@ -855,6 +852,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       agents,
       busyAction,
       loadingHistory,
+      historyRefreshFailed,
       loadOlderHistory,
       pairHost,
       connectHost,

@@ -241,6 +241,7 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
     getMessageAttachment,
     busyAction,
     loadingHistory,
+    historyRefreshFailed,
     loadOlderHistory,
   } = useRemote();
 
@@ -491,7 +492,7 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
             </View>
           ) : null
         }
-        ListFooterComponent={!isNew && (snapshot.historyOffset ?? 0) > 0 ? (
+        ListFooterComponent={!isNew && ((snapshot.historyOffset ?? 0) > 0 || historyRefreshFailed) ? (
           <View style={styles.olderHistory}>
             {historyError ? <Text style={[styles.errorText, { color: theme.danger }]}>{historyError}</Text> : null}
             <Pressable accessibilityRole="button" disabled={!connected || busyAction || loadingHistory}
@@ -501,7 +502,7 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
               }} style={styles.historyButton}>
               {loadingHistory ? <ActivityIndicator size="small" color={theme.textMuted} /> : null}
               <Text style={{ color: !connected || busyAction ? theme.textMuted : theme.brand, fontSize: font.small }}>
-                {t(loadingHistory ? 'chat.loadingHistory' : historyError ? 'chat.retryHistory' : 'chat.loadOlderHistory')}
+                {t(loadingHistory ? 'chat.loadingHistory' : historyError || historyRefreshFailed ? 'chat.retryHistory' : 'chat.loadOlderHistory')}
               </Text>
             </Pressable>
           </View>

@@ -1,4 +1,8 @@
 import type { AgentSnapshot, UiHistoryPage } from '@pidesktop/shared';
+import { applyRemoteAgentEvent } from '../../../../packages/shared/src/remoteClient.ts';
+
+type RemoteEvent = Parameters<typeof applyRemoteAgentEvent>[1];
+type FetchHistory = (params: { offset: number; limit: number }, signal: AbortSignal) => Promise<UiHistoryPage>;
 
 /** Pin the legacy count-based cursor before live messages can change the count. */
 export function normalizeRemoteHistory(snapshot: AgentSnapshot): AgentSnapshot {
@@ -38,25 +42,67 @@ export function mergeRemoteHistoryPage(current: AgentSnapshot, page: UiHistoryPa
 export class RemoteHistoryPager {
   private generation = 0;
   private pending: { controller: AbortController; promise: Promise<boolean> } | null = null;
+  private refresh: { snapshot: AgentSnapshot; offset: number; events: RemoteEvent[] } | null = null;
   private readonly loading: (value: boolean) => void;
+  private readonly refreshFailed: (value: boolean) => void;
 
-  constructor(loading: (value: boolean) => void) { this.loading = loading; }
+  constructor(loading: (value: boolean) => void, refreshFailed: (value: boolean) => void = () => {}) {
+    this.loading = loading;
+    this.refreshFailed = refreshFailed;
+  }
 
   invalidate(): void {
     this.generation++;
     this.pending?.controller.abort();
     this.pending = null;
+    this.refresh = null;
     this.loading(false);
+    this.refreshFailed(false);
+  }
+
+  applyEvent(
+    current: () => AgentSnapshot | null,
+    envelope: RemoteEvent,
+    fetch: FetchHistory,
+    publish: (snapshot: AgentSnapshot) => void,
+  ): Promise<boolean> {
+    const previous = current();
+    const next = applyRemoteAgentEvent(previous, envelope);
+    if (!next || next === previous) return Promise.resolve(false);
+    const event = envelope.event;
+    if (event.type !== 'ready' && event.type !== 'reset') {
+      this.refresh?.events.push(envelope);
+      publish(next);
+      return Promise.resolve(false);
+    }
+
+    // Even a same-branch resync can renumber the timeline and replace live IDs.
+    // An in-flight page therefore belongs to the old index space.
+    this.invalidate();
+    const normalized = normalizeRemoteHistory(next);
+    const offset = previous ? normalizeRemoteHistory(previous).historyOffset! : 0;
+    if (event.type === 'ready' && event.resync && previous && sameSession(previous, next)
+      && offset < normalized.historyOffset!) {
+      this.refresh = { snapshot: normalized, offset, events: [] };
+      // Keep the mounted rows (and the native reading anchor) until the entire
+      // previously visible range is ready. Never briefly collapse to 20 rows.
+      publish({ ...normalized, messages: previous.messages, activities: previous.activities,
+        runs: previous.runs, historyTotal: previous.historyTotal, historyOffset: offset });
+      return this.load(current, fetch, publish);
+    }
+    publish(normalized);
+    return Promise.resolve(false);
   }
 
   load(
     current: () => AgentSnapshot | null,
-    fetch: (params: { offset: number; limit: number }, signal: AbortSignal) => Promise<UiHistoryPage>,
+    fetch: FetchHistory,
     publish: (snapshot: AgentSnapshot) => void,
   ): Promise<boolean> {
     if (this.pending) return this.pending.promise;
     const initial = current();
-    const before = initial?.historyOffset ?? 0;
+    const refresh = this.refresh;
+    const before = (refresh?.snapshot ?? initial)?.historyOffset ?? 0;
     if (!initial?.sessionId || before <= 0) return Promise.resolve(false);
     const limit = Math.min(20, before);
     const offset = before - limit;
@@ -66,6 +112,31 @@ export class RemoteHistoryPager {
     const promise = Promise.resolve().then(async () => {
       if (generation !== this.generation) return false;
       try {
+        if (refresh) {
+          let restored = refresh.snapshot;
+          // Refresh only the range the reader already opened, never older pages.
+          // A union with the live rows would retain temporary messages that the
+          // host removed while persisting a long (e.g. tool-only ACP) turn.
+          while (restored.historyOffset! > refresh.offset) {
+            const end = restored.historyOffset!;
+            const limit = Math.min(20, end - refresh.offset);
+            const offset = end - limit;
+            const page = await fetch({ offset, limit }, controller.signal);
+            if (generation !== this.generation || !sameSession(initial, current())) return false;
+            if (page.offset !== offset || page.messages.length + page.activities.length !== limit
+              || page.total < (refresh.snapshot.historyTotal ?? end)) {
+              throw new RemoteHistoryChangedError();
+            }
+            restored = mergeRemoteHistoryPage(restored, page);
+          }
+          // Events continue to update the visible list while pages are fetched.
+          // Replay them on the authoritative rows so a new turn cannot be lost.
+          for (const event of refresh.events) restored = applyRemoteAgentEvent(restored, event)!;
+          this.refresh = null;
+          this.refreshFailed(false);
+          publish(restored);
+          return true;
+        }
         const page = await fetch({ offset, limit }, controller.signal);
         if (generation !== this.generation) return false;
         const latest = current();
@@ -77,6 +148,7 @@ export class RemoteHistoryPager {
         return true;
       } catch (error) {
         if (generation !== this.generation || !sameSession(initial, current())) return false;
+        if (refresh) this.refreshFailed(true);
         throw error;
       }
     }).finally(() => {

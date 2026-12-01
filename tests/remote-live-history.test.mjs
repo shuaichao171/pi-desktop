@@ -63,6 +63,16 @@ test('reconnecting during a tool-only ACP turn keeps mobile pages aligned with t
     live.fireReady(true);
     const ready = recentRemoteHistory(service.getRemoteSnapshot());
     assert.equal(ready.historyTotal, 451, 'ready reanchors the cursor to persisted ids and removes tool-only placeholders');
+    const visible = [];
+    assert.equal(await pager.applyEvent(() => current,
+      { sequence: ready.sequence, event: { ...ready, type: 'ready', resync: true } },
+      async ({ offset, limit }) => service.getRemoteHistoryPage(offset, limit),
+      next => { current = next; visible.push(next); }), true);
+    assert.ok(visible.every(view => view.messages.some(item => item.id === oldIds[0])), 'settling never removes the oldest loaded reading anchor');
+    assert.equal(current.historyOffset, 0);
+    assert.equal(current.historyTotal, ready.historyTotal);
+    assert.deepEqual(entries(current), entries(service.getRemoteHistoryPage(0, 500)), 'settling removes every temporary row without losing loaded history');
+    assert.equal(current.messages.some(item => item.id === liveUser.id), false, 'temporary attachment IDs are replaced even outside the recent window');
     const savedUser = service.getRemoteHistoryPage(420, 1).messages[0];
     assert.notEqual(savedUser.id, liveUser.id);
     assert.equal(service.getRemoteMessageAttachment(saved.getSessionFile(), savedUser.id, 0).data, 'dGVzdA==');
