@@ -929,6 +929,7 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'sidebar.renameGroup': { 'zh-CN': '重命名分组', 'en-US': 'Rename group' },
   'sidebar.groupActions': { 'zh-CN': '分组操作', 'en-US': 'Group actions' },
   'sidebar.groupMenuLabel': { 'zh-CN': '{name} 分组的操作', 'en-US': 'Actions for group {name}' },
+  'sidebar.dragGroupToReorder': { 'zh-CN': '拖动排序分组', 'en-US': 'Drag to reorder group' },
   'sidebar.dissolveGroup': { 'zh-CN': '解散分组', 'en-US': 'Dissolve group' },
   'sidebar.dissolveGroupHint': { 'zh-CN': '对话会保留，并移回未分组。', 'en-US': 'Sessions are kept and moved back to Ungrouped.' },
   'sidebar.dissolveProjectGroupHint': { 'zh-CN': '分组将被删除，其中的项目回到未分组，不会删除项目或会话。', 'en-US': 'The group is removed; its projects return to Ungrouped. No projects or sessions are deleted.' },

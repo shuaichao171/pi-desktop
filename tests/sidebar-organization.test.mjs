@@ -14,6 +14,7 @@ import {
   isSessionOngoingOrUnread,
   mergeSidebarProjectOrder,
   moveProjectToGroupPosition,
+  moveSidebarProjectGroup,
   normalizeSidebarProjectGroups,
   orderSidebarProjects,
   readSidebarPreferences,
@@ -133,6 +134,47 @@ test('project drag placement enters, reorders inside, and leaves groups at the d
   assert.deepEqual(lists(moveProjectToGroupPosition(groups(), 'C:/New', 'work', 'D:/Missing', 'before')), [['D:/One', 'D:/Two', 'C:/New'], ['E:/Game']]);
   assert.deepEqual(lists(moveProjectToGroupPosition(groups(), 'C:/New', 'work', null, 'after')), [['D:/One', 'D:/Two', 'C:/New'], ['E:/Game']]);
   assert.deepEqual(lists(moveProjectToGroupPosition(groups(), 'D:/One', 'missing', 'D:/Two', 'before')), [['D:/Two'], ['E:/Game']]);
+});
+
+test('project group reordering moves groups in both directions, preserves members, and persists order', () => {
+  const initial = Object.freeze([
+    Object.freeze({ id: 'first', name: 'First', projects: Object.freeze(['D:/A']) }),
+    Object.freeze({ id: 'second', name: 'Second', projects: Object.freeze(['D:/B', 'D:/C']) }),
+    Object.freeze({ id: 'third', name: 'Third', projects: Object.freeze([]) }),
+  ]);
+  const ids = (list) => list.map(group => group.id);
+
+  // Move forward and backward, including first and last positions.
+  const toLast = moveSidebarProjectGroup(initial, 'first', 'third', 'after');
+  assert.deepEqual(ids(toLast), ['second', 'third', 'first']);
+  assert.deepEqual(toLast.find(group => group.id === 'first')?.projects, ['D:/A']);
+  assert.deepEqual(ids(moveSidebarProjectGroup(toLast, 'first', 'second', 'before')), ['first', 'second', 'third']);
+  assert.deepEqual(ids(moveSidebarProjectGroup(initial, 'third', 'first', 'after')), ['first', 'third', 'second']);
+
+  // Adjacent no-op moves, self-targets, and missing IDs keep the original order without mutating inputs.
+  assert.deepEqual(ids(moveSidebarProjectGroup(initial, 'first', 'second', 'before')), ['first', 'second', 'third']);
+  assert.deepEqual(ids(moveSidebarProjectGroup(initial, 'second', 'first', 'after')), ['first', 'second', 'third']);
+  for (const edge of ['before', 'after']) {
+    assert.deepEqual(ids(moveSidebarProjectGroup(initial, 'second', 'second', edge)), ['first', 'second', 'third']);
+    assert.deepEqual(ids(moveSidebarProjectGroup(initial, 'missing', 'first', edge)), ['first', 'second', 'third']);
+    assert.deepEqual(ids(moveSidebarProjectGroup(initial, 'first', 'missing', edge)), ['first', 'second', 'third']);
+  }
+  assert.deepEqual(ids(initial), ['first', 'second', 'third']);
+
+  // Reordered groups round-trip through storage and groupSidebarProjects.
+  let stored;
+  const storage = { getItem: () => stored, setItem: (_key, value) => { stored = value; } };
+  saveSidebarProjectGroups(toLast, storage);
+  const restored = readSidebarProjectGroups(storage);
+  assert.deepEqual(ids(restored), ['second', 'third', 'first']);
+  assert.deepEqual(groupSidebarProjects(['D:/A', 'D:/B', 'D:/C'], restored), {
+    groups: [
+      { id: 'second', name: 'Second', projects: ['D:/B', 'D:/C'] },
+      { id: 'third', name: 'Third', projects: [] },
+      { id: 'first', name: 'First', projects: ['D:/A'] },
+    ],
+    ungrouped: [],
+  });
 });
 test('plugin sidebar section registry namespaces IDs, sorts contributions, and unregisters cleanly', () => {
   const registry = createSidebarSectionRegistry();
