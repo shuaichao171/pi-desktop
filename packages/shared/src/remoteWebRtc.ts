@@ -29,6 +29,62 @@ export const WEBRTC_SIGNATURE_PATTERN = /^[a-f0-9]{128}$/;
 export const WEBRTC_CONNECT_TIMEOUT_MS = 35_000;
 export const WEBRTC_CHANNEL_LABEL = 'pi-desktop-remote-v2';
 export const WEBRTC_JOIN_TOKEN_CONTEXT = `${WEBRTC_CHANNEL_LABEL}:join-authorization`;
+export const WEBRTC_ICE_PROTOCOL = 'trickle-v1';
+export const WEBRTC_MAX_ICE_CANDIDATES = 128;
+
+/** Canonical wire shape shared by native and browser WebRTC implementations. */
+export interface WebRtcIceCandidate {
+  readonly candidate: string;
+  readonly sdpMid: string | null;
+  readonly sdpMLineIndex: number | null;
+  readonly usernameFragment: string | null;
+}
+
+/** undefined is malformed; null is the end-of-candidates indication. */
+export function normalizeWebRtcIceCandidate(value: unknown): WebRtcIceCandidate | null | undefined {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object') return undefined;
+  const item = value as Record<string, unknown>;
+  if (typeof item.candidate !== 'string' || item.candidate.length > 4_096 || /[\r\n]/.test(item.candidate)) return undefined;
+  if (item.candidate === '') return null;
+  if (!item.candidate.startsWith('candidate:')) return undefined;
+  const mid = item.sdpMid ?? null;
+  const index = item.sdpMLineIndex ?? null;
+  const fragment = item.usernameFragment ?? null;
+  if (mid !== null && (typeof mid !== 'string' || mid.length > 256)) return undefined;
+  if (index !== null && (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0 || index > 65_535)) return undefined;
+  if (mid === null && index === null) return undefined;
+  if (fragment !== null && (typeof fragment !== 'string' || fragment.length > 256)) return undefined;
+  return { candidate: item.candidate, sdpMid: mid as string | null, sdpMLineIndex: index as number | null, usernameFragment: fragment as string | null };
+}
+
+export function webRtcIceUsernameFragment(sdp: string): string | undefined {
+  return /^a=ice-ufrag:([^\r\n]+)/m.exec(sdp)?.[1];
+}
+
+export function webRtcCandidateUsernameFragment(candidate: WebRtcIceCandidate): string | undefined {
+  return candidate.usernameFragment ?? /(?:^|\s)ufrag\s+(\S+)/.exec(candidate.candidate)?.[1];
+}
+
+export function webRtcNegotiationProofInput(
+  role: 'offer' | 'answer', room: string, attempt: string, generation: number, sdp: string, offerProof = '',
+): string {
+  return JSON.stringify([WEBRTC_CHANNEL_LABEL, WEBRTC_ICE_PROTOCOL, role, room, attempt, generation, offerProof, sdp]);
+}
+
+export function webRtcCandidateProofInput(
+  role: 'mobile' | 'desktop', room: string, attempt: string, generation: number, sequence: number,
+  candidate: WebRtcIceCandidate | null, offerProof: string,
+): string {
+  // Explicit field order prevents native toJSON/property ordering differences.
+  const canonical = candidate === null ? null : normalizeWebRtcIceCandidate(candidate);
+  if (canonical === undefined) throw new Error('Invalid WebRTC ICE candidate');
+  return JSON.stringify([WEBRTC_CHANNEL_LABEL, WEBRTC_ICE_PROTOCOL, 'candidate', role, room, attempt, generation, sequence, offerProof, canonical]);
+}
+
+export function webRtcRestartProofInput(room: string, attempt: string, generation: number, offerProof: string): string {
+  return JSON.stringify([WEBRTC_CHANNEL_LABEL, WEBRTC_ICE_PROTOCOL, 'restart-request', room, attempt, generation, offerProof]);
+}
 
 export function normalizeWebRtcSignalingUrl(value: string): string {
   const url = new URL(value.trim());

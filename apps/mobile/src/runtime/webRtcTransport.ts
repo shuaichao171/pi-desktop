@@ -7,18 +7,46 @@ import {
   WEBRTC_CHANNEL_LABEL,
   WEBRTC_CONNECT_TIMEOUT_MS,
   WEBRTC_JOIN_TOKEN_CONTEXT,
+  WEBRTC_ICE_PROTOCOL,
+  WEBRTC_MAX_ICE_CANDIDATES,
   WEBRTC_KEY_PATTERN,
   WEBRTC_SIGNATURE_PATTERN,
+  normalizeWebRtcIceCandidate,
+  webRtcCandidateProofInput,
+  webRtcCandidateUsernameFragment,
+  webRtcIceUsernameFragment,
+  webRtcNegotiationProofInput,
   webRtcPathFromStats,
+  webRtcRestartProofInput,
   webRtcSignalProofInput,
   type IceGatheringPeer,
   type RtcDataChannel,
   type RtcIceServer,
   type RemoteWebRtcRoute,
   type WebRtcFrame,
+  type WebRtcIceCandidate,
 } from '@pidesktop/shared/remoteWebRtc';
 import { createWebRtcClientProof, verifyWebRtcHostSignature } from './webRtcIdentity';
 import { decodeWebRtcFrame, WEBRTC_FRAME_ENCODING } from '@pidesktop/shared/remoteWebRtcCompression';
+
+const ICE_RECOVERY_TIMEOUT_MS = 25_000;
+type MobileIcePeer = RTCPeerConnection & IceGatheringPeer & {
+  addEventListener(type: 'connectionstatechange' | 'iceconnectionstatechange', listener: () => void): void;
+  addEventListener(type: 'icecandidate', listener: (event: { candidate?: { toJSON(): unknown } | null }) => void): void;
+};
+const activeRecoveries = new Set<{ restart(): Promise<boolean> | undefined; recovering(): boolean }>();
+
+/** Only established, negotiated transports participate; legacy routes use the supervisor. */
+export async function recoverMobileWebRtcConnections(): Promise<boolean> {
+  const attempts = [...activeRecoveries].map((item) => item.restart()).filter((item) => item !== undefined);
+  if (attempts.length === 0) return false;
+  await Promise.all(attempts);
+  return true;
+}
+
+export function isMobileWebRtcRecovering(): boolean {
+  return [...activeRecoveries].some((item) => item.recovering());
+}
 
 export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined): RemoteClientTransport {
   const diagnosticsEnabled = process.env.EXPO_PUBLIC_REMOTE_DIAGNOSTICS === '1';
@@ -36,7 +64,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
     }
   };
   let signaling: WebSocket | undefined;
-  let peer: RTCPeerConnection | undefined;
+  let peer: MobileIcePeer | undefined;
   let frames: ReturnType<typeof createWebRtcFrames> | undefined;
   let connection: Promise<void> | undefined;
   let socket: WebSocketLike | undefined;
@@ -46,6 +74,11 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
   let requestId = 0;
   let connectionFailure: ((error: Error) => void) | undefined;
   let webRtcPath: 'direct' | 'relay' | undefined;
+  let recoveryUntil: number | undefined;
+  let recoveryGeneration = 0;
+  let restart: (() => Promise<boolean> | undefined) | undefined;
+  let cancelRecovery: (() => void) | undefined;
+  const recovery = { restart: () => restart?.(), recovering: () => recoveryUntil !== undefined && recoveryUntil > Date.now() };
   const pending = new Map<number, (frame: Extract<WebRtcFrame, { kind: 'response' }> | Error) => void>();
 
   function closeSocket(code?: number, reason?: string): void {
@@ -58,6 +91,8 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
     if (disposed) return;
     trace('closed');
     disposed = true;
+    activeRecoveries.delete(recovery);
+    cancelRecovery?.();
     connectionFailure?.(error);
     signaling?.close();
     frames?.close();
@@ -123,39 +158,291 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
       let attempt: string | undefined;
       let offerProof: string | undefined;
       let answerReceived = false;
+      let answerApplied = false;
+      let trickle = false;
+      let generation = 0;
+      let waitingRestartReady = false;
+      let channelOpened = false;
+      let offerSent = false;
+      let localFragment: string | undefined;
+      let remoteFragment: string | undefined;
+      let localSequence = 0;
+      let remoteSequence = 0;
+      let localEnded = false;
+      let localGatheringStarted = false;
+      let localGatheringComplete = false;
+      let remoteEnded = false;
+      let localCandidates: Array<{ candidate: WebRtcIceCandidate; fragment?: string }> = [];
+      let remoteCandidates: Array<WebRtcIceCandidate | null> = [];
+      let restartRequestGeneration = -1;
+      let restartTimer: ReturnType<typeof setTimeout> | undefined;
+      let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+      let recoveryPromise: Promise<boolean> | undefined;
+      let resolveRecovery: ((success: boolean) => void) | undefined;
+      let recoveryConnected = false;
+      let restartStarted = false;
+      let restartReason: 'network' | 'state' | 'desktop' = 'state';
+      let restartTimes: number[] = [];
+      let recoveryProbeId: number | undefined;
       const relay = new WebSocket(signalingUrl);
       signaling = relay;
+
+      const finishRecovery = (success: boolean) => {
+        clearTimeout(restartTimer);
+        clearTimeout(recoveryTimer);
+        restartTimer = undefined;
+        recoveryTimer = undefined;
+        recoveryUntil = undefined;
+        if (recoveryProbeId !== undefined) pending.delete(recoveryProbeId);
+        recoveryProbeId = undefined;
+        restartStarted = false;
+        const finish = resolveRecovery;
+        resolveRecovery = undefined;
+        recoveryPromise = undefined;
+        finish?.(success);
+      };
+      cancelRecovery = () => finishRecovery(false);
+
+      const updatePath = () => {
+        const current = generation;
+        void peer?.getStats().then(webRtcPathFromStats).then((path) => {
+          if (!disposed && current === generation) webRtcPath = path;
+        }).catch(() => {});
+      };
+
+      const finishConnectedRecovery = () => {
+        if (recoveryPromise && restartStarted && !waitingRestartReady && answerApplied && recoveryConnected) {
+          trace('ice-recovered', generation);
+          updatePath();
+          finishRecovery(true);
+        }
+      };
+
+      const scheduleRestart = (reason: 'network' | 'state' | 'desktop'): Promise<boolean> | undefined => {
+        if (disposed || !trickle || !channelOpened || !peer || !attempt) return undefined;
+        if (recoveryPromise) {
+          if (reason !== 'state') restartReason = reason;
+          return recoveryPromise;
+        }
+        if (relay.readyState !== 1 || !answerApplied) {
+          dispose(new Error('WebRTC recovery requires a new signaling connection'));
+          return Promise.resolve(false);
+        }
+        restartReason = reason;
+        recoveryConnected = false;
+        recoveryGeneration += 1;
+        recoveryUntil = Date.now() + ICE_RECOVERY_TIMEOUT_MS;
+        recoveryPromise = new Promise<boolean>((done) => { resolveRecovery = done; });
+        const result = recoveryPromise;
+        recoveryTimer = setTimeout(() => dispose(new Error('WebRTC ICE recovery timed out')), ICE_RECOVERY_TIMEOUT_MS);
+        // A short disconnected state often heals on its own. Real network changes
+        // still negotiate fresh candidates even if the old route remains usable.
+        restartTimer = setTimeout(() => {
+          restartTimer = undefined;
+          if (disposed || !peer) return;
+          if (restartReason === 'state' && (peer.iceConnectionState === 'connected' || peer.iceConnectionState === 'completed')) {
+            finishRecovery(true);
+            return;
+          }
+          const now = Date.now();
+          restartTimes = restartTimes.filter((time) => now - time < 60_000);
+          if (restartTimes.length >= 3 || relay.readyState !== 1) {
+            dispose(new Error('WebRTC ICE recovery requires reconnecting'));
+            return;
+          }
+          restartTimes.push(now);
+          restartStarted = true;
+          generation += 1;
+          waitingRestartReady = true;
+          answerReceived = false;
+          answerApplied = false;
+          offerSent = false;
+          localCandidates = [];
+          remoteCandidates = [];
+          trace('ice-restart', generation);
+          try { relay.send(JSON.stringify({ type: 'restart', attempt, generation })); }
+          catch { dispose(new Error('WebRTC signaling connection failed')); }
+        }, reason === 'state' ? 1_500 : 300);
+        return result;
+      };
+      restart = () => scheduleRestart('network');
+
+      const sendCandidate = (candidate: WebRtcIceCandidate | null) => {
+        if (!trickle || !offerSent || !offerProof || !attempt || disposed || localEnded) return;
+        // Reserve the last slot for end-of-candidates. Ignore excess native
+        // candidates instead of growing the signal queue without a bound.
+        if (localSequence >= WEBRTC_MAX_ICE_CANDIDATES - (candidate === null ? 0 : 1)) return;
+        const sequence = localSequence++;
+        localEnded = candidate === null;
+        const proof = createWebRtcClientProof(key, webRtcCandidateProofInput('mobile', room, attempt, generation, sequence, candidate, offerProof));
+        if (relay.readyState !== 1) return;
+        try { relay.send(JSON.stringify({ type: 'candidate', attempt, generation, sequence, candidate, proof })); }
+        catch {
+          if (!channelOpened || recoveryPromise) dispose(new Error('WebRTC signaling connection failed'));
+          else relay.close();
+        }
+      };
+
+      const flushLocalCandidates = () => {
+        const candidates = localCandidates;
+        localCandidates = [];
+        for (const item of candidates) {
+          if (item.fragment && localFragment && item.fragment !== localFragment) continue;
+          sendCandidate(item.candidate);
+        }
+        if (localGatheringComplete) sendCandidate(null);
+      };
+
+      const probeRecoveredChannel = () => {
+        if (!recoveryPromise || !frames || recoveryProbeId !== undefined) return;
+        const current = generation;
+        const id = ++requestId;
+        recoveryProbeId = id;
+        pending.set(id, (response) => {
+          pending.delete(id);
+          if (recoveryProbeId === id) recoveryProbeId = undefined;
+          if (disposed || current !== generation || response instanceof Error) return;
+          // A healthy same-network restart need not emit another ICE connected
+          // event. An actual round trip proves that the existing channel works.
+          recoveryConnected = true;
+          finishConnectedRecovery();
+        });
+        frames.send({ kind: 'http', id, method: 'GET', path: '/.well-known/pidesktop/environment', acceptEncoding: WEBRTC_FRAME_ENCODING });
+      };
+
+      const applyRemoteCandidates = async () => {
+        if (!answerApplied || !peer) return;
+        const current = generation;
+        while (remoteCandidates.length > 0 && !disposed && current === generation) {
+          const candidate = remoteCandidates.shift()!;
+          const fragment = candidate && webRtcCandidateUsernameFragment(candidate);
+          if (fragment && remoteFragment && fragment !== remoteFragment) continue;
+          // react-native-webrtc currently treats null as a no-op. Retain the
+          // authenticated protocol marker and ordering for newer native versions.
+          await peer.addIceCandidate(candidate);
+        }
+      };
+
+      const createOffer = async (iceRestart: boolean) => {
+        if (!peer || !attempt) return;
+        const pc = peer;
+        const current = generation;
+        localSequence = 0;
+        remoteSequence = 0;
+        localEnded = false;
+        localGatheringStarted = false;
+        localGatheringComplete = false;
+        remoteEnded = false;
+        localFragment = undefined;
+        remoteFragment = undefined;
+        localCandidates = [];
+        remoteCandidates = [];
+        offerSent = false;
+        const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : {});
+        if (disposed || current !== generation) return;
+        // createOffer does not start gathering. Any native candidates delivered
+        // while it was pending belong to the previous local description.
+        localCandidates = [];
+        localFragment = webRtcIceUsernameFragment(offer.sdp ?? '');
+        await pc.setLocalDescription(offer);
+        if (disposed || current !== generation) return;
+        trace('gather-start');
+        if (!trickle) {
+          await gatherWebRtcCandidates(pc);
+          trace('gather-end');
+        }
+        if (disposed || current !== generation) return;
+        const sdp = trickle ? offer.sdp : pc.localDescription?.sdp;
+        if (!sdp) throw new Error('WebRTC offer unavailable');
+        offerProof = createWebRtcClientProof(key, trickle
+          ? webRtcNegotiationProofInput('offer', room, attempt, generation, sdp)
+          : webRtcSignalProofInput('offer', room, attempt, sdp));
+        relay.send(JSON.stringify({ type: 'offer', attempt, ...(trickle ? { generation } : {}), sdp, proof: offerProof }));
+        offerSent = true;
+        if (trickle) flushLocalCandidates();
+      };
+
       relay.onopen = () => {
         trace('signaling-open');
-        relay.send(JSON.stringify({ type: 'join', room, joinToken: createWebRtcClientProof(key, WEBRTC_JOIN_TOKEN_CONTEXT) }));
+        relay.send(JSON.stringify({ type: 'join', room, iceProtocol: WEBRTC_ICE_PROTOCOL, joinToken: createWebRtcClientProof(key, WEBRTC_JOIN_TOKEN_CONTEXT) }));
       };
-      relay.onerror = () => dispose(new Error('WebRTC signaling connection failed'));
+      relay.onerror = () => {
+        if (!channelOpened || recoveryPromise) dispose(new Error('WebRTC signaling connection failed'));
+        else relay.close();
+      };
       relay.onclose = (event) => {
-        if (!answerReceived) dispose(new Error(`WebRTC signaling was disconnected (${event.code})`));
+        if ((!trickle && !answerReceived) || (trickle && (!channelOpened || recoveryPromise))) {
+          dispose(new Error(`WebRTC signaling was disconnected (${event.code})`));
+        }
       };
+      // Native SDP setters are async. Serialize incoming SDP and candidates so
+      // a candidate cannot race ahead of its authenticated remote description.
+      let incoming = Promise.resolve();
       relay.onmessage = (event) => {
-        void (async () => {
+        incoming = incoming.then(async () => {
           if (disposed || typeof event.data !== 'string') return;
           const msg = JSON.parse(event.data);
           if (msg.type === 'error') throw new Error('WebRTC signaling rejected the connection');
           if (msg.type === 'joined' && !peer && typeof msg.attempt === 'string') {
             trace('joined');
             attempt = msg.attempt;
-            const pc = new RTCPeerConnection({ iceServers: msg.iceServers as RtcIceServer[] }) as RTCPeerConnection & IceGatheringPeer & {
-              addEventListener(type: 'connectionstatechange', listener: () => void): void;
-            };
+            trickle = msg.iceProtocol === WEBRTC_ICE_PROTOCOL;
+            const pc = new RTCPeerConnection({ iceServers: msg.iceServers as RtcIceServer[] }) as MobileIcePeer;
             peer = pc;
-            pc.addEventListener('connectionstatechange', () => {
-              if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+            const onConnectionChange = () => {
+              if (disposed) return;
+              if (pc.connectionState === 'closed' || pc.iceConnectionState === 'closed') {
                 dispose(new Error(`WebRTC peer connection ${pc.connectionState}`));
+              } else if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
+                if (!scheduleRestart('state')) dispose(new Error('WebRTC peer connection failed'));
+              } else if (pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected') {
+                scheduleRestart('state');
+              } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+                if (restartStarted && !waitingRestartReady) recoveryConnected = true;
+                finishConnectedRecovery();
+              }
+            };
+            pc.addEventListener('connectionstatechange', onConnectionChange);
+            pc.addEventListener('iceconnectionstatechange', onConnectionChange);
+            pc.addEventListener('icegatheringstatechange', () => {
+              if (disposed || !trickle || waitingRestartReady || !localFragment) return;
+              if (pc.iceGatheringState === 'gathering' && webRtcIceUsernameFragment(pc.localDescription?.sdp ?? '') === localFragment) {
+                localGatheringStarted = true;
+              }
+            });
+            pc.addEventListener('icecandidate', (event) => {
+              if (disposed || !trickle || waitingRestartReady) return;
+              const candidate = normalizeWebRtcIceCandidate(event.candidate?.toJSON() ?? null);
+              if (candidate === undefined) return;
+              if (candidate === null) {
+                if (localGatheringStarted && pc.iceGatheringState === 'complete' && webRtcIceUsernameFragment(pc.localDescription?.sdp ?? '') === localFragment) {
+                  localGatheringComplete = true;
+                  if (offerSent) sendCandidate(null);
+                }
+                return;
+              }
+              const fragment = webRtcCandidateUsernameFragment(candidate) ?? webRtcIceUsernameFragment(pc.localDescription?.sdp ?? '');
+              if (localFragment && fragment && localFragment !== fragment) return;
+              if (localFragment && fragment === localFragment) localGatheringStarted = true;
+              if (!offerSent) {
+                if (localCandidates.length < WEBRTC_MAX_ICE_CANDIDATES - 1) localCandidates.push({ candidate, fragment });
+              } else {
+                sendCandidate(candidate);
               }
             });
             const dataChannel = pc.createDataChannel(WEBRTC_CHANNEL_LABEL) as unknown as RtcDataChannel;
             if (diagnosticsEnabled) dataChannel.addEventListener('message', ({ data }) => { if (typeof data === 'string') receivedChars += data.length; });
             frames = createWebRtcFrames(dataChannel, onFrame, dispose, () => {
               if (socketState === 1) lastReceiveProgressAt = Date.now();
+              if (restartStarted && answerApplied && (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed')) {
+                recoveryConnected = true;
+                finishConnectedRecovery();
+              }
             }, { decode: decodeWebRtcFrame });
             dataChannel.addEventListener('open', () => {
+              if (disposed || channelOpened) return;
+              channelOpened = true;
+              if (trickle) activeRecoveries.add(recovery);
               trace('channel-open');
               clearTimeout(timer);
               connectionFailure = undefined;
@@ -167,29 +454,59 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
                 resolve();
               });
             });
-            await pc.setLocalDescription(await pc.createOffer({}));
-            trace('gather-start');
-            await gatherWebRtcCandidates(pc);
-            trace('gather-end');
-            if (disposed) return;
-            const sdp = pc.localDescription?.sdp;
-            if (!sdp) throw new Error('WebRTC offer unavailable');
-            offerProof = createWebRtcClientProof(key, webRtcSignalProofInput('offer', room, attempt!, sdp));
-            relay.send(JSON.stringify({ type: 'offer', attempt, sdp, proof: offerProof }));
+            await createOffer(false);
           } else if (
             msg.type === 'answer' && !answerReceived && peer && attempt && offerProof && msg.attempt === attempt
           ) {
+            if (trickle && Number.isSafeInteger(msg.generation) && msg.generation < generation) return;
+            if (trickle && (msg.generation !== generation || waitingRestartReady || !offerSent)) throw new Error('Invalid WebRTC answer generation');
             const { sdp, proof } = msg;
             if (
               typeof sdp !== 'string' || typeof proof !== 'string' || !WEBRTC_SIGNATURE_PATTERN.test(proof) ||
-              !verifyWebRtcHostSignature(hostPublicKey, proof, webRtcSignalProofInput('answer', room, attempt, sdp, offerProof))
+              !verifyWebRtcHostSignature(hostPublicKey, proof, trickle
+                ? webRtcNegotiationProofInput('answer', room, attempt, generation, sdp, offerProof)
+                : webRtcSignalProofInput('answer', room, attempt, sdp, offerProof))
             ) throw new Error('Could not authenticate the desktop WebRTC connection');
             answerReceived = true;
             trace('answer');
             await peer.setRemoteDescription({ type: 'answer', sdp });
-            relay.close();
+            if (disposed) return;
+            answerApplied = true;
+            remoteFragment = webRtcIceUsernameFragment(sdp);
+            await applyRemoteCandidates();
+            finishConnectedRecovery();
+            probeRecoveredChannel();
+            if (!trickle) relay.close();
+          } else if (trickle && msg.attempt === attempt && msg.type === 'candidate' && offerProof) {
+            if (Number.isSafeInteger(msg.generation) && msg.generation < generation) return;
+            if (msg.generation !== generation || !offerSent || waitingRestartReady || msg.sequence !== remoteSequence || remoteEnded || remoteSequence >= WEBRTC_MAX_ICE_CANDIDATES) {
+              throw new Error('Invalid WebRTC candidate sequence');
+            }
+            const candidate = normalizeWebRtcIceCandidate(msg.candidate);
+            if (candidate === undefined || typeof msg.proof !== 'string' || !WEBRTC_SIGNATURE_PATTERN.test(msg.proof) ||
+              !verifyWebRtcHostSignature(hostPublicKey, msg.proof, webRtcCandidateProofInput('desktop', room, attempt!, generation, remoteSequence, candidate, offerProof))) {
+              throw new Error('Could not authenticate the desktop WebRTC candidate');
+            }
+            remoteSequence += 1;
+            remoteEnded = candidate === null;
+            remoteCandidates.push(candidate);
+            await applyRemoteCandidates();
+          } else if (trickle && msg.attempt === attempt && msg.type === 'restart-ready' && waitingRestartReady && peer) {
+            if (Number.isSafeInteger(msg.generation) && msg.generation < generation) return;
+            if (msg.generation !== generation) throw new Error('Invalid WebRTC restart generation');
+            peer.setConfiguration({ iceServers: msg.iceServers as RtcIceServer[] });
+            waitingRestartReady = false;
+            await createOffer(true);
+          } else if (trickle && msg.attempt === attempt && msg.type === 'restart-request' && offerProof) {
+            if (msg.generation !== generation || !answerApplied || restartRequestGeneration === generation) return;
+            if (typeof msg.proof !== 'string' || !WEBRTC_SIGNATURE_PATTERN.test(msg.proof) ||
+              !verifyWebRtcHostSignature(hostPublicKey, msg.proof, webRtcRestartProofInput(room, attempt!, generation, offerProof))) {
+              throw new Error('Could not authenticate the desktop WebRTC restart');
+            }
+            restartRequestGeneration = generation;
+            scheduleRestart('desktop');
           }
-        })().catch((error: Error) => dispose(error));
+        }).catch((error: Error) => dispose(error));
       };
     });
     return connection;
@@ -235,6 +552,8 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
         get readyState() { return socketState; },
         get webRtcPath() { return webRtcPath; },
         get lastReceiveProgressAt() { return lastReceiveProgressAt; },
+        get recoveryUntil() { return recoveryUntil; },
+        get recoveryGeneration() { return recoveryGeneration; },
         onopen: null,
         onmessage: null,
         onerror: null,

@@ -36,7 +36,8 @@ import {
   type WebSocketLike,
 } from '@pidesktop/shared/remoteClient';
 import { loadSavedEnvironments, removeSavedEnvironment, saveEnvironment } from './storage';
-import { createMobileWebRtcTransport } from './webRtcTransport';
+import { createMobileWebRtcTransport, isMobileWebRtcRecovering, recoverMobileWebRtcConnections } from './webRtcTransport';
+import { createMobileNetworkChangeDetector } from './remoteNetwork';
 import { loadRemoteNavigationData, RemoteSessionListRequests } from './remoteNavigation';
 import { loadRemoteMessageAttachment, RemoteAttachmentScopeError } from './remoteAttachments';
 import { normalizeRemoteHistory, RemoteHistoryChangedError, RemoteHistoryPager } from './remoteHistory';
@@ -386,13 +387,21 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
 
   // Re-probe routes when returning to foreground or switching Wi-Fi / Cellular (LAN promotion)
   useEffect(() => {
+    const networkChanged = createMobileNetworkChangeDetector();
     const appSub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active') {
+      if (nextState === 'active' && !isMobileWebRtcRecovering()) {
         void clientRef.current?.probeOrReconnect();
       }
     });
-    const netUnsub = NetInfo.addEventListener(() => {
-      void clientRef.current?.probeOrReconnect();
+    const netUnsub = NetInfo.addEventListener((state) => {
+      if (networkChanged(state)) {
+        // Keep the same data channel while native ICE moves to the new route.
+        // A bounded failure closes the transport and its existing supervisor
+        // performs a fresh connection, including with legacy peers.
+        void recoverMobileWebRtcConnections().then(() => clientRef.current?.probeOrReconnect());
+      } else if (!isMobileWebRtcRecovering() && state.isConnected !== false) {
+        void clientRef.current?.probeOrReconnect();
+      }
     });
     return () => {
       appSub.remove();

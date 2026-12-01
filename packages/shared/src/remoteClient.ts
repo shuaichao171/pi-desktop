@@ -88,6 +88,9 @@ export interface WebSocketLike {
   readonly webRtcPath?: 'direct' | 'relay';
   /** Time of the latest validated data channel chunk, even before a complete message arrives. */
   readonly lastReceiveProgressAt?: number;
+  /** Fixed deadline for an in-place ICE restart; not evidence of received data. */
+  readonly recoveryUntil?: number;
+  readonly recoveryGeneration?: number;
   onopen: ((event: unknown) => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
   onerror: ((event: unknown) => void) | null;
@@ -389,6 +392,9 @@ export class RemoteConnectionClient {
     timer: ReturnType<typeof setTimeout>;
   }>();
   private lastPongAt = 0;
+  private recoveryDeadline = 0;
+  private recoveryGeneration: number | undefined;
+  private recoveryNeedsProbe = false;
   private lastProbeTimestamp = 0;
   private connectionProbe: {
     readonly socket: WebSocketLike;
@@ -474,8 +480,11 @@ export class RemoteConnectionClient {
     const socket = this.socket;
     const generation = this.connectGeneration;
     if (this.state.phase !== 'connected' || !socket) return;
+    if (this.isWebRtcRecovering()) return;
+    this.recoveryNeedsProbe = false;
     const alive = await this.probeConnection(socket, generation);
     if (!this.desired || generation !== this.connectGeneration || this.socket !== socket || this.state.phase !== 'connected') return;
+    if (this.isWebRtcRecovering()) return;
     if (alive) {
       this.lastPongAt = Date.now();
       await this.checkForBetterRoute();
@@ -596,6 +605,9 @@ export class RemoteConnectionClient {
     const transport = this.routeTransport;
     this.socket = null;
     this.routeTransport = null;
+    this.recoveryDeadline = 0;
+    this.recoveryGeneration = undefined;
+    this.recoveryNeedsProbe = false;
     if (active) {
       active.onopen = null;
       active.onmessage = null;
@@ -834,6 +846,12 @@ export class RemoteConnectionClient {
   }
 
   private handleSocketMessage(msg: RemoteWsServerMessage): void {
+    const path = this.socket?.webRtcPath;
+    const active = this.state.activeRoute;
+    if (active?.kind === 'webrtc' && path) {
+      const label = path === 'relay' ? 'WebRTC · TURN' : 'WebRTC · P2P';
+      if (label !== active.label) this.setState({ ...this.state, activeRoute: { ...active, label } });
+    }
     if (msg.type === 'pong') {
       this.lastPongAt = Date.now();
       const probe = this.connectionProbe;
@@ -897,10 +915,37 @@ export class RemoteConnectionClient {
     }, jittered);
   }
 
+  private isWebRtcRecovering(): boolean {
+    const until = this.state.activeRoute?.kind === 'webrtc' ? this.socket?.recoveryUntil : undefined;
+    if (typeof until !== 'number' || !Number.isFinite(until) || until <= 0) {
+      this.recoveryDeadline = 0;
+      this.recoveryGeneration = undefined;
+      return false;
+    }
+    const now = Date.now();
+    const generation = this.socket?.recoveryGeneration;
+    const window = typeof generation === 'number' && Number.isSafeInteger(generation) && generation >= 0
+      ? generation : undefined;
+    // A buggy transport cannot extend the same recovery window indefinitely.
+    // Separate native recoveries can finish and restart between heartbeat ticks.
+    if (!this.recoveryDeadline || window !== this.recoveryGeneration) {
+      this.recoveryDeadline = Math.min(until, now + WEBRTC_CONNECT_TIMEOUT_MS);
+      this.recoveryGeneration = window;
+    }
+    if (now >= Math.min(until, this.recoveryDeadline)) return false;
+    this.recoveryNeedsProbe = true;
+    return true;
+  }
+
   private startLiveTimers(): void {
     this.clearTimers();
     this.heartbeatTimer = setInterval(() => {
       if (!this.socket || this.state.phase !== 'connected') return;
+      if (this.isWebRtcRecovering()) return;
+      if (this.recoveryNeedsProbe) {
+        void this.probeOrReconnect();
+        return;
+      }
       if (this.connectionProbe) return;
       const now = Date.now();
       const progress = this.state.activeRoute?.kind === 'webrtc' ? this.socket.lastReceiveProgressAt : undefined;
@@ -931,6 +976,7 @@ export class RemoteConnectionClient {
     const active = this.state.activeRoute;
     const gen = this.connectGeneration;
     if (!this.desired || !env || !active || this.state.phase !== 'connected') return;
+    if (this.isWebRtcRecovering()) return;
     this.checkingBetterRoute = true;
     try {
       const sorted = sortRemoteRoutes(env.routes);
@@ -949,7 +995,8 @@ export class RemoteConnectionClient {
             !this.desired ||
             gen !== this.connectGeneration ||
             this.env?.environmentId !== env.environmentId ||
-            this.state.phase !== 'connected'
+            this.state.phase !== 'connected' ||
+            this.isWebRtcRecovering()
           ) {
             return;
           }
