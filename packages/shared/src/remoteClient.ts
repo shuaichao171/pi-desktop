@@ -149,6 +149,7 @@ const ROUTE_PRIORITY: Record<RemoteEndpointKind, number> = {
 
 const WS_HELLO_IDLE_TIMEOUT_MS = 10_000;
 const WEBRTC_HELLO_MAX_TRANSFER_MS = 120_000;
+const CONNECTION_PROBE_TIMEOUT_MS = 4_000;
 
 export function classifyEndpointKind(httpBaseUrl: string): RemoteEndpointKind {
   try {
@@ -388,18 +389,31 @@ export class RemoteConnectionClient {
     timer: ReturnType<typeof setTimeout>;
   }>();
   private lastPongAt = 0;
+  private lastProbeTimestamp = 0;
+  private connectionProbe: {
+    readonly socket: WebSocketLike;
+    readonly generation: number;
+    readonly timestamp: number;
+    readonly promise: Promise<boolean>;
+    readonly resolve: (alive: boolean) => void;
+    readonly timer: ReturnType<typeof setTimeout>;
+  } | null = null;
   private readonly heartbeatIntervalMs: number;
   private readonly betterRouteCheckIntervalMs: number;
+  private readonly onDemandAttachments: boolean;
+  private readonly recentHistory: boolean;
 
   constructor(
     transport: RemoteClientTransport,
     callbacks: RemoteConnectionCallbacks = {},
-    options?: { readonly heartbeatIntervalMs?: number; readonly betterRouteCheckIntervalMs?: number },
+    options?: { readonly heartbeatIntervalMs?: number; readonly betterRouteCheckIntervalMs?: number; readonly onDemandAttachments?: boolean; readonly recentHistory?: boolean },
   ) {
     this.transport = transport;
     this.callbacks = callbacks;
     this.heartbeatIntervalMs = options?.heartbeatIntervalMs ?? 25_000;
     this.betterRouteCheckIntervalMs = options?.betterRouteCheckIntervalMs ?? 60_000;
+    this.onDemandAttachments = options?.onDemandAttachments === true;
+    this.recentHistory = options?.recentHistory === true;
   }
 
   getState(): RemoteConnectionState {
@@ -449,47 +463,109 @@ export class RemoteConnectionClient {
   async probeOrReconnect(): Promise<void> {
     if (!this.desired || !this.env) return;
     if (this.state.phase === 'reconnecting') {
+      // A missing timer means an attempt is already running. Foreground and
+      // network notifications must not repeatedly cancel that same handshake.
+      if (!this.reconnectTimer) return;
       this.clearTimers();
       this.teardownSocket(1000, 'reconnect triggered');
       void this.runConnectAttempt(++this.connectGeneration);
       return;
     }
-    if (this.state.phase === 'connected') {
+    const socket = this.socket;
+    const generation = this.connectGeneration;
+    if (this.state.phase !== 'connected' || !socket) return;
+    const alive = await this.probeConnection(socket, generation);
+    if (!this.desired || generation !== this.connectGeneration || this.socket !== socket || this.state.phase !== 'connected') return;
+    if (alive) {
+      this.lastPongAt = Date.now();
       await this.checkForBetterRoute();
+      return;
     }
+    this.clearTimers();
+    this.teardownSocket(4000, 'connection probe timeout');
+    this.rejectAllPending(new Error('Connection lost; reconnecting'));
+    this.setState({ ...this.state, phase: 'reconnecting', activeRoute: null, error: 'Connection probe timed out', attempt: 1 });
+    void this.runConnectAttempt(++this.connectGeneration);
+  }
+
+  private probeConnection(socket: WebSocketLike, generation: number): Promise<boolean> {
+    const existing = this.connectionProbe;
+    if (existing?.socket === socket && existing.generation === generation) return existing.promise;
+    this.finishConnectionProbe(false);
+    const timestamp = Math.max(Date.now(), this.lastProbeTimestamp + 1);
+    this.lastProbeTimestamp = timestamp;
+    const initialProgress = socket.lastReceiveProgressAt ?? 0;
+    let resolve!: (alive: boolean) => void;
+    const promise = new Promise<boolean>((done) => { resolve = done; });
+    const timer = setTimeout(() => {
+      // An ordered WebRTC pong can sit behind a large message. New validated
+      // chunks show that the connection is alive even before that pong arrives.
+      const progress = socket.lastReceiveProgressAt;
+      this.finishConnectionProbe(typeof progress === 'number' && progress > initialProgress && Date.now() - progress < CONNECTION_PROBE_TIMEOUT_MS);
+    }, CONNECTION_PROBE_TIMEOUT_MS);
+    this.connectionProbe = { socket, generation, timestamp, promise, resolve, timer };
+    try {
+      const ping: RemoteWsClientMessage = { type: 'ping', ts: timestamp };
+      socket.send(JSON.stringify(ping));
+    } catch {
+      this.finishConnectionProbe(false);
+    }
+    return promise;
+  }
+
+  private finishConnectionProbe(alive: boolean): void {
+    const probe = this.connectionProbe;
+    if (!probe) return;
+    this.connectionProbe = null;
+    clearTimeout(probe.timer);
+    probe.resolve(alive);
   }
 
   async call<M extends RemoteRpcMethod>(
     method: M,
     ...args: RemoteRpcMethodMap[M]['params'] extends void ? [] : [RemoteRpcMethodMap[M]['params']]
   ): Promise<RemoteRpcMethodMap[M]['result']> {
+    return this.callWithOptions(method, args[0] as RemoteRpcMethodMap[M]['params']);
+  }
+
+  async callWithOptions<M extends RemoteRpcMethod>(
+    method: M,
+    params: RemoteRpcMethodMap[M]['params'],
+    options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {},
+  ): Promise<RemoteRpcMethodMap[M]['result']> {
     const socket = this.socket;
     if (!socket || this.state.phase !== 'connected') {
       throw new Error('Not connected to desktop');
     }
+    if (options.signal?.aborted) throw new Error('RPC cancelled');
     const id = `rpc-${++this.rpcSeq}`;
     const payload: RemoteWsClientMessage = {
       type: 'rpc',
       id,
       method,
-      ...(args.length > 0 ? { params: args[0] } : {}),
+      ...(params !== undefined ? { params } : {}),
     };
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const cleanup = () => {
+        clearTimeout(timer);
         this.pendingRpcs.delete(id);
-        reject(new Error(`RPC ${method} timed out`));
-      }, 30_000);
+        options.signal?.removeEventListener('abort', abort);
+      };
+      const fail = (error: Error) => { cleanup(); reject(error); };
+      const abort = () => fail(new Error('RPC cancelled'));
+      const timer = setTimeout(() => {
+        fail(new Error(`RPC ${method} timed out`));
+      }, options.timeoutMs ?? 30_000);
       this.pendingRpcs.set(id, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
+        resolve: (value) => { cleanup(); resolve(value as RemoteRpcMethodMap[M]['result']); },
+        reject: fail,
         timer,
       });
+      options.signal?.addEventListener('abort', abort, { once: true });
       try {
         socket.send(JSON.stringify(payload));
       } catch (error) {
-        clearTimeout(timer);
-        this.pendingRpcs.delete(id);
-        reject(error instanceof Error ? error : new Error(String(error)));
+        fail(error instanceof Error ? error : new Error(String(error)));
       }
     });
   }
@@ -500,6 +576,7 @@ export class RemoteConnectionClient {
   }
 
   private clearTimers(): void {
+    this.finishConnectionProbe(false);
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -542,6 +619,11 @@ export class RemoteConnectionClient {
   }
 
   private async mintWsTicket(transport: RemoteClientTransport, route: SavedRemoteRoute, accessToken: string): Promise<RemoteWsTicketResponse> {
+    const preferences = {
+      ...(this.onDemandAttachments ? { attachmentMode: 'on-demand-v1' } : {}),
+      ...(this.recentHistory ? { historyMode: 'recent-v1' } : {}),
+    };
+    const hasPreferences = Object.keys(preferences).length > 0;
     const response = await fetchWithTimeout(
       transport.fetch,
       `${normalizeOrigin(route.httpBaseUrl)}/api/auth/websocket-ticket`,
@@ -550,7 +632,9 @@ export class RemoteConnectionClient {
         headers: {
           authorization: `Bearer ${accessToken}`,
           accept: 'application/json',
+          ...(hasPreferences ? { 'content-type': 'application/json' } : {}),
         },
+        ...(hasPreferences ? { body: JSON.stringify(preferences) } : {}),
       },
       8_000,
     );
@@ -752,6 +836,10 @@ export class RemoteConnectionClient {
   private handleSocketMessage(msg: RemoteWsServerMessage): void {
     if (msg.type === 'pong') {
       this.lastPongAt = Date.now();
+      const probe = this.connectionProbe;
+      if (probe && probe.socket === this.socket && probe.generation === this.connectGeneration && msg.ts === probe.timestamp) {
+        this.finishConnectionProbe(true);
+      }
       return;
     }
     if (msg.type === 'rpc-result') {
@@ -813,7 +901,12 @@ export class RemoteConnectionClient {
     this.clearTimers();
     this.heartbeatTimer = setInterval(() => {
       if (!this.socket || this.state.phase !== 'connected') return;
-      if (Date.now() - this.lastPongAt > this.heartbeatIntervalMs * 2.5) {
+      if (this.connectionProbe) return;
+      const now = Date.now();
+      const progress = this.state.activeRoute?.kind === 'webrtc' ? this.socket.lastReceiveProgressAt : undefined;
+      const lastActivity = typeof progress === 'number' && Number.isFinite(progress) && progress <= now
+        ? Math.max(this.lastPongAt, progress) : this.lastPongAt;
+      if (now - lastActivity > this.heartbeatIntervalMs * 2.5) {
         this.teardownSocket(4000, 'heartbeat timeout');
         this.handleLiveSocketClose(4000);
         return;
@@ -929,6 +1022,7 @@ export function applyRemoteAgentEvent(snapshot: AgentSnapshot | null, envelope: 
       fileChangeTurns: event.fileChangeTurns ?? [],
       fileChangeActiveRunId: event.fileChangeActiveRunId ?? null,
       ...(event.historyTotal !== undefined ? { historyTotal: event.historyTotal } : {}),
+      historyOffset: event.historyOffset,
       error: null,
       errorInfo: null,
     };
@@ -965,6 +1059,7 @@ export function applyRemoteAgentEvent(snapshot: AgentSnapshot | null, envelope: 
         subagentFleet: null,
         backgroundTasks: [],
         historyTotal: 0,
+        historyOffset: 0,
         error: null,
         errorInfo: null,
       };

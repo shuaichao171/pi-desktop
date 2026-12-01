@@ -21,6 +21,20 @@ import { createWebRtcClientProof, verifyWebRtcHostSignature } from './webRtcIden
 import { decodeWebRtcFrame, WEBRTC_FRAME_ENCODING } from '@pidesktop/shared/remoteWebRtcCompression';
 
 export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined): RemoteClientTransport {
+  const diagnosticsEnabled = process.env.EXPO_PUBLIC_REMOTE_DIAGNOSTICS === '1';
+  const startedAt = Date.now();
+  let receivedChars = 0;
+  let firstMessage = true;
+  const trace = (stage: string, size?: number) => {
+    if (!diagnosticsEnabled) return;
+    const data = JSON.stringify({ stage, startedAt, elapsedMs: Date.now() - startedAt, receivedChars, ...(size === undefined ? {} : { size }) });
+    console.info('PiRemoteTiming', data);
+    // The diagnostic build can report numeric timings over an explicit USB
+    // loopback forward; no service addresses, credentials, or content are sent.
+    if (process.env.EXPO_PUBLIC_REMOTE_DIAGNOSTICS_URL === 'http://127.0.0.1:19375') {
+      void globalThis.fetch('http://127.0.0.1:19375', { method: 'POST', headers: { 'content-type': 'application/json' }, body: data }).catch(() => {});
+    }
+  };
   let signaling: WebSocket | undefined;
   let peer: RTCPeerConnection | undefined;
   let frames: ReturnType<typeof createWebRtcFrames> | undefined;
@@ -42,6 +56,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
 
   function dispose(error = new Error('WebRTC connection closed')): void {
     if (disposed) return;
+    trace('closed');
     disposed = true;
     connectionFailure?.(error);
     signaling?.close();
@@ -55,14 +70,33 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
   function onFrame(frame: WebRtcFrame): void {
     switch (frame.kind) {
       case 'response':
+        if (typeof frame.body === 'string') trace('http-response', frame.body.length);
         if (typeof frame.body === 'string') pending.get(frame.id)?.(frame);
         break;
       case 'opened':
+        trace('session-open');
         if (socketState !== 0) break;
         socketState = 1;
         socket?.onopen?.({});
         break;
       case 'message':
+        if (firstMessage && typeof frame.data === 'string') {
+          firstMessage = false;
+          trace('session-first-message', frame.data.length);
+          if (diagnosticsEnabled) {
+            try {
+              const snapshot = JSON.parse(frame.data).snapshot;
+              if (snapshot && Array.isArray(snapshot.messages)) {
+                trace('snapshot-message-count', snapshot.messages.length);
+                trace('snapshot-attachment-chars', snapshot.messages.reduce((sum: number, message: { attachments?: { data?: string; text?: string }[] }) => sum + (message.attachments ?? []).reduce((total, attachment) => total + (attachment.data?.length ?? attachment.text?.length ?? 0), 0), 0));
+                trace('snapshot-text-chars', snapshot.messages.reduce((sum: number, message: { text?: string; thinking?: string }) => sum + (message.text?.length ?? 0) + (message.thinking?.length ?? 0), 0));
+                trace('snapshot-max-message-chars', snapshot.messages.reduce((largest: number, message: { text?: string; thinking?: string }) => Math.max(largest, (message.text?.length ?? 0) + (message.thinking?.length ?? 0)), 0));
+                trace('snapshot-activity-chars', JSON.stringify(snapshot.activities ?? []).length);
+                trace('snapshot-activity-count', snapshot.activities?.length ?? 0);
+              }
+            } catch { /* Diagnostics must not affect message delivery. */ }
+          }
+        }
         if (socketState === 1 && typeof frame.data === 'string') socket?.onmessage?.({ data: frame.data });
         break;
       case 'close':
@@ -74,6 +108,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
 
   function connect(): Promise<void> {
     if (connection) return connection;
+    trace('connect');
     if (!route?.key || !WEBRTC_KEY_PATTERN.test(route.key) || !WEBRTC_KEY_PATTERN.test(route.hostPublicKey)) {
       return Promise.reject(new Error('WebRTC desktop identity missing. Pair with the desktop again.'));
     }
@@ -90,9 +125,10 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
       let answerReceived = false;
       const relay = new WebSocket(signalingUrl);
       signaling = relay;
-      relay.onopen = () => relay.send(JSON.stringify({
-        type: 'join', room, joinToken: createWebRtcClientProof(key, WEBRTC_JOIN_TOKEN_CONTEXT),
-      }));
+      relay.onopen = () => {
+        trace('signaling-open');
+        relay.send(JSON.stringify({ type: 'join', room, joinToken: createWebRtcClientProof(key, WEBRTC_JOIN_TOKEN_CONTEXT) }));
+      };
       relay.onerror = () => dispose(new Error('WebRTC signaling connection failed'));
       relay.onclose = (event) => {
         if (!answerReceived) dispose(new Error(`WebRTC signaling was disconnected (${event.code})`));
@@ -103,6 +139,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
           const msg = JSON.parse(event.data);
           if (msg.type === 'error') throw new Error('WebRTC signaling rejected the connection');
           if (msg.type === 'joined' && !peer && typeof msg.attempt === 'string') {
+            trace('joined');
             attempt = msg.attempt;
             const pc = new RTCPeerConnection({ iceServers: msg.iceServers as RtcIceServer[] }) as RTCPeerConnection & IceGatheringPeer & {
               addEventListener(type: 'connectionstatechange', listener: () => void): void;
@@ -114,10 +151,12 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
               }
             });
             const dataChannel = pc.createDataChannel(WEBRTC_CHANNEL_LABEL) as unknown as RtcDataChannel;
+            if (diagnosticsEnabled) dataChannel.addEventListener('message', ({ data }) => { if (typeof data === 'string') receivedChars += data.length; });
             frames = createWebRtcFrames(dataChannel, onFrame, dispose, () => {
               if (socketState === 1) lastReceiveProgressAt = Date.now();
             }, { decode: decodeWebRtcFrame });
             dataChannel.addEventListener('open', () => {
+              trace('channel-open');
               clearTimeout(timer);
               connectionFailure = undefined;
               void Promise.race([
@@ -129,7 +168,9 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
               });
             });
             await pc.setLocalDescription(await pc.createOffer({}));
+            trace('gather-start');
             await gatherWebRtcCandidates(pc);
+            trace('gather-end');
             if (disposed) return;
             const sdp = pc.localDescription?.sdp;
             if (!sdp) throw new Error('WebRTC offer unavailable');
@@ -144,6 +185,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
               !verifyWebRtcHostSignature(hostPublicKey, proof, webRtcSignalProofInput('answer', room, attempt, sdp, offerProof))
             ) throw new Error('Could not authenticate the desktop WebRTC connection');
             answerReceived = true;
+            trace('answer');
             await peer.setRemoteDescription({ type: 'answer', sdp });
             relay.close();
           }

@@ -316,7 +316,7 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onNewChat, on
       missing.push(cwd);
     }
     if (missing.length > 0) {
-      void refreshSessionsForCwds(missing);
+      void refreshSessionsForCwds(missing, { onlyMissing: true });
     }
   }, [allFolders, connection.phase, refreshSessionsForCwds]);
 
@@ -416,11 +416,11 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onNewChat, on
       closeDrawer();
       if (connection.phase !== 'connected') return;
       if (nextScope.kind === 'all') {
-        void refreshSessionsForCwds(allFolders);
+        void refreshSessionsForCwds(allFolders, { onlyMissing: true });
       } else if (nextScope.kind === 'unassigned') {
-        void refreshSessionsForCwds(groups.conversations);
+        void refreshSessionsForCwds(groups.conversations, { onlyMissing: true });
       } else {
-        void refreshSessionsForCwds([nextScope.cwd]);
+        void refreshSessionsForCwds([nextScope.cwd], { onlyMissing: true });
       }
     },
     [onSelectScope, closeDrawer, connection.phase, refreshSessionsForCwds, allFolders, groups.conversations],

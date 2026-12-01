@@ -3,6 +3,7 @@ import { registerCloudSyncIpc } from './cloudSyncIpc';
 import { registerDebugApiIpc } from './debugApiIpc';
 import { registerRemoteAccessIpc } from './remote/remoteAccessIpc';
 import type { RemoteRpcHandlers } from './remote/remoteServer';
+import { isRemoteMessageAttachmentRequest } from '@pidesktop/shared/remoteAccess';
 /**
  * IPC wiring: renderer ⇄ main ⇄ AgentService.
  *
@@ -1796,7 +1797,7 @@ export function registerIpc(options: {
 		},
 		'agent.getSessionStats': () => agentService.getRemoteSessionStats(),
 		'agent.getMessageAttachment': (params) => {
-			if (typeof params?.sessionPath !== 'string' || !params.sessionPath || typeof params.messageId !== 'string' || !params.messageId || !Number.isInteger(params.index) || params.index < 0) {
+			if (!isRemoteMessageAttachmentRequest(params)) {
 				throw new Error('附件参数无效');
 			}
 			return agentService.getRemoteMessageAttachment(params.sessionPath, params.messageId, params.index);

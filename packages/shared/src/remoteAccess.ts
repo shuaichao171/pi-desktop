@@ -190,6 +190,14 @@ export interface RemoteWsTicketResponse {
   readonly expiresAt: string;
 }
 
+/** Per-connection opt-in; old clients continue receiving inline attachments. */
+export type RemoteAttachmentMode = 'on-demand-v1';
+export type RemoteHistoryMode = 'recent-v1';
+export interface RemoteWsTicketRequest {
+  readonly attachmentMode?: RemoteAttachmentMode;
+  readonly historyMode?: RemoteHistoryMode;
+}
+
 /* ------------------------------------------------------------------ */
 /* Desktop Configuration & Status                                     */
 /* ------------------------------------------------------------------ */
@@ -319,6 +327,14 @@ export interface RemoteRpcMethodMap {
 }
 
 export type RemoteRpcMethod = keyof RemoteRpcMethodMap;
+
+export function isRemoteMessageAttachmentRequest(value: unknown): value is RemoteRpcMethodMap['agent.getMessageAttachment']['params'] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const input = value as Record<string, unknown>;
+  return typeof input.sessionPath === 'string' && input.sessionPath.length > 0 && input.sessionPath.length <= 32_768 && !input.sessionPath.includes('\0') &&
+    typeof input.messageId === 'string' && input.messageId.length > 0 && input.messageId.length <= 512 && !input.messageId.includes('\0') &&
+    typeof input.index === 'number' && Number.isInteger(input.index) && input.index >= 0 && input.index <= 999;
+}
 
 /** Static per-RPC scope table — authoritative on the server. */
 export const REMOTE_RPC_REQUIRED_SCOPE: Record<RemoteRpcMethod, RemoteAccessScope> = {

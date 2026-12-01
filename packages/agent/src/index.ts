@@ -595,6 +595,9 @@ class SingleAgentService {
 	/** Pending restart after an Orchestrator change so `agy acp` reloads its settings.json. */
 	private acpOrchestratorRestartTimer: ReturnType<typeof setTimeout> | null = null;
 	private readonly agents: AgentRegistry;
+	/** Original attachment references for temporary live message ids, until ready
+	 * replaces them with persisted ids. Strings are shared, never copied. */
+	private readonly liveMessageAttachments = new Map<string, UiAttachment[]>();
 	private state: Omit<AgentSnapshot, 'sequence'> = {
 		status: 'uninitialized',
 		model: '',
@@ -803,8 +806,16 @@ class SingleAgentService {
 		if (this.lifecycleOperation || this.state.sessionPath !== sessionPath) throw new Error('会话已切换，请重新打开图片');
 		if (!Number.isInteger(index) || index < 0 || index > 999) throw new Error('附件索引无效');
 		const entry = this.runtime?.session.sessionManager.getBranch().find((item) => item.id === messageId);
-		if (!entry || entry.type !== 'message' || entry.message.role !== 'user') throw new Error('当前分支未找到该附件');
-		const attachment = userAttachments(entry.message)?.[index];
+		let attachment: UiAttachment | undefined;
+		if (entry) {
+			if (entry.type !== 'message' || entry.message.role !== 'user') throw new Error('当前分支未找到该附件');
+			attachment = userAttachments(entry.message)?.[index];
+		} else {
+			const live = this.state.messages.find(message => message.id === messageId && message.role === 'user');
+			const originals = live && this.liveMessageAttachments.get(messageId);
+			if (!originals) throw new Error('当前分支未找到该附件');
+			attachment = originals[index];
+		}
 		if (!attachment) throw new Error('附件不存在');
 		const size = attachment.kind === 'image' ? attachment.data.length : Buffer.byteLength(attachment.text, 'utf8');
 		if (size > 20 * 1024 * 1024) throw new Error('图片超过单次预览的 20 MiB 限制');
@@ -2803,6 +2814,7 @@ class SingleAgentService {
 		this.deliveredEmptyQueued = { steer: 0, followUp: 0 };
 		this.unsubscribe?.();
 		this.unsubscribe = null;
+		this.liveMessageAttachments.clear();
 		this.assistantId = null;
 		this.toolTitles.clear();
 		this.toolUpdateAt.clear();
@@ -2962,6 +2974,7 @@ class SingleAgentService {
 	private reduce(event: AgentUiEvent): void {
 		switch (event.type) {
 			case 'reset':
+				this.liveMessageAttachments.clear();
 				this.queuedMessages = [];
 				this.deliveredEmptyQueued = { steer: 0, followUp: 0 };
 				this.state = {
@@ -2995,6 +3008,7 @@ class SingleAgentService {
 				this.state.retryMaxAttempts = event.maxAttempts;
 				break;
 			case 'ready':
+				this.liveMessageAttachments.clear();
 				this.state = {
 					...this.state,
 					agent: event.agent,
@@ -3237,7 +3251,9 @@ class SingleAgentService {
 							this.publishQueue({ steering: session.getSteeringMessages(), followUp: session.getFollowUpMessages() });
 						}
 					}
-					const preview = limitHistoryAttachments([{ id: this.nextId('user'), order: this.timelineOrder++, role: 'user', status: 'done', text: userText(message), attachments: userAttachments(message) }])[0]!;
+					const attachments = userAttachments(message);
+					const preview = limitHistoryAttachments([{ id: this.nextId('user'), order: this.timelineOrder++, role: 'user', status: 'done', text: userText(message), attachments }])[0]!;
+					if (attachments?.length) this.liveMessageAttachments.set(preview.id, attachments);
 					this.fire({ type: 'user-message', id: preview.id, order: preview.order, runId: run?.id, text: preview.text, attachments: preview.attachments, attachmentsOmitted: preview.attachmentsOmitted, attachmentReferences: preview.attachmentReferences });
 				} else if (message.role === 'assistant') {
 					this.finishInterruptedAssistant();
