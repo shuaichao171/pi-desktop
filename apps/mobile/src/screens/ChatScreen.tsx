@@ -464,6 +464,18 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
         />
       ) : null}
 
+      {!isNew && historyRefreshFailed ? (
+        <Banner
+          tone="warning"
+          text={historyError ?? t('chat.historyRefreshFailed')}
+          actionLabel={connected && !busyAction && !loadingHistory ? t('chat.retryHistory') : undefined}
+          onPress={connected && !busyAction && !loadingHistory ? () => {
+            setHistoryError(null);
+            void loadOlderHistory().catch((error) => setHistoryError(error instanceof Error ? error.message : String(error)));
+          } : undefined}
+        />
+      ) : null}
+
       <FlatList<TimelineRow>
         key={`timeline:${sessionKey}`}
         ref={listRef}

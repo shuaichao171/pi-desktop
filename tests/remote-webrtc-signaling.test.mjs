@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { RemoteConnectionClient } from '../packages/shared/src/remoteClient.ts';
 import {
-  normalizeWebRtcIceCandidate, webRtcCandidateProofInput, webRtcNegotiationProofInput,
-  webRtcRestartProofInput, webRtcSignalProofInput,
+  normalizeWebRtcIceCandidate, webRtcCandidateProofInput, webRtcCandidateUsernameFragment,
+  webRtcNegotiationProofInput, webRtcRestartProofInput, webRtcSignalProofInput,
 } from '../packages/shared/src/remoteWebRtc.ts';
 
 const candidate = { candidate: 'candidate:1 1 udp 123 192.0.2.1 50000 typ host ufrag example', sdpMid: '0', sdpMLineIndex: 0 };
@@ -30,6 +30,10 @@ test('ICE proofs bind direction, generation, sequence, offer and candidate; nati
 test('ICE normalization rejects oversized and ambiguous native candidates', () => {
   assert.equal(normalizeWebRtcIceCandidate(null), null);
   assert.equal(normalizeWebRtcIceCandidate({ candidate: '' }), null);
+  const emptyFragment = normalizeWebRtcIceCandidate({ ...candidate, usernameFragment: '' });
+  assert.equal(emptyFragment.usernameFragment, null);
+  assert.equal(webRtcCandidateUsernameFragment(emptyFragment), 'example');
+  assert.equal(webRtcCandidateUsernameFragment({ ...emptyFragment, usernameFragment: '' }), 'example');
   for (const bad of [undefined, 1, {}, { ...candidate, candidate: 'x'.repeat(4097) },
     { ...candidate, candidate: candidate.candidate + '\r\na=bad' },
     { ...candidate, sdpMid: null, sdpMLineIndex: null },

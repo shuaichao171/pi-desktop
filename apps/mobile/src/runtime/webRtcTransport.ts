@@ -30,6 +30,8 @@ import { createWebRtcClientProof, verifyWebRtcHostSignature } from './webRtcIden
 import { decodeWebRtcFrame, WEBRTC_FRAME_ENCODING } from '@pidesktop/shared/remoteWebRtcCompression';
 
 const ICE_RECOVERY_TIMEOUT_MS = 25_000;
+const ICE_RESTART_SIGNAL_TIMEOUT_MS = 4_000;
+const ICE_RESTART_ANSWER_TIMEOUT_MS = 6_000;
 type MobileIcePeer = RTCPeerConnection & IceGatheringPeer & {
   addEventListener(type: 'connectionstatechange' | 'iceconnectionstatechange', listener: () => void): void;
   addEventListener(type: 'icecandidate', listener: (event: { candidate?: { toJSON(): unknown } | null }) => void): void;
@@ -171,11 +173,13 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
       let localEnded = false;
       let localGatheringStarted = false;
       let localGatheringComplete = false;
+      let settingLocalDescription = false;
       let remoteEnded = false;
       let localCandidates: Array<{ candidate: WebRtcIceCandidate; fragment?: string }> = [];
       let remoteCandidates: Array<WebRtcIceCandidate | null> = [];
       let restartRequestGeneration = -1;
       let restartTimer: ReturnType<typeof setTimeout> | undefined;
+      let restartSignalTimer: ReturnType<typeof setTimeout> | undefined;
       let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
       let recoveryPromise: Promise<boolean> | undefined;
       let resolveRecovery: ((success: boolean) => void) | undefined;
@@ -187,8 +191,14 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
       const relay = new WebSocket(signalingUrl);
       signaling = relay;
 
+      const clearRestartSignalTimer = () => {
+        clearTimeout(restartSignalTimer);
+        restartSignalTimer = undefined;
+      };
+
       const finishRecovery = (success: boolean) => {
         clearTimeout(restartTimer);
+        clearRestartSignalTimer();
         clearTimeout(recoveryTimer);
         restartTimer = undefined;
         recoveryTimer = undefined;
@@ -260,8 +270,17 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
           localCandidates = [];
           remoteCandidates = [];
           trace('ice-restart', generation);
-          try { relay.send(JSON.stringify({ type: 'restart', attempt, generation })); }
-          catch { dispose(new Error('WebRTC signaling connection failed')); }
+          try {
+            relay.send(JSON.stringify({ type: 'restart', attempt, generation }));
+            // A half-open signaling socket on a vanished interface (e.g. Wi-Fi -> 4G)
+            // may stay OPEN without erroring. Fail fast so the reconnect supervisor
+            // can open a fresh connection or promote to LAN instead of waiting 25s.
+            clearRestartSignalTimer();
+            restartSignalTimer = setTimeout(
+              () => dispose(new Error('WebRTC signaling restart timed out')),
+              ICE_RESTART_SIGNAL_TIMEOUT_MS,
+            );
+          } catch { dispose(new Error('WebRTC signaling connection failed')); }
         }, reason === 'state' ? 1_500 : 300);
         return result;
       };
@@ -319,7 +338,13 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
           if (fragment && remoteFragment && fragment !== remoteFragment) continue;
           // react-native-webrtc currently treats null as a no-op. Retain the
           // authenticated protocol marker and ordering for newer native versions.
-          await peer.addIceCandidate(candidate);
+          // One rejected candidate (e.g. mDNS .local or unavailable IP family)
+          // must not tear down the peer while other candidates can still connect.
+          try {
+            await peer.addIceCandidate(candidate);
+          } catch {
+            if (disposed || current !== generation) return;
+          }
         }
       };
 
@@ -344,7 +369,12 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
         // while it was pending belong to the previous local description.
         localCandidates = [];
         localFragment = webRtcIceUsernameFragment(offer.sdp ?? '');
-        await pc.setLocalDescription(offer);
+        settingLocalDescription = true;
+        try {
+          await pc.setLocalDescription(offer);
+        } finally {
+          settingLocalDescription = false;
+        }
         if (disposed || current !== generation) return;
         trace('gather-start');
         if (!trickle) {
@@ -384,6 +414,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
           const msg = JSON.parse(event.data);
           if (msg.type === 'error') throw new Error('WebRTC signaling rejected the connection');
           if (msg.type === 'joined' && !peer && typeof msg.attempt === 'string') {
+            if (!Array.isArray(msg.iceServers)) throw new Error('Invalid WebRTC ICE servers');
             trace('joined');
             attempt = msg.attempt;
             trickle = msg.iceProtocol === WEBRTC_ICE_PROTOCOL;
@@ -394,9 +425,16 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
               if (pc.connectionState === 'closed' || pc.iceConnectionState === 'closed') {
                 dispose(new Error(`WebRTC peer connection ${pc.connectionState}`));
               } else if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
-                if (!scheduleRestart('state')) dispose(new Error('WebRTC peer connection failed'));
+                if (recoveryPromise && restartStarted && answerApplied) {
+                  dispose(new Error('WebRTC ICE recovery failed'));
+                } else if (!scheduleRestart('state')) {
+                  dispose(new Error('WebRTC peer connection failed'));
+                }
               } else if (pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected') {
+                recoveryConnected = false;
                 scheduleRestart('state');
+              } else if (pc.iceConnectionState === 'checking') {
+                recoveryConnected = false;
               } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
                 if (restartStarted && !waitingRestartReady) recoveryConnected = true;
                 finishConnectedRecovery();
@@ -406,7 +444,10 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
             pc.addEventListener('iceconnectionstatechange', onConnectionChange);
             pc.addEventListener('icegatheringstatechange', () => {
               if (disposed || !trickle || waitingRestartReady || !localFragment) return;
-              if (pc.iceGatheringState === 'gathering' && webRtcIceUsernameFragment(pc.localDescription?.sdp ?? '') === localFragment) {
+              if (
+                pc.iceGatheringState === 'gathering' &&
+                (settingLocalDescription || webRtcIceUsernameFragment(pc.localDescription?.sdp ?? '') === localFragment)
+              ) {
                 localGatheringStarted = true;
               }
             });
@@ -415,7 +456,11 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
               const candidate = normalizeWebRtcIceCandidate(event.candidate?.toJSON() ?? null);
               if (candidate === undefined) return;
               if (candidate === null) {
-                if (localGatheringStarted && pc.iceGatheringState === 'complete' && webRtcIceUsernameFragment(pc.localDescription?.sdp ?? '') === localFragment) {
+                if (
+                  localGatheringStarted &&
+                  pc.iceGatheringState === 'complete' &&
+                  (settingLocalDescription || webRtcIceUsernameFragment(pc.localDescription?.sdp ?? '') === localFragment)
+                ) {
                   localGatheringComplete = true;
                   if (offerSent) sendCandidate(null);
                 }
@@ -468,6 +513,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
                 : webRtcSignalProofInput('answer', room, attempt, sdp, offerProof))
             ) throw new Error('Could not authenticate the desktop WebRTC connection');
             answerReceived = true;
+            clearRestartSignalTimer();
             trace('answer');
             await peer.setRemoteDescription({ type: 'answer', sdp });
             if (disposed) return;
@@ -494,6 +540,12 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
           } else if (trickle && msg.attempt === attempt && msg.type === 'restart-ready' && waitingRestartReady && peer) {
             if (Number.isSafeInteger(msg.generation) && msg.generation < generation) return;
             if (msg.generation !== generation) throw new Error('Invalid WebRTC restart generation');
+            if (!Array.isArray(msg.iceServers)) throw new Error('Invalid WebRTC ICE servers');
+            clearRestartSignalTimer();
+            restartSignalTimer = setTimeout(
+              () => dispose(new Error('WebRTC restart answer timed out')),
+              ICE_RESTART_ANSWER_TIMEOUT_MS,
+            );
             peer.setConfiguration({ iceServers: msg.iceServers as RtcIceServer[] });
             waitingRestartReady = false;
             await createOffer(true);

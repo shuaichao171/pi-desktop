@@ -82,10 +82,11 @@ test('runtime identity and project aggregation keep unread independent of execut
   ]), { running: 1, waiting: 0, subagents: 2, failed: 0, unread: 0 }, 'sub-agent children count even while the conversation itself is idle');
 });
 
-test('leading indicator prioritizes failed over active sub-agents over unread over running and waiting', () => {
+test('leading indicator prioritizes failed over waiting over active sub-agents over unread and running', () => {
   const copy = { running: 'Running', 'waiting-input': 'Waiting for input', 'waiting-approval': 'Waiting for approval', failed: 'Failed', unread: 'Unread', subagents: 'Sub-agents running' };
   assert.equal(resolveSessionIndicator(session('idle'), copy), null);
   assert.deepEqual(resolveSessionIndicator(session('fail', { unread: true, runtime: { phase: 'failed', subagentRunning: true, message: 'boom' } }), copy), { kind: 'failed', label: 'Failed · boom' });
+  assert.deepEqual(resolveSessionIndicator(session('wait-sub', { unread: true, runtime: { phase: 'waiting-approval', subagentRunning: true, message: 'Allow shell' } }), copy), { kind: 'waiting', label: 'Waiting for approval · Allow shell' }, 'approval/input prompts stay visible even while sub-agents or unread badges are present');
   assert.deepEqual(resolveSessionIndicator(session('sub-unread', { unread: true, runtime: { phase: 'idle', subagentRunning: true } }), copy), { kind: 'subagents', label: 'Sub-agents running' }, 'active sub-agents outrank unread so in-flight background work is never mistaken for done');
   assert.deepEqual(resolveSessionIndicator(session('sub-run', { runtime: { phase: 'running', subagentRunning: true } }), copy), { kind: 'subagents', label: 'Sub-agents running' });
   assert.deepEqual(resolveSessionIndicator(session('done', { unread: true, runtime: { phase: 'idle', subagentRunning: false } }), copy), { kind: 'unread', label: 'Unread' });

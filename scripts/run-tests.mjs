@@ -15,10 +15,13 @@ const flags = argv.filter((argument) => argument.startsWith('--'));
 const explicitFiles = argv.filter((argument) => !argument.startsWith('--'));
 const files = explicitFiles.length > 0
   ? explicitFiles
-  : readdirSync(join('.', 'tests'))
-    .filter((name) => name.endsWith('.test.mjs'))
-    .map((name) => join('tests', name))
-    .sort();
+  : [
+    ...readdirSync(join('.', 'tests'))
+      .filter((name) => name.endsWith('.test.mjs'))
+      .map((name) => join('tests', name))
+      .sort(),
+    join('deploy', 'webrtc', 'server.test.mjs'),
+  ];
 const defaultFlags = flags.some((flag) => flag.startsWith('--test-concurrency'))
   ? []
   : ['--test-concurrency=4'];

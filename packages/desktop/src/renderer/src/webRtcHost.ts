@@ -37,7 +37,7 @@ const ALLOWED_HTTP_ROUTES = new Set([
 const MAX_HTTP_BODY_CHARS = 1024 * 1024;
 const MAX_PEERS = 12;
 
-export function bridgeChannel(channel: RTCDataChannel, port: number, onClose: () => void): void {
+export function bridgeChannel(channel: RTCDataChannel, port: number, onClose: () => void, onActivity?: () => void): void {
   let socket: WebSocket | undefined;
   let inFlight = 0;
   const codec = createWebRtcDownlinkCodec();
@@ -104,7 +104,7 @@ export function bridgeChannel(channel: RTCDataChannel, port: number, onClose: ()
     abort.abort();
     socket?.close();
     onClose();
-  }, undefined, codec);
+  }, onActivity, codec);
 }
 
 async function start(config: WebRtcHostConfig): Promise<void> {
@@ -177,19 +177,38 @@ async function start(config: WebRtcHostConfig): Promise<void> {
     });
   };
 
-  const requestRestart = (attempt: string, session: PeerSession) => {
+  const clearRecoveryTimer = (session: PeerSession) => {
+    clearTimeout(session.recovering);
+    session.recovering = undefined;
+  };
+  const armRecoveryTimer = (session: PeerSession, durationMs: number) => {
+    clearRecoveryTimer(session);
+    session.recovering = setTimeout(session.close, durationMs);
+  };
+
+  const requestRestart = (attempt: string, session: PeerSession, fromOnline = false) => {
     if (session.closed || !session.opened) return;
-    if (!session.trickle || session.signal.readyState !== WebSocket.OPEN) { session.close(); return; }
-    if (!session.answerSent || session.restartRequested) return;
+    if (!session.trickle || session.signal.readyState !== WebSocket.OPEN) {
+      if (!fromOnline) session.close();
+      return;
+    }
+    if (!session.answerSent) return;
+    if (session.restartRequested) {
+      if (!fromOnline && !session.recovering) armRecoveryTimer(session, 30_000);
+      return;
+    }
     session.restartRequested = true;
     const generation = session.generation;
-    session.recovering = setTimeout(session.close, 30_000);
+    // Advisory browser online events may fire while the existing path is healthy
+    // (or while the phone's signaling closed independently). Only arm a close
+    // deadline when ICE itself reported disconnection/failure.
+    if (!fromOnline) armRecoveryTimer(session, 30_000);
     void sign('Ed25519', signingKey, webRtcRestartProofInput(config.room, attempt, generation, session.offerProof))
       .then((proof) => {
         if (!session.closed && session.generation === generation && session.signal.readyState === WebSocket.OPEN) {
           session.signal.send(JSON.stringify({ type: 'restart-request', attempt, generation, proof }));
         }
-      }).catch(session.close);
+      }).catch(() => { if (!fromOnline) session.close(); });
   };
 
   const newSession = (attempt: string, signal: WebSocket, iceServers: RTCIceServer[], trickle: boolean): PeerSession => {
@@ -203,8 +222,9 @@ async function start(config: WebRtcHostConfig): Promise<void> {
         if (session.closed) return;
         session.closed = true;
         clearTimeout(session.unopened);
-        clearTimeout(session.recovering);
+        clearRecoveryTimer(session);
         clearTimeout(session.disconnected);
+        session.disconnected = undefined;
         session.candidates.length = 0;
         if (peers.get(attempt) === session) peers.delete(attempt);
         peer.close();
@@ -218,9 +238,12 @@ async function start(config: WebRtcHostConfig): Promise<void> {
       if (peer.iceConnectionState === 'connected' || peer.iceConnectionState === 'completed') {
         clearTimeout(session.disconnected);
         session.disconnected = undefined;
-        if (session.answerSent && !session.restartRequested) clearTimeout(session.recovering);
+        if (session.answerSent && !session.restartRequested) clearRecoveryTimer(session);
       } else if (peer.iceConnectionState === 'disconnected' && session.opened && !session.disconnected) {
-        session.disconnected = setTimeout(() => requestRestart(attempt, session), 2_000);
+        session.disconnected = setTimeout(() => {
+          session.disconnected = undefined;
+          requestRestart(attempt, session);
+        }, 2_000);
       }
       if (peer.connectionState === 'failed' || peer.iceConnectionState === 'failed') {
         if (session.opened) requestRestart(attempt, session);
@@ -263,7 +286,16 @@ async function start(config: WebRtcHostConfig): Promise<void> {
       const opened = () => { session.opened = true; clearTimeout(session.unopened); };
       if (channel.readyState === 'open') opened();
       else channel.addEventListener('open', opened, { once: true });
-      bridgeChannel(channel, config.localPort, session.close);
+      bridgeChannel(channel, config.localPort, session.close, () => {
+        if (
+          !session.closed &&
+          session.answerSent &&
+          !session.restartRequested &&
+          (peer.iceConnectionState === 'connected' || peer.iceConnectionState === 'completed')
+        ) {
+          clearRecoveryTimer(session);
+        }
+      });
     };
     return session;
   };
@@ -281,12 +313,19 @@ async function start(config: WebRtcHostConfig): Promise<void> {
           session.receiveEnded || candidate === undefined) { session.close(); return; }
       const expected = await sign('HMAC', offerKey,
         webRtcCandidateProofInput('mobile', config.room, attempt, session.generation, msg.sequence, candidate, session.offerProof));
+      if (session.closed) return;
       if (!sameWebRtcProof(proof, expected)) { session.close(); return; }
       const fragment = candidate && webRtcCandidateUsernameFragment(candidate);
       if (fragment && fragment !== webRtcIceUsernameFragment(session.peer.remoteDescription?.sdp ?? '')) { session.close(); return; }
       session.receiveSequence++;
       session.receiveEnded = candidate === null;
-      await session.peer.addIceCandidate(candidate ?? undefined);
+      // Ignore a single rejected candidate (e.g. unsupported mDNS or IP family)
+      // so remaining authenticated candidates can still establish a path.
+      try {
+        await session.peer.addIceCandidate(candidate ?? undefined);
+      } catch {
+        return;
+      }
       return;
     }
     const { sdp, iceServers } = msg;
@@ -320,10 +359,10 @@ async function start(config: WebRtcHostConfig): Promise<void> {
       current.localFragment = undefined;
       current.restartRequested = false;
       current.candidates.length = 0;
-      clearTimeout(current.recovering);
+      clearRecoveryTimer(current);
       clearTimeout(current.disconnected);
       current.disconnected = undefined;
-      if (generation > 0) current.recovering = setTimeout(current.close, 35_000);
+      if (generation > 0) armRecoveryTimer(current, 35_000);
       current.peer.setConfiguration({ iceServers });
       await current.peer.setRemoteDescription({ type: 'offer', sdp });
       const description = await current.peer.createAnswer();
@@ -342,14 +381,13 @@ async function start(config: WebRtcHostConfig): Promise<void> {
       signal.send(JSON.stringify({ type: 'answer', attempt, sdp: answer, proof: signed, ...(trickle ? { generation } : {}) }));
       current.answerSent = true;
       if (trickle) sendCandidates(attempt, current);
-      if (current.peer.iceConnectionState === 'connected' || current.peer.iceConnectionState === 'completed') clearTimeout(current.recovering);
     } catch { current.close(); }
   }
 
   // Browser online events cover desktop interface changes; ICE state changes
   // also request recovery when an interface disappears without an online event.
   globalThis.addEventListener('online', () => {
-    for (const [attempt, session] of peers) requestRestart(attempt, session);
+    for (const [attempt, session] of peers) requestRestart(attempt, session, true);
   });
 
   function connect(): void {

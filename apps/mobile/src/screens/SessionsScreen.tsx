@@ -70,28 +70,13 @@ function phaseColor(theme: MobileTheme, phase: SessionPhase): string {
   return theme.textMuted;
 }
 
-const SubagentSpinner = memo(function SubagentSpinner({ color }: { readonly color: string }) {
-  const spin = useRef(new Animated.Value(0)).current;
-
-  useEffect(() => {
-    spin.setValue(0);
-    const loop = Animated.loop(
-      Animated.timing(spin, {
-        toValue: 1,
-        duration: 1600,
-        easing: Easing.linear,
-        useNativeDriver: true,
-      }),
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [spin]);
-
-  const rotate = useMemo(
-    () => spin.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] }),
-    [spin],
-  );
-
+const SubagentSpinner = memo(function SubagentSpinner({
+  color,
+  rotate,
+}: {
+  readonly color: string;
+  readonly rotate: Animated.AnimatedInterpolation<string>;
+}) {
   return (
     <Animated.View
       style={[
@@ -112,12 +97,14 @@ const SessionRow = memo(function SessionRow({
   projectLabel,
   active,
   disabled,
+  spinRotate,
   onPress,
 }: {
   readonly entry: RemoteScopedSessionEntry;
   readonly projectLabel: string | null;
   readonly active: boolean;
   readonly disabled: boolean;
+  readonly spinRotate: Animated.AnimatedInterpolation<string>;
   readonly onPress: (entry: RemoteScopedSessionEntry) => void;
 }) {
   const theme = useTheme();
@@ -151,7 +138,7 @@ const SessionRow = memo(function SessionRow({
         </View>
       ) : subagentRunning ? (
         <View style={styles.phase}>
-          <SubagentSpinner color={theme.subagent} />
+          <SubagentSpinner color={theme.subagent} rotate={spinRotate} />
           <Text style={[styles.rowMeta, { color: theme.subagent }]}>{t('phase.subagents')}</Text>
         </View>
       ) : phase === 'running' ? (
@@ -375,6 +362,44 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onNewChat, on
       }),
     [activeFolders, sessionsByKey, sessionRuntimes, query],
   );
+
+  const spinProgress = useRef(new Animated.Value(0)).current;
+  const spinRotate = useMemo(
+    () => spinProgress.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] }),
+    [spinProgress],
+  );
+  const hasSubagentRow = useMemo(
+    () =>
+      !disconnectedFallback &&
+      sessions.some((entry) => {
+        const rowPhase = entry.runtime?.phase ?? 'idle';
+        return (
+          Boolean(entry.runtime?.subagentRunning) &&
+          rowPhase !== 'failed' &&
+          rowPhase !== 'waiting-approval' &&
+          rowPhase !== 'waiting-input'
+        );
+      }),
+    [disconnectedFallback, sessions],
+  );
+
+  useEffect(() => {
+    if (!hasSubagentRow) {
+      spinProgress.setValue(0);
+      return;
+    }
+    spinProgress.setValue(0);
+    const loop = Animated.loop(
+      Animated.timing(spinProgress, {
+        toValue: 1,
+        duration: 1600,
+        easing: Easing.linear,
+        useNativeDriver: true,
+      }),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [hasSubagentRow, spinProgress]);
 
   const unassignedSessionsCount = useMemo(() => {
     if (groups.conversations.length === 0) return 0;
@@ -626,6 +651,7 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onNewChat, on
             }
             active={currentPath === entry.session.path}
             disabled={opening || !connected}
+            spinRotate={spinRotate}
             onPress={pressSession}
           />
         )}

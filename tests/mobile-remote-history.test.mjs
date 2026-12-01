@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import { test } from 'node:test';
 import { applyRemoteAgentEvent } from '../packages/shared/src/remoteClient.ts';
-import { normalizeRemoteHistory, mergeRemoteHistoryPage, RemoteHistoryPager, RemoteHistoryChangedError } from '../apps/mobile/src/runtime/remoteHistory.ts';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('@pidesktop/shared/')) {
+      return nextResolve(new URL(`../packages/shared/src/${specifier.split('/').at(-1)}.ts`, import.meta.url).href, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+const { normalizeRemoteHistory, mergeRemoteHistoryPage, RemoteHistoryPager, RemoteHistoryChangedError } = await import('../apps/mobile/src/runtime/remoteHistory.ts');
 
 function timeline(offset, count) {
   const messages = [], activities = [];
@@ -367,4 +377,39 @@ test('resync rejects a page from a shorter timeline even if it still covers the 
     next => { current = next; }), RemoteHistoryChangedError);
   assert.deepEqual(entries(current), original);
   assert.equal(current.historyOffset, 60);
+});
+
+test('resync without a session id publishes immediately instead of leaving refresh stuck', async () => {
+  let current = { ...snapshot(60), sessionId: null };
+  const pager = new RemoteHistoryPager(() => {});
+  const next = { ...snapshot(80, 100), sessionId: null };
+  const refreshed = await pager.applyEvent(() => current, ready(next),
+    async () => assert.fail('Missing sessionId must not fetch pages'),
+    (value) => { current = value; });
+  assert.equal(refreshed, false);
+  assert.equal(current.historyOffset, 80);
+  assert.deepEqual(entries(current), entries(next));
+});
+
+test('streaming deltas and thinking updates coalesce during resync and replay losslessly', async () => {
+  let current = snapshot(60);
+  const pager = new RemoteHistoryPager(() => {});
+  const response = deferred();
+  const publish = (next) => { current = next; };
+  const fetch = async ({ offset, limit }) => { await response.promise; return page(offset, limit); };
+  const refresh = pager.applyEvent(() => current, ready(snapshot()), fetch, publish);
+  await Promise.resolve();
+  await pager.applyEvent(() => current, { sequence: 3, event: { type: 'assistant-start', id: 'stream', order: 100 } }, fetch, publish);
+  await pager.applyEvent(() => current, { sequence: 4, event: { type: 'assistant-thinking', id: 'stream', thinking: 'Step 1', thinkingStatus: 'streaming' } }, fetch, publish);
+  await pager.applyEvent(() => current, { sequence: 5, event: { type: 'assistant-thinking', id: 'stream', thinking: 'Step 1 -> 2', thinkingStatus: 'done' } }, fetch, publish);
+  await pager.applyEvent(() => current, { sequence: 6, event: { type: 'assistant-delta', id: 'stream', delta: 'Hello ' } }, fetch, publish);
+  await pager.applyEvent(() => current, { sequence: 7, event: { type: 'assistant-delta', id: 'stream', delta: 'world' } }, fetch, publish);
+  await pager.applyEvent(() => current, { sequence: 8, event: { type: 'assistant-delta', id: 'stream', delta: '!' } }, fetch, publish);
+  response.resolve();
+  assert.equal(await refresh, true);
+  assert.equal(current.sequence, 8);
+  const reply = current.messages.find((item) => item.id === 'stream');
+  assert.equal(reply?.text, 'Hello world!');
+  assert.equal(reply?.thinking, 'Step 1 -> 2');
+  assert.equal(reply?.thinkingStatus, 'done');
 });

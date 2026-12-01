@@ -1,8 +1,43 @@
 import type { AgentSnapshot, UiHistoryPage } from '@pidesktop/shared';
-import { applyRemoteAgentEvent } from '../../../../packages/shared/src/remoteClient.ts';
+import { applyRemoteAgentEvent } from '@pidesktop/shared/remoteClient';
 
 type RemoteEvent = Parameters<typeof applyRemoteAgentEvent>[1];
 type FetchHistory = (params: { offset: number; limit: number }, signal: AbortSignal) => Promise<UiHistoryPage>;
+
+/** Coalesce streaming/idempotent events so a slow or failed resync never buffers unbounded chunks. */
+function appendRefreshEvent(events: RemoteEvent[], envelope: RemoteEvent): void {
+  const previous = events[events.length - 1];
+  const nextEvent = envelope.event;
+  if (previous) {
+    const prevEvent = previous.event;
+    if (prevEvent.type === 'assistant-delta' && nextEvent.type === 'assistant-delta' && prevEvent.id === nextEvent.id) {
+      events[events.length - 1] = {
+        sequence: envelope.sequence,
+        event: { ...nextEvent, delta: prevEvent.delta + nextEvent.delta },
+      };
+      return;
+    }
+    if (prevEvent.type === 'assistant-thinking' && nextEvent.type === 'assistant-thinking' && prevEvent.id === nextEvent.id) {
+      events[events.length - 1] = envelope;
+      return;
+    }
+    if (
+      prevEvent.type === nextEvent.type &&
+      (nextEvent.type === 'context-usage' ||
+        nextEvent.type === 'queue' ||
+        nextEvent.type === 'file-changes' ||
+        (nextEvent.type === 'subagent-fleet' && prevEvent.type === 'subagent-fleet' && prevEvent.sessionPath === nextEvent.sessionPath) ||
+        (nextEvent.type === 'background-tasks' &&
+          prevEvent.type === 'background-tasks' &&
+          prevEvent.sessionPath === nextEvent.sessionPath &&
+          prevEvent.sessionId === nextEvent.sessionId))
+    ) {
+      events[events.length - 1] = envelope;
+      return;
+    }
+  }
+  events.push(envelope);
+}
 
 /** Pin the legacy count-based cursor before live messages can change the count. */
 export function normalizeRemoteHistory(snapshot: AgentSnapshot): AgentSnapshot {
@@ -71,7 +106,7 @@ export class RemoteHistoryPager {
     if (!next || next === previous) return Promise.resolve(false);
     const event = envelope.event;
     if (event.type !== 'ready' && event.type !== 'reset') {
-      this.refresh?.events.push(envelope);
+      if (this.refresh) appendRefreshEvent(this.refresh.events, envelope);
       publish(next);
       return Promise.resolve(false);
     }
@@ -81,7 +116,7 @@ export class RemoteHistoryPager {
     this.invalidate();
     const normalized = normalizeRemoteHistory(next);
     const offset = previous ? normalizeRemoteHistory(previous).historyOffset! : 0;
-    if (event.type === 'ready' && event.resync && previous && sameSession(previous, next)
+    if (event.type === 'ready' && event.resync && previous && normalized.sessionId && sameSession(previous, next)
       && offset < normalized.historyOffset!) {
       this.refresh = { snapshot: normalized, offset, events: [] };
       // Keep the mounted rows (and the native reading anchor) until the entire

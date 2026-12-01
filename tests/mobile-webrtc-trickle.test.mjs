@@ -68,11 +68,16 @@ async function harness(t, { trickle = true, autoCandidate = false } = {}) {
       return { type: 'offer', sdp: sdp(`phone${index}`) };
     }
     async setLocalDescription(description) {
+      if (this.beforeSetLocal) await this.beforeSetLocal(description);
       this.localDescription = description;
       if (autoCandidate) this.emitCandidate(candidate(`phone${this.offers.length - 1}`));
     }
     async setRemoteDescription(description) { this.remoteDescription = description; }
-    async addIceCandidate(value) { assert.ok(this.remoteDescription); this.added.push(value); }
+    async addIceCandidate(value) {
+      assert.ok(this.remoteDescription);
+      if (this.rejectCandidate?.(value)) throw new Error('Unsupported candidate');
+      this.added.push(value);
+    }
     setConfiguration(config) { this.configurations.push(config); }
     createDataChannel() { this.channelCount++; return this.channel; }
     async getStats() { return new Map(); }
@@ -286,15 +291,114 @@ test('signaling loss preserves healthy data but a later network change falls bac
 test('recovery has a fixed deadline and does not extend it for repeated network notifications', async (t) => {
   const h = await harness(t);
   const socket = await h.connected();
+  h.pc.channel.respondHttp = false;
   const result = recoverMobileWebRtcConnections();
   const deadline = socket.recoveryUntil;
-  t.mock.timers.tick(10_000);
+  t.mock.timers.tick(300);
+  await h.restartReady(1);
+  h.pc.ice('checking');
+  await h.answer(1);
+  t.mock.timers.tick(9_700);
   const duplicate = recoverMobileWebRtcConnections();
   assert.equal(socket.recoveryUntil, deadline);
   t.mock.timers.tick(15_000);
   await Promise.all([result, duplicate]);
   assert.equal(socket.readyState, 3);
   assert.equal(isMobileWebRtcRecovering(), false);
+});
+
+test('a half-open signaling socket fails fast during restart instead of stalling for 25 seconds', async (t) => {
+  const h = await harness(t);
+  const socket = await h.connected();
+  const result = recoverMobileWebRtcConnections();
+  t.mock.timers.tick(300);
+  assert.equal(h.signal.sent.filter((item) => item.type === 'restart').length, 1);
+  assert.equal(socket.readyState, 1);
+  t.mock.timers.tick(4_000);
+  await result;
+  assert.equal(socket.readyState, 3);
+  assert.equal(isMobileWebRtcRecovering(), false);
+});
+
+test('a missing restart answer fails fast instead of waiting out the full ICE recovery deadline', async (t) => {
+  const h = await harness(t);
+  const socket = await h.connected();
+  const result = recoverMobileWebRtcConnections();
+  t.mock.timers.tick(300);
+  await h.restartReady(1);
+  assert.equal(socket.readyState, 1);
+  t.mock.timers.tick(6_000);
+  await result;
+  assert.equal(socket.readyState, 3);
+  assert.equal(isMobileWebRtcRecovering(), false);
+});
+
+test('terminal ICE failure after applying the restart answer disposes immediately', async (t) => {
+  const h = await harness(t);
+  const socket = await h.connected();
+  h.pc.channel.respondHttp = false;
+  const result = recoverMobileWebRtcConnections();
+  t.mock.timers.tick(300);
+  await h.restartReady(1);
+  h.pc.ice('checking');
+  await h.answer(1);
+  assert.equal(socket.readyState, 1);
+  h.pc.ice('failed');
+  await result;
+  assert.equal(socket.readyState, 3);
+  assert.equal(isMobileWebRtcRecovering(), false);
+});
+
+test('gathering state arriving before setLocalDescription resolves still emits zero-candidate completion', async (t) => {
+  const h = await harness(t);
+  await h.connected();
+  let releaseSetLocal;
+  h.pc.beforeSetLocal = () => new Promise((resolve) => { releaseSetLocal = resolve; });
+  const result = recoverMobileWebRtcConnections();
+  t.mock.timers.tick(300);
+  const readyPending = h.restartReady(1);
+  await flush();
+  // Simulate react-native-webrtc emitting gathering before setLocalDescription updates localDescription.
+  h.pc.iceGatheringState = 'gathering';
+  h.pc.emit('icegatheringstatechange');
+  releaseSetLocal();
+  await readyPending;
+  await flush();
+  h.pc.completeGathering();
+  const gen1 = h.signal.sent.filter((item) => item.type === 'candidate' && item.generation === 1);
+  assert.equal(gen1.length, 1);
+  assert.equal(gen1[0].sequence, 0);
+  assert.equal(gen1[0].candidate, null);
+  await h.answer(1);
+  h.pc.ice('connected');
+  await result;
+});
+
+test('one rejected remote ICE candidate does not tear down the peer connection', async (t) => {
+  const h = await harness(t);
+  const bad = normalizeWebRtcIceCandidate({
+    candidate: 'candidate:1 1 udp 2122260223 bad.local 5000 typ host ufrag desktop0',
+    sdpMid: '0', sdpMLineIndex: 0,
+  });
+  const good = candidate('desktop0');
+  h.pc.rejectCandidate = (item) => Boolean(item?.candidate?.includes('bad.local'));
+  await h.answer();
+  h.signal.receive(h.remoteCandidate(0, 0, bad));
+  h.signal.receive(h.remoteCandidate(0, 1, good));
+  await flush();
+  assert.equal(h.pc.connectionState, 'new');
+  assert.deepEqual(h.pc.added, [good]);
+});
+
+test('malformed non-array iceServers in restart-ready closes the connection cleanly', async (t) => {
+  const h = await harness(t);
+  const socket = await h.connected();
+  const result = recoverMobileWebRtcConnections();
+  t.mock.timers.tick(300);
+  h.signal.receive({ type: 'restart-ready', attempt: h.attempt, generation: 1, iceServers: null });
+  await flush();
+  await result;
+  assert.equal(socket.readyState, 3);
 });
 
 test('authenticated desktop restart requests are handled once per generation', async (t) => {

@@ -50,12 +50,13 @@ export function normalizeWebRtcIceCandidate(value: unknown): WebRtcIceCandidate 
   if (!item.candidate.startsWith('candidate:')) return undefined;
   const mid = item.sdpMid ?? null;
   const index = item.sdpMLineIndex ?? null;
-  const fragment = item.usernameFragment ?? null;
+  const rawFragment = item.usernameFragment ?? null;
   if (mid !== null && (typeof mid !== 'string' || mid.length > 256)) return undefined;
   if (index !== null && (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0 || index > 65_535)) return undefined;
   if (mid === null && index === null) return undefined;
-  if (fragment !== null && (typeof fragment !== 'string' || fragment.length > 256)) return undefined;
-  return { candidate: item.candidate, sdpMid: mid as string | null, sdpMLineIndex: index as number | null, usernameFragment: fragment as string | null };
+  if (rawFragment !== null && (typeof rawFragment !== 'string' || rawFragment.length > 256)) return undefined;
+  const fragment = rawFragment === '' ? null : rawFragment;
+  return { candidate: item.candidate, sdpMid: mid as string | null, sdpMLineIndex: index as number | null, usernameFragment: fragment };
 }
 
 export function webRtcIceUsernameFragment(sdp: string): string | undefined {
@@ -63,7 +64,7 @@ export function webRtcIceUsernameFragment(sdp: string): string | undefined {
 }
 
 export function webRtcCandidateUsernameFragment(candidate: WebRtcIceCandidate): string | undefined {
-  return candidate.usernameFragment ?? /(?:^|\s)ufrag\s+(\S+)/.exec(candidate.candidate)?.[1];
+  return candidate.usernameFragment || /(?:^|\s)ufrag\s+(\S+)/.exec(candidate.candidate)?.[1];
 }
 
 export function webRtcNegotiationProofInput(

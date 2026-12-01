@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { test } from 'node:test';
 import { recentRemoteHistory } from '../packages/shared/src/remoteHistory.ts';
-import { RemoteHistoryPager } from '../apps/mobile/src/runtime/remoteHistory.ts';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('@pidesktop/shared/')) {
+      return nextResolve(new URL(`../packages/shared/src/${specifier.split('/').at(-1)}.ts`, import.meta.url).href, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+const { RemoteHistoryPager } = await import('../apps/mobile/src/runtime/remoteHistory.ts');
 
 test('reconnecting during a tool-only ACP turn keeps mobile pages aligned with the live snapshot', async () => {
   const root = mkdtempSync(join(tmpdir(), 'remote-live-history-'));

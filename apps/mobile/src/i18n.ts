@@ -75,6 +75,7 @@ const MESSAGES = {
   'chat.loadOlderHistory': { zh: '加载更早消息', en: 'Load earlier messages' },
   'chat.loadingHistory': { zh: '正在加载历史…', en: 'Loading history…' },
   'chat.retryHistory': { zh: '重新加载历史', en: 'Retry loading history' },
+  'chat.historyRefreshFailed': { zh: '历史记录刷新失败，当前保留旧内容。', en: 'History refresh failed; keeping earlier rows.' },
   'chat.historyChanged': { zh: '历史记录已变化，请重试。', en: 'The conversation history changed. Please try again.' },
   'chat.notConnected': { zh: '还没连上电脑', en: 'Not connected to a computer' },
   'chat.newSessionUnavailable': { zh: '电脑未返回新对话标识，请检查桌面端后重试。', en: 'The desktop did not return a new chat ID. Check the desktop and try again.' },

@@ -21,9 +21,10 @@ export interface SessionIndicatorCopy {
 
 /**
  * Leading-indicator priority for sidebar and loaded-session rows:
- * failed > subagents > unread > running > waiting.
- * Active background sub-agents outrank unread so a parent turn finishing while
- * child agents still work never masquerades as fully complete.
+ * failed > waiting > subagents > unread > running.
+ * Actionable failures and approval/input prompts surface first, while active
+ * background sub-agents outrank unread so a parent turn finishing while child
+ * agents still work never masquerades as fully complete.
  */
 export function resolveSessionIndicator(
 	session: Pick<UiSessionSummary, 'unread' | 'runtime'>,
@@ -33,6 +34,9 @@ export function resolveSessionIndicator(
 	if (phase === 'failed') {
 		return { kind: 'failed', label: session.runtime?.message ? `${copy.failed} · ${session.runtime.message}` : copy.failed };
 	}
+	if (phase === 'waiting-input' || phase === 'waiting-approval') {
+		return { kind: 'waiting', label: session.runtime?.message ? `${copy[phase]} · ${session.runtime.message}` : copy[phase] };
+	}
 	if (session.runtime?.subagentRunning) {
 		return { kind: 'subagents', label: copy.subagents };
 	}
@@ -41,9 +45,6 @@ export function resolveSessionIndicator(
 	}
 	if (phase === 'running') {
 		return { kind: 'running', label: copy.running };
-	}
-	if (phase === 'waiting-input' || phase === 'waiting-approval') {
-		return { kind: 'waiting', label: session.runtime?.message ? `${copy[phase]} · ${session.runtime.message}` : copy[phase] };
 	}
 	return null;
 }
