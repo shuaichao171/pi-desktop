@@ -11,7 +11,7 @@ import type { WorkbenchFeaturesBridge } from '@pidesktop/shared/workbenchFeature
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
 import { managementCopy } from '../managementCopy';
-import { sessionRuntimeKey, summarizeSessionStates } from '../managementState';
+import { resolveSessionIndicator, sessionRuntimeKey, summarizeSessionStates } from '../managementState';
 import { operationFeedback, runWithFeedback } from '../operationFeedback';
 import type { ContextMenuPoint } from '../contextMenuPosition';
 import { changedSidebarOrders, moveSidebarProject, moveSidebarSession } from '../sidebarDrag';
@@ -1065,18 +1065,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		const menuOpen = popup?.kind === 'session' && popup.session.path === session.path;
 		const dragItem = drag?.item;
 		const isDragSource = dragItem?.kind === 'session' && dragItem.path === session.path;
-		// zcode leading-indicator priority: error > unread > sub-agents > loading; waiting follows last.
-		const phase = session.runtime?.phase ?? 'idle';
-		const indicator = phase === 'failed'
-			? { kind: 'failed' as const, label: session.runtime?.message ? `${copy.failed} · ${session.runtime.message}` : copy.failed }
-			: session.unread ? { kind: 'unread' as const, label: copy.unread }
-			// Sub-agent children at work (async fleet or an in-flight subagent call): the
-			// blue ring outranks the plain spinner — it says what is actually running.
-			: session.runtime?.subagentRunning ? { kind: 'subagents' as const, label: copy.subagents }
-			: phase === 'running' ? { kind: 'running' as const, label: copy.running }
-			: phase === 'waiting-input' || phase === 'waiting-approval'
-				? { kind: 'waiting' as const, label: session.runtime?.message ? `${copy[phase]} · ${session.runtime.message}` : copy[phase] }
-			: null;
+		const indicator = resolveSessionIndicator(session, copy);
 		// Row-level tint hooks: only the two states that demand a response tint the row.
 		const rowTint = indicator?.kind === 'failed' ? ' is-failed-row' : indicator?.kind === 'waiting' ? ' is-waiting-row' : '';
 		const togglePin = (event: ReactMouseEvent<HTMLButtonElement>) => sessionAction(session, event.currentTarget, () => updateSessionMeta(session.path, { pinned: !session.pinned }));
@@ -1126,7 +1115,8 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 					}}>
 					{!archived && <span className="pd-session-leading" role="img" aria-label={indicator?.label}>
 						{indicator?.kind === 'running' && <Icon name="loader" className="pd-session-spinner" width="14" height="14" />}
-						{indicator && indicator.kind !== 'running' && <span className={`pd-session-indicator is-${indicator.kind}`} />}
+						{indicator?.kind === 'subagents' && <Icon name="subagents" className="pd-session-spinner is-subagents" width="14" height="14" />}
+						{indicator && indicator.kind !== 'running' && indicator.kind !== 'subagents' && <span className={`pd-session-indicator is-${indicator.kind}`} />}
 					</span>}
 					<span className="pd-session-copy"><SidebarSessionTitle title={title} /></span>
 					{/* pi-subagents child sessions derive names as "<agent>: <task excerpt>". */}
@@ -1362,16 +1352,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const loadedProjectName = (workspace: string) => (!workspace || isConversationWorkspace(workspace, conversationWorkspaces)) ? null : projectDisplayName(workspace);
 	const loadedIndicator = (path: string | null) => {
 		const session = path ? sessionByPath.get(path) : undefined;
-		if (!session) return null;
-		const phase = session.runtime?.phase ?? 'idle';
-		return phase === 'failed'
-			? { kind: 'failed' as const, label: session.runtime?.message ? `${copy.failed} · ${session.runtime.message}` : copy.failed }
-			: session.unread ? { kind: 'unread' as const, label: copy.unread }
-			: session.runtime?.subagentRunning ? { kind: 'subagents' as const, label: copy.subagents }
-			: phase === 'running' ? { kind: 'running' as const, label: copy.running }
-			: phase === 'waiting-input' || phase === 'waiting-approval'
-				? { kind: 'waiting' as const, label: session.runtime?.message ? `${copy[phase]} · ${session.runtime.message}` : copy[phase] }
-			: null;
+		return session ? resolveSessionIndicator(session, copy) : null;
 	};
 	const dragItem = drag?.item;
 	const ghostSession = dragItem?.kind === 'session' ? sessionByPath.get(dragItem.path) : null;

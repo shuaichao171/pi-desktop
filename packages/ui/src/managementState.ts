@@ -8,6 +8,46 @@ export interface WorkspaceSessionRequest {
 
 export const sessionRuntimeKey = (cwd: string, path: string) => JSON.stringify([cwd, path]);
 
+export type SessionIndicatorKind = 'failed' | 'subagents' | 'unread' | 'running' | 'waiting';
+export interface SessionIndicator { kind: SessionIndicatorKind; label: string }
+export interface SessionIndicatorCopy {
+	running: string;
+	'waiting-input': string;
+	'waiting-approval': string;
+	failed: string;
+	unread: string;
+	subagents: string;
+}
+
+/**
+ * Leading-indicator priority for sidebar and loaded-session rows:
+ * failed > subagents > unread > running > waiting.
+ * Active background sub-agents outrank unread so a parent turn finishing while
+ * child agents still work never masquerades as fully complete.
+ */
+export function resolveSessionIndicator(
+	session: Pick<UiSessionSummary, 'unread' | 'runtime'>,
+	copy: SessionIndicatorCopy,
+): SessionIndicator | null {
+	const phase = session.runtime?.phase ?? 'idle';
+	if (phase === 'failed') {
+		return { kind: 'failed', label: session.runtime?.message ? `${copy.failed} · ${session.runtime.message}` : copy.failed };
+	}
+	if (session.runtime?.subagentRunning) {
+		return { kind: 'subagents', label: copy.subagents };
+	}
+	if (session.unread) {
+		return { kind: 'unread', label: copy.unread };
+	}
+	if (phase === 'running') {
+		return { kind: 'running', label: copy.running };
+	}
+	if (phase === 'waiting-input' || phase === 'waiting-approval') {
+		return { kind: 'waiting', label: session.runtime?.message ? `${copy[phase]} · ${session.runtime.message}` : copy[phase] };
+	}
+	return null;
+}
+
 export function summarizeSessionStates(sessions: UiSessionSummary[]): { running: number; waiting: number; subagents: number; failed: number; unread: number } {
 	return sessions.reduce((result, session) => {
 		if (session.runtime?.phase === 'running') result.running += 1;

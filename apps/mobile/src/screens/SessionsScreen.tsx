@@ -70,6 +70,43 @@ function phaseColor(theme: MobileTheme, phase: SessionPhase): string {
   return theme.textMuted;
 }
 
+const SubagentSpinner = memo(function SubagentSpinner({ color }: { readonly color: string }) {
+  const spin = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    spin.setValue(0);
+    const loop = Animated.loop(
+      Animated.timing(spin, {
+        toValue: 1,
+        duration: 1600,
+        easing: Easing.linear,
+        useNativeDriver: true,
+      }),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [spin]);
+
+  const rotate = useMemo(
+    () => spin.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] }),
+    [spin],
+  );
+
+  return (
+    <Animated.View
+      style={[
+        styles.subagentRing,
+        {
+          borderColor: color,
+          borderTopColor: 'transparent',
+          borderBottomColor: 'transparent',
+          transform: [{ rotate }],
+        },
+      ]}
+    />
+  );
+});
+
 const SessionRow = memo(function SessionRow({
   entry,
   projectLabel,
@@ -107,20 +144,25 @@ const SessionRow = memo(function SessionRow({
           </Text>
         ) : null}
       </View>
-      {phase !== 'idle' ? (
+      {phase === 'failed' || phase === 'waiting-approval' || phase === 'waiting-input' ? (
         <View style={styles.phase}>
           <StatusDot color={phaseColor(theme, phase)} size={6} />
           <Text style={[styles.rowMeta, { color: phaseColor(theme, phase) }]}>{t(`phase.${phase}`)}</Text>
         </View>
       ) : subagentRunning ? (
         <View style={styles.phase}>
-          <View style={[styles.subagentRing, { borderColor: theme.brand }]} />
-          <Text style={[styles.rowMeta, { color: theme.brand }]}>{t('phase.subagents')}</Text>
+          <SubagentSpinner color={theme.subagent} />
+          <Text style={[styles.rowMeta, { color: theme.subagent }]}>{t('phase.subagents')}</Text>
+        </View>
+      ) : phase === 'running' ? (
+        <View style={styles.phase}>
+          <StatusDot color={phaseColor(theme, phase)} size={6} />
+          <Text style={[styles.rowMeta, { color: phaseColor(theme, phase) }]}>{t(`phase.${phase}`)}</Text>
         </View>
       ) : (
         <Text style={[styles.rowMeta, { color: theme.textMuted }]}>{relativeTime(item.modified)}</Text>
       )}
-      {item.unread ? <StatusDot color={theme.unread} size={7} /> : null}
+      {item.unread && !subagentRunning ? <StatusDot color={theme.unread} size={7} /> : null}
     </Pressable>
   );
 });
@@ -652,7 +694,7 @@ const styles = StyleSheet.create({
   rowTitle: { fontSize: font.body },
   rowProject: { fontSize: font.caption },
   phase: { flexDirection: 'row', alignItems: 'center', gap: 5 },
-  subagentRing: { width: 7, height: 7, borderRadius: 3.5, borderWidth: 1.5, backgroundColor: 'transparent' },
+  subagentRing: { width: 9, height: 9, borderRadius: 4.5, borderWidth: 1.75, backgroundColor: 'transparent' },
   rowMeta: { fontSize: font.caption },
   fab: {
     position: 'absolute',

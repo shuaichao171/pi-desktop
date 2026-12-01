@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { useChatStore } from '../packages/ui/src/store.ts';
-import { automationRuns, mergeRuntimeStates, pluginResourceGroups, sessionRuntimeKey, summarizeSessionStates } from '../packages/ui/src/managementState.ts';
+import { automationRuns, mergeRuntimeStates, pluginResourceGroups, resolveSessionIndicator, sessionRuntimeKey, summarizeSessionStates } from '../packages/ui/src/managementState.ts';
 
 const session = (path, extra = {}) => ({ path, id: path, firstMessage: path, modified: '2026-09-26T00:00:00Z', messageCount: 1, ...extra });
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
@@ -80,6 +80,17 @@ test('runtime identity and project aggregation keep unread independent of execut
     session('7', { runtime: { phase: 'running', subagentRunning: true } }),
     session('8', { runtime: { phase: 'idle', subagentRunning: false } }),
   ]), { running: 1, waiting: 0, subagents: 2, failed: 0, unread: 0 }, 'sub-agent children count even while the conversation itself is idle');
+});
+
+test('leading indicator prioritizes failed over active sub-agents over unread over running and waiting', () => {
+  const copy = { running: 'Running', 'waiting-input': 'Waiting for input', 'waiting-approval': 'Waiting for approval', failed: 'Failed', unread: 'Unread', subagents: 'Sub-agents running' };
+  assert.equal(resolveSessionIndicator(session('idle'), copy), null);
+  assert.deepEqual(resolveSessionIndicator(session('fail', { unread: true, runtime: { phase: 'failed', subagentRunning: true, message: 'boom' } }), copy), { kind: 'failed', label: 'Failed · boom' });
+  assert.deepEqual(resolveSessionIndicator(session('sub-unread', { unread: true, runtime: { phase: 'idle', subagentRunning: true } }), copy), { kind: 'subagents', label: 'Sub-agents running' }, 'active sub-agents outrank unread so in-flight background work is never mistaken for done');
+  assert.deepEqual(resolveSessionIndicator(session('sub-run', { runtime: { phase: 'running', subagentRunning: true } }), copy), { kind: 'subagents', label: 'Sub-agents running' });
+  assert.deepEqual(resolveSessionIndicator(session('done', { unread: true, runtime: { phase: 'idle', subagentRunning: false } }), copy), { kind: 'unread', label: 'Unread' });
+  assert.deepEqual(resolveSessionIndicator(session('run', { runtime: { phase: 'running' } }), copy), { kind: 'running', label: 'Running' });
+  assert.deepEqual(resolveSessionIndicator(session('wait', { runtime: { phase: 'waiting-approval', message: 'Allow shell' } }), copy), { kind: 'waiting', label: 'Waiting for approval · Allow shell' });
 });
 
 test('latest automation result and history filtering use time rather than snapshot ordering', () => {

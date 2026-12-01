@@ -2,7 +2,7 @@ import type { UiSessionRuntimeState } from '@pidesktop/shared';
 import { sessionRuntimeKey } from './managementState.ts';
 import type { SidebarSession } from './sidebarOrganization';
 
-export type FocusedSessionReason = 'waiting-approval' | 'waiting-input' | 'failed' | 'unread' | 'running' | 'pinned' | 'current' | 'recent';
+export type FocusedSessionReason = 'waiting-approval' | 'waiting-input' | 'failed' | 'unread' | 'subagents' | 'running' | 'pinned' | 'current' | 'recent';
 export type FocusedSessionFilter = 'all' | 'attention' | 'running' | 'pinned';
 export interface FocusedSession {
 	session: SidebarSession;
@@ -13,7 +13,7 @@ const RECENT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const RECENT_LIMIT = 5;
 const reasonOrder: Record<FocusedSessionReason, number> = {
 	'waiting-approval': 0, 'waiting-input': 1, failed: 2, unread: 3,
-	running: 4, pinned: 5, current: 6, recent: 7,
+	subagents: 4, running: 4, pinned: 5, current: 6, recent: 7,
 };
 
 function running(session: SidebarSession): boolean {
@@ -28,8 +28,9 @@ function needsAttention(session: SidebarSession): boolean {
 function focusReason(session: SidebarSession, currentPath: string | null | undefined, now: number): FocusedSessionReason | null {
 	const phase = session.runtime?.phase;
 	if (phase === 'waiting-approval' || phase === 'waiting-input' || phase === 'failed') return phase;
+	if (session.runtime?.subagentRunning) return 'subagents';
 	if (session.unread) return 'unread';
-	if (running(session)) return 'running';
+	if (phase === 'running') return 'running';
 	if (session.pinned) return 'pinned';
 	if (session.path === currentPath) return 'current';
 	const modified = Date.parse(session.modified);
@@ -65,7 +66,7 @@ export function selectFocusedSessions(
 		const rank = reasonOrder[left.reason] - reasonOrder[right.reason];
 		if (rank) return rank;
 		// A streaming modified stamp must not keep shuffling concurrently running work.
-		const timestamp = ({ session, reason }: FocusedSession) => reason === 'running'
+		const timestamp = ({ session, reason }: FocusedSession) => (reason === 'running' || reason === 'subagents')
 			? Date.parse(session.created ?? '')
 			: reason === 'unread' && Number.isFinite(session.unreadAt) ? session.unreadAt! : Date.parse(session.modified);
 		const leftTime = timestamp(left), rightTime = timestamp(right);

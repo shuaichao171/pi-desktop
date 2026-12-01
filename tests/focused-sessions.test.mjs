@@ -72,12 +72,14 @@ test('filters use actual flags even when a higher-priority reason wins, includin
 		row('waiting-pin', { pinned: true, runtime: { phase: 'waiting-input' } }),
 		row('unread-run', { unread: true, runtime: { phase: 'running' } }),
 		row('children', { runtime: { phase: 'idle', subagentRunning: true } }),
+		row('children-unread', { unread: true, runtime: { phase: 'idle', subagentRunning: true } }),
 		row('failure', { runtime: { phase: 'failed' } }), row('ordinary'),
 	];
-	assert.deepEqual(ids(selectFocusedSessions(input, { now, filter: 'attention' })), ['waiting-pin', 'failure', 'unread-run']);
-	assert.deepEqual(ids(selectFocusedSessions(input, { now, filter: 'running' })), ['unread-run', 'children']);
+	assert.deepEqual(ids(selectFocusedSessions(input, { now, filter: 'attention' })), ['waiting-pin', 'failure', 'unread-run', 'children-unread']);
+	assert.deepEqual(ids(selectFocusedSessions(input, { now, filter: 'running' })), ['unread-run', 'children', 'children-unread']);
 	assert.deepEqual(ids(selectFocusedSessions(input, { now, filter: 'pinned' })), ['waiting-pin']);
-	assert.equal(selectFocusedSessions([input[2]], { now })[0].reason, 'running');
+	assert.equal(selectFocusedSessions([input[2]], { now })[0].reason, 'subagents');
+	assert.equal(selectFocusedSessions([input[3]], { now })[0].reason, 'subagents');
 });
 
 test('running order stays stable across streaming updates, and unread results use the unread watermark', () => {

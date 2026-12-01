@@ -56,7 +56,7 @@ function PriorityItem({ item: { session, reason }, active, projectName, onOpen }
 	return <li ref={row} className={`pd-priority-item${active ? ' is-current' : ''}`} data-session-path={session.path} data-priority={reason}>
 		<button type="button" className="pd-priority-open" onClick={() => onOpen(session)} aria-current={active ? 'page' : undefined} title={title}>
 			<span className="pd-priority-title-row"><strong className="pd-priority-title">{title}</strong><span className={`pd-priority-indicator is-${reason}`} aria-label={reasonLabel}>
-				{reason === 'running' ? <Icon name="loader" width="13" height="13" /> : reason === 'pinned' ? <Icon name="pin" width="12" height="12" /> : <span />}
+				{reason === 'running' ? <Icon name="loader" width="13" height="13" /> : reason === 'subagents' ? <Icon name="subagents" width="13" height="13" /> : reason === 'pinned' ? <Icon name="pin" width="12" height="12" /> : <span />}
 			</span></span>
 			<span className="pd-priority-preview">{summary}</span>
 			<span className="pd-priority-meta"><span className={`pd-priority-reason is-${reason}`}>{reasonLabel}</span>{projectName && <span className="pd-priority-project">{projectName}</span>}<SessionTime modified={session.modified} locale={locale} /></span>
