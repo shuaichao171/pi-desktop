@@ -17,7 +17,11 @@ import { shell, type WebContents } from 'electron';
 export function openExternalHttpUrl(url: string): void {
 	try {
 		const parsed = new URL(url);
-		if (parsed.protocol === 'https:' || parsed.protocol === 'http:') void shell.openExternal(parsed.toString());
+		if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+			void shell.openExternal(parsed.toString()).catch((error) => {
+				console.error('Failed to open external link:', error);
+			});
+		}
 	} catch {
 		// Ignore malformed links from generated content.
 	}

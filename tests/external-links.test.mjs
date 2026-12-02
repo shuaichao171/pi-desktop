@@ -64,6 +64,24 @@ test('a link to a dead address cannot replace the surface the user is reading', 
   assert.deepEqual(opened, ['http://127.0.0.1:5173/']);
 });
 
+test('a rejected system browser launch remains handled and does not navigate the app', async (t) => {
+  const originalOpen = globalThis.__externalLinksTest.shell.openExternal;
+  const originalError = console.error;
+  const errors = [];
+  t.after(() => {
+    globalThis.__externalLinksTest.shell.openExternal = originalOpen;
+    console.error = originalError;
+  });
+  globalThis.__externalLinksTest.shell.openExternal = async () => { throw new Error('No browser handler'); };
+  console.error = (...args) => errors.push(args);
+  const surface = fakeSurface();
+  guardExternalNavigation(surface);
+  assert.equal(navigate(surface, 'https://example.com/'), true);
+  assert.deepEqual(surface.openWindow({ url: 'https://example.com/' }), { action: 'deny' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(errors.length, 2);
+});
+
 test('reloading the document already loaded is not treated as leaving the app', () => {
   opened.length = 0;
   const surface = fakeSurface('file:///app/index.html?mode=pai');
