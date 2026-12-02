@@ -36,8 +36,13 @@ function hmac(key: Buffer | string, data: string): Buffer {
 	return createHmac('sha256', key).update(data, 'utf8').digest();
 }
 
+function uriEncode(value: string): string {
+	// SigV4 only leaves RFC 3986 unreserved characters unescaped.
+	return encodeURIComponent(value).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
 function encodeKeyPath(key: string): string {
-	return key.split('/').filter(Boolean).map((part) => encodeURIComponent(part)).join('/');
+	return key.split('/').filter(Boolean).map(uriEncode).join('/');
 }
 
 /** Virtual-hosted vs path-style object URL, plus the bucket root for probes. */
@@ -72,18 +77,22 @@ async function s3Request(url: URL, target: S3Target, method: 'GET' | 'PUT' | 'HE
 	const canonicalNames = Object.keys(signedHeaderValues).map((name) => name.toLowerCase()).sort();
 	const canonicalHeaders = canonicalNames.map((name) => `${name}:${signedHeaderValues[name]}\n`).join('');
 	const canonicalQuery = [...url.searchParams.entries()]
-		.map(([key, value]) => [encodeURIComponent(key), encodeURIComponent(value)] as const)
+		.map(([key, value]) => [uriEncode(key), uriEncode(value)] as const)
 		.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
 		.map(([key, value]) => `${key}=${value}`)
 		.join('&');
 	const canonicalUri = url.pathname.split('/').map((part) => {
 		if (!part) return '';
-		try { return encodeURIComponent(decodeURIComponent(part)); } catch { return encodeURIComponent(part); }
+		try { return uriEncode(decodeURIComponent(part)); } catch { return uriEncode(part); }
 	}).join('/');
 	const canonicalRequest = [method, canonicalUri || '/', canonicalQuery, canonicalHeaders, canonicalNames.join(';'), payloadHash].join('\n');
 	const scope = `${dateStamp}/${target.region}/s3/aws4_request`;
 	const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256Hex(canonicalRequest)].join('\n');
-	const signature = createHmac('sha256', hmac(hmac(hmac(`AWS4${target.secretAccessKey}`, dateStamp), target.region), 'aws4_request'))
+	const dateKey = hmac(`AWS4${target.secretAccessKey}`, dateStamp);
+	const regionKey = hmac(dateKey, target.region);
+	const serviceKey = hmac(regionKey, 's3');
+	const signingKey = hmac(serviceKey, 'aws4_request');
+	const signature = createHmac('sha256', signingKey)
 		.update(stringToSign, 'utf8')
 		.digest('hex');
 	headers.authorization = `AWS4-HMAC-SHA256 Credential=${target.accessKeyId}/${scope}, SignedHeaders=${canonicalNames.join(';')}, Signature=${signature}`;
