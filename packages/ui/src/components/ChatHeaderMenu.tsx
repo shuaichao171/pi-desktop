@@ -290,7 +290,7 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 			<button
 				ref={buttonRef}
 				type="button"
-				className="pd-icon-button pd-chat-header-more pd-conversation-header-menu"
+				className="pd-conversation-action-btn pd-chat-header-more pd-conversation-header-menu"
 				aria-label={t('chat.menuLabel')}
 				aria-haspopup="menu"
 				aria-expanded={Boolean(anchor)}
@@ -300,10 +300,10 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 					setAnchor(event.currentTarget);
 				}}
 			>
-				<Icon name="chevronDown" width="14" height="14" />
+				<Icon name="more" width="18" height="18" />
 			</button>
 		</HoverTooltip>
-		<ExitPresence show={Boolean(anchor)} surface="pd-sidebar-popover">{anchor && <SidebarPopover anchor={anchor} align="start" className="pd-context-menu" label={t('chat.menuLabel')} onClose={close}>
+		<ExitPresence show={Boolean(anchor)} surface="pd-sidebar-popover">{anchor && <SidebarPopover anchor={anchor} align="end" className="pd-context-menu" label={t('chat.menuLabel')} onClose={close}>
 			{menuItem({ icon: 'panelRight', label: t('sidebar.openIn'), shortcut: 'O', submenu: 'open', disabled: !cwd && !saved })}
 			<hr />
 			{onRename && menuItem({ icon: 'pencil', label: t('sidebar.rename'), shortcut: 'R', disabled: !canRename, onSelect: () => { close(); onRename(); } })}

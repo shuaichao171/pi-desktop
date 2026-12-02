@@ -975,7 +975,6 @@ div.pd-hover-tooltip:has(.pd-update-notes-body) { max-width: min(400px, calc(100
 .pd-chat-title-edit { display: inline-grid; grid-template-columns: minmax(0, 1fr); min-width: min(140px, 100%); max-width: min(480px, 100%); -webkit-app-region: no-drag; }
 .pd-chat-title-edit > * { grid-area: 1 / 1; }
 .pd-chat-title-measure { visibility: hidden; overflow: hidden; white-space: pre; padding: 0 8px; border: 1.5px solid transparent; font: inherit; font-size: var(--pd-font-base); font-weight: var(--pd-weight-semibold); pointer-events: none; }
-.pd-chat-header-more { flex: 0 0 auto; width: 26px; height: 28px; border-radius: var(--pd-radius-md); color: var(--pd-text-subtle); }
 
 /* Project path and folder action share one capsule in the conversation header;
    the attached chevron opens the editor/terminal picker. */
@@ -1016,18 +1015,13 @@ div.pd-hover-tooltip:has(.pd-update-notes-body) { max-width: min(400px, calc(100
 .pd-update-notice-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .pd-chat-title h1 { overflow: visible; }
 
-/* Conversation header: Claude-style clickable title (inline rename) + chevron menu
- * beside the workspace opener capsule. */
+/* Conversation header: clickable title beside the workspace opener capsule,
+ * with circular actions grouped at the right edge. */
 .pd-conversation-header { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; height: 44px; padding: 0 14px; border-bottom: 1px solid var(--pd-border-soft); background: var(--pd-header); }
 .pd-conversation-header-sep { flex: 0 0 auto; color: var(--pd-text-weak); }
 .pd-conversation-title-group { display: flex; flex: 0 1 auto; align-items: center; gap: 2px; min-width: 0; max-width: 100%; }
 .pd-conversation-header-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--pd-text); font-size: var(--pd-font-base); font-weight: var(--pd-weight-semibold); }
-.pd-conversation-header-menu { flex: 0 0 auto; width: 26px; height: 28px; border-radius: var(--pd-radius-md); color: var(--pd-text-subtle); transition: background-color .12s ease, color .12s ease; }
-.pd-conversation-header-menu:hover:not(:disabled),
-.pd-conversation-header-menu[aria-expanded='true'] { background: var(--pd-surface-hover); color: var(--pd-text); }
 .pd-conversation-header-branches { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 3px; padding: 1px 7px; border: 1px solid var(--pd-border); border-radius: 999px; color: var(--pd-text-subtle); font-size: var(--pd-font-xs); font-variant-numeric: tabular-nums; }
-/* Split pane close button stays pinned to the right edge. */
-.pd-conversation-header-close { margin-left: auto; }
 .pd-chat-title-button, .pd-chat-title-input { display: block; width: 100%; min-width: 0; height: 28px; padding: 0 8px; border: 1.5px solid transparent; border-radius: var(--pd-radius-md); background: transparent; color: var(--pd-text); font: inherit; font-size: var(--pd-font-base); font-weight: var(--pd-weight-semibold); line-height: 25px; text-align: left; -webkit-app-region: no-drag; user-select: text; }
 .pd-chat-title-button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; transition: background-color .12s ease; }
 .pd-chat-title-button:not([aria-disabled='true']):hover { background: var(--pd-surface-hover); }
