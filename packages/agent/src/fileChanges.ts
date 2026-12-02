@@ -55,6 +55,7 @@ export class SessionFileChanges {
 	private readonly turnsByRun = new Map<string, { runId: string | null; files: Map<string, SavedFile> }>();
 	private readonly diffCache = new WeakMap<SavedFile, UiFileDiff>();
 	private readonly checkpoint: FileCheckpoint;
+	private pendingTreeAction: { targetId: string; apply(): Promise<void>; failed: boolean; error?: unknown } | null = null;
 
 	constructor(cwd: string, manager: SessionManager, changed: (view: UiFileChangesView) => void) {
 		this.cwd = cwd;
@@ -65,6 +66,14 @@ export class SessionFileChanges {
 	}
 
 	readonly extension: ExtensionFactory = (pi) => {
+		// This inline extension is loaded last. Earlier extension vetoes run before
+		// any file write; a failed file transaction also vetoes the tree change.
+		pi.on('session_before_tree', async (event) => {
+			const pending = this.pendingTreeAction;
+			if (!pending || event.preparation.targetId !== pending.targetId) return;
+			try { await pending.apply(); }
+			catch (error) { pending.failed = true; pending.error = error; return { cancel: true }; }
+		});
 		pi.on('agent_start', async () => { await this.checkpoint.begin(); });
 		pi.on('agent_end', async () => { await this.checkpoint.complete(); });
 		// Inline extensions follow user extensions. The awaited tool_call hook
@@ -74,6 +83,16 @@ export class SessionFileChanges {
 	};
 	getCheckpoint() { return this.checkpoint.preview(); }
 	rewindCheckpoint(request: { id: string; version: string }) { return this.checkpoint.rewind(request); }
+	async withBeforeTree<T>(targetId: string, apply: () => Promise<void>, navigate: () => Promise<T>): Promise<T> {
+		if (this.pendingTreeAction) throw new Error('会话文件回退正在进行');
+		const pending = { targetId, apply, failed: false, error: undefined as unknown };
+		this.pendingTreeAction = pending;
+		try {
+			const result = await navigate();
+			if (pending.failed) throw pending.error;
+			return result;
+		} finally { this.pendingTreeAction = null; }
+	}
 
 	/** Historical-turn rewind preview for message editing (edit-rewind). */
 	async editRewindPreview(entryId: string): Promise<UiFileCheckpoint | null> {

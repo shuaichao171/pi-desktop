@@ -468,13 +468,13 @@ function createRuntimeFactory(
 			agentDir,
 			settingsManager,
 			resourceLoaderOptions: { extensionFactories: [
-				{ name: 'desktop-file-changes', hidden: true, factory: fileChanges.extension },
 				{ name: 'desktop-mcp', hidden: true, factory: mcp.extension(cwd, sessionManager.getSessionId()) },
 				{ name: 'desktop-cua', hidden: true, factory: cuaExtension({
 					state: cuaState,
 					permissions: cuaPermissions,
 					scopes: new CuaScopeStore(join(agentDir, 'desktop-cua-app-permissions')),
 				}) },
+				{ name: 'desktop-file-changes', hidden: true, factory: fileChanges.extension },
 			] },
 			resourceLoaderReloadOptions: shouldPrompt && nativeNeedsTrust ? {
 				resolveProjectTrust: async () => {
@@ -1664,12 +1664,14 @@ class SingleAgentService {
 		const runtime = this.runtime;
 		if (!runtime) throw new Error('Agent is not initialized');
 		this.requireIdleSession();
-		if (fileMode === 'rewind') await this.rewindEditFiles(entryId);
 		// History previews may omit heavy attachments. Read the originals before
 		// rewinding so an edit/regenerate never silently loses those attachments.
 		const entry = runtime.session.sessionManager.getEntry(entryId);
 		const preserved = attachments ?? (entry?.type === 'message' && entry.message.role === 'user' ? userAttachments(entry.message) : undefined);
-		const result = await this.runExtensionSessionAction(runtime, () => runtime.session.navigateTree(entryId));
+		const tracker = fileMode === 'rewind' ? this.fileChangeTrackers.get(runtime.session) : undefined;
+		const result = await this.runExtensionSessionAction(runtime, () => tracker
+			? tracker.withBeforeTree(entryId, () => this.rewindEditFiles(entryId), () => runtime.session.navigateTree(entryId))
+			: runtime.session.navigateTree(entryId));
 		if (result.cancelled) return;
 		await this.prompt(text, undefined, preserved);
 	}
