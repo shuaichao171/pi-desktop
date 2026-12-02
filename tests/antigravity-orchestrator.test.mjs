@@ -164,8 +164,8 @@ test('ComposerControls renders Orchestrator trigger with planner and executor su
 	const typescript = desktopRequire('typescript');
 	const sharedRuntimes = await import('../packages/shared/src/agentRuntimes.ts');
 	const { selectModelProvider, groupModelsByProvider } = await import('../packages/ui/src/modelPicker.ts');
-	const source = typescript.transpileModule(
-		readFileSync(new URL('../packages/ui/src/components/ComposerControls.tsx', import.meta.url), 'utf8'),
+	const componentSource = (name) => typescript.transpileModule(
+		readFileSync(new URL(`../packages/ui/src/components/${name}.tsx`, import.meta.url), 'utf8'),
 		{ compilerOptions: { module: typescript.ModuleKind.CommonJS, jsx: typescript.JsxEmit.ReactJSX, target: typescript.ScriptTarget.ES2022 } },
 	).outputText;
 
@@ -228,6 +228,7 @@ test('ComposerControls renders Orchestrator trigger with planner and executor su
 			if (specifier === '../store') return { useChatStore: Object.assign((select) => select(chatState), { getState: () => chatState }) };
 			if (specifier === '../i18n') return { useT: () => ({ t: (k) => k, locale: 'zh-CN' }) };
 			if (specifier === '../modelPicker') return { groupModelsByProvider, selectModelProvider };
+			if (specifier === './CodexModelPanel') return loadComponent('CodexModelPanel');
 			if (specifier === './ExitPresence') return { ExitPresence: ({ children }) => children };
 			if (specifier === './HoverTooltip') return { HoverTooltip: ({ children }) => children };
 			if (specifier === './Icons') return { Icon: ({ name }) => react.createElement('span', { 'data-icon': name }) };
@@ -236,9 +237,15 @@ test('ComposerControls renders Orchestrator trigger with planner and executor su
 			return {};
 		},
 	};
-	context.module.exports = context.exports;
-	vm.runInNewContext(source, context);
-	const { ComposerControls } = context.module.exports;
+	// Render helpers imported by the controls must use their real exports;
+	// unknown-module empty stubs cannot stand in for executable dependencies.
+	function loadComponent(name) {
+		const exports = {};
+		const componentContext = { ...context, exports, module: { exports } };
+		vm.runInNewContext(componentSource(name), componentContext);
+		return componentContext.module.exports;
+	}
+	const { ComposerControls } = loadComponent('ComposerControls');
 
 	const html = renderToStaticMarkup(react.createElement(ComposerControls, { onOpenModelManagement: () => {} }));
 	assert.match(html, /pd-composer-agent-orchestrator-trigger/);
