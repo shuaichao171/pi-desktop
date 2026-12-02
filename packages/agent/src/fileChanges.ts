@@ -105,18 +105,26 @@ export class SessionFileChanges {
 		const branch = this.manager.getBranch();
 		const target = branch.findIndex((entry) => entry.id === entryId && entry.type === 'message' && entry.message.role === 'user');
 		if (target < 0) return null;
-		const atEntry = new Map<string, string>();
+		const atEntry = new Map<string, SavedFile>();
 		const touched = new Map<string, CheckpointRecord>();
 		branch.forEach((entry, index) => {
 			const records = entry.type === 'custom' && entry.customType === ENTRY_TYPE ? this.readEntryFiles(entry.data) : [];
 			for (const record of records) {
-				if (index <= target) { atEntry.set(record.path, record.after.fingerprint); continue; }
+				if (index <= target) { atEntry.set(record.path, record); continue; }
 				const existing = touched.get(record.path);
-				if (existing) { existing.after = { ...record.after }; continue; }
+				if (existing) {
+					// A new baseline that is neither the cumulative preimage nor the
+					// last captured result contains edits outside this tool chain.
+					if (record.before.fingerprint !== existing.before.fingerprint && record.before.fingerprint !== existing.after.fingerprint) {
+						existing.reason ??= '修改链中存在外部改动，无法安全还原该文件';
+					}
+					existing.after = { ...record.after }; continue;
+				}
 				// A contiguous edit chain crossing the entry hides the exact intermediate
 				// state; restoring the pre-chain baseline would discard work that
 				// predates the edit point.
-				const crossing = atEntry.get(record.path) === record.before.fingerprint;
+				const previous = atEntry.get(record.path);
+				const crossing = previous?.before.fingerprint === record.before.fingerprint && previous.after.fingerprint !== record.before.fingerprint;
 				touched.set(record.path, {
 					path: record.path,
 					before: { ...record.before },
