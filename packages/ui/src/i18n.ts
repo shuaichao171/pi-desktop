@@ -672,6 +672,7 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'composer.retryConnection': { 'zh-CN': '重试连接', 'en-US': 'Retry connection' },
   'composer.retryingConnection': { 'zh-CN': '正在重连…', 'en-US': 'Reconnecting…' },
   'store.snapshotTimeout': { 'zh-CN': '读取 Pi 状态超时，请重试连接。', 'en-US': 'Timed out while loading Pi state. Retry the connection.' },
+  'store.sessionListIncomplete': { 'zh-CN': '未能读取完整的会话列表，请重试。', 'en-US': 'Could not load the complete conversation list. Please retry.' },
   'store.bootstrapOverflow': { 'zh-CN': 'Pi 事件过多，无法同步当前会话，请重试连接。', 'en-US': 'Too many Pi events to synchronize this session. Retry the connection.' },
   'store.noWorkspaceToRetry': { 'zh-CN': '没有可重试的工作区，请先打开项目。', 'en-US': 'No workspace is available. Open a project first.' },
   'message.textFile': { 'zh-CN': '文本文件', 'en-US': 'Text file' },

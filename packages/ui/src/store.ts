@@ -2342,23 +2342,27 @@ async function refreshSessionCache(cwd: string, reportError = true): Promise<voi
 			applySessions(sessions, 'idle');
 			return;
 		}
-		const first = await bridge.listSessionsPage(cwd, 0, SESSION_LIST_FIRST_PAGE);
-		if (superseded()) return;
-		applySessions(first.sessions, first.hasMore ? 'refreshing' : 'idle');
-		let accumulated: UiSessionSummary[] = first.sessions;
-		let offset = accumulated.length;
-		// Continuation pages must come from the same listing snapshot (revision and
-		// total); a rebuilt snapshot means a newer refresh is already re-pulling from
-		// page 0, so this one stops instead of splicing mixed snapshots together.
-		while (offset < first.total) {
-			const page = await bridge.listSessionsPage(cwd, offset, SESSION_LIST_CONTINUATION_PAGE);
+		// Host-side invalidation can rebuild a snapshot without starting another
+		// renderer refresh. Retry from page 0 instead of leaving a partial list busy
+		// forever, and bound retries when the workspace keeps changing.
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const first = await bridge.listSessionsPage(cwd, 0, SESSION_LIST_FIRST_PAGE);
 			if (superseded()) return;
-			if (page.revision !== first.revision || page.total !== first.total) return;
-			if (!page.sessions.length) break;
-			accumulated = [...accumulated, ...page.sessions];
-			offset += page.sessions.length;
-			applySessions(accumulated, page.hasMore ? 'refreshing' : 'idle');
+			applySessions(first.sessions, first.hasMore ? 'refreshing' : 'idle');
+			let accumulated: UiSessionSummary[] = first.sessions;
+			let offset = accumulated.length;
+			while (offset < first.total) {
+				const page = await bridge.listSessionsPage(cwd, offset, SESSION_LIST_CONTINUATION_PAGE);
+				if (superseded()) return;
+				if (page.revision !== first.revision || page.total !== first.total) break;
+				if (!page.sessions.length) throw new Error(translate('store.sessionListIncomplete'));
+				accumulated = [...accumulated, ...page.sessions];
+				offset += page.sessions.length;
+				applySessions(accumulated, page.hasMore ? 'refreshing' : 'idle');
+			}
+			if (offset >= first.total) return;
 		}
+		throw new Error(translate('store.sessionListIncomplete'));
 	} catch (error) {
 		if (superseded()) return;
 		store.setState((state) => ({ workspaceSessionRequests: { ...state.workspaceSessionRequests, [cwd]: { phase: 'error', requestId: request, error: errorMessage(error) } } }));

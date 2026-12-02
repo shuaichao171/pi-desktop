@@ -94,14 +94,14 @@ test('单页可容纳时不发起续页请求', async () => {
   assert.deepEqual(calls, [['page', 0, FIRST_PAGE]]);
 });
 
-test('快照 revision 或 total 变化的续页被丢弃，不清空已渲染页', async () => {
+test('快照持续变化时保留已渲染页，并结束加载以便重试', async () => {
   for (const override of [
     (page) => ({ ...page, revision: page.revision + 1 }),
     (page) => ({ ...page, total: page.total + 1 }),
   ]) {
     const source = rows(FIRST_PAGE + 10);
     const hold = deferred();
-    const { bridge } = pagedBridge(source, {
+    const { bridge, calls } = pagedBridge(source, {
       gate: (offset) => (offset === 0 ? null : hold.promise),
       pageOverrides: { [FIRST_PAGE]: override },
     });
@@ -112,8 +112,40 @@ test('快照 revision 或 total 变化的续页被丢弃，不清空已渲染页
     hold.resolve();
     await refreshing;
     assert.equal(listState().sessions.length, FIRST_PAGE, '不一致的续页不得拼进列表');
-    assert.equal(listState().phase, 'refreshing', '中止不清空已渲染数据');
+    assert.equal(listState().phase, 'error', '没有后续请求时不能永久停在加载中');
+    assert.equal(calls.filter(([, offset]) => offset === 0).length, 3, '恢复尝试必须有上限');
   }
+});
+
+test('续页快照变化后从首页恢复，不依赖另一个刷新请求', async () => {
+  const oldRows = rows(FIRST_PAGE + 10);
+  const newRows = [row('new'), ...oldRows];
+  const calls = [];
+  let generation = 0;
+  const bridge = {
+    async listSessionsPage(cwd, offset, limit) {
+      calls.push(offset);
+      if (offset > 0) generation = 1;
+      const source = generation ? newRows : oldRows;
+      const sessions = source.slice(offset, offset + limit);
+      return { sessions, total: source.length, hasMore: offset + sessions.length < source.length, revision: generation };
+    },
+  };
+  install(bridge);
+  await useChatStore.getState().refreshWorkspaceSessions(WORKSPACE);
+  assert.deepEqual(calls, [0, FIRST_PAGE, 0, FIRST_PAGE]);
+  assert.deepEqual(paths(listState().sessions), paths(newRows));
+  assert.equal(listState().phase, 'idle');
+});
+
+test('续页为空但仍有剩余记录时结束为可重试错误，不留下永久加载', async () => {
+  const { bridge } = pagedBridge(rows(FIRST_PAGE + 10), {
+    pageOverrides: { [FIRST_PAGE]: (page) => ({ ...page, sessions: [] }) },
+  });
+  install(bridge);
+  await useChatStore.getState().refreshWorkspaceSessions(WORKSPACE);
+  assert.equal(listState().sessions.length, FIRST_PAGE);
+  assert.equal(listState().phase, 'error');
 });
 
 test('被新请求取代的迟到续页不得写回', async () => {
