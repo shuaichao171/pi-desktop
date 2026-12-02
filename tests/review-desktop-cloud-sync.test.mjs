@@ -8,7 +8,7 @@ const stub = (source) => ({ url: `data:text/javascript,${encodeURIComponent(sour
 registerHooks({ resolve(specifier, context, nextResolve) {
   if (context.parentURL?.endsWith('/cloudSync/cloudSyncService.ts')) {
     if (specifier === '@earendil-works/pi-coding-agent') return stub('export const getAgentDir=()=>"/fixture";');
-    if (specifier === 'node:fs/promises') return stub('export const readFile=async()=>JSON.stringify({providers:{fixture:{models:[]}}});');
+    if (specifier === 'node:fs/promises') return stub(`import { basename } from 'node:path'; export const readFile=async(path)=>globalThis.${fixtureKey}.fileContents?.[basename(path)] ?? JSON.stringify({providers:{fixture:{models:[]}}});`);
     if (specifier === './cloudSyncStore.ts') return stub(`
       export const DEFAULT_REMOTE_PATH='pi-desktop/providers-backup.json';
       export const createCloudSyncStore=()=>globalThis.${fixtureKey}.store;
@@ -87,4 +87,19 @@ test('enabled automatic sync still debounces multiple database changes into one 
   t.mock.timers.tick(500); await settle();
   assert.equal(f.uploads, 1);
   assert.equal((await f.service.getState()).status.pending, false);
+});
+
+test('upload rejects an oversized serialized backup before replacing a restorable remote backup', async (t) => {
+  const f = fixture(t);
+  // Both files satisfy the per-file character limits, but their UTF-8 backup
+  // exceeds the download limit and would otherwise overwrite a usable backup.
+  const nonAscii = '中'.repeat(4_100_000);
+  f.fileContents = {
+    'models.json': JSON.stringify({ providers: {}, note: nonAscii }),
+    'auth.json': JSON.stringify({ note: nonAscii }),
+  };
+  await assert.rejects(f.service.upload(), /大小限制/);
+  assert.equal(f.uploads, 0);
+  assert.equal(f.config.lastUploadAt, null);
+  assert.match(f.config.lastError, /大小限制/);
 });

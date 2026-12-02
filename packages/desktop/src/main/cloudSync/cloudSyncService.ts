@@ -336,6 +336,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 				files,
 			};
 			const bytes = Buffer.from(JSON.stringify(envelope), 'utf8');
+			if (bytes.length > MAX_BACKUP_BYTES) throw new Error('本地备份超过大小限制（24 MB），已取消上传');
 			const { webdav, s3 } = resolveTarget(config!);
 			if (webdav) await webdavUpload(webdav, bytes);
 			else await s3Upload(s3!, bytes);
