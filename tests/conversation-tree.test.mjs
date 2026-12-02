@@ -16,6 +16,28 @@ import { useChatStore } from '../packages/ui/src/store.ts';
 
 const node = (id, kind, label, children = [], extra = {}) => ({ id, kind, label, childCount: children.length, children, active: false, ...extra });
 
+test('long conversation chains can be flattened and indexed without exhausting the call stack', () => {
+	let chain = [];
+	for (let index = 9999; index >= 0; index -= 1) {
+		chain = [node(`entry-${index}`, 'assistant', 'reply', chain, { active: true })];
+	}
+	const tree = [...chain, node('sibling', 'user', 'other branch')];
+	const flat = flattenSessionTree(tree, 'parent', 2);
+	assert.equal(flat.length, 10001);
+	assert.deepEqual(flat[0], { node: chain[0], parentId: 'parent', depth: 2 });
+	assert.equal(flat[9999].node.id, 'entry-9999');
+	assert.equal(flat[9999].parentId, 'entry-9998');
+	assert.equal(flat[9999].depth, 10001);
+	assert.equal(flat[10000].node.id, 'sibling');
+	assert.equal(flat[10000].parentId, 'parent');
+	assert.equal(flat[10000].depth, 2);
+	const index = buildConversationTreeIndex(tree);
+	assert.equal(index.leafId, 'entry-9999');
+	assert.equal(index.leafCount, 2);
+	assert.equal(index.forks[0].alternatives[0].targetId, 'entry-9999');
+	assert.equal(branchPathIds(index, index.leafId).size, 10000);
+});
+
 /** root → u1 → a1(root fork variant) and u2(edit variant) → a2. */
 function editBranchTree() {
 	return [

@@ -50,7 +50,21 @@ export interface UiConversationTreeIndex {
 
 /** Pre-order flattening with parent links; the shape UiSessionTreeNode[] lacks. */
 export function flattenSessionTree(nodes: readonly UiSessionTreeNode[], parentId: string | null = null, depth = 0): { node: UiSessionTreeNode; parentId: string | null; depth: number }[] {
-	return nodes.flatMap((node) => [{ node, parentId, depth }, ...flattenSessionTree(node.children, node.id, depth + 1)]);
+	const result: { node: UiSessionTreeNode; parentId: string | null; depth: number }[] = [];
+	// A session commonly forms one chain. Avoid recursive calls and repeatedly
+	// copying descendant arrays as that chain grows with each tool/message entry.
+	const pending = [{ nodes, parentId, depth, index: 0 }];
+	while (pending.length) {
+		const frame = pending[pending.length - 1]!;
+		const node = frame.nodes[frame.index++];
+		if (!node) {
+			pending.pop();
+			continue;
+		}
+		result.push({ node, parentId: frame.parentId, depth: frame.depth });
+		if (node.children.length) pending.push({ nodes: node.children, parentId: node.id, depth: frame.depth + 1, index: 0 });
+	}
+	return result;
 }
 
 /** Leaf of the marked (active) path: the last active node in pre-order. */
