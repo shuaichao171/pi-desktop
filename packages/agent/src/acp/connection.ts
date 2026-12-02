@@ -139,7 +139,7 @@ export class AcpConnection {
 		for (const controller of this.incoming.values()) controller.abort();
 		try { this.child.stdin?.end(); } catch { /* already closed */ }
 		const pid = this.child.pid;
-		if (pid) killProcessTree(pid);
+		if (pid) killProcessTree(pid, this.child);
 		else this.child.kill();
 		await Promise.race([this.exited, new Promise((resolve) => setTimeout(resolve, 3000))]);
 	}

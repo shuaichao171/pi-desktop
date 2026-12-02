@@ -27,7 +27,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
 import type { AgentToolUpdateCallback, BashOperations, ExtensionToolContext, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { hasGbkSupport, wrapOperationsWithTranscoding, type ShellEncodingSettings } from './winShellEncoding.ts';
@@ -92,19 +92,20 @@ export const shellRunRegistry = new ShellRunRegistry();
 /** Routes the executing toolCallId/sessionId down into the operations layer. */
 const execScope = new AsyncLocalStorage<{ sessionId: string; toolCallId: string }>();
 
-export function killProcessTree(pid: number): void {
+export function killProcessTree(pid: number, target?: ChildProcess): void {
 	if (process.platform === 'win32') {
+		const fallback = () => {
+			if (target && (target.exitCode !== null || target.signalCode !== null)) return;
+			try { if (target) target.kill('SIGKILL'); else process.kill(pid, 'SIGKILL'); } catch { /* Already gone. */ }
+		};
 		// Use the trusted System32 executable so cleanup does not depend on PATH.
 		try {
-			const child = spawn(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/F', '/T', '/PID', String(pid)], {
-				stdio: 'ignore',
-				detached: true,
+			execFile(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/F', '/T', '/PID', String(pid)], {
 				windowsHide: true,
-			});
-			// A failed spawn emits "error" asynchronously; consume it to avoid crashing Node.
-			child.once('error', () => { });
+				timeout: 5000,
+			}, (error) => { if (error) fallback(); });
 		} catch {
-			// Ignore errors if taskkill fails.
+			fallback();
 		}
 	} else {
 		try {
@@ -202,21 +203,21 @@ export function createInterruptibleShellOperations(
 				interrupt() {
 					if (state.exited || state.interrupted) return false;
 					state.interrupted = true;
-					if (child.pid) killProcessTree(child.pid);
+					if (child.pid) killProcessTree(child.pid, child);
 					return true;
 				},
 			};
 			if (scope) registry.register(sessionId, handle);
 			let timedOut = false;
 			let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-			const onAbort = () => { if (child.pid) killProcessTree(child.pid); };
+			const onAbort = () => { if (child.pid) killProcessTree(child.pid, child); };
 			try {
 				child.stdout?.on('data', options.onData);
 				child.stderr?.on('data', options.onData);
 				if (options.timeout !== undefined) {
 					timeoutHandle = setTimeout(() => {
 						timedOut = true;
-						if (child.pid) killProcessTree(child.pid);
+						if (child.pid) killProcessTree(child.pid, child);
 					}, options.timeout * 1000);
 				}
 				const signal = options.signal;

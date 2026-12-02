@@ -215,7 +215,7 @@ function runToCompletion(command: string, args: string[], options: { cwd: string
 		let stdout = '', stderr = '', settled = false;
 		const finish = (action: () => void) => { if (!settled) { settled = true; clearTimeout(timer); action(); } };
 		const timer = setTimeout(() => finish(() => {
-			if (child.pid) killProcessTree(child.pid); else child.kill();
+			if (child.pid) killProcessTree(child.pid, child); else child.kill();
 			reject(new Error(options.timeoutMessage));
 		}), options.timeoutMs);
 		child.stdout!.setEncoding('utf8');
