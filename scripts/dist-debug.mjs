@@ -169,7 +169,7 @@ if (!values['no-launcher']) {
 
 await finishDebugStaging({ staging: STAGING, output: OUTPUT, removeWithRetry });
 
-const fastStart = existsSync(join(OUTPUT, 'win-unpacked', 'Pi Desktop.exe'))
+const fastStart = existsSync(join(OUTPUT, 'win-unpacked', 'Pi Desktop Debug.exe'))
 	? `\n  快速启动    ${join(OUTPUT, 'win-unpacked', 'Pi Desktop Debug.exe')}（免解压；带真实更新源）` : '';
 console.log(`
 构建完成：
