@@ -83,7 +83,9 @@ export class FileCheckpoint {
     if (state.text === null) throw new Error('文件没有完整备份');
     if (await this.current(file.path) !== expected) throw new Error(`文件出现外部修改：${file.path}`);
     const target = await this.target(file.path);
-    if (!state.exists) { await rm(target); return; }
+    // A file created and removed in the same turn is missing on both sides.
+    // Its absence is already validated above and requires no filesystem change.
+    if (!state.exists) { if (expected !== 'missing') await rm(target); return; }
     await mkdir(resolve(target, '..'), { recursive: true }); const temp = `${target}.pi-rewind-${randomUUID()}`;
     try { await writeFile(temp, state.text, { flag: 'wx', mode: state.mode ?? 0o600 }); if (await this.current(file.path) !== expected) throw new Error(`文件出现外部修改：${file.path}`); await rename(temp, target); }
     finally { await rm(temp, { force: true }); }

@@ -21,6 +21,28 @@ test('external edits and binary or oversized captures are never overwritten',asy
   const {cwd,manager}=await setup(t),checkpoint=new FileCheckpoint(cwd,manager); await writeFile(join(cwd,'a'),'after'); await checkpoint.begin(); checkpoint.record('a',state('before'),state('after')); checkpoint.record('binary',{exists:true,fingerprint:'binary',text:null},{exists:true,fingerprint:'other',text:null}); await checkpoint.complete();
   await writeFile(join(cwd,'a'),'manual'); const preview=await checkpoint.preview(); assert.equal(preview.files.find(file=>file.path==='a').status,'conflict'); assert.equal(preview.files.find(file=>file.path==='binary').status,'uncovered'); await assert.rejects(checkpoint.rewind(preview),/冲突/); assert.equal(await readFile(join(cwd,'a'),'utf8'),'manual');
 });
+
+test('creating then deleting a temporary file does not block rewinding the rest of a turn', async t => {
+  const { cwd, manager } = await setup(t);
+  await writeFile(join(cwd, 'edit.txt'), 'before');
+  const tracker = new SessionFileChanges(cwd, manager, () => {}), hooks = new Map();
+  tracker.extension({ on: (name, fn) => hooks.set(name, fn) });
+  await hooks.get('agent_start')();
+  await tracker.beforeTool('create', 'bash', {});
+  await writeFile(join(cwd, 'edit.txt'), 'after');
+  await writeFile(join(cwd, 'temporary.txt'), 'temporary');
+  await tracker.afterTool('create');
+  await tracker.beforeTool('cleanup', 'bash', {});
+  await rm(join(cwd, 'temporary.txt'));
+  await tracker.afterTool('cleanup');
+  await hooks.get('agent_end')();
+  const preview = await tracker.getCheckpoint();
+  assert.equal(preview.files.length, 2);
+  const restored = await tracker.rewindCheckpoint(preview);
+  assert.equal(restored.restored, true);
+  assert.equal(await readFile(join(cwd, 'edit.txt'), 'utf8'), 'before');
+  await assert.rejects(readFile(join(cwd, 'temporary.txt')), { code: 'ENOENT' });
+});
 test('midway write failure restores earlier files and a persisted checkpoint remains recoverable',async t=>{
   const {cwd,manager}=await setup(t),checkpoint=new FileCheckpoint(cwd,manager); await checkpoint.begin();
   for(const path of ['a','b']){await writeFile(join(cwd,path),'after');checkpoint.record(path,state('before'),state('after'));} await checkpoint.complete();
