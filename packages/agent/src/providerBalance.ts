@@ -14,13 +14,15 @@ import { fetchUsageJson, UsageQueryError } from './providerUsageQuery.ts';
 type BalanceProvider = 'deepseek' | 'stepfun' | 'siliconflow-cn' | 'siliconflow-en' | 'openrouter' | 'novita';
 
 export function detectBalanceProvider(baseUrl: string): BalanceProvider | null {
-  const url = baseUrl.toLowerCase();
-  if (url.includes('api.deepseek.com')) return 'deepseek';
-  if (url.includes('api.stepfun.ai') || url.includes('api.stepfun.com')) return 'stepfun';
-  if (url.includes('api.siliconflow.cn')) return 'siliconflow-cn';
-  if (url.includes('api.siliconflow.com')) return 'siliconflow-en';
-  if (url.includes('openrouter.ai')) return 'openrouter';
-  if (url.includes('api.novita.ai')) return 'novita';
+  let url: URL;
+  try { url = new URL(baseUrl); } catch { return null; }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+  if (url.hostname === 'api.deepseek.com') return 'deepseek';
+  if (url.hostname === 'api.stepfun.ai' || url.hostname === 'api.stepfun.com') return 'stepfun';
+  if (url.hostname === 'api.siliconflow.cn') return 'siliconflow-cn';
+  if (url.hostname === 'api.siliconflow.com') return 'siliconflow-en';
+  if (url.hostname === 'openrouter.ai') return 'openrouter';
+  if (url.hostname === 'api.novita.ai') return 'novita';
   return null;
 }
 
