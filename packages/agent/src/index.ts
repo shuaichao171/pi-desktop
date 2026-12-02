@@ -3177,7 +3177,7 @@ class SingleAgentService {
 				this.state.thinkingLevel = event.level;
 				break;
 			case 'user-message':
-				this.state.messages.push({ id: event.id, order: event.order, runId: event.runId, role: 'user', text: event.text, attachments: event.attachments, attachmentsOmitted: event.attachmentsOmitted, attachmentReferences: event.attachmentReferences, status: 'done' });
+				this.state.messages.push({ id: event.id, order: event.order, runId: event.runId, timestamp: event.timestamp, role: 'user', text: event.text, attachments: event.attachments, attachmentsOmitted: event.attachmentsOmitted, attachmentReferences: event.attachmentReferences, status: 'done' });
 				this.state.historyTotal = (this.state.historyTotal ?? this.state.messages.length - 1) + 1;
 				break;
 			case 'system-message':
@@ -3185,7 +3185,7 @@ class SingleAgentService {
 				this.state.historyTotal = (this.state.historyTotal ?? this.state.messages.length - 1) + 1;
 				break;
 			case 'assistant-start':
-				this.state.messages.push({ id: event.id, order: event.order, runId: event.runId, role: 'assistant', text: '', status: 'streaming' });
+				this.state.messages.push({ id: event.id, order: event.order, runId: event.runId, timestamp: event.timestamp, role: 'assistant', text: '', status: 'streaming' });
 				this.state.historyTotal = (this.state.historyTotal ?? this.state.messages.length - 1) + 1;
 				this.state.error = null;
 				break;
@@ -3382,11 +3382,11 @@ class SingleAgentService {
 					const attachments = userAttachments(message);
 					const preview = limitHistoryAttachments([{ id: this.nextId('user'), order: this.timelineOrder++, role: 'user', status: 'done', text: userText(message), attachments }])[0]!;
 					if (attachments?.length) this.liveMessageAttachments.set(preview.id, attachments);
-					this.fire({ type: 'user-message', id: preview.id, order: preview.order, runId: run?.id, text: preview.text, attachments: preview.attachments, attachmentsOmitted: preview.attachmentsOmitted, attachmentReferences: preview.attachmentReferences });
+					this.fire({ type: 'user-message', id: preview.id, order: preview.order, runId: run?.id, timestamp: timestampOf(message.timestamp) ?? undefined, text: preview.text, attachments: preview.attachments, attachmentsOmitted: preview.attachmentsOmitted, attachmentReferences: preview.attachmentReferences });
 				} else if (message.role === 'assistant') {
 					this.finishInterruptedAssistant();
 					this.assistantId = this.nextId('assistant');
-					this.fire({ type: 'assistant-start', id: this.assistantId, order: this.timelineOrder++, runId: this.conversationRuns?.begin().id });
+					this.fire({ type: 'assistant-start', id: this.assistantId, order: this.timelineOrder++, runId: this.conversationRuns?.begin().id, timestamp: timestampOf(message.timestamp) ?? undefined });
 					if (this.conversationRuns) this.conversationRuns.hasMessages = true;
 				}
 				return;
@@ -5643,8 +5643,9 @@ function historyTimeline(entries: SessionEntry[], liveRun?: UiConversationRun | 
 		}
 		if (entry.type !== 'message') continue;
 		const message = entry.message;
+		const timestamp = timestampOf(message.timestamp) ?? timestampOf(entry.timestamp) ?? undefined;
 		if (message.role === 'user') {
-			messages.push({ id: entry.id, order: nextOrder++, runId, role: 'user', text: userText(message), attachments: userAttachments(message), status: 'done' });
+			messages.push({ id: entry.id, order: nextOrder++, runId, timestamp, role: 'user', text: userText(message), attachments: userAttachments(message), status: 'done' });
 		} else if (message.role === 'assistant') {
 			const text = assistantText(message);
 			const errorMessage = message.stopReason === 'error' ? message.errorMessage || '模型调用失败' : undefined;
@@ -5655,6 +5656,7 @@ function historyTimeline(entries: SessionEntry[], liveRun?: UiConversationRun | 
 					runId,
 					order: nextOrder++,
 					role: 'assistant',
+					timestamp,
 					text,
 					...thinking,
 					status: message.stopReason === 'aborted' || errorMessage ? 'error' : 'done',
@@ -5812,10 +5814,10 @@ export function toolResultImages(value: unknown): Pick<UiToolActivity, 'images'>
 	return { images: images.length > 0 ? images : null };
 }
 
-/** Parse persisted entry timestamps; null keeps legacy history renderable. */
-function timestampOf(value: string | undefined): number | null {
-	if (!value) return null;
-	const parsed = Date.parse(value);
+/** Parse SDK message or persisted entry timestamps; never infer missing times. */
+function timestampOf(value: string | number | undefined): number | null {
+	if (value === undefined || value === '') return null;
+	const parsed = typeof value === 'number' ? new Date(value).getTime() : Date.parse(value);
 	return Number.isFinite(parsed) ? parsed : null;
 }
 

@@ -423,8 +423,9 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .pd-user-text-toggle { display: inline-flex; align-items: center; gap: 3px; margin-top: 4px; padding: 2px 0; border: 0; background: none; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); cursor: pointer; }
 .pd-user-text-toggle:hover { color: var(--pd-text); }
 /* Hover actions on sent messages (zcode pattern): revealed by row hover or keyboard focus. */
-.pd-message-actions { display: flex; align-items: center; gap: 2px; margin-top: 4px; opacity: 0; transition: opacity var(--pd-motion-fast) var(--pd-ease-enter); }
+.pd-message-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; max-width: 100%; margin-top: 4px; opacity: 0; transition: opacity var(--pd-motion-fast) var(--pd-ease-enter); }
 .pd-message-row.is-user:hover .pd-message-actions, .pd-message-row.is-assistant:hover .pd-message-actions, .pd-message-actions:focus-within { opacity: 1; }
+.pd-message-timestamp { margin-inline-start: 8px; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); font-variant-numeric: tabular-nums; line-height: 26px; white-space: nowrap; }
 /* Hidden user actions overlap the next row's top edge instead of reserving a blank band. */
 .pd-message-row.is-user .pd-message-actions { position: relative; z-index: var(--pd-z-raised); margin-bottom: -18px; }
 .pd-message-action { display: flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: var(--pd-radius-sm); background: transparent; color: var(--pd-text); }

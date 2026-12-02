@@ -18,6 +18,13 @@ import { SideQuestionRegion } from './SideQuestion';
 import { useMessageStreamShowReasoning } from '../messageStreamShowReasoning';
 import { TranscriptSearchContext } from '../transcriptSearch';
 import { StreamingContentContext } from '../streamingContent';
+import { formatMessageTimestamp } from '../messageTimestamp';
+
+const MessageTimestamp = memo(function MessageTimestamp({ timestamp }: { timestamp?: number }) {
+	const { locale } = useT();
+	const time = formatMessageTimestamp(timestamp, locale);
+	return time ? <time className="pd-message-timestamp" dateTime={time.iso} title={time.title} aria-label={time.title}>{time.label}</time> : null;
+});
 
 function AttachmentPreview({ attachment }: { attachment: UiAttachment }) {
 	const { t } = useT();
@@ -211,6 +218,7 @@ const UserMessageItem = memo(function UserMessageItem({ message, highlighted, fi
 					<HoverTooltip title={t(copied ? 'message.copied' : 'message.copy')}><button type="button" className="pd-message-action" onClick={() => void copy()} disabled={!message.text} aria-label={t(copied ? 'message.copied' : 'message.copy')}><Icon name={copied ? 'check' : 'copy'} width="14" height="14" /></button></HoverTooltip>
 					{canEdit && <HoverTooltip title={t('message.edit')}><button type="button" className="pd-message-action" onClick={startEdit} aria-label={t('message.edit')}><Icon name="pencil" width="14" height="14" /></button></HoverTooltip>}
 					<HoverTooltip title={t('sideQuestion.action')} description={t('sideQuestion.placeholder')}><button type="button" className="pd-message-action" onClick={() => useChatStore.getState().openSideQuestion(message.id)} aria-label={t('sideQuestion.action')}><Icon name="spark" width="14" height="14" /></button></HoverTooltip>
+					<MessageTimestamp timestamp={message.timestamp} />
 				</div>
 				<SideQuestionRegion anchorEntryId={message.id} />
 			</div>
@@ -320,6 +328,7 @@ const AssistantMessageItem = memo(function AssistantMessageItem({ message, highl
 							const anchor = sideQuestionAnchorFor(useChatStore.getState().messages, message.id);
 							if (anchor) useChatStore.getState().openSideQuestion(anchor);
 						}} aria-label={t('sideQuestion.action')}><Icon name="spark" width="14" height="14" /></button></HoverTooltip>
+						<MessageTimestamp timestamp={message.timestamp} />
 					</div>
 				)}
 			</div>

@@ -6,17 +6,18 @@
 [data-fleet-state='paused'], [data-fleet-state='stopped'], [data-fleet-state='rejected'], [data-fleet-state='partial'] { --pd-fleet-tone: var(--pd-warning); }
 .pd-fleet-workspace { display: flex; position: relative; flex: 1; min-width: 0; min-height: 0; container-type: inline-size; }
 .pd-fleet-workspace > .pd-conversation-body { min-width: 0; }
+.pd-fleet-workspace > .pd-conversation-surface { flex: 1; min-width: 0; min-height: 0; }
 .pd-fleet-card { flex: 0 0 auto; width: min(calc(100% - 44px), 780px); margin: 0 auto 6px; }
 .pd-fleet-strip { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 34px; padding: 6px 10px; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-lg); background: var(--pd-surface); color: var(--pd-text-subtle); font: inherit; font-size: var(--pd-font-xs); cursor: pointer; }
 .pd-fleet-strip:hover { background: var(--pd-surface-hover); }
 .pd-fleet-strip-title { color: var(--pd-text); font-weight: var(--pd-weight-medium); }
 .pd-fleet-summary { flex: 1; text-align: start; }
-.pd-fleet-avatars { display: flex; padding-inline-end: 3px; }
+.pd-fleet-avatars { display: flex; align-items: center; gap: 3px; padding-inline-end: 3px; }
 .pd-fleet-avatars > span { display: grid; place-items: center; width: 22px; height: 22px; margin-inline-start: -3px; border: 2px solid var(--pd-surface); border-radius: 50%; background: color-mix(in srgb, var(--pd-fleet-tone) 14%, var(--pd-surface)); color: var(--pd-fleet-tone); font-size: 10px; }
 .pd-fleet-glyph { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 18px; height: 18px; color: var(--pd-fleet-tone); }
 .pd-fleet-glyph[data-fleet-state='running'] > svg { animation: pd-spin 1.1s linear infinite; }
 .pd-fleet-sidepanel { display: flex; flex-direction: column; flex: 0 0 360px; width: 360px; min-width: 0; min-height: 0; border-inline-start: 1px solid var(--pd-border); background: var(--pd-bg); color: var(--pd-text); outline: none; }
-.pd-fleet-panel-header { display: flex; align-items: center; gap: 8px; min-height: 45px; padding: 0 14px; border-bottom: 1px solid var(--pd-border-soft); }
+.pd-fleet-panel-header { display: flex; align-items: center; gap: 8px; min-height: 45px; padding: 0 18px; border-bottom: 1px solid var(--pd-border-soft); background: var(--pd-header); }
 .pd-fleet-panel-header h3 { margin: 0; font-size: var(--pd-font-sm); font-weight: var(--pd-weight-semibold); }
 .pd-fleet-panel-header > span { color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
 .pd-fleet-panel-header > button { margin-inline-start: auto; }
@@ -26,14 +27,14 @@
 .pd-fleet-sidepanel button:disabled { opacity: .5; cursor: default; }
 .pd-fleet-sidepanel button:focus-visible, .pd-fleet-strip:focus-visible { outline: 2px solid var(--pd-focus-border); outline-offset: -2px; }
 .pd-fleet-panel-scroll, .pd-fleet-detail-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
-.pd-fleet-panel-scroll { padding: 14px 8px; }
-.pd-fleet-group + .pd-fleet-group { margin-top: 22px; }
-.pd-fleet-group > h4 { display: flex; align-items: center; gap: 6px; margin: 0 6px 8px; font-size: var(--pd-font-xs); font-weight: var(--pd-weight-medium); color: var(--pd-text-subtle); }
+.pd-fleet-panel-scroll { padding: 24px 16px; }
+.pd-fleet-group + .pd-fleet-group { margin-top: 30px; }
+.pd-fleet-group > h4 { display: flex; align-items: center; gap: 6px; margin: 0 8px 12px; font-size: var(--pd-font-sm); font-weight: var(--pd-weight-medium); color: var(--pd-text-subtle); }
 .pd-fleet-group > h4 span { color: var(--pd-text-weak); font-variant-numeric: tabular-nums; }
 .pd-fleet-runs, .pd-fleet-children { margin: 0; padding: 0; list-style: none; }
 .pd-fleet-children { margin-inline-start: 20px; padding-inline-start: 6px; border-inline-start: 1px solid var(--pd-border-soft); }
-.pd-fleet-node-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 60px; padding: 8px 6px; border: 0; border-radius: var(--pd-radius-md); background: transparent; text-align: start; color: var(--pd-text-weak); }
-.pd-fleet-avatar { position: relative; display: grid; place-items: center; flex: 0 0 28px; width: 28px; height: 28px; border-radius: 9px; background: color-mix(in srgb, var(--pd-fleet-tone) 10%, var(--pd-surface)); color: var(--pd-text-subtle); font: var(--pd-weight-medium) var(--pd-font-sm) var(--pd-font-mono); }
+.pd-fleet-node-row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 54px; padding: 8px; border: 0; border-radius: var(--pd-radius-md); background: transparent; text-align: start; color: var(--pd-text-weak); }
+.pd-fleet-avatar { position: relative; display: grid; place-items: center; flex: 0 0 28px; width: 28px; height: 28px; }
 .pd-fleet-avatar .pd-fleet-glyph { position: absolute; right: -5px; bottom: -5px; border: 2px solid var(--pd-bg); border-radius: 50%; background: var(--pd-bg); }
 .pd-fleet-node-copy { display: flex; flex: 1; flex-direction: column; gap: 5px; min-width: 0; }
 .pd-fleet-node-label, .pd-fleet-node-preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -41,6 +42,7 @@
 .pd-fleet-node-preview { color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
 .pd-fleet-node-meta { display: flex; flex: 0 0 auto; flex-direction: column; align-items: flex-end; gap: 5px; font-size: var(--pd-font-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .pd-fleet-node-state { color: var(--pd-fleet-tone); }
+.pd-fleet-show-more { display: block; width: calc(100% - 40px); min-height: 36px; margin: 8px 0 0 40px; padding: 6px 8px; border: 0; border-radius: var(--pd-radius-md); background: transparent; color: var(--pd-text-subtle); text-align: start; font-size: var(--pd-font-sm); font-weight: var(--pd-weight-medium); }
 /* One dispatch of several agents: a light heading over its lanes, not another agent row. */
 .pd-fleet-batch-row { display: flex; align-items: center; gap: 7px; width: 100%; min-height: 30px; padding: 4px 6px; border: 0; border-radius: var(--pd-radius-md); background: transparent; text-align: start; color: var(--pd-text-weak); font: inherit; font-size: var(--pd-font-xs); cursor: pointer; }
 .pd-fleet-batch-row:hover { background: var(--pd-surface-hover); }

@@ -55,12 +55,12 @@ export default async function subagentScenarios(review) {
   await review.assert('document.querySelector("[data-subagent-disclosure]")?.getAttribute("aria-expanded") === "false"', 'Delegation records stay compact while running');
   await review.click('.pd-fleet-strip');
   await review.waitFor('document.querySelectorAll(".pd-fleet-node-row").length === 9');
-  await review.assert('[...document.querySelectorAll(".pd-fleet-group > h4")].map(x=>x.textContent).join("|") === "进行中5|已结束4"', 'Completed lanes move to Done even while their workflow is active');
+  await review.assert('[...document.querySelectorAll(".pd-fleet-group > h4")].map(x=>x.textContent).join("|") === "进行中· 5|已结束· 4"', 'Completed lanes move to Done even while their workflow is active');
   await review.assert('document.querySelectorAll(".pd-fleet-group")[1].textContent.includes("组件审查") && !document.querySelectorAll(".pd-fleet-group")[0].textContent.includes("组件审查")', 'A completed step appears only in the completed group');
   await review.assert('document.querySelector(".pd-fleet-panel-header span")?.textContent === "9" && document.querySelector(".pd-fleet-summary")?.textContent === "5 个进行中"', 'The panel and entry strip count agents, so one parallel call of two reads as two');
   await review.assert('(() => { const batch=[...document.querySelectorAll(".pd-fleet-batch")].find(x=>x.querySelector(".pd-fleet-batch-label")?.textContent === "rea-analyst"); return Boolean(batch) && !batch.querySelector(":scope > .pd-fleet-node-row") && batch.querySelector(".pd-fleet-batch-count").textContent === "2 个子代理" && [...batch.querySelectorAll(".pd-fleet-children .pd-fleet-node-label")].map(x=>x.textContent).join("|") === "analyst-supplement-1|analyst-fix-1"; })()', 'A parallel dispatch is a heading over its two agents; a repeated name is shown once beside the count');
   await review.assert('(() => { const labels=[...document.querySelectorAll(".pd-fleet-node-label")].map(x=>x.textContent); return labels.includes("analyst-solo-1") && !labels.includes("rea-analyst"); })()', 'A single-lane run shows as one agent row named after its lane');
-  await review.assert('document.querySelector(".pd-fleet-node-preview")?.textContent.includes("检查代理状态")', 'Exact run IDs connect the task preview with its delegation record');
+  await review.assert('document.querySelector(".pd-fleet-node-row")?.title.includes("检查代理状态")', 'Exact run IDs connect the compact row tooltip with its delegation record');
   await review.assert('(() => { const p=document.querySelector(".pd-fleet-sidepanel").getBoundingClientRect(), c=document.querySelector(".pd-conversation-body").getBoundingClientRect(); return c.right <= p.left+1 && p.width === 360; })()', 'Wide layout keeps chat and agents side by side');
   await review.screenshot('subagents-overview');
   await review.click('.pd-fleet-batch-row[aria-label^="rea-analyst ·"]');

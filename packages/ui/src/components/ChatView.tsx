@@ -14,6 +14,7 @@ import { useExtensionRequestPending } from './ExtensionDialogHost';
 import { Composer } from './Composer';
 import { GoalBeacon } from './GoalBeacon';
 import { FleetCard, SubagentWorkspace } from './FleetCard';
+import { ConversationSummaryDock } from './ConversationSummaryLayout';
 import { BackgroundTasksBar } from './BackgroundTasksBar';
 import { ChangesCard } from './ComposerChanges';
 import { ChangesDialog } from './ChangesDialog';
@@ -789,6 +790,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 			{historyControls && <div className="pd-compact-controls">{historyControls}</div>}
 
 			<SubagentWorkspace>
+			<div className="pd-conversation-surface">
 			<div ref={bodyRef} className={`pd-conversation-body${settledEmpty ? ' is-empty' : ''}${extensionRequestPending ? ' has-extension-request' : ''}`}>
 				<div className="pd-chat-content">
 					{/* zcode-style slim switch indicator: overlays the kept conversation instead of blanking it. */}
@@ -860,6 +862,8 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 				<BackgroundTasksBar />
 				<ProjectOfferBar />
 				<Composer header={showProjectBar ? <ComposerContextBar /> : undefined} onOpenModelManagement={onOpenModelManagement} />
+			</div>
+			<ConversationSummaryDock />
 			</div>
 			</SubagentWorkspace>
 			{changesReview !== null && reviewItems.length > 0 && <ChangesDialog

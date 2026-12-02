@@ -819,7 +819,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				if (replacesPending) pending!.echoed = true;
 				set((s) => ({
 					...acceptedSessionTitle(s, event.text),
-					messages: [...s.messages.filter(message => !replacesPending || message.id !== pending!.message.id), { id: event.id, order: event.order, runId: event.runId, role: 'user', text: event.text, attachments: event.attachments, attachmentsOmitted: event.attachmentsOmitted, attachmentReferences: event.attachmentReferences, status: 'done' }],
+					messages: [...s.messages.filter(message => !replacesPending || message.id !== pending!.message.id), { id: event.id, order: event.order, runId: event.runId, timestamp: event.timestamp, role: 'user', text: event.text, attachments: event.attachments, attachmentsOmitted: event.attachmentsOmitted, attachmentReferences: event.attachmentReferences, status: 'done' }],
 					historyTotal: s.historyTotal + (replacesPending ? 0 : 1),
 					timelineRevision: s.timelineRevision + 1,
 				}));
@@ -830,7 +830,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 			}
 			case 'assistant-start':
 				set((s) => ({
-					messages: [...s.messages, { id: event.id, order: event.order, runId: event.runId, role: 'assistant', text: '', status: 'streaming' }],
+					messages: [...s.messages, { id: event.id, order: event.order, runId: event.runId, timestamp: event.timestamp, role: 'assistant', text: '', status: 'streaming' }],
 					historyTotal: s.historyTotal + 1,
 					timelineRevision: s.timelineRevision + 1,
 					error: null,

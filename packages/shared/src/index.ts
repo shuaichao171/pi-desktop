@@ -516,6 +516,8 @@ export interface UiSessionPeek {
 export interface UiMessage {
   id: string;
   runId?: string;
+  /** Recorded message time in epoch milliseconds; absent when the source has no timestamp. */
+  timestamp?: number;
   /** Stable position in the session timeline, shared with tool activities. */
   order: number;
   role: 'user' | 'assistant' | 'system';
@@ -726,9 +728,9 @@ export type AgentUiEvent =
   | { type: 'model'; agent?: UiAgentDescriptor; model: string; modelName?: string | null; modelProvider: string; thinkingLevel: UiThinkingLevel; availableThinkingLevels: UiThinkingLevel[]; contextUsage: UiContextUsage | null }
   | { type: 'context-usage'; contextUsage: UiContextUsage | null }
   | { type: 'thinking-level'; level: UiThinkingLevel }
-  | { type: 'user-message'; id: string; order: number; text: string; attachments?: UiAttachment[]; attachmentsOmitted?: number; attachmentReferences?: UiAttachmentReference[]; runId?: string }
+  | { type: 'user-message'; id: string; order: number; timestamp?: number; text: string; attachments?: UiAttachment[]; attachmentsOmitted?: number; attachmentReferences?: UiAttachmentReference[]; runId?: string }
   | { type: 'system-message'; id: string; order: number; text: string; systemKind?: 'compaction' | 'branch-summary' | 'custom' | 'extension-notice' | 'subagent-notify' | 'goal-audit' | 'background-task'; runId?: string }
-  | { type: 'assistant-start'; id: string; order: number; runId?: string }
+  | { type: 'assistant-start'; id: string; order: number; timestamp?: number; runId?: string }
   | { type: 'run'; run: UiConversationRun }
   | { type: 'assistant-delta'; id: string; delta: string }
   | ({ type: 'assistant-thinking'; id: string } & UiThinkingOutput)

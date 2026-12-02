@@ -5,6 +5,8 @@ import { useT } from '../i18n';
 import { operationFeedback } from '../operationFeedback';
 import { ConversationMarkdown } from './ConversationMarkdown';
 import { Icon, type IconName } from './Icons';
+import { SubagentAvatar } from './SubagentAvatar';
+import { fleetAgents as agentsOf, isSubagentBatch as isBatch, relativeSubagentTime, subagentHistoryPage, SUBAGENT_HISTORY_PAGE_SIZE } from '../subagentPresentation';
 import './fleetCard.css';
 
 type Command = 'subagents-stop' | 'subagents-steer';
@@ -36,20 +38,6 @@ function findNode(nodes: UiSubagentFleetNode[], id: string): UiSubagentFleetNode
 		const child = node.children && findNode(node.children, id);
 		if (child) return child;
 	}
-}
-
-/**
- * The plugin reports one dispatch (parallel, chain or workflow) as a run whose
- * `step` children are the agents doing the work, labelled with every agent name
- * joined ("analyst, analyst"). That run is a batch head, not one more agent.
- */
-const isBatch = (node: UiSubagentFleetNode) => node.kind !== 'host-step' && Boolean(node.children?.some((child) => child.kind === 'step'));
-
-/** The agents a node stands for: batch heads only through their lanes; host monitor rows never count. */
-function agentsOf(node: UiSubagentFleetNode): UiSubagentFleetNode[] {
-	if (node.kind === 'host-step') return [];
-	const nested = (node.children ?? []).flatMap(agentsOf);
-	return isBatch(node) ? nested : [node, ...nested];
 }
 
 /** A batch with a single lane is just that agent; its row shows the lane's own name. */
@@ -95,7 +83,7 @@ export function FleetCard() {
 			<Icon name="plugins" width="15" height="15" />
 			<span className="pd-fleet-strip-title">{t('fleet.title')}</span>
 			<span className="pd-fleet-summary">{t(running ? 'fleet.activeCount' : 'fleet.total', { count: running || shown.length })}</span>
-			<span className="pd-fleet-avatars" aria-hidden="true">{shown.slice(0, 3).map((node) => <span key={`${node.kind}:${node.id}`} data-fleet-state={node.state}>{node.label.slice(0, 1).toUpperCase()}</span>)}</span>
+			<span className="pd-fleet-avatars" aria-hidden="true">{shown.slice(0, 4).map((node) => <SubagentAvatar key={`${node.kind}:${node.id}`} id={node.id} size={20} />)}</span>
 			<Icon name={context.open ? 'chevronRight' : 'panel'} width="14" height="14" />
 		</button>
 	</div>;
@@ -120,7 +108,7 @@ function InspectContent({ reply }: { reply: UiSubagentInspectReply }) {
 
 /** Owns presentation and on-demand commands; the current session's snapshots stay authoritative. */
 export function SubagentWorkspace({ children }: { children: ReactNode }) {
-	const { t } = useT();
+	const { t, locale } = useT();
 	const bridge = useChatStore((s) => s.bridge);
 	const sessionId = useChatStore((s) => s.sessionId);
 	const cwd = useChatStore((s) => s.cwd);
@@ -146,10 +134,12 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 	const [steering, setSteering] = useState(false);
 	const [message, setMessage] = useState('');
 	const [now, setNow] = useState(Date.now);
+	const [historyLimit, setHistoryLimit] = useState(SUBAGENT_HISTORY_PAGE_SIZE);
 	useLayoutEffect(() => {
 		viewRevision.current += 1;
 		inspectId.current = null;
 		setOpen(false); setSelection(null); setRequest(null); setAcceptedReply(null); setSteering(false); setMessage(''); setPending(false); setCommands(new Set());
+		setHistoryLimit(SUBAGENT_HISTORY_PAGE_SIZE);
 		actionRef.current = null;
 		return () => { inspectId.current = null; actionRef.current = null; };
 	}, [scope]);
@@ -159,6 +149,7 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 		return () => { active = false; };
 	}, [scope, agentId, fleet?.source]);
 	const runs = useMemo(() => fleet?.runs ?? [], [fleet]);
+	const page = useMemo(() => subagentHistoryPage(runs, historyLimit), [runs, historyLimit]);
 	const hasRuns = runs.length > 0;
 	useEffect(() => {
 		if (!hasRuns) { viewRevision.current += 1; inspectId.current = null; setOpen(false); setSelection(null); setRequest(null); setAcceptedReply(null); setSteering(false); setMessage(''); }
@@ -172,11 +163,11 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 	const activityByRun = useMemo(() => new Map(activities.flatMap((item) => item.subagent?.runId ? [[item.subagent.runId, item.subagent] as const] : [])), [activities]);
 	const ticking = open && runs.some(subagentFleetNodeHasActive);
 	useEffect(() => {
-		if (!ticking) return;
+		if (!open) return;
 		setNow(Date.now());
-		const timer = window.setInterval(() => setNow(Date.now()), 1000);
+		const timer = window.setInterval(() => setNow(Date.now()), ticking ? 1000 : 60_000);
 		return () => window.clearInterval(timer);
-	}, [ticking]);
+	}, [open, ticking]);
 	const back = useCallback(() => {
 		viewRevision.current += 1;
 		inspectId.current = null;
@@ -266,6 +257,7 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 	}, [runs, back]);
 	const batchCount = (node: UiSubagentFleetNode) => t(node.kind === 'workflow' ? 'fleet.batchSteps' : 'fleet.batchAgents', { count: agentsOf(node).length });
 	const renderRow = (node: UiSubagentFleetNode, rootId: string, live: boolean): ReactNode => {
+		if (node.kind === 'host-step') return null;
 		const lane = soleLane(node);
 		const children = lane ? lane.children : node.children;
 		const rows = children?.map((child) => renderRow(child, rootId, live)).filter(Boolean);
@@ -288,23 +280,24 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 			</li>;
 		}
 		const agent = lane ?? node;
-		if (isLive(agent) !== live) return rows?.length ? rows : null;
+		if (isLive(agent) !== live || !page.visible.has(agent)) return rows?.length ? rows : null;
 		const activity = node.activity ?? lane?.activity;
 		const label = displayLabel(node);
 		const task = node.task ?? lane?.task ?? activityByRun.get(node.id)?.task;
+		const timestamp = agent.endedAt ?? agent.updatedAt ?? agent.startedAt;
+		const time = live ? elapsed(agent, now) : relativeSubagentTime(timestamp, now, locale);
 		return <li className="pd-fleet-node" key={`${node.kind}:${node.id}`} data-fleet-state={agent.state}>
-			<button type="button" className="pd-fleet-node-row" data-subagent-id={node.id} onClick={() => choose(node, rootId)}>
-				<span className="pd-fleet-avatar" aria-hidden="true">{label.slice(0, 1).toUpperCase()}<StateGlyph state={agent.state} /></span>
-				<span className="pd-fleet-node-copy"><span className="pd-fleet-node-label">{label}</span><span className="pd-fleet-node-preview" title={task ?? undefined}>{task ?? node.hostStep?.detail ?? activity?.currentTool ?? t(`fleet.state.${agent.state}`)}</span></span>
-				<span className="pd-fleet-node-meta"><span className="pd-fleet-node-state">{t(`fleet.state.${agent.state}`)}</span><time>{elapsed(agent, now)}</time></span>
-				<Icon name="chevronRight" width="12" height="12" />
+			<button type="button" className="pd-fleet-node-row" data-subagent-id={node.id} onClick={() => choose(node, rootId)} title={[task, t(`fleet.state.${agent.state}`)].filter(Boolean).join(' · ')}>
+				<span className="pd-fleet-avatar" aria-hidden="true"><SubagentAvatar id={agent.id} size={28} />{agent.state !== 'complete' && <StateGlyph state={agent.state} />}</span>
+				<span className="pd-fleet-node-copy"><span className="pd-fleet-node-label">{label}</span>{live && activity?.currentTool && <span className="pd-fleet-node-preview">{activity.currentTool}</span>}</span>
+				<span className="pd-fleet-node-meta">{!live && agent.state !== 'complete' && <span className="pd-fleet-node-state">{t(`fleet.state.${agent.state}`)}</span>}{time && <time>{time}</time>}</span>
 			</button>
 			{nested}
 		</li>;
 	};
 	// Counts are agents, not dispatches: one parallel call of two agents reads as 2.
-	const agents = runs.flatMap(agentsOf);
-	const activeCount = agents.filter(isLive).length;
+	const agents = page.agents;
+	const activeCount = page.active.length;
 	return <FleetContext.Provider value={{ open, panelId, targets, toggle: () => { if (open) close(); else { triggerRef.current = document.activeElement as HTMLElement; setOpen(true); } }, openRun: (target) => { triggerRef.current = document.activeElement as HTMLElement; setOpen(true); const rootNode = runs.find((run) => run.id === target.rootId); const node = rootNode && findNode([rootNode], target.nodeId); if (node) choose(node, target.rootId); } }}>
 		<div className={`pd-fleet-workspace${open && runs.length ? ' has-subagents-panel' : ''}`}>
 			{children}
@@ -330,7 +323,7 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 					{[true, false].map((live) => {
 						const rows = runs.map((node) => renderRow(node, node.id, live)).filter(Boolean);
 						const title = live ? 'fleet.active' : 'fleet.done';
-						return rows.length > 0 && <section className="pd-fleet-group" key={title}><h4>{t(title)}<span>{live ? activeCount : agents.length - activeCount}</span></h4><ul className="pd-fleet-runs">{rows}</ul></section>;
+						return <section className="pd-fleet-group" key={title} data-fleet-group={live ? 'active' : 'finished'}><h4>{t(title)}<span>· {live ? activeCount : page.finished.length}</span></h4>{rows.length > 0 ? <ul className="pd-fleet-runs">{rows}</ul> : <p className="pd-fleet-empty">{t(live ? 'fleet.noActive' : 'fleet.noFinished')}</p>}{!live && page.remaining > 0 && <button className="pd-fleet-show-more" type="button" onClick={() => setHistoryLimit(limit => limit + SUBAGENT_HISTORY_PAGE_SIZE)}>{t('fleet.showMore', { count: Math.min(SUBAGENT_HISTORY_PAGE_SIZE, page.remaining) })}</button>}</section>;
 					})}
 					{fleet && fleet.omittedRuns + fleet.omittedChildren > 0 && <p className="pd-fleet-empty">{t('fleet.omitted', { count: fleet.omittedRuns + fleet.omittedChildren })}</p>}
 				</div>}

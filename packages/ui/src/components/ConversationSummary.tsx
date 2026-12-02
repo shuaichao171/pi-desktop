@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useSummaryLayout } from './ConversationSummaryLayout';
+import { SubagentAvatar } from './SubagentAvatar';
 import {
 	isSubagentFleetNodeActive,
-	subagentFleetHasActive,
 	type McpFeaturesBridge,
 	type UiMcpSnapshot,
 	type UiSubagentFleetNode,
@@ -59,8 +61,8 @@ function projectNameFromCwd(cwd: string | null): string {
 }
 
 /**
- * Codex-inspired conversation summary popover anchored to the top-right of the
- * conversation header: Changes (repo · branch), Subagents drill-down, and MCP
+ * Responsive conversation summary: an embedded rail on wide panes and an
+ * anchored popover on narrow panes. Changes, Subagent panel entry, and MCP
  * Sources with direct links to MCP settings and Plugins.
  */
 export function ConversationSummary({
@@ -84,7 +86,11 @@ export function ConversationSummary({
 	const activities = useChatStore((s) => s.activities);
 	const fileChanges = useChatStore((s) => s.fileChanges);
 	const [open, setOpen] = useState(false);
-	const [view, setView] = useState<'root' | 'subagents'>('root');
+	const [subagentsExpanded, setSubagentsExpanded] = useState(true);
+	const layout = useSummaryLayout();
+	const sessionId = useChatStore((s) => s.sessionId);
+	const docked = Boolean(layout?.docked && layout.dock);
+	const visible = docked || open;
 	const [gitStatus, setGitStatus] = useState<WorkspaceGitStatus | null>(null);
 	const [mcpSnapshot, setMcpSnapshot] = useState<UiMcpSnapshot | null>(null);
 	const [sourcesLoading, setSourcesLoading] = useState(false);
@@ -94,9 +100,10 @@ export function ConversationSummary({
 	const requestId = useRef(0);
 	useEffect(() => { setOpen(false); setGitStatus(null); setBranchRequest(undefined); setFeatureRequest(undefined); }, [cwd, bridge]);
 
+	useEffect(() => { setOpen(false); }, [layout?.wide, cwd, sessionId]);
 	useEffect(() => {
-		if (!open) return;
-		setView('root');
+		setGitStatus(null); setMcpSnapshot(null);
+		if (!visible) return;
 		let cancelled = false;
 		if (cwd && typeof bridge?.getWorkspaceGitStatus === 'function') {
 			void bridge.getWorkspaceGitStatus().then(
@@ -118,16 +125,15 @@ export function ConversationSummary({
 			setSourcesLoading(false);
 		}
 		return () => { cancelled = true; };
-	}, [open, bridge, cwd]);
+	}, [visible, bridge, cwd, sessionId, fileChanges]);
 
-	const hasLiveFleet = subagentFleetHasActive(subagentFleet);
 	const subagentRows = useMemo<SummarySubagentRow[]>(() => {
 		const rows: SummarySubagentRow[] = [];
 		const seenRunIds = new Set<string>();
 		const activityTaskByRun = new Map(
 			activities.flatMap((item) => item.subagent?.runId ? [[item.subagent.runId, item.subagent.task] as const] : []),
 		);
-		if (hasLiveFleet && subagentFleet) {
+		if (subagentFleet) {
 			for (const { rootId, node } of flattenFleetAgents(subagentFleet.runs)) {
 				seenRunIds.add(node.id);
 				rows.push({
@@ -152,14 +158,14 @@ export function ConversationSummary({
 			});
 		}
 		return rows;
-	}, [activities, hasLiveFleet, subagentFleet, t]);
+	}, [activities, subagentFleet, t]);
 
 	const activeSubagents = useMemo(() => {
-		if (hasLiveFleet && subagentFleet) {
+		if (subagentFleet) {
 			return flattenFleetAgents(subagentFleet.runs).filter(({ node }) => isSubagentFleetNodeActive(node)).length;
 		}
 		return subagentRows.filter((row) => row.status === 'running').length;
-	}, [hasLiveFleet, subagentFleet, subagentRows]);
+	}, [subagentFleet, subagentRows]);
 
 	const sourceRows = useMemo<SummarySourceRow[]>(() => {
 		if (!mcpSnapshot) return [];
@@ -204,32 +210,8 @@ export function ConversationSummary({
 		if ((action === 'push' || action === 'worktree') && anchor) setFeatureRequest({ requestId: ++requestId.current, view: action === 'push' ? 'delivery' : 'worktree', anchor });
 	}
 
-	return <>
-		<HoverTooltip title={t('chat.summary.label')}>
-			<button
-				ref={triggerRef}
-				type="button"
-				className={`pd-conversation-action-btn pd-conversation-summary-btn${open ? ' is-active' : ''}${activeSubagents > 0 ? ' has-live-subagents' : ''}`}
-				aria-label={t('chat.summary.label')}
-				aria-haspopup="dialog"
-				aria-expanded={open}
-				onClick={() => setOpen((value) => !value)}
-			>
-				<Icon name="summary" width="16" height="16" />
-			</button>
-		</HoverTooltip>
-		<ExitPresence show={Boolean(open && triggerRef.current)} surface="pd-summary-popover">
-			{open && triggerRef.current && (
-				<SidebarPopover
-					anchor={triggerRef.current}
-					align="end"
-					dialog
-					className="pd-summary-popover"
-					label={t('chat.summary.label')}
-					onClose={close}
-				>
-					{view === 'root' ? (
-						<div className="pd-summary-sections">
+	const completedSubagents = subagentRows.filter(row => row.status === 'done').length;
+	const content = (<div className="pd-summary-sections">
 							<section className="pd-summary-section" aria-label={t('chat.summary.changes')}>
 								<div className="pd-summary-heading">
 									<span>{t('chat.summary.changes')}</span>
@@ -243,23 +225,19 @@ export function ConversationSummary({
 							<hr className="pd-summary-divider" />
 
 							<section className="pd-summary-section" aria-label={t('chat.summary.subagents')}>
-								<button
-									type="button"
-									className="pd-summary-row pd-summary-subagents-trigger"
-									onClick={() => setView('subagents')}
-								>
-									<span className="pd-summary-row-label">{t('chat.summary.subagents')}</span>
-									{activeSubagents > 0 ? (
-										<span className="pd-summary-subagent-pill is-running">
-											<i aria-hidden="true" />
-											{t('chat.summary.subagentsRunning', { count: String(activeSubagents) })}
-										</span>
-									) : subagentRows.length > 0 ? (
-										<span className="pd-summary-badge">{subagentRows.length}</span>
-									) : null}
-									<Icon name="chevronRight" className="pd-summary-chevron" width="14" height="14" />
-								</button>
-							</section>
+			<button type="button" className="pd-summary-heading pd-summary-disclosure" aria-expanded={subagentsExpanded} onClick={() => setSubagentsExpanded(value => !value)}>
+				<span>{t('chat.summary.subagents')}</span><Icon name="chevronRight" className={subagentsExpanded ? 'is-expanded' : undefined} width="14" height="14" />
+			</button>
+			{subagentsExpanded && <button type="button" className="pd-summary-row pd-summary-subagents-trigger" disabled={!subagentFleet?.runs.length} onClick={() => { close(); requestOpenSubagentPanel(); }}>
+				<span className="pd-summary-agent-avatars" aria-hidden="true">{subagentRows.slice(0, 4).map(row => <SubagentAvatar key={row.key} id={row.target?.nodeId ?? row.key} size={19} />)}</span>
+				<span className="pd-summary-agent-counts">
+					{activeSubagents > 0 && <span>{t('chat.summary.subagentsRunning', { count: String(activeSubagents) })}</span>}
+					{completedSubagents > 0 && <span>{t('chat.summary.subagentsComplete', { count: String(completedSubagents) })}</span>}
+					{subagentRows.length > activeSubagents + completedSubagents && <span>{t('chat.summary.subagentsInactive', { count: String(subagentRows.length - activeSubagents - completedSubagents) })}</span>}
+					{subagentRows.length === 0 && <span>{t('chat.summary.subagentsEmpty')}</span>}
+				</span>
+			</button>}
+		</section>
 
 							<hr className="pd-summary-divider" />
 
@@ -308,56 +286,18 @@ export function ConversationSummary({
 									</button>
 								)}
 							</section>
-						</div>
-					) : (
-						<div className="pd-summary-subview">
-							<div className="pd-summary-subhead">
-								<button type="button" className="pd-summary-back" onClick={() => setView('root')}>
-									<Icon name="chevronLeft" width="14" height="14" />
-									<span>{t('chat.summary.subagents')}</span>
-								</button>
-								{hasLiveFleet && (
-									<button
-										type="button"
-										className="pd-summary-open-panel"
-										onClick={() => { close(); requestOpenSubagentPanel(); }}
-									>
-										{t('chat.summary.openFleetPanel')}
-									</button>
-								)}
-							</div>
-							{subagentRows.length === 0 ? (
-								<div className="pd-summary-empty">{t('chat.summary.subagentsEmpty')}</div>
-							) : (
-								<div className="pd-summary-sublist">
-									{subagentRows.map((row) => (
-										<button
-											key={row.key}
-											type="button"
-											className="pd-summary-subrow"
-											disabled={!row.target}
-											onClick={() => {
-												if (!row.target) return;
-												close();
-												requestOpenSubagentPanel(row.target);
-											}}
-										>
-											{row.status === 'running'
-												? <Icon name="subagents" className="pd-session-spinner is-subagents" width="13" height="13" />
-												: <span className={`pd-summary-subdot is-${row.status}`} aria-hidden="true" />}
-											<span className="pd-summary-subcopy">
-												<strong>{row.label}</strong>
-												<small>{row.detail}</small>
-											</span>
-											{row.target && <Icon name="chevronRight" className="pd-summary-chevron" width="13" height="13" />}
-										</button>
-									))}
-								</div>
-							)}
-						</div>
-					)}
-				</SidebarPopover>
-			)}
+						</div>);
+	return <>
+		<HoverTooltip title={t('chat.summary.label')}>
+			<button ref={triggerRef} type="button" className={`pd-conversation-action-btn pd-conversation-summary-btn${visible ? ' is-active' : ''}${activeSubagents > 0 ? ' has-live-subagents' : ''}`}
+				aria-label={t('chat.summary.label')} aria-haspopup={layout?.wide ? undefined : 'dialog'} aria-expanded={visible}
+				onClick={() => { if (layout?.wide) layout.toggleDock(); else setOpen(value => !value); }}>
+				<Icon name="summary" width="16" height="16" />
+			</button>
+		</HoverTooltip>
+		{docked && layout?.dock && createPortal(<div className="pd-summary-card">{content}</div>, layout.dock)}
+		<ExitPresence show={Boolean(!layout?.wide && open && triggerRef.current)} surface="pd-summary-popover">
+			{!layout?.wide && open && triggerRef.current && <SidebarPopover anchor={triggerRef.current} align="end" dialog className="pd-summary-popover pd-summary-card" label={t('chat.summary.label')} onClose={close}>{content}</SidebarPopover>}
 		</ExitPresence>
 		{branchRequest && <BranchChip openRequest={branchRequest} hideTrigger onRequestClose={() => setBranchRequest(undefined)} />}
 		{featureRequest && <WorkbenchGitFeatures openRequest={featureRequest} hideToolbar onRequestClose={() => setFeatureRequest(undefined)} />}

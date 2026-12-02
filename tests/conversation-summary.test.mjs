@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { test } from 'node:test';
+import vm from 'node:vm';
+import { isSubagentFleetNodeActive } from '../packages/shared/src/subagentFeatures.ts';
+
+const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
+const ts = require('typescript');
+const compile = name => ts.transpileModule(readFileSync(new URL(`../packages/ui/src/components/${name}.tsx`, import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const sources = { layout: compile('ConversationSummaryLayout'), summary: compile('ConversationSummary') };
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const same = (a, b) => a && b && a.length === b.length && a.every((value, index) => Object.is(value, b[index]));
+const elements = node => !node || typeof node !== 'object' ? [] : [node, ...[node.props?.children].flat(Infinity).flatMap(elements)];
+const textOf = node => node == null || node === false ? '' : typeof node !== 'object' ? String(node) : [node.props?.children].flat(Infinity).map(textOf).join(' ');
+
+function mount({ width = 1000, fleet = null, bridge = null } = {}) {
+  const hooks = new Map(), pending = [], observers = new Set(), panelCalls = [];
+  const state = { bridge, subagentFleet: fleet, activities: [], fileChanges: [], sessionId: 'session-one' };
+  let activeHooks, cursor, dirty = true, layout, dock, tree, currentWidth = width;
+  const dockElement = { parentElement: { getBoundingClientRect: () => ({ width: currentWidth }) } };
+  const triggerElement = { id: 'summary-trigger' };
+  const slot = () => activeHooks[cursor++] ?? (activeHooks[cursor - 1] = {});
+  const effect = (callback, deps) => {
+    const item = slot();
+    if (!same(item.deps, deps)) { item.deps = deps; pending.push(() => { item.cleanup?.(); item.cleanup = callback(); }); }
+  };
+  const react = {
+    createContext: initial => { const context = { current: initial }; context.Provider = { context }; return context; },
+    useContext: context => context.current,
+    useState(initial) {
+      const item = slot();
+      if (!('value' in item)) {
+        item.value = typeof initial === 'function' ? initial() : initial;
+        item.set = value => { const next = typeof value === 'function' ? value(item.value) : value; if (!Object.is(next, item.value)) { item.value = next; dirty = true; } };
+      }
+      return [item.value, item.set];
+    },
+    useRef(initial) { const item = slot(); if (!('current' in item)) item.current = initial; return item; },
+    useMemo(callback, deps) { const item = slot(); if (!same(item.deps, deps)) { item.deps = deps; item.value = callback(); } return item.value; },
+    useEffect: effect, useLayoutEffect: effect,
+  };
+  const t = (key, params) => `${key}${params?.count === undefined ? '' : `:${params.count}`}`;
+  const jsx = (type, props) => ({ type, props });
+  const load = source => {
+    const exports = {};
+    vm.runInNewContext(source, {
+      exports,
+      ResizeObserver: class {
+        constructor(callback) { this.callback = callback; }
+        observe(target) { assert.equal(target, dockElement.parentElement); observers.add(this); }
+        disconnect() { observers.delete(this); }
+      },
+      require(specifier) {
+        if (specifier === 'react') return react;
+        if (specifier === 'react/jsx-runtime') return { jsx, jsxs: jsx };
+        if (specifier === 'react-dom') return { createPortal: (children, target) => ({ type: 'portal', props: { children, target } }) };
+        if (specifier === './ConversationSummaryLayout') return layout;
+        if (specifier === '../store') return { useChatStore: select => select(state) };
+        if (specifier === '../i18n') return { useT: () => ({ t }) };
+        if (specifier === '@pidesktop/shared') return { isSubagentFleetNodeActive };
+        if (specifier === './FleetCard') return { requestOpenSubagentPanel: (...args) => panelCalls.push(args) };
+        return new Proxy({}, { get: (_target, property) => String(property) });
+      },
+    });
+    return exports;
+  };
+  layout = load(sources.layout);
+  const summary = load(sources.summary);
+  const renderComponent = (name, component, props) => {
+    if (!hooks.has(name)) hooks.set(name, []);
+    activeHooks = hooks.get(name); cursor = 0;
+    return component(props);
+  };
+  const render = () => {
+    let iterations = 0;
+    do {
+      assert.ok(++iterations < 20, 'layout effects must settle without a resize feedback loop');
+      dirty = false;
+      const provider = renderComponent('provider', layout.ConversationSummaryProvider, { children: null });
+      provider.type.context.current = provider.props.value;
+      dock = renderComponent('dock', layout.ConversationSummaryDock);
+      dock.props.ref(dockElement);
+      tree = renderComponent('summary', summary.ConversationSummary, { cwd: '/workspace/project' });
+      const trigger = elements(tree).find(node => node.type === 'button' && node.props.className?.includes('pd-conversation-summary-btn'));
+      trigger.props.ref.current = triggerElement;
+      while (pending.length) pending.shift()();
+    } while (dirty);
+    return elements(tree);
+  };
+  const find = className => render().find(node => node.props?.className?.split(' ').includes(className));
+  render();
+  return {
+    state, panelCalls, render, find, minWidth: layout.SUMMARY_DOCK_MIN_WIDTH,
+    trigger: () => find('pd-conversation-summary-btn'),
+    get dock() { render(); return dock; },
+    resize(next) { currentWidth = next; for (const observer of [...observers]) observer.callback(); render(); },
+    click(className) { const node = find(className); assert.ok(node && !node.props.disabled, `enabled ${className}`); node.props.onClick(); render(); },
+    portal: () => render().find(node => node.type === 'portal'),
+    popover: () => render().find(node => node.type === 'SidebarPopover'),
+    dispose() { for (const list of hooks.values()) for (const item of list) item.cleanup?.(); assert.equal(observers.size, 0); },
+  };
+}
+
+test('summary docks at its available-pane breakpoint and resizing narrow never opens its popover', t => {
+  const app = mount(); t.after(() => app.dispose());
+  app.resize(app.minWidth - 1);
+  assert.equal(app.dock.props.hidden, true);
+  assert.equal(app.trigger().props['aria-expanded'], false);
+  assert.equal(app.popover(), undefined);
+  app.resize(app.minWidth);
+  assert.equal(app.dock.props.hidden, false);
+  assert.ok(app.portal());
+  assert.equal(app.trigger().props['aria-expanded'], true);
+  assert.equal(app.trigger().props['aria-haspopup'], undefined);
+  app.resize(app.minWidth - 1);
+  assert.equal(app.portal(), undefined);
+  assert.equal(app.popover(), undefined);
+  assert.equal(app.trigger().props['aria-expanded'], false);
+  assert.equal(app.trigger().props['aria-haspopup'], 'dialog');
+});
+
+test('manual dock dismissal survives wide resizes and resets only when the layout mode changes', t => {
+  const app = mount({ width: 1400 }); t.after(() => app.dispose());
+  app.click('pd-conversation-summary-btn');
+  assert.equal(app.dock.props.hidden, true);
+  app.resize(1300);
+  assert.equal(app.dock.props.hidden, true);
+  assert.equal(app.portal(), undefined);
+  app.resize(900);
+  assert.equal(app.popover(), undefined);
+  app.click('pd-conversation-summary-btn');
+  assert.ok(app.popover(), 'narrow layout opens only by explicit user action');
+  app.resize(1400);
+  assert.ok(app.portal());
+  assert.equal(app.popover(), undefined);
+  app.resize(900);
+  assert.equal(app.popover(), undefined, 'the previously open narrow popover must not reopen on return');
+});
+
+test('switching conversation closes a narrow summary without dismissing the wide rail', t => {
+  const app = mount(); t.after(() => app.dispose());
+  app.click('pd-conversation-summary-btn');
+  assert.ok(app.popover());
+  app.state.sessionId = 'session-two'; app.render();
+  assert.equal(app.popover(), undefined);
+  app.resize(1400);
+  app.state.sessionId = 'session-three'; app.render();
+  assert.ok(app.portal());
+});
+
+test('completed agents remain counted and clickable; the section title only collapses its row', t => {
+  const fleet = { runs: [{ id: 'done', kind: 'subagent', label: 'Analyst', state: 'complete' }] };
+  const app = mount({ width: 1400, fleet }); t.after(() => app.dispose());
+  assert.ok(textOf(app.find('pd-summary-agent-counts')).includes('chat.summary.subagentsComplete:1'));
+  assert.equal(app.find('pd-summary-subagents-trigger').props.disabled, false);
+  app.click('pd-summary-disclosure');
+  assert.equal(app.find('pd-summary-disclosure').props['aria-expanded'], false);
+  assert.equal(app.find('pd-summary-subagents-trigger'), undefined);
+  assert.equal(app.panelCalls.length, 0, 'folding the section must not open the panel');
+  app.click('pd-summary-disclosure');
+  app.click('pd-summary-subagents-trigger');
+  assert.equal(app.panelCalls.length, 1);
+  assert.ok(app.portal(), 'opening the agents panel leaves the docked summary in place');
+});
+
+test('narrow agent row opens the panel and closes the popover while an empty fleet has no dead link', t => {
+  const app = mount({ fleet: { runs: [{ id: 'done', kind: 'subagent', label: 'Done', state: 'complete' }] } });
+  t.after(() => app.dispose());
+  app.click('pd-conversation-summary-btn');
+  app.click('pd-summary-subagents-trigger');
+  assert.equal(app.panelCalls.length, 1);
+  assert.equal(app.popover(), undefined);
+  app.state.subagentFleet = null;
+  app.click('pd-conversation-summary-btn');
+  assert.equal(app.find('pd-summary-subagents-trigger').props.disabled, true);
+  assert.ok(textOf(app.find('pd-summary-agent-counts')).includes('chat.summary.subagentsEmpty'));
+});
+
+test('source reads from a previous conversation cannot replace the new summary', async t => {
+  const requests = [];
+  const bridge = { getMcpSnapshot: () => new Promise(resolve => requests.push(resolve)) };
+  const app = mount({ width: 1400, bridge }); t.after(() => app.dispose());
+  assert.equal(requests.length, 1);
+  app.state.sessionId = 'session-two'; app.render();
+  assert.equal(requests.length, 2);
+  const snapshot = name => ({ servers: [{ id: name, name, scope: 'user', status: 'connected' }], cliServers: [] });
+  requests[1](snapshot('Current source')); await flush(); app.render();
+  requests[0](snapshot('Obsolete source')); await flush();
+  assert.ok(app.render().some(node => textOf(node) === 'Current source'));
+  assert.ok(!app.render().some(node => textOf(node).includes('Obsolete source')));
+});
