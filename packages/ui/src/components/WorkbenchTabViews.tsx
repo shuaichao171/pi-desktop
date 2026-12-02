@@ -247,7 +247,7 @@ export function WorkbenchPageView({
 	cwd: string;
 	tab: WorkbenchTabItem;
 	storageWarning?: boolean;
-	onUpdate(patch: Partial<Pick<WorkbenchTabItem, 'title' | 'path' | 'content' | 'dirty' | 'truncated'>>): void;
+	onUpdate(patch: Partial<Pick<WorkbenchTabItem, 'title' | 'path' | 'pathSaved' | 'content' | 'dirty' | 'truncated'>>): void;
 	onSaved?(path: string): void;
 }) {
 	const { t } = useT();
@@ -260,6 +260,10 @@ export function WorkbenchPageView({
 	const [loadError, setLoadError] = useState<string | null>(null);
 	const onUpdateRef = useRef(onUpdate);
 	onUpdateRef.current = onUpdate;
+	// The editor stays editable while a write is in flight; completion compares against the latest tab
+	// so only the snapshot that reached disk is acknowledged and later keystrokes survive.
+	const tabRef = useRef(tab);
+	tabRef.current = tab;
 	const needsDiskLoad = Boolean(tab.path && tab.content === undefined);
 	const canWrite = Boolean(cwd && typeof bridge?.writeWorkspaceFile === 'function');
 	const content = tab.content ?? '';
@@ -311,21 +315,36 @@ export function WorkbenchPageView({
 		if (!canWrite || saving || loadingDisk || needsDiskLoad) return;
 		const target = normalizeWorkspaceRelativePath(tab.title);
 		if (!target) return;
-		const sameSavedTarget = Boolean(tab.path && normalizeWorkspaceRelativePath(tab.path) === target);
-		// First save, saving under a different path, or saving a truncated draft
-		// must never silently clobber an existing file on disk.
-		const allowOverwrite = forceOverwrite || (sameSavedTarget && !tab.truncated);
+		const titleAtSave = tab.title;
+		const contentAtSave = content;
+		// Only a path recorded by a successful write may be overwritten silently. Drafts restored from older
+		// builds carry a `path` that merely mirrors their title, so a first save, a different path, or a
+		// truncated draft must never silently clobber an existing file on disk.
+		const ownsTarget = Boolean(tab.pathSaved && tab.path && normalizeWorkspaceRelativePath(tab.path) === target);
+		const allowOverwrite = forceOverwrite || (ownsTarget && !tab.truncated);
 		setSaving(true);
 		setStatus(null);
 		try {
-			const result = await bridge!.writeWorkspaceFile!(target, content, { overwrite: allowOverwrite });
+			const result = await bridge!.writeWorkspaceFile!(target, contentAtSave, { overwrite: allowOverwrite });
 			if (result && result.saved === false && result.reason === 'exists') {
 				setConfirmOverwritePath(target);
 				return;
 			}
 			setConfirmOverwritePath(null);
-			onUpdate({ path: target, title: target, content, dirty: false, truncated: false });
-			setStatus({ kind: 'ok', text: t('workbenchTabs.pageSaved', { path: target }) });
+			// Acknowledge only the version that was written: edits or renames made during the write stay in
+			// the tab and keep it dirty instead of being replaced by the stale snapshot.
+			const latest = tabRef.current;
+			const titleUnchanged = latest.title === titleAtSave;
+			const contentUnchanged = (latest.content ?? '') === contentAtSave;
+			onUpdate({
+				path: target,
+				pathSaved: true,
+				...(titleUnchanged ? { title: target } : {}),
+				...(contentUnchanged ? { content: contentAtSave } : {}),
+				dirty: !(titleUnchanged && contentUnchanged),
+				truncated: false,
+			});
+			setStatus({ kind: 'ok', text: t(titleUnchanged && contentUnchanged ? 'workbenchTabs.pageSaved' : 'workbenchTabs.pageSavedPendingEdits', { path: target }) });
 			onSaved?.(target);
 		} catch (error) {
 			setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) });
@@ -387,7 +406,8 @@ export function WorkbenchPageView({
 								setLoadError(null);
 								const existingContent = tab.content ?? '';
 								onUpdate({
-									path: undefined,
+								path: undefined,
+								pathSaved: undefined,
 									content: existingContent,
 									dirty: Boolean(existingContent),
 									truncated: Boolean(tab.truncated),

@@ -6,8 +6,14 @@ export interface WorkbenchTabItem {
 	id: string;
 	kind: WorkbenchTabKind;
 	title: string;
-	/** Workspace-relative file path for `file` tabs and actually-saved `page` tabs. */
+	/** Workspace-relative file path for `file` tabs and for `page` tabs bound to a file (see `pathSaved`). */
 	path?: string;
+	/**
+	 * `page` tabs: `path` was recorded by a successful write or by reopening a clean page, never by a
+	 * title keystroke. Older builds bound `path` on every title change, so only a saved path may be
+	 * overwritten without confirmation.
+	 */
+	pathSaved?: boolean;
 	/** Normalized http(s) URL for `web` tabs. */
 	url?: string;
 	/** Draft text body for `page` tabs; `undefined` on a clean saved page signals disk hydration on reopen. */
@@ -199,7 +205,7 @@ export function openNewLauncherWorkbenchTab(state: WorkbenchTabsState, launcherT
 export function updateWorkbenchTab(
 	state: WorkbenchTabsState,
 	id: string,
-	patch: Partial<Pick<WorkbenchTabItem, 'title' | 'path' | 'url' | 'content' | 'dirty' | 'truncated'>>,
+	patch: Partial<Pick<WorkbenchTabItem, 'title' | 'path' | 'pathSaved' | 'url' | 'content' | 'dirty' | 'truncated'>>,
 ): WorkbenchTabsState {
 	let changed = false;
 	const tabs = state.tabs.map((item) => {
@@ -255,12 +261,15 @@ function sanitizeTab(raw: unknown): WorkbenchTabItem | null {
 		return { id, kind, title: webTabTitle(url), url };
 	}
 	if (kind === 'page') {
-		const path = isSafeRelativePath(item.path) ? normalizeWorkspaceRelativePath(item.path) : undefined;
 		const dirty = Boolean(item.dirty);
+		const storedPath = isSafeRelativePath(item.path) ? normalizeWorkspaceRelativePath(item.path) : undefined;
 		// Saved clean pages always hydrate fresh from disk on reopen instead of trusting a cached copy.
-		if (path && !dirty) {
-			return { id, kind, title, path, dirty: false };
+		if (storedPath && !dirty) {
+			return { id, kind, title, path: storedPath, pathSaved: true, dirty: false };
 		}
+		// A dirty draft's path only counts when a successful write recorded it; a bare `path` from an
+		// older build may merely mirror the title and must not be mistaken for a saved file.
+		const path = storedPath && item.pathSaved === true ? storedPath : undefined;
 		const rawContent = typeof item.content === 'string' ? item.content : '';
 		const exceeded = rawContent.length > MAX_STORED_PAGE_CHARS;
 		const content = exceeded ? rawContent.slice(0, MAX_STORED_PAGE_CHARS) : rawContent;
@@ -269,7 +278,7 @@ function sanitizeTab(raw: unknown): WorkbenchTabItem | null {
 			id,
 			kind,
 			title,
-			...(path ? { path } : {}),
+			...(path ? { path, pathSaved: true } : {}),
 			content,
 			dirty,
 			...(truncated ? { truncated: true } : {}),
@@ -283,7 +292,7 @@ function prepareTabForStorage(tab: WorkbenchTabItem, maxDraftChars: number): { t
 	// Never cache saved clean file contents in localStorage; reopen reads authoritative content from disk.
 	if (tab.path && !tab.dirty) {
 		return {
-			tab: { id: tab.id, kind: 'page', title: tab.title, path: tab.path, dirty: false },
+			tab: { id: tab.id, kind: 'page', title: tab.title, path: tab.path, pathSaved: true, dirty: false },
 			truncated: false,
 		};
 	}
@@ -294,7 +303,7 @@ function prepareTabForStorage(tab: WorkbenchTabItem, maxDraftChars: number): { t
 				id: tab.id,
 				kind: 'page',
 				title: tab.title,
-				...(tab.path ? { path: tab.path } : {}),
+				...(tab.path ? { path: tab.path, pathSaved: true } : {}),
 				content: content.slice(0, maxDraftChars),
 				dirty: Boolean(tab.dirty),
 				truncated: true,
@@ -307,7 +316,7 @@ function prepareTabForStorage(tab: WorkbenchTabItem, maxDraftChars: number): { t
 			id: tab.id,
 			kind: 'page',
 			title: tab.title,
-			...(tab.path ? { path: tab.path } : {}),
+			...(tab.path ? { path: tab.path, pathSaved: true } : {}),
 			content,
 			dirty: Boolean(tab.dirty),
 			...(tab.truncated ? { truncated: true } : {}),

@@ -2582,6 +2582,7 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'workbenchTabs.pageSave': { 'zh-CN': '保存到工作区', 'en-US': 'Save to workspace' },
   'workbenchTabs.pageSaving': { 'zh-CN': '保存中…', 'en-US': 'Saving…' },
   'workbenchTabs.pageSaved': { 'zh-CN': '已保存：{path}', 'en-US': 'Saved: {path}' },
+  'workbenchTabs.pageSavedPendingEdits': { 'zh-CN': '已保存「{path}」；保存期间的新修改仍未保存。', 'en-US': 'Saved "{path}"; edits made while saving are still unsaved.' },
   'workbenchTabs.pageExistsConfirm': { 'zh-CN': '目标文件「{path}」已存在，请修改文件名或确认覆盖。', 'en-US': '"{path}" already exists. Rename this page or confirm overwrite.' },
   'workbenchTabs.pageConfirmOverwrite': { 'zh-CN': '覆盖已有文件', 'en-US': 'Overwrite file' },
   'workbenchTabs.pageCancelOverwrite': { 'zh-CN': '取消', 'en-US': 'Cancel' },
