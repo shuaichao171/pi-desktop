@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -8,17 +8,18 @@ import { test } from 'node:test';
 test('a failed background authentication-state write is reported without an unhandled rejection', () => {
   const directory = mkdtempSync(join(tmpdir(), 'pi-review-auth-'));
   try {
-    // A regular file used as a parent deterministically rejects all writes,
-    // including under privileged test runners, without changing permissions.
-    const blocked = join(directory, 'not-a-directory');
-    writeFileSync(blocked, 'fixture');
+    const authPath = join(directory, 'auth.json');
     const moduleUrl = new URL('../packages/desktop/src/main/remote/authStore.ts', import.meta.url).href;
     const script = `
       import assert from 'node:assert/strict';
+      import { mkdirSync } from 'node:fs';
       import { RemoteAuthStore } from ${JSON.stringify(moduleUrl)};
       let reports = 0;
       console.error = () => { reports++; };
-      const store = new RemoteAuthStore(${JSON.stringify(join(blocked, 'auth.json'))});
+      const store = new RemoteAuthStore(${JSON.stringify(authPath)});
+      // The file is missing at read time, then blocked before the async write.
+      // This exercises write failure without confusing it with read failure.
+      mkdirSync(${JSON.stringify(authPath)});
       // Wait before attaching flush's rejection handler: the constructor's
       // fire-and-forget write must already have its own rejection observer.
       await new Promise(resolve => setTimeout(resolve, 150));

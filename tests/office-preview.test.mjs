@@ -34,3 +34,50 @@ test('Office reader rejects active XML, oversized expansion and invalid containe
   assert.throws(() => parseOfficePreview(new Uint8Array([1, 2, 3]), 'docx'));
   assert.throws(() => parseOfficePreview(zip({ 'other.xml': '<empty/>' }), 'docx'), /missing/);
 });
+
+const pptNamespace = 'http://schemas.openxmlformats.org/presentationml/2006/main';
+const drawingNamespace = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+const relationshipNamespace = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+const packageNamespace = 'http://schemas.openxmlformats.org/package/2006/relationships';
+const pptParts = (presentation, relationships) => ({
+  'ppt/presentation.xml': presentation,
+  'ppt/_rels/presentation.xml.rels': relationships ?? `<Relationships xmlns="${packageNamespace}"><Relationship Id="first" Target="slides/slide1.xml"/><Relationship Id="second" Target="slides/slide2.xml"/></Relationships>`,
+  'ppt/slides/slide1.xml': `<slide:sld xmlns:slide="${pptNamespace}" xmlns:draw="${drawingNamespace}"><slide:cSld><draw:t>Closing</draw:t></slide:cSld></slide:sld>`,
+  'ppt/slides/slide2.xml': `<sld xmlns="${pptNamespace}"><cSld><t xmlns="${drawingNamespace}">Opening</t><t xmlns="urn:other">Ignored</t></cSld></sld>`,
+});
+
+test('PowerPoint preview resolves alternate element, attribute and relationship prefixes by namespace URI', () => {
+  const parts = pptParts(
+    `<deck:presentation xmlns:deck="${pptNamespace}" xmlns:link="${relationshipNamespace}"><deck:sldIdLst><deck:sldId id="300" link:id="second"/><deck:sldId id="256" link:id="first"/></deck:sldIdLst></deck:presentation>`,
+    `<pkg:Relationships xmlns:pkg="${packageNamespace}"><pkg:Relationship Id="first" Target="slides/slide1.xml"/><pkg:Relationship Id="second" Target="/ppt/slides/slide2.xml"/></pkg:Relationships>`,
+  );
+  assert.deepEqual(parseOfficePreview(zip(parts), 'pptx').slides, [
+    { index: 1, texts: ['Opening'] },
+    { index: 2, texts: ['Closing'] },
+  ]);
+});
+
+test('PowerPoint preview respects default namespaces and declarations scoped to individual elements', () => {
+  const parts = pptParts(`<presentation xmlns="${pptNamespace}" xmlns:link="urn:other"><sldIdLst><sldId xmlns:link="${relationshipNamespace}" id="256" link:id="first"/></sldIdLst></presentation>`);
+  assert.deepEqual(parseOfficePreview(zip(parts), 'pptx').slides, [{ index: 1, texts: ['Closing'] }]);
+});
+
+test('PowerPoint preview ignores lookalike elements and text with rebound namespace prefixes', () => {
+  const parts = pptParts(`<p:presentation xmlns:p="${pptNamespace}" xmlns:r="${relationshipNamespace}"><p:sldIdLst><p:sldId xmlns:p="urn:other" r:id="missing"/><p:sldId r:id="first"/></p:sldIdLst></p:presentation>`,
+    `<Relationships xmlns="${packageNamespace}"><Relationship Id="first" Target="slides/slide1.xml"/><Relationship xmlns="urn:other" Id="first" Target="slides/slide2.xml"/></Relationships>`);
+  parts['ppt/slides/slide1.xml'] = `<p:sld xmlns:p="${pptNamespace}" xmlns:a="${drawingNamespace}"><a:t>Before</a:t><p:ext xmlns:a="urn:other"><a:t>Ignored</a:t></p:ext><a:t>After</a:t></p:sld>`;
+  assert.deepEqual(parseOfficePreview(zip(parts), 'pptx').slides, [{ index: 1, texts: ['Before', 'After'] }]);
+});
+
+test('PowerPoint preview does not apply a default namespace to relationship ID attributes', () => {
+  for (const attributes of [`xmlns="${relationshipNamespace}" id="first"`, 'xmlns:r="urn:other" r:id="first"']) {
+    const parts = pptParts(`<p:presentation xmlns:p="${pptNamespace}"><p:sldIdLst><p:sldId ${attributes}/></p:sldIdLst></p:presentation>`);
+    assert.throws(() => parseOfficePreview(zip(parts), 'pptx'), /slide reference/);
+  }
+});
+
+test('PowerPoint preview keeps Strict OOXML namespace support', () => {
+  const parts = pptParts(`<p:presentation xmlns:p="http://purl.oclc.org/ooxml/presentationml/main" xmlns:r="http://purl.oclc.org/ooxml/officeDocument/relationships"><p:sldIdLst><p:sldId r:id="first"/></p:sldIdLst></p:presentation>`);
+  parts['ppt/slides/slide1.xml'] = '<sld xmlns="http://purl.oclc.org/ooxml/presentationml/main"><t xmlns="http://purl.oclc.org/ooxml/drawingml/main">Strict</t></sld>';
+  assert.deepEqual(parseOfficePreview(zip(parts), 'pptx').slides, [{ index: 1, texts: ['Strict'] }]);
+});

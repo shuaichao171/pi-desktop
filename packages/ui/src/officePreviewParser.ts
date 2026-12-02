@@ -22,6 +22,48 @@ function columnIndex(reference: string): number {
   let result = 0; for (const char of reference.match(/^[A-Z]+/i)?.[0].toUpperCase() ?? '') result = result * 26 + char.charCodeAt(0) - 64;
   return result - 1;
 }
+const PPT_NAMESPACES = ['http://schemas.openxmlformats.org/presentationml/2006/main', 'http://purl.oclc.org/ooxml/presentationml/main'];
+const DRAWING_NAMESPACES = ['http://schemas.openxmlformats.org/drawingml/2006/main', 'http://purl.oclc.org/ooxml/drawingml/main'];
+const RELATIONSHIP_NAMESPACES = ['http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'http://purl.oclc.org/ooxml/officeDocument/relationships'];
+const PACKAGE_NAMESPACE = ['http://schemas.openxmlformats.org/package/2006/relationships'];
+interface XmlElement {
+  name: string;
+  namespace: string | undefined;
+  namespaces: Map<string, string>;
+  attributes: Node;
+  children: Node[];
+}
+// Resolve each element's in-scope declarations. Default namespaces apply to
+// elements only; attributes such as the slide's relationship ID need a prefix.
+function* elements(nodes: Node[], inherited = new Map<string, string>()): Generator<XmlElement> {
+  for (const node of nodes) {
+    const attributes = node[':@'] ?? {};
+    const namespaces = new Map(inherited);
+    for (const [key, value] of Object.entries(attributes)) {
+      if (key === '@_xmlns') namespaces.set('', String(value));
+      else if (key.startsWith('@_xmlns:')) namespaces.set(key.slice(8), String(value));
+    }
+    for (const [key, children] of Object.entries(node)) {
+      if (key === ':@' || key.startsWith('?') || !Array.isArray(children)) continue;
+      const colon = key.indexOf(':');
+      yield { name: key.slice(colon + 1), namespace: namespaces.get(colon < 0 ? '' : key.slice(0, colon)), namespaces, attributes, children };
+    }
+  }
+}
+function namedElements(nodes: Node[], namespaces: string[], name: string, inherited?: Map<string, string>): XmlElement[] {
+  return [...elements(nodes, inherited)].filter(element => element.name === name && namespaces.includes(element.namespace ?? ''));
+}
+function namedChildren(parent: XmlElement | undefined, namespaces: string[], name: string): XmlElement[] {
+  return parent ? namedElements(parent.children, namespaces, name, parent.namespaces) : [];
+}
+function relationshipId(element: XmlElement): string | undefined {
+  for (const [key, value] of Object.entries(element.attributes)) {
+    if (!key.startsWith('@_')) continue;
+    const colon = key.indexOf(':');
+    if (colon >= 0 && key.slice(colon + 1) === 'id' && RELATIONSHIP_NAMESPACES.includes(element.namespaces.get(key.slice(2, colon)) ?? '')) return String(value);
+  }
+  return undefined;
+}
 /** Parse only bounded XML parts. External relationships, macros, embedded objects and remote images are never loaded. */
 export function parseOfficePreview(bytes: Uint8Array, format: 'docx' | 'xlsx' | 'pptx'): OfficePreview {
   if (bytes.length > OFFICE_LIMITS.archive) throw new Error('Office file is too large');
@@ -89,10 +131,12 @@ export function parseOfficePreview(bytes: Uint8Array, format: 'docx' | 'xlsx' | 
     let truncated = false, characters = 0;
     // Part filenames are stable identifiers, not presentation order: moving a
     // slide does not rename it, and an archive may contain unreferenced parts.
-    const entries = array(read('ppt/presentation.xml')?.['p:presentation']?.['p:sldIdLst']?.['p:sldId']);
+    const presentation = namedElements(read('ppt/presentation.xml', true) ?? [], PPT_NAMESPACES, 'presentation')[0];
+    const entries = namedChildren(namedChildren(presentation, PPT_NAMESPACES, 'sldIdLst')[0], PPT_NAMESPACES, 'sldId');
     if (!entries.length) throw new Error('PowerPoint slides are missing');
     const relations = new Map<string, string>();
-    for (const relation of array(read('ppt/_rels/presentation.xml.rels')?.Relationships?.Relationship)) {
+    const relationships = namedElements(read('ppt/_rels/presentation.xml.rels', true) ?? [], PACKAGE_NAMESPACE, 'Relationships')[0];
+    for (const { attributes: relation } of namedChildren(relationships, PACKAGE_NAMESPACE, 'Relationship')) {
       if (relation['@_TargetMode'] === 'External') continue;
       const target = String(relation['@_Target'] ?? '').replace(/^\//, '');
       const path = target.startsWith('ppt/') ? target : `ppt/${target}`;
@@ -100,24 +144,25 @@ export function parseOfficePreview(bytes: Uint8Array, format: 'docx' | 'xlsx' | 
     }
     if (entries.length > OFFICE_LIMITS.slides) truncated = true;
     const names = entries.slice(0, OFFICE_LIMITS.slides).map(entry => {
-      const name = relations.get(entry['@_r:id']);
+      const id = relationshipId(entry);
+      const name = id === undefined ? undefined : relations.get(id);
       if (!name || !parts[name]) throw new Error('PowerPoint slide reference is missing or unsupported');
       return name;
     });
-    // Ordered parsing keeps text runs in reading order; only a:t text nodes are read.
+    // Ordered parsing keeps text runs in reading order; only DrawingML text is read.
     for (const name of names) {
       const document = read(name, true);
       if (!document) continue;
       const texts: string[] = [];
-      const walk = (nodes: Node[]): void => {
-        for (const node of nodes) {
-          if (node['a:t']) { for (const item of array(node['a:t'])) {
+      const walk = (nodes: Node[], namespaces?: Map<string, string>): void => {
+        for (const element of elements(nodes, namespaces)) {
+          if (element.name === 't' && DRAWING_NAMESPACES.includes(element.namespace ?? '')) { for (const item of element.children) {
             const value = String(item['#text'] ?? '');
             characters += value.length;
             if (texts.length >= OFFICE_LIMITS.slideTexts || characters > OFFICE_LIMITS.characters) truncated = true;
             else if (value) texts.push(value);
           } }
-          for (const [key, value] of Object.entries(node)) if (key !== ':@' && Array.isArray(value)) walk(value);
+          walk(element.children, element.namespaces);
         }
       };
       walk(document);

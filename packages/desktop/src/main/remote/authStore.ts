@@ -14,6 +14,7 @@
  */
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { constants, copyFileSync } from 'node:fs';
 import {
   REMOTE_PAIRING_DEFAULT_TTL_MINUTES,
   scopesForRemoteRole,
@@ -24,7 +25,7 @@ import {
   type RemoteClientSession,
   type RemotePairingGrant,
 } from '@pidesktop/shared/remoteAccess';
-import { readStateFile, writeStateFileAsync } from '../stateFiles.ts';
+import { CorruptStateFileError, readStateFile, writeStateFileAsync } from '../stateFiles.ts';
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const WS_TICKET_TTL_MS = 60 * 1000;
@@ -158,6 +159,8 @@ export class RemoteAuthStore {
   private readonly filePath: string;
   private state: PersistedAuthState;
   private writeQueue: Promise<void> = Promise.resolve();
+  /** A failed read/backup must never allow a later mutation to replace the source. */
+  private persistenceError: unknown;
   private readonly tickets = new Map<string, PendingWsTicket>();
   private lastTicketPruneAt = 0;
   private readonly activeConnections = new Map<string, { count: number; connectedAt: string; remoteAddress: string | null }>();
@@ -172,17 +175,46 @@ export class RemoteAuthStore {
       pairingGrants: [],
       sessions: [],
     });
-    let loaded: PersistedAuthState;
+    let loaded = defaultState();
     let shouldPersistInitial = false;
+    let needsBackup = false;
     try {
       const candidate = readStateFile(filePath, () => {
         shouldPersistInitial = true;
-        return defaultState();
-      }, isPersistedAuthState);
-      loaded = candidate;
-    } catch {
-      shouldPersistInitial = true;
-      loaded = defaultState();
+        return loaded;
+      }, (_value: unknown): _value is unknown => true);
+      if (isPersistedAuthState(candidate)) {
+        loaded = candidate;
+      } else {
+        // Validate credentials independently: one damaged record must not revoke
+        // every other device. Never relax the permissions/hash/date validators.
+        if (isAuthRecord(candidate) && candidate.version === 1) {
+          loaded = {
+            version: 1,
+            environmentId: typeof candidate.environmentId === 'string' && candidate.environmentId.length > 0
+              ? candidate.environmentId : loaded.environmentId,
+            pairingGrants: Array.isArray(candidate.pairingGrants) ? candidate.pairingGrants.filter(isStoredPairingGrant) : [],
+            sessions: Array.isArray(candidate.sessions) ? candidate.sessions.filter(isStoredSession) : [],
+          };
+        }
+        needsBackup = true;
+      }
+    } catch (error) {
+      if (error instanceof CorruptStateFileError) needsBackup = true;
+      else this.persistenceError = error;
+    }
+    if (needsBackup) {
+      try {
+        // Keep the source in place until the atomic recovery write succeeds;
+        // otherwise a failed write would make the next launch look like first use.
+        copyFileSync(filePath, `${filePath}.corrupt-${Date.now()}-${randomUUID()}.bak`, constants.COPYFILE_EXCL);
+        shouldPersistInitial = true;
+      } catch (error) {
+        this.persistenceError = error;
+      }
+    }
+    if (this.persistenceError) {
+      console.error('Failed to load or back up remote authentication state; writes disabled until restart:', this.persistenceError);
     }
     this.state = loaded;
     this.pruneExpired();
@@ -232,6 +264,7 @@ export class RemoteAuthStore {
     readonly role: RemoteAccessRole;
     readonly expiresInMinutes?: number;
   }): Promise<{ readonly grant: RemotePairingGrant; readonly code: string }> {
+    this.assertWritable();
     this.pruneExpired();
     const rawTtl = typeof input.expiresInMinutes === 'number' && Number.isFinite(input.expiresInMinutes)
       ? input.expiresInMinutes
@@ -277,6 +310,7 @@ export class RemoteAuthStore {
     readonly deviceType?: RemoteClientSession['deviceType'];
     readonly os?: RemoteClientSession['os'];
   }): Promise<{ readonly accessToken: string; readonly session: AuthenticatedRemoteSession } | null> {
+    this.assertWritable();
     this.pruneExpired();
     const trimmed = input.code.trim();
     if (!trimmed || trimmed.length > 256) return null;
@@ -471,6 +505,7 @@ export class RemoteAuthStore {
   }
 
   async flush(): Promise<void> {
+    this.assertWritable();
     await this.writeQueue;
   }
 
@@ -547,6 +582,7 @@ export class RemoteAuthStore {
   }
 
   private persistInBackground(): void {
+    if (this.persistenceError) return;
     // Read paths and expiry sweeps cannot await disk I/O. Handle their write
     // failures here so a full disk or locked state file cannot crash the host;
     // flush() still exposes the failure to shutdown and explicit mutations.
@@ -555,7 +591,12 @@ export class RemoteAuthStore {
     });
   }
 
+  private assertWritable(): void {
+    if (this.persistenceError) throw this.persistenceError;
+  }
+
   private persist(): Promise<void> {
+    if (this.persistenceError) return Promise.reject(this.persistenceError);
     const snapshot: PersistedAuthState = {
       version: 1,
       environmentId: this.state.environmentId,
