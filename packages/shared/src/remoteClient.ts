@@ -226,16 +226,18 @@ export function mergeLearnedRemoteRoutes(
   return sortRemoteRoutes([...manualRoutes, ...learned]);
 }
 
-async function fetchWithTimeout(
+async function fetchWithTimeout<T>(
   fetchImpl: FetchLike,
   url: string,
   init: RemoteFetchRequestInit | undefined,
   timeoutMs: number,
-): Promise<RemoteFetchResponse> {
+  consume: (response: RemoteFetchResponse) => Promise<T>,
+): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetchImpl(url, { ...init, signal: controller.signal });
+    // Fetch resolves at the response headers; the body must share the deadline.
+    return await consume(await fetchImpl(url, { ...init, signal: controller.signal }));
   } finally {
     clearTimeout(timer);
   }
@@ -247,16 +249,16 @@ export async function fetchEnvironmentDescriptor(
   timeoutMs = 3_000,
 ): Promise<RemotePublicEnvironmentDescriptor> {
   const origin = normalizeOrigin(httpBaseUrl);
-  const response = await fetchWithTimeout(
+  const payload = await fetchWithTimeout(
     transport.fetch,
     `${origin}/.well-known/pidesktop/environment`,
     { method: 'GET', headers: { accept: 'application/json' } },
     timeoutMs,
+    async (response) => {
+      if (!response.ok) throw new Error(`Environment probe failed (${response.status})`);
+      return (await response.json()) as RemotePublicEnvironmentDescriptor;
+    },
   );
-  if (!response.ok) {
-    throw new Error(`Environment probe failed (${response.status})`);
-  }
-  const payload = (await response.json()) as RemotePublicEnvironmentDescriptor;
   if (!payload || typeof payload.environmentId !== 'string' || !payload.environmentId) {
     throw new Error('Invalid environment descriptor');
   }
@@ -306,7 +308,7 @@ export async function pairWithDesktop(input: {
       throw new Error(`Unsupported desktop protocol version ${descriptor.protocolVersion}`);
     }
 
-    const response = await fetchWithTimeout(
+    const exchanged = await fetchWithTimeout(
       transport.fetch,
       `${origin}/api/auth/pair`,
       {
@@ -320,12 +322,14 @@ export async function pairWithDesktop(input: {
         }),
       },
       10_000,
+      async (response) => {
+        if (!response.ok) {
+          const body = (await response.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(body?.error || `Pairing failed (${response.status})`);
+        }
+        return (await response.json()) as RemotePairExchangeResponse;
+      },
     );
-    if (!response.ok) {
-      const body = (await response.json().catch(() => null)) as { error?: string } | null;
-      throw new Error(body?.error || `Pairing failed (${response.status})`);
-    }
-    const exchanged = (await response.json()) as RemotePairExchangeResponse;
     const baseEnv: SavedRemoteEnvironment = {
       environmentId: exchanged.environmentId,
       label: exchanged.label || exchanged.descriptor.label,
@@ -636,7 +640,7 @@ export class RemoteConnectionClient {
       ...(this.recentHistory ? { historyMode: 'recent-v1' } : {}),
     };
     const hasPreferences = Object.keys(preferences).length > 0;
-    const response = await fetchWithTimeout(
+    return fetchWithTimeout(
       transport.fetch,
       `${normalizeOrigin(route.httpBaseUrl)}/api/auth/websocket-ticket`,
       {
@@ -649,14 +653,12 @@ export class RemoteConnectionClient {
         ...(hasPreferences ? { body: JSON.stringify(preferences) } : {}),
       },
       8_000,
+      async (response) => {
+        if (response.status === 401 || response.status === 403) throw new RemoteAuthRevokedError();
+        if (!response.ok) throw new Error(`Failed to mint WebSocket ticket (${response.status})`);
+        return (await response.json()) as RemoteWsTicketResponse;
+      },
     );
-    if (response.status === 401 || response.status === 403) {
-      throw new RemoteAuthRevokedError();
-    }
-    if (!response.ok) {
-      throw new Error(`Failed to mint WebSocket ticket (${response.status})`);
-    }
-    return (await response.json()) as RemoteWsTicketResponse;
   }
 
   private async connectViaRoute(
