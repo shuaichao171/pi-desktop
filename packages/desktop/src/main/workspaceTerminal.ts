@@ -17,19 +17,22 @@ function agentSockets(pty: IPty): PtyAgentSocket[] {
   return sockets.filter((socket): socket is PtyAgentSocket => Boolean(socket));
 }
 export class WorkspaceTerminalService {
-  private terminal: Terminal | null = null; private opening = false;
+  private terminal: Terminal | null = null; private opening = false; private disposed = false;
   private currentCwd: () => string; private emit: (event: WorkspaceTerminalEvent) => void;
   constructor(currentCwd: () => string, emit: (event: WorkspaceTerminalEvent) => void) { this.currentCwd = currentCwd; this.emit = emit; }
   private dimensions(cols: number, rows: number) { if (!Number.isInteger(cols) || cols < 10 || cols > 500 || !Number.isInteger(rows) || rows < 2 || rows > 300) throw new Error('终端尺寸无效'); }
   async get(cwd: string): Promise<WorkspaceTerminalSnapshot | null> { if (cwd !== this.currentCwd()) throw new Error('工作区已切换'); if (this.terminal?.snapshot.cwd !== cwd) return null; this.flush(this.terminal); return structuredClone(this.terminal.snapshot); }
   async open(request: { cwd: string; cols: number; rows: number }): Promise<WorkspaceTerminalSnapshot> {
     this.dimensions(request.cols, request.rows);
+    if (this.disposed) throw new Error('终端服务已关闭');
     if (request.cwd !== this.currentCwd() || this.opening) throw new Error('工作区已切换或终端正在启动');
     if (this.terminal?.snapshot.running) { if (this.terminal.snapshot.cwd !== request.cwd) throw new Error(`已有终端位于 ${this.terminal.snapshot.cwd}，请返回该项目关闭后再启动另一个终端`); return structuredClone(this.terminal.snapshot); }
     this.opening = true;
     try {
       const cwd = await realpath(request.cwd); if (!(await stat(cwd)).isDirectory()) throw new Error('工作区不是目录');
-      const pty = await import('node-pty'); if (request.cwd !== this.currentCwd()) throw new Error('工作区已切换');
+      const pty = await import('node-pty');
+      if (this.disposed) throw new Error('终端服务已关闭');
+      if (request.cwd !== this.currentCwd()) throw new Error('工作区已切换');
       const shell = process.platform === 'win32' ? 'powershell.exe' : process.env.SHELL || '/bin/bash';
       const processPty = pty.spawn(shell, process.platform === 'win32' ? ['-NoLogo', '-NoProfile'] : [], { name: 'xterm-256color', cwd, cols: request.cols, rows: request.rows, env: { ...process.env, TERM: 'xterm-256color' }, useConpty: process.platform === 'win32' });
       const terminal: Terminal = { pty: processPty, snapshot: { id: randomUUID(), cwd: request.cwd, shell, running: true, output: '', sequence: 0, truncated: false }, pending: new Map(), pendingBytes: 0, paused: false, buffer: '' };
@@ -103,5 +106,5 @@ export class WorkspaceTerminalService {
     if (terminal.timer) clearTimeout(terminal.timer); terminal.snapshot.running = false;
     if (this.terminal === terminal) this.terminal = null;
   }
-  async dispose() { if (this.terminal) await this.stop(this.terminal); }
+  async dispose() { this.disposed = true; if (this.terminal) await this.stop(this.terminal); }
 }
