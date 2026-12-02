@@ -36,8 +36,11 @@ export class FileCheckpoint {
     const value: Record = { path, before: structuredClone(old?.before ?? before), after: structuredClone(after), reason: old?.reason ?? reason };
     if ([value.before, value.after].some(state => state.text !== null && state.exists && hash(Buffer.from(state.text)) !== state.fingerprint)) { value.reason ??= '文本编码无法无损还原原始字节'; value.before.text = null; value.after.text = null; }
     const size = Buffer.byteLength(value.before.text ?? '') + Buffer.byteLength(value.after.text ?? '');
-    if (value.before.text === null || value.after.text === null || size + this.bytes > MAX_BYTES || this.round.files.length >= 200) { value.reason ??= '二进制、超限或未完整捕获的文件'; value.before.text = null; value.after.text = null; }
-    this.bytes += size;
+    const previousSize = old ? Buffer.byteLength(old.before.text ?? '') + Buffer.byteLength(old.after.text ?? '') : 0;
+    if (value.before.text === null || value.after.text === null || size + this.bytes - previousSize > MAX_BYTES || !old && this.round.files.length >= 200) { value.reason ??= '二进制、超限或未完整捕获的文件'; value.before.text = null; value.after.text = null; }
+    // Count only the snapshots retained in the checkpoint, not intermediate edits
+    // or oversized text that has already been discarded.
+    this.bytes += Buffer.byteLength(value.before.text ?? '') + Buffer.byteLength(value.after.text ?? '') - previousSize;
     if (old) this.round.files.splice(this.round.files.indexOf(old), 1, value); else if (this.round.files.length < 500) this.round.files.push(value); else this.round.warning = '超过 500 个文件，部分路径未记录；仅撤销下列明确覆盖的文件。';
   }
   uncovered(reason: string) { if (this.round) this.round.warning = reason; }
