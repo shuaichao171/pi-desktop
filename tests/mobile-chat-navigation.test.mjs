@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { test } from 'node:test';
+import vm from 'node:vm';
+
+const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
+const ts = require('typescript');
+const source = path => ts.transpileModule(readFileSync(new URL(path, import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+
+function hooks() {
+  const values = [];
+  let cursor = 0;
+  const slot = () => values[cursor++] ?? (values[cursor - 1] = {});
+  const effect = (callback, deps) => {
+    const value = slot();
+    if (!value.deps || deps.some((dep, index) => dep !== value.deps[index])) {
+      value.deps = deps; value.callback = callback; value.pending = true;
+    }
+  };
+  return {
+    react: {
+      useState(initial) {
+        const value = slot();
+        if (!('state' in value)) value.state = typeof initial === 'function' ? initial() : initial;
+        return [value.state, next => { value.state = typeof next === 'function' ? next(value.state) : next; }];
+      },
+      useRef(initial) { const value = slot(); if (!('current' in value)) value.current = initial; return value; },
+      useEffect: effect, useLayoutEffect: effect, useCallback: callback => callback,
+    },
+    render(work) {
+      cursor = 0;
+      const result = work();
+      for (const value of values) if (value.pending) {
+        value.pending = false; value.cleanup?.(); value.cleanup = value.callback();
+      }
+      return result;
+    },
+    dispose() { for (const value of values) value.cleanup?.(); },
+  };
+}
+const jsx = (type, props, key) => ({ type, props, key });
+function find(node, type, path = []) {
+  if (!node || typeof node !== 'object') return null;
+  if (node.type === type) return { node, path };
+  for (const [index, child] of [node.props?.children].flat(Infinity).entries()) {
+    const found = find(child, type, [...path, index]);
+    if (found) return found;
+  }
+  return null;
+}
+
+test('opening and leaving the file browser retains the same mounted chat that owns the draft', () => {
+  const runtime = hooks(), exports = {};
+  const native = { StyleSheet: { create: styles => styles }, BackHandler: { addEventListener: () => ({ remove() {} }) } };
+  const remote = { hydrated: true, environments: [{}], connection: { environmentId: 'desktop', phase: 'connected' }, pairHost() {} };
+  vm.runInNewContext(source('../apps/mobile/App.tsx'), { exports, require(specifier) {
+    if (specifier === 'react') return runtime.react;
+    if (specifier === 'react/jsx-runtime') return { jsx, jsxs: jsx };
+    if (specifier === 'react-native') return { ...native, View: 'View' };
+    if (specifier === 'expo-linking') return { getInitialURL: async () => null, addEventListener: () => ({ remove() {} }) };
+    if (specifier === './src/runtime/remoteStore') return { RemoteProvider: 'RemoteProvider', useRemote: () => remote };
+    if (specifier === './src/theme') return { useTheme: () => ({}), space: {}, font: {} };
+    if (specifier === './src/i18n') return { t: key => key };
+    if (specifier.startsWith('./src/screens/')) { const name = specifier.split('/').at(-1); return { [name]: name }; }
+    return {};
+  } });
+  const Shell = exports.default().props.children.props.children.type;
+  const render = () => runtime.render(Shell);
+  try {
+    find(render(), 'SessionsScreen').node.props.onOpenChat();
+    const before = find(render(), 'ChatScreen');
+    assert.equal(before.node.props.active, true);
+    before.node.props.onOpenFiles();
+    const filesTree = render();
+    const hidden = find(filesTree, 'ChatScreen');
+    assert.ok(hidden, 'the chat must not unmount when files open');
+    assert.deepEqual(hidden.path, before.path, 'React keeps the existing chat at the same element position');
+    assert.equal(hidden.node.props.active, false, 'hidden chat cannot continue microphone input');
+    find(filesTree, 'WorkspaceScreen').node.props.onBack();
+    const after = find(render(), 'ChatScreen');
+    assert.deepEqual(after.path, before.path);
+    assert.equal(after.node.props.active, true);
+    after.node.props.onBack();
+    assert.equal(find(render(), 'ChatScreen'), null, 'leaving the chat stack still unmounts it');
+  } finally { runtime.dispose(); }
+});
+
+test('hiding a retained chat aborts dictation and ignores late permission and transcript results', async () => {
+  const runtime = hooks(), exports = {}, events = {}, transcripts = [];
+  let permission, starts = 0, aborts = 0;
+  const speech = {
+    isRecognitionAvailable: () => true,
+    requestPermissionsAsync: () => new Promise(resolve => { permission = resolve; }),
+    start() { starts++; }, abort() { aborts++; }, stop() {},
+  };
+  vm.runInNewContext(source('../apps/mobile/src/runtime/useChatDictation.ts'), { exports, Intl, require(specifier) {
+    if (specifier === 'react') return runtime.react;
+    if (specifier === 'react-native') return { Keyboard: { dismiss() {} }, AppState: { addEventListener: () => ({ remove() {} }) } };
+    if (specifier === 'expo-speech-recognition') return { ExpoSpeechRecognitionModule: speech, useSpeechRecognitionEvent: (name, callback) => { events[name] = callback; } };
+    if (specifier === '../i18n') return { t: key => key };
+    throw new Error(specifier);
+  } });
+  const render = active => runtime.render(() => exports.useChatDictation(text => transcripts.push(text), () => {}, active));
+  try {
+    const starting = render(true).start();
+    render(false);
+    permission({ granted: true });
+    await starting;
+    assert.equal(starts, 0, 'permission resolving after hiding cannot start the microphone');
+    assert.equal(aborts, 1);
+    events.result({ isFinal: true, results: [{ transcript: 'late hidden transcript' }] });
+    assert.deepEqual(transcripts, []);
+    assert.equal(render(false).status, 'idle');
+    await render(false).start();
+    assert.equal(starts, 0);
+
+    const resuming = render(true).start();
+    permission({ granted: true });
+    await resuming;
+    events.start();
+    assert.equal(render(true).status, 'listening');
+    render(false);
+    events.result({ isFinal: true, results: [{ transcript: 'late listening transcript' }] });
+    assert.equal(aborts, 2);
+    assert.deepEqual(transcripts, []);
+    assert.equal(render(false).status, 'idle');
+  } finally { runtime.dispose(); }
+});

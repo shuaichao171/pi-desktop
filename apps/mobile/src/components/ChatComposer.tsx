@@ -18,6 +18,7 @@ const ATTACHMENT_OPTIONS = [
 ] as const;
 
 interface ChatComposerProps {
+  active: boolean;
   editable: boolean;
   connected: boolean;
   placeholder: string;
@@ -28,7 +29,7 @@ interface ChatComposerProps {
   processPdf: ProcessPdf;
 }
 
-export function ChatComposer({ editable, connected, placeholder, modelLabel, thinkingLabel, onOpenModelSettings, onSend, processPdf }: ChatComposerProps) {
+export function ChatComposer({ active, editable, connected, placeholder, modelLabel, thinkingLabel, onOpenModelSettings, onSend, processPdf }: ChatComposerProps) {
   const theme = useTheme();
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<UiAttachment[]>([]);
@@ -37,12 +38,12 @@ export function ChatComposer({ editable, connected, placeholder, modelLabel, thi
   const operationRef = useRef<typeof operation>(null);
   const generation = useRef(0);
   const [error, setError] = useState<string | null>(null);
-  const voice = useChatDictation(setDraft, setError);
+  const voice = useChatDictation(setDraft, setError, active);
 
   const voiceActive = voice.status !== 'idle';
   const hasContent = Boolean(draft.trim() || attachments.length);
   const showSend = !voiceActive && (hasContent || operation === 'sending');
-  const canOperate = editable && connected && !operation;
+  const canOperate = active && editable && connected && !operation;
   const canAttach = canOperate && !voiceActive;
   const canOpenModelSettings = canAttach && Boolean(onOpenModelSettings);
   const actionDisabled = showSend ? !canOperate
@@ -56,13 +57,13 @@ export function ChatComposer({ editable, connected, placeholder, modelLabel, thi
 
   useLayoutEffect(() => () => { generation.current += 1; }, []);
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!active || !menuOpen) return;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
       setMenuOpen(false);
       return true;
     });
     return () => subscription.remove();
-  }, [menuOpen]);
+  }, [active, menuOpen]);
 
   const handlePick = async (source: AttachmentSource) => {
     if (!canAttach || operationRef.current) return;

@@ -32,6 +32,7 @@ export interface NewConversationDraft {
 }
 
 interface ChatScreenProps {
+  active: boolean;
   onBack: () => void;
   onOpenFiles: () => void;
   newConversation: NewConversationDraft | null;
@@ -213,7 +214,7 @@ const ToolRow = memo(function ToolRow({ activity }: { activity: UiToolActivity }
   );
 });
 
-export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPromptSent }: ChatScreenProps) {
+export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFirstPromptSent }: ChatScreenProps) {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const {
@@ -586,6 +587,7 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
         ) : null}
         <ChatComposer
           key={sessionKey}
+          active={active}
           editable={canOperate}
           connected={connected && (isNew || Boolean(sessionId))}
           placeholder={placeholder}
@@ -599,7 +601,7 @@ export function ChatScreen({ onBack, onOpenFiles, newConversation, onFirstPrompt
 
       <ModelAgentSheet
         key={sessionKey}
-        visible={pickerOpen && canPickModel}
+        visible={active && pickerOpen && canPickModel}
         onClose={() => setPickerOpen(false)}
         agent={isNew && agent ? {
           ...agent,

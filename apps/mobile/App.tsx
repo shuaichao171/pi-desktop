@@ -89,13 +89,16 @@ function MobileShell() {
   }, [pairHost]);
 
   const top = stack[stack.length - 1];
+  // The file browser is a child of chat. Keep that chat mounted underneath it
+  // so returning does not discard its composer draft, attachments or settings.
+  const showChat = hydrated && !welcome && stack.includes('chat');
   let page: React.ReactNode = null;
   if (!hydrated) {
     page = null;
   } else if (welcome) {
     page = <EnvironmentsScreen onPaired={() => setStack([])} />;
   } else if (top === 'chat') {
-    page = <ChatScreen onBack={pop} onOpenFiles={() => push('files')} newConversation={newConversation} onFirstPromptSent={finishNewChat} />;
+    page = null;
   } else if (top === 'files') {
     page = <WorkspaceScreen onBack={pop} />;
   } else if (top === 'hosts') {
@@ -121,7 +124,12 @@ function MobileShell() {
           <Text style={[styles.connectionText, { color: theme.textSubtle }]}>{t('conn.connecting')}</Text>
         </View>
       ) : null}
-      <View style={styles.content}>{page}</View>
+      <View style={styles.content}>
+        {showChat ? <View style={top === 'chat' ? styles.content : styles.hidden}>
+          <ChatScreen active={top === 'chat'} onBack={pop} onOpenFiles={() => push('files')} newConversation={newConversation} onFirstPromptSent={finishNewChat} />
+        </View> : null}
+        {page}
+      </View>
     </SafeAreaView>
   );
 }
@@ -139,6 +147,7 @@ export default function App() {
 const styles = StyleSheet.create({
   root: { flex: 1 },
   content: { flex: 1 },
+  hidden: { display: 'none' },
   connection: {
     flexDirection: 'row',
     justifyContent: 'center',
