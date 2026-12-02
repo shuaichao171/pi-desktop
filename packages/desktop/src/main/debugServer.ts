@@ -64,7 +64,14 @@ export async function createDebugServer(config: UiDebugApiConfig, deps: DebugSer
 			sendJson(response, 403, { ok: false, error: '拒绝访问：Host 头不是本机回环地址 / forbidden: non-loopback Host header' });
 			return;
 		}
-		if (config.authEnabled && config.token && !hasBearerToken(request, config.token)) {
+		// CORS alone prevents reading responses, not simple POSTs. This endpoint
+		// is for local tools, so requests originating in any web page are refused.
+		const fetchSite = request.headers['sec-fetch-site'];
+		if (request.headers.origin !== undefined || (fetchSite !== undefined && fetchSite !== 'none')) {
+			sendJson(response, 403, { ok: false, error: '拒绝网页访问调试接口 / forbidden: browser request' });
+			return;
+		}
+		if (config.authEnabled && (!config.token || !hasBearerToken(request, config.token))) {
 			sendJson(response, 401, { ok: false, error: '鉴权失败：需要 Authorization: Bearer <token> / unauthorized' });
 			return;
 		}
