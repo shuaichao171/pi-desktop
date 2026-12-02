@@ -54,7 +54,17 @@ export function useChatDictation(onText: (text: string) => void, onError: (error
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'background') stop();
+      if (state !== 'background') return;
+      if (statusRef.current === 'starting') {
+        // Permission/native startup may finish after the app has left the
+        // foreground. Invalidate that request before it can open the microphone.
+        lifetime.current += 1;
+        updateStatus('idle');
+        setPreview('');
+        speech.abort();
+      } else {
+        stop();
+      }
     });
     return () => subscription.remove();
   }, []);

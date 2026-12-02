@@ -129,3 +129,47 @@ test('hiding a retained chat aborts dictation and ignores late permission and tr
     assert.equal(render(false).status, 'idle');
   } finally { runtime.dispose(); }
 });
+
+test('backgrounding during speech permission cancels startup and permits a fresh foreground attempt', async () => {
+  const runtime = hooks(), exports = {}, events = {}, transcripts = [];
+  let permission, appStateChanged, starts = 0, aborts = 0, stops = 0;
+  const speech = {
+    isRecognitionAvailable: () => true,
+    requestPermissionsAsync: () => new Promise(resolve => { permission = resolve; }),
+    start() { starts++; }, abort() { aborts++; }, stop() { stops++; },
+  };
+  vm.runInNewContext(source('../apps/mobile/src/runtime/useChatDictation.ts'), { exports, Intl, require(specifier) {
+    if (specifier === 'react') return runtime.react;
+    if (specifier === 'react-native') return {
+      Keyboard: { dismiss() {} },
+      AppState: { addEventListener: (_name, callback) => { appStateChanged = callback; return { remove() {} }; } },
+    };
+    if (specifier === 'expo-speech-recognition') return { ExpoSpeechRecognitionModule: speech, useSpeechRecognitionEvent: (name, callback) => { events[name] = callback; } };
+    if (specifier === '../i18n') return { t: key => key };
+    throw new Error(specifier);
+  } });
+  const render = () => runtime.render(() => exports.useChatDictation(text => transcripts.push(text), () => {}, true));
+  try {
+    const starting = render().start();
+    appStateChanged('background');
+    permission({ granted: true });
+    await starting;
+    events.start();
+    events.result({ isFinal: true, results: [{ transcript: 'late background transcript' }] });
+    assert.equal(starts, 0);
+    assert.equal(aborts, 1);
+    assert.equal(render().status, 'idle');
+    assert.deepEqual(transcripts, []);
+
+    appStateChanged('active');
+    const retry = render().start();
+    permission({ granted: true });
+    await retry;
+    events.start();
+    assert.equal(starts, 1);
+    assert.equal(render().status, 'listening');
+    appStateChanged('background');
+    assert.equal(stops, 1, 'an established dictation still finishes through its normal stop path');
+    assert.equal(render().status, 'finishing');
+  } finally { runtime.dispose(); }
+});
