@@ -3,6 +3,7 @@ import { agentProxyProbeUrl, resolveAgentSystemProxy } from './agentProxy.ts';
 import { claudeExecutableError } from './claudeExecutable.ts';
 import { AcpConnection } from './connection.ts';
 import { CodexSubagents, type CodexSubagentHistory } from './codexSubagents.ts';
+import type { AgentSettingsRecord } from './handoff.ts';
 import { antigravitySettingsPath, isAntigravityOrchestratorModel, readAntigravityOrchestratorSettings, type AntigravityOrchestratorSettings } from './antigravityOrchestrator.ts';
 import { parseElicitationForm, type AcpElicitationResponse, type AcpFormRequest } from './elicitation.ts';
 import {
@@ -90,7 +91,9 @@ export interface AcpConversationHooks {
 	/** Rendered transcript used when the agent cannot resume its own session. */
 	historyContext(): string | null;
 	/** Settings the user chose earlier, applied again to a resumed session (agents reset them). */
-	savedSettings?(): { model?: string; options: Record<string, string> } | null;
+	savedSettings?(): AgentSettingsRecord | null;
+	/** Final startup settings, including defaults, kept with this conversation only. */
+	onSettingsReady?(settings: AgentSettingsRecord): void;
 	/** Answer permission requests with the agent's allow choice instead of asking (bypass). Read per request. */
 	bypassApprovals?(): boolean;
 }
@@ -145,6 +148,8 @@ export class AcpConversation {
 	private modelOptionId: string | null = null;
 	private models: UiAgentModel[] = [];
 	private currentModel: string | null = null;
+	/** Do not expose agent defaults while the conversation's choices are being restored. */
+	private restoringSettings = false;
 	private options: UiAgentOption[] = [];
 	/** Legacy `modes` shown as an option when the agent has no mode config option. */
 	private legacyMode: UiAgentOption | null = null;
@@ -250,7 +255,7 @@ export class AcpConversation {
 		await this.connection!.request('session/set_model', { sessionId: this.sessionId, modelId });
 		this.assembler.model = modelId;
 		this.currentModel = modelId;
-		this.hooks.onModels(this.models, modelId);
+		this.publishModels();
 	}
 
 	private async writeConfigOption(configId: string, value: string): Promise<void> {
@@ -262,9 +267,9 @@ export class AcpConversation {
 		const result = await this.connection!.request<{ configOptions?: unknown } | null>('session/set_config_option', { sessionId: this.sessionId, configId, value });
 		if (Array.isArray(result?.configOptions)) { this.applyConfigOptions(result.configOptions); return; }
 		// An agent that does not echo the list: reflect the accepted value locally.
-		if (configId === this.modelOptionId) { this.assembler.model = value; this.currentModel = value; return; }
+		if (configId === this.modelOptionId) { this.assembler.model = value; this.currentModel = value; this.publishModels(); return; }
 		this.options = this.options.map((option) => option.id === configId ? { ...option, currentValue: value } : option);
-		this.hooks.onConfigOptions(this.options);
+		if (!this.restoringSettings) this.hooks.onConfigOptions(this.options);
 	}
 
 	async dispose(): Promise<void> {
@@ -506,6 +511,8 @@ export class AcpConversation {
 
 	private async startSession(): Promise<void> {
 		if (this.disposed) throw new Error('会话已关闭');
+		// Capture before session creation or replay can change the host's records.
+		const saved = this.hooks.savedSettings?.();
 		// The user may have switched the system proxy since the last start.
 		const probe = agentProxyProbeUrl(this.config);
 		const proxy = probe ? await resolveAgentSystemProxy(probe) : null;
@@ -533,6 +540,7 @@ export class AcpConversation {
 		});
 		this.connection = connection;
 		this.codexChildren?.clear();
+		this.restoringSettings = true;
 		try {
 			this.initialize = await connection.request<AcpInitializeResult>('initialize', {
 				protocolVersion: ACP_PROTOCOL_VERSION,
@@ -562,12 +570,23 @@ export class AcpConversation {
 			}
 			this.sessionId = session.sessionId;
 			this.applySessionSettings(session);
-			await this.restoreSettings();
+			await this.restoreSettings(saved);
+			this.hooks.onSettingsReady?.({
+				...(this.currentModel ? { model: this.currentModel } : {}),
+				...saved,
+				// Keep choices temporarily absent from the catalog, and host-only options.
+				options: { ...Object.fromEntries(this.options.map((option) => [option.id, option.currentValue])), ...saved?.options },
+			});
+			this.restoringSettings = false;
+			if (this.models.length) this.publishModels();
+			this.hooks.onConfigOptions(this.options);
 		} catch (error) {
 			this.connection = null;
 			this.sessionId = null;
 			await connection.close();
 			throw this.describeError(error);
+		} finally {
+			this.restoringSettings = false;
 		}
 	}
 
@@ -596,7 +615,7 @@ export class AcpConversation {
 			if (current) this.assembler.model = current;
 			this.models = variantList;
 			this.currentModel = current;
-			this.hooks.onModels(variantList, current);
+			this.publishModels();
 		}
 		this.publishOptions([]);
 	}
@@ -607,8 +626,7 @@ export class AcpConversation {
 	 * can reset other settings. A choice the agent no longer offers is skipped.
 	 * Without a choice, the agent keeps its own default mode.
 	 */
-	private async restoreSettings(): Promise<void> {
-		const saved = this.hooks.savedSettings?.();
+	private async restoreSettings(saved: AgentSettingsRecord | null | undefined): Promise<void> {
 		if (!saved) return;
 		const model = saved.model;
 		if (model && model !== this.currentModel && this.models.some((item) => item.id === model)) {
@@ -631,7 +649,7 @@ export class AcpConversation {
 			this.assembler.model = model.currentValue;
 			this.models = model.values.map((item) => ({ id: item.value, name: item.name, ...(item.description ? { description: item.description } : {}) }));
 			this.currentModel = model.currentValue;
-			this.hooks.onModels(this.models, model.currentValue);
+			this.publishModels();
 		}
 		this.publishOptions(parsed.filter((option) => option !== model));
 		return true;
@@ -643,11 +661,15 @@ export class AcpConversation {
 		this.publishOptions(this.options.filter((option) => option.id !== LEGACY_MODE_OPTION));
 	}
 
+	private publishModels(): void {
+		if (!this.restoringSettings) this.hooks.onModels(this.models, this.currentModel);
+	}
+
 	/** The older `modes` list joins as one more option when the agent has no mode option of its own. */
 	private publishOptions(options: UiAgentOption[]): void {
 		const useLegacy = this.legacyMode !== null && !options.some((option) => option.category === 'mode');
 		this.options = useLegacy ? [...options, this.legacyMode!] : options;
-		this.hooks.onConfigOptions(this.options);
+		if (!this.restoringSettings) this.hooks.onConfigOptions(this.options);
 	}
 
 	private onNotification(method: string, params: unknown): void {

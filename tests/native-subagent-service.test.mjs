@@ -83,6 +83,8 @@ test('native child rows inspect, cancel and survive restart without the Pi plugi
 	await service.init({ cwd: dir, sessionPath: original.sessionPath });
 	assert.ok(service.getSnapshot().subagentFleet.runs.some(node => node.id === 'done' && node.state === 'complete'));
 	assert.ok(service.getSnapshot().activities.some(activity => activity.subagent?.runId === 'done'));
+	assert.equal(service.hasRunningSessions(), false, 'restored native history does not keep its parent active');
+	assert.equal(restoredEvents.findLast(event => event.type === 'session-runtime')?.runtime.subagentRunning, false);
 	await command('subagents-inspect-rpc', 'restored done --lines 60');
 	assert.equal(restoredEvents.findLast(event => event.type === 'subagent-inspect').reply.finalOutput, 'Verified output.');
 	assert.deepEqual(service.getSnapshot().runs.map(run => [run.id, run.status]), runs);

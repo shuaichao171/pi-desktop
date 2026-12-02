@@ -128,12 +128,22 @@ export function parseAgentSettings(value: unknown): AgentSettingsRecord {
 
 /** Latest settings record; agents reset to their defaults when a session is loaded again. */
 export function readAgentSettings(entries: readonly EntryLike[]): AgentSettingsRecord | null {
-	for (let index = entries.length - 1; index >= 0; index -= 1) {
-		const entry = entries[index]!;
-		if (entry.type !== 'custom' || entry.customType !== AGENT_SETTINGS_CUSTOM_TYPE) continue;
-		return parseAgentSettings(entry.data);
+	let agentId: string | null = null;
+	let settings: AgentSettingsRecord | null = null;
+	for (const entry of entries) {
+		if (entry.type !== 'custom') continue;
+		if (entry.customType === AGENT_BINDING_CUSTOM_TYPE) {
+			const nextAgentId = (entry.data as Partial<AgentBindingRecord> | undefined)?.agentId;
+			if (typeof nextAgentId === 'string') {
+				// Changing agents in an empty conversation must not carry model or permission choices over.
+				if (nextAgentId !== agentId) settings = null;
+				agentId = nextAgentId;
+			}
+		} else if (entry.customType === AGENT_SETTINGS_CUSTOM_TYPE) {
+			settings = parseAgentSettings(entry.data);
+		}
 	}
-	return null;
+	return settings;
 }
 
 /** The incoming handoff of a conversation, if it started from another one. */

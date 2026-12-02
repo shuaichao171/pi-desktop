@@ -650,6 +650,17 @@ test('saved agent settings: the latest record wins and its content is bounded', 
 	assert.equal(Object.keys(readAgentSettings([entry({ options: Object.fromEntries(Array.from({ length: 40 }, (_, index) => [`o${index}`, 'v'])) })]).options).length, 20);
 });
 
+test('saved agent settings follow agent changes but survive native session updates', () => {
+	const binding = (agentId, nativeSessionId) => ({ type: 'custom', customType: AGENT_BINDING_CUSTOM_TYPE, data: { agentId, nativeSessionId } });
+	const choice = { model: 'model-a', options: { effort: 'low', mode: 'auto' } };
+	const entries = [binding('agent-a'), { type: 'custom', customType: AGENT_SETTINGS_CUSTOM_TYPE, data: choice }];
+	assert.deepEqual(readAgentSettings([...entries, binding('agent-a', 'native-a')]), choice, 'resuming the same agent keeps its choices');
+	assert.equal(readAgentSettings([...entries, binding('agent-b')]), null, 'a different agent does not inherit model or permissions');
+	assert.equal(readAgentSettings([...entries, binding('pi'), binding('agent-a')]), null, 'switching back starts from that agent\'s defaults');
+	const next = { model: 'model-b', options: { effort: 'high' } };
+	assert.deepEqual(readAgentSettings([...entries, binding('agent-b'), { type: 'custom', customType: AGENT_SETTINGS_CUSTOM_TYPE, data: next }, binding('agent-b', 'native-b')]), next);
+});
+
 test('steering: input sent mid-turn splits the transcript and the newer turn reports the outcome', async () => {
 	const r = recorder();
 	const conversation = new AcpConversation({ ...fakeConfig({ FAKE_ACP_STEER: '1' }), steer: true }, process.cwd(), null, r.hooks);

@@ -675,6 +675,9 @@ class SingleAgentService {
 	/** Known pending/running ACP work, a live pi-subagents fleet, or an in-flight
 	 * subagent tool call. Cancellation availability alone does not imply activity. */
 	private subagentsRunning(): boolean {
+		// Native history and its retained cancel controls are presentation data.
+		// Only the live protocol can confirm work, including after an unknown update.
+		if (this.agentBinding?.agentId === 'codex') return this.acp?.hasSubagentWork ?? false;
 		if (this.acp?.hasSubagentWork) return true;
 		if (this.state.sessionPath && (subagentFleetHasRunning(this.subagentFleet)
 			|| this.subagentLiveSessions.get(sessionPathKey(this.state.sessionPath)) === true)) return true;
@@ -2076,9 +2079,9 @@ class SingleAgentService {
 	 * model its replies came from.
 	 */
 	private agentSettingsFor(session: PiRuntime['session'], agentId: string): AgentSettingsRecord {
-		const own = readAgentSettings(session.sessionManager.getEntries());
-		if (own) return own;
-		const preferred = this.agents.preferences.get(agentId) ?? { options: {} };
+		const entries = session.sessionManager.getEntries();
+		const own = readAgentSettings(entries);
+		if (own?.model) return own;
 		const provider = `acp:${agentId}`;
 		const agentName = this.agents.get(agentId)?.displayName ?? agentId;
 		const branch = session.sessionManager.getBranch();
@@ -2087,9 +2090,12 @@ class SingleAgentService {
 			if (entry.type !== 'message' || entry.message.role !== 'assistant' || entry.message.provider !== provider) continue;
 			const model = entry.message.model;
 			if (typeof model !== 'string' || !model || model === agentName) continue;
-			return { ...preferred, model };
+			return { ...own, model, options: own?.options ?? {} };
 		}
-		return preferred;
+		if (own) return own;
+		// Only a new conversation inherits another conversation's latest choices.
+		if (hasConversation(entries) || readAgentBinding(entries)?.nativeSessionId) return { options: {} };
+		return this.agents.preferences.get(agentId) ?? { options: {} };
 	}
 
 	private clearOrchestratorRestartTimer(): void {
@@ -2248,6 +2254,8 @@ class SingleAgentService {
 		if (!config.enabled) throw new Error(config.displayName + ' 已停用，请在设置中启用后继续');
 		binding.config = config;
 		const manager = session.sessionManager;
+		// The first prompt is persisted before ACP starts; capture new-conversation defaults now.
+		const initialSettings = this.agentSettingsFor(session, config.id);
 		const owned = (): boolean => this.runtime?.session === session && this.acp === conversation;
 		const conversation: AcpConversation = new AcpConversation(config, this.cwd, binding.nativeSessionId, {
 			emit: (event) => { if (owned()) this.onAgentEvent(session, event); },
@@ -2318,7 +2326,15 @@ class SingleAgentService {
 				}
 				return renderHandoffContext(last >= 0 ? branch.filter((_, index) => index !== last) : branch, config.displayName);
 			},
-			savedSettings: () => owned() ? this.agentSettingsFor(session, config.id) : null,
+			savedSettings: () => owned() ? (readAgentSettings(manager.getEntries()) ? this.agentSettingsFor(session, config.id) : initialSettings) : null,
+			onSettingsReady: (settings) => {
+				if (!owned()) return;
+				const previous = readAgentSettings(manager.getEntries());
+				const next = { ...settings, ...previous, options: { ...settings.options, ...previous?.options } };
+				if (previous?.model === next.model && Object.keys(previous?.options ?? {}).length === Object.keys(next.options).length
+					&& Object.entries(next.options).every(([id, value]) => previous?.options[id] === value)) return;
+				try { manager.appendCustomEntry(AGENT_SETTINGS_CUSTOM_TYPE, next); } catch { /* settings still apply now */ }
+			},
 			bypassApprovals: () => owned() && this.acpApproval === 'bypass',
 		});
 		this.acp = conversation;
@@ -2435,7 +2451,7 @@ class SingleAgentService {
 		const agentId = this.agentBinding?.agentId;
 		// The conversation may have started from the agent's last choice: keep it in its record.
 		const previous = agentId ? this.agentSettingsFor(session, agentId) : readAgentSettings(manager.getEntries()) ?? { options: {} };
-		const model = change.model ?? previous.model;
+		const model = change.model ?? this.acpModelId ?? previous.model;
 		const options = change.option ? { ...previous.options, [change.option[0]]: change.option[1] } : previous.options;
 		try { manager.appendCustomEntry(AGENT_SETTINGS_CUSTOM_TYPE, { ...(model ? { model } : {}), options }); } catch { /* the choice still applies now */ }
 		if (agentId && rememberForAgent) this.agents.preferences.remember(agentId, change);

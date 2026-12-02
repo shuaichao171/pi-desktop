@@ -333,6 +333,7 @@ test('agent session settings reach the renderer descriptor and change through Ag
 			return snapshot.model === 'fake-small' && snapshot.agent.models?.length === 3
 				&& snapshot.agent.options?.some((option) => option.id === 'mode' && option.currentValue === 'auto');
 		}, 'model catalog and saved settings are restored without a prompt');
+		assert.deepEqual([...new Set(events.filter((event) => event.type === 'ready' || event.type === 'model').map((event) => event.model))], ['fake-small'], 'restoring settings never publishes the agent default over the saved model');
 		const resumed = reopened.getSnapshot();
 		assert.equal(resumed.modelName, 'Fake Small');
 		assert.deepEqual(resumed.agent.options.map((option) => [option.id, option.currentValue]), [[AGENT_APPROVAL_OPTION, 'agent'], ['effort', 'low'], ['mode', 'auto']]);
@@ -363,6 +364,124 @@ test('agent session settings reach the renderer descriptor and change through Ag
 			else process.env[name] = value;
 		}
 	}
+});
+
+for (const mode of ['implicit', 'legacy', 'untouched']) test(`Codex conversation settings preserve ${mode === 'legacy' ? 'a legacy options-only model' : mode === 'untouched' ? 'untouched defaults' : 'an implicit default model'} across other choices and restart`, async (t) => {
+	const legacy = mode === 'legacy';
+	const untouched = mode === 'untouched';
+	const root = mkdtempSync(join(tmpdir(), 'pi-acp-model-restore-'));
+	const workspace = join(root, 'workspace');
+	mkdirSync(workspace);
+	const environment = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map((name) => [name, process.env[name]]));
+	process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+	process.env.PI_OFFLINE = '1';
+	let service;
+	t.after(async () => {
+		await service?.dispose();
+		for (const [name, value] of environment) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+		rmSync(root, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
+	});
+	const { AgentService } = await import('../packages/agent/src/index.ts');
+	const { AGENT_SETTINGS_CUSTOM_TYPE } = await import('../packages/agent/src/acp/handoff.ts');
+	service = new AgentService(undefined, async () => true);
+	await service.saveAgent({ id: 'codex', displayName: 'Codex', command: process.execPath, args: [FAKE_AGENT], env: { FAKE_ACP_SETTINGS: 'options', FAKE_ACP_LOAD: '1' }, enabled: true });
+	const firstModel = legacy ? 'fake-small' : 'fake-large';
+	const secondModel = legacy ? 'fake-large' : 'fake-small';
+	const firstEffort = untouched ? 'medium' : 'low';
+	const effort = () => service.getSnapshot().agent.options?.find((option) => option.id === 'effort')?.currentValue;
+	const ready = () => until(() => service.getSnapshot().agent.models?.length === 3 && effort() !== undefined, 'Codex settings loaded');
+	const prompt = async (text) => {
+		await service.prompt(text);
+		await until(() => service.getSnapshot().status === 'idle' && service.getSnapshot().messages.some((message) => message.text === 'Done.'), 'conversation saved');
+	};
+	await service.init({ cwd: workspace, fresh: true, agentId: 'codex' });
+	await ready();
+	if (legacy) await service.setModel('acp:codex', firstModel);
+	if (!untouched) await service.setAgentOption('effort', firstEffort);
+	await prompt('keep this conversation model');
+	const firstPath = service.getSnapshot().sessionPath;
+	const saved = entriesOf(firstPath).filter((entry) => entry.type === 'custom' && entry.customType === AGENT_SETTINGS_CUSTOM_TYPE).at(-1);
+	assert.equal(saved.data.model, firstModel, 'the actual model is saved even without an explicit model choice');
+	assert.equal(saved.data.options.effort, firstEffort, 'the actual effort is saved even without an explicit effort choice');
+
+	await service.init({ cwd: workspace, fresh: true, agentId: 'codex' });
+	await ready();
+	await service.setModel('acp:codex', secondModel);
+	await service.setAgentOption('effort', 'high');
+	await prompt('choose a different default');
+	const preferencePath = join(root, 'agent', 'desktop-agent-preferences.json');
+	const preferred = readFileSync(preferencePath, 'utf8');
+	await service.dispose();
+	if (legacy) {
+		// Older builds could store an effort choice without its model. The reply
+		// still records the original model, so keep the real session tree intact.
+		const entries = entriesOf(firstPath);
+		for (const entry of entries) if (entry.type === 'custom' && entry.customType === AGENT_SETTINGS_CUSTOM_TYPE) delete entry.data.model;
+		writeFileSync(firstPath, entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+	}
+	const reopenAndCheck = async () => {
+		service = new AgentService(undefined, async () => true);
+		const events = [];
+		service.onEvent(({ event }) => events.push(event));
+		await service.init({ cwd: workspace, sessionPath: firstPath });
+		assert.equal(events.find((event) => event.type === 'ready' && event.sessionPath === firstPath).model, firstModel, 'the first ready event uses this conversation rather than the latest global choice');
+		await ready();
+		assert.equal(service.getSnapshot().model, firstModel);
+		assert.equal(effort(), firstEffort, 'the conversation keeps its own effort instead of the latest global choice');
+		assert.deepEqual([...new Set(events.filter((event) => event.type === 'ready' || event.type === 'model').map((event) => event.model))], [firstModel], 'startup never flashes a different model');
+		assert.equal(readFileSync(preferencePath, 'utf8'), preferred, 'opening history does not overwrite the default for new conversations');
+	};
+	await reopenAndCheck();
+	if (untouched) {
+		await service.dispose();
+		// Simulate a pre-snapshot conversation. Leave every tree node and parent
+		// link in place while hiding the settings from the current reader.
+		const entries = entriesOf(firstPath);
+		for (const entry of entries) if (entry.type === 'custom' && entry.customType === AGENT_SETTINGS_CUSTOM_TYPE) entry.customType = 'test-legacy-settings';
+		writeFileSync(firstPath, entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+		await reopenAndCheck();
+	}
+});
+
+test('switching agents in an empty conversation isolates saved model and permission settings', async (t) => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-acp-empty-agent-settings-'));
+	const workspace = join(root, 'workspace');
+	mkdirSync(workspace);
+	const environment = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map((name) => [name, process.env[name]]));
+	process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+	process.env.PI_OFFLINE = '1';
+	let service;
+	t.after(async () => {
+		await service?.dispose();
+		for (const [name, value] of environment) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+		rmSync(root, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
+	});
+	const { AgentService } = await import('../packages/agent/src/index.ts');
+	service = new AgentService(undefined, async () => true);
+	for (const displayName of ['Settings One', 'Settings Two']) {
+		await service.saveAgent({ displayName, command: process.execPath, args: [FAKE_AGENT], env: { FAKE_ACP_SETTINGS: 'options' }, enabled: true });
+	}
+	const option = (id) => service.getSnapshot().agent.options?.find((item) => item.id === id)?.currentValue;
+	const ready = () => until(() => service.getSnapshot().agent.models?.length === 3 && option('effort') !== undefined, 'agent settings loaded');
+	const selection = () => ({ model: service.getSnapshot().model, effort: option('effort'), mode: option('mode'), approval: option(AGENT_APPROVAL_OPTION) });
+	await service.init({ cwd: workspace, fresh: true, agentId: 'settings-one' });
+	await ready();
+	const path = service.getSnapshot().sessionPath;
+	await service.setModel('acp:settings-one', 'fake-small');
+	await service.setAgentOption('effort', 'low');
+	await service.setAgentOption('mode', 'auto');
+	await service.setAgentOption(AGENT_APPROVAL_OPTION, 'agent');
+	assert.deepEqual(selection(), { model: 'fake-small', effort: 'low', mode: 'auto', approval: 'agent' });
+
+	// Both agents expose the same ids, so leaked choices would otherwise be accepted.
+	await service.setSessionAgent('settings-two');
+	await ready();
+	assert.deepEqual(selection(), { model: 'fake-large', effort: 'medium', mode: 'ask', approval: 'bypass' });
+	await service.setSessionAgent('settings-one');
+	await ready();
+	assert.deepEqual(selection(), { model: 'fake-small', effort: 'low', mode: 'ask', approval: 'bypass' }, 'returning to an agent inherits only its global model and effort preferences');
+	assert.equal(service.getSnapshot().sessionPath, path, 'the choices belong to one empty conversation');
+	assert.equal(service.getSnapshot().messages.length, 0, 'warming up and switching agents does not create a conversation turn');
 });
 
 for (const speedId of ['fast-mode', 'fast_mode']) test(`Codex ${speedId} remembers speed across conversations and restart`, async (t) => {

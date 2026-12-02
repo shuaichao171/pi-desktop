@@ -82,6 +82,8 @@ test('an unobserved Codex child does not keep its parent active or restart it wi
 				await until(() => events.slice(transitionStart).some(event => event.path === path && event.runtime.subagentRunning === false));
 				const after = service.getSnapshot();
 				assert.equal(after.status, 'idle');
+				assert.equal(after.subagentFleet?.runs.find(node => node.id === 'unobserved-child')?.state, 'paused');
+				assert.equal(after.activities.find(activity => activity.id === 'codex-subagent:unobserved-child')?.status, 'interrupted');
 				assert.equal(Boolean(after.agent?.hasCancellableSubagents), initialState === 'running',
 					'unknown drops speculative pending work but preserves an advertised cancel control');
 				assert.equal(Boolean(models.at(-1)?.hasCancellableSubagents), initialState === 'running');
