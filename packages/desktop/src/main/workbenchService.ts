@@ -686,7 +686,9 @@ export class WorkbenchService {
 		const root = await this.workspaceRoot();
 		const relativePaths = paths.map((path) => this.validateGitPath(path, root));
 		const prefix = this.gitPrefix(root);
-		const args = staged ? [...prefix, 'add', '--', ...relativePaths] : [...prefix, 'restore', '--staged', '--', ...relativePaths];
+		// Path-scoped reset also handles an unborn HEAD as an empty tree; restore
+		// --staged requires an existing commit and cannot unstage initial files.
+		const args = staged ? [...prefix, 'add', '--', ...relativePaths] : [...prefix, 'reset', '--quiet', '--', ...relativePaths];
 		try {
 			await execFileAsync('git', args, { timeout: 30000, maxBuffer: 1024 * 1024, env: SAFE_GIT_ENV });
 		} catch (error) {

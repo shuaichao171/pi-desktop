@@ -16,6 +16,26 @@ function removeSafeTemp(tempRoot) {
   rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
+test('unstaging before the first commit preserves working files and unrelated index entries', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-unborn-unstage-'));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => root, () => {});
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' });
+  try {
+    git('init', '-q');
+    writeFileSync(join(root, 'selected.txt'), 'initial version\n');
+    writeFileSync(join(root, 'keep.txt'), 'keep staged\n');
+    await service.gitSetStaged(['selected.txt', 'keep.txt'], true);
+    writeFileSync(join(root, 'selected.txt'), 'later working version\n');
+    await service.gitSetStaged(['selected.txt'], false);
+    assert.equal(git('ls-files'), 'keep.txt\n');
+    assert.equal(git('show', ':keep.txt'), 'keep staged\n');
+    assert.equal(readFileSync(join(root, 'selected.txt'), 'utf8'), 'later working version\n');
+    await service.gitSetStaged(['selected.txt'], true);
+    assert.equal(git('show', ':selected.txt'), 'later working version\n');
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
 test('opening the workspace validates the directory and propagates native failures across workspaces', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'pi-desktop-open-folder-'));
   const workspace = join(tempRoot, 'workspace');
