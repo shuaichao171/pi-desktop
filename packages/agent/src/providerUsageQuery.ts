@@ -1,4 +1,4 @@
-import { createContext, runInContext } from 'node:vm';
+import { createContext, runInContext, type Context } from 'node:vm';
 import type { UiUsageData, UiUsageQueryConfig, UiUsageQueryResult } from '../../shared/src/managementFeatures.ts';
 import { readStoredCredential } from '@earendil-works/pi-coding-agent';
 import { runWithProviderNetwork } from './providerNetwork.ts';
@@ -93,14 +93,15 @@ export function validateRequestUrl(requestUrl: string, baseUrl: string, isCustom
 
 interface ScriptRequest { url: string; method: string; headers: Record<string, string>; body?: string }
 
-function runScript(source: string, sandbox: Record<string, unknown>): unknown {
+function runScript(source: string, context: Context): unknown {
   if (!source.trim()) throw new UsageQueryError('用量查询脚本为空');
   if (source.length > USAGE_SCRIPT_SOURCE_LIMIT) throw new UsageQueryError('用量查询脚本过长');
-  const context = createContext(sandbox);
   try {
     return runInContext(source, context, { timeout: USAGE_SCRIPT_TIMEOUT_MS });
-  } catch (error) {
-    throw new UsageQueryError(`解析用量查询脚本失败：${error instanceof Error ? error.message : String(error)}`);
+  } catch {
+    // Thrown values can have script-defined getters/coercion too. Do not inspect
+    // them outside the VM timeout or return a message containing substituted keys.
+    throw new UsageQueryError('解析用量查询脚本失败或执行超时');
   }
 }
 
@@ -226,30 +227,40 @@ export async function runUsageScriptQuery(options: {
     if (baseError) throw baseError;
   }
 
-  const sandbox: Record<string, unknown> = {};
-  const configObject = runScript(withVars, sandbox);
+  // Keep host prototypes and callbacks out of the script's global and response
+  // objects. Only JSON strings cross the boundary; getters run under the timeout.
+  const sandbox = createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false }, microtaskMode: 'afterEvaluate' });
+  const scriptConfig = runScript(withVars, sandbox);
+  try {
+    // Define a data property instead of assigning: assignment could invoke a
+    // script-defined setter. The value stays in its original VM realm.
+    Object.defineProperty(sandbox, '__pdConfig', { value: scriptConfig, configurable: true, writable: true });
+  } catch { throw new UsageQueryError('用量查询脚本占用了内部配置名称'); }
+  let serialized: unknown;
+  try {
+    serialized = runInContext('JSON.stringify({ request: __pdConfig?.request, hasExtractor: typeof __pdConfig?.extractor === "function" })', sandbox, { timeout: USAGE_SCRIPT_TIMEOUT_MS });
+  } catch { throw new UsageQueryError('解析用量查询 request 失败或执行超时'); }
+  if (typeof serialized !== 'string' || serialized.length > USAGE_SCRIPT_SOURCE_LIMIT * 2) throw new UsageQueryError('用量查询 request 格式无效或超限');
+  const configObject = JSON.parse(serialized) as Record<string, unknown>;
   const request = extractScriptRequest(configObject);
 
   const urlError = validateRequestUrl(request.url, baseUrl, isCustomTemplate);
   if (urlError) throw urlError;
 
   // Fail fast before any network traffic: a script without an extractor is malformed.
-  if (typeof (configObject as Record<string, unknown>).extractor !== 'function') throw new UsageQueryError('缺少 extractor 函数');
+  if (!configObject.hasExtractor) throw new UsageQueryError('缺少 extractor 函数');
 
   const response = await sendScriptRequest(request);
-  sandbox.__pdConfig = configObject;
-  sandbox.__pdResponse = response;
   let extracted: unknown;
   try {
-    extracted = runInContext('__pdConfig.extractor(__pdResponse)', createContext(sandbox), { timeout: USAGE_SCRIPT_TIMEOUT_MS });
-  } catch (error) {
-    throw new UsageQueryError(`执行 extractor 失败：${error instanceof Error ? error.message : String(error)}`);
+    // Embed only a JSON-encoded string literal. Assigning properties on the
+    // context from the host could invoke a setter installed by the script.
+    extracted = runInContext(`JSON.stringify(__pdConfig.extractor(JSON.parse(${JSON.stringify(JSON.stringify(response))})), (_key, value) => { if (typeof value === "number" && !Number.isFinite(value)) throw new Error("Non-finite result"); return value; })`, sandbox, { timeout: USAGE_SCRIPT_TIMEOUT_MS });
+  } catch {
+    throw new UsageQueryError('执行 extractor 失败或执行超时');
   }
-  finally {
-    delete sandbox.__pdConfig;
-    delete sandbox.__pdResponse;
-  }
-  return validateUsageDataList(extracted);
+  if (typeof extracted !== 'string' || extracted.length > RESPONSE_BYTE_LIMIT) throw new UsageQueryError('extractor 返回格式无效或超限');
+  return validateUsageDataList(JSON.parse(extracted));
 }
 
 /** Full request sender for scripts whose method or body needs more than fetchUsageJson's GET. */
