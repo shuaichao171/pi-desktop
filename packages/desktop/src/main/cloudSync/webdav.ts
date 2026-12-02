@@ -4,6 +4,7 @@
  */
 
 import { recordCloudRequest } from './requestLog.ts';
+import { readBackupResponse } from './responseBody.ts';
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
@@ -174,6 +175,6 @@ export async function webdavDownload(target: WebdavTarget): Promise<{ bytes: Uin
 	if (response.status === 404) return null;
 	if (response.status === 401 || response.status === 403) throw new Error('认证失败：用户名或密码不正确，或无访问权限');
 	if (!(response.status >= 200 && response.status < 300)) throw new Error(`下载失败：服务器返回 ${response.status} ${response.statusText || ''}`.trim());
-	const bytes = new Uint8Array(await response.arrayBuffer());
+	const bytes = await readBackupResponse(response);
 	return { bytes, lastModified: response.headers.get('last-modified') };
 }

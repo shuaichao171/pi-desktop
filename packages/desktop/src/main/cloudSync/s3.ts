@@ -5,6 +5,7 @@
 
 import { createHash, createHmac } from 'node:crypto';
 import { recordCloudRequest } from './requestLog.ts';
+import { readBackupResponse } from './responseBody.ts';
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const EMPTY_PAYLOAD_SHA256 = createHash('sha256').update('').digest('hex');
@@ -191,5 +192,5 @@ export async function s3Download(target: S3Target): Promise<{ bytes: Uint8Array;
 	const authError = authFailure(response.status, '读取对象');
 	if (authError) throw new Error(authError.message);
 	if (!(response.status >= 200 && response.status < 300)) throw new Error(`下载失败：服务返回 ${response.status} ${response.statusText || ''}`.trim());
-	return { bytes: new Uint8Array(await response.arrayBuffer()), lastModified: response.headers.get('last-modified') };
+	return { bytes: await readBackupResponse(response), lastModified: response.headers.get('last-modified') };
 }

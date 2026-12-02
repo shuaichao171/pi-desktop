@@ -15,6 +15,7 @@ import type { UiCloudSyncBackupInfo, UiCloudSyncConfig, UiCloudSyncKind, UiCloud
 import { testWebdavConnection, webdavDownload, webdavUpload, type WebdavTarget } from './webdav.ts';
 import { s3Download, s3Upload, testS3Connection, type CloudConnectionTest, type S3Target } from './s3.ts';
 import { createCloudSyncStore, DEFAULT_REMOTE_PATH, type CloudSyncStore, type StoredCloudSyncConfig } from './cloudSyncStore.ts';
+import { MAX_BACKUP_BYTES } from './responseBody.ts';
 
 const BACKUP_FORMAT = 'pi-desktop.provider-backup';
 const BACKUP_VERSION = 1;
@@ -22,7 +23,6 @@ const AUTO_SYNC_DEBOUNCE_MS = 2000;
 const MAX_MODELS_BYTES = 8_000_000;
 const MAX_AUTH_BYTES = 8_000_000;
 const MAX_PREFS_BYTES = 1_000_000;
-const MAX_BACKUP_BYTES = 24_000_000;
 
 /** The three files that make up the provider database. */
 export interface BackupFileSet {
