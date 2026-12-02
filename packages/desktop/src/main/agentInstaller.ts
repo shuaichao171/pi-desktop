@@ -42,7 +42,13 @@ function killTree(child: ChildProcess): void {
 	const pid = child.pid;
 	if (!pid) return;
 	if (process.platform === 'win32') {
-		execFile('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 8000 }, () => {});
+		execFile('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 8000 }, (error) => {
+			// taskkill can be unavailable or denied even though Node still owns a
+			// handle to its child. Do not leave cancellation waiting indefinitely.
+			if (error && child.exitCode === null && child.signalCode === null) {
+				try { child.kill('SIGKILL'); } catch { /* already gone */ }
+			}
+		});
 		return;
 	}
 	try { process.kill(-pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch { /* gone */ } }
