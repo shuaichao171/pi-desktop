@@ -135,6 +135,9 @@ export class AgentRegistry {
 
 	save(input: UiAgentSaveRequest): UiAgentConfig {
 		const request = requireAgentSaveRequest(input);
+		// Other panes and pai windows have their own host and registry instance.
+		// Merge each mutation into the latest file instead of overwriting their edits.
+		this.stored = this.read();
 		const id = request.id ?? this.newId(request.displayName);
 		if (id === PI_AGENT_ID) throw new Error('Pi 不能作为外部 Agent 配置');
 		const builtin = BUILTIN_AGENTS.find((agent) => agent.id === id);
@@ -155,6 +158,7 @@ export class AgentRegistry {
 	/** Custom agents are deleted; builtin ones go back to their defaults. */
 	remove(id: string): void {
 		if (!isValidAgentId(id)) throw new Error('Agent ID 无效');
+		this.stored = this.read();
 		if (!(id in this.stored.agents)) return;
 		delete this.stored.agents[id];
 		this.write();
