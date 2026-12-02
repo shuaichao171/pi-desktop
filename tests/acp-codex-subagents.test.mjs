@@ -309,9 +309,10 @@ test('AgentService stops detached descendants from an idle composer and restores
 		return s.status === 'idle' && s.agent?.hasCancellableSubagents && s.runs.at(-1)?.status === 'completed';
 	});
 	const before = service.getSnapshot();
-	const report = m => m.systemKind === 'subagent-notify' && m.text.includes('Verified output.');
+	const report = activity => activity.subagent?.runId === 'done' && activity.detail?.includes('Verified output.');
 	const onlyRoot = before.runs.map(r => [r.id, r.status]);
-	assert.equal(before.messages.filter(report).length, 1);
+	assert.equal(before.activities.filter(report).length, 1);
+	assert.equal(before.subagentFleet.runs.find(node => node.id === 'done')?.state, 'complete');
 	assert.equal(await service.stopIdleAgents(), 0, 'hiding to tray preserves running descendants after the parent finishes');
 	await service.abort();
 	await until(async () => (await readFile(log, 'utf8')).includes('stopped late-child'));
@@ -328,5 +329,6 @@ test('AgentService stops detached descendants from an idle composer and restores
 	service = new AgentService(undefined, async () => true);
 	await service.init({ cwd: dir, sessionPath: before.sessionPath });
 	assert.deepEqual(originalRuns(), onlyRoot);
-	assert.equal(service.getSnapshot().messages.filter(report).length, 1);
+	assert.equal(service.getSnapshot().activities.filter(report).length, 1);
+	assert.equal(service.getSnapshot().subagentFleet.runs.find(node => node.id === 'done')?.state, 'complete');
 });

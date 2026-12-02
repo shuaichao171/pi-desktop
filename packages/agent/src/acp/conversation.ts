@@ -1,8 +1,8 @@
-import type { UiAgentConfig, UiAgentModel, UiAgentOption } from '@pidesktop/shared';
+import type { UiAgentConfig, UiAgentModel, UiAgentOption, UiSubagentFleetSnapshot, UiSubagentInspectReply } from '@pidesktop/shared';
 import { agentProxyProbeUrl, resolveAgentSystemProxy } from './agentProxy.ts';
 import { claudeExecutableError } from './claudeExecutable.ts';
 import { AcpConnection } from './connection.ts';
-import { CodexSubagents } from './codexSubagents.ts';
+import { CodexSubagents, type CodexSubagentHistory } from './codexSubagents.ts';
 import { antigravitySettingsPath, isAntigravityOrchestratorModel, readAntigravityOrchestratorSettings, type AntigravityOrchestratorSettings } from './antigravityOrchestrator.ts';
 import { parseElicitationForm, type AcpElicitationResponse, type AcpFormRequest } from './elicitation.ts';
 import {
@@ -65,6 +65,8 @@ export interface AcpConversationHooks {
 	onCommands(commands: AcpAvailableCommand[]): void;
 	/** Work or cancellation availability changed, even if the other stayed unchanged. */
 	onSubagentWorkChange?(active: boolean): void;
+	/** Bounded child history; kept separately from the root assistant transcript. */
+	onSubagentsChange?(history: CodexSubagentHistory): void;
 	onModels(models: UiAgentModel[], currentModelId: string | null): void;
 	/** Full `(model + effort)` variant list from `session.models.availableModels`, even when `configOptions` is present. */
 	onVariantModels?(models: UiAgentModel[]): void;
@@ -166,7 +168,7 @@ export class AcpConversation {
 		this.config = config;
 		this.cwd = cwd;
 		this.nativeSessionId = nativeSessionId;
-		this.codexChildren = config.id === 'codex' ? new CodexSubagents(hooks.onSubagentWorkChange) : null;
+		this.codexChildren = config.id === 'codex' ? new CodexSubagents(hooks.onSubagentWorkChange, hooks.onSubagentsChange) : null;
 		this.hooks = hooks;
 		this.assembler = new AcpTurnAssembler({ cwd, provider: `acp:${config.id}`, model: config.displayName });
 		this.replyQuietMs = options.unpromptedQuietMs?.reply ?? UNPROMPTED_REPLY_QUIET_MS;
@@ -177,6 +179,16 @@ export class AcpConversation {
 	get busy(): boolean { return this.activeTurns > 0 || this.unprompted !== null; }
 	get hasSubagentWork(): boolean { return this.codexChildren?.hasWork ?? false; }
 	get hasCancellableSubagents(): boolean { return this.codexChildren?.hasCancellableWork ?? false; }
+	get subagentHistory(): CodexSubagentHistory | null { return this.codexChildren?.history ?? null; }
+	get subagentFleet(): UiSubagentFleetSnapshot | null { return this.codexChildren?.fleet ?? null; }
+	restoreSubagentHistory(value: unknown): void { this.codexChildren?.restore(value); }
+	inspectSubagent(requestId: string, rootId: string, childId?: string): UiSubagentInspectReply {
+		return this.codexChildren?.inspect(requestId, rootId, childId) ?? { requestId, asyncId: rootId, childId, error: { code: 'unavailable', message: '当前代理不支持子代理详情' } };
+	}
+	cancelSubagent(id: string): boolean {
+		if (this.disposed || this.replaying || !this.sessionId || !this.connection) return false;
+		return this.codexChildren?.cancel(id, (sessionId) => this.connection!.notify('session/cancel', { sessionId })) ?? false;
+	}
 	/** A prompt of ours runs or waits (not counting work the agent started on its own). */
 	get prompting(): boolean { return this.activeTurns > 0; }
 	get supportsImages(): boolean { return this.initialize?.agentCapabilities?.promptCapabilities?.image === true; }

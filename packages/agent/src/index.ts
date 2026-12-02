@@ -94,7 +94,6 @@ import type {
 	UiSessionPeek,
 } from '@pidesktop/shared';
 import { createAgentError, normalizeAgentError } from '../../shared/src/agentErrors.ts';
-import { subagentFleetHasActive } from '../../shared/src/subagentFeatures.ts';
 import { ACP_AGENT_CAPABILITIES, AGENT_APPROVAL_DEFAULT, AGENT_APPROVAL_OPTION, ANTIGRAVITY_ORCHESTRATOR_EXECUTOR_OPTION, ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION, isValidAgentId, PI_AGENT_ID, piAgentDescriptor, type UiAgentApprovalMode, type UiAgentConfig, type UiAgentDescriptor, type UiAgentModel, type UiAgentOption, type UiAgentOrchestratorConfig, type UiAgentQuota, type UiAgentSaveRequest, type UiAgentStatus } from '../../shared/src/agentRuntimes.ts';
 import { antigravitySettingsPath, buildAntigravityOrchestratorConfig, isAntigravityOrchestratorModel, orchestratorPresetForPlanner, plannerForOrchestratorPreset, readAntigravityOrchestratorSettings, writeAntigravityOrchestratorSettings } from './acp/antigravityOrchestrator.ts';
 import { AgentRegistry } from './acp/agentRegistry.ts';
@@ -102,6 +101,8 @@ import { AgentQuotaService } from './acp/agentQuota.ts';
 import { requireApprovalDetails, requireDialogResponse, type UiApprovalDetails, type UiApprovalScope } from '../../shared/src/approval.ts';
 import { requireElicitationResponse } from '../../shared/src/elicitation.ts';
 import { AcpConversation } from './acp/conversation.ts';
+import { CodexSubagents, type CodexSubagentHistory } from './acp/codexSubagents.ts';
+import { CODEX_SUBAGENT_ENTRY, codexSubagentActivity, readCodexSubagentHistory, retainSubagentFleet } from './subagentHistory.ts';
 import type { AcpElicitationResponse, AcpFormRequest } from './acp/elicitation.ts';
 import { planText, toolCommand, type PiImageContent, type PiShapedEvent } from './acp/turnAssembler.ts';
 import type { AcpRequestPermissionOutcome, AcpRequestPermissionParams } from './acp/protocol.ts';
@@ -563,6 +564,10 @@ class SingleAgentService {
 	private conversationRuns: ConversationRunTracker | null = null;
 	/** Latest pi-subagents fleet snapshot from the subagent-async widget; null when idle/absent. */
 	private subagentFleet: UiSubagentFleetSnapshot | null = null;
+	private nativeSubagentHistory: CodexSubagentHistory | null = null;
+	private nativeSubagentSaved = new Map<string, { state: string; json: string }>();
+	private nativeSubagentSaveTimer: ReturnType<typeof setTimeout> | null = null;
+	private nativeSubagentInspect: { requestId: string; rootId: string; childId?: string } | null = null;
 	/** Last known subagent liveness per session file; survives session switches so background runs keep their sidebar indicator. */
 	private readonly subagentLiveSessions = new Map<string, boolean>();
 	/** Session id currently registered with backgroundTaskManager; null when detached. */
@@ -695,6 +700,45 @@ class SingleAgentService {
 		this.fire({ type: 'subagent-fleet', fleet, sessionPath: this.state.sessionPath });
 	}
 
+	private flushNativeSubagents(session = this.agentBindingSession): void {
+		if (this.nativeSubagentSaveTimer) clearTimeout(this.nativeSubagentSaveTimer);
+		this.nativeSubagentSaveTimer = null;
+		if (!session || !this.nativeSubagentHistory) return;
+		for (const record of this.nativeSubagentHistory.records) {
+			const json = JSON.stringify(record);
+			if (this.nativeSubagentSaved.get(record.id)?.json === json) continue;
+			try {
+				session.sessionManager.appendCustomEntry(CODEX_SUBAGENT_ENTRY, record);
+				this.nativeSubagentSaved.set(record.id, { state: record.state, json });
+			} catch { /* Keep the live view; the next checkpoint retries persistence. */ }
+		}
+	}
+
+	private detachNativeSubagents(): void {
+		if (!this.nativeSubagentHistory) return;
+		const retained = new CodexSubagents();
+		retained.restore(this.nativeSubagentHistory);
+		this.nativeSubagentHistory = retained.history;
+		this.subagentFleet = retained.fleet;
+		this.fireSubagentFleet(this.subagentFleet);
+	}
+
+	private publishNativeSubagents(history: CodexSubagentHistory, session: PiRuntime['session']): void {
+		this.nativeSubagentHistory = history;
+		const immediate = history.records.some(record => this.nativeSubagentSaved.get(record.id)?.state !== record.state);
+		if (immediate) this.flushNativeSubagents(session);
+		else if (!this.nativeSubagentSaveTimer) this.nativeSubagentSaveTimer = setTimeout(() => this.flushNativeSubagents(session), 1000);
+		this.subagentFleet = this.acp?.subagentFleet ?? null;
+		this.fireSubagentFleet(this.subagentFleet);
+		for (const record of history.records) {
+			const previous = this.state.activities.find(activity => activity.id === `codex-subagent:${record.id}`);
+			const activity = codexSubagentActivity(record, previous?.order ?? this.timelineOrder++, previous?.runId ?? this.conversationRuns?.active?.id);
+			if (JSON.stringify(activity) !== JSON.stringify(previous)) this.fire({ type: 'tool', activity });
+		}
+		const request = this.nativeSubagentInspect;
+		if (request && this.acp) this.fire({ type: 'subagent-inspect', reply: this.acp.inspectSubagent(request.requestId, request.rootId, request.childId), sessionPath: this.state.sessionPath });
+	}
+
 	/** Background task updates carry session identity so switches never leak stale tasks. */
 	private fireBackgroundTasks(): void {
 		this.fire({
@@ -718,29 +762,19 @@ class SingleAgentService {
 			&& content[0].length <= SUBAGENT_WIDGET_MAX_BYTES ? content[0] : null;
 		if (key === SUBAGENT_ASYNC_WIDGET_KEY) {
 			if (!line?.startsWith(SUBAGENT_ASYNC_WIDGET_PREFIX)) {
-				// Undefined content means the widget was cleared: no active runs.
-				this.rememberSubagentLiveness(false);
-				if (this.subagentFleet) {
-					this.subagentFleet = null;
-					this.fireSubagentFleet(null);
+				// Only an explicit clear ends observability; malformed data keeps the last snapshot.
+				if (content == null || Array.isArray(content) && content.length === 0) {
+					this.rememberSubagentLiveness(false);
+					this.subagentFleet = retainSubagentFleet(null, this.subagentFleet);
+					this.fireSubagentFleet(this.subagentFleet);
 				}
 				return;
 			}
 			try {
 				const projected = projectSubagentFleetSnapshot(JSON.parse(line.slice(SUBAGENT_ASYNC_WIDGET_PREFIX.length)));
 				if (projected) {
-					if (!subagentFleetHasActive(projected)) {
-						// All subagents have finished (or only terminal snapshots remain): clear the
-						// fleet immediately so finished runs never linger if the plugin retains them.
-						this.rememberSubagentLiveness(false);
-						if (this.subagentFleet) {
-							this.subagentFleet = null;
-							this.fireSubagentFleet(null);
-						}
-						return;
-					}
 					// Keep rows where they first appeared; the plugin re-sorts by recency on every tick.
-					const fleet = stabilizeSubagentFleetOrder(projected, this.subagentFleet);
+					const fleet = retainSubagentFleet(stabilizeSubagentFleetOrder(projected, this.subagentFleet), this.subagentFleet)!;
 					this.subagentFleet = fleet;
 					// Publishing synchronously reads the liveness cache for the runtime summary.
 					this.rememberSubagentLiveness(subagentFleetHasRunning(fleet));
@@ -754,7 +788,7 @@ class SingleAgentService {
 		if (key === SUBAGENT_INSPECT_WIDGET_KEY && line?.startsWith(SUBAGENT_INSPECT_WIDGET_PREFIX)) {
 			try {
 				const reply = projectSubagentInspectReply(JSON.parse(line.slice(SUBAGENT_INSPECT_WIDGET_PREFIX.length)));
-				if (reply) this.fire({ type: 'subagent-inspect', reply });
+				if (reply) this.fire({ type: 'subagent-inspect', reply, sessionPath: this.state.sessionPath });
 			} catch {
 				// Unmatched replies are dropped by design.
 			}
@@ -951,7 +985,7 @@ class SingleAgentService {
 		if (!runtime) throw new Error('会话尚未初始化');
 		this.requireIdleSession();
 		if (typeof entryId !== 'string' || !entryId.trim()) throw new Error('目标条目无效');
-		const result = await this.runExtensionSessionAction(runtime, () => runtime.session.navigateTree(entryId));
+		const result = await this.runTreeNavigation(runtime, () => runtime.session.navigateTree(entryId));
 		if (result.cancelled) return;
 	}
 
@@ -983,6 +1017,9 @@ class SingleAgentService {
 		if (!session) return [];
 		if (this.agentBinding) {
 			const builtins = BUILTIN_SLASH_COMMANDS.filter((command) => command.name === 'new' || command.name === 'name').map((command) => ({ ...command }));
+			if (this.agentBinding.agentId === 'codex') builtins.push(
+				{ name: 'subagents-inspect-rpc', description: '查看子代理对话', source: 'builtin', acceptsArguments: true, requiresIdle: false },
+				{ name: 'subagents-stop', description: '停止指定子代理', source: 'builtin', acceptsArguments: true, requiresIdle: false });
 			return [...builtins, ...this.acpCommands.filter((command) => !builtins.some((item) => item.name === command.name)).map((command) => ({ ...command }))];
 		}
 		const commands = new Map(BUILTIN_SLASH_COMMANDS.map((command) => [command.name, { ...command }]));
@@ -1004,6 +1041,26 @@ class SingleAgentService {
 		const attachments = request.attachments ?? [];
 		if (!command.acceptsArguments && args) throw new Error(`/${command.name} 不接受参数`);
 		if ((command.source === 'builtin' || command.source === 'extension') && attachments.length) throw new Error('此指令不接受附件或上下文，请移除后重试');
+		if (this.agentBinding?.agentId === 'codex' && command.source === 'builtin' && command.name.startsWith('subagents-')) {
+			if (command.name === 'subagents-stop') {
+				if (!args || /\s/.test(args) || !this.acp) throw new Error('子代理当前不可停止');
+				if (!await this.acp.cancelSubagent(args)) throw new Error('子代理当前不可停止');
+				return;
+			}
+			const match = /^(\S+)\s+(\S+)(?:\s+(?!-)(\S+))?(?:\s+--lines\s+\d+)?$/.exec(args);
+			if (!match || match.slice(1).some(value => value && value.length > 512)) throw new Error('子代理查看参数无效');
+			const request = { requestId: match[1]!, rootId: match[2]!, ...(match[3] ? { childId: match[3] } : {}) };
+			this.nativeSubagentInspect = request;
+			let reply: UiSubagentInspectReply;
+			if (this.acp) reply = this.acp.inspectSubagent(request.requestId, request.rootId, request.childId);
+			else {
+				const history = new CodexSubagents();
+				history.restore(this.nativeSubagentHistory);
+				reply = history.inspect(request.requestId, request.rootId, request.childId);
+			}
+			this.fire({ type: 'subagent-inspect', reply, sessionPath: this.state.sessionPath });
+			return;
+		}
 		if (command.source === 'agent') {
 			await this.prompt('/' + command.name + (args ? ' ' + args : ''), request.behavior, attachments, false);
 			return;
@@ -1669,7 +1726,7 @@ class SingleAgentService {
 		const entry = runtime.session.sessionManager.getEntry(entryId);
 		const preserved = attachments ?? (entry?.type === 'message' && entry.message.role === 'user' ? userAttachments(entry.message) : undefined);
 		const tracker = fileMode === 'rewind' ? this.fileChangeTrackers.get(runtime.session) : undefined;
-		const result = await this.runExtensionSessionAction(runtime, () => tracker
+		const result = await this.runTreeNavigation(runtime, () => tracker
 			? tracker.withBeforeTree(entryId, () => this.rewindEditFiles(entryId), () => runtime.session.navigateTree(entryId))
 			: runtime.session.navigateTree(entryId));
 		if (result.cancelled) return;
@@ -1703,7 +1760,7 @@ class SingleAgentService {
 		const runtime = this.runtime;
 		if (!runtime) throw new Error('Agent is not initialized');
 		this.requireIdleSession();
-		await this.runExtensionSessionAction(runtime, () => runtime.session.navigateTree(entryId));
+		await this.runTreeNavigation(runtime, () => runtime.session.navigateTree(entryId));
 	}
 
 	/** Stable-ID transaction; never clears and asynchronously rebuilds SDK payloads. */
@@ -2003,6 +2060,13 @@ class SingleAgentService {
 		this.acpModelId = this.agentSettingsFor(session, binding.agentId).model ?? null;
 		// Only the conversation's own record: the approval setting is never carried over from another one.
 		this.acpApproval = readAgentSettings(entries)?.options[AGENT_APPROVAL_OPTION] === 'agent' ? 'agent' : AGENT_APPROVAL_DEFAULT;
+		if (binding.agentId === 'codex') {
+			this.nativeSubagentHistory = readCodexSubagentHistory(session.sessionManager.getBranch());
+			this.nativeSubagentSaved = new Map(this.nativeSubagentHistory.records.map(record => [record.id, { state: record.state, json: JSON.stringify(record) }]));
+			const restored = new CodexSubagents();
+			restored.restore(this.nativeSubagentHistory);
+			this.subagentFleet = restored.fleet;
+		}
 	}
 
 	/**
@@ -2051,6 +2115,10 @@ class SingleAgentService {
 
 	private async releaseAgent(): Promise<void> {
 		this.clearOrchestratorRestartTimer();
+		this.flushNativeSubagents();
+		this.nativeSubagentHistory = null;
+		this.nativeSubagentSaved.clear();
+		this.nativeSubagentInspect = null;
 		const conversation = this.acp;
 		this.acp = null;
 		this.agentBinding = null;
@@ -2079,6 +2147,8 @@ class SingleAgentService {
 			|| conversation.busy || conversation.hasSubagentWork) return false;
 		// The next start reads Antigravity's settings.json anyway, so a pending Orchestrator restart is moot.
 		this.clearOrchestratorRestartTimer();
+		this.detachNativeSubagents();
+		this.flushNativeSubagents();
 		this.acp = null;
 		this.acpToolChanges.clear();
 		this.acpConfigStale = false;
@@ -2104,6 +2174,8 @@ class SingleAgentService {
 
 	private async restartAgent(preserveSelection = false): Promise<void> {
 		this.clearOrchestratorRestartTimer();
+		this.detachNativeSubagents();
+		this.flushNativeSubagents();
 		this.acpConfigStale = false;
 		const conversation = this.acp;
 		this.acp = null;
@@ -2181,8 +2253,11 @@ class SingleAgentService {
 			emit: (event) => { if (owned()) this.onAgentEvent(session, event); },
 			persist: (message) => { if (owned()) manager.appendMessage(message as Parameters<SessionManager['appendMessage']>[0]); },
 			onSubagentWorkChange: () => { if (owned()) this.fire({ type: 'model', ...this.selection(session) }); },
+			onSubagentsChange: (history) => { if (owned()) this.publishNativeSubagents(history, session); },
 			onSubagentNotice: (text) => {
 				if (!owned() || !text.trim()) return;
+				// The structured child row links to its transcript; do not duplicate its full reply in the parent.
+				if (conversation.subagentHistory?.records.length) return;
 				const id = manager.appendCustomMessageEntry('subagent-notify', text, false);
 				this.fire({ type: 'system-message', id, order: this.timelineOrder++, text, systemKind: 'subagent-notify', runId: this.conversationRuns?.active?.id });
 			},
@@ -2247,6 +2322,7 @@ class SingleAgentService {
 			bypassApprovals: () => owned() && this.acpApproval === 'bypass',
 		});
 		this.acp = conversation;
+		if (this.nativeSubagentHistory) conversation.restoreSubagentHistory(this.nativeSubagentHistory);
 		return conversation;
 	}
 
@@ -2610,7 +2686,7 @@ class SingleAgentService {
 				waitForIdle: () => runtime.session.waitForIdle(),
 				newSession: (options) => this.runExtensionSessionAction(runtime, () => runtime.newSession(options)),
 				fork: (id, options) => this.runExtensionSessionAction(runtime, () => runtime.fork(id, options)),
-				navigateTree: (id, options) => this.runExtensionSessionAction(runtime, () => runtime.session.navigateTree(id, options)),
+				navigateTree: (id, options) => this.runTreeNavigation(runtime, () => runtime.session.navigateTree(id, options)),
 				switchSession: (path, options) => this.runExtensionSessionAction(runtime, async () => {
 					const release = this.reserveSessionSwitch(path);
 					try {
@@ -2709,6 +2785,14 @@ class SingleAgentService {
 			this.queueResumePending = false;
 			if (this.closing || this.lifecycleOperation || this.activePromptCalls || !this.runtime?.session.isIdle) return;
 			void this.inputQueue?.resumeIdle().catch((error: unknown) => this.fireError(error));
+		});
+	}
+
+	/** External agents cannot follow a Pi-only branch change; enforce their declared session capabilities. */
+	private runTreeNavigation<T>(runtime: PiRuntime, action: () => Promise<T>): Promise<T> {
+		return this.runExtensionSessionAction(runtime, async () => {
+			if (this.agentBinding) throw new Error('当前外部代理不支持切换或编辑对话分支');
+			return action();
 		});
 	}
 
@@ -2864,6 +2948,7 @@ class SingleAgentService {
 	private fireReady(resync = false): void {
 		const session = this.runtime?.session;
 		if (!session) return;
+		this.flushNativeSubagents(session);
 		const changes = this.fileChangeTrackers.get(session)?.restore();
 		// Keep the snapshot's change view in lockstep with what the ready publishes:
 		// warm re-activations rebuild their ready from this snapshot, and a stale
@@ -2906,6 +2991,10 @@ class SingleAgentService {
 		this.publishQueue({ steering: session.getSteeringMessages(), followUp: session.getFollowUpMessages() });
 		this.backgroundTasks = backgroundTaskManager.currentRecords(session.sessionId).map(toUiBackgroundTask);
 		this.fireBackgroundTasks();
+		if (this.agentBinding?.agentId === 'codex') {
+			if (this.acp?.subagentHistory) this.publishNativeSubagents(this.acp.subagentHistory, session);
+			else this.fireSubagentFleet(this.subagentFleet);
+		}
 	}
 
 	private publishQueue(queue: SdkQueueSnapshot): void {
@@ -5472,9 +5561,16 @@ function historyTimeline(entries: SessionEntry[], liveRun?: UiConversationRun | 
 	const { runs, entryRuns, receiptRuns } = readConversationRuns(entries, liveRun);
 	const messages: UiMessage[] = [];
 	const activities = new Map<string, UiToolActivity>();
+	const children = new Map(readCodexSubagentHistory(entries).records.map(record => [record.id, record]));
 	let nextOrder = 0;
 	for (const entry of entries) {
 		const runId = entryRuns.get(entry.id);
+		if (entry.type === 'custom' && entry.customType === CODEX_SUBAGENT_ENTRY) {
+			const id = (entry.data as { id?: string } | null)?.id;
+			const child = id ? children.get(id) : undefined;
+			if (child && !activities.has(`codex-subagent:${child.id}`)) activities.set(`codex-subagent:${child.id}`, codexSubagentActivity(child, nextOrder++, runId && !receiptRuns.has(runId) ? runId : undefined));
+			continue;
+		}
 		if (runId && receiptRuns.has(runId)) continue;
 		// Project compaction/branch summaries and visible extension notices into system rows (3.6).
 		// pi-goal-x audit streams arrive as display:true custom messages; give them their own

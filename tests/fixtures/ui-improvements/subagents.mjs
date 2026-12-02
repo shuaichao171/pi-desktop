@@ -52,7 +52,7 @@ export default async function subagentScenarios(review) {
   await review.viewport(1440, 1000);
   await review.waitFor('Boolean(document.querySelector(".pd-fleet-strip"))');
   await review.assert('!document.querySelector(".pd-fleet-sidepanel")', 'Agents keep a compact entry point until opened');
-  await review.assert('document.querySelector(".pd-subagent-head .pd-activity-head")?.getAttribute("aria-expanded") === "false"', 'Delegation records stay compact while running');
+  await review.assert('document.querySelector("[data-subagent-disclosure]")?.getAttribute("aria-expanded") === "false"', 'Delegation records stay compact while running');
   await review.click('.pd-fleet-strip');
   await review.waitFor('document.querySelectorAll(".pd-fleet-node-row").length === 9');
   await review.assert('[...document.querySelectorAll(".pd-fleet-group > h4")].map(x=>x.textContent).join("|") === "进行中5|已结束4"', 'Completed lanes move to Done even while their workflow is active');
@@ -112,12 +112,12 @@ export default async function subagentScenarios(review) {
   await review.click('.pd-fleet-panel-header button');
   await review.assert('document.activeElement?.classList.contains("pd-fleet-strip")', 'Closing restores focus to the panel trigger');
   await review.viewport(1440, 1000);
-  await review.click('.pd-subagent-open');
+  await review.click('.pd-subagent-head > .pd-activity-head');
   await review.waitFor('document.querySelector(".pd-fleet-detail-heading h4")?.textContent === "researcher"');
   await review.assert('window.__fleetCalls.at(-1).args.includes(" research --lines 60")', 'A compact delegation record opens the matching agent directly');
   await review.evaluate(`(() => { const f=window.__modelReview; f.snapshot.sessionId='another-session'; f.snapshot.subagentFleet=null; f.emitAgent({ ...structuredClone(f.snapshot), type:'ready' }); })()`);
   await review.waitFor('!document.querySelector(".pd-fleet-sidepanel") && !document.querySelector(".pd-fleet-strip")');
-  await review.assert('!document.querySelector(".pd-subagent-open")', 'Session changes clear the preview and exact-run links');
+  await review.assert('!document.querySelector(".pd-subagent-head > .pd-activity-head[aria-label]")', 'Session changes clear the preview and exact-run links');
 
   // A real timeout must still fire while the live elapsed clock keeps rendering.
   await review.evaluate(`(() => { const f=window.__modelReview; window.__fleetDelayed=true; f.snapshot.subagentFleet={generatedAt:Date.now(),omittedRuns:0,omittedChildren:0,runs:[{id:'timeout-run',kind:'subagent',label:'等待回复的代理',state:'running',startedAt:Date.now()}]}; f.emitAgent({type:'subagent-fleet',fleet:structuredClone(f.snapshot.subagentFleet)}); })()`);
@@ -139,12 +139,26 @@ export default async function subagentScenarios(review) {
   await review.waitFor('Boolean(document.querySelector(".pd-fleet-strip"))');
   await review.assert('!document.querySelector(".pd-fleet-sidepanel")', 'Clearing a fleet resets its preview even when the parent session stays the same');
 
-  // When every subagent in the snapshot has settled, both the side panel and the entry strip auto-hide.
+  // Finished agents stay reachable from the entry strip and the Done list.
   await review.click('.pd-fleet-strip');
   await review.waitFor('Boolean(document.querySelector(".pd-fleet-sidepanel"))');
   await review.evaluate(`(() => { const f=window.__modelReview; f.emitAgent({type:'subagent-fleet',fleet:{generatedAt:Date.now(),omittedRuns:0,omittedChildren:0,runs:[{id:'timeout-run',kind:'subagent',label:'等待回复的代理',state:'complete',startedAt:Date.now()-5000,endedAt:Date.now(),children:[{id:'step:0',kind:'step',label:'等待回复的代理',state:'complete'}]}]}}); })()`);
-  await review.waitFor('!document.querySelector(".pd-fleet-sidepanel") && !document.querySelector(".pd-fleet-strip")');
-  await review.evaluate('window.__modelReview.emitAgent({type:"subagent-fleet",fleet:structuredClone(window.__modelReview.snapshot.subagentFleet)})');
-  await review.waitFor('Boolean(document.querySelector(".pd-fleet-strip"))');
-  await review.assert('!document.querySelector(".pd-fleet-sidepanel")', 'Auto-hiding on all-completed resets the panel state before a later run starts');
+  await review.waitFor('document.querySelector(".pd-fleet-group > h4")?.textContent === "已结束1"');
+  await review.assert('Boolean(document.querySelector(".pd-fleet-sidepanel")) && Boolean(document.querySelector(".pd-fleet-strip"))', 'All-completed retains the panel and entry point for history inspection');
+  await review.click('.pd-fleet-node-row');
+  await review.assert('document.querySelector(".pd-fleet-detail-heading")?.textContent.includes("已完成") && !document.querySelector(".pd-fleet-detail-actions")', 'Completed history opens without unsupported actions when inspect is unavailable');
+  await review.clickText('.pd-fleet-detail-nav button', '返回子代理列表');
+  await review.screenshot('subagents-all-completed');
+}
+
+if (process.argv.includes('--check')) {
+  let count = 0;
+  const compile = expression => { new Function(expression); count++; };
+  const noop = async () => {};
+  await subagentScenarios({
+    evaluate: async expression => compile(expression), reloadWithFixture: async expression => compile(expression),
+    waitFor: async expression => compile(expression), assert: async expression => compile(expression),
+    reducedMotion: noop, viewport: noop, click: noop, clickText: noop, fill: noop, screenshot: noop,
+  });
+  console.log(`Prepared ${count} subagent expressions; no browser launched.`);
 }

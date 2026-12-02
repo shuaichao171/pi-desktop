@@ -749,7 +749,7 @@ export type AgentUiEvent =
   | { type: 'error'; message: string; error?: UiAgentError }
   /** `sessionPath` names the conversation the fleet belongs to; renderers drop updates for any other. */
   | { type: 'subagent-fleet'; fleet: UiSubagentFleetSnapshot | null; sessionPath?: string | null }
-  | { type: 'subagent-inspect'; reply: UiSubagentInspectReply }
+  | { type: 'subagent-inspect'; reply: UiSubagentInspectReply; sessionPath?: string | null }
   /** Live background tasks for the active conversation; scoped by session identity so switches never leak stale tasks. */
   | { type: 'background-tasks'; tasks: UiBackgroundTask[]; sessionId?: string | null; sessionPath?: string | null }
 

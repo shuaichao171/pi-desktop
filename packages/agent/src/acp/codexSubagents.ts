@@ -1,5 +1,50 @@
-import type { AcpContentBlock, AcpSessionNotification } from './protocol.ts';
-import { contentText } from './turnAssembler.ts';
+import type { UiSubagentFleetActivity, UiSubagentFleetNode, UiSubagentFleetSnapshot, UiSubagentFleetState, UiSubagentInspectMessage, UiSubagentInspectReply } from '@pidesktop/shared';
+import type { AcpContentBlock, AcpSessionNotification, AcpToolCall } from './protocol.ts';
+import { contentText, piToolName, toolCommand } from './turnAssembler.ts';
+
+export interface CodexSubagentRecord {
+	id: string;
+	parentId: string;
+	title: string;
+	task?: string;
+	model?: string;
+	state: UiSubagentFleetState;
+	startedAt?: number;
+	updatedAt?: number;
+	endedAt?: number;
+	activity?: UiSubagentFleetActivity;
+	messages: (UiSubagentInspectMessage & { id?: string })[];
+	finalOutput?: string;
+	truncated?: boolean;
+	canCancel?: boolean;
+}
+export interface CodexSubagentHistory { version: 1; records: CodexSubagentRecord[]; omittedRecords: number }
+
+const MAX_RECORDS = 64;
+const MAX_MESSAGES = 80;
+const MAX_TRANSCRIPT_CHARS = 48_000;
+const TERMINAL = new Set<UiSubagentFleetState>(['complete', 'failed', 'partial', 'stopped', 'rejected']);
+const STATES = new Set<UiSubagentFleetState>(['queued', 'running', 'complete', 'failed', 'partial', 'paused', 'stopped', 'rejected']);
+const object = (value: unknown): Record<string, unknown> | null => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+const text = (value: unknown, max = 4000): string | undefined => typeof value === 'string' && value.trim() ? value.slice(0, max) : undefined;
+const time = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+function clone(record: CodexSubagentRecord): CodexSubagentRecord { return { ...record, activity: record.activity ? { ...record.activity } : undefined, messages: record.messages.map(message => ({ ...message })) }; }
+function contentList(value: unknown): string {
+	return Array.isArray(value) ? value.slice(0, 100).map(item => contentText(item as AcpContentBlock)).filter(Boolean).join('\n').slice(0, MAX_TRANSCRIPT_CHARS) : '';
+}
+function toolOutput(call: AcpToolCall): string | undefined {
+	if (call.content == null && call.rawOutput == null) return undefined;
+	const content = Array.isArray(call.content) ? call.content.slice(0, 100).map(item => {
+		if (item?.type === 'content') return contentText(item.content);
+		if (item?.type === 'diff') return `${item.path}\n${item.newText}`;
+		return '';
+	}).filter(Boolean).join('\n') : '';
+	if (content) return content.slice(0, MAX_TRANSCRIPT_CHARS);
+	if (typeof call.rawOutput === 'string') return call.rawOutput.slice(0, MAX_TRANSCRIPT_CHARS);
+	const raw = object(call.rawOutput);
+	for (const key of ['output', 'stdout', 'formatted_output', 'aggregated_output', 'content', 'result']) if (typeof raw?.[key] === 'string') return raw[key].slice(0, MAX_TRANSCRIPT_CHARS);
+	return '';
+}
 
 interface Child {
 	title: string;
@@ -9,6 +54,7 @@ interface Child {
 	canCancel: boolean;
 	awaitingTurn: boolean;
 	stopping: boolean;
+	permission: AbortController;
 }
 
 const MAX_CHILD_REPLY_CHARS = 48_000;
@@ -16,10 +62,73 @@ const MAX_CHILD_REPLY_CHARS = 48_000;
 /** Codex ACP v1 associates descendants with their immediate parent before emitting child traffic. */
 export class CodexSubagents {
 	private readonly children = new Map<string, Child>();
+	/** Display history is separate from live associations and never grants permission or cancellation. */
+	private readonly records = new Map<string, CodexSubagentRecord>();
+	private readonly streams = new Map<string, string>();
+	private readonly observedTools = new Map<string, Set<string>>();
+	private readonly restoredRecords = new Set<string>();
+	private omittedRecords = 0;
 	private approvals = new AbortController();
 
 	private readonly onWorkChange?: (active: boolean) => void;
-	constructor(onWorkChange?: (active: boolean) => void) { this.onWorkChange = onWorkChange; }
+	private readonly onChange?: (history: CodexSubagentHistory) => void;
+	constructor(onWorkChange?: (active: boolean) => void, onChange?: (history: CodexSubagentHistory) => void) { this.onWorkChange = onWorkChange; this.onChange = onChange; }
+
+	get history(): CodexSubagentHistory {
+		return { version: 1, omittedRecords: this.omittedRecords, records: Array.from(this.records.values(), record => ({ ...clone(record), canCancel: this.children.get(record.id)?.canCancel === true })) };
+	}
+
+	get fleet(): UiSubagentFleetSnapshot | null {
+		if (!this.records.size) return null;
+		const nodes = new Map<string, UiSubagentFleetNode>();
+		for (const r of this.records.values()) nodes.set(r.id, { id: r.id, kind: 'subagent', label: r.title, state: r.state,
+			startedAt: r.startedAt, updatedAt: r.updatedAt, endedAt: r.endedAt, activity: r.activity ? { ...r.activity } : undefined,
+			task: r.task, model: r.model, canCancel: this.children.get(r.id)?.canCancel === true });
+		const runs: UiSubagentFleetNode[] = [];
+		for (const r of this.records.values()) {
+			const node = nodes.get(r.id)!, parent = nodes.get(r.parentId);
+			if (parent) (parent.children ??= []).push(node); else runs.push(node);
+		}
+		return { source: 'codex', generatedAt: Date.now(), omittedRuns: this.omittedRecords, omittedChildren: 0, runs };
+	}
+
+	/** Loading a saved record cannot revive work, authorize child requests or restore cancellation. */
+	restore(value: unknown): void {
+		const history = object(value);
+		if (history?.version !== 1 || !Array.isArray(history.records)) return;
+		for (const rawValue of history.records.slice(-MAX_RECORDS)) {
+			const raw = object(rawValue), id = text(raw?.id, 512), parentId = text(raw?.parentId, 512);
+			if (!raw || !id || !parentId || id === parentId || this.records.has(id) || this.wouldCycle(id, parentId)) continue;
+			if (this.records.size >= MAX_RECORDS) { this.omittedRecords += 1; continue; }
+			const state = STATES.has(raw.state as UiSubagentFleetState) ? raw.state as UiSubagentFleetState : 'paused';
+			const r: CodexSubagentRecord = { id, parentId, title: text(raw.title, 300) ?? id, state: TERMINAL.has(state) ? state : 'paused',
+				task: text(raw.task), model: text(raw.model, 300), startedAt: time(raw.startedAt), updatedAt: time(raw.updatedAt), endedAt: time(raw.endedAt),
+				messages: [], finalOutput: text(raw.finalOutput, MAX_CHILD_REPLY_CHARS), truncated: raw.truncated === true };
+			const activity = object(raw.activity);
+			if (activity) r.activity = { turnCount: time(activity.turnCount), toolCount: time(activity.toolCount), lastActivityAt: time(activity.lastActivityAt) };
+			if (Array.isArray(raw.messages)) for (const value of raw.messages.slice(-MAX_MESSAGES)) {
+				const item = object(value), valueText = text(item?.text, MAX_TRANSCRIPT_CHARS);
+				if (valueText) r.messages.push({ role: text(item?.role, 40), text: valueText, id: text(item?.id, 600) });
+				if (typeof item?.text === 'string' && item.text.length > MAX_TRANSCRIPT_CHARS) r.truncated = true;
+			}
+			if (Array.isArray(raw.messages) && raw.messages.length > MAX_MESSAGES) r.truncated = true;
+			if (typeof raw.finalOutput === 'string' && raw.finalOutput.length > MAX_CHILD_REPLY_CHARS) r.truncated = true;
+			this.trim(r); this.records.set(id, r); this.restoredRecords.add(id);
+		}
+		this.omittedRecords = Math.max(this.omittedRecords, Math.min(100_000, time(history.omittedRecords) ?? 0)) + Math.max(0, history.records.length - MAX_RECORDS);
+	}
+
+	inspect(requestId: string, rootId: string, childId?: string): UiSubagentInspectReply {
+		const id = childId ?? rootId, r = this.records.get(id);
+		if (!r || !this.descendsFrom(id, rootId)) return { requestId, asyncId: rootId, childId, error: { code: 'not_found', message: '子代理记录不存在或不属于此任务' } };
+		return { requestId, asyncId: rootId, childId, label: r.title, status: r.state, task: r.task, messages: r.messages.map(({ role, text }) => ({ role, text })), finalOutput: r.finalOutput, truncated: r.truncated };
+	}
+
+	cancel(id: string, notify: (id: string) => void): boolean {
+		const child = this.children.get(id);
+		if (!child?.canCancel) return false;
+		child.stopping = true; child.permission.abort(); notify(id); return true;
+	}
 
 	get hasWork(): boolean {
 		// Pending assignments count as work until a state update confirms or invalidates them.
@@ -34,7 +143,8 @@ export class CodexSubagents {
 	owns(sessionId: string): boolean { return this.children.has(sessionId); }
 
 	requestSignal(id: string): AbortSignal {
-		return this.children.get(id)?.stopping ? AbortSignal.abort() : this.approvals.signal;
+		const child = this.children.get(id);
+		return !child || child.stopping ? AbortSignal.abort() : AbortSignal.any([this.approvals.signal, child.permission.signal]);
 	}
 
 	startPrompt(): void {
@@ -53,21 +163,33 @@ export class CodexSubagents {
 		this.approvals.abort();
 		this.approvals = new AbortController();
 		this.children.clear();
+		this.streams.clear(); this.observedTools.clear();
+		for (const record of this.records.values()) if (record.state === 'queued' || record.state === 'running') record.state = 'paused';
 		if (hadWork) this.onWorkChange?.(false);
+		if (this.records.size) this.changed();
 	}
 
 	consume(rootId: string, notification: AcpSessionNotification, replay: boolean, cancel: (id: string) => void, notice: (text: string) => void): boolean {
+		const accepted = notification.sessionId === rootId || this.children.has(notification.sessionId);
+		const updatedId = notification.update.sessionUpdate === 'subagent_update' ? (notification.update as { sessionId?: string }).sessionId : undefined;
+		const completedOutput = updatedId ? this.children.get(updatedId)?.reply.trim() : undefined;
+		const result = this.consumeLive(rootId, notification, replay, cancel, notice);
+		if (accepted) this.observe(rootId, notification, replay, completedOutput);
+		return result;
+	}
+
+	private consumeLive(rootId: string, notification: AcpSessionNotification, replay: boolean, cancel: (id: string) => void, notice: (text: string) => void): boolean {
 		const parent = notification.sessionId;
 		const update = notification.update;
 		if (parent !== rootId && !this.children.has(parent)) return false;
 		if (update.sessionUpdate === 'subagent_update') {
 			const u = update as { sessionId?: string; title?: string; capabilities?: { cancel?: object | null } | null; state?: { state?: string; stopReason?: string; error?: { message?: string } } };
-			if (typeof u.sessionId !== 'string' || !u.sessionId || u.sessionId === rootId || u.sessionId === parent) return true;
+			if (typeof u.sessionId !== 'string' || !u.sessionId || u.sessionId.length > 512 || u.sessionId === rootId || u.sessionId === parent || this.wouldCycle(u.sessionId, parent)) return true;
 			const hadWork = this.hasWork;
 			const hadCancellableWork = this.hasCancellableWork;
 			let child = this.children.get(u.sessionId);
 			if (!child) {
-				child = { title: u.sessionId, reply: '', canCancel: false, running: false, awaitingTurn: !replay, stopping: this.approvals.signal.aborted };
+				child = { title: u.sessionId, reply: '', canCancel: false, running: false, awaitingTurn: !replay, stopping: this.approvals.signal.aborted, permission: new AbortController() };
 				this.children.set(u.sessionId, child);
 			}
 			if (typeof u.title === 'string' && u.title.trim()) child.title = u.title;
@@ -107,6 +229,7 @@ export class CodexSubagents {
 					if (child.running || child.canCancel || output || reason) {
 						child.awaitingTurn = false;
 						child.stopping = false;
+						child.permission = new AbortController();
 					}
 					child.running = false;
 					child.canCancel = false;
@@ -141,5 +264,136 @@ export class CodexSubagents {
 			if (child.reply.length > MAX_CHILD_REPLY_CHARS) child.reply = '…' + child.reply.slice(1 - MAX_CHILD_REPLY_CHARS);
 		}
 		return true;
+	}
+
+	private changed(): void { this.onChange?.(this.history); }
+	private add(id: string, parentId: string, state: UiSubagentFleetState, replay: boolean): CodexSubagentRecord | null {
+		if (this.records.size >= MAX_RECORDS) {
+			const removable = [...this.records.keys()].find(key => {
+				const child = this.children.get(key);
+				return !child?.running && !child?.awaitingTurn && !child?.canCancel && ![...this.records.values()].some(other => other.parentId === key);
+			});
+			if (!removable) { this.omittedRecords += 1; return null; }
+			this.records.delete(removable); this.streams.delete(removable); this.observedTools.delete(removable); this.restoredRecords.delete(removable); this.omittedRecords += 1;
+		}
+		const now = replay ? undefined : Date.now(), r: CodexSubagentRecord = { id, parentId, title: id, state, startedAt: now, updatedAt: now, messages: [] };
+		this.records.set(id, r); return r;
+	}
+	private wouldCycle(id: string, parentId: string): boolean {
+		const visited = new Set([id]);
+		for (let current: string | undefined = parentId; current; current = this.records.get(current)?.parentId) {
+			if (visited.has(current)) return true;
+			visited.add(current);
+		}
+		return false;
+	}
+	private descendsFrom(id: string, rootId: string): boolean {
+		const visited = new Set<string>();
+		for (let current: string | undefined = id; current && !visited.has(current); current = this.records.get(current)?.parentId) {
+			if (current === rootId) return true;
+			visited.add(current);
+		}
+		return false;
+	}
+	private append(r: CodexSubagentRecord, role: string, value: string, id?: string, stream = false): void {
+		const last = r.messages.at(-1);
+		if (stream && this.streams.get(r.id) === id && last?.role === role) last.text += value;
+		else r.messages.push({ role, text: value, ...(id ? { id } : {}) });
+		if (stream && id) this.streams.set(r.id, id); else this.streams.delete(r.id);
+		r.updatedAt = Date.now(); this.trim(r);
+	}
+	private trim(r: CodexSubagentRecord): void {
+		if (r.messages.length > MAX_MESSAGES) { r.messages.splice(0, r.messages.length - MAX_MESSAGES); r.truncated = true; }
+		let length = r.messages.reduce((sum, message) => sum + message.text.length, 0);
+		while (length > MAX_TRANSCRIPT_CHARS && r.messages.length > 1) { length -= r.messages.shift()!.text.length; r.truncated = true; }
+		if (length > MAX_TRANSCRIPT_CHARS) { r.messages[0]!.text = '…' + r.messages[0]!.text.slice(1 - MAX_TRANSCRIPT_CHARS); r.truncated = true; }
+	}
+	private observe(rootId: string, notification: AcpSessionNotification, replay: boolean, completedOutput?: string): void {
+		const parent = notification.sessionId, update = notification.update;
+		if (update.sessionUpdate === 'subagent_update') {
+			const u = update as { sessionId?: string; title?: string; task?: string; model?: string; state?: { state?: string; stopReason?: string; error?: { message?: string } } };
+			if (!u.sessionId || !this.children.has(u.sessionId) || this.wouldCycle(u.sessionId, parent)) return;
+			const r = this.records.get(u.sessionId) ?? this.add(u.sessionId, parent, replay ? 'paused' : 'queued', replay);
+			if (!r) return;
+			const before = r.state, child = this.children.get(u.sessionId)!;
+			r.parentId = parent; r.title = text(u.title, 300) ?? r.title; r.task = text(u.task) ?? r.task; r.model = text(u.model, 300) ?? r.model;
+			if (!replay) {
+				if (child.running) { r.state = 'running'; r.endedAt = undefined; }
+				else if (child.awaitingTurn) { r.state = 'queued'; r.endedAt = undefined; }
+				else if (u.state?.state === 'unknown') r.state = 'paused';
+				else if (u.state?.state === 'idle') {
+					r.state = u.state.stopReason === 'cancelled' ? 'stopped' : u.state.stopReason === 'error' ? 'failed' : 'complete';
+					r.endedAt = Date.now();
+					if (completedOutput) r.finalOutput = completedOutput;
+					if (u.state.error?.message) this.append(r, 'tool', u.state.error.message);
+					this.streams.delete(r.id);
+					if (r.activity) { r.activity.currentTool = undefined; r.activity.currentToolStartedAt = undefined; }
+				}
+				if (r.state === 'running' && before !== 'running') { r.activity = { ...r.activity, turnCount: (r.activity?.turnCount ?? 0) + 1 }; r.finalOutput = undefined; }
+				r.updatedAt = Date.now();
+			} else if (!this.restoredRecords.has(r.id) && u.state?.state === 'idle' && u.state.stopReason) {
+				// A replay can confirm a historical ending without activating live work or capabilities.
+				r.state = u.state.stopReason === 'cancelled' ? 'stopped' : u.state.stopReason === 'error' ? 'failed' : 'complete';
+				r.finalOutput = [...r.messages].reverse().find(message => message.role === 'assistant')?.text;
+			}
+			this.changed(); return;
+		}
+		if (update.sessionUpdate === 'session_message') {
+			const u = update as { senderSessionId?: string; recipientSessionId?: string; content?: unknown[] };
+			const r = u.recipientSessionId ? this.records.get(u.recipientSessionId) : undefined, value = contentList(u.content);
+			if (u.senderSessionId === parent && parent !== u.recipientSessionId && r && value && (!replay || !this.restoredRecords.has(r.id))) {
+				if (!r.task) r.task = value.slice(0, 4000);
+				this.append(r, 'user', value);
+				if (!replay && this.children.get(r.id)?.awaitingTurn) { r.state = 'queued'; r.endedAt = undefined; }
+				this.changed();
+			}
+		}
+		if (parent === rootId) this.legacyActivity(rootId, update, replay);
+		const r = this.records.get(parent);
+		if (!r || (replay && this.restoredRecords.has(r.id))) return;
+		if (update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk' || update.sessionUpdate === 'user_message_chunk') {
+			const chunk = update as { messageId?: string; content?: AcpContentBlock }, value = contentText(chunk.content);
+			if (!value) return;
+			const role = update.sessionUpdate === 'agent_message_chunk' ? 'assistant' : update.sessionUpdate === 'agent_thought_chunk' ? 'thinking' : 'user';
+			this.append(r, role, value, `${role}:${chunk.messageId ?? ''}`, true);
+			if (role === 'user' && r.messages.find(message => message.role === 'user') === r.messages.at(-1)) r.task = r.messages.at(-1)!.text.slice(0, 4000);
+			this.changed();
+		} else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+			this.recordTool(r, update as AcpToolCall); this.changed();
+		} else if (update.sessionUpdate === 'config_option_update') {
+			const options = (update as { configOptions?: unknown }).configOptions;
+			if (Array.isArray(options)) {
+				const model = options.map(object).find(option => option?.category === 'model');
+				if (model && text(model.currentValue, 300)) { r.model = text(model.currentValue, 300); this.changed(); }
+			}
+		}
+	}
+	private recordTool(r: CodexSubagentRecord, call: AcpToolCall): void {
+		if (typeof call.toolCallId !== 'string' || !call.toolCallId || call.toolCallId.length > 512) return;
+		const key = `tool:${call.toolCallId}`, existing = r.messages.find(message => message.id === key);
+		const label = text(call.title, 500) ?? piToolName(call.kind), output = toolOutput(call), command = toolCommand(call.rawInput)?.slice(0, 4000);
+		if (existing) { if (output !== undefined) existing.text = `${text(call.title, 500) ?? existing.text.split('\n')[0]}${output ? `\n${output}` : ''}`; }
+		else this.append(r, 'tool', `${label}${command ? `\n${command}` : ''}${output ? `\n${output}` : ''}`, key);
+		let ids = this.observedTools.get(r.id);
+		if (!ids) { ids = new Set(); this.observedTools.set(r.id, ids); }
+		if (!ids.has(call.toolCallId)) { ids.add(call.toolCallId); r.activity = { ...r.activity, toolCount: (r.activity?.toolCount ?? 0) + 1 }; }
+		if (ids.size > 200) ids.delete(ids.values().next().value!);
+		const done = call.status === 'completed' || call.status === 'failed';
+		r.activity = { ...r.activity, currentTool: done ? undefined : label, lastActivityAt: Date.now(), currentToolStartedAt: done ? undefined : r.activity?.currentToolStartedAt ?? Date.now() };
+		this.streams.delete(r.id); r.updatedAt = Date.now(); this.trim(r);
+	}
+	private legacyActivity(rootId: string, update: AcpSessionNotification['update'], replay: boolean): void {
+		if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') return;
+		const call = update as AcpToolCall, raw = object(call.rawInput), id = text(raw?.agentThreadId, 512), path = text(raw?.agentPath, 300);
+		if (!id || id === rootId || !path || !['started', 'updated', 'completed', 'interrupted'].includes(String(raw?.activityKind))) return;
+		const r = this.records.get(id) ?? this.add(id, rootId, 'paused', replay);
+		if (!r) return;
+		r.title = path.split('/').filter(Boolean).at(-1) ?? path; r.task = text(raw?.task) ?? text(raw?.prompt) ?? r.task; r.model = text(raw?.model, 300) ?? r.model;
+		// Legacy receipts can describe work, but do not grant a session capability.
+		if (!this.children.has(id)) r.state = raw?.activityKind === 'completed' ? 'complete' : raw?.activityKind === 'interrupted' ? 'stopped' : replay ? 'paused' : 'running';
+		if (TERMINAL.has(r.state)) r.endedAt = replay ? r.endedAt : Date.now();
+		const output = toolOutput(call);
+		if (output && !r.finalOutput) { r.finalOutput = output; this.append(r, 'assistant', output); }
+		if (!replay) r.updatedAt = Date.now(); this.changed();
 	}
 }

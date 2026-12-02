@@ -932,6 +932,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				set({ subagentFleet: event.fleet });
 				return;
 			case 'subagent-inspect':
+				if (event.sessionPath !== undefined && event.sessionPath !== get().sessionPath) return;
 				set({ subagentInspect: event.reply });
 				return;
 			case 'background-tasks':

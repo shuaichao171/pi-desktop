@@ -137,8 +137,8 @@ test('subagentFleetHasActive identifies whether any non-monitor subagent is stil
   );
 });
 
-test('subagent widget clears the fleet automatically once all runs settle', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'pi-fleet-autohide-'));
+test('subagent widget retains completed history without keeping the session busy', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-fleet-history-'));
   const saved = { dir: process.env.PI_CODING_AGENT_DIR, offline: process.env.PI_OFFLINE };
   process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
   process.env.PI_OFFLINE = '1';
@@ -159,48 +159,50 @@ test('subagent widget clears the fleet automatically once all runs settle', asyn
       kind: 'pi-subagents.async-status-snapshot', version: 1, generatedAt, omitted: { runs: 0, children: 0 }, runs,
     })}`];
 
-    // An initial all-completed snapshot never surfaces or emits an event.
+    // A restored all-completed snapshot remains available for on-demand inspection.
     context.consumeSubagentWidget('subagent-async', widget([
       { id: 'done-0', kind: 'subagent', label: 'rea-auditor', state: 'complete', children: [{ id: 'step:0', kind: 'step', label: 'rea-auditor', state: 'complete' }] },
     ], 100));
-    assert.equal(context.getSnapshot().subagentFleet, null);
-    assert.equal(fleetEvents.length, 0);
+    assert.deepEqual(ids(context.getSnapshot().subagentFleet.runs), ['done-0']);
+    assert.equal(fleetEvents.at(-1).fleet.runs[0].state, 'complete');
+    assert.equal(context.getRuntimeSummary().runtime.subagentRunning, false);
 
     // Active work surfaces normally and keeps completed siblings while another agent is still running.
     context.consumeSubagentWidget('subagent-async', widget([
       { id: 'run-a', kind: 'subagent', label: 'analyst', state: 'running', startedAt: 10 },
       { id: 'run-b', kind: 'subagent', label: 'auditor', state: 'running', startedAt: 20 },
     ], 200));
-    assert.deepEqual(ids(context.getSnapshot().subagentFleet.runs), ['run-a', 'run-b']);
+    assert.deepEqual(ids(context.getSnapshot().subagentFleet.runs), ['done-0', 'run-a', 'run-b']);
     assert.deepEqual(runtimes.at(-1), { phase: 'idle', subagentRunning: true });
 
     context.consumeSubagentWidget('subagent-async', widget([
       { id: 'run-a', kind: 'subagent', label: 'analyst', state: 'complete', startedAt: 10, endedAt: 250 },
       { id: 'run-b', kind: 'subagent', label: 'auditor', state: 'running', startedAt: 20 },
     ], 300));
-    assert.deepEqual(ids(context.getSnapshot().subagentFleet.runs), ['run-a', 'run-b']);
+    assert.deepEqual(ids(context.getSnapshot().subagentFleet.runs), ['done-0', 'run-a', 'run-b']);
 
-    // Once the last running subagent finishes, the fleet clears immediately even if the plugin keeps polling it.
+    // Once the last running subagent finishes, liveness settles while its record stays clickable.
     fleetEvents.length = 0;
     const allDone = widget([
       { id: 'run-a', kind: 'subagent', label: 'analyst', state: 'complete', startedAt: 10, endedAt: 250 },
       { id: 'run-b', kind: 'subagent', label: 'auditor', state: 'complete', startedAt: 20, endedAt: 350, children: [{ id: 'step:0', kind: 'step', label: 'auditor', state: 'complete' }] },
     ], 400);
     context.consumeSubagentWidget('subagent-async', allDone);
-    assert.equal(context.getSnapshot().subagentFleet, null);
-    assert.equal(fleetEvents.length, 1);
-    assert.equal(fleetEvents[0].fleet, null);
+    assert.deepEqual(ids(context.getSnapshot().subagentFleet.runs), ['done-0', 'run-a', 'run-b']);
+    assert.ok(fleetEvents.length > 0);
+    assert.ok(fleetEvents.at(-1).fleet.runs.every(run => run.state === 'complete'));
     assert.deepEqual(runtimes.at(-1), { phase: 'idle', subagentRunning: false }, 'completion publishes settled liveness immediately');
 
-    // Subsequent stale all-completed ticks stay silent.
+    // Repeated settled ticks cannot revive work or duplicate a retained record.
     context.consumeSubagentWidget('subagent-async', allDone);
-    assert.equal(fleetEvents.length, 1);
+    assert.deepEqual(ids(context.getSnapshot().subagentFleet.runs), ['done-0', 'run-a', 'run-b']);
+    assert.equal(runtimes.at(-1).subagentRunning, false);
 
-    // A brand-new active run surfaces again cleanly.
+    // A new run joins the bounded history rather than erasing completed siblings.
     context.consumeSubagentWidget('subagent-async', widget([
       { id: 'run-c', kind: 'subagent', label: 'reviewer', state: 'queued', startedAt: 500 },
     ], 500));
-    assert.deepEqual(ids(context.getSnapshot().subagentFleet.runs), ['run-c']);
+    assert.deepEqual(ids(context.getSnapshot().subagentFleet.runs), ['done-0', 'run-a', 'run-b', 'run-c']);
 
     // A cleared widget and a transition back to queued must not reuse cached running state.
     for (const ending of [undefined, widget([{ id: 'run-c', kind: 'subagent', label: 'reviewer', state: 'queued' }], 700)]) {
@@ -210,6 +212,8 @@ test('subagent widget clears the fleet automatically once all runs settle', asyn
       assert.equal(runtimes.at(-1).subagentRunning, true);
       context.consumeSubagentWidget('subagent-async', ending);
       assert.deepEqual(runtimes.at(-1), { phase: 'idle', subagentRunning: false });
+      assert.deepEqual(ids(context.getSnapshot().subagentFleet.runs), ['done-0', 'run-a', 'run-b', 'run-c']);
+      assert.equal(context.getSnapshot().subagentFleet.runs.find(run => run.id === 'run-c').state, ending === undefined ? 'paused' : 'queued');
     }
   } finally {
     await service.dispose();

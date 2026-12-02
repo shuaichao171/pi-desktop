@@ -46,6 +46,11 @@ export interface UiSubagentFleetNode {
 	id: string;
 	kind: UiSubagentFleetNodeKind;
 	label: string;
+	/** Metadata supplied by the child session, independent of parent tool output. */
+	task?: string;
+	model?: string;
+	/** Native agents expose cancellation per child; absent for plugin-owned runs. */
+	canCancel?: boolean;
 	state: UiSubagentFleetState;
 	startedAt?: number;
 	updatedAt?: number;
@@ -57,6 +62,8 @@ export interface UiSubagentFleetNode {
 
 /** Bounded projection of the plugin's `pi-subagents.async-status-snapshot` (version 1). */
 export interface UiSubagentFleetSnapshot {
+	/** Absent for legacy pi-subagents widget snapshots. */
+	source?: 'codex';
 	generatedAt: number;
 	/** Runs dropped by the plugin's snapshot caps (display as "+N more"). */
 	omittedRuns: number;

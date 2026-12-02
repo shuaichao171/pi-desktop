@@ -243,9 +243,9 @@ const SubagentActivityItem = memo(function SubagentActivityItem({ activity }: { 
 	const meta = [progress, tokens].filter(Boolean).join(' · ');
 	const recent = sub.recentTools ?? [];
 	return (
-		<div className={'pd-activity-item pd-subagent-item is-' + activity.status}>
+		<div className={'pd-activity-item pd-subagent-item is-' + activity.status} data-subagent-run={sub.runId ?? undefined}>
 			<div className="pd-subagent-head">
-			<button type="button" className="pd-activity-head" onClick={() => { setUserExpanded(!expanded); }} aria-expanded={expanded} aria-controls={detailId}>
+			<button type="button" className="pd-activity-head" onClick={agentLink ? agentLink.open : () => setUserExpanded(!expanded)} aria-expanded={agentLink ? undefined : expanded} aria-controls={agentLink?.panelId ?? detailId} aria-label={agentLink ? t('fleet.openAgent', { name: sub.agent }) : undefined}>
 				<span className={'pd-activity-icon is-' + activity.status} aria-hidden="true"><Icon name="plugins" width="14" height="14" /></span>
 				<span className="pd-activity-copy">
 					<span className="pd-activity-kind" title={activity.tool}><ActivityLabel active={running}>{t('chat.subagent.label')}</ActivityLabel></span>
@@ -254,9 +254,9 @@ const SubagentActivityItem = memo(function SubagentActivityItem({ activity }: { 
 				</span>
 				{duration && <span className="pd-activity-duration">{duration}</span>}
 				<span className={'pd-activity-status is-' + activity.status}>{t(running && sub.async === true ? 'chat.subagent.background' : 'chat.tool.' + activity.status)}</span>
-				<Icon name="chevronDown" className={'pd-chevron' + (expanded ? ' is-open' : '')} width="14" height="14" />
+				<Icon name={agentLink ? 'chevronRight' : 'chevronDown'} className={'pd-chevron' + (!agentLink && expanded ? ' is-open' : '')} width="14" height="14" />
 			</button>
-			{agentLink && <button type="button" className="pd-subagent-open" onClick={agentLink.open} aria-controls={agentLink.panelId} aria-label={t('fleet.openAgent', { name: sub.agent })} title={t('fleet.openAgent', { name: sub.agent })}><Icon name="panel" width="14" height="14" /></button>}
+			{agentLink && <button type="button" className="pd-subagent-open" data-subagent-disclosure onClick={() => setUserExpanded(!expanded)} aria-expanded={expanded} aria-controls={detailId} aria-label={t(expanded ? 'chat.subagent.collapseDetails' : 'chat.subagent.expandDetails', { name: sub.agent })} title={t(expanded ? 'chat.subagent.collapseDetails' : 'chat.subagent.expandDetails', { name: sub.agent })}><Icon name="chevronDown" className={'pd-chevron' + (expanded ? ' is-open' : '')} width="14" height="14" /></button>}
 			</div>
 			<ActivityDisclosure id={detailId} expanded={expanded}>
 				<div className="pd-activity-detail pd-subagent-detail">
@@ -272,7 +272,7 @@ const SubagentActivityItem = memo(function SubagentActivityItem({ activity }: { 
 							{sub.runId && <span className="pd-subagent-runid" title={sub.runId}>run {sub.runId.slice(0, 8)}</span>}
 						</div>}
 					</div>
-					{sub.async === true && <p className="pd-subagent-async-hint"><Icon name="clock" width="12" height="12" />{t('chat.subagent.asyncHint')}</p>}
+					{running && sub.async === true && <p className="pd-subagent-async-hint"><Icon name="clock" width="12" height="12" />{t('chat.subagent.asyncHint')}</p>}
 					{detail ? <pre className="pd-activity-output is-wrapped">{detail}</pre> : <p className="pd-activity-no-output">{t(running ? 'chat.tool.waiting' : 'chat.tool.noOutput')}</p>}
 				</div>
 			</ActivityDisclosure>
