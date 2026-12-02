@@ -1964,7 +1964,7 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'filePreview.zoomIn': { 'zh-CN': '放大', 'en-US': 'Zoom in' },
   'filePreview.imageFailed': { 'zh-CN': '无法显示此图片。', 'en-US': 'This image could not be displayed.' },
   'filePreview.pdf': { 'zh-CN': 'PDF 预览', 'en-US': 'PDF preview' },
-  'filePreview.htmlStatic': { 'zh-CN': '静态预览：脚本与表单已禁用，交互内容请用默认应用打开。', 'en-US': 'Static preview: scripts and forms are disabled. Open it in the default app for interactive content.' },
+  'filePreview.htmlInteractive': { 'zh-CN': '支持单文件 HTML 动画与交互；外部资源和网络请求不可用。', 'en-US': 'Self-contained HTML animations and interactions are supported; external resources and network requests are unavailable.' },
   'filePreview.htmlTruncated': { 'zh-CN': '文件较大，仅预览前 1 MB 内容。', 'en-US': ' Only the first 1 MB of this file is previewed.' },
   'filePreview.html': { 'zh-CN': 'HTML 预览', 'en-US': 'HTML preview' },
   'filePreview.folder': { 'zh-CN': '文件夹', 'en-US': 'Folder' },

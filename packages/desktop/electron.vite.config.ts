@@ -12,6 +12,8 @@ const developmentCsp = {
 	name: 'development-content-security-policy',
 	apply: 'serve' as const,
 	transformIndexHtml(html: string, context: { filename: string }): string {
+		// This sandboxed document has its own policy in both dev and production.
+		if (context.filename.endsWith('html-preview.html')) return html;
 		if (context.filename.endsWith('webrtc.html')) {
 			return html.replace("script-src 'self'", "script-src 'self' 'unsafe-inline'").replace("connect-src 'self' wss:", "connect-src 'self' ws: wss:");
 		}
@@ -62,6 +64,7 @@ export default defineConfig({
 			rollupOptions: {
 				input: {
 					index: resolve('src/renderer/index.html'),
+					htmlPreview: resolve('src/renderer/html-preview.html'),
 					webrtc: resolve('src/renderer/webrtc.html'),
 				},
 			},

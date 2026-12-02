@@ -9,6 +9,7 @@ import { Icon } from './Icons';
 import { WorkbenchTextView } from './WorkbenchTextView';
 import { requestCodeQuote } from '../codeQuote';
 import { ScopedErrorBoundary } from './ScopedErrorBoundary';
+import { HtmlFilePreview } from './HtmlFilePreview';
 const OfficeFilePreview = lazy(() => import('./OfficeFilePreview'));
 import './workbenchReading.css';
 import './resultFilePreview.css';
@@ -50,12 +51,8 @@ export function ResultFilePreviewDialog({ target, onClose }: { target: ResultFil
 	const loading = !preview && !loadError;
 	const imageSource = preview?.kind === 'image' && /^data:image\/(?:png|jpeg|gif|webp|bmp|x-icon|avif);base64,/i.test(preview.dataUrl ?? '') ? preview.dataUrl : undefined;
 	const pdfSource = preview?.kind === 'pdf' && /^data:application\/pdf;base64,/i.test(preview.dataUrl ?? '') ? preview.dataUrl : undefined;
-	// A fully sandboxed data: iframe is an opaque, inert document. It inherits the
-	// renderer CSP (no inline scripts) anyway, so scripts and forms stay disabled
-	// and the preview says so instead of rendering interactive pages half-broken.
 	// Markdown sources read in a Monokai-styled code view (resultFilePreview.css).
 	const markdown = preview?.kind === 'text' && /\.(?:md|markdown|mdx)$/i.test(preview.path);
-	const htmlSource = preview?.kind === 'html' && typeof preview.text === 'string' ? `data:text/html;charset=utf-8,${encodeURIComponent(preview.text)}` : undefined;
 
 	function sameContext() {
 		// The first settle of a new conversation assigns its session file path; that
@@ -183,10 +180,10 @@ export function ResultFilePreviewDialog({ target, onClose }: { target: ResultFil
 					{mediaError || !imageSource ? <div className="pd-result-file-preview-state" role="alert"><p>{t('filePreview.imageFailed')}</p><button type="button" onClick={retryPreview}>{t('filePreview.retry')}</button></div> : <div className={`pd-result-file-preview-image${zoom === null ? ' is-fit' : ''}`}><img key={`${targetKey}:${retry}`} src={imageSource} alt={name} style={zoom === null ? undefined : { zoom }} onError={() => setMediaError(true)} /></div>}
 				</> : preview?.kind === 'office' && preview.bytesBase64 && preview.officeFormat ?
 				<Suspense fallback={<div className="pd-result-file-preview-state" role="status">{t('filePreview.loading')}</div>}><OfficeFilePreview key={`${targetKey}:${retry}`} bytesBase64={preview.bytesBase64} format={preview.officeFormat} onPreviewError={previewFailed} /></Suspense> : preview?.kind === 'pdf' && pdfSource && !mediaError ?
-				<iframe className="pd-result-file-preview-pdf" title={`${t('filePreview.pdf')}: ${name}`} src={pdfSource} onError={() => setMediaError(true)} /> : preview?.kind === 'html' && htmlSource ?
+				<iframe className="pd-result-file-preview-pdf" title={`${t('filePreview.pdf')}: ${name}`} src={pdfSource} onError={() => setMediaError(true)} /> : preview?.kind === 'html' && typeof preview.text === 'string' ?
 				<div className="pd-result-file-preview-html">
-					<p className="pd-result-file-preview-note">{t('filePreview.htmlStatic')}{preview.truncated ? t('filePreview.htmlTruncated') : null}</p>
-					<iframe title={`${t('filePreview.html')}: ${name}`} src={htmlSource} sandbox="" referrerPolicy="no-referrer" />
+					<p className="pd-result-file-preview-note">{t('filePreview.htmlInteractive')}{preview.truncated ? t('filePreview.htmlTruncated') : null}</p>
+					<HtmlFilePreview key={`${targetKey}:${retry}`} title={`${t('filePreview.html')}: ${name}`} html={preview.text} />
 				</div> :
 				<div className="pd-result-file-preview-state"><Icon name={preview?.kind === 'directory' ? 'folder' : 'file'} width="36" height="36" /><strong>{preview?.kind === 'directory' ? t('filePreview.folder') : t('filePreview.none')}</strong><p>{preview?.kind === 'pdf' ? t('filePreview.pdfFailed') : unavailableReason()}</p><button type="button" disabled={!bridge || busy !== null} onClick={() => void act('open')}>{openLabel}</button></div>}
 		</div></ScopedErrorBoundary>

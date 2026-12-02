@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+    <title>HTML preview</title>
+  </head>
+  <body>
+    <script>
+      // This document is always embedded with sandbox="allow-scripts" (no
+      // same-origin privilege). Its own CSP permits self-contained animations
+      // without relaxing the application's CSP or exposing its preload bridge.
+      // document.write retains this document's enforced CSP after replacing
+      // the markup, including when the supplied HTML removes all meta tags.
+      function receivePreview(event) {
+        if (window.parent === window || event.source !== window.parent) return;
+        if (event.data?.type !== 'pi-desktop:html-preview' || typeof event.data.html !== 'string') return;
+        window.removeEventListener('message', receivePreview);
+        document.open();
+        document.write(event.data.html);
+        document.close();
+      }
+      window.addEventListener('message', receivePreview);
+    </script>
+  </body>
+</html>
