@@ -155,7 +155,7 @@ export class RemoteAuthStore {
     this.state = loaded;
     this.pruneExpired();
     if (shouldPersistInitial) {
-      void this.persist();
+      this.persistInBackground();
     }
   }
 
@@ -459,7 +459,7 @@ export class RemoteAuthStore {
     if (Number.isFinite(lastSeenMs) && now - lastSeenMs <= SESSION_SLIDE_THROTTLE_MS) return;
     session.lastSeenAt = new Date(now).toISOString();
     session.expiresAt = new Date(now + SESSION_TTL_MS).toISOString();
-    void this.persist();
+    this.persistInBackground();
   }
 
   /** In-memory state tied to a session that no longer exists: pending tickets and live-connection counts. */
@@ -488,7 +488,7 @@ export class RemoteAuthStore {
     if (expired.length === 0) return;
     this.state.sessions = this.state.sessions.filter((s) => Date.parse(s.expiresAt) > now);
     for (const session of expired) this.dropSessionRuntime(session.sessionId);
-    void this.persist();
+    this.persistInBackground();
     for (const session of expired) this.notifySessionRevoked(session.sessionId);
     // pruneExpired runs inside list/read paths; announce the change after the caller finishes.
     queueMicrotask(() => this.emitChanged());
@@ -512,6 +512,15 @@ export class RemoteAuthStore {
         // isolate listener errors
       }
     }
+  }
+
+  private persistInBackground(): void {
+    // Read paths and expiry sweeps cannot await disk I/O. Handle their write
+    // failures here so a full disk or locked state file cannot crash the host;
+    // flush() still exposes the failure to shutdown and explicit mutations.
+    void this.persist().catch((error: unknown) => {
+      console.error('Failed to persist remote authentication state:', error);
+    });
   }
 
   private persist(): Promise<void> {
