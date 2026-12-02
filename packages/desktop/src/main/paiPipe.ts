@@ -48,8 +48,7 @@ export function parsePaiPipeRequest(line: string): PaiPipeRequest | null {
 }
 
 function encodeResponse(response: PaiPipeResponse): string {
-	const error = response.error === undefined ? '' : `"error":${JSON.stringify(response.error.slice(0, 300))},`;
-	return `{"ok":${response.ok ? 'true' : 'false'},${error}}\n`;
+	return `${JSON.stringify({ ok: response.ok, ...(response.error === undefined ? {} : { error: response.error.slice(0, 300) }) })}\n`;
 }
 
 /** 端口被占用时的重试间隔：新旧实例交叠（更新/重启）只持续片刻。 */
@@ -66,6 +65,7 @@ export function startPaiPipeServer(options: { pipeName: string; handle(request: 
 	const server = createServer((socket: Socket) => {
 		let buffer = '';
 		let settled = false;
+		let handling = false;
 		const finish = (response: PaiPipeResponse): void => {
 			if (settled) return;
 			settled = true;
@@ -77,7 +77,7 @@ export function startPaiPipeServer(options: { pipeName: string; handle(request: 
 		const timer = setTimeout(() => finish({ ok: false, error: 'timeout' }), REQUEST_TIMEOUT_MS);
 		socket.setEncoding('utf8');
 		socket.on('data', (chunk: string) => {
-			if (settled) return;
+			if (settled || handling) return;
 			buffer += chunk;
 			const newline = buffer.indexOf('\n');
 			if (newline === -1) {
@@ -89,6 +89,7 @@ export function startPaiPipeServer(options: { pipeName: string; handle(request: 
 				finish({ ok: false, error: 'invalid request' });
 				return;
 			}
+			handling = true;
 			void options.handle(request)
 				.then(() => finish({ ok: true }))
 				.catch((error: unknown) => finish({ ok: false, error: error instanceof Error ? error.message : String(error) }));
