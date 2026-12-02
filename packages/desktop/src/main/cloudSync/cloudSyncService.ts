@@ -24,6 +24,10 @@ const MAX_MODELS_BYTES = 8_000_000;
 const MAX_AUTH_BYTES = 8_000_000;
 const MAX_PREFS_BYTES = 1_000_000;
 
+class AutoSyncCancelledError extends Error {
+	constructor() { super('自动同步已取消'); this.name = 'AbortError'; }
+}
+
 /** The three files that make up the provider database. */
 export interface BackupFileSet {
 	'models.json': string;
@@ -119,9 +123,11 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 	let uploadInFlight = false;
 	let disposed = false;
 	let autoSyncGeneration = 0;
+	let autoUploadController: AbortController | null = null;
 	const cancelPendingAutoSync = (): void => {
 		autoSyncGeneration += 1;
 		if (autoSyncTimer !== null) { clearTimeout(autoSyncTimer); autoSyncTimer = null; }
+		autoUploadController?.abort(new AutoSyncCancelledError());
 	};
 
 	const readConfig = (): Promise<StoredCloudSyncConfig | null> => store.tryRead();
@@ -320,10 +326,22 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		return { format: BACKUP_FORMAT, version: BACKUP_VERSION, appVersion: appVersion ?? '', uploadedAt: uploadedAt ?? new Date().toISOString(), files: { 'models.json': modelsJson, 'auth.json': authJson, 'model-prefs.json': modelPrefsJson } };
 	};
 
-	const performUpload = async (reason: 'manual' | 'auto'): Promise<UiCloudSyncUploadResult> => {
+	const performUpload = async (reason: 'manual' | 'auto', generation = autoSyncGeneration): Promise<UiCloudSyncUploadResult> => {
+		const controller = reason === 'auto' ? new AbortController() : null;
+		if (controller) autoUploadController = controller;
+		const checkCancelled = (): void => {
+			if (controller && (disposed || generation !== autoSyncGeneration)) controller.abort(new AutoSyncCancelledError());
+			controller?.signal.throwIfAborted();
+		};
 		uploadInFlight = true;
 		try {
+			checkCancelled();
 			const config = await readConfig();
+			checkCancelled();
+			if (controller && !config?.autoSync) {
+				controller.abort(new AutoSyncCancelledError());
+				checkCancelled();
+			}
 			if (!isConfigured(config)) throw new Error('云同步尚未配置完整，请先保存连接信息');
 			const files = await readLocalDatabase();
 			const counts = countDatabase(files['models.json'], files['auth.json']);
@@ -338,21 +356,31 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 			const bytes = Buffer.from(JSON.stringify(envelope), 'utf8');
 			if (bytes.length > MAX_BACKUP_BYTES) throw new Error('本地备份超过大小限制（24 MB），已取消上传');
 			const { webdav, s3 } = resolveTarget(config!);
-			if (webdav) await webdavUpload(webdav, bytes);
-			else await s3Upload(s3!, bytes);
+			// Config and database reads can yield to a settings save. Check at the
+			// last synchronous boundary before transport, and cancel active requests.
+			checkCancelled();
+			if (webdav) await webdavUpload(webdav, bytes, controller?.signal);
+			else await s3Upload(s3!, bytes, controller?.signal);
+			checkCancelled();
 			const uploadedAt = new Date().toISOString();
 			await persistStatus({ lastUploadAt: uploadedAt, lastError: null, ...(reason === 'auto' ? { lastAutoSyncAt: uploadedAt } : {}) });
 			return { uploadedAt, bytes: bytes.length, providers: counts.providers, models: counts.models ?? 0, credentials: counts.credentials ?? 0 };
 		} catch (error) {
+			// Cancellation is expected and must not replace the saved sync status.
+			if (controller?.signal.aborted) throw controller.signal.reason;
 			const message = error instanceof Error ? error.message : String(error);
 			await persistStatus({ lastError: message }).catch(() => { });
 			throw error;
 		} finally {
+			if (autoUploadController === controller) autoUploadController = null;
 			uploadInFlight = false;
 			deps.onChanged(await snapshotState());
 		}
 	};
-	const upload = (reason: 'manual' | 'auto' = 'manual'): Promise<UiCloudSyncUploadResult> => runQueued(() => performUpload(reason));
+	const upload = (reason: 'manual' | 'auto' = 'manual'): Promise<UiCloudSyncUploadResult> => {
+		const generation = autoSyncGeneration;
+		return runQueued(() => performUpload(reason, generation));
+	};
 
 	const inspect = (): Promise<UiCloudSyncBackupInfo> => runQueued(async () => {
 		const config = await readConfig();
@@ -421,8 +449,8 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 						const current = await readConfig();
 						// Recheck after waiting for other cloud operations and disk I/O.
 						if (disposed || generation !== autoSyncGeneration || !current?.autoSync || !isConfigured(current)) return;
-						await performUpload('auto');
-					}).catch((error) => { console.error('自动同步上传失败：', error); });
+						await performUpload('auto', generation);
+					}).catch((error) => { if (!(error instanceof AutoSyncCancelledError)) console.error('自动同步上传失败：', error); });
 				}, AUTO_SYNC_DEBOUNCE_MS);
 				deps.onChanged(await snapshotState());
 			})().catch((error) => { console.error('准备自动同步失败：', error); });

@@ -1,7 +1,9 @@
+/// <reference path="../types/proper-lockfile.d.ts" />
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { lockSync } from 'proper-lockfile';
 import { AgentPreferences } from './agentPreferences.ts';
 import { isValidAgentId, PI_AGENT_ID, requireAgentSaveRequest, type UiAgentConfig, type UiAgentInstaller, type UiAgentSaveRequest, type UiAgentStatus } from '@pidesktop/shared';
 import { refreshStoredSearchPath, resolveCommand, spawnResolved, withAgentSearchPath } from './command.ts';
@@ -71,6 +73,9 @@ interface StoredAgents {
 
 const PROBE_TIMEOUT_MS = 5000;
 const VERSION_PATTERN = /\d+\.\d+(?:\.\d+)?(?:[-+][\w.]+)?/;
+const REGISTRY_LOCK_WAIT_MS = 2000;
+const REGISTRY_LOCK_STALE_MS = 30_000;
+const lockWait = new Int32Array(new SharedArrayBuffer(4));
 
 /** Run `<command> --version` with stdin closed; any failure just means "version unknown". */
 function probeVersion(resolved: string, env: NodeJS.ProcessEnv): Promise<string | null> {
@@ -135,34 +140,36 @@ export class AgentRegistry {
 
 	save(input: UiAgentSaveRequest): UiAgentConfig {
 		const request = requireAgentSaveRequest(input);
-		// Other panes and pai windows have their own host and registry instance.
-		// Merge each mutation into the latest file instead of overwriting their edits.
-		this.stored = this.read();
-		const id = request.id ?? this.newId(request.displayName);
-		if (id === PI_AGENT_ID) throw new Error('Pi 不能作为外部 Agent 配置');
-		const builtin = BUILTIN_AGENTS.find((agent) => agent.id === id);
-		if (!builtin && request.id && !this.stored.agents[id]) throw new Error('Agent 不存在');
-		this.stored.agents[id] = {
-			displayName: request.displayName,
-			command: request.command,
-			args: request.args,
-			env: request.env ?? {},
-			enabled: request.enabled,
-			accentColor: request.accentColor ?? builtin?.accentColor ?? null,
-		};
-		this.write();
-		this.probes.delete(id);
-		return this.get(id)!;
+		return this.withWriteLock(() => {
+			this.stored = this.read();
+			const id = request.id ?? this.newId(request.displayName);
+			if (id === PI_AGENT_ID) throw new Error('Pi 不能作为外部 Agent 配置');
+			const builtin = BUILTIN_AGENTS.find((agent) => agent.id === id);
+			if (!builtin && request.id && !this.stored.agents[id]) throw new Error('Agent 不存在');
+			this.stored.agents[id] = {
+				displayName: request.displayName,
+				command: request.command,
+				args: request.args,
+				env: request.env ?? {},
+				enabled: request.enabled,
+				accentColor: request.accentColor ?? builtin?.accentColor ?? null,
+			};
+			this.write();
+			this.probes.delete(id);
+			return this.get(id)!;
+		});
 	}
 
 	/** Custom agents are deleted; builtin ones go back to their defaults. */
 	remove(id: string): void {
 		if (!isValidAgentId(id)) throw new Error('Agent ID 无效');
-		this.stored = this.read();
-		if (!(id in this.stored.agents)) return;
-		delete this.stored.agents[id];
-		this.write();
-		this.probes.delete(id);
+		this.withWriteLock(() => {
+			this.stored = this.read();
+			if (!(id in this.stored.agents)) return;
+			delete this.stored.agents[id];
+			this.write();
+			this.probes.delete(id);
+		});
 	}
 
 	/** Readiness for every agent; `refresh` re-runs the probe instead of using the cached one. */
@@ -225,5 +232,29 @@ export class AgentRegistry {
 		const temp = `${this.file}.${process.pid}.tmp`;
 		writeFileSync(temp, `${JSON.stringify(this.stored, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
 		renameSync(temp, this.file);
+	}
+
+	/** Keep the entire read/modify/replace exclusive across agent host processes. */
+	private withWriteLock<T>(mutate: () => T): T {
+		mkdirSync(dirname(this.file), { recursive: true });
+		const deadline = performance.now() + REGISTRY_LOCK_WAIT_MS;
+		let release: () => void;
+		for (;;) {
+			try {
+				// The file need not exist yet. All hosts use the same stale threshold;
+				// a crashed host's lock can be reclaimed on a later save.
+				release = lockSync(this.file, { realpath: false, stale: REGISTRY_LOCK_STALE_MS });
+				break;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== 'ELOCKED') throw error;
+				const remaining = deadline - performance.now();
+				if (remaining <= 0) throw new Error('其他窗口正在保存 Agent 配置，请稍后重试', { cause: error });
+				// Only the brief synchronous file transaction is protected; never hold
+				// this lock across probes, network calls, or asynchronous work.
+				Atomics.wait(lockWait, 0, 0, Math.min(25, remaining));
+			}
+		}
+		try { return mutate(); }
+		finally { release(); }
 	}
 }

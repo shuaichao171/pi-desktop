@@ -64,7 +64,8 @@ function targetUrls(target: S3Target): { objectUrl: URL; bucketUrl: URL } {
 	};
 }
 
-async function s3Request(url: URL, target: S3Target, method: 'GET' | 'PUT' | 'HEAD', body?: Uint8Array, contentType?: string): Promise<Response> {
+async function s3Request(url: URL, target: S3Target, method: 'GET' | 'PUT' | 'HEAD', body?: Uint8Array, contentType?: string, signal?: AbortSignal): Promise<Response> {
+	signal?.throwIfAborted();
 	const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, '');
 	const dateStamp = amzDate.slice(0, 8);
 	const payloadHash = body ? sha256Hex(body) : EMPTY_PAYLOAD_SHA256;
@@ -104,7 +105,7 @@ async function s3Request(url: URL, target: S3Target, method: 'GET' | 'PUT' | 'HE
 			method,
 			headers,
 			body,
-			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+			signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]) : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 			redirect: 'manual',
 		});
 		recordCloudRequest({ time: new Date().toISOString(), kind: 's3', method, url: requestUrl, status: response.status, ms: Date.now() - started, error: null });
@@ -166,15 +167,16 @@ export async function testS3Connection(target: S3Target): Promise<CloudConnectio
 	}
 }
 
-export async function s3Upload(target: S3Target, bytes: Uint8Array): Promise<{ lastModified: string | null }> {
+export async function s3Upload(target: S3Target, bytes: Uint8Array, signal?: AbortSignal): Promise<{ lastModified: string | null }> {
 	const { objectUrl } = targetUrls(target);
 	try {
-		const response = await s3Request(objectUrl, target, 'PUT', bytes, 'application/json');
+		const response = await s3Request(objectUrl, target, 'PUT', bytes, 'application/json', signal);
 		if (!(response.status >= 200 && response.status < 300)) {
 			const authError = authFailure(response.status, '上传对象');
 			throw new Error(authError ? authError.message : `上传失败：服务返回 ${response.status} ${response.statusText || ''}`.trim());
 		}
 		try { await response.arrayBuffer(); } catch { /* body is irrelevant */ }
+		signal?.throwIfAborted();
 		return { lastModified: response.headers.get('last-modified') };
 	} catch (error) {
 		if (error instanceof Error && error.message) throw error;

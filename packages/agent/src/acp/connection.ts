@@ -8,6 +8,7 @@ import { AcpRequestError, type JsonRpcError, type JsonRpcMessage } from './proto
 
 const MAX_LINE_BYTES = 32 * 1024 * 1024;
 const STDERR_TAIL_CHARS = 4000;
+const EXIT_DRAIN_TIMEOUT_MS = 1000;
 
 export interface AcpConnectionOptions {
 	command: string;
@@ -53,6 +54,7 @@ export class AcpConnection {
 		this.child = child;
 		this.options = options;
 		let markExited!: () => void;
+		let exitDrainTimer: ReturnType<typeof setTimeout> | undefined;
 		this.exited = new Promise((resolve) => { markExited = resolve; });
 		child.stdout!.setEncoding('utf8');
 		child.stdout!.on('data', (chunk: string) => this.onStdout(chunk));
@@ -61,11 +63,18 @@ export class AcpConnection {
 			this.stderrTail = (this.stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
 		});
 		child.stdin!.on('error', () => { /* surfaced through exit */ });
-		const finish = (code: number | null, signal: string | null, spawnError?: Error) => {
+		const finish = (code: number | null, signal: string | null, spawnError?: Error, drainExpired = false) => {
 			if (this.closed) return;
-			if (this.drainScheduled && !this.closing) { setImmediate(() => finish(code, signal, spawnError)); return; }
+			if (this.drainScheduled && !this.closing && !drainExpired) { setImmediate(() => finish(code, signal, spawnError)); return; }
 			this.closed = true;
+			clearTimeout(exitDrainTimer);
 			this.buffer = '';
+			if (drainExpired) {
+				// A descendant can keep inherited pipes open after the agent exits.
+				child.stdin?.destroy();
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+			}
 			const stderr = this.stderrTail.trim();
 			const reason = spawnError
 				? `Agent 启动失败：${spawnError.message}`
@@ -78,8 +87,12 @@ export class AcpConnection {
 			markExited();
 		};
 		child.once('error', (error) => finish(null, null, error));
-		// exit can precede the last stdout/stderr data. Wait for stdio to close
-		// before rejecting outstanding requests or discarding buffered frames.
+		// Preserve trailing frames, but inherited pipes must not keep requests
+		// and the session alive indefinitely after the agent process has exited.
+		child.once('exit', (code, signal) => {
+			if (this.closed) return;
+			exitDrainTimer = setTimeout(() => finish(code, signal, undefined, true), EXIT_DRAIN_TIMEOUT_MS);
+		});
 		child.once('close', (code, signal) => finish(code, signal));
 	}
 

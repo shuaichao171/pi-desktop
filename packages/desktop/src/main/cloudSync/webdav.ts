@@ -48,14 +48,15 @@ function basicAuth(target: WebdavTarget): string {
 	return `Basic ${Buffer.from(`${target.username}:${target.password}`, 'utf8').toString('base64')}`;
 }
 
-async function webdavRequest(method: string, url: string, target: WebdavTarget, body?: Uint8Array | string, headers: Record<string, string> = {}): Promise<Response> {
+async function webdavRequest(method: string, url: string, target: WebdavTarget, body?: Uint8Array | string, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<Response> {
+	signal?.throwIfAborted();
 	const started = Date.now();
 	try {
 		const response = await fetch(url, {
 			method,
 			headers: { authorization: basicAuth(target), ...headers },
 			body,
-			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+			signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]) : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 			redirect: 'manual',
 		});
 		recordCloudRequest({ time: new Date().toISOString(), kind: 'webdav', method, url, status: response.status, ms: Date.now() - started, error: null });
@@ -126,7 +127,7 @@ function propfindValue(xml: string, property: string): string | null {
 }
 
 /** Creates each missing directory segment below the server address (405 = already exists), then PUTs the file. */
-export async function webdavUpload(target: WebdavTarget, bytes: Uint8Array): Promise<{ lastModified: string | null }> {
+export async function webdavUpload(target: WebdavTarget, bytes: Uint8Array, signal?: AbortSignal): Promise<{ lastModified: string | null }> {
 	const base = new URL(target.url);
 	const { fileUrl } = webdavUrls(target);
 	// The server address is the WebDAV mount point and must already exist —
@@ -139,25 +140,28 @@ export async function webdavUpload(target: WebdavTarget, bytes: Uint8Array): Pro
 	for (const segment of segments) {
 		current = `${current}/${encodeSegment(segment)}`;
 		try {
-			const response = await webdavRequest('MKCOL', `${current}/`, target);
+			const response = await webdavRequest('MKCOL', `${current}/`, target, undefined, {}, signal);
 			// 201 created, 200/405 already exists; anything else fails only if
 			// the same status repeats on the PUT below.
 			if (!(response.status === 201 || response.status === 200 || response.status === 405 || response.status === 301 || response.status === 302)) {
 				throw new Error(`创建目录失败：服务器返回 ${response.status} ${response.statusText || ''}`.trim());
 			}
 		} catch (error) {
+			signal?.throwIfAborted();
 			if (error instanceof Error && error.message.startsWith('创建目录失败')) throw error;
 			throw new Error(`${describeNetworkError(error, current)}（创建目录时）`);
 		}
 	}
 	try {
-		const response = await webdavRequest('PUT', fileUrl, target, bytes, { 'content-type': 'application/json' });
+		const response = await webdavRequest('PUT', fileUrl, target, bytes, { 'content-type': 'application/json' }, signal);
 		if (!(response.status >= 200 && response.status < 300)) {
 			throw new Error(`上传失败：服务器返回 ${response.status} ${response.statusText || ''}`.trim());
 		}
 		try { await response.arrayBuffer(); } catch { /* body is irrelevant */ }
+		signal?.throwIfAborted();
 		return { lastModified: response.headers.get('last-modified') };
 	} catch (error) {
+		signal?.throwIfAborted();
 		if (error instanceof Error && (error.message.startsWith('上传失败') || error.message.startsWith('无法连接'))) throw error;
 		throw new Error(`${describeNetworkError(error, fileUrl)}（上传时）`);
 	}

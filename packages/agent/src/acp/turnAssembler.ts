@@ -119,6 +119,12 @@ function capped(text: string): string {
 	return text.length > MAX_TOOL_TEXT ? `${text.slice(0, MAX_TOOL_TEXT)}\n…` : text;
 }
 
+/** Null/omitted output is unchanged; an explicit empty output replaces it. */
+function toolOutputText(call: AcpToolCall): string | undefined {
+	if (call.content == null && call.rawOutput == null) return undefined;
+	return capped(toolContentText(call.content) || rawOutputText(call.rawOutput));
+}
+
 function displayPath(cwd: string, path: string): string {
 	if (!isAbsolute(path)) return path;
 	const rel = relative(cwd, path);
@@ -135,7 +141,7 @@ export function toolCommand(rawInput: unknown): string | undefined {
 	return undefined;
 }
 
-interface OpenTool { name: string; args: Record<string, unknown>; call: AcpToolCall }
+interface OpenTool { name: string; args: Record<string, unknown>; call: AcpToolCall; output: string }
 
 export class AcpTurnAssembler {
 	private readonly cwd: string;
@@ -283,7 +289,7 @@ export class AcpTurnAssembler {
 		const message = this.ensureAssistant(out);
 		message.content.push({ type: 'toolCall', id: call.toolCallId, name, arguments: args });
 		this.closeAssistant(out, 'toolUse');
-		this.tools.set(call.toolCallId, { name, args, call });
+		this.tools.set(call.toolCallId, { name, args, call, output: toolOutputText(call) ?? '' });
 		out.events.push({ type: 'tool_execution_start', toolCallId: call.toolCallId, toolName: name, args });
 		if (call.status === 'completed' || call.status === 'failed') this.updateTool(out, call);
 	}
@@ -307,13 +313,16 @@ export class AcpTurnAssembler {
 			rawInput: call.rawInput ?? tool.call.rawInput,
 			rawOutput: call.rawOutput ?? tool.call.rawOutput,
 		};
-		const text = capped(toolContentText(tool.call.content) || rawOutputText(tool.call.rawOutput));
+		// Select from this update before falling back: older content must not
+		// shadow newer rawOutput (or vice versa), including status-only finishes.
+		const output = toolOutputText(call);
+		const text = tool.output = output ?? tool.output;
 		if (call.status === 'completed' || call.status === 'failed') {
 			this.endTool(out, call.toolCallId, tool, text || (call.status === 'failed' ? '执行失败' : ''), call.status === 'failed');
 			this.tools.delete(call.toolCallId);
 			return;
 		}
-		if (text) out.events.push({ type: 'tool_execution_update', toolCallId: call.toolCallId, toolName: tool.name, args: tool.args, partialResult: { content: [{ type: 'text', text }] } });
+		if (text || output !== undefined) out.events.push({ type: 'tool_execution_update', toolCallId: call.toolCallId, toolName: tool.name, args: tool.args, partialResult: { content: [{ type: 'text', text }] } });
 	}
 
 	private endTool(out: AssemblerOutput, id: string, tool: OpenTool, text: string, isError: boolean): void {

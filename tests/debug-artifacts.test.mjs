@@ -25,7 +25,8 @@ test('a locked previous unpacked build retains the new staged build and reports 
   const result = await finishDebugStaging({ ...paths, warn: (message) => warnings.push(message),
     removeWithRetry: async () => { assert.fail('retained staging must never be recursively removed'); } });
   assert.equal(result.retainedStaging, true);
-  assert.equal(readFileSync(join(paths.staging, 'win-unpacked', 'Pi Desktop Debug.exe'), 'utf8'), 'new build');
+  assert.equal(result.unpackedPath, join(paths.staging, 'win-unpacked'));
+  assert.equal(readFileSync(join(result.unpackedPath, 'Pi Desktop Debug.exe'), 'utf8'), 'new build');
   assert.equal(readFileSync(join(paths.output, 'win-unpacked', 'Pi Desktop Debug.exe'), 'utf8'), 'old locked build');
   assert.ok(warnings[0].includes(join(paths.staging, 'win-unpacked')));
 });
@@ -36,6 +37,7 @@ test('a successfully placed unpacked build survives cleanup of temporary metadat
     removeWithRetry: async (directory) => { assert.equal(directory, paths.staging); rmSync(directory, { recursive: true }); return true; },
     warn: (message) => assert.fail(message) });
   assert.equal(result.retainedStaging, false);
-  assert.equal(readFileSync(join(paths.output, 'win-unpacked', 'Pi Desktop Debug.exe'), 'utf8'), 'new build');
+  assert.equal(result.unpackedPath, join(paths.output, 'win-unpacked'));
+  assert.equal(readFileSync(join(result.unpackedPath, 'Pi Desktop Debug.exe'), 'utf8'), 'new build');
   assert.equal(existsSync(paths.staging), false);
 });
