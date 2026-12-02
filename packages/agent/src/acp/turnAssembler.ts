@@ -299,13 +299,20 @@ export class AcpTurnAssembler {
 			tool = this.tools.get(call.toolCallId);
 			if (!tool) return;
 		}
-		const text = capped(toolContentText(call.content) || rawOutputText(call.rawOutput));
+		// Updates are partial snapshots: a status-only completion must retain
+		// output already received. Null raw values also mean "unchanged" in ACP.
+		tool.call = {
+			...tool.call, ...call,
+			content: call.content ?? tool.call.content,
+			rawInput: call.rawInput ?? tool.call.rawInput,
+			rawOutput: call.rawOutput ?? tool.call.rawOutput,
+		};
+		const text = capped(toolContentText(tool.call.content) || rawOutputText(tool.call.rawOutput));
 		if (call.status === 'completed' || call.status === 'failed') {
 			this.endTool(out, call.toolCallId, tool, text || (call.status === 'failed' ? '执行失败' : ''), call.status === 'failed');
 			this.tools.delete(call.toolCallId);
 			return;
 		}
-		tool.call = { ...tool.call, ...call };
 		if (text) out.events.push({ type: 'tool_execution_update', toolCallId: call.toolCallId, toolName: tool.name, args: tool.args, partialResult: { content: [{ type: 'text', text }] } });
 	}
 
