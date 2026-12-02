@@ -2845,8 +2845,9 @@ export function registerIpc(options: {
 		await agentFor(event).prompt(text, behavior, attachments);
 	});
 
-	handleRendererInvoke(IPC_CHANNELS.agentEditMessage, async (event, entryId: string, text: string, attachments?: UiAttachment[]) => {
-		await agentFor(event).editUserMessage(entryId, text, attachments);
+	handleRendererInvoke(IPC_CHANNELS.agentEditMessage, async (event, entryId: string, text: string, attachments?: UiAttachment[], fileMode?: 'keep' | 'rewind') => {
+		if (fileMode !== undefined && fileMode !== 'keep' && fileMode !== 'rewind') throw new Error('文件回退模式无效');
+		await agentFor(event).editUserMessage(entryId, text, attachments, fileMode);
 	});
 
 	handleRendererInvoke(IPC_CHANNELS.agentForkMessage, async (event, entryId: string) => {

@@ -110,11 +110,12 @@ const UserMessageItem = memo(function UserMessageItem({ message, highlighted, fi
 		window.setTimeout(() => setCopied(false), 1200);
 	};
 
+	const rewindBlocked = fileMode === 'rewind' && (rewindLookup?.state !== 'ready' || rewindLookup.conflict);
 	const submitEdit = async () => {
-		if (submitting || !draft.trim()) return;
+		if (submitting || !draft.trim() || rewindBlocked) return;
 		setSubmitting(true);
 		try {
-			await useChatStore.getState().editMessage(message.id, draft, message.attachments, fileMode === 'rewind' && rewindLookup?.state === 'ready' && !rewindLookup.conflict ? 'rewind' : 'keep');
+			await useChatStore.getState().editMessage(message.id, draft, message.attachments, fileMode);
 			setEditing(false);
 		} catch {
 			// The store surfaces the failure; keep the draft for corrections.
@@ -193,7 +194,7 @@ const UserMessageItem = memo(function UserMessageItem({ message, highlighted, fi
 						<div className="pd-message-edit-actions">
 							<span className="pd-message-edit-hint">{t('message.editHint')}</span>
 							<button type="button" className="pd-message-edit-cancel" onClick={() => setEditing(false)} disabled={submitting}>{t('message.editCancel')}</button>
-							<button type="button" className="pd-message-edit-submit" onClick={() => void submitEdit()} disabled={submitting || !draft.trim() || (fileMode === 'rewind' && rewindLookup?.state === 'ready' && rewindLookup.conflict)}>{t(submitting ? 'message.editSubmitting' : 'message.editSubmit')}</button>
+							<button type="button" className="pd-message-edit-submit" onClick={() => void submitEdit()} disabled={submitting || !draft.trim() || rewindBlocked}>{t(submitting ? 'message.editSubmitting' : 'message.editSubmit')}</button>
 						</div>
 					</div>
 				</div>

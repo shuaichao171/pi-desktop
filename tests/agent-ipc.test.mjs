@@ -26,6 +26,9 @@ const stubs = {
       if (globalThis.__ipcHandlers.has(channel)) throw new Error(\`Attempted to register a second handler for '\${channel}'\`);
       globalThis.__ipcHandlers.set(channel, handler);
     } };
+    export const contextBridge = { exposeInMainWorld: (name, bridge) => { globalThis.__ipcPreloadBridge = bridge; } };
+    export const ipcRenderer = { invoke: (channel, ...args) => globalThis.__ipcHandlers.get(channel)(globalThis.__ipcRendererEvent, ...args) };
+    export const webUtils = {};
     export const powerSaveBlocker = { start: () => 1, stop: () => {}, isStarted: () => false };
   `,
   './agentClient': `
@@ -70,6 +73,40 @@ function createIpcWindow() {
   });
   return win;
 }
+
+test('message file rewind selection crosses the preload and main IPC unchanged', async (t) => {
+  const main = createIpcWindow();
+  const calls = [];
+  globalThis.__ipcWindows = [main];
+  globalThis.__ipcHandlers = new Map();
+  globalThis.__ipcUserData = tmpdir();
+  globalThis.__ipcRendererEvent = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
+  globalThis.__ipcAgent = {
+    onEvent() {}, onBackgroundActivity() {}, dispose: async () => {},
+    editUserMessage: async (...args) => { calls.push(args); },
+  };
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?edit-file-mode');
+  t.after(async () => {
+    await ipc.disposeServices();
+    delete globalThis.__ipcWindows;
+    delete globalThis.__ipcRendererEvent;
+    delete globalThis.__ipcPreloadBridge;
+  });
+  ipc.registerIpc({ getDialogWindow: () => main });
+  await import('../packages/desktop/src/preload/index.ts?edit-file-mode');
+  const bridge = globalThis.__ipcPreloadBridge;
+  const attachments = [{ kind: 'text', name: 'notes.txt', mimeType: 'text/plain', text: 'notes' }];
+  await bridge.editMessage('user-1', 'edited', attachments, 'rewind');
+  await bridge.editMessage('user-1', 'edited', undefined, 'keep');
+  await bridge.editMessage('user-1', 'edited');
+  assert.deepEqual(calls, [
+    ['user-1', 'edited', attachments, 'rewind'],
+    ['user-1', 'edited', undefined, 'keep'],
+    ['user-1', 'edited', undefined, undefined],
+  ]);
+  await assert.rejects(() => bridge.editMessage('user-1', 'edited', undefined, 'invalid'), /文件回退模式无效/);
+  assert.equal(calls.length, 3, 'invalid file modes cannot reach the agent');
+});
 
 test('startup IPC routes extension dialogs to the main renderer and authenticates readiness', async (t) => {
   const splash = createIpcWindow();
