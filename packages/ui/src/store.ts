@@ -1132,6 +1132,10 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 		const failed: Record<string, string> = {};
 		const skipped: Record<string, string> = {};
 		const deleted: string[] = [];
+		const cachedWorkspaces = get().sessionsByWorkspace;
+		const owners = new Map(targets.map((path) => [path, Object.entries(cachedWorkspaces)
+			.filter(([, sessions]) => sessions.some((session) => session.path === path)).map(([workspace]) => workspace)]));
+		const deletedWorkspaces = new Set<string>();
 		const dropFromCache = (path: string) => set((state) => ({
 			sessionsByWorkspace: Object.fromEntries(Object.entries(state.sessionsByWorkspace)
 				.map(([workspace, sessions]) => [workspace, sessions.filter((session) => session.path !== path)])),
@@ -1176,16 +1180,21 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				try {
 					await bridge.deleteSession(path);
 					deleted.push(path);
+					if (get().bridge !== bridge) continue;
+					// Archive selections span projects. Invalidate each owning project's
+					// pending pages before dropping the row, including during a long batch.
+					for (const workspace of owners.get(path) ?? []) {
+						deletedWorkspaces.add(workspace);
+						sessionListRequests.set(workspace, (sessionListRequests.get(workspace) ?? 0) + 1);
+					}
 					dropFromCache(path);
 					// Deleted conversations must not resurface from the keep-warm cache.
 					sessionConversationPreviews.delete(path);
 				} catch (cause) { failed[path] = cause instanceof Error ? cause.message : String(cause); }
 			}
-			// One refresh for the whole batch instead of one per deletion (zcode emits a
-			// single workspace event after the batch loop, not one per item). Deleted rows
-			// are already dropped, so the result dialog does not wait for the listing.
-			const workspace = Object.keys(get().sessionsByWorkspace).find((cwd) => cwd === get().cwd);
-			if (workspace) void get().refreshWorkspaceSessions(workspace);
+			// Refresh each affected project once, including archived sessions outside
+			// the active workspace. The result dialog need not wait for those listings.
+			if (get().bridge === bridge) for (const workspace of deletedWorkspaces) void get().refreshWorkspaceSessions(workspace);
 		} catch (error) {
 			set({ error: errorMessage(error) });
 		}

@@ -66,8 +66,28 @@ test('bulk archive deletion validates each selection against its owning workspac
   assert.deepEqual(Object.keys(result.skipped), [`${PROJECT_B}\\arch-b-stale.jsonl`]);
   assert.deepEqual(deleted.sort(), [`${PROJECT_A}\\arch-a.jsonl`, `${PROJECT_B}\\arch-b.jsonl`].sort());
   // One authoritative snapshot per distinct owning workspace, then one batch
-  // refresh of the active workspace's list.
-  assert.deepEqual(listCalls, [PROJECT_A, PROJECT_B, PROJECT_A]);
+  // refresh of each affected workspace's list.
+  assert.deepEqual(listCalls, [PROJECT_A, PROJECT_B, PROJECT_A, PROJECT_B]);
+});
+
+test('bulk deletion invalidates a pending listing from another workspace', async () => {
+  const archived = row(PROJECT_B, 'arch-b', { archived: true });
+  const rows = new Map([[PROJECT_A, []], [PROJECT_B, [archived]]]);
+  const { bridge, listCalls } = installBridge(rows);
+  const list = bridge.listSessions;
+  let finishOldListing;
+  bridge.listSessions = async cwd => {
+    if (cwd === PROJECT_B && !finishOldListing) return new Promise(resolve => { finishOldListing = resolve; });
+    return list(cwd);
+  };
+  useChatStore.setState({ bridge, cwd: PROJECT_A, sessions: [], sessionsByWorkspace: { [PROJECT_A]: [], [PROJECT_B]: [archived] } });
+  const oldRefresh = useChatStore.getState().refreshWorkspaceSessions(PROJECT_B);
+  const result = await useChatStore.getState().deleteSessions([archived.path]);
+  finishOldListing([archived]);
+  await oldRefresh;
+  assert.deepEqual(result.deleted, [archived.path]);
+  assert.deepEqual(useChatStore.getState().sessionsByWorkspace[PROJECT_B], [], 'a delayed listing cannot resurrect a deleted archived session');
+  assert.deepEqual(listCalls, [PROJECT_B], 'the affected workspace is refreshed once');
 });
 
 test('a workspace whose listing fails surfaces per-path failures without sinking the batch', async () => {
