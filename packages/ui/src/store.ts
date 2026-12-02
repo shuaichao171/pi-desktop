@@ -1591,6 +1591,11 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				.sort((left, right) => left.createdAt - right.createdAt),
 		}));
 		upsert(optimistic);
+		// The host does not persist a reply after another window deletes its record.
+		// Its RPC still returns that reply, so settling may only update a surviving
+		// card belonging to the same bridge and session, never recreate one.
+		const canSettle = (): boolean => get().bridge === bridge && get().sessionPath === sessionPath
+			&& get().sideQuestions.some((item) => item.id === id);
 		try {
 			const settled = await bridge.askSideQuestion({
 				id,
@@ -1602,9 +1607,9 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				...(options?.model ? { model: options.model } : {}),
 			});
 			// A push may have delivered the same record already; upsert is idempotent.
-			if (get().sessionPath === sessionPath) upsert(settled);
+			if (canSettle()) upsert(settled);
 		} catch (cause) {
-			if (get().sessionPath === sessionPath) upsert({ ...optimistic, status: 'error', error: cause instanceof Error ? cause.message : String(cause), finishedAt: Date.now() });
+			if (canSettle()) upsert({ ...optimistic, status: 'error', error: cause instanceof Error ? cause.message : String(cause), finishedAt: Date.now() });
 			// The record (not a banner) shows the failure; swallow for the caller.
 		}
 	},

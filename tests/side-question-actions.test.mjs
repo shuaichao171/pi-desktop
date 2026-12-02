@@ -139,6 +139,38 @@ test('a re-ask reuses the record id and delete removes it everywhere', async () 
 	assert.deepEqual(host.deletes, [['C:\\sessions\\one.jsonl', first.id]]);
 });
 
+for (const fails of [false, true]) test(`a late ${fails ? 'failed' : 'successful'} ask cannot restore a record deleted in another window`, async () => {
+	let finish;
+	const host = createBridge({ ask: request => new Promise((resolve, reject) => {
+		finish = () => fails ? reject(new Error('Late failure')) : resolve(storedRecord(request, { status: 'done', answer: 'Late answer' }));
+	}) });
+	useChatStore.getState().setBridge(host.bridge);
+	await settle();
+	const asking = useChatStore.getState().askSideQuestion('u2', 'Question');
+	assert.equal(useChatStore.getState().sideQuestions.length, 1);
+	host.emitSide(baseSnapshot.sessionPath, []);
+	finish();
+	await asking;
+	assert.deepEqual(useChatStore.getState().sideQuestions, [], 'the authoritative deletion wins over the older RPC response');
+});
+
+test('an old bridge cannot settle an ask into a replacement bridge at the same session path', async () => {
+	let finish;
+	const host = createBridge({ ask: request => new Promise(resolve => {
+		finish = () => resolve(storedRecord(request, { status: 'done', answer: 'Old host answer' }));
+	}) });
+	useChatStore.getState().setBridge(host.bridge);
+	await settle();
+	const asking = useChatStore.getState().askSideQuestion('u2', 'Question');
+	const record = useChatStore.getState().sideQuestions[0];
+	const replacement = createBridge({ stored: [{ ...record, status: 'done', answer: 'New host answer' }] });
+	useChatStore.getState().setBridge(replacement.bridge);
+	await settle();
+	finish();
+	await asking;
+	assert.equal(useChatStore.getState().sideQuestions[0].answer, 'New host answer');
+});
+
 test('an ask submitted while a switch is in flight is rejected without any record (P2-1)', async () => {
 	const host = createBridge();
 	// Real host ordering: the switch RPC settles only after the renderer is already navigating.
