@@ -55,8 +55,14 @@ export function sideQuestionAnswerFrom(reply: SideQuestionReply, timedOut = fals
 
 /** Keeps the model answer as-is except for whitespace and a stray full-body code fence. */
 export function cleanSideQuestionAnswer(raw: string): string {
-	return raw.trim()
-		.replace(/^```[a-z]*\n?/i, '')
-		.replace(/\n?```$/, '')
-		.trim();
+	const text = raw.trim();
+	// Only a complete Markdown wrapper is redundant. Language-labelled code
+	// fences and fences inside an ordinary answer are part of its formatting.
+	const opening = /^(`{3,})(?:markdown|md)?[\t ]*\r?\n/i.exec(text);
+	if (!opening) return text;
+	const closing = new RegExp('^ {0,3}`{' + opening[1]!.length + ',}[\\t ]*\\r?$', 'm');
+	const body = text.slice(opening[0].length);
+	const end = closing.exec(body);
+	if (!end || body.slice(end.index + end[0].length).trim()) return text;
+	return body.slice(0, end.index).trim();
 }

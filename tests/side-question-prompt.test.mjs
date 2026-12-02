@@ -14,10 +14,23 @@ test('the prompt quotes the context slice and ends with the question', () => {
 test('answer cleanup only strips whitespace and one stray body fence', () => {
 	assert.equal(cleanSideQuestionAnswer('  答案\n'), '答案');
 	assert.equal(cleanSideQuestionAnswer('```\n答案正文\n```'), '答案正文');
-	assert.equal(cleanSideQuestionAnswer('````md\n答案\n````'), '````md\n答案\n````'.slice(3, -3));
+	assert.equal(cleanSideQuestionAnswer('````md\n答案\n````'), '答案');
+	assert.equal(cleanSideQuestionAnswer('```markdown\r\n答案\r\n```'), '答案');
 	assert.equal(cleanSideQuestionAnswer(''), '');
 	// A timeout of a few minutes covers a deliberate aside answer without hanging forever.
 	assert.ok(SIDE_QUESTION_TIMEOUT_MS >= 60_000 && SIDE_QUESTION_TIMEOUT_MS <= 300_000);
+});
+
+test('answer cleanup preserves code blocks and only removes a complete Markdown wrapper', () => {
+	for (const answer of [
+		'```js\nconst value = 1;\n```',
+		'运行以下命令：\n```sh\nnpm test\n```',
+		'```js\nconst value = 1;\n```\n这会定义一个值。',
+		'```\nfirst\n```\n说明\n```\nsecond\n```',
+		'```markdown\n尚未结束的内容',
+	]) assert.equal(cleanSideQuestionAnswer(answer), answer);
+	const markdown = '运行以下命令：\n```sh\nnpm test\n```';
+	assert.equal(cleanSideQuestionAnswer('````markdown\n' + markdown + '\n````'), markdown);
 });
 
 test('provider failures surface their real reason and never store partial text as an answer', () => {
