@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { CcSwitchImportInbox, CcSwitchProtocolService, isCcSwitchLaunch, runProtocolPowerShell } from '../packages/desktop/src/main/ccSwitchProtocol.ts';
@@ -93,7 +94,28 @@ test('Windows sandbox exercises complete backup/restore, re-enable, moved execut
   // The uninstall script has the same ownership gate and must restore before deleting the exe.
   await service.setEnabled(true);
   const uninstall = readFileSync(new URL('../packages/desktop/build/restore-ccswitch.ps1', import.meta.url), 'utf8');
-  const uninstallRun = directory => run(uninstall.replace('param([Parameter(Mandatory=$true)][string]$InstallDirectory)', `$InstallDirectory=${ps(directory)}`).replace('$base = [Microsoft.Win32.Registry]::CurrentUser', `$base = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey(${ps(sandbox)})`).replaceAll("('HKCU\\' +", `('HKCU\\${sandbox}\\' +`));
+  // Resolves the real process exit code so the installer's "still the default handler" signal (10) is observable.
+  const runExit = script => new Promise((resolve) => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true }, (error, stdout) => resolve({ code: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout: stdout.trim() })));
+  const uninstallRun = (directory, force = false) => runExit(uninstall
+    .replace('param([Parameter(Mandatory=$true)][string]$InstallDirectory, [switch]$Force)', `$InstallDirectory=${ps(directory)};${force ? '$Force=$true' : ''}`)
+    .replace('$base = [Microsoft.Win32.Registry]::CurrentUser', `$base = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey(${ps(sandbox)})`)
+    .replaceAll("('HKCU\\' +", `('HKCU\\${sandbox}\\' +`));
+  const userChoice = 'Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\ccswitch\\UserChoice';
+  // While the user's Windows default still points at Pi Desktop, the uninstall script changes
+  // nothing and reports it (exit 10) so the installer can prompt; only -Force removes the registration,
+  // and the protected UserChoice itself is never touched either way.
+  await raw(`$k=$base.CreateSubKey(${ps(userChoice)});$k.SetValue('ProgId','PiDesktop.CcSwitch');$k.Dispose();`);
+  const guarded = await uninstallRun('D:\\Pi Desktop');
+  assert.equal(guarded.code, 10, 'still being the default handler is reported to the installer');
+  assert.equal((await service.state()).registered, true, 'nothing was changed before prompting');
+  assert.equal(await raw(`$k=$base.OpenSubKey(${ps(userChoice)});$k.GetValue('ProgId')`), 'PiDesktop.CcSwitch');
+  const forced = await uninstallRun('D:\\Pi Desktop', true);
+  assert.equal(forced.code, 0, '-Force (the user insisted) completes the uninstall');
+  assert.equal((await service.state()).registered, false);
+  assert.equal(await raw(`$k=$base.OpenSubKey(${ps(userChoice)});$k.GetValue('ProgId')`), 'PiDesktop.CcSwitch', 'UserChoice is never rewritten, even with -Force');
+  assert.equal(await raw(`$k=$base.OpenSubKey('Software\\Classes\\PiDesktop.CcSwitch');[bool]$k`), 'False', 'our ProgId is gone so Windows falls back to its own picker');
+  await raw(`$base.DeleteSubKeyTree(${ps(userChoice)},$false);`);
+  await service.setEnabled(true);
   await uninstallRun('C:\\Unrelated Pi');
   assert.equal((await service.state()).registered, true);
   await uninstallRun('D:\\Pi Desktop');

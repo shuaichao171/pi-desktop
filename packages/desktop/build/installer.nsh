@@ -63,10 +63,27 @@
   !endif
 !macroend
 
+; Exit code of restore-ccswitch.ps1 when Pi Desktop is still the user's default ccswitch
+; handler (Windows UserChoice is protected and never rewritten): nothing was changed yet.
+!define PAI_CCSWITCH_IS_DEFAULT "10"
+
+!macro PAI_CcSwitchDefaultText PromptVar AbortVar
+  StrCpy ${PromptVar} "Pi Desktop is still the default app for ccswitch:// links. Windows protects this setting, so after uninstalling those links will have no working handler.$\r$\n$\r$\nOpen Windows Settings now to choose another default app? (Yes = open Settings and stop uninstalling; No = uninstall anyway)"
+  StrCpy ${AbortVar} "Uninstall cancelled: Pi Desktop is still the default app for ccswitch:// links. Choose another default app in Windows Settings, then uninstall again."
+  !ifdef LANG_SIMPCHINESE
+    ${If} $LANGUAGE == ${LANG_SIMPCHINESE}
+      StrCpy ${PromptVar} "Pi Desktop 仍是 ccswitch:// 链接的默认应用。Windows 不允许程序代为更改此设置，卸载后这些链接将没有可用的处理程序。$\r$\n$\r$\n是否现在打开 Windows 设置选择其他默认应用？（「是」= 打开设置并停止卸载；「否」= 直接卸载）"
+      StrCpy ${AbortVar} "已取消卸载：Pi Desktop 仍是 ccswitch:// 链接的默认应用。请先在 Windows 设置中选择其他默认应用，再重新卸载。"
+    ${EndIf}
+  !endif
+!macroend
+
 !macro customUnInstall
   !if "${PRODUCT_NAME}" == "Pi Desktop"
     Push $0
     Push $1
+    Push $2
+    Push $3
     ReadRegStr $0 SHCTX "${PAI_APP_PATH_KEY}" "PiDesktopManaged"
     ReadRegStr $1 SHCTX "${PAI_APP_PATH_KEY}" ""
     ; Another install may have taken ownership since this copy was installed.
@@ -82,7 +99,24 @@
       nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\restore-ccswitch.ps1" -InstallDirectory "$INSTDIR"'
       Pop $0
       Pop $1
+      ; While the user's Windows default for ccswitch links still points at Pi Desktop, dropping
+      ; our registration would strand it. Ask first; the script only removes the registration
+      ; with -Force, after the user insists. Silent uninstalls cannot prompt and proceed.
+      ${If} $0 == "${PAI_CCSWITCH_IS_DEFAULT}"
+        ${IfNot} ${Silent}
+          !insertmacro PAI_CcSwitchDefaultText $2 $3
+          MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON1 "$2" IDNO pai_ccswitch_proceed
+            ExecShell "open" "ms-settings:defaultapps"
+            Abort "$3"
+          pai_ccswitch_proceed:
+        ${EndIf}
+        nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\restore-ccswitch.ps1" -InstallDirectory "$INSTDIR" -Force'
+        Pop $0
+        Pop $1
+      ${EndIf}
     ${EndIf}
+    Pop $3
+    Pop $2
     Pop $1
     Pop $0
   !endif
