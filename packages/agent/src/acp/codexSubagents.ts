@@ -164,7 +164,12 @@ export class CodexSubagents {
 		this.approvals = new AbortController();
 		this.children.clear();
 		this.streams.clear(); this.observedTools.clear();
-		for (const record of this.records.values()) if (record.state === 'queued' || record.state === 'running') record.state = 'paused';
+		for (const record of this.records.values()) {
+			if (record.state === 'queued' || record.state === 'running') record.state = 'paused';
+			// Reconnecting replays the same session into this instance. Retained
+			// transcripts need the same replay protection as records loaded from disk.
+			this.restoredRecords.add(record.id);
+		}
 		if (hadWork) this.onWorkChange?.(false);
 		if (this.records.size) this.changed();
 	}

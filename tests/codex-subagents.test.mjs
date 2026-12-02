@@ -113,6 +113,38 @@ test('connection resets retain inspectable history and replay does not duplicate
 	assert.equal(restored.hasWork, false);
 });
 
+test('reconnecting the same instance skips retained replay but keeps new child history and live turns', () => {
+	const { tree, state, send, chunk } = setup();
+	const assignment = { sessionUpdate: 'session_message', senderSessionId: 'root', recipientSessionId: 'child', content: [{ type: 'text', text: 'Check the patch' }] };
+	const tool = { sessionUpdate: 'tool_call', toolCallId: 'check', title: 'Check', status: 'completed', rawOutput: 'Passed' };
+	state('child', 'running');
+	send('root', assignment);
+	send('child', tool);
+	chunk('child', 'agent', 'Earlier answer', 'answer');
+	state('child', 'idle', { state: { state: 'idle', stopReason: 'end_turn' } });
+	const before = tree.inspect('request', 'child');
+	tree.clear();
+	state('child', 'running', {}, 'root', true);
+	send('root', assignment, true);
+	send('child', tool, true);
+	chunk('child', 'agent', 'Earlier answer', 'answer', true);
+	state('child', 'idle', { state: { state: 'idle', stopReason: 'end_turn' } }, 'root', true);
+	assert.deepEqual(tree.inspect('request', 'child'), before, 'load replay must not duplicate retained instructions, tools or replies');
+	assert.equal(tree.fleet.runs[0].activity.toolCount, 1);
+	assert.equal(tree.hasWork, false);
+	state('unseen', 'running', {}, 'root', true);
+	chunk('unseen', 'agent', 'Recovered history', 'old', true);
+	assert.deepEqual(tree.inspect('request', 'unseen').messages, [{ role: 'assistant', text: 'Recovered history' }]);
+	state('child', 'running');
+	chunk('child', 'agent', 'New ', 'answer');
+	chunk('child', 'agent', 'answer', 'answer');
+	state('child', 'idle', { state: { state: 'idle', stopReason: 'end_turn' } });
+	const after = tree.inspect('request', 'child');
+	assert.deepEqual(after.messages, [...before.messages, { role: 'assistant', text: 'New answer' }], 'live chunks remain visible even when an agent reuses the message ID');
+	assert.equal(after.finalOutput, 'New answer');
+	assert.equal(tree.fleet.runs[0].activity.turnCount, 2);
+});
+
 test('transcript storage is bounded and a later empty turn does not reuse the previous final answer', () => {
 	const { tree, state, chunk } = setup();
 	state('child', 'running');

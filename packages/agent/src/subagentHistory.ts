@@ -118,17 +118,43 @@ function applyDelta(previous: CodexSubagentRecord | undefined, value: Record<str
 
 /** Latest bounded record per child, scoped to the selected conversation branch. */
 export function readCodexSubagentHistory(entries: readonly { type: string; customType?: string; data?: unknown }[]): CodexSubagentHistory {
+	// Keep delta bases even after a record leaves the visible budget: a reused
+	// child ID can later be checkpointed relative to its last persisted record.
 	const records = new Map<string, CodexSubagentRecord>();
+	const retained = new Map<string, CodexSubagentRecord>();
+	let omittedRecords = 0;
 	for (const entry of entries) {
 		if (entry.type !== 'custom' || entry.customType !== CODEX_SUBAGENT_ENTRY || !entry.data || typeof entry.data !== 'object') continue;
 		const data = entry.data as Record<string, unknown>, id = data.id;
-		if (typeof id !== 'string' || id.length > 512) continue;
+		if (typeof id !== 'string' || !id.trim() || id.length > 512) continue;
 		if (data.delta !== undefined && data.delta !== 1) continue;
 		const record = data.delta === 1 ? applyDelta(records.get(id), data) : data as unknown as CodexSubagentRecord;
-		if (record) records.set(id, record);
+		if (!record) continue;
+		// Match restore's identity checks before spending the visible budget; a
+		// corrupt snapshot or delta must not evict an otherwise valid transcript.
+		const parentId = typeof record.parentId === 'string' && record.parentId.trim() ? record.parentId.slice(0, 512) : undefined;
+		if (!parentId) continue;
+		const visited = new Set([id]);
+		let ancestor: string | undefined = parentId;
+		while (ancestor && !visited.has(ancestor)) {
+			visited.add(ancestor);
+			ancestor = retained.get(ancestor)?.parentId;
+		}
+		if (ancestor) continue;
+		records.set(id, record);
+		if (!retained.has(id) && retained.size >= 64) {
+			// Apply the live history budget when a child first appears, rather than
+			// slicing by first appearance after all its state changes were replayed.
+			const removable = [...retained.values()].find(old => old.state !== 'running' && old.state !== 'queued' && old.canCancel !== true
+				&& ![...retained.values()].some(child => child.parentId === old.id));
+			omittedRecords += 1;
+			if (!removable) continue;
+			retained.delete(removable.id);
+		}
+		retained.set(id, { ...record, parentId });
 	}
 	const history = new CodexSubagents();
-	history.restore({ version: 1, records: [...records.values()].slice(-64), omittedRecords: Math.max(0, records.size - 64) });
+	history.restore({ version: 1, records: [...retained.values()], omittedRecords });
 	return history.history;
 }
 

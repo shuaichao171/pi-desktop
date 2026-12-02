@@ -136,3 +136,66 @@ test('missing bases, unsupported deltas and invalid references cannot damage the
 	assert.deepEqual(readCodexSubagentHistory([entry(codexSubagentEntry({ ...original, title: 'later' }, original))]).records, []);
 	for (const delta of invalid) assert.deepEqual(readCodexSubagentHistory([valid, entry(delta)]).records[0], restored(original));
 });
+
+test('persisted history follows live eviction order and retains delta bases for returning children', () => {
+	const entries = [], saved = new Map();
+	const tree = new CodexSubagents(undefined, history => {
+		for (const current of history.records) {
+			const previous = saved.get(current.id);
+			if (JSON.stringify(previous) === JSON.stringify(current)) continue;
+			entries.push(entry(codexSubagentEntry(current, previous)));
+			saved.set(current.id, current);
+		}
+	});
+	const send = (sessionId, update) => tree.consume('root', { sessionId, update }, false, () => {}, () => {});
+	const state = (id, value, parent = 'root') => send(parent, { sessionUpdate: 'subagent_update', sessionId: id,
+		state: { state: value, ...(value === 'idle' ? { stopReason: 'end_turn' } : {}) } });
+	const check = () => {
+		const expected = new CodexSubagents(); expected.restore(tree.history);
+		assert.deepEqual(readCodexSubagentHistory(entries), expected.history);
+	};
+	state('long-running', 'running');
+	for (let i = 0; i < 64; i++) {
+		state(`short-${i}`, 'running'); state(`short-${i}`, 'idle');
+	}
+	check();
+	assert.ok(readCodexSubagentHistory(entries).records.some(item => item.id === 'long-running'));
+	assert.ok(!readCodexSubagentHistory(entries).records.some(item => item.id === 'short-0'));
+	state('long-running', 'idle');
+	check(); // Completing a task is not itself an eviction.
+	state('short-0', 'running');
+	assert.equal(entries.at(-1).data.delta, 1, 'a returning child still uses its earlier persisted delta base');
+	send('short-0', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Second assignment' } });
+	check();
+	assert.equal(readCodexSubagentHistory(entries).records.find(item => item.id === 'short-0').messages[0].text, 'Second assignment');
+	// Terminal ancestors still own their active descendants and cannot be evicted.
+	state('nested', 'running', 'short-0'); state('short-0', 'idle');
+	for (let i = 64; i < 130; i++) {
+		state(`short-${i}`, 'running'); state(`short-${i}`, 'idle');
+	}
+	check();
+	const retained = readCodexSubagentHistory(entries).records;
+	assert.ok(retained.some(item => item.id === 'short-0'));
+	assert.ok(retained.some(item => item.id === 'nested'));
+	assert.equal(retained.length, 64);
+});
+
+test('invalid history identities cannot evict valid records from a full budget', () => {
+	const entries = Array.from({ length: 64 }, (_, index) => entry(record([], { id: `saved-${index}`, state: 'complete' })));
+	const expected = readCodexSubagentHistory(entries);
+	const invalid = [
+		record([], { id: '  ' }),
+		record([], { id: 'bad-parent', parentId: null }),
+		record([], { id: 'empty-parent', parentId: '  ' }),
+		record([], { id: 'self', parentId: 'self' }),
+		{ id: 'saved-0', delta: 1, set: {}, unset: ['parentId'] },
+		{ id: 'saved-1', delta: 1, set: { parentId: 'saved-1' }, unset: [] },
+	];
+	assert.deepEqual(readCodexSubagentHistory([...entries, ...invalid.map(entry)]), expected);
+	const cycle = [
+		{ id: 'saved-0', delta: 1, set: { parentId: 'saved-1' }, unset: [] },
+		{ id: 'saved-1', delta: 1, set: { parentId: 'saved-0' }, unset: [] },
+	];
+	const validParentChange = readCodexSubagentHistory([...entries, entry(cycle[0])]);
+	assert.deepEqual(readCodexSubagentHistory([...entries, ...cycle.map(entry)]), validParentChange);
+});
