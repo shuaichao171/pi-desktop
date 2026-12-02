@@ -123,6 +123,31 @@
 	white-space: nowrap;
 }
 
+:is(.pd-summary-popover, .pd-summary-card) button.pd-summary-repository-trigger[aria-expanded='true'] {
+	background: var(--pd-menu-hover);
+}
+
+.pd-sidebar-popover.pd-summary-actions-menu {
+	min-width: 168px;
+	padding: 7px;
+	border-radius: var(--pd-radius-xl);
+}
+
+.pd-summary-environment {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	max-width: 240px;
+	padding: 8px 9px 12px;
+	color: var(--pd-text-subtle);
+	font-size: var(--pd-font-sm);
+}
+
+.pd-summary-environment small {
+	color: var(--pd-text-weak);
+	overflow-wrap: anywhere;
+}
+
 .pd-summary-row-meta {
 	flex: 0 0 auto;
 	color: var(--pd-text-weak);

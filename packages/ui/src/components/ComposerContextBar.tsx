@@ -155,7 +155,19 @@ function BranchSwitchAssist({ initial, onClose, onSwitched }: { initial: BranchS
 	</dialog>, document.body);
 }
 
-function BranchChip() {
+export interface BranchOpenRequest {
+	requestId: number;
+	/** A persistent trigger, so closing the picker can restore focus. */
+	anchor: HTMLElement;
+}
+
+export interface BranchChipProps {
+	openRequest?: BranchOpenRequest | null;
+	hideTrigger?: boolean;
+	onRequestClose?(): void;
+}
+
+export function BranchChip({ openRequest, hideTrigger = false, onRequestClose }: BranchChipProps = {}) {
 	const { t } = useT();
 	const bridge = useChatStore((state) => state.bridge);
 	const cwd = useChatStore((state) => state.cwd);
@@ -166,7 +178,24 @@ function BranchChip() {
 	const [blocked, setBlocked] = useState<BranchSwitchFailure | null>(null);
 	const [state, setState] = useState<BranchState>(BRANCH_IDLE);
 	const aliveRef = useRef(true);
-	useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; }; }, []);
+	const blockedRef = useRef(false);
+	const handledRequest = useRef<number | null>(null);
+	const closeRequestRef = useRef(onRequestClose);
+	closeRequestRef.current = onRequestClose;
+	const contextRef = useRef({ bridge, cwd });
+	useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; handledRequest.current = null; }; }, []);
+	const anchor = openRequest?.anchor ?? anchorRef.current;
+
+	function close() {
+		blockedRef.current = false;
+		setOpen(false);
+		setBlocked(null);
+		if (openRequest) closeRequestRef.current?.();
+	}
+
+	function restoreFocus() {
+		requestAnimationFrame(() => { if (anchor?.isConnected && !anchor.closest('[inert]')) anchor.focus(); });
+	}
 
 	async function refresh() {
 		if (!bridge || !cwd) return;
@@ -190,38 +219,55 @@ function BranchChip() {
 			const result = await bridge.checkoutWorkspaceBranch(name);
 			const latest = useChatStore.getState();
 			if (!aliveRef.current || latest.bridge !== bridge || latest.cwd !== cwd) return;
-			if (!result.ok) { setOpen(false); setBlocked(result); return; }
-			setOpen(false); await refresh();
+			if (!result.ok) { blockedRef.current = true; setOpen(false); setBlocked(result); return; }
+			close(); await refresh();
 		} catch (cause) {
 			if (aliveRef.current) setState((value) => ({ ...value, error: errorText(cause) }));
 		} finally { if (aliveRef.current) setSwitching(null); }
 	}
 
 	useEffect(() => {
+		const changed = contextRef.current.bridge !== bridge || contextRef.current.cwd !== cwd;
+		contextRef.current = { bridge, cwd };
+		blockedRef.current = false;
 		setState(BRANCH_IDLE); setSwitching(null); setBlocked(null);
-		if (bridge && cwd) void refresh();
+		if (changed) {
+			setOpen(false);
+			if (openRequest) closeRequestRef.current?.();
+		}
+		if (bridge && cwd && !openRequest) void refresh();
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [bridge, cwd]);
+	useEffect(() => {
+		if (!openRequest || handledRequest.current === openRequest.requestId) return;
+		if (!bridge || !cwd) { closeRequestRef.current?.(); return; }
+		handledRequest.current = openRequest.requestId;
+		blockedRef.current = false;
+		setQuery(''); setBlocked(null); setOpen(true);
+		void refresh();
+		// Requests are identified by ID, not the parent's object/callback identity.
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [openRequest?.requestId, bridge, cwd]);
 	useEffect(() => bridge?.onWorkspaceChanged((event) => { if (event.cwd === cwd && event.git && !switching) void refresh(); }), [bridge, cwd, switching]);
 
 	const branches = state.branches;
-	if (!bridge || !cwd || !branches || !branches.isRepository) return null;
-	const label = branches.current ?? t('composer.branchDetached');
-	const visible = branches.branches.filter((name) => name.toLowerCase().includes(query.trim().toLowerCase()));
+	if (!bridge || !cwd || !openRequest && (!branches || !branches.isRepository)) return null;
+	const label = branches?.current ?? t('composer.branchDetached');
+	const visible = (branches?.branches ?? []).filter((name) => name.toLowerCase().includes(query.trim().toLowerCase()));
 	return <div className="pd-context-chip-wrap">
-		<button ref={anchorRef} type="button" className="pd-context-chip" aria-haspopup="menu" aria-expanded={open} aria-label={`${t('composer.branchLabel')}: ${label}`} onClick={() => { const next = !open; setOpen(next); setQuery(''); if (next) void refresh(); }}>
+		{!hideTrigger && <button ref={anchorRef} type="button" className="pd-context-chip" aria-haspopup="menu" aria-expanded={open} aria-label={`${t('composer.branchLabel')}: ${label}`} onClick={() => { const next = !open; setOpen(next); setQuery(''); if (next) void refresh(); }}>
 			<Icon name="gitBranch" width="15" height="15" /><span className="pd-context-chip-label">{label}</span><Icon name="chevronDown" width="13" height="13" />
-		</button>
-		<ExitPresence show={Boolean(open && anchorRef.current)} surface="pd-sidebar-popover">{open && anchorRef.current && <SidebarPopover anchor={anchorRef.current} label={t('composer.branchLabel')} placement="top" dialog onClose={() => { setOpen(false); setSwitching(null); }}>
-			<input className="pd-context-branch-search" type="text" value={query} placeholder={t('composer.branchSearchPlaceholder')} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setOpen(false); anchorRef.current?.focus(); } }} />
+		</button>}
+		<ExitPresence show={Boolean(open && anchor)} surface="pd-sidebar-popover">{open && anchor && <SidebarPopover anchor={anchor} label={t('composer.branchLabel')} placement={openRequest ? 'bottom' : 'top'} dialog onClose={() => { if (!blockedRef.current) close(); }}>
+			<input className="pd-context-branch-search" type="text" value={query} placeholder={t('composer.branchSearchPlaceholder')} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); close(); restoreFocus(); } }} />
 			<div className="pd-context-branch-list">{state.loading ? <p className="pd-context-branch-note" role="status">{t('composer.branchLoading')}</p> : visible.length === 0 ? <p className="pd-context-branch-note">{t('composer.branchEmpty')}</p> : visible.map((name) => {
-				const current = name === branches.current;
+				const current = name === branches?.current;
 				return <button type="button" key={name} role="menuitemradio" aria-checked={current} className="pd-context-menu-row" disabled={switching !== null} onClick={() => { if (!current) void switchBranch(name); }}>
 					<span className="pd-context-menu-main"><Icon name="gitBranch" width="15" height="15" />{name}{switching === name ? <span className="pd-context-branch-switching" role="status">{t('composer.branchSwitching')}</span> : null}</span>{current ? <Icon name="check" width="15" height="15" /> : null}{current && state.dirtyCount > 0 ? <small className="pd-context-menu-sub">{t('composer.branchDirty', { count: state.dirtyCount })}</small> : null}
 				</button>;
 			})}</div>
 			{state.error && <div className="pd-sidebar-error pd-context-branch-error" role="alert">{state.error}</div>}
 		</SidebarPopover>}</ExitPresence>
-		{blocked && <BranchSwitchAssist initial={blocked} onClose={() => { setBlocked(null); requestAnimationFrame(() => anchorRef.current?.focus()); }} onSwitched={() => { setBlocked(null); void refresh(); requestAnimationFrame(() => anchorRef.current?.focus()); }} />}
+		{blocked && <BranchSwitchAssist initial={blocked} onClose={() => { close(); restoreFocus(); }} onSwitched={() => { close(); void refresh(); restoreFocus(); }} />}
 	</div>;
 }

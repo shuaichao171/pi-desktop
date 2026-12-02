@@ -24,6 +24,7 @@ export function ConversationHeader({
 	onToggleWorkbench,
 	workbenchToggleRef,
 	onOpenChanges,
+	onOpenTerminal,
 	onOpenMcpSettings,
 	onOpenPlugins,
 	paneMode = false,
@@ -41,6 +42,7 @@ export function ConversationHeader({
 	onToggleWorkbench?: () => void;
 	workbenchToggleRef?: RefObject<HTMLButtonElement | null>;
 	onOpenChanges?: () => void;
+	onOpenTerminal?: () => void;
 	onOpenMcpSettings?: () => void;
 	onOpenPlugins?: () => void;
 	paneMode?: boolean;
@@ -61,7 +63,7 @@ export function ConversationHeader({
 			<div className="pd-conversation-header-actions">
 				<ChatHeaderMenu title={title} sessionPath={sessionPath} cwd={cwd ?? ''} paneMode={paneMode} onRename={() => titleRef.current?.beginRename()} onOpenCommit={onOpenCommit} />
 				{showRightActions && <>
-					<ConversationSummary cwd={cwd} onOpenChanges={onOpenChanges} onOpenMcpSettings={onOpenMcpSettings} onOpenPlugins={onOpenPlugins} />
+					<ConversationSummary cwd={cwd} onOpenCommit={onOpenCommit} onOpenTerminal={onOpenTerminal} onOpenChanges={onOpenChanges} onOpenMcpSettings={onOpenMcpSettings} onOpenPlugins={onOpenPlugins} />
 					{onToggleWorkbench && !workbenchOpen && (
 						<HoverTooltip title={t('app.showTabs')}>
 							<button

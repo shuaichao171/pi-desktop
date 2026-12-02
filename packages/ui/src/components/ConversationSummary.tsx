@@ -13,6 +13,9 @@ import { ExitPresence } from './ExitPresence';
 import { HoverTooltip } from './HoverTooltip';
 import { Icon } from './Icons';
 import { SidebarPopover } from './SidebarPopover';
+import { SummaryRepositoryMenu, type SummaryRepositoryAction } from './SummaryRepositoryMenu';
+import { BranchChip, type BranchOpenRequest } from './ComposerContextBar';
+import { WorkbenchGitFeatures, type WorkbenchGitFeatureOpenRequest } from './WorkbenchGitFeatures';
 import { requestOpenSubagentPanel } from './FleetCard';
 import './conversationSummary.css';
 
@@ -63,11 +66,15 @@ function projectNameFromCwd(cwd: string | null): string {
 export function ConversationSummary({
 	cwd,
 	onOpenChanges,
+	onOpenCommit,
+	onOpenTerminal,
 	onOpenMcpSettings,
 	onOpenPlugins,
 }: {
 	cwd: string | null;
 	onOpenChanges?(): void;
+	onOpenCommit?(): void;
+	onOpenTerminal?(): void;
 	onOpenMcpSettings?(): void;
 	onOpenPlugins?(): void;
 }) {
@@ -82,6 +89,10 @@ export function ConversationSummary({
 	const [mcpSnapshot, setMcpSnapshot] = useState<UiMcpSnapshot | null>(null);
 	const [sourcesLoading, setSourcesLoading] = useState(false);
 	const triggerRef = useRef<HTMLButtonElement>(null);
+	const [branchRequest, setBranchRequest] = useState<BranchOpenRequest>();
+	const [featureRequest, setFeatureRequest] = useState<WorkbenchGitFeatureOpenRequest>();
+	const requestId = useRef(0);
+	useEffect(() => { setOpen(false); setGitStatus(null); setBranchRequest(undefined); setFeatureRequest(undefined); }, [cwd, bridge]);
 
 	useEffect(() => {
 		if (!open) return;
@@ -183,6 +194,15 @@ export function ConversationSummary({
 	function close() {
 		setOpen(false);
 	}
+	function repositoryAction(action: SummaryRepositoryAction) {
+		const anchor = triggerRef.current;
+		close();
+		if (action === 'commit') onOpenCommit?.();
+		if (action === 'changes') onOpenChanges?.();
+		if (action === 'terminal') onOpenTerminal?.();
+		if (action === 'branch' && anchor) setBranchRequest({ requestId: ++requestId.current, anchor });
+		if ((action === 'push' || action === 'worktree') && anchor) setFeatureRequest({ requestId: ++requestId.current, view: action === 'push' ? 'delivery' : 'worktree', anchor });
+	}
 
 	return <>
 		<HoverTooltip title={t('chat.summary.label')}>
@@ -198,7 +218,7 @@ export function ConversationSummary({
 				<Icon name="summary" width="16" height="16" />
 			</button>
 		</HoverTooltip>
-		<ExitPresence show={Boolean(open && triggerRef.current)} surface="pd-sidebar-popover">
+		<ExitPresence show={Boolean(open && triggerRef.current)} surface="pd-summary-popover">
 			{open && triggerRef.current && (
 				<SidebarPopover
 					anchor={triggerRef.current}
@@ -215,17 +235,9 @@ export function ConversationSummary({
 									<span>{t('chat.summary.changes')}</span>
 									{changeCount > 0 && <span className="pd-summary-badge">{t('chat.summary.changeCount', { count: String(changeCount) })}</span>}
 								</div>
-								<button
-									type="button"
-									className="pd-summary-row"
-									disabled={!cwd || !onOpenChanges}
-									onClick={() => { close(); onOpenChanges?.(); }}
-								>
-									<Icon name="gitBranch" width="15" height="15" />
-									<span className="pd-summary-row-label">
-										{cwd ? (gitBranch ? `${projectName} · ${gitBranch}` : projectName) : t('chat.summary.noWorkspace')}
-									</span>
-								</button>
+								<SummaryRepositoryMenu cwd={cwd} gitStatus={gitStatus}
+									label={cwd ? (gitBranch ? `${projectName} · ${gitBranch}` : projectName) : t('chat.summary.noWorkspace')}
+									canCommit={Boolean(onOpenCommit)} canOpenChanges={Boolean(onOpenChanges)} canOpenTerminal={Boolean(onOpenTerminal)} onAction={repositoryAction} />
 							</section>
 
 							<hr className="pd-summary-divider" />
@@ -347,5 +359,7 @@ export function ConversationSummary({
 				</SidebarPopover>
 			)}
 		</ExitPresence>
+		{branchRequest && <BranchChip openRequest={branchRequest} hideTrigger onRequestClose={() => setBranchRequest(undefined)} />}
+		{featureRequest && <WorkbenchGitFeatures openRequest={featureRequest} hideToolbar onRequestClose={() => setFeatureRequest(undefined)} />}
 	</>;
 }

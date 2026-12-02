@@ -8,14 +8,36 @@ import './workbenchFeatures.css';
 import { formatDate } from '../dateFormat';
 import { useT } from '../i18n';
 type View = 'checkpoint' | 'worktree' | 'delivery';
-export function WorkbenchGitFeatures() {
+export interface WorkbenchGitFeatureOpenRequest {
+  requestId: number;
+  view: 'delivery' | 'worktree';
+  /** A persistent trigger, so closing the dialog can restore focus. */
+  anchor: HTMLElement;
+}
+export interface WorkbenchGitFeaturesProps {
+  openRequest?: WorkbenchGitFeatureOpenRequest | null;
+  hideToolbar?: boolean;
+  onRequestClose?(): void;
+}
+export function WorkbenchGitFeatures({ openRequest, hideToolbar = false, onRequestClose }: WorkbenchGitFeaturesProps = {}) {
   const { t, locale } = useT();
   const bridge = useChatStore(state => state.bridge), cwd = useChatStore(state => state.cwd), status = useChatStore(state => state.status), sessionId = useChatStore(state => state.sessionId);
   const api = bridge as (typeof bridge & WorkbenchFeaturesBridge), dialog = useRef<HTMLDialogElement>(null), trigger = useRef<HTMLElement | null>(null), lock = useRef(false), generation = useRef(0);
   const [view, setView] = useState<View | null>(null), [busy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
   const [checkpoint, setCheckpoint] = useState<UiFileCheckpoint | null>(null), [worktrees, setWorktrees] = useState<TaskWorktree[]>([]), [delivery, setDelivery] = useState<GitDeliveryPreview | null>(null);
   const [ref, setRef] = useState('HEAD'), [branch, setBranch] = useState(''), [remote, setRemote] = useState(''), [base, setBase] = useState('main'), [title, setTitle] = useState(''), [body, setBody] = useState('');
-  useEffect(() => { generation.current++; setView(null); setBusy(false); lock.current = false; return () => { generation.current++; }; }, [cwd, bridge, sessionId]);
+  const handledRequest = useRef<number | null>(null), closeRequestRef = useRef(onRequestClose), contextRef = useRef({ cwd, bridge, sessionId });
+  closeRequestRef.current = onRequestClose;
+  useEffect(() => () => { handledRequest.current = null; }, []);
+  function close() { setView(null); if (openRequest) closeRequestRef.current?.(); }
+  useEffect(() => {
+    const previous = contextRef.current;
+    const changed = previous.cwd !== cwd || previous.bridge !== bridge || previous.sessionId !== sessionId;
+    contextRef.current = { cwd, bridge, sessionId };
+    generation.current++; setView(null); setBusy(false); lock.current = false;
+    if (changed && handledRequest.current !== null) closeRequestRef.current?.();
+    return () => { generation.current++; };
+  }, [cwd, bridge, sessionId]);
   useEffect(() => { const element = dialog.current; if (!view || !element) return; element.showModal(); return () => { element.close(); if (trigger.current?.isConnected && !trigger.current.closest('[inert]')) trigger.current.focus(); }; }, [view]);
   const run = async (work: (current: () => boolean) => Promise<void>) => { if (lock.current) return; lock.current = true; setBusy(true); setError(''); const token = generation.current, current = () => token === generation.current && useChatStore.getState().cwd === cwd && useChatStore.getState().bridge === bridge && useChatStore.getState().sessionId === sessionId; try { await work(current); } catch (reason) { if (current()) setError(String(reason)); } finally { if (current()) { lock.current = false; setBusy(false); } } };
   async function open(next: View, element: HTMLElement) {
@@ -26,6 +48,14 @@ export function WorkbenchGitFeatures() {
       if (next === 'delivery') { const result = await api.getGitDeliveryPreview(cwd); if (current()) { setDelivery(result); setRemote(result.remotes.find(item => item.name === 'origin')?.name ?? result.remotes[0]?.name ?? ''); } }
     });
   }
+  useEffect(() => {
+    if (!openRequest || handledRequest.current === openRequest.requestId || lock.current) return;
+    if (!api || !cwd) { closeRequestRef.current?.(); return; }
+    handledRequest.current = openRequest.requestId;
+    void open(openRequest.view, openRequest.anchor);
+    // A request received while busy is handled when the current operation finishes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openRequest?.requestId, busy, api, cwd]);
   async function enter(item: TaskWorktree) {
     if (!api) return;
     await useChatStore.getState().switchWorkspace(item.cwd);
@@ -35,12 +65,12 @@ export function WorkbenchGitFeatures() {
       try { if (!path) throw new Error(t('gitFeatures.noSessionPath')); await api.bindTaskWorktree({ id: item.id, sessionPath: path }); }
       catch (reason) { if (useChatStore.getState().cwd === item.cwd && useChatStore.getState().bridge === bridge) useChatStore.setState({ error: t('gitFeatures.bindFailed', { reason: String(reason) }) }); throw reason; }
     }
-    setView(null);
+    close();
   }
   return <>
-    <div className="pd-feature-toolbar">{(['checkpoint', 'worktree', 'delivery'] as View[]).map(kind => <button type="button" key={kind} data-feature={kind} disabled={!cwd || busy} onClick={event => void open(kind, event.currentTarget)}><Icon name={kind === 'checkpoint' ? 'rotateCcw' : kind === 'worktree' ? 'gitBranch' : 'arrowUp'} width="13" height="13" /><span>{t(kind === 'checkpoint' ? 'gitFeatures.checkpoint' : kind === 'worktree' ? 'gitFeatures.worktreeTask' : 'gitFeatures.delivery')}</span></button>)}</div>
-    {view && createPortal(<dialog className="pd-feature-dialog" ref={dialog} aria-modal="true" onCancel={event => { event.preventDefault(); if (!busy) setView(null); }} onKeyDown={event => event.stopPropagation()}>
-      <header><h2>{t(view === 'checkpoint' ? 'gitFeatures.checkpointTitle' : view === 'worktree' ? 'gitFeatures.worktreeTask' : 'gitFeatures.deliveryTitle')}</h2><button type="button" disabled={busy} onClick={() => setView(null)}>{t('gitFeatures.close')}</button></header><p className="pd-feature-path">{cwd}</p>
+    {!hideToolbar && <div className="pd-feature-toolbar">{(['checkpoint', 'worktree', 'delivery'] as View[]).map(kind => <button type="button" key={kind} data-feature={kind} disabled={!cwd || busy} onClick={event => void open(kind, event.currentTarget)}><Icon name={kind === 'checkpoint' ? 'rotateCcw' : kind === 'worktree' ? 'gitBranch' : 'arrowUp'} width="13" height="13" /><span>{t(kind === 'checkpoint' ? 'gitFeatures.checkpoint' : kind === 'worktree' ? 'gitFeatures.worktreeTask' : 'gitFeatures.delivery')}</span></button>)}</div>}
+    {view && createPortal(<dialog className="pd-feature-dialog" ref={dialog} aria-modal="true" onCancel={event => { event.preventDefault(); if (!busy) close(); }} onKeyDown={event => event.stopPropagation()}>
+      <header><h2>{t(view === 'checkpoint' ? 'gitFeatures.checkpointTitle' : view === 'worktree' ? 'gitFeatures.worktreeTask' : 'gitFeatures.deliveryTitle')}</h2><button type="button" disabled={busy} onClick={close}>{t('gitFeatures.close')}</button></header><p className="pd-feature-path">{cwd}</p>
       {error && <p role="alert" className="pd-workbench-error">{error}</p>}{notice && <p role="status">{notice}</p>}{busy && <p role="status">{t(view === 'checkpoint' && checkpoint ? 'gitFeatures.applyingRewind' : view === 'checkpoint' ? 'gitFeatures.previewingRewind' : 'gitFeatures.working')}</p>}
       {view === 'checkpoint' && <>{!busy && !checkpoint && <p>{t('gitFeatures.noCheckpoint')}</p>}{checkpoint && (() => {
         // zcode ConversationFileRewindDialog: files are grouped into what will
