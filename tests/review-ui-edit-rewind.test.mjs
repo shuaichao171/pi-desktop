@@ -16,10 +16,10 @@ function elements(node) {
 }
 function mount() {
   const hooks = [], calls = [];
-  let cursor = 0, userMessage, resolvePreview;
+  let cursor = 0, userMessage, resolvePreview, editResult = { cancelled: false };
   const preview = new Promise(resolve => { resolvePreview = resolve; });
   const slot = () => hooks[cursor++] ?? (hooks[cursor - 1] = {});
-  const state = { bridge: { getEditRewindPreview: () => preview }, editMessage: async (...args) => { calls.push(args); } };
+  const state = { bridge: { getEditRewindPreview: () => preview }, editMessage: async (...args) => { calls.push(args); return editResult; } };
   const jsx = (type, props) => ({ type, props });
   vm.runInNewContext(source, {
     exports: {},
@@ -46,6 +46,9 @@ function mount() {
   find('button', props => props['aria-label'] === 'message.edit').props.onClick();
   return {
     calls, resolvePreview,
+    setEditResult(result) { editResult = result; },
+    changeDraft(text) { find('textarea').props.onChange({ target: { value: text } }); },
+    textarea: () => find('textarea'),
     chooseRewind() { const radios = render().filter(node => node.type === 'input' && node.props.type === 'radio'); radios[1].props.onChange(); },
     submitButton: () => find('button', props => props.className === 'pd-message-edit-submit'),
     enter() { find('textarea').props.onKeyDown({ key: 'Enter', shiftKey: false, nativeEvent: {}, preventDefault() {} }); },
@@ -73,4 +76,24 @@ test('Enter cannot bypass a conflicting rewind preview', async () => {
   assert.equal(app.submitButton().props.disabled, true);
   app.enter(); await flush();
   assert.equal(app.calls.length, 0, 'a blocked rewind must not be converted into a keep-mode edit');
+});
+
+test('a cancelled edit retains its draft and file mode until a successful retry', async () => {
+  const app = mount();
+  app.changeDraft('unsent correction');
+  app.chooseRewind();
+  app.resolvePreview({ files: [{ path: 'file.txt', status: 'ready' }] });
+  await flush();
+  app.setEditResult({ cancelled: true });
+  app.enter(); await flush();
+  assert.equal(app.textarea().props.value, 'unsent correction');
+  assert.equal(app.textarea().props.disabled, false);
+  assert.equal(app.submitButton().props.disabled, false);
+  app.setEditResult({ cancelled: false });
+  app.enter(); await flush();
+  assert.deepEqual(app.calls, [
+    ['user-1', 'unsent correction', undefined, 'rewind'],
+    ['user-1', 'unsent correction', undefined, 'rewind'],
+  ]);
+  assert.equal(app.textarea(), undefined, 'a successful resend closes the editor');
 });

@@ -47,6 +47,7 @@ import type {
 	UiAttachment,
 	UiContextSource,
 	UiContextUsage,
+	UiEditMessageResult,
 	UiExtensionDialogRequest,
 	UiExtensionDialogResponse,
 	UiExtensionSummary,
@@ -101,8 +102,8 @@ import { AgentQuotaService } from './acp/agentQuota.ts';
 import { requireApprovalDetails, requireDialogResponse, type UiApprovalDetails, type UiApprovalScope } from '../../shared/src/approval.ts';
 import { requireElicitationResponse } from '../../shared/src/elicitation.ts';
 import { AcpConversation } from './acp/conversation.ts';
-import { CodexSubagents, type CodexSubagentHistory } from './acp/codexSubagents.ts';
-import { CODEX_SUBAGENT_ENTRY, codexSubagentActivity, readCodexSubagentHistory, retainSubagentFleet } from './subagentHistory.ts';
+import { CodexSubagents, type CodexSubagentHistory, type CodexSubagentRecord } from './acp/codexSubagents.ts';
+import { CODEX_SUBAGENT_ENTRY, codexSubagentActivity, codexSubagentEntry, readCodexSubagentHistory, retainSubagentFleet } from './subagentHistory.ts';
 import type { AcpElicitationResponse, AcpFormRequest } from './acp/elicitation.ts';
 import { planText, toolCommand, type PiImageContent, type PiShapedEvent } from './acp/turnAssembler.ts';
 import type { AcpRequestPermissionOutcome, AcpRequestPermissionParams } from './acp/protocol.ts';
@@ -565,7 +566,7 @@ class SingleAgentService {
 	/** Latest pi-subagents fleet snapshot from the subagent-async widget; null when idle/absent. */
 	private subagentFleet: UiSubagentFleetSnapshot | null = null;
 	private nativeSubagentHistory: CodexSubagentHistory | null = null;
-	private nativeSubagentSaved = new Map<string, { state: string; json: string }>();
+	private nativeSubagentSaved = new Map<string, { state: string; json: string; record?: CodexSubagentRecord }>();
 	private nativeSubagentSaveTimer: ReturnType<typeof setTimeout> | null = null;
 	private nativeSubagentInspect: { requestId: string; rootId: string; childId?: string } | null = null;
 	/** Last known subagent liveness per session file; survives session switches so background runs keep their sidebar indicator. */
@@ -711,8 +712,9 @@ class SingleAgentService {
 			const json = JSON.stringify(record);
 			if (this.nativeSubagentSaved.get(record.id)?.json === json) continue;
 			try {
-				session.sessionManager.appendCustomEntry(CODEX_SUBAGENT_ENTRY, record);
-				this.nativeSubagentSaved.set(record.id, { state: record.state, json });
+				const saved = JSON.parse(json) as CodexSubagentRecord;
+				session.sessionManager.appendCustomEntry(CODEX_SUBAGENT_ENTRY, codexSubagentEntry(saved, this.nativeSubagentSaved.get(record.id)?.record));
+				this.nativeSubagentSaved.set(record.id, { state: record.state, json, record: saved });
 			} catch { /* Keep the live view; the next checkpoint retries persistence. */ }
 		}
 	}
@@ -1720,7 +1722,7 @@ class SingleAgentService {
 	}
 
 	/** Rewind the visible branch to just before a sent user message and resend the edited text. */
-	async editUserMessage(entryId: string, text: string, attachments?: UiAttachment[], fileMode?: 'keep' | 'rewind'): Promise<void> {
+	async editUserMessage(entryId: string, text: string, attachments?: UiAttachment[], fileMode?: 'keep' | 'rewind'): Promise<UiEditMessageResult> {
 		const runtime = this.runtime;
 		if (!runtime) throw new Error('Agent is not initialized');
 		this.requireIdleSession();
@@ -1732,8 +1734,9 @@ class SingleAgentService {
 		const result = await this.runTreeNavigation(runtime, () => tracker
 			? tracker.withBeforeTree(entryId, () => this.rewindEditFiles(entryId), () => runtime.session.navigateTree(entryId))
 			: runtime.session.navigateTree(entryId));
-		if (result.cancelled) return;
+		if (result.cancelled) return { cancelled: true };
 		await this.prompt(text, undefined, preserved);
+		return { cancelled: false };
 	}
 
 	/** Restore files touched by rounds after the edited entry before the tree rewind (edit-rewind). */
@@ -2065,6 +2068,8 @@ class SingleAgentService {
 		this.acpApproval = readAgentSettings(entries)?.options[AGENT_APPROVAL_OPTION] === 'agent' ? 'agent' : AGENT_APPROVAL_DEFAULT;
 		if (binding.agentId === 'codex') {
 			this.nativeSubagentHistory = readCodexSubagentHistory(session.sessionManager.getBranch());
+			// restore() normalizes live state and messages. The first changed record
+			// must establish a fresh snapshot before it can serve as a delta baseline.
 			this.nativeSubagentSaved = new Map(this.nativeSubagentHistory.records.map(record => [record.id, { state: record.state, json: JSON.stringify(record) }]));
 			const restored = new CodexSubagents();
 			restored.restore(this.nativeSubagentHistory);
@@ -4503,7 +4508,7 @@ export class AgentService {
 	getEditRewindPreview(entryId: string) { return this.requireActive().getEditRewindPreview(entryId); }
 	getFileChangeDiffs(scope: UiFileDiffScope) { return this.requireActive().getFileChangeDiffs(scope); }
 	getRemoteFileChangeDiffs(scope: UiFileDiffScope, sessionId?: string) { return this.requireRemoteReadable(sessionId).getFileChangeDiffs(scope); }
-	editUserMessage(entryId: string, text: string, attachments?: UiAttachment[], fileMode?: 'keep' | 'rewind'): Promise<void> {
+	editUserMessage(entryId: string, text: string, attachments?: UiAttachment[], fileMode?: 'keep' | 'rewind'): Promise<UiEditMessageResult> {
 		if (this.pluginOperation) return Promise.reject(new Error('插件设置正在更新，请稍后发送消息'));
 		return this.requireActive().editUserMessage(entryId, text, attachments, fileMode).finally(() => { void this.trimContexts(); });
 	}

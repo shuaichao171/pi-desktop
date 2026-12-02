@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { useChatStore } from '../packages/ui/src/store.ts';
+import { translate } from '../packages/ui/src/i18n.ts';
 
 function createBridge() {
   const editCalls = [];
@@ -83,4 +84,25 @@ test('regeneration preserves image-only turns and refuses stale reply ids or bus
   useChatStore.setState({ status: 'busy' });
   await assert.rejects(() => useChatStore.getState().regenerate('a2'));
   assert.equal(calls.length, 1);
+});
+
+test('cancelled edits report the unsent message and preserve session state', async () => {
+  const host = createBridge();
+  host.bridge.editMessage = async () => ({ cancelled: true });
+  useChatStore.getState().setBridge(host.bridge); await settle();
+  useChatStore.setState({ defaultAgentId: 'previous-agent' });
+  const messages = useChatStore.getState().messages;
+  assert.deepEqual(await useChatStore.getState().editMessage('u2', 'unsent correction', undefined, 'rewind'), { cancelled: true });
+  assert.equal(useChatStore.getState().error, translate('message.editCancelled'));
+  assert.equal(useChatStore.getState().messages, messages);
+  assert.equal(useChatStore.getState().defaultAgentId, 'previous-agent');
+  host.bridge.editMessage = async () => ({ cancelled: false });
+  assert.deepEqual(await useChatStore.getState().editMessage('u2', 'unsent correction'), { cancelled: false });
+  assert.equal(useChatStore.getState().error, null);
+});
+
+test('legacy edit acknowledgements still count as successful submissions', async () => {
+  const host = createBridge();
+  useChatStore.getState().setBridge(host.bridge); await settle();
+  assert.deepEqual(await useChatStore.getState().editMessage('u2', 'edited'), { cancelled: false });
 });

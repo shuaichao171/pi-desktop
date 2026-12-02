@@ -1229,6 +1229,11 @@ export interface UiWindowClosePromptResponse {
 export type UiLoadedSessionSwitchModifier = 'Control' | 'Meta' | 'Alt' | 'Shift';
 export type UiAppCommand = { type: 'new-session' } | { type: 'switch-session'; path: string; cwd?: string } | { type: 'open-settings' } | { type: 'appearance-changed'; appearance: UiAppearanceState } | { type: 'cycle-loaded-session'; direction: 1 | -1; phase?: 'step' | 'accept' | 'cancel'; modifier?: UiLoadedSessionSwitchModifier | null; sourceSessionPath?: string } | { type: 'loaded-session-cycle-ended' };
 
+/** A cancelled edit did not resend the message; callers must retain its draft. */
+export interface UiEditMessageResult {
+  cancelled: boolean;
+}
+
 export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBridge, DataFeaturesBridge, WorkbenchFeaturesBridge, ManagementFeaturesBridge, PluginUpdatesBridge, McpFeaturesBridge, ResultFilesBridge, CloudSyncFeaturesBridge, GoalFeaturesBridge, SideQuestionFeatureBridge, RemoteAccessFeaturesBridge, CcSwitchProtocolBridge {
   getPersonalization(): Promise<UiInstructionDocument[]>;
   saveInstruction(request: UiSaveInstructionRequest): Promise<UiSaveInstructionResult>;
@@ -1476,7 +1481,7 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   prompt(text: string, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[]): Promise<void>;
   /** Rewind to a sent user message and resend the edited text (zcode-style edit).
    * fileMode 'rewind' also restores files touched by later rounds before resending. */
-  editMessage(entryId: string, text: string, attachments?: UiAttachment[], fileMode?: 'keep' | 'rewind'): Promise<void>;
+  editMessage(entryId: string, text: string, attachments?: UiAttachment[], fileMode?: 'keep' | 'rewind'): Promise<UiEditMessageResult>;
   /** Fork the conversation at an assistant message: the visible branch rewinds to it and the next prompt grows a new branch (zcode-style fork). */
   forkAssistantMessage(entryId: string): Promise<void>;
   /** Edit, remove, or steer-early a queued instruction while the agent is busy (Codex-style queue management). */

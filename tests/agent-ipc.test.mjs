@@ -83,7 +83,7 @@ test('message file rewind selection crosses the preload and main IPC unchanged',
   globalThis.__ipcRendererEvent = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
   globalThis.__ipcAgent = {
     onEvent() {}, onBackgroundActivity() {}, dispose: async () => {},
-    editUserMessage: async (...args) => { calls.push(args); },
+    editUserMessage: async (...args) => { calls.push(args); return { cancelled: args[3] === 'rewind' }; },
   };
   const ipc = await import('../packages/desktop/src/main/ipc.ts?edit-file-mode');
   t.after(async () => {
@@ -96,9 +96,9 @@ test('message file rewind selection crosses the preload and main IPC unchanged',
   await import('../packages/desktop/src/preload/index.ts?edit-file-mode');
   const bridge = globalThis.__ipcPreloadBridge;
   const attachments = [{ kind: 'text', name: 'notes.txt', mimeType: 'text/plain', text: 'notes' }];
-  await bridge.editMessage('user-1', 'edited', attachments, 'rewind');
-  await bridge.editMessage('user-1', 'edited', undefined, 'keep');
-  await bridge.editMessage('user-1', 'edited');
+  assert.deepEqual(await bridge.editMessage('user-1', 'edited', attachments, 'rewind'), { cancelled: true });
+  assert.deepEqual(await bridge.editMessage('user-1', 'edited', undefined, 'keep'), { cancelled: false });
+  assert.deepEqual(await bridge.editMessage('user-1', 'edited'), { cancelled: false });
   assert.deepEqual(calls, [
     ['user-1', 'edited', attachments, 'rewind'],
     ['user-1', 'edited', undefined, 'keep'],

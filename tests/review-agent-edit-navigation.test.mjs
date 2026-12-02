@@ -56,7 +56,7 @@ async function fixture(t, veto = false) {
 
 test('extension cancellation leaves both the edit branch and workspace files unchanged', async t => {
   const f = await fixture(t, true);
-  await f.service.editUserMessage(f.user, 'Changed instruction', [], 'rewind');
+  assert.deepEqual(await f.service.editUserMessage(f.user, 'Changed instruction', [], 'rewind'), { cancelled: true });
   assert.equal(await readFile(f.file, 'utf8'), 'after');
   assert.equal(f.manager.getLeafId(), f.leaf);
   assert.deepEqual(f.prompts, []);
@@ -73,7 +73,7 @@ test('failed file rewind cancels tree navigation and propagates the conflict', a
 
 test('approved edit rewinds files before resending and releases its pending navigation action', async t => {
   const f = await fixture(t);
-  await f.service.editUserMessage(f.user, 'Changed instruction', [], 'rewind');
+  assert.deepEqual(await f.service.editUserMessage(f.user, 'Changed instruction', [], 'rewind'), { cancelled: false });
   assert.equal(await readFile(f.file, 'utf8'), 'before');
   assert.equal(f.manager.getLeafId(), f.manager.getEntry(f.user).parentId);
   assert.deepEqual(f.prompts, ['Changed instruction']);

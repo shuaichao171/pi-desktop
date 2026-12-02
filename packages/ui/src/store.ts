@@ -35,6 +35,7 @@ import type {
 	UiFileChange,
 	UiFileChangeTurn,
 	UiContextUsage,
+	UiEditMessageResult,
 	UiMessage,
 	UiConversationRun,
 	UiModelSummary,
@@ -208,7 +209,7 @@ interface ChatState {
 	deleteSideQuestion(id: string): Promise<void>;
 	send(text: string, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[], inputId?: string): Promise<void>;
 	/** Rewind to a sent user message and resend the edited text (zcode-style edit). */
-	editMessage(entryId: string, text: string, attachments?: UiAttachment[], fileMode?: 'keep' | 'rewind'): Promise<void>;
+	editMessage(entryId: string, text: string, attachments?: UiAttachment[], fileMode?: 'keep' | 'rewind'): Promise<UiEditMessageResult>;
 	/** Rewind to the latest user message and resend it, keeping the old reply as a branch (3.4). */
 	regenerate(replyId?: string): Promise<void>;
 	/** Fork the conversation at an assistant message (rewinds the visible branch to it). */
@@ -1636,7 +1637,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 		const { bridge, status, cwd, sessionId, navigationPending, sessionLoading } = get();
 		const trimmed = text.trim();
 		const original = get().messages.find((message) => message.id === entryId);
-		if (!bridge || (!trimmed && !attachments?.length && !original?.attachmentsOmitted)) return;
+		if (!bridge || (!trimmed && !attachments?.length && !original?.attachmentsOmitted)) return { cancelled: true };
 		if (status !== 'idle' || navigationPending || sessionLoading) {
 			const error = new Error(translate('store.sessionBusy'));
 			set({ error: error.message });
@@ -1647,8 +1648,14 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 		try {
 			const message = get().messages.find((entry) => entry.id === entryId);
 			// An incomplete history preview is not an edited attachment list.
-			await bridge.editMessage(entryId, trimmed, message?.attachmentsOmitted ? undefined : attachments, ...(fileMode ? [fileMode] : []));
+			const result = await bridge.editMessage(entryId, trimmed, message?.attachmentsOmitted ? undefined : attachments, ...(fileMode ? [fileMode] : []));
+			if (result?.cancelled) {
+				if (get().bridge === bridge && get().cwd === cwd && get().sessionId === sessionId) set({ error: translate('message.editCancelled') });
+				return result;
+			}
 			if (get().bridge === bridge && editedAgent) set({ defaultAgentId: editedAgent.id });
+			// Older remote hosts acknowledged successful edits without a result.
+			return result ?? { cancelled: false };
 		} catch (error) {
 			if (get().bridge === bridge && get().cwd === cwd && get().sessionId === sessionId) set({ error: errorMessage(error) });
 			throw error;

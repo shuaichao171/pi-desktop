@@ -804,6 +804,7 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'message.editCancel': { 'zh-CN': '取消', 'en-US': 'Cancel' },
   'message.editSubmit': { 'zh-CN': '发送', 'en-US': 'Send' },
   'message.editSubmitting': { 'zh-CN': '发送中', 'en-US': 'Sending' },
+  'message.editCancelled': { 'zh-CN': '扩展已取消编辑操作，消息未发送。草稿已保留，请修改后重试。', 'en-US': 'An extension cancelled the edit. The message was not sent and your draft was kept. Review it and try again.' },
   'message.editFileMode': { 'zh-CN': '重新发送时的文件处理', 'en-US': 'Files when resending' },
   'message.editFileKeep': { 'zh-CN': '保留当前文件', 'en-US': 'Keep current files' },
   'message.editFileRewind': { 'zh-CN': '回退此消息后的文件改动', 'en-US': 'Rewind file changes after this message' },

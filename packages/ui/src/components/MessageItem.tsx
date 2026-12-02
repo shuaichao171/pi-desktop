@@ -115,8 +115,8 @@ const UserMessageItem = memo(function UserMessageItem({ message, highlighted, fi
 		if (submitting || !draft.trim() || rewindBlocked) return;
 		setSubmitting(true);
 		try {
-			await useChatStore.getState().editMessage(message.id, draft, message.attachments, fileMode);
-			setEditing(false);
+			const result = await useChatStore.getState().editMessage(message.id, draft, message.attachments, fileMode);
+			if (!result.cancelled) setEditing(false);
 		} catch {
 			// The store surfaces the failure; keep the draft for corrections.
 		} finally {
