@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { WINDOWS_PTY_PREBUILD_CONFIG, verifyWindowsPtyPrebuilds } from './windows-pty-prebuild.mjs';
 import { preparePaiLauncher } from './prepare-pai-launcher.mjs';
+import { finishDebugStaging } from './debug-artifacts.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DESKTOP = join(ROOT, 'packages', 'desktop');
@@ -154,13 +155,6 @@ for (const stale of readdirSync(OUTPUT)) {
 	}
 }
 renameSync(stagedExe, join(OUTPUT, finalExeName));
-if (existsSync(join(STAGING, 'win-unpacked'))) {
-	if (!existsSync(join(OUTPUT, 'win-unpacked'))) {
-		renameSync(join(STAGING, 'win-unpacked'), join(OUTPUT, 'win-unpacked'));
-	} else {
-		console.warn('release-debug/win-unpacked 未能替换（旧目录被占用），保留暂存副本。');
-	}
-}
 
 if (!values['no-launcher']) {
 	// English-only comments: cmd.exe may run under a legacy codepage.
@@ -173,7 +167,7 @@ if (!values['no-launcher']) {
 	writeFileSync(join(OUTPUT, 'run-debug.cmd'), lines.join('\r\n'), 'utf8');
 }
 
-if (!(await removeWithRetry(STAGING, { attempts: 2 }))) warnLocked('staging', STAGING);
+await finishDebugStaging({ staging: STAGING, output: OUTPUT, removeWithRetry });
 
 const fastStart = existsSync(join(OUTPUT, 'win-unpacked', 'Pi Desktop.exe'))
 	? `\n  快速启动    ${join(OUTPUT, 'win-unpacked', 'Pi Desktop Debug.exe')}（免解压；带真实更新源）` : '';
