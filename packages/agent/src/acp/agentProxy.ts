@@ -49,7 +49,10 @@ export function agentProxyProbeUrl(agent: Pick<UiAgentConfig, 'id' | 'systemProx
 	if (!agent.systemProxy) return undefined;
 	const name = BASE_URL_VARS[agent.id];
 	if (!name) return agent.systemProxy;
-	return httpUrl(settingsEnv(env)[name]) ?? httpUrl(agent.env?.[name]) ?? httpUrl(env[name]) ?? agent.systemProxy;
+	// Resolve settings using the same environment the child receives, including
+	// an agent-specific CLAUDE_CONFIG_DIR for a separate profile or API relay.
+	const childEnv = { ...env, ...agent.env };
+	return httpUrl(settingsEnv(childEnv)[name]) ?? httpUrl(agent.env?.[name]) ?? httpUrl(env[name]) ?? agent.systemProxy;
 }
 
 const REFRESH_TIMEOUT_MS = 3000;

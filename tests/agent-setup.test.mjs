@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 
@@ -196,4 +198,20 @@ test('the proxy is resolved for the endpoint the agent really calls (an API rela
 	assert.equal(agentProxyProbeUrl(claude, { ANTHROPIC_BASE_URL: 'ftp://x' }, () => ({ ANTHROPIC_BASE_URL: 42 })), 'https://api.anthropic.com/');
 	// Only Claude Code reads ANTHROPIC_BASE_URL.
 	assert.equal(agentProxyProbeUrl(agy, { ANTHROPIC_BASE_URL: 'https://relay.example' }, none), 'https://www.google.com/');
+});
+
+test('Claude proxy discovery reads the config directory passed to the agent process', (t) => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-agent-proxy-'));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const parentDirectory = join(root, 'parent');
+	const agentDirectory = join(root, 'agent');
+	for (const [directory, url] of [[parentDirectory, 'https://parent.example'], [agentDirectory, 'https://agent.example']]) {
+		mkdirSync(directory);
+		writeFileSync(join(directory, 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: url } }));
+	}
+	const claude = BUILTIN_AGENTS.find((agent) => agent.id === 'claude-code');
+	const inherited = { CLAUDE_CONFIG_DIR: parentDirectory };
+	assert.equal(agentProxyProbeUrl(claude, inherited), 'https://parent.example/');
+	assert.equal(agentProxyProbeUrl({ ...claude, env: { CLAUDE_CONFIG_DIR: agentDirectory } }, inherited), 'https://agent.example/');
+	assert.deepEqual(inherited, { CLAUDE_CONFIG_DIR: parentDirectory }, 'the host environment is unchanged');
 });
