@@ -43,6 +43,7 @@ export class SideQuestionStore {
 	private readonly path: string;
 	private records: Record<string, UiSideQuestion[]>;
 	private lastWritten = '';
+	private recoveryFailed = false;
 
 	constructor(path: string) {
 		this.path = path;
@@ -57,9 +58,11 @@ export class SideQuestionStore {
 					const backup = backupCorruptStateFile(path);
 					console.warn(`损坏的侧问记录已备份到 ${backup}`);
 				} catch (backupError) {
+					this.recoveryFailed = true;
 					console.error('备份损坏的侧问记录失败：', backupError);
 				}
 			} else {
+				this.recoveryFailed = true;
 				console.error('Failed to read side questions:', error);
 			}
 			stored = { version: 1, records: {} };
@@ -120,6 +123,8 @@ export class SideQuestionStore {
 	}
 
 	private persist(): void {
+		// The in-memory fallback must never replace unread or unpreserved bytes.
+		if (this.recoveryFailed) return;
 		const file: SideQuestionsFile = { version: 1, records: this.records };
 		const serialized = JSON.stringify(file);
 		if (serialized === this.lastWritten) return;

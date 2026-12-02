@@ -1,6 +1,6 @@
 import { existsSync, rmSync } from 'node:fs';
 import type { UiInterruptedRun, UiSessionRuntimeState } from '@pidesktop/shared';
-import { readStateFile, writeStateFile } from './stateFiles';
+import { backupCorruptStateFile, CorruptStateFileError, readStateFile, writeStateFile } from './stateFiles';
 
 /**
  * Conversations still running when the app goes away (quit mid-turn, killed, crashed).
@@ -29,12 +29,27 @@ export class InterruptedRunTracker {
 	private readonly running = new Map<string, Map<string, UiInterruptedRun>>();
 	private frozen = false;
 	private lastWritten = '';
+	private recoveryFailed = false;
 
 	constructor(path: string) {
 		this.path = path;
 		let stored: InterruptedRunsFile;
 		try { stored = readStateFile(path, () => ({ version: 1, runs: [] }), isFile); }
-		catch { stored = { version: 1, runs: [] }; }
+		catch (error) {
+			if (error instanceof CorruptStateFileError) {
+				try {
+					const backup = backupCorruptStateFile(path);
+					console.warn(`损坏的中断会话记录已备份到 ${backup}`);
+				} catch (backupError) {
+					this.recoveryFailed = true;
+					console.error('Failed to back up interrupted conversations:', backupError);
+				}
+			} else {
+				this.recoveryFailed = true;
+				console.error('Failed to read interrupted conversations:', error);
+			}
+			stored = { version: 1, runs: [] };
+		}
 		this.stash = dedupe(stored.runs);
 		this.lastWritten = JSON.stringify(this.stash);
 	}
@@ -76,7 +91,7 @@ export class InterruptedRunTracker {
 	}
 
 	private persist(): void {
-		if (this.frozen) return;
+		if (this.frozen || this.recoveryFailed) return;
 		const runs = this.snapshot();
 		const serialized = JSON.stringify(runs);
 		if (serialized === this.lastWritten) return;
