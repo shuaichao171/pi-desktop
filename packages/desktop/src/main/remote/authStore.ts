@@ -102,15 +102,47 @@ function constantTimeHexEqual(a: string, b: string): boolean {
 }
 
 function isPersistedAuthState(value: unknown): value is PersistedAuthState {
-  if (typeof value !== 'object' || value === null) return false;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const obj = value as Partial<PersistedAuthState>;
   return (
     obj.version === 1 &&
     typeof obj.environmentId === 'string' &&
     obj.environmentId.length > 0 &&
-    Array.isArray(obj.pairingGrants) &&
-    Array.isArray(obj.sessions)
+    Array.isArray(obj.pairingGrants) && obj.pairingGrants.every(isStoredPairingGrant) &&
+    Array.isArray(obj.sessions) && obj.sessions.every(isStoredSession)
   );
+}
+
+function isAuthRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
+}
+
+function hasValidPermissions(value: Record<string, unknown>): boolean {
+  if (value.role !== 'full' && value.role !== 'read-only') return false;
+  const allowed = scopesForRemoteRole(value.role);
+  return Array.isArray(value.scopes) && value.scopes.every((scope) => allowed.includes(scope));
+}
+
+function isStoredPairingGrant(value: unknown): value is StoredPairingGrant {
+  return isAuthRecord(value) && typeof value.id === 'string' && value.id.length > 0 &&
+    typeof value.label === 'string' &&
+    (value.labelFromDesktop === undefined || typeof value.labelFromDesktop === 'boolean') &&
+    hasValidPermissions(value) && typeof value.codeHash === 'string' && /^[a-f0-9]{64}$/.test(value.codeHash) &&
+    isTimestamp(value.createdAt) && isTimestamp(value.expiresAt) &&
+    (value.consumedAt === null || isTimestamp(value.consumedAt));
+}
+
+function isStoredSession(value: unknown): value is StoredSession {
+  return isAuthRecord(value) && typeof value.sessionId === 'string' && value.sessionId.length > 0 &&
+    typeof value.label === 'string' &&
+    ['mobile', 'tablet', 'desktop', 'unknown'].includes(value.deviceType as string) &&
+    ['ios', 'android', 'macos', 'windows', 'linux', 'unknown'].includes(value.os as string) &&
+    hasValidPermissions(value) && typeof value.tokenHash === 'string' && /^[a-f0-9]{64}$/.test(value.tokenHash) &&
+    isTimestamp(value.createdAt) && isTimestamp(value.lastSeenAt) && isTimestamp(value.expiresAt);
 }
 
 function sanitizeLabel(raw: string | undefined, fallback: string): string {
