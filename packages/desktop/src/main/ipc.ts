@@ -2568,6 +2568,15 @@ export function registerIpc(options: {
 		// though the gesture started inside a separate native WebContentsView.
 		if (phase === 'step' && pane.parentWin.isFocused()) pane.parentWin.webContents.focus();
 	});
+	// The host renderer ends a gesture a pane handed off (modifier released, Esc, blur, or nothing
+	// opened). The pane's own keyup never arrived once focus moved, so without this it would keep
+	// swallowing its next Enter as a forwarded accept.
+	handleRendererInvoke(IPC_CHANNELS.splitPaneCycleLoadedEnd, (_event, sourceSessionPath: unknown) => {
+		if (typeof sourceSessionPath !== 'string' || !sourceSessionPath) return;
+		const pane = paneSlots().find((slot) => slot.sessionPath === sourceSessionPath || slot.liveSessionPath === sourceSessionPath);
+		if (!pane || pane.parentWin.isDestroyed() || pane.webContents.isDestroyed()) return;
+		pane.webContents.send(IPC_CHANNELS.appCommand, { type: 'loaded-session-cycle-ended' } satisfies UiAppCommand);
+	});
 	handleRendererInvoke(IPC_CHANNELS.agentLoadSession, (_event, cwd: unknown, path: unknown) => {
 		if (typeof cwd !== 'string' || typeof path !== 'string') throw new Error('会话参数无效');
 		if (new Set(paiHeldSessionPaths()).has(path) || paneSlots().some((pane) => pane.sessionPath === path || pane.liveSessionPath === path)) throw new Error('会话已在窗格或小窗中打开');

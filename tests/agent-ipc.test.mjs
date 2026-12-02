@@ -1356,7 +1356,8 @@ test('native panes forward chooser steps and release/cancel only to their parent
   ipc.registerIpc();
   const { registerPaneSlot, unregisterPaneSlot } = await import('../packages/desktop/src/main/paneRegistry.ts');
   const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
-  const sender = { mainFrame: {}, isDestroyed: () => false };
+  const paneSent = [];
+  const sender = { mainFrame: {}, isDestroyed: () => false, send: (...args) => paneSent.push(args) };
   registerPaneSlot({ paneId: 77, parentWin: win, webContents: sender, cwd: root, sessionPath: 'requested.jsonl', liveSessionPath: 'live.jsonl' });
   t.after(async () => { unregisterPaneSlot(sender); await ipc.disposeServices(); await rm(root, { recursive: true, force: true }); });
   const invoke = globalThis.__ipcHandlers.get(IPC_CHANNELS.splitPaneCycleLoaded);
@@ -1378,4 +1379,19 @@ test('native panes forward chooser steps and release/cancel only to their parent
   assert.throws(() => invoke(event, 0, 'step'), /窗格参数无效/);
   assert.throws(() => invoke(event, 1, 'invalid'), /窗格参数无效/);
   assert.throws(() => invoke({ sender: win.webContents, senderFrame: win.webContents.mainFrame }, 1), /没有可操作的窗格/);
+
+  // The host reports that the handed-off gesture ended: exactly the origin pane is told to stop forwarding keys.
+  const endInvoke = globalThis.__ipcHandlers.get(IPC_CHANNELS.splitPaneCycleLoadedEnd);
+  const hostEvent = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
+  endInvoke(hostEvent, 'live.jsonl');
+  endInvoke(hostEvent, 'requested.jsonl');
+  assert.deepEqual(paneSent, [
+    [IPC_CHANNELS.appCommand, { type: 'loaded-session-cycle-ended' }],
+    [IPC_CHANNELS.appCommand, { type: 'loaded-session-cycle-ended' }],
+  ], 'both the live and the requested session path identify the pane');
+  endInvoke(hostEvent, 'other.jsonl');
+  endInvoke(hostEvent, '');
+  endInvoke(hostEvent, 42);
+  assert.equal(paneSent.length, 2, 'unknown paths and malformed arguments notify nobody');
+  assert.equal(win.sent.length, 5, 'the host itself never receives the end notice');
 });

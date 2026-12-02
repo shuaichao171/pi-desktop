@@ -30,6 +30,16 @@ export function LoadedSessionSwitcher({ paneMode = false, onNavigate }: { paneMo
     let forwarded: 1 | -1 | null = null;
     const blocked = () => useChatStore.getState().navigationPending || Boolean(document.querySelector('[role="dialog"][aria-modal="true"]:not([data-loaded-switcher]), dialog[open]'));
     const restoreFocus = () => { if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true }); };
+    // A pane that handed the gesture off keeps forwarding keys until its host says the gesture
+    // is over: once the host window took focus, the pane never sees the modifier release itself,
+    // and a stale forwarding flag would swallow its next Enter. Every way this gesture ends
+    // (accept, cancel, blur, hide, unmount, or nothing opening at all) releases the origin pane.
+    const releaseOriginPane = () => {
+      if (!originPanePath) return;
+      const panePath = originPanePath;
+      originPanePath = undefined;
+      void useChatStore.getState().bridge?.endLoadedSessionCycleFromPane?.(panePath).catch(() => {});
+    };
     const controller = createLoadedSessionSwitcher({
       entries: () => {
         const { main, panes } = getLoadedSessions();
@@ -40,19 +50,18 @@ export function LoadedSessionSwitcher({ paneMode = false, onNavigate }: { paneMo
       blocked,
       changed: state => {
         setView(state);
-        if (!state) restoreFocus();
+        if (!state) { restoreFocus(); releaseOriginPane(); }
       },
       accept: entry => {
-        originPanePath = undefined;
         navigate.current();
         void useChatStore.getState().selectSession(entry.cwd, entry.path).catch(() => { /* Store reports navigation errors. */ });
       },
     });
     control.current = controller;
     const cancel = () => {
+      const panePath = originPanePath;
       controller.cancel();
-      if (originPanePath) void useChatStore.getState().bridge?.focusHostedSession?.(originPanePath).catch(() => false);
-      originPanePath = undefined;
+      if (panePath) void useChatStore.getState().bridge?.focusHostedSession?.(panePath).catch(() => false);
     };
     const forward = (direction: 1 | -1, phase: 'step' | 'accept' | 'cancel' = 'step') => {
       void useChatStore.getState().bridge?.cycleLoadedSessionFromPane?.(direction, phase, modifier).catch(() => {});
@@ -95,9 +104,10 @@ export function LoadedSessionSwitcher({ paneMode = false, onNavigate }: { paneMo
     };
     // Losing the app cancels without focusing a native pane (which could steal
     // focus back from the application the user just switched to).
-    const onBlur = () => { if (!paneMode) { originPanePath = undefined; controller.cancel(); } };
-    const onVisibility = () => { if (document.hidden) { forwarded = null; originPanePath = undefined; controller.cancel(); } };
-    const stopCommands = !paneMode ? bridge?.onAppCommand?.(command => {
+    const onBlur = () => { if (!paneMode) controller.cancel(); };
+    const onVisibility = () => { if (document.hidden) { forwarded = null; controller.cancel(); } };
+    const stopCommands = bridge?.onAppCommand?.(command => {
+      if (paneMode) { if (command.type === 'loaded-session-cycle-ended') forwarded = null; return; }
       if (command.type !== 'cycle-loaded-session') return;
       if (command.phase === 'accept') controller.accept();
       else if (command.phase === 'cancel') cancel();
@@ -108,8 +118,10 @@ export function LoadedSessionSwitcher({ paneMode = false, onNavigate }: { paneMo
           modifier = command.modifier === undefined ? (platform === 'darwin' ? 'Meta' : 'Control') : command.modifier;
         }
         controller.step(command.direction);
+        // A blocked or empty chooser never opened: tell the pane right away instead of leaving it forwarding.
+        if (!controller.state) releaseOriginPane();
       }
-    }) : undefined;
+    });
     window.addEventListener('keydown', onLoadedCycleKeyDown, true);
     window.addEventListener('keyup', onKeyUp, true);
     window.addEventListener('blur', onBlur);

@@ -292,6 +292,7 @@ export function AppShell() {
 				return;
 			}
 			if (command.type === 'cycle-loaded-session') return; // LoadedSessionSwitcher owns this gesture.
+			if (command.type === 'loaded-session-cycle-ended') return; // Likewise: only the handing-off pane acts on it.
 			if (command.type === 'open-settings') {
 				setSearchOpen(false);
 				setSettingsInitialPage('general');
