@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { UiQueuedAttachment } from '@pidesktop/shared';
@@ -24,6 +25,7 @@ export class DurableInputQueue {
 	private state: DiskState = { version: 0, paused: false, rows: [], mutations: {} };
 	private readonly messages = new Map<string, Message>();
 	private readonly identities = new WeakMap<object, string>();
+	private readonly resumedInput = new AsyncLocalStorage<string>();
 	/** Raw SDK queue inserts captured before the ledger wrapper replaced `enqueue`. */
 	private readonly rawEnqueue: Record<'steer' | 'followUp', ((message: Message) => void) | undefined> = { steer: undefined, followUp: undefined };
 	private readonly file: string;
@@ -149,15 +151,21 @@ export class DurableInputQueue {
 		this.storage.release(`queue:${inputScopeKey(this.scope)}:${id}`);
 	}
 	describeInput(message: unknown, directId?: string): { id: string; behavior: 'steer' | 'followUp'; queued: boolean } | undefined {
-		const id = message && typeof message === 'object' ? this.identities.get(message) ?? directId : directId;
+		const id = this.inputId(message, directId);
 		const row = id ? this.state.rows.find(item => item.id === id) : undefined;
 		return row ? { id: row.id, behavior: row.behavior, queued: row.enqueued === true } : undefined;
 	}
 	consumed(message: unknown, directId?: string): void {
-		const id = message && typeof message === 'object' ? this.identities.get(message) ?? directId : directId;
+		const id = this.inputId(message, directId);
 		if (!id || !this.state.rows.some((row) => row.id === id && row.state !== 'consumed')) return;
 		this.transaction((next) => { const row = next.rows.find((item) => item.id === id)!; row.state = 'consumed'; row.version++; row.message = undefined; row.text = ''; row.attachments = []; }, () => this.messages.delete(id));
 		this.storage.release(`queue:${inputScopeKey(this.scope)}:${id}`);
+	}
+	private inputId(message: unknown, directId?: string): string | undefined {
+		const known = message && typeof message === 'object' ? this.identities.get(message) ?? directId : directId;
+		if (known) return known;
+		const resumed = this.resumedInput.getStore();
+		return this.state.rows.some(row => row.id === resumed && row.state === 'reserved') ? resumed : undefined;
 	}
 	mutate(request: UiInputQueueMutation): UiInputQueue {
 		if (!validId(request.requestId)) throw new Error('队列请求 ID 无效');
@@ -233,16 +241,24 @@ export class DurableInputQueue {
 		const start = messages[index];
 		this.requeue(behavior, messages.filter((_, position) => position !== index));
 		const images = imageParts(start);
-		await this.port._startRun(start.role === 'user'
+		const trigger: RunTrigger = start.role === 'user'
 			? { messageType: 'user', prompt: rawText(start), ...(images.length ? { images } : {}) }
-			: { messageType: 'custom', message: start });
+			: { messageType: 'custom', message: start };
+		// Pi builds a fresh user message from the trigger. Carry its ledger identity
+		// until message_start acknowledges it, without attaching it to later inputs.
+		const id = this.identities.get(start);
+		if (id) await this.resumedInput.run(id, () => this.port._startRun!(trigger));
+		else await this.port._startRun(trigger);
 	}
 	/** Puts drained messages back into their SDK queue without touching the ledger rows. */
 	private requeue(behavior: 'steer' | 'followUp', messages: Message[]): void {
 		const enqueue = this.rawEnqueue[behavior];
 		if (!enqueue || !messages.length) return;
-		for (const message of messages) enqueue(message);
-		this.mirror();
+		const ids = new Set(messages.map(message => this.identities.get(message)).filter(Boolean));
+		this.transaction(next => { for (const row of next.rows) if (ids.has(row.id) && row.state === 'reserved') { row.state = 'accepted'; row.version++; } }, () => {
+			for (const message of messages) enqueue(message);
+			this.mirror();
+		});
 	}
 	dispose(): void { for (const restore of this.restore) restore(); }
 }
