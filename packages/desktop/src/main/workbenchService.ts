@@ -262,12 +262,16 @@ export class WorkbenchService {
 		else delete parsed.wpmanager;
 		const serialized = JSON.stringify(parsed, null, 2) + (original.endsWith('\n') ? '\n' : '');
 		// Same-directory temp file + rename keeps a crash from truncating the workspace file.
-		const staging = `${file}.pi-nickname-tmp`;
+		const staging = `${file}.${randomUUID()}.pi-nickname-tmp`;
+		let ownsStaging = false;
 		try {
-			await writeFile(staging, serialized, 'utf8');
+			const handle = await open(staging, 'wx', 0o600);
+			ownsStaging = true;
+			try { await handle.writeFile(serialized, 'utf8'); }
+			finally { await handle.close(); }
 			await rename(staging, file);
 		} catch (error) {
-			await rm(staging, { force: true }).catch(() => {});
+			if (ownsStaging) await rm(staging, { force: true }).catch(() => {});
 			throw new Error(`保存备注名失败：${error instanceof Error ? error.message : String(error)}`);
 		}
 	}

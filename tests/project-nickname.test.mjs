@@ -146,3 +146,22 @@ test('without a store and without a .code-workspace file the save still refuses'
     removeSafeTemp(tempRoot);
   }
 });
+
+test('saving a project nickname preserves an existing file at the old staging path', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'pi-desktop-nickname-staging-'));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => tempRoot, () => {});
+  const file = join(tempRoot, 'project.code-workspace');
+  const staging = `${file}.pi-nickname-tmp`;
+  try {
+    writeFileSync(file, JSON.stringify({ folders: [{ path: '.' }] }));
+    writeFileSync(staging, 'Existing user data');
+    await service.writeProjectNickname(tempRoot, 'remark');
+    assert.equal(readFileSync(staging, 'utf8'), 'Existing user data');
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).wpmanager.wpnickname, 'remark');
+    assert.deepEqual(readdirSync(tempRoot).sort(), ['project.code-workspace', 'project.code-workspace.pi-nickname-tmp']);
+  } finally {
+    await service.dispose();
+    removeSafeTemp(tempRoot);
+  }
+});
