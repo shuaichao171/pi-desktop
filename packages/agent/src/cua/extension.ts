@@ -265,8 +265,8 @@ export function cuaExtension(options: CuaExtensionOptions = {}): ExtensionFactor
 			if (hwnd !== undefined) return hwnd;
 			if (!title) throw new CuaError('INVALID_ARGUMENTS', '需要提供 hwnd 或 title');
 			const { windows } = active.listWindows();
-			const exact = windows.find((w) => w.title === title);
-			const candidates = exact ? [exact] : windows.filter((w) => w.title.toLowerCase().includes(title.toLowerCase()));
+			const exact = windows.filter((w) => w.title === title);
+			const candidates = exact.length ? exact : windows.filter((w) => w.title.toLowerCase().includes(title.toLowerCase()));
 			if (!candidates.length) throw new CuaError('TARGET_GONE', `没有标题匹配“${title}”的窗口（可能已关闭或改名）；请用 cua_list_windows 重新查看`);
 			if (candidates.length > 1) throw new CuaError('AMBIGUOUS_TARGET', `标题匹配到 ${candidates.length} 个窗口（需要唯一匹配；请用 cua_list_windows 取 hwnd）`);
 			return candidates[0].hwnd;
@@ -982,8 +982,8 @@ export function cuaExtension(options: CuaExtensionOptions = {}): ExtensionFactor
 					const title = params.title;
 					if (!title) throw new CuaError('INVALID_ARGUMENTS', '需要提供 hwnd 或 title');
 					const { windows } = backend.listWindows();
-					const exact = windows.find((w) => w.title === title);
-					const candidates = exact ? [exact] : windows.filter((w) => w.title.toLowerCase().includes(title.toLowerCase()));
+					const exact = windows.filter((w) => w.title === title);
+					const candidates = exact.length ? exact : windows.filter((w) => w.title.toLowerCase().includes(title.toLowerCase()));
 					if (!candidates.length) {
 						throw new CuaError('TARGET_GONE', `没有标题匹配“${title}”的窗口（可能已关闭或改名）；请用 cua_list_windows 重新查看`);
 					}

@@ -541,6 +541,35 @@ test('list_windows shows process names; activate_window fails with typed codes',
 	await assert.rejects(f.pi.tools.get('cua_activate_window').execute('id', { title: 'Notes' }), /CUA TARGET_GONE/);
 });
 
+test('window title matching rejects duplicate exact titles before observing or activating', async () => {
+	const { backend, fake } = fullFakeBackend();
+	const f = extensionFixture(backend);
+	fake.windows = [{ hwnd: 77, title: 'Demo' }, { hwnd: 88, title: 'Demo' }];
+	for (const name of ['cua_activate_window', 'cua_get_state']) {
+		await assert.rejects(f.pi.tools.get(name).execute('id', { title: 'Demo' }), /CUA AMBIGUOUS_TARGET/);
+	}
+	assert.deepEqual(fake.activations, []);
+	assert.equal(f.state.observation, null);
+	// A unique exact match still wins over other substring matches.
+	fake.windows[1].title = 'Demo - another window';
+	assert.equal((await f.pi.tools.get('cua_activate_window').execute('id', { title: 'Demo' })).details.hwnd, 77);
+	assert.equal((await f.pi.tools.get('cua_get_state').execute('id', { title: 'Demo' })).details.hwnd, 77);
+});
+
+test('scoped window title matching rejects duplicate exact titles before asking for access', async () => {
+	const { backend, fake } = fullFakeBackend();
+	const pi = fakePi();
+	let prompts = 0;
+	cuaExtension({ backend, scopes: { isAllowed: () => false, allow() {}, clear() {} } })(pi.api);
+	const ctx = { hasUI: true, ui: { select: async () => { prompts++; return '仅本次允许'; } } };
+	fake.windows = [{ hwnd: 77, title: 'Demo' }, { hwnd: 88, title: 'Demo' }];
+	for (const name of ['cua_activate_window', 'cua_get_state']) {
+		await assert.rejects(pi.tools.get(name).execute('id', { title: 'Demo' }, undefined, undefined, ctx), /CUA AMBIGUOUS_TARGET/);
+	}
+	assert.equal(prompts, 0);
+	assert.deepEqual(fake.activations, []);
+});
+
 test('validation failures carry INVALID_ARGUMENTS and aborts carry ABORTED', async () => {
 	const { backend } = fullFakeBackend();
 	const f = extensionFixture(backend);
