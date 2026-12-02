@@ -95,11 +95,11 @@ export function probePiEngine(inputPath: string, builtinVersion?: string | null)
 	}
 	const candidate = resolve(trimmed);
 	const candidateManifest = readPackageManifest(candidate);
-	if (candidateManifest && candidateManifest.name !== PI_ENGINE_PACKAGE_NAME && candidateManifest.name !== undefined) {
-		problems.push(`目录中的包名是 ${String(candidateManifest.name)}，需要 ${PI_ENGINE_PACKAGE_NAME}`);
-	}
 	const packageDir = resolveEnginePackageDir(trimmed);
 	if (!packageDir) {
+		if (candidateManifest && candidateManifest.name !== PI_ENGINE_PACKAGE_NAME && candidateManifest.name !== undefined) {
+			problems.push(`目录中的包名是 ${String(candidateManifest.name)}，需要 ${PI_ENGINE_PACKAGE_NAME}`);
+		}
 		problems.push(`未找到 ${PI_ENGINE_PACKAGE_NAME}；请选择 npm 安装目录（包含 node_modules\\@earendil-works\\pi-coding-agent）或包目录本身`);
 		return { ok: false, packageDir: null, version: null, problems, warnings };
 	}

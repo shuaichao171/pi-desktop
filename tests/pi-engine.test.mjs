@@ -40,6 +40,14 @@ test('probePiEngine validates structure, versions and dependency hints', async (
     assert.equal(probe.packageDir, pkgDir);
   });
 
+  await t.test('accepts an npm project with its own manifest and an installed SDK', () => {
+    const root = createFakeEngine(join(temp, 'named-install'));
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'my-pi-engine', private: true }));
+    const probe = probePiEngine(root);
+    assert.equal(probe.ok, true, probe.problems.join(';'));
+    assert.equal(probe.packageDir, resolveEnginePackageDir(root));
+  });
+
   await t.test('reports missing entry and dependency hints as problems/warnings', () => {
     const noEntry = createFakeEngine(join(temp, 'no-entry'), { withEntry: false });
     assert.equal(probePiEngine(noEntry).ok, false);
