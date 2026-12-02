@@ -248,6 +248,9 @@ export class McpManager {
 				connection = await this.createConnection(owner, request.scope, config, (pending) => { owner.connections.set(serverKey, pending); });
 				if (this.owners.get(owner.sessionId) !== owner || owner.generations.get(serverKey) !== generation || owner.states.get(serverKey)?.status !== 'connecting') throw new McpLocalError('MCP 连接已取消');
 				const currentConfig = (await this.configs(owner, request.scope)).find((server) => server.id === request.id);
+				// Disconnect, configuration changes, or session disposal can run while
+				// the final disk read is pending. Recheck ownership before activating tools.
+				if (this.owners.get(owner.sessionId) !== owner || owner.generations.get(serverKey) !== generation || owner.states.get(serverKey)?.status !== 'connecting') throw new McpLocalError('MCP 连接已取消');
 				if (!currentConfig?.enabled || JSON.stringify(currentConfig) !== JSON.stringify(config)) throw new McpLocalError('MCP 配置已改变，请重新连接');
 				const known = new Set(owner.pi.getAllTools().map((tool) => tool.name));
 				for (const tool of connection.tools) if (known.has(tool.registeredName) && !owner.registered.has(tool.registeredName)) throw new McpLocalError(`工具名称冲突：${tool.registeredName}`);
