@@ -1,0 +1,90 @@
+import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import { test } from 'node:test';
+
+// Keep provider data and every transport in memory; never read real credentials.
+const fixtureKey = '__reviewDesktopCloudSync';
+const stub = (source) => ({ url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true });
+registerHooks({ resolve(specifier, context, nextResolve) {
+  if (context.parentURL?.endsWith('/cloudSync/cloudSyncService.ts')) {
+    if (specifier === '@earendil-works/pi-coding-agent') return stub('export const getAgentDir=()=>"/fixture";');
+    if (specifier === 'node:fs/promises') return stub('export const readFile=async()=>JSON.stringify({providers:{fixture:{models:[]}}});');
+    if (specifier === './cloudSyncStore.ts') return stub(`
+      export const DEFAULT_REMOTE_PATH='pi-desktop/providers-backup.json';
+      export const createCloudSyncStore=()=>globalThis.${fixtureKey}.store;
+    `);
+    if (specifier === './webdav.ts') return stub(`
+      export const webdavUpload=async()=>{globalThis.${fixtureKey}.uploads++;return {lastModified:null};};
+      export const webdavDownload=async()=>{await globalThis.${fixtureKey}.downloadGate;return null;};
+      export const testWebdavConnection=async()=>({ok:true,lastModified:null,size:null});
+    `);
+    if (specifier === './s3.ts') return stub('export const s3Download=async()=>null;export const s3Upload=async()=>({});export const testS3Connection=async()=>({});');
+  }
+  return nextResolve(specifier, context);
+} });
+const { createCloudSyncService } = await import('../packages/desktop/src/main/cloudSync/cloudSyncService.ts');
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+function deferred() { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; }
+function fixture(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = { uploads: 0, downloadGate: undefined, readGate: undefined,
+    config: { kind: 'webdav', autoSync: true, remotePath: 'pi-desktop/backup.json',
+      webdav: { url: 'https://example.com/dav', username: 'fixture', password: 'fixture-only' },
+      lastUploadAt: null, lastAutoSyncAt: null, lastError: null },
+  };
+  f.store = { async tryRead() { const config = structuredClone(f.config); await f.readGate; return config; },
+    async write(value) { f.config = structuredClone(value); }, encrypt: (value) => value, decrypt: (value) => value };
+  globalThis[fixtureKey] = f;
+  f.service = createCloudSyncService({ userDataPath: '/fixture', appVersion: 'test', agent: {}, onChanged() {} });
+  t.after(async () => { await f.service.dispose(); delete globalThis[fixtureKey]; });
+  return f;
+}
+
+test('disabling automatic sync cancels a pending upload but keeps manual uploads usable', async (t) => {
+  const f = fixture(t);
+  f.service.onProviderDatabaseChanged(); await settle();
+  assert.equal((await f.service.getState()).status.pending, true);
+  await f.service.saveConfig({ ...f.config, autoSync: false });
+  t.mock.timers.tick(2000); await settle();
+  assert.equal(f.uploads, 0);
+  assert.equal((await f.service.getState()).status.pending, false);
+  await f.service.upload();
+  assert.equal(f.uploads, 1);
+});
+
+test('saving settings cancels an automatic upload already waiting behind a cloud operation', async (t) => {
+  const f = fixture(t), gate = deferred();
+  f.downloadGate = gate.promise;
+  const inspection = f.service.inspect();
+  f.service.onProviderDatabaseChanged(); await settle();
+  t.mock.timers.tick(2000); await settle();
+  const saved = f.service.saveConfig({ ...f.config, autoSync: false });
+  gate.resolve(); await inspection; await saved; await settle();
+  assert.equal(f.uploads, 0);
+});
+
+test('disposal prevents an in-flight configuration read from recreating an upload timer', async (t) => {
+  const f = fixture(t), gate = deferred();
+  f.readGate = gate.promise;
+  f.service.onProviderDatabaseChanged();
+  await f.service.dispose();
+  gate.resolve(); await settle();
+  f.readGate = undefined;
+  t.mock.timers.tick(2000); await settle();
+  f.service.onProviderDatabaseChanged(); await settle();
+  t.mock.timers.tick(2000); await settle();
+  assert.equal(f.uploads, 0);
+  assert.equal((await f.service.getState()).status.pending, false);
+});
+
+test('enabled automatic sync still debounces multiple database changes into one upload', async (t) => {
+  const f = fixture(t);
+  f.service.onProviderDatabaseChanged(); await settle();
+  t.mock.timers.tick(1500);
+  f.service.onProviderDatabaseChanged(); await settle();
+  t.mock.timers.tick(1500); await settle();
+  assert.equal(f.uploads, 0);
+  t.mock.timers.tick(500); await settle();
+  assert.equal(f.uploads, 1);
+  assert.equal((await f.service.getState()).status.pending, false);
+});

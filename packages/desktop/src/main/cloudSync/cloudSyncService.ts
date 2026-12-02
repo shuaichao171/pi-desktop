@@ -117,6 +117,12 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 	let queue: Promise<unknown> = Promise.resolve();
 	let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
 	let uploadInFlight = false;
+	let disposed = false;
+	let autoSyncGeneration = 0;
+	const cancelPendingAutoSync = (): void => {
+		autoSyncGeneration += 1;
+		if (autoSyncTimer !== null) { clearTimeout(autoSyncTimer); autoSyncTimer = null; }
+	};
 
 	const readConfig = (): Promise<StoredCloudSyncConfig | null> => store.tryRead();
 
@@ -314,7 +320,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		return { format: BACKUP_FORMAT, version: BACKUP_VERSION, appVersion: appVersion ?? '', uploadedAt: uploadedAt ?? new Date().toISOString(), files: { 'models.json': modelsJson, 'auth.json': authJson, 'model-prefs.json': modelPrefsJson } };
 	};
 
-	const upload = (reason: 'manual' | 'auto' = 'manual'): Promise<UiCloudSyncUploadResult> => runQueued(async () => {
+	const performUpload = async (reason: 'manual' | 'auto'): Promise<UiCloudSyncUploadResult> => {
 		uploadInFlight = true;
 		try {
 			const config = await readConfig();
@@ -344,7 +350,8 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 			uploadInFlight = false;
 			deps.onChanged(await snapshotState());
 		}
-	});
+	};
+	const upload = (reason: 'manual' | 'auto' = 'manual'): Promise<UiCloudSyncUploadResult> => runQueued(() => performUpload(reason));
 
 	const inspect = (): Promise<UiCloudSyncBackupInfo> => runQueued(async () => {
 		const config = await readConfig();
@@ -375,11 +382,16 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 	return {
 		getState: snapshotState,
 		async saveConfig(draft: UiCloudSyncConfig): Promise<UiCloudSyncState> {
-			const stored = await readConfig();
-			await store.write(mergeConfig(stored, draft));
-			const state = await snapshotState();
-			deps.onChanged(state);
-			return state;
+			// A pending change belongs to the old destination/settings. Invalidate
+			// both its timer and any configuration read still in flight.
+			cancelPendingAutoSync();
+			return runQueued(async () => {
+				const stored = await readConfig();
+				await store.write(mergeConfig(stored, draft));
+				const state = await snapshotState();
+				deps.onChanged(state);
+				return state;
+			});
 		},
 		async testConnection(draft: UiCloudSyncConfig): Promise<UiCloudSyncTestResult> {
 			const stored = await readConfig();
@@ -396,19 +408,27 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		inspect,
 		restore,
 		onProviderDatabaseChanged(): void {
+			if (disposed) return;
+			cancelPendingAutoSync();
+			const generation = autoSyncGeneration;
 			void (async () => {
 				const config = await readConfig();
-				if (!config?.autoSync || !isConfigured(config)) return;
-				if (autoSyncTimer !== null) clearTimeout(autoSyncTimer);
+				if (disposed || generation !== autoSyncGeneration || !config?.autoSync || !isConfigured(config)) return;
 				autoSyncTimer = setTimeout(() => {
 					autoSyncTimer = null;
-					upload('auto').catch((error) => { console.error('自动同步上传失败：', error); });
+					void runQueued(async () => {
+						const current = await readConfig();
+						// Recheck after waiting for other cloud operations and disk I/O.
+						if (disposed || generation !== autoSyncGeneration || !current?.autoSync || !isConfigured(current)) return;
+						await performUpload('auto');
+					}).catch((error) => { console.error('自动同步上传失败：', error); });
 				}, AUTO_SYNC_DEBOUNCE_MS);
 				deps.onChanged(await snapshotState());
-			})();
+			})().catch((error) => { console.error('准备自动同步失败：', error); });
 		},
 		async dispose(): Promise<void> {
-			if (autoSyncTimer !== null) { clearTimeout(autoSyncTimer); autoSyncTimer = null; }
+			disposed = true;
+			cancelPendingAutoSync();
 			await queue.catch(() => { });
 		},
 	};
