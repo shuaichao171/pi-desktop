@@ -123,10 +123,24 @@ export function getActiveWorkbenchTab(state: WorkbenchTabsState): WorkbenchTabIt
 	return state.tabs.find((item) => item.id === state.activeId) ?? state.tabs[0]!;
 }
 
+function hasUnsavedPage(tab: WorkbenchTabItem): boolean {
+	return tab.kind === 'page' && Boolean(tab.dirty || (!tab.path && tab.content));
+}
+
+/** Cache limits may evict reopenable tabs, but must never discard a user's draft. */
+function trimReopenableTabs(tabs: WorkbenchTabItem[], activeId: string): WorkbenchTabItem[] {
+	while (tabs.length > MAX_TABS_PER_WORKSPACE) {
+		const index = tabs.findIndex((item) => item.id !== activeId && !hasUnsavedPage(item));
+		if (index < 0) break;
+		tabs.splice(index, 1);
+	}
+	return tabs;
+}
+
 /**
  * Replaces the active launcher tab in-place when launching a tool/file/URL from
  * it, so empty "New tab" pills do not pile up. Otherwise appends a new tab
- * (bounded to MAX_TABS_PER_WORKSPACE).
+ * (bounded to MAX_TABS_PER_WORKSPACE when older tabs can be safely reopened).
  */
 function insertTab(state: WorkbenchTabsState, tab: WorkbenchTabItem): WorkbenchTabsState {
 	const active = getActiveWorkbenchTab(state);
@@ -134,8 +148,7 @@ function insertTab(state: WorkbenchTabsState, tab: WorkbenchTabItem): WorkbenchT
 		const nextTabs = state.tabs.map((item) => (item.id === active.id ? tab : item));
 		return { tabs: nextTabs, activeId: tab.id };
 	}
-	const nextTabs = [...state.tabs, tab];
-	while (nextTabs.length > MAX_TABS_PER_WORKSPACE) nextTabs.shift();
+	const nextTabs = trimReopenableTabs([...state.tabs, tab], tab.id);
 	return { tabs: nextTabs, activeId: tab.id };
 }
 
@@ -197,8 +210,7 @@ export function openNewLauncherWorkbenchTab(state: WorkbenchTabsState, launcherT
 	const existing = state.tabs.find((item) => item.kind === 'launcher');
 	if (existing) return { ...state, activeId: existing.id };
 	const tab = createLauncherTab(launcherTitle);
-	const nextTabs = [...state.tabs, tab];
-	while (nextTabs.length > MAX_TABS_PER_WORKSPACE) nextTabs.shift();
+	const nextTabs = trimReopenableTabs([...state.tabs, tab], tab.id);
 	return { tabs: nextTabs, activeId: tab.id };
 }
 
@@ -328,12 +340,12 @@ function prepareTabForStorage(tab: WorkbenchTabItem, maxDraftChars: number): { t
 export function sanitizeWorkbenchTabsState(raw: unknown, launcherTitle: string): WorkbenchTabsState {
 	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return createInitialWorkbenchTabs(launcherTitle);
 	const record = raw as Record<string, unknown>;
-	const list = Array.isArray(record.tabs) ? record.tabs.map(sanitizeTab).filter((item): item is WorkbenchTabItem => item !== null).slice(0, MAX_TABS_PER_WORKSPACE) : [];
+	const list = Array.isArray(record.tabs) ? record.tabs.map(sanitizeTab).filter((item): item is WorkbenchTabItem => item !== null) : [];
 	if (list.length === 0) return createInitialWorkbenchTabs(launcherTitle);
 	const activeId = typeof record.activeId === 'string' && list.some((item) => item.id === record.activeId)
 		? record.activeId
 		: list[0]!.id;
-	return { tabs: list, activeId };
+	return { tabs: trimReopenableTabs(list, activeId), activeId };
 }
 
 export class WorkbenchTabsStore {
@@ -365,7 +377,9 @@ export class WorkbenchTabsStore {
 		this.entries.delete(key);
 		this.entries.set(key, state);
 		while (this.entries.size > MAX_STORED_WORKSPACES) {
-			this.entries.delete(this.entries.keys().next().value!);
+			const evictable = [...this.entries].find(([entryKey, entry]) => entryKey !== key && !entry.tabs.some(hasUnsavedPage));
+			if (!evictable) break;
+			this.entries.delete(evictable[0]);
 		}
 	}
 

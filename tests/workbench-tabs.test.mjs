@@ -141,6 +141,49 @@ test('multiple new pages receive distinct default names to avoid colliding on �
 	assert.equal(getActiveWorkbenchTab(state).title, '未命名页面-3.md');
 });
 
+test('opening tabs at capacity evicts clean tabs without losing unsaved pages', () => {
+	let state = openPageWorkbenchTab(createInitialWorkbenchTabs('New'), 'draft.md');
+	const draftId = state.activeId;
+	state = updateWorkbenchTab(state, draftId, { content: 'Keep this draft', dirty: true });
+	for (let index = 0; index < 20; index++) state = openFileWorkbenchTab(state, `file-${index}.txt`);
+	assert.equal(state.tabs.length, 16);
+	assert.equal(state.tabs.find(tab => tab.id === draftId)?.content, 'Keep this draft');
+	state = openNewLauncherWorkbenchTab(state, 'New');
+	assert.equal(state.tabs.length, 16);
+	assert.equal(getActiveWorkbenchTab(state).kind, 'launcher');
+	assert.equal(state.tabs.find(tab => tab.id === draftId)?.content, 'Keep this draft');
+});
+
+test('drafts exceeding the tab cache limit survive opening more tabs and restarting', () => {
+	let state = createInitialWorkbenchTabs('New');
+	for (let index = 0; index < 20; index++) {
+		state = openPageWorkbenchTab(state, `draft-${index}.md`);
+		state = updateWorkbenchTab(state, state.activeId, { content: `Draft ${index}`, dirty: true });
+	}
+	state = openFileWorkbenchTab(state, 'README.md');
+	const store = new WorkbenchTabsStore();
+	store.write('/work/drafts', state);
+	const restored = new WorkbenchTabsStore(store.serialize()).read('/work/drafts', 'New');
+	assert.deepEqual(restored.tabs.filter(tab => tab.kind === 'page').map(tab => tab.content),
+		Array.from({ length: 20 }, (_, index) => `Draft ${index}`));
+	assert.equal(getActiveWorkbenchTab(restored).path, 'README.md');
+});
+
+test('workspace cache eviction and restoration retain every workspace with unsaved drafts', () => {
+	const store = new WorkbenchTabsStore();
+	for (let index = 0; index < 35; index++) {
+		let state = openPageWorkbenchTab(createInitialWorkbenchTabs('New'), 'draft.md');
+		state = updateWorkbenchTab(state, state.activeId, { content: `Workspace ${index}`, dirty: true });
+		store.write(`/work/project-${index}`, state);
+	}
+	store.write('/work/clean', openFileWorkbenchTab(createInitialWorkbenchTabs('New'), 'README.md'));
+	const restored = new WorkbenchTabsStore(store.serialize());
+	for (let index = 0; index < 35; index++) {
+		assert.equal(getActiveWorkbenchTab(restored.read(`/work/project-${index}`, 'New')).content, `Workspace ${index}`);
+	}
+	assert.equal(getActiveWorkbenchTab(restored.read('/work/clean', 'New')).path, 'README.md');
+});
+
 test('long unsaved drafts survive restart intact, saved clean pages reload from disk, and over-limit drafts flag truncation explicitly', () => {
 	const longText = 'A'.repeat(80_000);
 	const store = new WorkbenchTabsStore();
