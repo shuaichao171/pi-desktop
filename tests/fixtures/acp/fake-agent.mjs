@@ -31,6 +31,8 @@ const acceptEdits = process.env.FAKE_ACP_ACCEPT_EDITS === '1' ? [{ value: 'accep
 // FAKE_ACP_SETTINGS=modes: only the older `modes` list;
 // FAKE_ACP_SETTINGS=antigravity-orchestrator: mimics agy acp with Orchestrator models + variants.
 const settings = process.env.FAKE_ACP_SETTINGS ?? '';
+// Optional speed option, including adapters whose id contains "mode".
+const speedOptionId = process.env.FAKE_ACP_SPEED_OPTION;
 const bootExecutor = process.env.FAKE_ACP_ORCHESTRATOR_FILE
 	? JSON.parse(readFileSync(process.env.FAKE_ACP_ORCHESTRATOR_FILE, 'utf8')).orchestrator.executor : null;
 // FAKE_ACP_START_MODE: the mode a new session starts in (default `ask`).
@@ -38,6 +40,7 @@ const option = {
 	model: settings === 'antigravity-orchestrator' ? 'gemini-4-neon' : 'fake-large',
 	effort: settings === 'antigravity-orchestrator' ? 'high' : 'medium',
 	mode: process.env.FAKE_ACP_START_MODE || 'ask',
+	...(speedOptionId ? { [speedOptionId]: 'off' } : {}),
 };
 const agyVariantModels = [
 	{ modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
@@ -82,6 +85,7 @@ const configOptions = () => settings === 'antigravity-orchestrator' ? [
 	{ id: 'effort', name: 'Reasoning effort', category: 'thought_level', type: 'select', currentValue: option.effort, options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High', description: 'Deeper reasoning' }] },
 	{ id: 'mode', name: 'Mode', category: 'mode', type: 'select', currentValue: option.mode, options: [{ value: 'ask', name: 'Ask' }, ...acceptEdits, { value: 'auto', name: 'Auto' }] },
 	{ id: 'toggle', name: 'Unsupported toggle', type: 'boolean', currentValue: true },
+	...(speedOptionId ? [{ id: speedOptionId, name: 'Fast mode', category: 'speed', type: 'select', currentValue: option[speedOptionId], options: [{ value: 'off', name: 'Off' }, { value: 'on', name: 'On' }] }] : []),
 ];
 const sessionSettings = () => ({
 	models: settings === 'antigravity-orchestrator'

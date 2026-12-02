@@ -10,6 +10,7 @@ import type { ModelManagementTarget } from '../modelManagement';
 import { HoverTooltip } from './HoverTooltip';
 import { providerInitial, providerMarkStyle } from '../providerMark';
 import { Icon } from './Icons';
+import { CodexModelPanel, codexEffortLabel, codexFastEnabled, FastIcon } from './CodexModelPanel';
 import { imageCapability } from '../modelCapabilities';
 import './modelCapabilities.css';
 
@@ -117,8 +118,10 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 			? { ...item, name: t(`composer.agentApproval.${item.value}`), description: t(`composer.agentApproval.${item.value}Description`) } : item),
 	}) : [];
 	const effortOption = agentOptions.find((option) => option.category === 'thought_level') ?? null;
-	const otherOptions = agentOptions.filter((option) => option !== effortOption);
-	const effortLabel = effortOption ? effortOption.values.find((item) => item.value === effortOption.currentValue)?.name ?? effortOption.currentValue : '';
+	const codexPanel = external && agent.id === 'codex';
+	const speedOption = codexPanel ? agentOptions.find((option) => option.category === 'speed' && option.values.length > 0) ?? null : null;
+	const otherOptions = agentOptions.filter((option) => option !== effortOption && option !== speedOption);
+	const effortLabel = codexPanel ? codexEffortLabel(effortOption, t) : effortOption ? effortOption.values.find((item) => item.value === effortOption.currentValue)?.name ?? effortOption.currentValue : '';
 	// Antigravity Orchestrator: planner / executor model + strength, saved to its own settings.json.
 	const orchestrator = external ? agent.orchestrator ?? null : null;
 	const orchestratorLabel = orchestrator ? `${compactOrchestratorLabel(orchestrator.planner.currentValue)} / ${compactOrchestratorLabel(orchestrator.executor.currentValue)}` : '';
@@ -269,6 +272,7 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 		if (!open || !positioned) return;
 		if (open === 'model') { searchRef.current?.focus(); return; }
 		const popover = popoverRef.current;
+		if (open === 'agentModel' && codexPanel) { popover?.querySelector<HTMLButtonElement>('[data-codex-model]')?.focus(); return; }
 		const selected = popover?.querySelector<HTMLButtonElement>('[aria-checked="true"]:not(:disabled)');
 		const first = popover?.querySelector<HTMLButtonElement>('[role="menuitemradio"]:not(:disabled)');
 		(selected ?? first ?? popover?.querySelector<HTMLButtonElement>('.pd-composer-picker-head button'))?.focus();
@@ -327,26 +331,29 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 	}, [open]);
 
 	/** `keepOpen` leaves the picker up after the change; `refocus` names the control that keeps keyboard focus. */
-	async function choose(action: () => Promise<void>, keepOpen?: { refocus: string }) {
-		if (!canChange) return;
+	async function choose(action: () => Promise<void>, keepOpen?: { refocus: string }): Promise<boolean> {
+		if (!canChange) return false;
 		const request = generation.current;
 		const pickerRequest = pickerRevision.current;
 		setPending(true);
 		setError(null);
 		try {
 			await action();
-			if (generation.current !== request || pickerRevision.current !== pickerRequest) return;
-			if (!keepOpen) { close('input'); return; }
+			if (generation.current !== request || pickerRevision.current !== pickerRequest) return false;
+			if (!keepOpen) { close('input'); return true; }
 			// The chosen button was disabled while the change ran; give it focus back.
 			requestAnimationFrame(() => popoverRef.current?.querySelector<HTMLButtonElement>(keepOpen.refocus)?.focus());
+			return true;
 		} catch (reason) {
 			if (generation.current === request && pickerRevision.current === pickerRequest) setError(reason instanceof Error ? reason.message : String(reason));
+			return false;
 		} finally { if (generation.current === request) setPending(false); }
 	}
 
 	function onPickerKeyDown(event: KeyboardEvent<HTMLDivElement>) {
 		if (event.nativeEvent.isComposing || event.keyCode === 229) return;
 		if (event.key === 'Escape') { event.stopPropagation(); event.preventDefault(); close('trigger'); return; }
+		if (event.target instanceof HTMLInputElement && event.target.type === 'range') return;
 		if (open === 'model') {
 			const target = event.target instanceof HTMLElement ? event.target : null;
 			const providerButton = target?.closest<HTMLButtonElement>('[data-provider]');
@@ -423,7 +430,7 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 		</HoverTooltip>}
 		<HoverTooltip title={t('composer.selectModel')} description={external ? effortOption ? `${agent.displayName} · ${effortOption.name}: ${effortLabel}` : agent.displayName : model ? `${provider}/${model}` : t('composer.modelDescription')} disabled={open !== null}>
 			<button ref={modelRef} type="button" className="pd-composer-control pd-composer-model-trigger" onClick={() => toggle('model')} aria-label={`${t('composer.selectModel')}: ${modelLabel}${effortOption ? ` · ${effortOption.name}: ${effortLabel}` : ''}`} aria-haspopup="dialog" aria-expanded={open === 'model' || open === 'agentModel'} aria-controls={open === 'model' || open === 'agentModel' ? `pd-composer-${open}-picker` : undefined}>
-				<Icon name="spark" className="pd-model-trigger-icon" width="16" height="16" /><span>{modelLabel}</span>{effortOption && effortLabel && <small className="pd-composer-model-effort" aria-hidden="true">{effortLabel}</small>}<Icon name="chevronDown" width="12" height="12" />
+				<Icon name="spark" className="pd-model-trigger-icon" width="16" height="16" />{codexFastEnabled(speedOption) && <span className="pd-codex-fast-indicator" aria-label="Fast"><FastIcon /></span>}<span>{modelLabel}</span>{effortOption && effortLabel && <small className="pd-composer-model-effort" aria-hidden="true">{effortLabel}</small>}<Icon name="chevronDown" width="12" height="12" />
 			</button>
 		</HoverTooltip>
 		{capabilities.thinkingLevels && <HoverTooltip title={t('composer.pickerThinking')} description={!thinking ? t('composer.thinkingUnknown') : canThink ? undefined : t('composer.thinkingUnavailable')} disabled={open !== null}>
@@ -441,8 +448,8 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 				<Icon name="settings" width="15" height="15" />
 			</button>
 		</HoverTooltip>}
-			<ExitPresence show={open !== null} surface="pd-composer-config-popover">{open && createPortal(<div ref={popoverRef} id={`pd-composer-${open}-picker`} className={`pd-composer-config-popover is-${open}${open === 'agentModel' && effortOption ? ' has-effort' : ''}`} style={position ?? { visibility: 'hidden' }} role={open === 'thinking' || open === 'agent' || open === 'agentModel' || open === 'agentOrchestrator' || open === 'agentOptions' ? 'menu' : 'dialog'} aria-label={t(open === 'model' ? 'composer.pickerLabel' : pickerTitle)} onKeyDown={onPickerKeyDown}>
-			<div className="pd-composer-picker-head"><strong>{t(pickerTitle)}</strong>{open === 'model' && <span className="pd-composer-catalog-status" role="status">{showCatalogProgress && <><Icon name="loader" width="12" height="12" /><span>{t(catalog.models.length ? 'composer.pickerRefreshing' : 'composer.pickerLoading')}</span></>}</span>}<button type="button" onClick={() => close('trigger')} aria-label={t(pickerCloseLabel)}><Icon name="close" width="14" height="14" /></button></div>
+			<ExitPresence show={open !== null} surface="pd-composer-config-popover">{open && createPortal(<div ref={popoverRef} id={`pd-composer-${open}-picker`} className={`pd-composer-config-popover is-${open}${open === 'agentModel' && codexPanel ? ' is-codex-model' : open === 'agentModel' && effortOption ? ' has-effort' : ''}`} style={position ?? { visibility: 'hidden' }} role={open === 'thinking' || open === 'agent' || (open === 'agentModel' && !codexPanel) || open === 'agentOrchestrator' || open === 'agentOptions' ? 'menu' : 'dialog'} aria-label={t(open === 'model' ? 'composer.pickerLabel' : pickerTitle)} onKeyDown={onPickerKeyDown}>
+			{!(open === 'agentModel' && codexPanel) && <div className="pd-composer-picker-head"><strong>{t(pickerTitle)}</strong>{open === 'model' && <span className="pd-composer-catalog-status" role="status">{showCatalogProgress && <><Icon name="loader" width="12" height="12" /><span>{t(catalog.models.length ? 'composer.pickerRefreshing' : 'composer.pickerLoading')}</span></>}</span>}<button type="button" onClick={() => close('trigger')} aria-label={t(pickerCloseLabel)}><Icon name="close" width="14" height="14" /></button></div>}
 			{open === 'model' ? <>
 				<div className="pd-composer-picker-tools">
 					<label className="pd-composer-picker-searchbox"><Icon name="search" width="14" height="14" /><input ref={searchRef} className="pd-composer-picker-search" type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t('composer.pickerSearchPlaceholder')} aria-label={t('composer.pickerSearchLabel')} /></label>
@@ -477,7 +484,7 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 						<span className="pd-composer-agent-option">{agentMark(item.displayName, item.accentColor, item.id === PI_AGENT_ID)}<span>{item.displayName}</span>{'community' in item && item.community && <small>{t('composer.agentCommunity')}</small>}{status && <small>{status}</small>}{!current && agentLocked && item.readiness === 'ready' && <small className="is-handoff">{t('composer.agentHandoff')}</small>}</span>{current && <span aria-hidden="true">✓</span>}
 					</button>;
 				})}
-			</div><div className="pd-composer-model-actions"><button type="button" disabled={pending} onClick={() => openManagement({ kind: 'agents' })}><Icon name="settings" width="15" height="15" /><span>{t('composer.agentManage')}</span></button></div></> : open === 'agentModel' ? (() => {
+			</div><div className="pd-composer-model-actions"><button type="button" disabled={pending} onClick={() => openManagement({ kind: 'agents' })}><Icon name="settings" width="15" height="15" /><span>{t('composer.agentManage')}</span></button></div></> : open === 'agentModel' && codexPanel ? <CodexModelPanel models={agentModels} model={model} modelLabel={modelLabel} effort={effortOption} speed={speedOption} disabled={!canChange} onChoose={choose} onModel={(id) => setModel(`acp:${agent!.id}`, id)} onOption={setAgentOption} onClose={() => close('trigger')} /> : open === 'agentModel' ? (() => {
 				// With the effort column beside it, picking a model keeps the panel up for the effort.
 				const modelChoices = agentModels.length ? agentModels.map((item) => <button key={item.id} data-picker-option data-model-id={item.id} type="button" role="menuitemradio" aria-checked={item.id === model} disabled={!canChange}
 					onClick={() => void choose(() => setModel(`acp:${agent!.id}`, item.id), effortOption ? { refocus: `[data-model-id="${CSS.escape(item.id)}"]` } : undefined)}>{agentChoiceText(item.name, item.description)}{item.id === model && <span aria-hidden="true">✓</span>}</button>)

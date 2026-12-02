@@ -2406,7 +2406,8 @@ class SingleAgentService {
 		await this.ensureAcp(session).setConfigOption(optionId, value);
 		// A permission mode stays with this conversation; it never becomes the default for new ones.
 		// Agents do not always tag it, so anything that looks like one is left out too.
-		const permissionLike = option.category === 'mode' || /mode|permission|approval|sandbox|yolo/i.test(option.id);
+		// A speed setting such as Codex's `fast-mode` is not a permission mode.
+		const permissionLike = option.category !== 'speed' && (option.category === 'mode' || /mode|permission|approval|sandbox|yolo/i.test(option.id));
 		this.saveAgentSettings(session, { option: [optionId, value] }, !permissionLike);
 	}
 

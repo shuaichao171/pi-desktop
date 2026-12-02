@@ -365,6 +365,66 @@ test('agent session settings reach the renderer descriptor and change through Ag
 	}
 });
 
+for (const speedId of ['fast-mode', 'fast_mode']) test(`Codex ${speedId} remembers speed across conversations and restart`, async (t) => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-acp-speed-'));
+	const workspace = join(root, 'workspace');
+	mkdirSync(workspace);
+	const environment = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map((name) => [name, process.env[name]]));
+	process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+	process.env.PI_OFFLINE = '1';
+	let service;
+	t.after(async () => {
+		await service?.dispose();
+		for (const [name, value] of environment) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+		rmSync(root, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
+	});
+	const { AgentService } = await import('../packages/agent/src/index.ts');
+	service = new AgentService(undefined, async () => true);
+	await service.saveAgent({ id: 'codex', displayName: 'Codex', command: process.execPath, args: [FAKE_AGENT], env: { FAKE_ACP_SETTINGS: 'options', FAKE_ACP_LOAD: '1', FAKE_ACP_SPEED_OPTION: speedId }, enabled: true });
+	const speed = () => service.getSnapshot().agent.options?.find((option) => option.id === speedId)?.currentValue;
+	const ready = (value) => until(() => speed() === value, `speed is ${value}`);
+	await service.init({ cwd: workspace, fresh: true, agentId: 'codex' });
+	await ready('off');
+	await service.setAgentOption(speedId, 'on');
+	await ready('on');
+	await service.setAgentOption('mode', 'auto');
+	await service.prompt('remember this conversation');
+	await until(() => service.getSnapshot().status === 'idle' && service.getSnapshot().messages.some((message) => message.text === 'Done.'), 'first conversation saved');
+	const firstPath = service.getSnapshot().sessionPath;
+	const remembered = () => JSON.parse(readFileSync(join(root, 'agent', 'desktop-agent-preferences.json'), 'utf8')).agents.codex;
+	assert.equal(remembered().options[speedId], 'on', 'speed is remembered despite mode in its id');
+	assert.equal(remembered().options.mode, undefined, 'permission modes still stay within their conversation');
+
+	await service.init({ cwd: workspace, fresh: true, agentId: 'codex' });
+	await ready('on');
+	assert.notEqual(service.getSnapshot().sessionPath, firstPath);
+	assert.equal(service.getSnapshot().agent.options.find((option) => option.id === 'mode').currentValue, 'ask');
+	await service.setAgentOption(speedId, 'off');
+	await service.prompt('remember the standard speed conversation');
+	await until(() => service.getSnapshot().status === 'idle' && service.getSnapshot().messages.some((message) => message.text === 'Done.'), 'second conversation saved');
+	const secondPath = service.getSnapshot().sessionPath;
+	assert.equal(remembered().options[speedId], 'off', 'turning Fast off updates the default too');
+	await service.switchSession(firstPath);
+	await ready('on');
+	await service.switchSession(secondPath);
+	await ready('off');
+	assert.equal(remembered().options[speedId], 'off', 'visiting an older conversation does not overwrite the latest choice');
+
+	await service.dispose();
+	service = new AgentService(undefined, async () => true);
+	await service.init({ cwd: workspace, sessionPath: firstPath });
+	await ready('on');
+	await service.switchSession(secondPath);
+	await ready('off');
+	await service.init({ cwd: workspace, fresh: true, agentId: 'codex' });
+	await ready('off');
+	await service.setAgentOption(speedId, 'on');
+	await service.dispose();
+	service = new AgentService(undefined, async () => true);
+	await service.init({ cwd: workspace, fresh: true, agentId: 'codex' });
+	await ready('on');
+});
+
 test('steering through AgentService: Antigravity takes a message while it replies, in the same run', async () => {
 	const root = mkdtempSync(join(tmpdir(), 'pi-acp-steer-'));
 	const workspace = join(root, 'workspace');
