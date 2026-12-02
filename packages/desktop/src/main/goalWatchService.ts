@@ -222,6 +222,7 @@ export function createGoalWatchService(options: GoalWatchOptions): GoalWatchServ
 	let disposed = false;
 
 	function scheduleRescan(entry: WorkspaceWatch, cwd: string): void {
+		if (disposed) return;
 		if (entry.rescanTimer) clearTimeout(entry.rescanTimer);
 		entry.rescanTimer = setTimeout(() => {
 			entry.rescanTimer = undefined;
@@ -240,7 +241,7 @@ export function createGoalWatchService(options: GoalWatchOptions): GoalWatchServ
 
 	function attachWatcher(entry: WorkspaceWatch, cwd: string, directory: string, key: 'cwdWatcher' | 'piWatcher' | 'goalsWatcher', relevantName: string | null): void {
 		// Presence is the liveness check: the close/error handlers below clear the slot.
-		if (entry[key]) return;
+		if (disposed || entry[key]) return;
 		let watcher: FSWatcher;
 		try {
 			watcher = watch(directory, { persistent: false }, (_eventType, filename) => {
@@ -298,6 +299,7 @@ export function createGoalWatchService(options: GoalWatchOptions): GoalWatchServ
 		if (!entry) return;
 		try {
 			const snapshot = await readSnapshot(cwd);
+			if (disposed || workspaces.get(cwd) !== entry) return;
 			const signature = JSON.stringify([snapshot.available, snapshot.goals, snapshot.recentEvents]);
 			if (signature !== entry.lastSignature) {
 				entry.lastSignature = signature;
@@ -311,6 +313,7 @@ export function createGoalWatchService(options: GoalWatchOptions): GoalWatchServ
 	return {
 		async snapshot(inputCwd: string): Promise<UiGoalSnapshot> {
 			const cwd = resolve(inputCwd);
+			if (disposed) return readSnapshot(cwd);
 			let entry = workspaces.get(cwd);
 			if (!entry) {
 				entry = {};
