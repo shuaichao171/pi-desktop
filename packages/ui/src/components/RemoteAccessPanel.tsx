@@ -49,7 +49,11 @@ function QrCodeSvg({ qr, label, compact = false }: { qr: { size: number; path: s
  * then installing the phone app next to pairing, then devices, and keeps
  * network/tunnel settings below them.
  */
-export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'settings' | 'page' } = {}) {
+export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
+	variant?: 'settings' | 'page';
+	/** Shares the existing live state; errors are reported only before the first successful load. */
+	onStateChange?(state: UiRemoteAccessState | null, initialError: string | null): void;
+} = {}) {
 	const { t, locale } = useT();
 	const bridge = useChatStore((s) => s.bridge);
 	const appInfo = useChatStore((s) => s.appInfo);
@@ -101,6 +105,10 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 			unsubscribe?.();
 		};
 	}, [bridge]);
+
+	useEffect(() => {
+		onStateChange?.(state, state ? null : error);
+	}, [state, error, onStateChange]);
 
 	// Keep untouched drafts in sync when the other entry point (Settings vs 手机远控 page) saves a change.
 	useEffect(() => {

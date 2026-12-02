@@ -84,8 +84,8 @@ export default async function sidebarProjectsScenarios(review) {
   await review.assert(`${expanded('Alpha')} === ${!beforeToggle}`, 'The outside title click still performs its normal collapse toggle exactly once');
   await right('Alpha'); await click('Bravo');
   await closed('Clicking another project title closes the previous project menu');
-  await right('Alpha'); await review.click('.pd-top-bar .pd-brand-mark');
-  await closed('Clicking the brand mark closes the context menu');
+  await right('Alpha'); await review.click('.pd-activity-home');
+  await closed('Clicking Home closes the context menu');
   await review.click(more('Alpha')); await review.waitFor(`Boolean(document.querySelector(${q(menu)}))`);
   await review.click(more('Alpha'));
   await closed('Clicking the same more button toggles its open menu closed');

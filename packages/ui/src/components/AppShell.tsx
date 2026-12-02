@@ -54,7 +54,6 @@ const MAIN_GLOBAL_NOTICES = <><OperationFeedback /><UpdateNotice /></>;
 const MIN_SIDEBAR_WIDTH = 232;
 const MAX_SIDEBAR_WIDTH = 420;
 type MainView = 'chat' | 'automations' | 'plugins' | 'remote';
-type SidebarView = Exclude<MainView, 'remote'>;
 
 function readStoredPreference(key: string): string | null {
 	try { return localStorage.getItem(key); }
@@ -105,8 +104,8 @@ export function AppShell() {
 	}, [loadedRestoreReady]);
 	// Each page owns its desktop sidebar preference. Narrow drawers are temporary
 	// and must never overwrite those preferences or carry over to another page.
-	const [desktopSidebars, setDesktopSidebars] = useState<Record<SidebarView, boolean>>({ chat: true, plugins: true, automations: true });
-	const [sidebarDrawer, setSidebarDrawer] = useState<SidebarView | null>(null);
+	const [desktopSidebars, setDesktopSidebars] = useState<Record<MainView, boolean>>({ chat: true, plugins: true, automations: true, remote: true });
+	const [sidebarDrawer, setSidebarDrawer] = useState<MainView | null>(null);
 	const [focusedChats, setFocusedChats] = useState(() => readStoredPreference('pi-desktop.focused-chats') === 'true');
 	useEffect(() => { if (!paiMode && !paneMode) writeStoredPreference('pi-desktop.focused-chats', String(focusedChats)); }, [focusedChats, paiMode, paneMode]);
 	const [projectRevealRequest, setProjectRevealRequest] = useState(0);
@@ -135,9 +134,7 @@ export function AppShell() {
 		else if (mainView === 'plugins') setPluginsMounted(true);
 		else if (mainView === 'remote') setRemoteMounted(true);
 	}, [mainView]);
-	const sidebarView = mainView === 'remote' ? null : mainView;
-	const sidebarAvailable = sidebarView !== null;
-	const sidebarOpen = sidebarView !== null && (narrow ? sidebarDrawer === sidebarView : desktopSidebars[sidebarView]);
+	const sidebarOpen = narrow ? sidebarDrawer === mainView : desktopSidebars[mainView];
 	const chatSidebarOpen = mainView === 'chat' && sidebarOpen;
 	// Page navigation is explicit and idempotent. Home reveals the mounted chat,
 	// preserving its session, draft and scroll position; it never starts a session.
@@ -146,9 +143,8 @@ export function AppShell() {
 		setSidebarDrawer(null);
 	}
 	function toggleSidebar() {
-		if (sidebarView === null) return;
-		if (narrow) setSidebarDrawer((view) => view === sidebarView ? null : sidebarView);
-		else setDesktopSidebars((open) => ({ ...open, [sidebarView]: !open[sidebarView] }));
+		if (narrow) setSidebarDrawer((view) => view === mainView ? null : mainView);
+		else setDesktopSidebars((open) => ({ ...open, [mainView]: !open[mainView] }));
 	}
 	function showChatSidebar() {
 		if (narrow) setSidebarDrawer('chat');
@@ -470,7 +466,7 @@ export function AppShell() {
 		{ id: 'automations', label: t('sidebar.automation'), icon: 'automation', keywords: 'automation schedule recurring 自动化 定时 计划', run: () => openActivityView('automations') },
 		{ id: 'plugins', label: t('sidebar.plugins'), icon: 'plugins', keywords: 'plugins extensions skills prompts 插件 扩展 技能 提示词', run: () => openActivityView('plugins') },
 		{ id: 'settings', label: t('sidebar.settings'), icon: 'settings', keywords: 'preferences general appearance model language 设置 常规 偏好 模型 语言', run: () => { setSettingsInitialPage('general'); setSettingsOpen(true); } },
-		...(sidebarAvailable ? [{ id: 'sidebar', label: t('settings.shortcutSidebar'), icon: 'panel' as const, shortcut: platform === 'darwin' ? '⌘B' : 'Ctrl+B', keywords: 'sidebar toggle 侧栏', run: toggleSidebar }] : []),
+		{ id: 'sidebar', label: t('settings.shortcutSidebar'), icon: 'panel' as const, shortcut: platform === 'darwin' ? '⌘B' : 'Ctrl+B', keywords: 'sidebar toggle 侧栏', run: toggleSidebar },
 		{ id: 'workbench', label: t('app.openWorkbench'), icon: 'panelRight', keywords: 'files git terminal workbench 文件 工作台', run: () => { setMainView('chat'); setWorkbenchOpen(true); } },
 	];
 
@@ -613,19 +609,14 @@ export function AppShell() {
 		<div className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}`} style={{ '--pd-sidebar-width': `${sidebarWidth}px`, '--pd-workbench-width': `${effectiveWorkbenchWidth}px` } as CSSProperties}>
 			{!paneMode && !paiMode && <CcSwitchImportReceiver />}
 			<LoadedSessionSwitcher onNavigate={() => setMainView('chat')} />
-			<TopBar history={history} searchOpen={searchOpen} searchButtonRef={searchButtonRef} onOpenSearch={() => setSearchOpen(true)} isWindows={isWindows} />
+			<TopBar mainView={mainView} sidebarOpen={sidebarOpen} sidebarAvailable onToggleSidebar={toggleSidebar} onNewSession={startNewSession} navigationPending={navigationPending} history={history} searchOpen={searchOpen} searchButtonRef={searchButtonRef} onOpenSearch={() => setSearchOpen(true)} isWindows={isWindows} />
 			<div className="pd-app-body">
 			<button type="button" className={`pd-sidebar-scrim${narrow && sidebarOpen ? ' is-open' : ''}`} aria-label={t('app.closeSidebar')} aria-hidden={!narrow || !sidebarOpen} inert={!narrow || !sidebarOpen} tabIndex={-1} onClick={() => setSidebarDrawer(null)} />
 			<ActivityBar
 				mainView={mainView}
 				onOpenView={openActivityView}
 				showRemote={!paiMode && !paneMode}
-				onNewSession={startNewSession}
 				onOpenSettings={() => { setSidebarDrawer(null); setSettingsInitialPage('general'); setSettingsOpen(true); }}
-				navigationPending={navigationPending}
-				sidebarOpen={sidebarOpen && sidebarAvailable}
-				sidebarAvailable={sidebarAvailable}
-				onToggleSidebar={toggleSidebar}
 			/>
 				<Sidebar
 					projectRevealRequest={projectRevealRequest}
@@ -655,7 +646,7 @@ export function AppShell() {
 			</div>}
 			{automationsMounted && <div className="pd-page-host" hidden={mainView !== 'automations'} inert={mainView !== 'automations'}><ScopedErrorBoundary scope="automation"><Suspense fallback={null}><AutomationPage active={mainView === 'automations'} navigationOpen={mainView === 'automations' && sidebarOpen} narrow={narrow} onNavigate={() => setSidebarDrawer(null)} onOpenSession={async (cwd, path) => { const selected = await useChatStore.getState().selectSession(cwd, path); if (selected) { setSearchMessageTarget(null); openActivityView('chat'); } return selected; }} /></Suspense></ScopedErrorBoundary></div>}
 			{pluginsMounted && <div className="pd-page-host" hidden={mainView !== 'plugins'} inert={mainView !== 'plugins'}><ScopedErrorBoundary scope="plugins"><Suspense fallback={null}><PluginsPage active={mainView === 'plugins'} navigationOpen={mainView === 'plugins' && sidebarOpen} narrow={narrow} onNavigate={() => setSidebarDrawer(null)} /></Suspense></ScopedErrorBoundary></div>}
-			{remoteMounted && <div className="pd-page-host" hidden={mainView !== 'remote'} inert={mainView !== 'remote'}><ScopedErrorBoundary scope="settings"><Suspense fallback={null}><RemoteControlPage /></Suspense></ScopedErrorBoundary></div>}
+			{remoteMounted && <div className="pd-page-host" hidden={mainView !== 'remote'} inert={mainView !== 'remote'}><ScopedErrorBoundary scope="settings"><Suspense fallback={null}><RemoteControlPage navigationOpen={mainView === 'remote' && sidebarOpen} narrow={narrow} /></Suspense></ScopedErrorBoundary></div>}
 			{/* Pages without a composer keep notices at the top of the view. */}
 			<div className="pd-notification-center">{mainView !== 'chat' && <><OperationFeedback /><UpdateNotice /></>}<div ref={setNotificationTarget} className="pd-extension-notification-slot" /></div>
 			</div>

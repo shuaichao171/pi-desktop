@@ -4,7 +4,7 @@
 
 /* Activity bar: leftmost icon rail (VS Code style). It never collapses — Ctrl+B
  * toggles only the sidebar pane to its right. Views switch via icons; the rail
- * also hosts the primary new-session action and the pinned settings entry. */
+ * keeps the settings entry pinned at the bottom. */
 .pd-activity-bar { display: flex; flex: 0 0 48px; flex-direction: column; justify-content: space-between; height: 100%; border-right: 1px solid var(--pd-sidebar-surface); background: var(--pd-sidebar); }
 .pd-activity-bar-top, .pd-activity-bar-bottom { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 0; }
 /* Scoped to the rail: transcript tool rows reuse the same .pd-activity-item
@@ -19,19 +19,18 @@
 .pd-activity-bar .pd-activity-item.has-notice::after { content: ''; position: absolute; top: 7px; right: 7px; width: 8px; height: 8px; border: 2px solid var(--pd-sidebar); border-radius: 50%; background: var(--pd-danger); }
 .pd-activity-bar .pd-activity-item:disabled { cursor: default; opacity: .45; }
 
-/* Window-wide top bar: brand mark leftmost, history navigation, search, and
- * the sidebar toggle. Replaces the old sidebar brand row; always visible. */
+/* Window-wide top bar: sidebar toggle leftmost, followed by history navigation,
+ * new conversation and search. These actions stay available with the sidebar closed. */
 .pd-app-shell.flex { flex-direction: column; --pd-top-bar-height: 36px; }
-.pd-top-bar { display: flex; flex: 0 0 var(--pd-top-bar-height, 36px); align-items: center; gap: 8px; min-width: 0; padding: 0 10px 0 14px; border-bottom: 1px solid var(--pd-sidebar-surface); background: var(--pd-sidebar); }
-/* The icon PNG carries ~5% transparent margins, so no extra margin is needed:
-   the plain 8px bar gap keeps the rhythm consistent with the other children. */
-.pd-top-bar .pd-brand-mark { -webkit-user-drag: none; user-select: none; }
+.pd-top-bar { display: flex; flex: 0 0 var(--pd-top-bar-height, 36px); align-items: center; gap: 8px; min-width: 0; padding: 0 10px; border-bottom: 1px solid var(--pd-sidebar-surface); background: var(--pd-sidebar); }
+.pd-top-bar-sidebar-toggle { -webkit-app-region: no-drag; }
+.pd-top-bar-sidebar-toggle:disabled { cursor: default; opacity: .45; }
 .pd-top-bar-navigation { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; -webkit-app-region: no-drag; }
 /* The compact search trigger hides while its widget expands from the same spot. */
 .pd-top-bar .pd-sidebar-search-trigger[aria-expanded='true'] { visibility: hidden; }
 html.pd-search-widget-open .is-frameless .pd-top-bar { -webkit-app-region: no-drag; }
 @media (max-width: 640px) {
-  .pd-top-bar { gap: 4px; padding-left: 8px; }
+  .pd-top-bar { gap: 4px; }
 }
 .pd-top-bar-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; margin-left: auto; -webkit-app-region: no-drag; }
 .pd-top-bar-workspace-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 2px; margin-left: auto; -webkit-app-region: no-drag; }
@@ -40,7 +39,7 @@ html.pd-search-widget-open .is-frameless .pd-top-bar { -webkit-app-region: no-dr
 /* One namespace for every interactive element in the top bar, so future buttons
    inherit the visible tint automatically (surface-hover is invisible on --pd-sidebar). */
 .pd-top-bar :is(button, [role='button']):hover:not(:disabled),
-.pd-top-bar .pd-icon-button[aria-expanded='true'],
+.pd-top-bar .pd-icon-button[aria-expanded='true']:not(.pd-top-bar-sidebar-toggle),
 .pd-top-bar-workspace-button.is-active { background: var(--pd-sidebar-hover); color: var(--pd-text); }
 .pd-top-bar :is(button, [role='button']):focus-visible { outline: 2px solid var(--pd-focus-border); outline-offset: -2px; background: var(--pd-sidebar-hover); }
 /* Extension slot sits left of a divider; system actions stay right-aligned. */
@@ -863,7 +862,6 @@ div.pd-hover-tooltip:has(.pd-update-notes-body) { max-width: min(400px, calc(100
   .is-frameless .pd-sidebar.is-open .pd-sidebar-toolbar { flex-basis: 88px; flex-wrap: wrap; align-content: center; row-gap: 0; }
   .is-frameless .pd-sidebar.is-open .pd-sidebar-brand-group { flex-basis: 100%; }
 }
-.pd-brand-mark { display: block; flex: 0 0 24px; width: 24px; height: 24px; }
 .pd-sidebar-navigation { gap: 4px; padding: 7px 9px 4px; }
 .pd-project-section { padding-top: 3px; }
 .pd-project-heading { flex-basis: 34px; padding-left: 18px; padding-right: 12px; text-transform: uppercase; }

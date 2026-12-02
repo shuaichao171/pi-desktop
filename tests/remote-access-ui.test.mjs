@@ -61,29 +61,44 @@ test('Activity bar 手机远控 entry and the remote-control page layout (SSR)',
   });
   try {
     const { ActivityBar } = await server.ssrLoadModule('/src/components/ActivityBar.tsx');
+    const { TopBar } = await server.ssrLoadModule('/src/components/TopBar.tsx');
     const { RemoteControlPage } = await server.ssrLoadModule('/src/components/RemoteControlPage.tsx');
     const { RemoteAccessPanel } = await server.ssrLoadModule('/src/components/RemoteAccessPanel.tsx');
     const { translate } = await server.ssrLoadModule('/src/i18n.ts');
     const noop = () => {};
     const bar = (props) => renderToStaticMarkup(createElement(ActivityBar, {
-      mainView: 'chat', onOpenView: noop, onNewSession: noop, onOpenSettings: noop, onOpenUpdates: noop,
-      navigationPending: false, sidebarOpen: true, sidebarAvailable: true, onToggleSidebar: noop, ...props,
+      mainView: 'chat', onOpenView: noop, onOpenSettings: noop, ...props,
+    }));
+    const topBar = (props) => renderToStaticMarkup(createElement(TopBar, {
+      history: { canGoBack: false, canGoForward: false, navigating: false, onGoBack: noop, onGoForward: noop },
+      searchOpen: false, searchButtonRef: { current: null }, onOpenSearch: noop, isWindows: false,
+      mainView: 'chat', sidebarOpen: true, sidebarAvailable: true, onToggleSidebar: noop,
+      navigationPending: false, onNewSession: noop, ...props,
     }));
     const railOrder = (html) => [...html.matchAll(/pd-activity-item (pd-activity-[a-z-]+)/g)].map((match) => match[1]);
 
-    assert.deepEqual(railOrder(bar({ showRemote: true })).slice(0, 6), ['pd-activity-home', 'pd-activity-sessions', 'pd-activity-new-session', 'pd-activity-remote', 'pd-activity-automations', 'pd-activity-plugins'], 'Home leads the rail, followed by the sidebar toggle, pinned new conversation, and feature pages');
-    assert.match(bar({ sidebarOpen: true }), /pd-activity-new-session"[^>]*aria-keyshortcuts="Ctrl\+N"/, 'New conversation stays pinned on the rail while the chat sidebar is open');
-    assert.match(bar({ sidebarOpen: false }), /pd-activity-new-session"[^>]*aria-keyshortcuts="Ctrl\+N"/, 'New conversation remains pinned on the rail when the chat sidebar is collapsed');
+    assert.deepEqual(railOrder(bar({ showRemote: true })).slice(0, 4), ['pd-activity-home', 'pd-activity-remote', 'pd-activity-automations', 'pd-activity-plugins'], 'Home leads the rail, followed by feature pages');
+    assert.doesNotMatch(bar({}), /pd-activity-sessions|pd-activity-new-session/, 'The rail does not duplicate the top-bar layout or new-conversation controls');
+    const chatTopBar = topBar({});
+    assert.match(chatTopBar, /pd-activity-new-session"[^>]*aria-keyshortcuts="Ctrl\+N"/, 'The top bar keeps the new-conversation shortcut');
+    assert.ok(chatTopBar.indexOf('pd-top-bar-new-session') < chatTopBar.indexOf('pd-sidebar-search-trigger'), 'New conversation precedes search in the top bar');
+    assert.match(topBar({ navigationPending: true }), /<button\b[^>]*pd-top-bar-new-session[^>]*\sdisabled(?:=""|(?=[\s>]))/, 'New conversation stays disabled while navigation is pending');
+    assert.doesNotMatch(chatTopBar, /pd-brand-mark|<img\b/, 'The top bar no longer displays the app logo');
+    assert.match(chatTopBar, /<header\b[^>]*><button\b[^>]*pd-top-bar-sidebar-toggle[^>]*aria-controls="pd-chat-navigation"[^>]*aria-expanded="true"/, 'The sidebar toggle is the first top-bar control and exposes its pane state');
     assert.equal(bar({}).includes('pd-activity-remote'), false, 'pai windows and split panes (showRemote off) get no phone button');
-    const active = bar({ showRemote: true, mainView: 'remote', sidebarAvailable: false, sidebarOpen: false });
+    const active = bar({ showRemote: true, mainView: 'remote' });
     assert.match(active, /pd-activity-remote is-active" aria-label="手机远控" aria-current="page"/);
     assert.deepEqual(railOrder(active), railOrder(bar({ showRemote: true })), 'Entering remote control preserves every rail button and its order');
-    const remoteSidebarToggle = active.match(/<button\b[^>]*class="[^"]*pd-activity-sessions[^"]*"[^>]*>/)?.[0] ?? '';
-    assert.match(remoteSidebarToggle, /\sdisabled(?:=""|(?=[\s>]))/, 'The sidebar toggle remains in place but is disabled on a page without a sidebar');
-    assert.ok(remoteSidebarToggle.includes(`aria-label="${translate('activity.navigationUnavailable')}"`));
-    assert.doesNotMatch(remoteSidebarToggle, /\saria-(?:controls|expanded)=/, 'The disabled toggle does not announce an unrelated navigation pane');
+    const remoteSidebarToggle = topBar({ mainView: 'remote', sidebarOpen: true }).match(/<button\b[^>]*class="[^"]*pd-activity-sessions[^"]*"[^>]*>/)?.[0] ?? '';
+    assert.doesNotMatch(remoteSidebarToggle, /\sdisabled(?:=""|(?=[\s>]))/, 'Remote exposes its device sidebar through the top-bar toggle');
+    assert.ok(remoteSidebarToggle.includes(`aria-label="${translate('activity.collapseNavigation', { name: translate('settings.remote.groupDevices') })}"`));
+    assert.match(remoteSidebarToggle, /aria-controls="pd-remote-navigation"[^>]*aria-expanded="true"/, 'The remote toggle announces its own device sidebar');
 
     const page = renderToStaticMarkup(createElement(RemoteControlPage));
+    assert.match(page, /<aside\b[^>]*id="pd-remote-navigation"[^>]*class="pd-remote-sidebar/);
+    assert.ok(page.includes(translate('remote.page.devicesLoading')), 'The device sidebar distinguishes loading from an empty paired-device list');
+    const collapsedPage = renderToStaticMarkup(createElement(RemoteControlPage, { navigationOpen: false, narrow: true }));
+    assert.match(collapsedPage, /<aside\b[^>]*id="pd-remote-navigation"[^>]*class="pd-remote-sidebar is-narrow"[^>]*hidden=""/, 'Remote supports the shared temporary drawer layout');
     assert.ok(page.includes('data-view="remote"'));
     assert.ok(page.includes(translate('remote.page.title')));
     assert.ok(page.includes('data-remote-variant="page"'));
