@@ -24,6 +24,7 @@ function localPath(value: unknown): value is string {
 const EXECUTABLE_EXTENSIONS = new Set([
   '.exe', '.com', '.scr', '.pif', '.cpl', '.msi', '.msp', '.msc', '.appx', '.msix', '.application', '.appref-ms', '.gadget',
   '.bat', '.cmd', '.ps1', '.psm1', '.psd1', '.ps1xml', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.ws', '.hta', '.sct',
+  '.py', '.pyw', '.pyc', '.pyo', '.pyz', '.pyzw',
   '.lnk', '.url', '.scf', '.reg', '.inf', '.chm', '.jar', '.jnlp', '.settingcontent-ms',
   '.sh', '.bash', '.zsh', '.csh', '.ksh', '.command', '.tool', '.app', '.pkg', '.dmg', '.appimage', '.desktop', '.run', '.bin',
 ]);

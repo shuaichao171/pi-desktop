@@ -75,6 +75,25 @@ test('relative misses fall back to conversation-mentioned absolute paths', async
   await assert.rejects(service.openResultFile({ cwd, path: 'setup.js', candidates: [script] }, async () => ''), /可执行文件或脚本/);
 });
 
+test('Python result files remain previewable but never reach the OS file association', async t => {
+  const { root, cwd, service } = fixture(t);
+  const opened = [], revealed = [];
+  for (const extension of ['py', 'PYW', 'pyc', 'pyo', 'pyz', 'pyzw']) {
+    const path = join(root, `script.${extension}`);
+    writeFileSync(path, 'print("hello")');
+    for (const target of [{ cwd, path }, { cwd, path: 'report.txt', candidates: [path] }]) {
+      await assert.rejects(service.openResultFile(target, async path => {
+        opened.push(path);
+        return '';
+      }), /可执行文件或脚本/);
+    }
+    await service.revealResultFile({ cwd, path }, path => revealed.push(path));
+  }
+  assert.deepEqual(opened, []);
+  assert.equal(revealed.length, 6);
+  assert.equal((await service.previewResultFile({ cwd, path: join(root, 'script.py') })).text, 'print("hello")');
+});
+
 test('result file requests reject URLs, devices, invalid locations and missing files', async t => {
   const { cwd, service } = fixture(t);
   const requests = [null, [], {}, { cwd: '.', path: 'file.txt' }, { cwd, path: '' }, { cwd, path: 'a\0b' },
