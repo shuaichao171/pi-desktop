@@ -173,7 +173,9 @@ try {
   await send('Runtime.enable');
   await send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
   await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
-  await send('Page.addScriptToEvaluateOnNewDocument', { source: `(${installModelSettingsFixture.toString()})(${JSON.stringify({ locale: option('--locale', 'zh-CN'), theme: option('--theme', 'dark') })});` });
+  // Mock the app bridge only in its main frame, just like the real preload.
+  // Sandboxed HTML previews must never inherit fixture privileges or storage setup.
+  await send('Page.addScriptToEvaluateOnNewDocument', { source: `if (window === window.top) { (${installModelSettingsFixture.toString()})(${JSON.stringify({ locale: option('--locale', 'zh-CN'), theme: option('--theme', 'dark') })}); }` });
   await send('Page.navigate', { url: `${origin}/` });
   const mouse = { x: 0, y: 0, down: false };
   let scenarioScript, fixtureReload = 0;
@@ -185,7 +187,7 @@ try {
       assert(typeof source === 'string' && !mouse.down, 'Invalid fixture reload');
       if (scenarioScript) await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: scenarioScript });
       const revision = ++fixtureReload;
-      ({ identifier: scenarioScript } = await send('Page.addScriptToEvaluateOnNewDocument', { source: `${source}\nwindow.__reviewFixtureReload = ${revision};` }));
+      ({ identifier: scenarioScript } = await send('Page.addScriptToEvaluateOnNewDocument', { source: `if (window === window.top) { ${source}\nwindow.__reviewFixtureReload = ${revision}; }` }));
       await send('Page.reload');
       await waitFor(`window.__reviewFixtureReload === ${revision} && window.__modelReview?.ready === true && Boolean(document.querySelector('.pd-activity-bar, .pd-app-shell.is-pai, .pd-app-shell.is-pane'))`);
       await settle();

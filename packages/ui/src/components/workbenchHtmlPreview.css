@@ -1,0 +1,56 @@
+.pd-workbench-html {
+	display: flex;
+	flex: 1 1 auto;
+	flex-direction: column;
+	min-width: 0;
+	min-height: 0;
+	overflow: hidden;
+}
+
+.pd-workbench-html-toolbar {
+	display: flex;
+	flex: 0 0 38px;
+	align-items: center;
+	gap: 4px;
+	padding: 0 8px 0 12px;
+	border-bottom: 1px solid var(--pd-border-soft);
+}
+
+.pd-workbench-html-path {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+	font-size: var(--pd-font-xs);
+	color: var(--pd-text-weak);
+}
+
+.pd-workbench-html > iframe {
+	flex: 1 1 auto;
+	width: 100%;
+	min-height: 0;
+	border: 0;
+	background: #fff;
+}
+
+.pd-workbench-html-state {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 12px;
+	padding: 28px 16px;
+	text-align: center;
+	overflow-wrap: anywhere;
+	color: var(--pd-text-weak);
+}
+
+.pd-workbench-html-error, .pd-workbench-html-note {
+	margin: 0;
+	padding: 8px 12px;
+	font-size: var(--pd-font-xs);
+	overflow-wrap: anywhere;
+}
+
+.pd-workbench-html-error { color: var(--pd-danger); }
+.pd-workbench-html-note { color: var(--pd-warning); }

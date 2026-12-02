@@ -33,11 +33,30 @@ export function openExternalHttpUrl(url: string): void {
  * they target the document already loaded (a reload).
  */
 export function guardExternalNavigation(webContents: WebContents): void {
-	webContents.setWindowOpenHandler(({ url }) => {
+	const isHtmlPreview = (url: string | undefined): boolean => {
+		if (!url) return false;
+		try {
+			const expected = new URL('./html-preview.html', webContents.getURL());
+			const actual = new URL(url);
+			actual.hash = '';
+			return actual.href === expected.href;
+		} catch { return false; }
+	};
+	webContents.setWindowOpenHandler(({ url, referrer }) => {
+		if (isHtmlPreview(referrer?.url)) return { action: 'deny' };
 		openExternalHttpUrl(url);
 		return { action: 'deny' };
 	});
+	// The HTML sandbox prevents top navigation/popups, while its CSP blocks
+	// subresources. A frame can still navigate itself, so keep generated HTML
+	// inside its isolated container without handing destinations to the OS.
+	webContents.on('will-frame-navigate', (event) => {
+		if (!isHtmlPreview(event.frame?.url) && !isHtmlPreview(event.initiator?.url)) return;
+		if (!event.isMainFrame && isHtmlPreview(event.frame?.url) && isHtmlPreview(event.url)) return;
+		event.preventDefault();
+	});
 	webContents.on('will-navigate', (event, url) => {
+		if (isHtmlPreview(event.initiator?.url)) { event.preventDefault(); return; }
 		if (url === webContents.getURL()) return;
 		event.preventDefault();
 		openExternalHttpUrl(url);

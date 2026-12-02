@@ -1,8 +1,9 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { ResultFilePreview, ResultFileTarget } from '@pidesktop/shared';
-import { resultFileSessionSnapshot, sameResultFileSession } from '../resultFileContext';
+import { resultFileSessionSnapshot, sameResultFileSession, type ResultFileSessionSnapshot } from '../resultFileContext';
 import { useResultFilePreviewStore } from '../resultFilePreviewStore';
+import { isHtmlResultPath } from '../workbenchTabs';
 import { useT } from '../i18n';
 import { useChatStore } from '../store';
 import { Icon } from './Icons';
@@ -191,9 +192,23 @@ export function ResultFilePreviewDialog({ target, onClose }: { target: ResultFil
 }
 
 /** Stable owner of the preview dialog: links anywhere in the transcript open into this one instance. */
-export function ResultFilePreviewDialogRoot() {
+export function ResultFilePreviewDialogRoot({ onOpenHtml }: { onOpenHtml?(target: ResultFileTarget, origin: ResultFileSessionSnapshot): void } = {}) {
 	const target = useResultFilePreviewStore(state => state.target);
+	const origin = useResultFilePreviewStore(state => state.origin);
 	const close = useResultFilePreviewStore(state => state.close);
-	if (!target) return null;
+	const route = useRef(onOpenHtml);
+	route.current = onOpenHtml;
+	const html = Boolean(onOpenHtml && target && isHtmlResultPath(target.path));
+	useEffect(() => {
+		if (!target || !origin) return;
+		const current = useChatStore.getState();
+		if (current.navigationPending || !sameResultFileSession(origin, resultFileSessionSnapshot(current))) { close(); return; }
+		if (html) {
+			route.current?.(target, origin);
+			// Do not clear a newer request created while handling this one.
+			if (useResultFilePreviewStore.getState().target === target) close();
+		}
+	}, [target, origin, html, close]);
+	if (!target || html) return null;
 	return <ResultFilePreviewDialog target={target} onClose={close} />;
 }

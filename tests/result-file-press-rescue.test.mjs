@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 import { resultFileCandidates } from '../packages/ui/src/resultFileCandidates.ts';
 import { parseResultFileReference as realParseResultFileReference } from '../packages/ui/src/resultFileReferences.ts';
+import { resultFileSessionSnapshot, sameResultFileSession } from '../packages/ui/src/resultFileContext.ts';
 
 /**
  * The press rescue (resultFilePressRescue.ts) must produce the same
@@ -32,6 +33,8 @@ async function loadRescue({ storeState, opened }) {
     window: { addEventListener(_type, handler) { sandbox.__handlers.push([_type, handler]); } },
     document: undefined,
     resultFileCandidates,
+    resultFileSessionSnapshot,
+    sameResultFileSession,
     Element: class Element {},
     parseResultFileReference: realParseResultFileReference,
     useChatStore: { getState: () => storeState },
@@ -87,4 +90,22 @@ test('press rescue sends no candidates when the conversation mentions none', asy
   up(pointer('pointerup', { target: link }));
   assert.equal(opened.length, 1);
   assert.equal('candidates' in opened[0], false);
+});
+
+test('press rescue cancels a click across navigation but accepts first-session persistence', async () => {
+  const opened = [];
+  const storeState = { bridge: {}, cwd: '/work', sessionId: 'one', sessionPath: null, navigationRequestId: 0, navigationPending: false, messages: [], activities: [] };
+  const sandbox = await loadRescue({ storeState, opened });
+  const down = sandbox.__handlers.find(([type]) => type === 'pointerdown')[1];
+  const up = sandbox.__handlers.find(([type]) => type === 'pointerup')[1];
+  const link = new sandbox.Element();
+  link.closest = () => ({ getAttribute: () => 'report.html' });
+  down(pointer('pointerdown', { target: link }));
+  storeState.navigationRequestId++;
+  up(pointer('pointerup', { target: link }));
+  assert.equal(opened.length, 0);
+  down(pointer('pointerdown', { target: link }));
+  storeState.sessionPath = '/sessions/one.jsonl';
+  up(pointer('pointerup', { target: link }));
+  assert.equal(opened.length, 1);
 });

@@ -1,7 +1,7 @@
 import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
 import { ExitPresence } from './ExitPresence';
 import { buildConversationTreeIndex } from '@pidesktop/shared';
-import type { UiAppearanceState, UiSessionSearchResult, UiWindowClosePrompt, UiWindowClosePromptResponse, WorkspaceEntry } from '@pidesktop/shared';
+import type { ResultFileTarget, UiAppearanceState, UiSessionSearchResult, UiWindowClosePrompt, UiWindowClosePromptResponse, WorkspaceEntry } from '@pidesktop/shared';
 import { ChatView, type SearchMessageTarget } from './ChatView';
 import { ConversationHeader } from './ConversationHeader';
 import { ConversationSummaryProvider } from './ConversationSummaryLayout';
@@ -26,6 +26,7 @@ import { FolderProjectDropZone } from './FolderProjectDropZone';
 import { ResultFilePreviewDialogRoot } from './ResultFilePreviewDialog';
 import { WindowCloseDialog } from './WindowCloseDialog';
 import { installResultFilePressRescue } from '../resultFilePressRescue';
+import { resultFileSessionSnapshot, sameResultFileSession, type ResultFileSessionSnapshot } from '../resultFileContext';
 import { installInputModality } from '../inputModality';
 import { clampWorkbenchWidth } from '../workbenchReading';
 import type { WorkbenchOpenRequest, WorkbenchTab, WorkbenchTabRequest } from './WorkbenchSidePane';
@@ -502,6 +503,13 @@ export function AppShell() {
 		setWorkbenchOpen(true);
 		setWorkbenchTabRequest({ kind, requestId: ++navigationRequest.current });
 	}
+	function openHtmlResult(target: ResultFileTarget, origin: ResultFileSessionSnapshot): void {
+		const state = useChatStore.getState();
+		if (state.navigationPending || !sameResultFileSession(origin, resultFileSessionSnapshot(state))) return;
+		setMainView('chat');
+		setWorkbenchOpen(true);
+		setWorkbenchRequest({ cwd: target.cwd, path: target.path, htmlTarget: target, origin, requestId: ++navigationRequest.current });
+	}
 	function openSideChat(): void {
 		const state = useChatStore.getState();
 		const targetCwd = state.cwd;
@@ -565,6 +573,7 @@ export function AppShell() {
 				<div className="pd-chat-view-host"><ChatView compact navigationError={navigation.error} onOpenModelManagement={openModelManagement} /></div>
 				<div className="pd-notification-center"><div ref={setNotificationTarget} className="pd-extension-notification-slot" /></div>
 				</div>
+				<ResultFilePreviewDialogRoot />
 			</div>
 		</ExtensionDialogHost>
 	);
@@ -650,7 +659,7 @@ export function AppShell() {
 			<ExitPresence show={settingsOpen} surface="pd-settings-overlay">{settingsOpen && <Suspense fallback={null}><SettingsPanel initialPage={settingsInitialPage} modelManagementTarget={settingsInitialPage === 'model' ? modelManagementTarget : undefined} onClose={() => setSettingsOpen(false)} themePreference={themePreference} onThemePreferenceChange={setThemePreference} colorPreferences={colorPreferences} onColorPreferencesChange={setColorPreferences} colorSaveFailed={colorSaveFailed} /></Suspense>}</ExitPresence>
 			<ExitPresence show={searchOpen} surface="pd-search-widget">{searchOpen && <div className="pd-search-error-host"><ScopedErrorBoundary scope="search" onReset={() => setSearchOpen(false)}><Suspense fallback={null}><SearchDialog anchor={searchButtonRef.current} commands={searchCommands} onClose={() => setSearchOpen(false)} onSelectSession={selectSearchSession} onSelectFile={selectSearchFile} /></Suspense></ScopedErrorBoundary></div>}</ExitPresence>
 			<FolderProjectDropZone onAdded={revealAddedProjects} />
-			<ResultFilePreviewDialogRoot />
+			<ResultFilePreviewDialogRoot onOpenHtml={openHtmlResult} />
 			{windowClosePrompt && <WindowCloseDialog key={windowClosePrompt.id} prompt={windowClosePrompt} onRespond={respondWindowClose} />}
 		</div>
 		</WorkbenchSubagentsProvider>

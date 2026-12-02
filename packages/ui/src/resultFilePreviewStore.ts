@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 import type { ResultFileTarget } from '@pidesktop/shared';
+import { useChatStore } from './store';
+import { resultFileSessionSnapshot, type ResultFileSessionSnapshot } from './resultFileContext';
 
 /**
  * Result-file previews are opened from links deep inside the transcript, but the
@@ -10,12 +12,14 @@ import type { ResultFileTarget } from '@pidesktop/shared';
  */
 interface ResultFilePreviewState {
 	target: ResultFileTarget | null;
+	origin: ResultFileSessionSnapshot | null;
 	open(target: ResultFileTarget): void;
 	close(): void;
 }
 
 export const useResultFilePreviewStore = create<ResultFilePreviewState>(set => ({
 	target: null,
-	open: target => set({ target }),
-	close: () => set({ target: null }),
+	origin: null,
+	open: target => set({ target, origin: resultFileSessionSnapshot(useChatStore.getState()) }),
+	close: () => set({ target: null, origin: null }),
 }));

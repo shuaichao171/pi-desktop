@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import type { ResultFilePreview, WorkspaceCommandEvent, WorkspaceEntry, WorkspaceGitGraphCommit, WorkspaceGitStatus, WorkspaceGitSyncAction } from '@pidesktop/shared';
+import type { ResultFilePreview, ResultFileTarget, WorkspaceCommandEvent, WorkspaceEntry, WorkspaceGitGraphCommit, WorkspaceGitStatus, WorkspaceGitSyncAction } from '@pidesktop/shared';
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
 import { Icon } from './Icons';
@@ -21,12 +21,17 @@ import { contextMenuPosition, type ContextMenuPoint } from '../contextMenuPositi
 import { WorkbenchGitFeatures } from './WorkbenchGitFeatures';
 import { WorkspaceTerminalPane } from './WorkspaceTerminalPane';
 import { WorkbenchLauncherView, WorkbenchPageView, WorkbenchWebView } from './WorkbenchTabViews';
+import { WorkbenchHtmlPreview } from './WorkbenchHtmlPreview';
+import { resultFileSessionSnapshot, sameResultFileSession, type ResultFileSessionSnapshot } from '../resultFileContext';
+import { workspaceMemoryKey } from '../workbenchMemory';
 import { useWorkbenchSubagents } from './WorkbenchSubagentsContext';
 import { useWorkbenchMemory } from '../useWorkbenchMemory';
 import {
 	closeWorkbenchTab,
 	getActiveWorkbenchTab,
 	openFileWorkbenchTab,
+	openHtmlWorkbenchTab,
+	isHtmlResultPath,
 	openNewLauncherWorkbenchTab,
 	openPageWorkbenchTab,
 	openSingletonWorkbenchTab,
@@ -46,7 +51,7 @@ const OfficeFilePreview = lazy(() => import('./OfficeFilePreview'));
 
 export type WorkbenchTab = WorkbenchTabKind;
 type CommandRun = { id: string; command: string; cwd: string };
-export interface WorkbenchOpenRequest { cwd: string; path: string; requestId: number }
+export interface WorkbenchOpenRequest { cwd: string; path: string; requestId: number; htmlTarget?: ResultFileTarget; origin?: ResultFileSessionSnapshot }
 export interface WorkbenchTabRequest { kind: 'git' | 'launcher' | 'files' | 'terminal' | 'command' | 'page' | 'subagents'; requestId: number }
 
 let sharedTabsStore: WorkbenchTabsStore | undefined;
@@ -70,6 +75,7 @@ function tabIcon(item: WorkbenchTabItem) {
 		case 'page': return <Icon name="fileText" width="14" height="14" />;
 		case 'web': return <Icon name="globe" width="14" height="14" />;
 		case 'subagents': return <Icon name="subagents" width="14" height="14" />;
+		case 'html': return <Icon name="globe" width="14" height="14" />;
 	}
 }
 
@@ -425,6 +431,11 @@ export function WorkbenchSidePane({
 	useEffect(() => {
 		if (!open || !bridge || !openRequest || openRequest.cwd !== cwd || handledOpenRequest.current === openRequest.requestId) return;
 		handledOpenRequest.current = openRequest.requestId;
+		if (openRequest.origin && !sameResultFileSession(openRequest.origin, resultFileSessionSnapshot(useChatStore.getState()))) return;
+		if (isHtmlResultPath(openRequest.path)) {
+			mutateTabs(state => openHtmlWorkbenchTab(state, openRequest.htmlTarget ?? { cwd, path: openRequest.path }));
+			return;
+		}
 		setDirectory(parentDirectory(openRequest.path));
 		mutateTabs((state) => openFileWorkbenchTab(state, openRequest.path));
 		setFileRevision((value) => value + 1);
@@ -569,6 +580,10 @@ export function WorkbenchSidePane({
 			setFileSearch('');
 			setDirectory(entry.path);
 			setSelectedFile(null);
+			return;
+		}
+		if (isHtmlResultPath(entry.path)) {
+			mutateTabs(state => openHtmlWorkbenchTab(state, { cwd, path: entry.path }));
 			return;
 		}
 		setFileLoading(true); setFileError(null); setFileText(''); setOfficePreview(null);
@@ -888,7 +903,7 @@ export function WorkbenchSidePane({
 									tabIndex={isActive ? 0 : -1}
 									data-segment-key={item.kind}
 									className="pd-workbench-tab-main"
-									title={item.path ?? item.url ?? label}
+									title={item.target?.path ?? item.path ?? item.url ?? label}
 									onClick={() => mutateTabs((state) => ({ ...state, activeId: item.id }))}
 									onKeyDown={event => tabKeyDown(event, item.id)}
 								>
@@ -950,7 +965,7 @@ export function WorkbenchSidePane({
 						cwd={cwd}
 						gitChangeCount={gitStatus?.isRepository ? gitStatus.entries.length : 0}
 						onOpenFile={(path) => {
-							mutateTabs((state) => openFileWorkbenchTab(state, path));
+							mutateTabs((state) => isHtmlResultPath(path) ? openHtmlWorkbenchTab(state, { cwd, path }) : openFileWorkbenchTab(state, path));
 							setFileRevision((value) => value + 1);
 						}}
 						onOpenUrl={(url) => mutateTabs((state) => openWebWorkbenchTab(state, url))}
@@ -965,6 +980,11 @@ export function WorkbenchSidePane({
 				)}
 
 				<div ref={subagents?.setHost} className="pd-workbench-subagents-host" hidden={tab !== 'subagents'} />
+				{tabsState.tabs.filter(item => item.kind === 'html' && item.target && workspaceMemoryKey(item.target.cwd) === workspaceMemoryKey(cwd) && (item.id === activeTab.id || visitedTabs.has(item.id))).map(item => (
+					<div key={`${cwd}:${item.id}`} className="pd-workbench-tab-view" hidden={item.id !== activeTab.id}>
+						<WorkbenchHtmlPreview target={{ ...item.target!, cwd }} />
+					</div>
+				))}
 				{tabsState.tabs.filter(item => item.kind === 'page' && (item.id === activeTab.id || visitedTabs.has(item.id))).map(item => (
 					<div key={`${cwd}:${item.id}`} className="pd-workbench-tab-view" hidden={item.id !== activeTab.id}>
 					<WorkbenchPageView

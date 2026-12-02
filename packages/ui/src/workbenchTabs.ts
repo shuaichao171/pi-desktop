@@ -1,6 +1,7 @@
 import { workspaceMemoryKey } from './workbenchMemory.ts';
+import type { ResultFileTarget } from '@pidesktop/shared';
 
-export type WorkbenchTabKind = 'launcher' | 'git' | 'terminal' | 'files' | 'file' | 'command' | 'page' | 'web' | 'subagents';
+export type WorkbenchTabKind = 'launcher' | 'git' | 'terminal' | 'files' | 'file' | 'command' | 'page' | 'web' | 'subagents' | 'html';
 
 export interface WorkbenchTabItem {
 	id: string;
@@ -8,6 +9,8 @@ export interface WorkbenchTabItem {
 	title: string;
 	/** Workspace-relative file path for `file` tabs and for `page` tabs bound to a file (see `pathSaved`). */
 	path?: string;
+	/** Local HTML result target, including paths outside the workspace and resolution hints. */
+	target?: ResultFileTarget;
 	/**
 	 * `page` tabs: `path` was recorded by a successful write or by reopening a clean page, never by a
 	 * title keystroke. Older builds bound `path` on every title change, so only a saved path may be
@@ -169,6 +172,50 @@ export function openFileWorkbenchTab(state: WorkbenchTabsState, path: string): W
 	return insertTab(state, { id: nextTabId('file'), kind: 'file', title: fileTabTitle(normalized), path: normalized });
 }
 
+export function isHtmlResultPath(path: string): boolean { return /\.html?$/i.test(path); }
+
+function localResultPath(value: unknown): value is string {
+	return typeof value === 'string' && Boolean(value.trim()) && value.length <= 32_768
+		&& !/[\u0000-\u001f\u007f<>|?*]/.test(value) && !/^[\\/]{2}/.test(value)
+		&& !/:/.test(value.replace(/^[a-z]:[\\/]/i, ''));
+}
+
+/** Persist only local paths, never an active URL or cached HTML content. */
+function sanitizeHtmlTarget(value: unknown): ResultFileTarget | null {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const target = value as Record<string, unknown>;
+	if (!localResultPath(target.cwd) || !/^(?:[a-z]:[\\/]|\/)/i.test(target.cwd)
+		|| !localResultPath(target.path) || !isHtmlResultPath(target.path)) return null;
+	const candidates = Array.isArray(target.candidates) ? target.candidates.filter((path): path is string => localResultPath(path) && /^(?:[a-z]:[\\/]|\/)/i.test(path)).slice(0, 8) : [];
+	const line = Number.isSafeInteger(target.line) && Number(target.line) > 0 ? Number(target.line) : undefined;
+	const column = line && Number.isSafeInteger(target.column) && Number(target.column) > 0 ? Number(target.column) : undefined;
+	return { cwd: target.cwd, path: target.path, ...(line ? { line } : {}), ...(column ? { column } : {}), ...(candidates.length ? { candidates } : {}) };
+}
+
+function htmlTargetKey(target: ResultFileTarget): string {
+	const path = target.path.replace(/\\/g, '/');
+	const absolute = /^(?:[a-z]:\/|\/|~\/)/i.test(path) ? path : `${target.cwd.replace(/\\/g, '/')}/${path}`;
+	const parts: string[] = [];
+	for (const part of absolute.split('/')) {
+		if (part === '.') continue;
+		if (part === '..' && parts.length > 1) parts.pop();
+		else parts.push(part);
+	}
+	return `${workspaceMemoryKey(target.cwd)}\0${workspaceMemoryKey(parts.join('/'))}`;
+}
+
+export function openHtmlWorkbenchTab(state: WorkbenchTabsState, input: ResultFileTarget): WorkbenchTabsState {
+	const target = sanitizeHtmlTarget(input);
+	if (!target) return state;
+	const existing = state.tabs.find(item => item.kind === 'html' && item.target && htmlTargetKey(item.target) === htmlTargetKey(target));
+	if (existing) {
+		// A later conversation may supply a new fallback for the same short filename.
+		const changedHints = JSON.stringify(existing.target?.candidates ?? []) !== JSON.stringify(target.candidates ?? []);
+		return { ...state, activeId: existing.id, tabs: changedHints ? state.tabs.map(item => item.id === existing.id ? { ...item, target } : item) : state.tabs };
+	}
+	return insertTab(state, { id: nextTabId('html'), kind: 'html', title: fileTabTitle(target.path), target });
+}
+
 export function openWebWorkbenchTab(state: WorkbenchTabsState, url: string): WorkbenchTabsState {
 	const normalized = normalizeWebUrlInput(url);
 	if (!normalized) return state;
@@ -258,11 +305,15 @@ function sanitizeTab(raw: unknown): WorkbenchTabItem | null {
 	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
 	const item = raw as Record<string, unknown>;
 	const kind = item.kind;
-	if (kind !== 'launcher' && kind !== 'git' && kind !== 'terminal' && kind !== 'files' && kind !== 'file' && kind !== 'command' && kind !== 'page' && kind !== 'web' && kind !== 'subagents') {
+	if (kind !== 'launcher' && kind !== 'git' && kind !== 'terminal' && kind !== 'files' && kind !== 'file' && kind !== 'command' && kind !== 'page' && kind !== 'web' && kind !== 'subagents' && kind !== 'html') {
 		return null;
 	}
 	const id = typeof item.id === 'string' && item.id.trim() ? item.id.slice(0, 64) : nextTabId(kind);
 	const title = typeof item.title === 'string' && item.title.trim() ? item.title.slice(0, 200) : kind;
+	if (kind === 'html') {
+		const target = sanitizeHtmlTarget(item.target);
+		return target ? { id, kind, title: fileTabTitle(target.path), target } : null;
+	}
 	if (kind === 'file') {
 		if (!isSafeRelativePath(item.path)) return null;
 		return { id, kind, title: fileTabTitle(item.path), path: item.path };
@@ -374,6 +425,11 @@ export class WorkbenchTabsStore {
 	write(cwd: string, state: WorkbenchTabsState): void {
 		const key = workspaceMemoryKey(cwd);
 		if (!key) return;
+		// A forged cache entry must not restore a result owned by another workspace.
+		const tabs = state.tabs.filter(tab => tab.kind !== 'html' || tab.target && workspaceMemoryKey(tab.target.cwd) === key);
+		if (tabs.length !== state.tabs.length) {
+			state = tabs.length ? { tabs, activeId: tabs.some(tab => tab.id === state.activeId) ? state.activeId : tabs[0]!.id } : createInitialWorkbenchTabs('新标签页');
+		}
 		this.entries.delete(key);
 		this.entries.set(key, state);
 		while (this.entries.size > MAX_STORED_WORKSPACES) {

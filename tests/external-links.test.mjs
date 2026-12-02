@@ -101,3 +101,27 @@ test('every renderer surface installs the navigation guard', () => {
     assert.match(source, /guardExternalNavigation\(/, `${name} must route transcript links through guardExternalNavigation`);
   }
 });
+
+test('HTML preview frames cannot navigate out or open an external browser, while reloads and web tabs remain available', () => {
+  opened.length = 0;
+  const surface = fakeSurface('file:///app/index.html?mode=pai');
+  guardExternalNavigation(surface);
+  const preview = { url: 'file:///app/html-preview.html' };
+  const frameNavigate = (frame, url, extra = {}) => {
+    let prevented = false;
+    surface.handlers['will-frame-navigate']({ frame, url, isMainFrame: false, ...extra, preventDefault() { prevented = true; } });
+    return prevented;
+  };
+  for (const url of ['https://example.com/leak', 'file:///app/index.html', `${preview.url}?leak=value`, 'data:text/html,hello', 'about:blank']) {
+    assert.equal(frameNavigate(preview, url), true);
+  }
+  assert.equal(frameNavigate(preview, preview.url), false, 'an explicit iframe reload stays in the container');
+  assert.equal(frameNavigate({ url: 'about:blank' }, preview.url), false, 'initial container loading is allowed');
+  assert.equal(frameNavigate({ url: 'https://example.com' }, 'https://example.org'), false, 'ordinary web tabs retain their navigation');
+  assert.equal(frameNavigate({ url: surface.getURL() }, 'https://example.com', { isMainFrame: true, initiator: preview }), true);
+  assert.deepEqual(surface.openWindow({ url: 'https://example.com', referrer: { url: preview.url } }), { action: 'deny' });
+  let prevented = false;
+  surface.handlers['will-navigate']({ initiator: preview, preventDefault() { prevented = true; } }, 'https://example.com');
+  assert.equal(prevented, true);
+  assert.deepEqual(opened, []);
+});

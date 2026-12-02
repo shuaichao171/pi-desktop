@@ -2,6 +2,7 @@ import { parseResultFileReference } from './resultFileReferences';
 import { resultFileCandidates } from './resultFileCandidates';
 import { useChatStore } from './store';
 import { useResultFilePreviewStore } from './resultFilePreviewStore';
+import { resultFileSessionSnapshot, sameResultFileSession, type ResultFileSessionSnapshot } from './resultFileContext';
 
 /**
  * A click is only dispatched when its mousedown and mouseup land on the same
@@ -12,7 +13,7 @@ import { useResultFilePreviewStore } from './resultFilePreviewStore';
  * rescue re-opens the preview from the recorded press when no click arrived.
  */
 let installed = false;
-let press: { href: string; x: number; y: number } | null = null;
+let press: { href: string; x: number; y: number; origin: ResultFileSessionSnapshot } | null = null;
 
 function openFromPress(href: string): void {
 	const state = useChatStore.getState();
@@ -33,12 +34,13 @@ export function installResultFilePressRescue(): void {
 		const target = event.target instanceof Element ? event.target : null;
 		const link = target?.closest('a.pd-result-file-link');
 		const href = link?.getAttribute('href');
-		press = typeof href === 'string' && href ? { href, x: event.clientX, y: event.clientY } : null;
+		press = typeof href === 'string' && href ? { href, x: event.clientX, y: event.clientY, origin: resultFileSessionSnapshot(useChatStore.getState()) } : null;
 	}, true);
 	window.addEventListener('pointerup', (event: PointerEvent) => {
 		const pending = press;
 		press = null;
 		if (!pending || event.button !== 0) return;
+		if (!sameResultFileSession(pending.origin, resultFileSessionSnapshot(useChatStore.getState()))) return;
 		// A drag that moved away from the link is a selection, not a click.
 		if (Math.abs(event.clientX - pending.x) > 6 || Math.abs(event.clientY - pending.y) > 6) return;
 		// The normal path lets the link's own click handler run first; when the

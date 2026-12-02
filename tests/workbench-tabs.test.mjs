@@ -10,6 +10,7 @@ import {
 	MAX_STORED_PAGE_CHARS,
 	normalizeWebUrlInput,
 	openFileWorkbenchTab,
+	openHtmlWorkbenchTab,
 	openNewLauncherWorkbenchTab,
 	openPageWorkbenchTab,
 	openSingletonWorkbenchTab,
@@ -33,6 +34,57 @@ test('normalizeWebUrlInput distinguishes web addresses from source file names an
 	]) {
 		assert.equal(normalizeWebUrlInput(nonUrl), null, `${nonUrl} must not be treated as a web URL`);
 	}
+});
+
+test('HTML result tabs retain absolute paths and candidates, deduplicate clicks, and preserve other tabs', () => {
+	let state = openPageWorkbenchTab(createInitialWorkbenchTabs('New'), 'draft.md');
+	const draftId = state.activeId;
+	state = updateWorkbenchTab(state, draftId, { content: 'Keep me', dirty: true });
+	const target = { cwd: 'C:/work', path: 'D:\\output\\report.HTML', candidates: ['D:/fallback/report.HTML'], line: 7, column: 2 };
+	state = openHtmlWorkbenchTab(state, target);
+	assert.deepEqual(getActiveWorkbenchTab(state).target, target);
+	assert.equal(getActiveWorkbenchTab(state).title, 'report.HTML');
+	const htmlId = state.activeId;
+	state = openHtmlWorkbenchTab(state, { ...target, path: 'd:/output/report.html' });
+	assert.equal(state.activeId, htmlId);
+	assert.equal(state.tabs.length, 2);
+	assert.equal(state.tabs.find(tab => tab.id === draftId).content, 'Keep me');
+	state = openHtmlWorkbenchTab(state, { cwd: 'C:/work', path: './local.htm' });
+	const localId = state.activeId;
+	state = openHtmlWorkbenchTab(state, { cwd: 'c:/WORK', path: 'C:/work/local.htm' });
+	assert.equal(state.activeId, localId);
+	assert.equal(state.tabs.length, 3);
+	const store = new WorkbenchTabsStore();
+	store.write('C:/work', state);
+	const restored = new WorkbenchTabsStore(store.serialize());
+	assert.deepEqual(restored.read('c:/work', 'New').tabs.find(tab => tab.id === htmlId).target, target);
+	assert.equal(restored.read('C:/elsewhere', 'New').tabs[0].kind, 'launcher');
+	state = openHtmlWorkbenchTab(state, { cwd: 'C:/work', path: 'missing.html', candidates: ['D:/first/missing.html'] });
+	const fallbackId = state.activeId;
+	state = openHtmlWorkbenchTab(state, { cwd: 'C:/work', path: 'missing.html', candidates: ['D:/second/missing.html'] });
+	assert.equal(state.activeId, fallbackId);
+	assert.deepEqual(getActiveWorkbenchTab(state).target.candidates, ['D:/second/missing.html'], 'reopening uses the current conversation hints');
+});
+
+test('HTML tab restoration rejects URLs, network paths and mismatched workspace targets', () => {
+	const invalid = [
+		{ cwd: 'https://example.com', path: 'report.html' },
+		{ cwd: '//server/share', path: 'report.html' },
+		{ cwd: 'C:relative', path: 'report.html' },
+		{ cwd: '/work', path: 'https://example.com/report.html' },
+		{ cwd: '/work', path: 'file:///tmp/report.html' },
+		{ cwd: '/work', path: '//server/share/report.html' },
+		{ cwd: '/work', path: '\\\\server\\share\\report.html' },
+		{ cwd: '/work', path: 'javascript:report.html' },
+		{ cwd: '/work', path: 'report.txt' },
+		{ cwd: '/other', path: 'report.html' },
+	];
+	for (const target of invalid) {
+		const restored = new WorkbenchTabsStore(JSON.stringify([['/work', { activeId: 'html', tabs: [{ id: 'html', kind: 'html', title: 'report', target }] }]]));
+		assert.equal(restored.read('/work', 'New').tabs[0].kind, 'launcher', JSON.stringify(target));
+	}
+	const state = openHtmlWorkbenchTab(createInitialWorkbenchTabs('New'), { cwd: '/work', path: '../output/report.html', candidates: ['https://example.com/x.html', '//server/x.html', '/output/report.html'] });
+	assert.deepEqual(getActiveWorkbenchTab(state).target.candidates, ['/output/report.html']);
 });
 
 test('opening tools, files, URLs and pages replaces an active launcher tab and deduplicates singletons', () => {
