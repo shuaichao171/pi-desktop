@@ -155,6 +155,26 @@ test('search shows skipped files separately from budget truncation and discloses
   assert.ok(search.labels().includes('search.skipped'));
   assert.ok(search.labels().includes('search.ignoredDirectories'));
   assert.ok(!search.labels().includes('search.truncated'));
+  const disclosure = search.nodes().find(node => node.type === 'details' && node.props.className === 'pd-search-coverage');
+  assert.ok(disclosure);
+  assert.notEqual(disclosure.props.open, true, 'search-coverage details do not displace results by default');
+});
+
+test('collapsed secondary filters keep their active count and still constrain the next search', async () => {
+  const calls = [];
+  const search = mountSearch({
+    searchSessionsPage: async request => { calls.push(request); return { sessions: [], truncated: false }; },
+    cancelDataSearch: async () => {},
+  });
+  search.query('# needle'); search.runTimers(); await new Promise(resolve => setImmediate(resolve)); search.render();
+  const disclosure = search.nodes().find(node => node.type === 'details' && node.props.className === 'pd-search-filter-options');
+  assert.ok(disclosure);
+  assert.notEqual(disclosure.props.open, true);
+  assert.equal(search.nodes().some(node => node.props.className === 'pd-search-filter-count'), false);
+  search.nodes().find(node => node.props['aria-label'] === 'search.archiveScope').props.onChange({ target: { value: 'only' } });
+  search.render(); search.runTimers(); await new Promise(resolve => setImmediate(resolve)); search.render();
+  assert.equal(calls.at(-1).archived, 'only');
+  assert.equal(search.nodes().find(node => node.props.className === 'pd-search-filter-count').props.children, 1);
 });
 
 test('keyboard retry refreshes only the failed search source and preserves successful file rows', async () => {

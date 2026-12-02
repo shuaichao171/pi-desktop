@@ -13,6 +13,8 @@ export default async function automationLayoutScenarios(review) {
     const task={id:'active-plan',name:'项目提交审查',prompt:'检查项目最近的提交，列出需要关注的变更。',cwd,model:null,thinkingLevel:null,schedule:{kind:'interval',minutes:60},timeZone:'Asia/Shanghai',enabled:true,createdAt:'2026-11-28T00:00:00Z',updatedAt:'2026-11-30T00:00:00Z',nextRunAt:'2026-12-02T01:00:00Z',lastRunAt:'2026-12-01T01:00:00Z',scheduledRunCount:1,misfireGraceMinutes:30,maxScheduledRuns:3,dispatchRetryLimit:2};
     const run=(id,status,extra={})=>({id,automationId:task.id,name:task.name,cwd,trigger:'schedule',status,startedAt:'2026-12-01T01:00:00Z',finishedAt:status==='retrying'?null:'2026-12-01T01:01:00Z',sessionId:null,sessionPath:null,summary:'',error:null,attempts:1,scheduledAt:'2026-12-01T01:00:00Z',...extra});
     state.snapshot={revision:1,automations:[task,{...task,id:'paused-plan',name:'每周项目摘要',prompt:'整理本周的项目变化和待办事项。',enabled:false,nextRunAt:null,schedule:{kind:'weekly',days:[5],time:'17:00'}},{...task,id:'completed-plan',name:'阶段检查已完成',enabled:false,nextRunAt:null,scheduledRunCount:3,completedAt:'2026-12-01T01:01:00Z'}],runs:[run('retry-record','retrying',{attempts:2,retryAt:'2026-12-01T01:02:00Z',dispatchState:'not-started',error:'派发前连接暂时失败，尚未调用模型'}),run('completed-record','succeeded',{automationId:'completed-plan',name:'阶段检查已完成',summary:'## 第三次检查\n- 全部通过',counted:true})]};
+    state.snapshot.automations.find(item=>item.id==='completed-plan').prompt='检查项目最近的提交，列出需要关注的变更、测试结果与后续待办，并保留可追溯的文件位置。'.repeat(12);
+    state.snapshot.runs.find(item=>item.id==='completed-record').summary=['## 第三次检查','','项目检查已完成，所有核心测试均通过；以下记录说明验证范围、执行结果以及后续需要人工确认的内容。'.repeat(10),'','- 全部通过','- 完整结果保留在运行详情中'].join('\n');
     const publish=()=>{state.snapshot.revision++;fixture.emit('onAutomationChanged',state.snapshot);return clone(state.snapshot);};
     state.publish=publish;
     bridge.getAutomationSnapshot=async()=>clone(state.snapshot);
@@ -110,7 +112,14 @@ export default async function automationLayoutScenarios(review) {
   await review.assert('(() => { const card=document.querySelector(".pd-automation-card"),resume=[...card.querySelectorAll("footer button")].find(button=>button.textContent.trim()==="启用"); return card.querySelector(".pd-automation-status.is-completed") !== null && resume.disabled && card.textContent.includes("编辑计划或提高次数上限"); })()', 'Completed tasks retain their distinct state and require editing before re-enabling');
   await review.click('.pd-automation-card-history');
   await review.waitFor('Boolean(document.querySelector("[data-run-id=completed-record]"))');
+  await review.assert('!document.querySelector(".pd-automation-history-task").open && !document.querySelector("[data-run-id=completed-record] .pd-automation-run-details").open', 'Task instructions and completed run bodies are initially collapsed');
+  await review.assert('(() => { const prompt=document.querySelector(".pd-automation-history-preview"),result=document.querySelector("[data-run-id=completed-record] .pd-automation-run-preview"); return prompt.scrollHeight > prompt.clientHeight && prompt.getBoundingClientRect().height <= parseFloat(getComputedStyle(prompt).lineHeight)*2+1 && result.scrollWidth > result.clientWidth && result.getBoundingClientRect().height < parseFloat(getComputedStyle(result).fontSize)*2; })()', 'Long task prompts stay within two lines and long run summaries stay on one line');
+  await review.screenshot('automation-history-collapsed');
+  await review.click('[data-run-id=completed-record] .pd-automation-run-details > summary');
+  await review.assert('document.querySelector("[data-run-id=completed-record] .pd-automation-run-details").open', 'The first click expands the full run result');
   await review.assert('document.querySelector("[data-run-id=completed-record] .pd-automation-run-duration").textContent.includes("1 分钟") && document.querySelector("[data-run-id=completed-record] .pd-automation-run-summary h2").textContent.includes("第三次检查")', 'Completed task history still renders duration and Markdown summaries');
+  await review.assert('document.querySelector("[data-run-id=completed-record] .pd-automation-run-summary").textContent.includes("完整结果保留在运行详情中")', 'Expanding a long run retains the complete result');
+  await review.screenshot('automation-history-expanded');
   await review.click('.pd-automation-history-dialog > header button');
   await review.click('.pd-automation-home');
   await review.waitFor('document.querySelectorAll(".pd-automation-template").length === 6');

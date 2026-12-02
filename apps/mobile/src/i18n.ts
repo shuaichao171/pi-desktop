@@ -124,6 +124,8 @@ const MESSAGES = {
   'chat.thinking': { zh: '思考过程', en: 'Thinking' },
   'chat.thinkingLive': { zh: '思考中…', en: 'Thinking…' },
   'chat.queued': { zh: '排队中 {n}', en: 'Queued {n}' },
+  'chat.queueAttachments': { zh: '{n} 个附件', en: '{n} attachment(s)' },
+  'chat.completedTools': { zh: '已完成 {n} 项操作', en: '{n} operations completed' },
   'chat.queueSteer': { zh: '插话', en: 'Steer' },
   'chat.queueRemove': { zh: '移除', en: 'Remove' },
   'chat.exit': { zh: '退出码 {n}', en: 'exit {n}' },

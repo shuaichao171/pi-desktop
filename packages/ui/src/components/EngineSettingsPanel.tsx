@@ -147,7 +147,7 @@ export function EngineSettingsPanel({ onDraftStateChange }: { onDraftStateChange
 	];
 
 	return <section className="pd-engine" data-setting="pi-engine" aria-labelledby={`${id}-title`}>
-		<div className="pd-settings-section-head"><h2 id={`${id}-title`}>{t('settings.engine')}</h2><p id={`${id}-description`}>{t('settings.engineDescription')}</p></div>
+		<div className="pd-settings-section-head"><h2 id={`${id}-title`}>{t('settings.engine')}</h2></div>
 		{loadError ? <div className="pd-engine-callout is-error" role="alert"><p>{t('settings.engineLoadFailed')}：{loadError}</p><button type="button" className="pd-btn pd-engine-button" onClick={() => setAttempt(value => value + 1)}>{t('projectCreate.retry')}</button></div>
 			: savedMode === null ? <p className="pd-engine-loading" role="status">{t('settings.engineLoading')}</p>
 			: <form className="pd-engine-form" onSubmit={event => { event.preventDefault(); if (dirty) void save(); }} aria-busy={pending !== null}>
@@ -156,16 +156,14 @@ export function EngineSettingsPanel({ onDraftStateChange }: { onDraftStateChange
 					<div className="pd-engine-status-copy">
 						<span className="pd-engine-status-label">{t('settings.engineStatus')}</span>
 						<strong>{active ? `${activeName} ${active.version ?? ''}`.trim() : t('settings.engineNotStarted')}</strong>
-						<p>{active
-							? (active.mode === 'custom' && active.path ? <code title={active.path}>{active.path}</code> : t('settings.engineActiveLine', { engine: t(active.mode === 'builtin' ? 'settings.engineActiveBuiltin' : 'settings.engineActiveCustom', { version: active.version ?? '—' }) }))
-							: t('settings.engineIdleLine')}</p>
+						{active?.mode === 'custom' && active.path && <p><code title={active.path}>{active.path}</code></p>}
+						{!active && <p>{t('settings.engineIdleLine')}</p>}
 					</div>
 					{active && !status?.pendingRestart && <span className="pd-engine-chip is-success">{t('settings.engineRunning')}</span>}
-					{status?.pendingRestart && <span className="pd-engine-chip is-warning">{t('settings.enginePendingBadge')}</span>}
 				</div>
 				{status?.pendingRestart && <div className="pd-engine-callout is-warning" role="status"><p>{t(saved ? 'settings.engineSavedRestart' : 'settings.enginePendingRestart')}</p>{restartButton('relaunch-app')}</div>}
 
-				<div className="pd-settings-section-head"><h3>{t('settings.engineMode')}</h3><p>{t('settings.engineModeDescription')}</p></div>
+				<div className="pd-settings-section-head"><h3>{t('settings.engineMode')}</h3></div>
 				<div className="pd-engine-modes" data-setting="engine-mode" role="radiogroup" aria-label={t('settings.engineMode')}>
 					{modes.map(item => <button key={item.value} type="button" role="radio" aria-checked={mode === item.value} className={mode === item.value ? 'is-selected' : ''} disabled={pending !== null}
 						onClick={() => { setMode(item.value); setError(null); setSaved(false); }}>
@@ -176,9 +174,9 @@ export function EngineSettingsPanel({ onDraftStateChange }: { onDraftStateChange
 				</div>
 
 				{mode === 'custom' && <div className="pd-engine-custom">
-					<div className="pd-settings-section-head"><h3>{t('settings.enginePath')}</h3><p>{t('settings.enginePathDescription')}</p></div>
+					<div className="pd-settings-section-head"><h3>{t('settings.enginePath')}</h3><p id={`${id}-path-description`}>{t('settings.enginePathDescription')}</p></div>
 					<div className="pd-engine-path">
-						<input name="piEngineDirectory" aria-label={t('settings.enginePath')} aria-describedby={`${id}-description`} value={path} disabled={disabled} autoComplete="off" spellCheck={false} title={path || undefined}
+						<input name="piEngineDirectory" aria-label={t('settings.enginePath')} aria-describedby={`${id}-path-description`} value={path} disabled={disabled} autoComplete="off" spellCheck={false} title={path || undefined}
 							placeholder={t('engine.pathPlaceholder')} onChange={event => { setPath(event.target.value); setError(null); setSaved(false); }} />
 						<button type="button" className="pd-btn pd-engine-button" data-action="choose-engine-directory" disabled={disabled} onClick={() => void chooseDirectory()}><Icon name="folder" width="14" height="14" />{t(pending === 'pick' ? 'projectCreate.choosing' : 'settings.engineChoose')}</button>
 						<button type="button" className="pd-btn pd-engine-button" data-action="check-engine-directory" disabled={disabled || !path.trim() || probing} onClick={() => runProbe(path)}>{t(probing ? 'settings.engineChecking' : 'settings.engineCheck')}</button>
@@ -190,14 +188,14 @@ export function EngineSettingsPanel({ onDraftStateChange }: { onDraftStateChange
 					</div>}
 					{!probing && probe && !probe.ok && <p className="pd-engine-callout is-error" role="alert">{t('settings.engineProbeProblems', { problems: probe.problems.join('；') })}</p>}
 					{probe && probe.warnings.length > 0 && <p className="pd-engine-callout is-warning" role="alert">{t('settings.engineWarnings', { warnings: probe.warnings.join('；') })}</p>}
-					<div className="pd-engine-notes">
-						<strong>{t('settings.engineNotes')}</strong>
+					<p className="pd-engine-note pd-engine-risk">{t('settings.engineRiskNote')}</p>
+					<details className="pd-engine-notes">
+						<summary>{t('settings.engineInstallationHelp')}</summary>
 						<ul>
 							<li className="pd-engine-note">{t('settings.engineInstallHint')}</li>
 							<li className="pd-engine-note">{t('settings.engineSharedNote')}</li>
-							<li className="pd-engine-note">{t('settings.engineRiskNote')}</li>
 						</ul>
-					</div>
+					</details>
 				</div>}
 
 				{error && <p className="pd-engine-callout is-error" role="alert">{error}</p>}

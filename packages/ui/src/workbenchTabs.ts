@@ -12,6 +12,8 @@ export interface WorkbenchTabItem {
 	path?: string;
 	/** Local HTML result target, including paths outside the workspace and resolution hints. */
 	target?: ResultFileTarget;
+	/** Canonical file returned by the preview service; subsequent reads stay bound to it. */
+	resolvedPath?: string;
 	/** A replaceable file preview; double-clicking its tab keeps it open. */
 	isPreview?: boolean;
 	/** Repeated links may locate the same line without reloading the reader. */
@@ -187,21 +189,53 @@ function sanitizeFileTarget(value: unknown): ResultFileTarget | null {
 	return { cwd: target.cwd, path: target.path, ...(line ? { line } : {}), ...(column ? { column } : {}), ...(candidates.length ? { candidates } : {}) };
 }
 
+/** Before resolution, hints are part of the identity: the same basename may name different files. */
+function fileTargetKey(target: ResultFileTarget): string {
+	return JSON.stringify([htmlTargetKey(target), (target.candidates ?? []).map(path => htmlTargetKey({ cwd: target.cwd, path }))]);
+}
+
 /** Transcript references and workspace files share one identity, independent of line location. */
 export function openResultFileWorkbenchTab(state: WorkbenchTabsState, input: ResultFileTarget, locationKey = 0): WorkbenchTabsState {
 	const target = sanitizeFileTarget(input);
 	if (!target) return state;
-	const key = htmlTargetKey(target);
-	const existing = state.tabs.find(item => item.kind === 'file' && (item.target || item.path) && htmlTargetKey(item.target ?? { cwd: target.cwd, path: item.path! }) === key);
+	const key = fileTargetKey(target);
+	const existing = state.tabs.find(item => item.kind === 'file' && (item.target || item.path) && (
+		fileTargetKey(item.target ?? { cwd: target.cwd, path: item.path! }) === key
+		|| (item.resolvedPath && htmlTargetKey({ cwd: target.cwd, path: item.resolvedPath }) === htmlTargetKey(target))
+	));
 	if (existing) {
-		// Keep the read identity stable across relative/absolute spellings; only the location changes.
+		// Only navigation changes. Never replace the resolution hints of a retained file.
 		const previousTarget = existing.target ?? { cwd: target.cwd, path: existing.path! };
-		const nextTarget = { ...target, path: previousTarget.path };
+		const nextTarget = { ...previousTarget, line: target.line, column: target.column };
 		return { tabs: state.tabs.map(item => item.id === existing.id ? { ...item, target: nextTarget, locationKey } : item), activeId: existing.id };
 	}
 	const previous = state.tabs.find(item => item.kind === 'file' && item.isPreview);
 	const tab: WorkbenchTabItem = { id: previous?.id ?? nextTabId('file'), kind: 'file', title: fileTabTitle(target.path), path: previewWorkspacePath(target.cwd, target.path) ?? undefined, target, isPreview: true, locationKey };
 	return previous ? { tabs: state.tabs.map(item => item.id === previous.id ? tab : item), activeId: tab.id } : insertTab(state, tab);
+}
+
+/** Bind a successful read to its real path, merging aliases without replacing a retained reader. */
+export function resolveFileWorkbenchTab(state: WorkbenchTabsState, id: string, input: ResultFileTarget, path: string): WorkbenchTabsState {
+	if (!localResultPath(path) || !/^(?:[a-z]:[\\/]|\/)/i.test(path)) return state;
+	const tab = state.tabs.find(item => item.id === id && item.kind === 'file');
+	if (!tab) return state;
+	const target = tab.target ?? { cwd: input.cwd, path: tab.path! };
+	// Preview slots are reused. A late read must not bind the next file in that slot.
+	if (fileTargetKey(target) !== fileTargetKey(input) || tab.resolvedPath) return state;
+	const key = htmlTargetKey({ cwd: input.cwd, path });
+	const existing = state.tabs.find(item => item.id !== id && item.kind === 'file' && item.resolvedPath
+		&& htmlTargetKey({ cwd: input.cwd, path: item.resolvedPath }) === key);
+	if (existing) {
+		const navigate = state.activeId === id;
+		return {
+			tabs: state.tabs.filter(item => item.id !== id).map(item => item.id === existing.id ? {
+				...item, isPreview: Boolean(item.isPreview && tab.isPreview),
+				...(navigate ? { target: { ...item.target!, line: target.line, column: target.column }, locationKey: tab.locationKey } : {}),
+			} : item),
+			activeId: navigate ? existing.id : state.activeId,
+		};
+	}
+	return { ...state, tabs: state.tabs.map(item => item.id === id ? { ...item, target, resolvedPath: path, path: previewWorkspacePath(input.cwd, path) ?? undefined } : item) };
 }
 
 export function pinFileWorkbenchTab(state: WorkbenchTabsState, id: string): WorkbenchTabsState {
@@ -353,7 +387,10 @@ function sanitizeTab(raw: unknown): WorkbenchTabItem | null {
 	if (kind === 'file') {
 		if (item.target) {
 			const target = sanitizeFileTarget(item.target);
-			return target ? { id, kind, title: fileTabTitle(target.path), path: previewWorkspacePath(target.cwd, target.path) ?? undefined, target } : null;
+			if (!target) return null;
+			const resolvedPath = localResultPath(item.resolvedPath) && /^(?:[a-z]:[\\/]|\/)/i.test(item.resolvedPath)
+				&& !target.candidates?.length && htmlTargetKey({ cwd: target.cwd, path: item.resolvedPath }) === htmlTargetKey(target) ? item.resolvedPath : undefined;
+			return { id, kind, title: fileTabTitle(target.path), path: previewWorkspacePath(target.cwd, target.path) ?? undefined, target, ...(resolvedPath ? { resolvedPath } : {}) };
 		}
 		if (!isSafeRelativePath(item.path)) return null;
 		return { id, kind, title: fileTabTitle(item.path), path: item.path };
@@ -391,6 +428,10 @@ function sanitizeTab(raw: unknown): WorkbenchTabItem | null {
 }
 
 function prepareTabForStorage(tab: WorkbenchTabItem, maxDraftChars: number): { tab: WorkbenchTabItem; truncated: boolean } {
+	if (tab.kind === 'file' && tab.target && tab.resolvedPath) {
+		// Restore the file that was actually read, never retry an old basename or fallback list.
+		return { tab: { ...tab, target: { ...tab.target, path: tab.resolvedPath, candidates: undefined } }, truncated: false };
+	}
 	if (tab.kind !== 'page') return { tab, truncated: false };
 	// Never cache saved clean file contents in localStorage; reopen reads authoritative content from disk.
 	if (tab.path && !tab.dirty) {

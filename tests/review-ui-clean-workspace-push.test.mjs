@@ -14,12 +14,18 @@ function buttons(node) {
   if (!node || typeof node !== 'object') return [];
   return [...(node.type === 'button' ? [node] : []), ...[node.props?.children].flat(Infinity).flatMap(buttons)];
 }
+function elements(node) {
+  if (!node || typeof node !== 'object') return [];
+  return [node, ...[node.props?.children].flat(Infinity).flatMap(elements)];
+}
 function mount(files, hasPush = true) {
-  const hooks = [], pushes = [], timers = [];
+  const hooks = [], pushes = [], commits = [], timers = [];
   let cursor = 0;
+  let tree;
   const slot = () => hooks[cursor++] ?? (hooks[cursor - 1] = {});
   const state = { cwd: '/workspace', bridge: {
     getWorkspaceCommitPreview: async () => ({ id: 'preview', branch: 'main', files }),
+    commitWorkspacePreview: async value => { commits.push(value); return 'abc123'; },
     ...(hasPush ? { syncWorkspaceGit: async action => { pushes.push(action); } } : {}),
   } };
   const exports = {};
@@ -40,11 +46,11 @@ function mount(files, hasPush = true) {
   });
   const render = () => {
     cursor = 0;
-    const tree = exports.ChatCommitDialog({ onClose() {} });
+    tree = exports.ChatCommitDialog({ onClose() {} });
     for (const item of hooks) if (item.pending) { item.pending = false; item.cleanup?.(); item.cleanup = item.callback(); }
     return buttons(tree);
   };
-  return { render, pushes };
+  return { render, pushes, commits, elements: () => elements(tree) };
 }
 
 test('a clean repository can push existing commits without manufacturing a new change', async () => {
@@ -63,4 +69,19 @@ test('clean-repository push remains disabled when the connected bridge does not 
   const push = app.render().find(button => button.props.children === 'chat.pushOnly');
   assert.ok(push);
   assert.equal(push.props.disabled, true);
+});
+
+test('the single commit action only pushes when the user opts in', async () => {
+  for (const withPush of [false, true]) {
+    const app = mount([{ path: 'src/app.ts', status: 'M' }]);
+    app.render(); await flush(); app.render();
+    app.elements().find(node => node.type === 'textarea').props.onChange({ target: { value: 'Update app' } });
+    app.elements().find(node => node.type === 'input' && node.props.type === 'checkbox').props.onChange({ target: { checked: withPush } });
+    const primary = app.render().filter(button => button.props.className?.includes('is-primary'));
+    assert.equal(primary.length, 1);
+    assert.equal(primary[0].props.disabled, false);
+    primary[0].props.onClick(); await flush();
+    assert.deepEqual(JSON.parse(JSON.stringify(app.commits)), [{ id: 'preview', message: 'Update app' }]);
+    assert.deepEqual(app.pushes, withPush ? ['push'] : []);
+  }
 });

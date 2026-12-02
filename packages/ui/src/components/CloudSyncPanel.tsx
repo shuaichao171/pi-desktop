@@ -133,12 +133,11 @@ export function CloudSyncPanel({ disabled }: { disabled: boolean }) {
 	const inputProps = { disabled: locked, autoComplete: 'off' as const };
 	const status = state?.status;
 	const summaryMeta = state?.configured
-		? `${t(KINDS.find((item) => item.value === (state.config?.kind ?? 'webdav'))?.labelKey ?? 'settings.cloudSyncWebdav')}${status?.lastUploadAt ? ` · ${formatTime(status.lastUploadAt, locale)}` : ''}`
+		? t(KINDS.find((item) => item.value === (state.config?.kind ?? 'webdav'))?.labelKey ?? 'settings.cloudSyncWebdav')
 		: '—';
 	return <details className="pd-cloud-sync">
 		<summary><span>{t('settings.cloudSyncTitle')}</span><span className="pd-cloud-sync-summary-meta">{summaryMeta}</span></summary>
 		<div className="pd-cloud-sync-body">
-			<p className="pd-settings-hint">{t('settings.cloudSyncHint')}</p>
 			<div className="pd-cloud-sync-grid">
 				<label className="pd-cloud-sync-field"><span>{t('settings.cloudSyncService')}</span>
 					<div className="pd-cloud-sync-kinds" role="group" aria-label={t('settings.cloudSyncService')}>

@@ -130,6 +130,7 @@ function HostCard({ env, onOpenChats }: { env: SavedRemoteEnvironment; onOpenCha
             />
             <TextAction label={t('hosts.addRoute')} onPress={addRoute} disabled={!routeInput.trim()} />
           </View>
+          <Text style={[styles.footnote, { color: theme.textMuted }]}>{t('hosts.routesHint')}</Text>
           <View style={styles.forget}>
             <TextAction label={t('hosts.forget')} tone="danger" onPress={confirmForget} />
           </View>
@@ -237,7 +238,6 @@ export function EnvironmentsScreen({ onBack, onPaired }: EnvironmentsScreenProps
             <View style={styles.cards}>{pairControls}</View>
           </>
         )}
-        <Text style={[styles.footnote, { color: theme.textMuted }]}>{t('hosts.routesHint')}</Text>
       </ScrollView>
     </View>
   );

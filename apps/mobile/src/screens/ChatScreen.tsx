@@ -5,6 +5,7 @@ import {
   KeyboardAvoidingView,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -25,6 +26,7 @@ import { ModelAgentSheet } from '../components/ModelAgentSheet';
 import { Markdown } from '../components/Markdown';
 import { copyText } from '../components/copy';
 import { TIMELINE_FOLLOW_THRESHOLD, timelineOffsetAfterGrowth } from '../components/timelineScroll';
+import { chatTimeline, type TimelineRow } from '../components/chatTimeline';
 import { Banner, Chip, EmptyState, FadeIn, Header, StatusDot, TextAction } from '../components/ui';
 
 export interface NewConversationDraft {
@@ -38,11 +40,6 @@ interface ChatScreenProps {
   newConversation: NewConversationDraft | null;
   onFirstPromptSent: (draft: NewConversationDraft) => void;
 }
-
-type TimelineRow =
-  | { readonly key: string; readonly kind: 'message'; readonly order: number; readonly message: UiMessage }
-  | { readonly key: string; readonly kind: 'tool'; readonly order: number; readonly activity: UiToolActivity }
-  | { readonly key: string; readonly kind: 'notices'; readonly order: number; readonly messages: UiMessage[] };
 
 const PREVIEW_LIMIT = 2000;
 const TIMELINE_SCROLL_ANCHOR = { minIndexForVisible: 0, autoscrollToTopThreshold: TIMELINE_FOLLOW_THRESHOLD };
@@ -214,6 +211,17 @@ const ToolRow = memo(function ToolRow({ activity }: { activity: UiToolActivity }
   );
 });
 
+const ToolGroup = memo(function ToolGroup({ activities }: { activities: readonly UiToolActivity[] }) {
+  const theme = useTheme();
+  const [open, setOpen] = useState(false);
+  return <View>
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} onPress={() => setOpen((value) => !value)} style={styles.tool}>
+      <Text style={[styles.toolTitle, { color: theme.textMuted }]}>{t('chat.completedTools', { n: activities.length })} {open ? '▴' : '▾'}</Text>
+    </Pressable>
+    {open ? activities.map((activity) => <ToolRow key={activity.id} activity={activity} />) : null}
+  </View>;
+});
+
 export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFirstPromptSent }: ChatScreenProps) {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
@@ -247,6 +255,7 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
   } = useRemote();
 
   const [busyMode, setBusyMode] = useState<'followUp' | 'steer'>('followUp');
+  const [queueOpen, setQueueOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const openPicker = useCallback(() => {
     setPickerOpen(true);
@@ -286,6 +295,7 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
     setSendError(null);
     setHistoryError(null);
     setDismissedSnapshotError(null);
+    setQueueOpen(false);
   }, [sessionKey]);
 
   useEffect(() => {
@@ -296,23 +306,7 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
 
   const timeline = useMemo<TimelineRow[]>(() => {
     if (isNew || !snapshot) return [];
-    const rows: TimelineRow[] = [
-      ...snapshot.messages.map((message) => ({ key: `m:${message.id}`, kind: 'message' as const, order: message.order, message })),
-      ...snapshot.activities.map((activity) => ({ key: `t:${activity.id}`, kind: 'tool' as const, order: activity.order, activity })),
-    ];
-    rows.sort((a, b) => a.order - b.order);
-    const folded: TimelineRow[] = [];
-    for (const row of rows) {
-      if (row.kind === 'message' && row.message.role === 'system') {
-        const previous = folded[folded.length - 1];
-        if (previous?.kind === 'notices') previous.messages.push(row.message);
-        else folded.push({ key: `n:${row.message.id}`, kind: 'notices', order: row.order, messages: [row.message] });
-        continue;
-      }
-      folded.push(row);
-    }
-    // The inverted list mounts the newest rows at offset zero.
-    return folded.reverse();
+    return chatTimeline(snapshot.messages, snapshot.activities);
   }, [isNew, snapshot?.messages, snapshot?.activities]);
 
   const sessionPath = snapshot?.sessionPath ?? null;
@@ -523,6 +517,8 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
         renderItem={({ item }) =>
           item.kind === 'tool' ? (
             <ToolRow activity={item.activity} />
+          ) : item.kind === 'tools' ? (
+            <ToolGroup activities={item.activities} />
           ) : item.kind === 'notices' ? (
             <NoticeGroup messages={item.messages} />
           ) : (
@@ -535,8 +531,12 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
 
       {!isNew && snapshot.queuedMessages.length > 0 ? (
         <View style={[styles.queue, { backgroundColor: theme.surface }]}>
-          <Text style={[styles.queueLabel, { color: theme.textMuted }]}>{t('chat.queued', { n: snapshot.queuedMessages.length })}</Text>
-          {snapshot.queuedMessages.map((q) => (
+          <Pressable accessibilityRole="button" accessibilityState={{ expanded: queueOpen }} onPress={() => setQueueOpen((value) => !value)} style={styles.queueToggle}>
+            <Text style={[styles.queueLabel, { color: theme.textMuted }]}>{t('chat.queued', { n: snapshot.queuedMessages.length })}</Text>
+            {!queueOpen ? <Text style={[styles.queuePreview, { color: theme.textSubtle }]} numberOfLines={1}>{snapshot.queuedMessages[0].text || t('chat.queueAttachments', { n: snapshot.queuedMessages[0].attachments?.length ?? 0 })}</Text> : null}
+            <Text style={{ color: theme.textMuted }}>{queueOpen ? '▴' : '▾'}</Text>
+          </Pressable>
+          {queueOpen ? <ScrollView style={styles.queueList} contentContainerStyle={styles.queueItems} nestedScrollEnabled keyboardShouldPersistTaps="handled">{snapshot.queuedMessages.map((q) => (
             <View key={q.id} style={styles.queueRow}>
               <View style={styles.flex}>
                 {q.text ? <Text style={{ color: theme.text, fontSize: font.small }} numberOfLines={1}>{q.text}</Text> : null}
@@ -555,7 +555,7 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
                 </>
               ) : null}
             </View>
-          ))}
+          ))}</ScrollView> : null}
         </View>
       ) : null}
 
@@ -663,6 +663,10 @@ const styles = StyleSheet.create({
   mono: { fontFamily: 'monospace', fontSize: 11, lineHeight: 16, padding: space.sm, borderRadius: radius.sm, overflow: 'hidden' },
   queue: { marginHorizontal: space.lg, marginBottom: space.sm, paddingHorizontal: space.md, paddingVertical: 10, borderRadius: radius.md, gap: 6 },
   queueLabel: { fontSize: font.caption, fontWeight: '600' },
+  queueToggle: { flexDirection: 'row', alignItems: 'center', gap: space.sm, minHeight: 32 },
+  queuePreview: { flex: 1, fontSize: font.caption },
+  queueList: { maxHeight: 180 },
+  queueItems: { gap: space.sm },
   queueRow: { flexDirection: 'row', alignItems: 'center', gap: space.md },
   composerWrap: { paddingHorizontal: space.md, paddingBottom: space.sm, paddingTop: space.xs, gap: space.sm },
   busyRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: space.sm, paddingHorizontal: space.xs },

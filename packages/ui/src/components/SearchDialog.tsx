@@ -114,6 +114,9 @@ export function SearchDialog({ anchor, commands, onClose, onSelectSession, onSel
 	const [fileMode, setFileMode] = useState<'path' | 'content'>('path');
 	const [caseSensitive, setCaseSensitive] = useState(false);
 	const [fileRefresh, setFileRefresh] = useState(0);
+	const activeFilterCount = scope === 'sessions'
+		? Number(archived !== 'all') + Number(Boolean(after)) + Number(Boolean(before)) + Number(otherBranches)
+		: Number(caseSensitive);
 	const requestKey = JSON.stringify([query, scope, cwd, workspaceFilter, archived, after, before, otherBranches, fileMode, caseSensitive, fileRefresh]);
 	const [sessions, setSessions] = useState<SearchState<SearchSession>>({ key: '', items: [], loading: false, truncated: false, error: null });
 	const [files, setFiles] = useState<SearchState<SearchFile>>({ key: '', items: [], loading: false, truncated: false, error: null });
@@ -368,8 +371,14 @@ export function SearchDialog({ anchor, commands, onClose, onSelectSession, onSel
 				<SegmentedIndicator activeKey={scope} className="pd-search-scopes" label={t('search.scopeLabel')}>
 					{SCOPES.map((value) => <button key={value} data-segment-key={value} type="button" className={`pd-search-scope${scope === value ? ' is-active' : ''}`} aria-pressed={scope === value} disabled={pending} onClick={() => chooseScope(value)}>{t(`search.scope.${value}`)}{value !== 'all' && <kbd aria-hidden="true">{PREFIXES[value]}</kbd>}</button>)}
 				</SegmentedIndicator>
-				{advanced && (scope === 'sessions' || scope === 'files') && <div className="pd-search-filters">
-					{scope === 'sessions' ? <><select aria-label={t('search.projectFilter')} value={workspaceFilter} onChange={(event) => setWorkspaceFilter(event.target.value)}><option value="">{t('search.allConversations')}</option>{projects.map((path) => <option key={path} value={path}>{pathLeaf(path)}</option>)}</select><select aria-label={t('search.archiveScope')} value={archived} onChange={(event) => setArchived(event.target.value as typeof archived)}><option value="all">{t('search.includeArchived')}</option><option value="exclude">{t('search.notArchived')}</option><option value="only">{t('search.archivedOnly')}</option></select><label>{t('search.from')}<input type="date" aria-label={t('search.fromDate')} value={after} onChange={(event) => setAfter(event.target.value)} /></label><label>{t('search.until')}<input type="date" aria-label={t('search.untilDate')} value={before} onChange={(event) => setBefore(event.target.value)} /></label><label><input type="checkbox" checked={otherBranches} onChange={(event) => setOtherBranches(event.target.checked)} />{t('search.includeOtherBranches')}</label></> : <><select aria-label={t('search.fileMode')} value={fileMode} onChange={(event) => setFileMode(event.target.value as typeof fileMode)}><option value="path">{t('search.filePaths')}</option><option value="content">{t('search.fileContent')}</option></select><label><input type="checkbox" checked={caseSensitive} onChange={(event) => setCaseSensitive(event.target.checked)} />{t('search.caseSensitive')}</label><button type="button" onClick={() => setFileRefresh((value) => value + 1)}>{t('search.refreshIndex')}</button><span>{t('search.rulesHint')}</span></>}
+				{advanced && (scope === 'sessions' || scope === 'files') && <div className="pd-search-filter-toolbar">
+					{scope === 'sessions' ? <select aria-label={t('search.projectFilter')} value={workspaceFilter} onChange={(event) => setWorkspaceFilter(event.target.value)}><option value="">{t('search.allConversations')}</option>{projects.map((path) => <option key={path} value={path}>{pathLeaf(path)}</option>)}</select> : <select aria-label={t('search.fileMode')} value={fileMode} onChange={(event) => setFileMode(event.target.value as typeof fileMode)}><option value="path">{t('search.filePaths')}</option><option value="content">{t('search.fileContent')}</option></select>}
+					<details key={scope} className="pd-search-filter-options">
+						<summary>{t('search.moreFilters')}{activeFilterCount > 0 && <span className="pd-search-filter-count">{activeFilterCount}</span>}</summary>
+						<div className="pd-search-filters">
+							{scope === 'sessions' ? <><select aria-label={t('search.archiveScope')} value={archived} onChange={(event) => setArchived(event.target.value as typeof archived)}><option value="all">{t('search.includeArchived')}</option><option value="exclude">{t('search.notArchived')}</option><option value="only">{t('search.archivedOnly')}</option></select><label>{t('search.from')}<input type="date" aria-label={t('search.fromDate')} value={after} onChange={(event) => setAfter(event.target.value)} /></label><label>{t('search.until')}<input type="date" aria-label={t('search.untilDate')} value={before} onChange={(event) => setBefore(event.target.value)} /></label><label><input type="checkbox" checked={otherBranches} onChange={(event) => setOtherBranches(event.target.checked)} />{t('search.includeOtherBranches')}</label></> : <><label><input type="checkbox" checked={caseSensitive} onChange={(event) => setCaseSensitive(event.target.checked)} />{t('search.caseSensitive')}</label><button type="button" onClick={() => setFileRefresh((value) => value + 1)}>{t('search.refreshIndex')}</button><span>{t('search.rulesHint')}</span></>}
+						</div>
+					</details>
 				</div>}
 				<div className="pd-search-body">
 					<div ref={listRef} id={`${id}-list`} className="pd-search-results" role="listbox" aria-label={t('search.results')} aria-busy={loading || pending}>
@@ -383,9 +392,12 @@ export function SearchDialog({ anchor, commands, onClose, onSelectSession, onSel
 					{!loading && !rows.length && !sessionError && !fileError && <div className="pd-search-empty"><Icon name="search" /><p>{scope === 'files' && !cwd ? t('search.noWorkspace') : scope === 'files' && !query ? t('search.filePrompt') : query ? t('search.noResults') : t('search.noRecent')}</p>{query && <span>{t('search.tryAnother')}</span>}</div>}
 					<div className="pd-search-sr-only" role="status">{loading ? t('search.loading') : `${t('search.results')}: ${currentSessions.length + currentFiles.length}. ${sessionError || fileError ? t('search.retry') : ''}`}</div>
 					{actionError && <div className="pd-search-error" role="alert">{t('search.actionError')} {actionError}</div>}
-					{!loading && skipped > 0 && <p className="pd-search-truncated" role="status">{t('search.skipped', { count: skipped })}</p>}
-					{!loading && wantFiles && files.key === requestKey && files.skipReasons && (files.skipReasons.binary + files.skipReasons.large + files.skipReasons.unreadable > 0) && <p className="pd-search-truncated">{t('search.skipReasons', { binary: files.skipReasons.binary, large: files.skipReasons.large, unreadable: files.skipReasons.unreadable })}</p>}
-					{!loading && ignoredDirectories?.length && <p className="pd-search-truncated">{t('search.ignoredDirectories', { directories: ignoredDirectories.join(', ') })}</p>}
+					{!loading && (skipped > 0 || Boolean(ignoredDirectories?.length) || wantFiles && files.key === requestKey && files.skipReasons && files.skipReasons.binary + files.skipReasons.large + files.skipReasons.unreadable > 0) && <details className="pd-search-coverage">
+						<summary>{t('search.coverageDetails')}</summary>
+						{skipped > 0 && <p>{t('search.skipped', { count: skipped })}</p>}
+						{wantFiles && files.key === requestKey && files.skipReasons && files.skipReasons.binary + files.skipReasons.large + files.skipReasons.unreadable > 0 && <p>{t('search.skipReasons', { binary: files.skipReasons.binary, large: files.skipReasons.large, unreadable: files.skipReasons.unreadable })}</p>}
+						{Boolean(ignoredDirectories?.length) && <p>{t('search.ignoredDirectories', { directories: ignoredDirectories!.join(', ') })}</p>}
+					</details>}
 					{!loading && ((scope === 'sessions' && sessionTruncated) || (scope === 'files' && fileTruncated)) && <p className="pd-search-truncated">{t('search.truncated')}</p>}
 					{scope === 'sessions' && sessions.key === requestKey && sessions.cursor && <button type="button" className="pd-search-load-more" disabled={sessionLoading} onClick={() => void loadMore('sessions')}>{t('search.loadMoreSessions')} ({currentSessions.length}/{sessions.total})</button>}
 					{scope === 'files' && files.key === requestKey && files.cursor && <button type="button" className="pd-search-load-more" disabled={fileLoading} onClick={() => void loadMore('files')}>{t('search.loadMoreFiles')} ({currentFiles.length}/{files.total})</button>}

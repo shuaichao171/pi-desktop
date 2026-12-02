@@ -59,6 +59,11 @@
 /* 手机远控 page: "install the app" beside "pairing" when there is room, stacked otherwise. */
 .pd-remote-panel.is-page { container-type: inline-size; gap: 24px; }
 .pd-remote-connect { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; }
+.pd-remote-connect.has-paired-devices { grid-template-columns: minmax(0, 1fr); }
+.pd-remote-app-download > summary { padding: 10px 0; cursor: pointer; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); }
+.pd-remote-app-download > .pd-settings-group { margin-top: 10px; }
+.is-page .pd-remote-app-download .pd-remote-app-card { flex-direction: row; text-align: left; align-items: flex-start; }
+.is-page .pd-remote-app-download .pd-remote-app-copy { align-items: flex-start; }
 @container (min-width: 820px) {
 	.pd-remote-connect { grid-template-columns: minmax(0, 340px) minmax(0, 1fr); gap: 24px; align-items: start; }
 }
@@ -101,6 +106,7 @@
 .pd-remote-connect > .pd-settings-group > .pd-settings-group-head h3 { display: flex; align-items: center; gap: 9px; }
 .pd-remote-connect > .pd-settings-group > .pd-settings-group-head h3::before { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; background: color-mix(in srgb, var(--pd-brand) 12%, transparent); color: var(--pd-brand); font-size: var(--pd-font-xs); content: '01'; }
 .pd-remote-connect > .pd-settings-group:last-child > .pd-settings-group-head h3::before { content: '02'; }
+.pd-remote-connect.has-paired-devices > .pd-settings-group > .pd-settings-group-head h3::before { content: none; }
 .is-page .pd-remote-app-card { flex-direction: column; align-items: center; gap: 20px; padding: 24px; text-align: center; }
 .is-page .pd-remote-app-copy { align-items: center; gap: 7px; }
 .is-page .pd-remote-app-copy strong { font-size: calc(var(--pd-font-base) + 2px); }
@@ -112,10 +118,6 @@
 .is-page .pd-remote-pairing-fields select { text-overflow: ellipsis; }
 .is-page .pd-remote-connect .pd-settings-row { padding: 20px; }
 .is-page .pd-remote-connect .pd-settings-row-copy { display: none; }
-.pd-remote-pairing-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; margin: 0 20px 20px; padding: 24px 18px; border: 1px dashed var(--pd-border); border-radius: 12px; text-align: center; color: var(--pd-text-subtle); }
-.pd-remote-pairing-empty > span { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 16px; background: color-mix(in srgb, var(--pd-text) 5%, transparent); color: var(--pd-text-weak); }
-.pd-remote-pairing-empty strong { font-size: var(--pd-font-caption); font-weight: var(--pd-weight-medium); }
-.pd-remote-pairing-empty p { margin: 0; max-width: 360px; font-size: var(--pd-font-sm); line-height: 1.7; color: var(--pd-text-weak); }
 .is-page .pd-remote-qr-box { align-items: center; gap: 20px; padding: 18px; border: 0; border-radius: 12px; }
 .is-page .pd-remote-qr-details strong { font-size: var(--pd-font-base); line-height: 1.6; }
 .pd-remote-pairing-expiry { display: flex; align-items: center; gap: 6px; }
@@ -145,6 +147,7 @@
 .pd-remote-advanced > .pd-remote-feedback { margin: 0 0 18px; }
 .is-page > .pd-remote-feedback { margin: 0; padding: 12px 16px; border-radius: 10px; border: 1px solid var(--pd-danger-border); background: var(--pd-danger-surface); overflow-wrap: anywhere; }
 @container (max-width: 600px) {
+  .is-page .pd-remote-app-download .pd-remote-app-card { flex-direction: column; }
   .is-page .pd-remote-status-card { flex-wrap: wrap; padding: 20px; }
   .is-page .pd-remote-service-actions { flex: 1 1 100%; flex-direction: row; justify-content: space-between; align-items: center; }
   .pd-remote-metrics { grid-template-columns: 1fr 1fr; padding: 18px 20px; row-gap: 18px; }

@@ -68,6 +68,10 @@
 .pd-mcp-switch:disabled { opacity: .5; cursor: not-allowed; }
 
 .pd-mcp-command { display: block; overflow: hidden; padding: 7px 10px; border-radius: var(--pd-radius-sm); background: var(--pd-code-surface, color-mix(in srgb, var(--pd-text) 5%, transparent)); color: var(--pd-text-subtle); font: var(--pd-font-xs)/1.6 var(--pd-font-mono, ui-monospace, Consolas, monospace); text-overflow: ellipsis; white-space: nowrap; }
+.pd-agent-help { color: var(--pd-text-subtle); font-size: var(--pd-font-sm); line-height: 1.6; }
+.pd-agent-help summary { width: fit-content; cursor: pointer; }
+.pd-agent-help summary:focus-visible { outline: 2px solid var(--pd-brand); outline-offset: 3px; }
+.pd-agent-help p { margin: 8px 0 0; }
 .pd-mcp-server > footer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .pd-mcp-footer-spacer { flex: 1; }
 

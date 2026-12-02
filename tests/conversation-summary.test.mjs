@@ -175,8 +175,8 @@ test('narrow agent row opens the panel and closes the popover while an empty fle
   assert.equal(app.popover(), undefined);
   app.state.subagentFleet = null;
   app.click('pd-conversation-summary-btn');
-  assert.equal(app.find('pd-summary-subagents-trigger').props.disabled, true);
-  assert.ok(textOf(app.find('pd-summary-agent-counts')).includes('chat.summary.subagentsEmpty'));
+  assert.equal(app.find('pd-summary-subagents-trigger'), undefined, 'an empty fleet does not occupy a disabled section');
+  assert.equal(app.find('pd-summary-agent-counts'), undefined);
 });
 
 test('source reads from a previous conversation cannot replace the new summary', async t => {

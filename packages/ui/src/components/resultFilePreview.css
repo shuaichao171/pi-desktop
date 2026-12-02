@@ -66,11 +66,21 @@
 .pd-result-file-preview.is-embedded .pd-result-file-preview-header { gap: 8px; padding: 12px 14px 8px; }
 .pd-result-file-preview.is-embedded .pd-result-file-preview-heading h2 { font-size: var(--pd-font-caption); }
 .pd-result-file-preview.is-embedded .pd-result-file-preview-heading p { margin-top: 2px; font-size: var(--pd-font-xs); }
-.pd-result-file-preview.is-embedded .pd-result-file-preview-actions { gap: 6px; padding: 0 14px 10px; }
+.pd-result-file-preview.is-embedded .pd-result-file-preview-actions { gap: 6px; padding: 8px 10px; }
 .pd-result-file-preview.is-embedded .pd-result-file-preview-actions > span { min-width: 0; }
 .pd-result-file-preview.is-embedded .pd-result-file-preview-actions > button { padding-inline: 7px; font-size: var(--pd-font-xs); }
 .pd-result-file-preview.is-embedded .pd-result-file-preview-markdown { padding: 20px; }
 .pd-result-file-preview.is-embedded .pd-result-file-preview-image { padding: 12px; }
+.pd-result-file-preview-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; unicode-bidi: plaintext; }
+.pd-result-file-preview-more { position: relative; flex: 0 0 auto; }
+.pd-result-file-preview-more > summary { display: grid; place-items: center; width: 30px; height: 30px; border-radius: var(--pd-radius-sm); cursor: pointer; list-style: none; }
+.pd-result-file-preview-more > summary::-webkit-details-marker { display: none; }
+.pd-result-file-preview-more > summary:hover, .pd-result-file-preview-more[open] > summary { background: var(--pd-surface-hover); }
+.pd-result-file-preview-more-content { position: absolute; z-index: 2; top: calc(100% + 4px); right: 0; display: flex; flex-direction: column; gap: 3px; width: max-content; max-width: min(260px, calc(100vw - 48px)); padding: 6px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-md); background: var(--pd-dialog); box-shadow: var(--pd-shadow-popover); }
+.pd-result-file-preview-more-content > span { padding: 4px 8px; color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
+.pd-result-file-preview-more-content > button { display: flex; align-items: center; gap: 8px; min-height: 30px; padding: 5px 8px; border: 0; border-radius: var(--pd-radius-sm); background: transparent; color: var(--pd-text); font: inherit; font-size: var(--pd-font-sm); text-align: left; }
+.pd-result-file-preview-more-content > button:hover:not(:disabled) { background: var(--pd-surface-hover); }
+.pd-result-file-preview-more > summary:focus-visible { outline: 2px solid var(--pd-focus-border); outline-offset: 2px; }
 
 /* Markdown sources: VS Code Monokai palette, fixed in both app themes. */
 .pd-result-file-preview-body.is-markdown {

@@ -559,13 +559,12 @@ export function WorkbenchWebView({
 						<Icon name="refresh" width="14" height="14" />
 					</button>
 				</HoverTooltip>
-				<HoverTooltip title={t('workbenchTabs.webOpenExternal')}>
+				<HoverTooltip title={t('workbenchTabs.webOpenExternal')} description={t('workbenchTabs.webEmbedHint')}>
 					<button type="button" className="pd-icon-button" aria-label={t('workbenchTabs.webOpenExternal')} onClick={openExternal}>
 						<Icon name="externalLink" width="14" height="14" />
 					</button>
 				</HoverTooltip>
 			</div>
-			<div className="pd-workbench-web-hint">{t('workbenchTabs.webEmbedHint')}</div>
 			{currentUrl && (
 				<iframe
 					key={`${tab.id}:${reloadKey}`}

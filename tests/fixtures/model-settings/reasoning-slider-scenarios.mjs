@@ -221,30 +221,85 @@ export default async function reasoningSliderScenarios(review) {
   await review.screenshot('reasoning-slider-orchestrator');
   await review.key('Escape');
 
-  // Pi retains its provider browser and exposes the same effort interaction.
+  // Pi adjusts effort only in its own compact picker; the catalog stays focused on models.
   await review.reloadWithFixture('window.__reasoningPi = true');
   await review.click('.pd-composer-thinking-trigger');
   const piSlider = '.is-thinking .pd-reasoning-slider';
+  const piPanel = '.pd-composer-config-popover.is-thinking';
   await review.waitFor(`Boolean(document.querySelector('${piSlider}'))`);
+  await review.assert(`(() => {
+    const popup = document.querySelector('${piPanel}');
+    const heading = popup.querySelector('.pd-reasoning-control-heading');
+    return popup.querySelector('.pd-composer-picker-head strong').textContent === '思考强度'
+      && heading.textContent.includes('GPT Review') && !heading.textContent.includes('思考强度')
+      && popup.querySelector('.pd-reasoning-control-description').textContent === '强度越高，思考通常越充分，响应可能更慢。'
+      && Math.abs(popup.getBoundingClientRect().width - 280) < 1;
+  })()`, 'The compact Pi picker names its model and explains effort without repeating the title');
   await review.evaluate(`document.querySelector('${piSlider}').focus()`);
   await review.key('End');
   await review.waitFor(`${f}.snapshot.thinkingLevel === 'high'`);
-  await review.assert(`${f}.calls.some(call => call.name === 'setThinkingLevel' && call.args[0] === 'high')`, 'Pi submits only its advertised thinking level');
+  await review.assert(`${f}.calls.some(call => call.name === 'setThinkingLevel' && call.args[0] === 'high')
+    && document.querySelector('${piPanel} .pd-reasoning-control-heading strong').textContent === '高'`, 'Pi submits only its advertised thinking level and updates the visible selection');
   await review.screenshot('reasoning-slider-pi-thinking');
-  await review.key('Escape');
-  await review.click(trigger);
-  const catalogSlider = '.is-model .pd-reasoning-slider';
-  await review.waitFor(`Boolean(document.querySelector('${catalogSlider}')) && Boolean(document.querySelector('.pd-composer-provider-browser'))`);
-  await review.evaluate(`document.querySelector('${catalogSlider}').focus()`);
   await review.key('Home');
   await review.waitFor(`${f}.snapshot.thinkingLevel === 'off'`);
-  await review.assert(`Boolean(document.querySelector('.pd-composer-picker-search')) && Boolean(document.querySelector('.pd-composer-provider-browser'))`, 'Pi keeps provider search and the model catalog alongside the common slider');
+  await review.key('Escape');
+  await review.assert(`document.activeElement === document.querySelector('.pd-composer-thinking-trigger')`, 'Closing the effort picker returns focus to its trigger');
+  await review.click(trigger);
+  await review.waitFor(`Boolean(document.querySelector('.pd-composer-provider-browser'))`);
+  await review.assert(`!document.querySelector('.is-model .pd-reasoning-control, .is-model [role=slider]')
+    && Boolean(document.querySelector('.pd-composer-picker-search'))
+    && Boolean(document.querySelector('.is-model .pd-composer-model-actions'))
+    && ${f}.snapshot.thinkingLevel === 'off'`, 'The Pi catalog keeps search, providers and management actions without a duplicate effort control');
   await review.screenshot('reasoning-slider-pi-catalog-dark');
   await review.viewport(520, 620);
   await review.evaluate("document.documentElement.dataset.theme = 'light'");
-  await review.assert(`(() => { const r = document.querySelector('.pd-composer-config-popover').getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; })()`, 'The Pi catalog with reasoning controls fits a narrow viewport');
+  await review.assert(`(() => { const r = document.querySelector('.pd-composer-config-popover').getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; })()`, 'The Pi model catalog fits a narrow viewport');
   await review.screenshot('reasoning-slider-pi-catalog-narrow-light');
   await review.key('Escape');
+
+  // Long model names and both translations must fit without pushing the level out of view.
+  await review.viewport(400, 620);
+  const longModelName = 'Review reasoning model with a deliberately long deployment name';
+  for (const locale of ['zh-CN', 'en-US']) {
+    const descriptionText = locale === 'zh-CN'
+      ? '强度越高，思考通常越充分，响应可能更慢。'
+      : 'Higher effort allows more reasoning, but may take longer.';
+    await review.reloadWithFixture(`localStorage.setItem('pi-desktop.locale', '${locale}'); ${f}.snapshot.modelName = ${JSON.stringify(longModelName)};`);
+    await review.click('.pd-composer-thinking-trigger');
+    await review.waitFor(`Boolean(document.querySelector('${piSlider}'))`);
+    await review.screenshot(`reasoning-slider-pi-thinking-narrow-${locale.toLowerCase()}`);
+    await review.record(`reasoning-slider-pi-thinking-narrow-${locale.toLowerCase()}-layout`, `(() => {
+      const popup = document.querySelector('${piPanel}');
+      const heading = popup.querySelector('.pd-reasoning-control-heading');
+      const description = popup.querySelector('.pd-reasoning-control-description');
+      return {
+        language: document.documentElement.lang,
+        viewport: { width: innerWidth, height: innerHeight },
+        popup: popup.getBoundingClientRect().toJSON(),
+        popupWidth: { client: popup.clientWidth, scroll: popup.scrollWidth },
+        heading: heading.textContent,
+        modelName: heading.querySelector('span').title,
+        selectedLevel: heading.querySelector('strong').getBoundingClientRect().toJSON(),
+        description: description.textContent,
+        descriptionWidth: { client: description.clientWidth, scroll: description.scrollWidth },
+      };
+    })()`);
+    await review.assert(`(() => {
+      const popup = document.querySelector('${piPanel}');
+      const rect = popup.getBoundingClientRect();
+      const heading = popup.querySelector('.pd-reasoning-control-heading');
+      const level = heading.querySelector('strong').getBoundingClientRect();
+      const description = popup.querySelector('.pd-reasoning-control-description');
+      return document.documentElement.lang === '${locale}'
+        && heading.textContent.includes(${JSON.stringify(longModelName)})
+        && rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight
+        && level.left >= rect.left && level.right <= rect.right
+        && popup.scrollWidth <= popup.clientWidth && description.scrollWidth <= description.clientWidth
+        && description.textContent === ${JSON.stringify(descriptionText)};
+    })()`, 'A long model name keeps the selected effort and translated explanation visible in a narrow window');
+    await review.key('Escape');
+  }
 }
 
 if (process.argv.includes('--check')) {

@@ -64,10 +64,13 @@
 @keyframes pd-engine-spin { to { transform: rotate(360deg); } }
 
 .pd-engine-notes { padding: 11px 14px; border-radius: var(--pd-radius-md); background: color-mix(in srgb, var(--pd-text) 4%, transparent); }
-.pd-engine-notes strong { display: block; margin-bottom: 6px; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); }
+.pd-engine-notes summary { color: var(--pd-text-subtle); font-size: var(--pd-font-sm); cursor: pointer; }
+.pd-engine-notes[open] summary { margin-bottom: 8px; }
+.pd-engine-notes summary:focus-visible { outline: 2px solid var(--pd-brand); outline-offset: 3px; }
 .pd-engine-notes ul { display: flex; flex-direction: column; gap: 4px; margin: 0; padding-left: 18px; }
 .pd-engine-note { color: var(--pd-text-subtle); font-size: var(--pd-font-sm); line-height: 1.6; overflow-wrap: anywhere; }
 .pd-engine-note::marker { color: var(--pd-text-weak); }
+.pd-engine-risk { margin: 0; }
 
 /* Save bar --------------------------------------------------------------------- */
 .pd-engine-savebar { position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 10px 10px 14px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-md); background: var(--pd-surface-raised, var(--pd-surface)); box-shadow: var(--pd-shadow-popover, 0 6px 20px rgb(0 0 0 / 18%)); }

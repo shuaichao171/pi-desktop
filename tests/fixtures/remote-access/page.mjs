@@ -1,5 +1,5 @@
 // Activity bar 手机远控: Home leads the rail; the phone button sits between the sidebar toggle and Automations,
-// opens the remote-control page (overview → install app beside pairing → devices → advanced settings) and
+// opens the remote-control page (overview → pairing → devices → optional installation/network settings) and
 // keeps its page on a second click; Home returns to the preserved chat.
 // node tests/fixtures/model-settings/run.mjs --run --theme=dark --scenario=../remote-access/page.mjs
 // node tests/fixtures/model-settings/run.mjs --run --theme=light --scenario=../remote-access/page.mjs
@@ -68,13 +68,6 @@ async function installRunningRemoteAccess() {
   bridge.refreshRemoteNetwork = async () => structuredClone(state);
 }
 
-const connectLayout = `(() => {
-  const [app, pairing] = [...document.querySelectorAll('.pd-remote-connect > .pd-settings-group')].map((group) => group.getBoundingClientRect());
-  if (!app || !pairing) return 'missing';
-  if (Math.abs(app.top - pairing.top) < 1 && app.right < pairing.left) return 'side-by-side';
-  return pairing.top >= app.bottom ? 'stacked' : 'overlapping';
-})()`;
-
 const railOrder =`[...document.querySelectorAll('.pd-activity-bar-top .pd-activity-item')].map((button) => [...button.classList].find((name) => name.startsWith('pd-activity-') && name !== 'pd-activity-item')).join(',')`;
 
 export default async function remoteControlPageScenarios(review) {
@@ -92,16 +85,16 @@ export default async function remoteControlPageScenarios(review) {
   await review.assert("document.querySelectorAll('.pd-activity-bar [aria-current=page]').length === 1 && document.querySelectorAll('.pd-activity-bar .is-active').length === 1 && document.querySelector('.pd-activity-sessions')?.disabled === true && Boolean(document.querySelector('.pd-activity-new-session'))", 'Remote is the sole current page while the unavailable sidebar toggle keeps its place');
   await review.assert(`${railOrder} === 'pd-activity-home,pd-activity-sessions,pd-activity-new-session,pd-activity-remote,pd-activity-automations,pd-activity-plugins'`, 'Opening remote control preserves the rail button order');
   await review.assert("(() => { const toggle = document.querySelector('.pd-activity-sessions'); return !toggle.hasAttribute('aria-controls') && !toggle.hasAttribute('aria-expanded') && toggle.getAttribute('aria-label') === '此页面没有侧栏'; })()", 'The unavailable sidebar toggle explains its state without announcing another page’s pane');
-  await review.assert("[...document.querySelectorAll('.pd-remote-page .pd-settings-group > .pd-settings-group-head h3')].map((h) => h.textContent).join(',') === '安装手机 App,手机配对,已配对设备,网络设置,私网与公网穿透'", 'The overview leads into app installation, pairing and devices, with network controls in advanced settings');
+  await review.assert("[...document.querySelectorAll('.pd-remote-page .pd-settings-group > .pd-settings-group-head h3')].map((h) => h.textContent).join(',') === '手机配对,已配对设备,安装手机 App,网络设置,私网与公网穿透'", 'Paired users see pairing and devices first, with app installation and network controls available on demand');
   await review.assert("document.querySelector('.pd-remote-overview')?.getAttribute('data-remote-status') === 'connected' && Boolean(document.querySelector('.pd-remote-metrics'))", 'The overview identifies an active phone connection and shows its metrics');
-  await review.assert("!document.querySelector('.pd-remote-advanced').open && Boolean(document.querySelector('.pd-remote-pairing-empty'))", 'Advanced network settings start collapsed and pairing has an explanatory empty state');
+  await review.assert("!document.querySelector('.pd-remote-advanced').open && !document.querySelector('.pd-remote-app-download').open && !document.querySelector('.pd-remote-pairing-empty')", 'Network and installation details start collapsed without a redundant pairing empty state');
   await review.assert("[...document.querySelectorAll('.pd-remote-page [data-session-id]')].map(node => node.dataset.sessionId).join(',') === 'phone-1,phone-2' && document.querySelector('[data-session-id=phone-2]').textContent.includes('离线')", 'The device list explicitly distinguishes online and offline phones');
   await review.assert("document.querySelector('.pd-sidebar')?.getBoundingClientRect().width <= 1", 'The remote overview does not compete with the conversation sidebar');
   await review.assert("!document.querySelector('.pd-remote-page [data-role=pairing-needs-server]')", 'No “turn on the service” hint while the service runs');
   await review.assert("!document.querySelector('.pd-remote-page [data-role=unreachable-note]')", 'No reachability warning while a LAN address is advertised');
   await review.assert("Boolean(document.querySelector('.pd-remote-page [data-testid=remote-app-download] svg[aria-label=\"Pi Desktop Remote 下载二维码\"]'))", 'The download card shows its QR');
   await review.assert("document.querySelector('.pd-remote-page [data-testid=remote-app-download]').textContent.includes('Android · 最新版本')", 'A non-release build points at the latest release');
-  await review.assert(`${connectLayout} === 'side-by-side'`, 'Installing the app sits beside pairing on a wide page');
+  await review.assert("document.querySelector('.pd-remote-connect').children.length === 1", 'Paired users keep the pairing controls in a single focused column');
   await review.assert("document.querySelector('.pd-remote-pairing-fields .is-device input').getBoundingClientRect().height <= 44", 'The device note remains a single-line input on a wide page');
   await review.screenshot('remote-page-top');
 
@@ -120,12 +113,14 @@ export default async function remoteControlPageScenarios(review) {
   await review.viewport(680, 900);
   await review.settle();
   await review.evaluate("document.querySelector('.pd-remote-page-scroll').scrollTop = 0");
-  await review.assert(`${connectLayout} === 'stacked'`, 'A narrow page stacks the download card above pairing');
+  await review.assert("!document.querySelector('.pd-remote-app-download').open", 'A narrow page also keeps installation instructions collapsed');
   await review.assert("document.querySelector('.pd-remote-pairing-fields .is-device input').getBoundingClientRect().height <= 44", 'The device note does not inherit a tall flex basis in a narrow layout');
   await review.assert("document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('.pd-remote-page-content, .pd-remote-overview, .pd-remote-connect')].every(node => node.scrollWidth <= node.clientWidth + 1)", 'The overview and connection cards fit a narrow window without horizontal overflow');
   await review.screenshot('remote-page-narrow');
+  await review.click('.pd-remote-app-download > summary');
   await review.evaluate("document.querySelector('.pd-remote-page [data-testid=remote-app-download]').closest('.pd-settings-group').scrollIntoView({ block: 'start' })");
   await review.screenshot('remote-page-narrow-connect');
+  await review.click('.pd-remote-app-download > summary');
   await review.viewport(1440, 1000);
   await review.settle();
 
@@ -143,13 +138,14 @@ export default async function remoteControlPageScenarios(review) {
   await review.click('.pd-remote-page [data-action=create-remote-pairing]');
   await review.waitFor("document.querySelector('.pd-remote-page .pd-remote-code-box')?.textContent.includes('192.168.1.23')");
   await review.evaluate("window.__remoteReview.state.pairingGrants = []; window.__remoteReview.publish()");
-  await review.waitFor("!document.querySelector('[data-testid=remote-pairing-qr]') && Boolean(document.querySelector('.pd-remote-pairing-empty'))");
+  await review.waitFor("!document.querySelector('[data-testid=remote-pairing-qr]') && !document.querySelector('[data-action=create-remote-pairing]').disabled");
   await review.click('.pd-remote-page [data-action=create-remote-pairing]');
   await review.waitFor("Boolean(document.querySelector('[data-testid=remote-pairing-qr]'))");
 
   // Service off: pairing explains what to do first.
   await review.evaluate("(() => { const s = window.__remoteReview.state; s.running = false; s.config = { ...s.config, enabled: false }; s.endpoints = []; s.sessions = []; window.__modelReview.emit('onRemoteAccessChanged', structuredClone(s)); })()");
-  await review.waitFor("Boolean(document.querySelector('.pd-remote-page [data-role=pairing-needs-server]')) && !document.querySelector('.pd-remote-page [data-testid=remote-pairing-qr]')");
+  await review.waitFor("document.querySelector('.pd-remote-overview').dataset.remoteStatus === 'off' && !document.querySelector('.pd-remote-page [data-testid=remote-pairing-qr]')");
+  await review.assert("!document.querySelector('.pd-remote-page [data-role=pairing-needs-server]') && !document.querySelector('.pd-remote-pairing-empty')", 'The service-off guidance appears once in the status card');
   await review.assert("document.querySelector('.pd-remote-overview').dataset.remoteStatus === 'off' && document.querySelector('[data-action=create-remote-pairing]').disabled", 'An off server clearly disables pairing');
   await review.assert("!document.querySelector('.pd-remote-page [data-testid=remote-pairing-qr]')", 'Stopping the service drops the QR generated earlier');
   await review.evaluate("document.querySelector('.pd-remote-page-scroll').scrollTop = 0");

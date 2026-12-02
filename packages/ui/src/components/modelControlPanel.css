@@ -5,7 +5,7 @@
 .pd-model-icon-button:hover:not(:disabled) { background: var(--pd-surface-hover); color: var(--pd-text); }
 .pd-model-icon-button[aria-pressed='true'] { color: var(--pd-brand); background: var(--pd-selected); }
 .pd-model-control-current { display: flex; flex-direction: column; align-items: center; min-width: 0; gap: 2px; padding-block: 4px; }
-.pd-model-control-current > strong { font-size: 16px; line-height: 1.3; }
+.pd-model-control-current > strong { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; line-height: 1.3; }
 .pd-model-control-current > button { display: flex; align-items: center; justify-content: center; gap: 2px; max-width: 100%; min-height: 24px; padding: 2px 4px; border: 0; border-radius: 5px; background: transparent; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); }
 .pd-model-control-current > button:hover:not(:disabled) { background: var(--pd-surface-hover); color: var(--pd-text); }
 .pd-model-control-current > button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -21,6 +21,9 @@
 .pd-reasoning-control-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin: 0 8px 8px; font-size: var(--pd-font-caption); }
 .pd-reasoning-control-heading > span { color: var(--pd-text-subtle); }
 .pd-reasoning-control-heading > strong { overflow-wrap: anywhere; text-align: right; }
-.pd-reasoning-control-caption { display: block; margin: -3px 8px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--pd-text-weak); }
-.pd-composer-config-popover.is-thinking:has(.pd-reasoning-control) { width: min(320px, calc(100vw - 16px)); }
-.pd-composer-config-popover.is-model > .pd-reasoning-control { margin-top: 8px; border-top: 1px solid var(--pd-border-soft); }
+.pd-reasoning-control-description { margin: 8px 6px 0; color: var(--pd-text-weak); font-size: var(--pd-font-xs); line-height: 1.5; }
+.pd-composer-config-popover.is-thinking > .pd-composer-picker-head { margin-bottom: 8px; }
+.pd-composer-config-popover.is-thinking > .pd-reasoning-control { padding: 0; }
+.pd-composer-config-popover.is-thinking .pd-reasoning-control-heading { margin: 0 6px 6px; }
+.pd-composer-config-popover.is-thinking .pd-reasoning-control-heading > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pd-composer-config-popover.is-thinking .pd-reasoning-control-heading > strong { flex-shrink: 0; }

@@ -443,25 +443,30 @@ export function AutomationPage({ onOpenSession, active = true, navigationOpen = 
 		{historyId && <Modal title={historyTask ? t('automation.taskHistory', { name: historyTask.name }) : t('automation.history')} onClose={() => setHistoryId(null)} busy={busy} active={active} className="pd-automation-history-dialog"><div className="pd-automation-history-body" ref={historyBody}>
 			<label className="pd-automation-history-filter">{copy.resultFilter}<select value={historyFilter} onChange={(event) => { setHistoryFilter(event.target.value as typeof historyFilter); setSelectedRunId(null); }}><option value="all">{copy.allResults}</option>{(['running', 'retrying', 'skipped', 'succeeded', 'failed', 'cancelled', 'interrupted'] as const).map((value) => <option key={value} value={value}>{t(`automation.status.${value}`)}</option>)}</select></label>
 			{error && <p className="pd-automation-error" role="alert">{error}</p>}
-			{historyTask && <p className="pd-automation-history-prompt">{historyTask.prompt}</p>}
+			{historyTask && <details className="pd-automation-history-task"><summary><span>{t('automation.prompt')}</span><span className="pd-automation-history-preview">{historyTask.prompt}</span></summary><p className="pd-automation-history-prompt">{historyTask.prompt}</p></details>}
 			{!history.length ? <div className="pd-automation-empty"><Icon name="clock" width="26" height="26" /><h3>{t('automation.noRuns')}</h3><p>{t('automation.noRunsHint')}</p></div> : history.map((run) => {
 				const runZone = historyTask?.timeZone ?? taskById.get(run.automationId)?.timeZone;
 				const duration = formatRunDuration(run.startedAt, run.finishedAt, locale);
 				const cancelPending = pendingKey === `cancel:${run.id}`;
 				const openPending = pendingKey === `open:${run.id}`;
 				return <article className={`pd-automation-run${selectedRunId === run.id ? ' is-selected' : ''}`} data-run-id={run.id} tabIndex={-1} key={run.id}>
+					<details className="pd-automation-run-details" open={selectedRunId === run.id}>
+					<summary>
 					<div className="pd-automation-run-heading">
 						<span className={`pd-automation-status is-${run.status}`}><i />{t(`automation.status.${run.status}`)}</span>
 						<span>{dateLabel(run.startedAt, locale, runZone)}</span>
 						{duration && <span className="pd-automation-run-duration">{t('automation.duration', { value: duration })}</span>}
-						<span>{t(run.trigger === 'manual' ? 'automation.manual' : 'automation.scheduled')}</span>
 					</div>
-					<h3>{run.name}</h3>
+					{!historyTask && <h3>{run.name}</h3>}
+					<span className="pd-automation-run-preview">{run.summary || t('automation.runDetails')}</span>
+					</summary>
+					<p className="pd-automation-run-meta">{t(run.trigger === 'manual' ? 'automation.manual' : 'automation.scheduled')}{run.finishedAt && ` · ${t('automation.finished', { time: dateLabel(run.finishedAt, locale, runZone) })}`}</p>
 					<p>{t('automation.attempts', { count: run.attempts ?? 1 })}{run.scheduledAt && ` · ${t('automation.scheduled')}: ${dateLabel(run.scheduledAt, locale, runZone)}`}{run.retryAt && ` · ${t('automation.status.retrying')}: ${dateLabel(run.retryAt, locale, runZone)}`}</p>
 					{run.summary && <div className="pd-automation-run-summary pd-markdown"><ConversationMarkdown>{run.summary}</ConversationMarkdown></div>}
+					</details>
 					{run.error && <p className="pd-automation-run-error">{run.error}</p>}
 					<div className="pd-automation-run-actions">
-						<span title={run.cwd}>{pathLeaf(run.cwd)}{run.finishedAt && ` · ${t('automation.finished', { time: dateLabel(run.finishedAt, locale, runZone) })}`}</span>
+						<span title={run.cwd}>{pathLeaf(run.cwd)}</span>
 						{(run.status === 'running' || run.status === 'retrying')
 							? <button type="button" className={`pd-btn pd-automation-button${cancelPending ? ' is-pending' : ''}`} aria-busy={cancelPending || undefined} disabled={busy || !bridge} onClick={() => bridge && void perform(() => bridge.cancelAutomationRun(run.id), `cancel:${run.id}`)}><Icon name={cancelPending ? 'loader' : 'square'} width="12" height="12" />{t('automation.stop')}</button>
 							: run.sessionPath && <button type="button" className={`pd-btn pd-automation-button${openPending ? ' is-pending' : ''}`} aria-busy={openPending || undefined} onClick={() => void openRun(run)} disabled={busy}>{t('automation.openConversation')}<Icon name={openPending ? 'loader' : 'arrowRight'} width="14" height="14" /></button>}

@@ -95,12 +95,25 @@
 .pd-automation-history-dialog { width: min(660px, calc(100vw - 40px)); }
 .pd-automation-history-body { padding: 20px 24px; overflow: auto; }
 .pd-automation-history-prompt { margin: 0 0 20px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); line-height: 1.8; }
+.pd-automation-history-task { margin: 0 0 18px; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); }
+.pd-automation-history-task > summary { cursor: pointer; }
+.pd-automation-history-preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin-top: 6px; line-height: 1.6; overflow-wrap: anywhere; }
+.pd-automation-history-task[open] .pd-automation-history-preview { display: none; }
+.pd-automation-history-task[open] .pd-automation-history-prompt { margin: 10px 0 0; }
+.pd-automation-run-details > summary { cursor: pointer; list-style: none; }
+.pd-automation-run-details > summary::-webkit-details-marker { display: none; }
+.pd-automation-run-details > summary::after { content: '⌄'; float: right; margin-top: -20px; color: var(--pd-text-weak); }
+.pd-automation-run-details[open] > summary::after { content: '⌃'; }
+.pd-automation-run-details > summary:focus-visible, .pd-automation-history-task > summary:focus-visible { outline: 2px solid var(--pd-focus-border); outline-offset: 4px; border-radius: 4px; }
+.pd-automation-run-preview { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 8px 22px 0 0; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); }
+.pd-automation-run-details[open] .pd-automation-run-preview { display: none; }
+.pd-automation-run-details > p { font-size: var(--pd-font-sm); color: var(--pd-text-subtle); line-height: 1.7; }
 .pd-automation-run { padding: 16px 0; border-top: 1px solid var(--pd-border-soft); }
 .pd-automation-run:first-of-type { border-top: 0; padding-top: 0; }
 .pd-automation-run-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
 .pd-automation-run-heading > span:nth-child(2) { margin-left: auto; }
 .pd-automation-run h3 { margin: 10px 0; font-size: var(--pd-font-caption); font-weight: var(--pd-weight-semibold); overflow-wrap: anywhere; }
-.pd-automation-run-summary { max-height: 260px; overflow: auto; overflow-wrap: anywhere; margin: 10px 0; padding: 12px 14px; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-md); background: var(--pd-surface-muted); color: var(--pd-text-subtle); font-size: var(--pd-font-sm); line-height: 1.7; }
+.pd-automation-run-summary { overflow-wrap: anywhere; margin: 10px 0; padding: 12px 14px; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-md); background: var(--pd-surface-muted); color: var(--pd-text-subtle); font-size: var(--pd-font-sm); line-height: 1.7; }
 .pd-automation-run-summary.pd-markdown h1, .pd-automation-run-summary.pd-markdown h2, .pd-automation-run-summary.pd-markdown h3, .pd-automation-run-summary.pd-markdown h4 { margin: 10px 0 6px; font-size: var(--pd-font-caption); }
 .pd-automation-run-summary.pd-markdown p { margin: 0 0 7px; }
 .pd-automation-run-summary.pd-markdown pre { margin: 8px 0; padding: 9px 11px; }

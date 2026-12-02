@@ -31,6 +31,7 @@ import {
 	closeWorkbenchTab,
 	getActiveWorkbenchTab,
 	openResultFileWorkbenchTab,
+	resolveFileWorkbenchTab,
 	pinFileWorkbenchTab,
 	openHtmlWorkbenchTab,
 	isHtmlResultPath,
@@ -434,11 +435,12 @@ export function WorkbenchSidePane({
 		if (!open || !bridge || !openRequest || openRequest.cwd !== cwd || handledOpenRequest.current === openRequest.requestId) return;
 		handledOpenRequest.current = openRequest.requestId;
 		if (openRequest.origin && !sameResultFileSession(openRequest.origin, resultFileSessionSnapshot(useChatStore.getState()))) return;
-		if (isHtmlResultPath(openRequest.path)) {
-			mutateTabs(state => openHtmlWorkbenchTab(state, openRequest.htmlTarget ?? { cwd, path: openRequest.path }));
+		const target = openRequest.fileTarget ?? openRequest.htmlTarget ?? { cwd, path: openRequest.path };
+		if (isHtmlResultPath(target.path) && !target.line) {
+			mutateTabs(state => openHtmlWorkbenchTab(state, target));
 			return;
 		}
-		mutateTabs((state) => openResultFileWorkbenchTab(state, openRequest.fileTarget ?? { cwd, path: openRequest.path }, openRequest.requestId));
+		mutateTabs((state) => openResultFileWorkbenchTab(state, target, openRequest.requestId));
 	}, [open, bridge, cwd, openRequest]);
 
 	useEffect(() => {
@@ -1009,7 +1011,7 @@ export function WorkbenchSidePane({
 				{tabsState.tabs.filter(item => item.kind === 'file' && (item.target || item.path) && (!item.target || workspaceMemoryKey(item.target.cwd) === workspaceMemoryKey(cwd)) && (item.id === activeTab.id || visitedTabs.has(item.id))).map(item => {
 					const target = item.target ? { ...item.target, cwd } : { cwd, path: item.path! };
 					return <section key={`${cwd}:${item.id}`} className="pd-workbench-tab-view pd-workbench-file-tab" hidden={item.id !== activeTab.id} aria-label={target.path}>
-						<ResultFilePreviewDialog embedded active={open && !suspended && item.id === activeTab.id} target={target} locationKey={item.locationKey} onClose={() => handleCloseTab(item.id)} headerActions={<>
+						<ResultFilePreviewDialog embedded active={open && !suspended && item.id === activeTab.id} target={target} resolvedPath={item.resolvedPath} onResolved={(request, path) => { if (currentCwdRef.current === cwd) mutateTabs(state => resolveFileWorkbenchTab(state, item.id, request, path)); }} locationKey={item.locationKey} onClose={() => handleCloseTab(item.id)} headerActions={<>
 							{item.path && <button type="button" aria-label={t('workbench.addToChat')} onClick={() => requestAddContext({ kind: 'file', workspace: cwd, path: item.path! })}><Icon name="plus" width="14" height="14" /></button>}
 						</>} />
 					</section>;
@@ -1148,14 +1150,13 @@ export function WorkbenchSidePane({
 
 				{cwd && tab === 'command' && <>
 					<div className="pd-workbench-toolbar"><strong>{t('workbench.runCommand')}</strong></div>
-					<p className="pd-workbench-command-note">{t('workbench.commandNote')}</p>
 					<form className="pd-workbench-command-form" onSubmit={(event) => void startCommand(event)}>
-						<label htmlFor="pd-workbench-command">{t('workbench.commandLabel')}</label>
+						<label htmlFor="pd-workbench-command" title={t('workbench.commandNote')}>{t('workbench.commandLabel')}</label>
 						<div><input id="pd-workbench-command" value={command} onChange={(event) => setCommand(event.target.value)} placeholder={t('workbench.commandPlaceholder')} spellCheck={false} autoComplete="off" disabled={commandStarting || commandRunning} /><button type="submit" disabled={!command.trim() || commandStarting || commandRunning}>{t(commandStarting ? 'workbench.starting' : 'workbench.run')}</button></div>
 					</form>
 					{commandError && <div className="pd-workbench-error" role="alert">{commandError}</div>}
 					{!commandRunning && commandHistory.length > 0 && <section className="pd-workbench-command-history" aria-label={t('workbenchPane.recentCommands')}>
-						<h3>{t('workbenchPane.recent')}<small>{t('workbenchPane.recentHint')}</small></h3>
+						<h3 title={t('workbenchPane.recentHint')}>{t('workbenchPane.recent')}</h3>
 						{commandHistory.slice(0, commandRun ? 3 : COMMAND_HISTORY_LIMIT).map((item) => <button type="button" key={item} title={item} disabled={commandStarting || commandRunning} onClick={() => { setCommand(item); requestAnimationFrame(() => document.getElementById('pd-workbench-command')?.focus()); }}><Icon name="clock" width="13" height="13" /><code>{item}</code></button>)}
 					</section>}
 					{commandRun && <section className="pd-workbench-command-result" aria-label={t('workbench.output')}>

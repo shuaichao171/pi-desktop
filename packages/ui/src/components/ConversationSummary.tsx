@@ -234,8 +234,7 @@ export function ConversationSummary({
 									canCommit={Boolean(onOpenCommit)} canOpenChanges={Boolean(onOpenChanges)} canOpenTerminal={Boolean(onOpenTerminal)} onAction={repositoryAction} />
 							</section>
 
-							<hr className="pd-summary-divider" />
-
+							{subagentRows.length > 0 && <><hr className="pd-summary-divider" />
 							<section className="pd-summary-section" aria-label={t('chat.summary.subagents')}>
 			<button type="button" className="pd-summary-heading pd-summary-disclosure" aria-expanded={subagentsExpanded} onClick={() => setSubagentsExpanded(value => !value)}>
 				<span>{t('chat.summary.subagents')}</span><Icon name="chevronRight" className={subagentsExpanded ? 'is-expanded' : undefined} width="14" height="14" />
@@ -246,14 +245,13 @@ export function ConversationSummary({
 					{activeSubagents > 0 && <span>{t('chat.summary.subagentsRunning', { count: String(activeSubagents) })}</span>}
 					{completedSubagents > 0 && <span>{t('chat.summary.subagentsComplete', { count: String(completedSubagents) })}</span>}
 					{subagentRows.length > activeSubagents + completedSubagents && <span>{t('chat.summary.subagentsInactive', { count: String(subagentRows.length - activeSubagents - completedSubagents) })}</span>}
-					{subagentRows.length === 0 && <span>{t('chat.summary.subagentsEmpty')}</span>}
 				</span>
 			</button>}
-		</section>
+		</section></>}
 
-							<hr className="pd-summary-divider" />
+							{(visibleSources.length > 0 || sourcesLoading || onOpenMcpSettings) && <hr className="pd-summary-divider" />}
 
-							<section className="pd-summary-section" aria-label={t('chat.summary.sources')}>
+							{visibleSources.length > 0 || sourcesLoading ? <section className="pd-summary-section" aria-label={t('chat.summary.sources')}>
 								<div className="pd-summary-heading">
 									<span>{t('chat.summary.sources')}</span>
 									{onOpenMcpSettings && (
@@ -271,9 +269,6 @@ export function ConversationSummary({
 								</div>
 								{sourcesLoading && visibleSources.length === 0 && (
 									<div className="pd-summary-empty">{t('chat.summary.sourcesLoading')}</div>
-								)}
-								{!sourcesLoading && visibleSources.length === 0 && (
-									<div className="pd-summary-empty">{t('chat.summary.sourcesEmpty')}</div>
 								)}
 								{visibleSources.map((source) => (
 									<button
@@ -297,7 +292,9 @@ export function ConversationSummary({
 										<span className="pd-summary-row-label">{t('chat.summary.viewAll')}</span>
 									</button>
 								)}
-							</section>
+							</section> : onOpenMcpSettings ? <button type="button" className="pd-summary-row is-subtle" onClick={() => { close(); onOpenMcpSettings(); }}>
+								<Icon name="plus" width="15" height="15" /><span className="pd-summary-row-label">{t('chat.summary.addSource')}</span>
+							</button> : null}
 						</div>);
 	return <>
 		<HoverTooltip title={t('chat.summary.label')}>

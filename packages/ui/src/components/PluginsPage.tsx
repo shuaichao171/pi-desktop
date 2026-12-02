@@ -122,9 +122,9 @@ function ResourceGroups({ resources, expanded, renderResource }: { resources: Ui
 	const [collapsed, setCollapsed] = useState<Partial<Record<UiPluginResourceKind, boolean>>>({});
 	return <div className="pd-plugin-resource-groups">{pluginResourceGroups(resources).map((group) => {
 		const forcedOpen = expanded || group.hasError;
-		const open = forcedOpen || !collapsed[group.kind];
+		const open = forcedOpen || !(collapsed[group.kind] ?? group.resources.length > 5);
 		return <section key={group.kind} className={`pd-plugin-resource-group${group.hasError ? ' has-error' : ''}`}>
-			<h3><button type="button" aria-expanded={open} aria-controls={`${id}-${group.kind}`} aria-disabled={forcedOpen || undefined} onClick={() => { if (!forcedOpen) setCollapsed((old) => ({ ...old, [group.kind]: !old[group.kind] })); }}><Icon name={KIND_ICON[group.kind]} width="16" height="16" /><span>{t(`plugins.kind.${group.kind}`)}</span><span>{group.resources.length}</span>{group.hasError && <span className="pd-plugin-group-errors">{copy.errors} {group.resources.filter((resource) => resource.error).length}</span>}<Icon name={open ? 'chevronDown' : 'chevronRight'} width="14" height="14" /></button></h3>
+			<h3><button type="button" aria-expanded={open} aria-controls={`${id}-${group.kind}`} aria-disabled={forcedOpen || undefined} onClick={() => { if (!forcedOpen) setCollapsed((old) => ({ ...old, [group.kind]: open })); }}><Icon name={KIND_ICON[group.kind]} width="16" height="16" /><span>{t(`plugins.kind.${group.kind}`)}</span><span>{group.resources.length}</span>{group.hasError && <span className="pd-plugin-group-errors">{copy.errors} {group.resources.filter((resource) => resource.error).length}</span>}<Icon name={open ? 'chevronDown' : 'chevronRight'} width="14" height="14" /></button></h3>
 			<div id={`${id}-${group.kind}`} hidden={!open} className="pd-plugin-resources">{group.resources.map(renderResource)}</div>
 		</section>;
 	})}</div>;
@@ -146,7 +146,6 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 	const [error, setError] = useState<string | null>(null);
 	const [feedback, setFeedback] = useState<string | null>(null);
 	const [tab, setTab] = useState<PluginTab>('recommended');
-	const [bannerDismissed, setBannerDismissed] = useState(false);
 	const [filtersOpen, setFiltersOpen] = useState(false);
 	const [query, setQuery] = useState('');
 	const [scope, setScope] = useState<'all' | UiPluginScope>('all');
@@ -353,7 +352,6 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 	const recommendations = PLUGIN_RECOMMENDATIONS.filter((item) => matches(`${item.name} ${item.author} ${item.category[locale]} ${item.description[locale]} ${item.source}`));
 	const installedPackages = catalog?.packages.filter((item) => item.installed) ?? [];
 	const renderRecommended = () => <>
-		{!bannerDismissed && !normalizedQuery && <section className="pd-plugin-banner"><span className="pd-plugin-banner-icon"><Icon name="plugins" width="25" height="25" /></span><div><h2>{t('plugins.bannerTitle')}</h2><p>{t('plugins.bannerDescription')}</p></div><button type="button" className="pd-btn pd-plugin-button" onClick={() => switchTab('discover')}>{t('plugins.browse')}<Icon name="arrowRight" width="14" height="14" /></button><button type="button" className="pd-icon-button" aria-label={t('plugins.dismissBanner')} onClick={() => setBannerDismissed(true)}><Icon name="close" width="16" height="16" /></button></section>}
 		{recommendations.length ? [recommendations.slice(0, 6), recommendations.slice(6)].filter((items) => items.length).map((items, index) => <section className="pd-plugin-list-section" key={index}><div className="pd-plugin-section-heading"><h2>{t(index ? 'plugins.moreRecommended' : 'plugins.recommendedHeading')}</h2><Icon name="chevronRight" width="15" height="15" /></div><div className="pd-plugin-grid">{items.map((item) => {
 				const installed = installedRecommendation(catalog?.packages, item);
 				const sourceUrl = pluginSourceUrl(item.source);
@@ -388,7 +386,7 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 				</div></div>
 				{detail.source.startsWith('npm:') && <PluginUpdateControls key={`${cwd}:${detail.scope}:${detail.source}`} item={detail} cwd={cwd} canInstall={canChange && detailWritable && !busy} install={(previewId) => mutate({ cwd, action: 'update-target', scope: detail.scope, previewId }, 'update-target')} />}
 				{detail.installed && !detailUpdatable && <div className="pd-plugin-local-bar"><p className="pd-plugin-note">{t('plugins.localUpdateHint')}</p><button type="button" className={`pd-btn is-sm pd-plugin-button${pendingKey === 'reload' ? ' is-pending' : ''}`} aria-busy={pendingKey === 'reload' || undefined} onClick={() => void mutate({ cwd, action: 'reload' }, 'reload')} disabled={!canChange || busy}><Icon name={pendingKey === 'reload' ? 'loader' : 'refresh'} width="13" height="13" />{t('plugins.reload')}</button></div>}
-			</> : <div className="pd-plugins-intro"><div><h1>{t(tab === 'installed' && kind === 'skills' ? 'plugins.kind.skills' : 'plugins.title')}</h1><p>{t('plugins.description')}</p></div><div className="pd-plugins-intro-actions">
+			</> : <div className="pd-plugins-intro"><div><h1>{t(tab === 'installed' && kind === 'skills' ? 'plugins.kind.skills' : 'plugins.title')}</h1></div><div className="pd-plugins-intro-actions">
 				<label className="pd-plugins-search"><Icon name="search" width="16" height="16" /><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label={t(SEARCH_LABEL[tab])} placeholder={t(SEARCH_LABEL[tab])} /></label>
 				<HoverTooltip title={t(refreshing ? 'plugins.refreshing' : 'plugins.refresh')} align="end">
 					<button type="button" className={`pd-btn pd-plugin-button is-ghost${refreshing ? ' is-refreshing' : ''}`} onClick={refreshCatalog} disabled={!ready || loading || refreshing || busy} aria-label={t(refreshing ? 'plugins.refreshing' : 'plugins.refresh')} aria-busy={refreshing || undefined}><Icon name="refresh" width="16" height="16" /></button>
@@ -414,14 +412,13 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 							return <article className={`pd-plugin-card${errorCount ? ' has-error' : ''}`} key={packageKey(item)}>
 								<button type="button" className="pd-plugin-card-main" onClick={() => showDetail(item)}><PluginAvatar source={item.source} /><span className="pd-plugin-card-copy"><span className="pd-plugin-card-title">{item.name}</span><span className="pd-plugin-card-description">{item.description || t('plugins.noDescription')}</span></span><Icon name="chevronRight" width="16" height="16" /></button>
 								<div className="pd-plugin-card-meta">
-									<span className="pd-plugin-tag">{t(`plugins.scope.${item.scope}`)}</span>
-									{item.version && <span>{item.version}</span>}
+									{item.scope === 'project' && <span className="pd-plugin-tag">{t('plugins.scope.project')}</span>}
+									{resources.length > 0 && <span>{t('plugins.resourceCount', { count: resources.length })}</span>}
 									{errorCount > 0 && <span className="pd-plugin-health-badge is-error"><Icon name="alert" width="11" height="11" />{t('plugins.errorBadge', { count: errorCount })}</span>}
 									{errorCount === 0 && resources.length > 0 && enabledCount === 0 && <span className="pd-plugin-health-badge is-warning">{t('plugins.allDisabled')}</span>}
 									{errorCount === 0 && resources.length > 0 && enabledCount > 0 && enabledCount < resources.length && <span className="pd-plugin-health-badge">{t('plugins.enabledRatio', { enabled: enabledCount, total: resources.length })}</span>}
-									<span className={`pd-plugin-status${item.installed ? '' : ' is-warning'}`}>{t(item.installed ? 'plugins.installed' : 'plugins.missing')}</span>
+									{!item.installed && <span className="pd-plugin-status is-warning">{t('plugins.missing')}</span>}
 								</div>
-								<div className="pd-plugin-card-kinds">{KINDS.filter((value) => resources.some((resource) => resource.kind === value)).map((value) => <span key={value}><Icon name={KIND_ICON[value]} width="12" height="12" />{t(`plugins.kind.${value}`)} {resources.filter((resource) => resource.kind === value).length}</span>)}</div>
 								{(kind !== 'all' || enabledFilter !== 'all') && <div className="pd-plugin-card-matches">{resources.filter(resourceMatches).map((resource) => <span key={resourceKey(resource)}>{resource.name}</span>)}</div>}
 							</article>;
 						})}</div></section>}

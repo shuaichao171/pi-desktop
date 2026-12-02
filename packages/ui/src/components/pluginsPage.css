@@ -53,9 +53,6 @@
 .pd-plugin-health-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: var(--pd-radius-pill); background: color-mix(in srgb, var(--pd-text) 7%, transparent); color: var(--pd-text-subtle); font-size: var(--pd-font-xs); line-height: 1.6; white-space: nowrap; }
 .pd-plugin-health-badge.is-error { background: var(--pd-danger-surface); color: var(--pd-danger); }
 .pd-plugin-health-badge.is-warning { background: color-mix(in srgb, var(--pd-warning) 14%, transparent); color: var(--pd-warning); }
-.pd-plugin-card-kinds { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 7px 0 0 58px; color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
-.pd-plugin-card-kinds:empty { display: none; }
-.pd-plugin-card-kinds > span { display: flex; align-items: center; gap: 4px; }
 .pd-plugin-card-matches { display: flex; gap: 6px; flex-wrap: wrap; padding-top: 9px; color: var(--pd-text-subtle); font-size: var(--pd-font-xs); overflow-wrap: anywhere; }
 .pd-plugin-card-matches > span { padding: 1px 7px; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-pill); background: color-mix(in srgb, var(--pd-text) 4%, transparent); line-height: 1.6; }
 .pd-plugin-resources { border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-lg); overflow: hidden; }
@@ -201,13 +198,6 @@
 .pd-plugins-tabs > button.is-active { color: var(--pd-text); background: color-mix(in srgb, var(--pd-text) 10%, transparent); font-weight: var(--pd-weight-semibold); }
 .pd-plugins-intro-actions > :not(.pd-plugins-search) { flex-shrink: 0; }
 :root .pd-plugins-intro-actions .pd-plugin-add { min-height: 38px; padding-inline: 17px; border-radius: var(--pd-radius-pill); background: var(--pd-text); border-color: transparent; color: var(--pd-bg); }
-.pd-plugin-banner { display: flex; align-items: center; gap: 18px; padding: 24px; margin-bottom: 38px; border: 1px solid var(--pd-border); border-radius: 22px; }
-.pd-plugin-banner-icon { display: grid; place-items: center; width: 46px; height: 46px; flex-shrink: 0; border-radius: 14px; background: color-mix(in srgb, var(--pd-brand) 12%, transparent); color: var(--pd-brand); }
-.pd-plugin-banner > div { flex: 1; min-width: 0; }
-.pd-plugin-banner h2 { margin: 0 0 5px; font-size: calc(var(--pd-font-base) + 2px); font-weight: var(--pd-weight-semibold); }
-.pd-plugin-banner p { margin: 0; font-size: var(--pd-font-base); line-height: 1.7; color: var(--pd-text-subtle); }
-.pd-plugin-banner > button { flex-shrink: 0; }
-.pd-plugin-banner > .pd-btn { border-radius: var(--pd-radius-pill); }
 .pd-plugin-section-heading > svg { color: var(--pd-text-weak); }
 .pd-plugin-discovery-card { padding-right: 46px; }
 .pd-plugin-discovery-card .pd-plugin-card-meta { gap: 10px; }
@@ -224,10 +214,6 @@
 @container (max-width: 660px) {
   .pd-plugins-content { padding: 24px 18px; }
   .pd-plugin-grid { grid-template-columns: 1fr; gap: 6px; }
-  .pd-plugin-banner { flex-wrap: wrap; gap: 12px; padding: 18px; }
-  .pd-plugin-banner > div { flex-basis: calc(100% - 60px); }
-  .pd-plugin-banner > .pd-btn { margin-left: 58px; }
-  .pd-plugin-banner > .pd-icon-button { margin-left: auto; }
   .pd-plugin-resource { flex-wrap: wrap; }
   .pd-plugin-resource-actions { margin-left: auto; }
   .pd-plugin-detail-heading { flex-wrap: wrap; }

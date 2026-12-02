@@ -109,7 +109,9 @@ export default async function filePreviewTabs(review) {
   await link('Resolved');
   await review.waitFor(`document.querySelector('${active} .pd-workbench-reader')?.textContent.includes('D:/resolved-fixture/candidate.txt')`);
   await review.assert('document.querySelector(".pd-workbench-tab.is-active")===window.__fileTabs.temporary && document.querySelectorAll(".pd-workbench-tab[data-tab-kind=file]").length===3', 'The next unpinned file replaces only the temporary preview');
+  await review.click(active + ' .pd-result-file-preview-more > summary');
   await review.click(active + ' .pd-result-file-preview-open');
+  await review.click(active + ' .pd-result-file-preview-more > summary');
   await review.click(active + ' .pd-result-file-preview-reveal');
   await review.assert('window.__fileTabs.actions.length===2 && window.__fileTabs.actions.every(x=>x.target.path==="D:/resolved-fixture/candidate.txt" && !x.target.candidates)', 'Explicit open and reveal actions use the resolved file path');
   await review.evaluate(`window.__fileTabs.beforeModifiedClick=window.__fileTabs.reads.length; [...document.querySelectorAll('[data-message-id=file-tabs-links] .pd-result-file-link')].find(x=>x.textContent==='Resolved').dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,ctrlKey:true}));`);

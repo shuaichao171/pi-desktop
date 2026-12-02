@@ -516,11 +516,11 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 									footer={showReasoningSaveFailed && <p className="pd-settings-feedback" role="status">{t('settings.showReasoningSaveFailed')}</p>}>
 									<SettingsSwitch setting="show-reasoning" label={t('settings.showReasoning')} checked={showReasoning} onChange={next => setShowReasoningSaveFailed(!setShowReasoning(next))} />
 								</SettingsRow>
-								<SettingsRow title={t('settings.projectAutoAssign')} description={t('settings.projectAutoAssignDescription')}
+								<SettingsRow title={t('settings.projectAutoAssign')} description={t('settings.projectAutoAssignShort')}
 									footer={projectAutoAssignSaveFailed && <p className="pd-settings-feedback" role="status">{t('settings.projectAutoAssignSaveFailed')}</p>}>
 									<SettingsSwitch setting="project-auto-assign" label={t('settings.projectAutoAssign')} checked={projectAutoAssign} onChange={next => setProjectAutoAssignSaveFailed(!setProjectAutoAssign(next))} />
 								</SettingsRow>
-								<SettingsRow title={t('settings.nextSuggestion')} description={t('settings.nextSuggestionDescription')}>
+								<SettingsRow title={t('settings.nextSuggestion')} description={t('settings.nextSuggestionShort')}>
 									<SettingsSwitch setting="next-suggestion" label={t('settings.nextSuggestion')} checked={nextSuggestion.enabled} onChange={next => { setNextInputSuggestionPreference({ enabled: next }); }} />
 								</SettingsRow>
 								{nextSuggestion.enabled && <SettingsRow title={t('settings.nextSuggestionModel')} description={t('settings.nextSuggestionModelDescription')}>
@@ -533,7 +533,7 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 										{suggestionModels.map((item) => <option key={`${item.provider}/${item.id}`} value={`${item.provider}/${item.id}`}>{`${item.provider} / ${item.name.trim() || item.id}`}</option>)}
 									</select>
 								</SettingsRow>}
-								<SettingsRow title={t('settings.questionAutoResolution')} description={t('settings.questionAutoResolutionDescription')}
+								<SettingsRow title={t('settings.questionAutoResolution')} description={t('settings.questionAutoResolutionShort')}
 									footer={questionAutoResolutionSaveFailed && <p className="pd-settings-feedback" role="status">{t('settings.questionAutoResolutionSaveFailed')}</p>}>
 									<select className="pd-settings-select" data-setting="question-auto-resolution" aria-label={t('settings.questionAutoResolution')} value={String(questionAutoResolutionMinutes)} onChange={event => setQuestionAutoResolutionSaveFailed(!setQuestionAutoResolutionMinutes(Number(event.target.value)))}>
 										{QUESTION_AUTO_RESOLUTION_MINUTE_OPTIONS.map(minutes => <option key={minutes} value={minutes}>{minutes === 0 ? t('settings.questionAutoResolutionUnlimited') : t('settings.questionAutoResolutionMinutes', { count: minutes })}</option>)}
@@ -556,7 +556,7 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 									footer={extensionNoticesSaveFailed && <p className="pd-settings-feedback" role="status">{t('settings.extensionNoticesSaveFailed')}</p>}>
 									<SettingsSwitch setting="extension-notices" label={t('settings.extensionNotices')} checked={extensionNotices} onChange={next => setExtensionNoticesSaveFailed(!setExtensionNotices(next))} />
 								</SettingsRow>
-								<SettingsRow title={t('settings.operationNoticeTimeout')} description={t('settings.operationNoticeTimeoutDescription')}
+								<SettingsRow title={t('settings.operationNoticeTimeout')} description={t('settings.operationNoticeTimeoutShort')}
 									footer={operationNoticeTimeoutSaveFailed && <p className="pd-settings-feedback" role="status">{t('settings.operationNoticeTimeoutSaveFailed')}</p>}>
 									<select className="pd-settings-select" data-setting="operation-notice-timeout" aria-label={t('settings.operationNoticeTimeout')} value={String(operationNoticeTimeout)} onChange={event => setOperationNoticeTimeoutSaveFailed(!setOperationNoticeTimeout(Number(event.target.value)))}>
 										{OPERATION_NOTICE_TIMEOUT_SECOND_OPTIONS.map(seconds => <option key={seconds} value={seconds}>{seconds === 0 ? t('settings.operationNoticeTimeoutUnlimited') : t('settings.operationNoticeTimeoutSeconds', { count: seconds })}</option>)}
@@ -603,7 +603,7 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 						</>}
 						{page === 'model' && <ModelSettingsPanel key={cwd} initialTarget={modelTarget} onDraftStateChange={reportDraftState} renderCredential={(provider: UiProviderAuthStatus, onDraftStateChange?: (state: DraftState) => void, onRemoveRequest?: (remove: () => void) => void) => <ProviderCredentialRow key={provider.provider} {...provider} onDraftStateChange={onDraftStateChange} onRemoveRequest={onRemoveRequest} />} />}
 						{page === 'backup' && <>
-							<div className="pd-settings-section-head"><h2>{t('settings.cloudBackup')}</h2><p>{t('settings.cloudBackupDescription')}</p></div>
+							<div className="pd-settings-section-head"><h2>{t('settings.cloudBackup')}</h2><p>{t('settings.cloudSyncHint')}</p></div>
 							<CloudSyncPanel disabled={false} />
 						</>}
 						{page === 'debug' && <>

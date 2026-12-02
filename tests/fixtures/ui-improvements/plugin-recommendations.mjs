@@ -10,6 +10,7 @@ export default async function pluginRecommendationScenarios(review) {
     const pkg=(source,name,version)=>({source,scope:'user',name,description:'',version,installed:true,path:'C:/renderer-review/plugins/'+name});
     const catalog={cwd,projectTrusted:true,warnings:[],resources:[],packages:[pkg('npm:pi-subagents@0.70.0','pi-subagents','0.70.0'),pkg('npm:pi-mcp-adapter','pi-mcp-adapter','5.0.0'),pkg('npm:@ff-labs/pi-fff','@ff-labs/pi-fff','0.11.0')]};
     catalog.resources.push({path:'C:/renderer-review/plugins/pi-subagents/skills/review/SKILL.md',kind:'skills',name:'review',description:'Review a project with subagents',enabled:true,loaded:true,canToggle:true,scope:'user',source:'npm:pi-subagents@0.70.0',origin:'package'});
+    for(let index=0;index<6;index++)catalog.resources.push({...catalog.resources[0],path:'C:/renderer-review/plugins/pi-subagents/skills/extra-'+index+'/SKILL.md',name:'extra-'+index});
     const state=window.__pluginRecState={refreshCalls:0,holdRefresh:false,resolveRefresh:null,revealed:[],discoverQueries:[]};
     bridge.getPluginCatalog=async()=>{
       state.refreshCalls++;
@@ -31,6 +32,7 @@ export default async function pluginRecommendationScenarios(review) {
   await review.click('.pd-activity-plugins');
   await review.waitFor('document.querySelectorAll(".pd-plugin-recommended-card").length === 9 && document.querySelectorAll(".pd-plugins-nav-package").length === 3');
   await review.waitFor('document.querySelectorAll(".pd-plugin-recommended-card .pd-plugin-status.is-enabled").length === 3');
+  await review.assert('!document.querySelector(".pd-plugin-banner")', 'Recommendations begin with usable plugins without a promotional banner');
   await review.assert('[...document.querySelectorAll(".pd-plugins-tabs button")].map(b=>b.textContent).join("|") === "已安装|推荐|发现" && document.querySelector(".pd-plugins-tabs button.is-active")?.textContent === "推荐"', 'Marketplace opens on Recommended and keeps Installed, Recommended and Discover accessible');
   await review.assert('[...document.querySelectorAll(".pd-plugin-list-section")].filter(section=>section.querySelector(".pd-plugin-recommended-card")).length === 2', 'Recommended plugins are grouped into two browsable sections');
   await review.assert('document.querySelector(".pd-sidebar")?.getBoundingClientRect().width <= 1 && document.querySelector(".pd-plugins-nav")?.getClientRects().length > 0', 'Plugin navigation replaces the conversation sidebar');
@@ -40,6 +42,7 @@ export default async function pluginRecommendationScenarios(review) {
   await review.assert('[...document.querySelectorAll(".pd-plugin-filters select")].some(select=>select.value === "skills")', 'Skills navigation filters installed capabilities');
   await review.click('.pd-plugins-nav-installed');
   await review.waitFor('document.querySelectorAll(".pd-plugin-card-main").length === 3');
+  await review.assert('!document.querySelector(".pd-plugin-card .pd-plugin-status:not(.is-warning)") && !document.querySelector(".pd-plugin-card-kinds")', 'Installed cards omit repeated normal-state labels and resource-type rows');
   await review.assert('[...document.querySelectorAll(".pd-plugin-filters select")].every(select=>select.value === "all")', 'Installed navigation resets the skills filter');
   await review.click('.pd-plugin-manage');
   await review.assert('!document.querySelector(".pd-plugin-filters").hidden && document.querySelector(".pd-plugin-manage").getAttribute("aria-expanded") === "true"', 'Management reveals the scope, type and state filters');
@@ -68,6 +71,11 @@ export default async function pluginRecommendationScenarios(review) {
   await review.fill('.pd-plugins-search input', '');
   await review.click('.pd-plugin-recommended-card button[aria-label="查看详情 · pi-subagents"]');
   await review.waitFor('document.querySelector(".pd-plugin-detail-title h1")?.textContent === "pi-subagents"');
+  await review.assert('document.querySelector(".pd-plugin-resource-group h3 button").getAttribute("aria-expanded") === "false" && document.querySelector(".pd-plugin-resources").hidden', 'Large resource groups start collapsed');
+  await review.click('.pd-plugin-resource-group h3 button');
+  await review.assert('document.querySelector(".pd-plugin-resource-group h3 button").getAttribute("aria-expanded") === "true" && !document.querySelector(".pd-plugin-resources").hidden && document.querySelectorAll(".pd-plugin-resource").length >= 7', 'The first click expands every resource in a large group');
+  await review.click('.pd-plugin-resource-group h3 button');
+  await review.assert('document.querySelector(".pd-plugin-resources").hidden', 'A second click collapses the resource group again');
   await review.assert('document.querySelector(".pd-plugin-detail-actions a")?.getAttribute("href") === "https://www.npmjs.com/package/pi-subagents"', 'Detail view offers a safe external npm page link');
   await review.clickText('.pd-plugin-info-path button', '在文件夹中显示');
   await review.waitFor('window.__pluginRecState.revealed.length === 1 && window.__pluginRecState.revealed[0].path === "C:/renderer-review/plugins/pi-subagents"');

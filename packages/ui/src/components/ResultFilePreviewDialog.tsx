@@ -27,13 +27,14 @@ function fileSize(size: number, locale: string): string {
 	return `${new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(size / (unit === 'MB' ? 1024 * 1024 : 1024))} ${unit}`;
 }
 
-export function ResultFilePreviewDialog({ target, onClose, embedded = false, active = true, locationKey, headerActions }: { target: ResultFileTarget; onClose(): void; embedded?: boolean; active?: boolean; locationKey?: string | number; headerActions?: ReactNode }) {
+export function ResultFilePreviewDialog({ target, resolvedPath, onResolved, onClose, embedded = false, active = true, locationKey, headerActions }: { target: ResultFileTarget; resolvedPath?: string; onResolved?(target: ResultFileTarget, path: string): void; onClose(): void; embedded?: boolean; active?: boolean; locationKey?: string | number; headerActions?: ReactNode }) {
 	const { t, locale } = useT();
 	const bridge = useChatStore(state => state.bridge);
 	const cwd = useChatStore(state => state.cwd);
 	const titleId = useId();
 	const dialog = useRef<HTMLDialogElement>(null);
 	const closeButton = useRef<HTMLButtonElement>(null);
+	const moreActions = useRef<HTMLDetailsElement>(null);
 	const mounted = useRef(false);
 	const closed = useRef(false);
 	const activeRef = useRef(active);
@@ -57,6 +58,9 @@ export function ResultFilePreviewDialog({ target, onClose, embedded = false, act
 	const previewFailed = useCallback(() => setMediaError(true), []);
 	// Navigation within the same file must not refetch it or reset its reader.
 	const readKey = JSON.stringify([target.cwd, target.path, target.candidates]);
+	const resolvedRead = useRef<{ key: string; path: string } | null>(null);
+	const resolveCallback = useRef(onResolved);
+	resolveCallback.current = onResolved;
 	const targetKey = JSON.stringify([target.cwd, target.path, target.line, target.column]);
 	const preview = result?.key === readKey ? result.preview : null;
 	const resolvedTarget = preview ? { ...target, path: preview.path, candidates: undefined } : target;
@@ -127,8 +131,15 @@ export function ResultFilePreviewDialog({ target, onClose, embedded = false, act
 		}
 		if (!sameContext()) return;
 		const current = () => isCurrentContext() && request.current === currentRequest;
-		void bridge.previewResultFile(target).then(value => {
-			if (current()) setResult({ key: readKey, requestId: currentRequest, preview: value });
+		// Binding the successful read must not reload the reader. Refreshes and remounts
+		// use that absolute path without allowing old fallback candidates to replace it.
+		const boundPath = resolvedPath ?? (resolvedRead.current?.key === readKey ? resolvedRead.current.path : undefined);
+		const readTarget = boundPath ? { ...target, path: boundPath, candidates: undefined } : target;
+		void bridge.previewResultFile(readTarget).then(value => {
+			if (!current()) return;
+			resolvedRead.current = { key: readKey, path: value.path };
+			setResult({ key: readKey, requestId: currentRequest, preview: value });
+			resolveCallback.current?.(target, value.path);
 		}).catch((cause: unknown) => { if (current()) setLoadError(errorMessage(cause)); });
 		return () => { if (request.current === currentRequest) request.current++; };
 	}, [bridge, cwd, readKey, retry]);
@@ -191,22 +202,32 @@ export function ResultFilePreviewDialog({ target, onClose, embedded = false, act
 	}
 	const sourceReader = preview && <WorkbenchTextView key={`${readKey}:${retry}`} active={active && sourceView} path={preview.path} text={preview.text ?? ''} omitted={preview.truncated} initialLine={target.line} initialColumn={target.column} locationKey={locationKey ?? targetKey} onTopLineChange={setTopLine} onQuote={(quote) => { if (activeRef.current && isCurrentContext()) requestCodeQuote({ cwd: target.cwd, path: preview.path, ...quote }); }} />;
 	const content = <>
-		<header className="pd-result-file-preview-header">
+		{!embedded && <header className="pd-result-file-preview-header">
 			<Icon name={preview?.kind === 'directory' ? 'folder' : 'file'} width="20" height="20" />
 			<div className="pd-result-file-preview-heading"><h2 id={titleId}>{name}</h2><p>{preview?.path ?? target.path}{target.line ? `:${target.line}${target.column ? `:${target.column}` : ''}` : ''}</p></div>
 			{!embedded && <button ref={closeButton} type="button" className="pd-result-file-preview-close" aria-label={t('filePreview.close')} onClick={close}><Icon name="close" width="18" height="18" /></button>}
-		</header>
+		</header>}
 		<div className="pd-result-file-preview-actions">
+			{embedded && <span id={titleId} className="pd-result-file-preview-path" title={preview?.path ?? target.path}>{preview?.path ?? target.path}{target.line ? `:${target.line}${target.column ? `:${target.column}` : ''}` : ''}</span>}
 			{canToggleMode && <div className="pd-result-file-preview-mode" role="group" aria-label={t('filePreview.viewMode')}>
 				<button type="button" aria-pressed={mode === 'preview'} onClick={() => setMode('preview')}>{t('filePreview.rendered')}</button>
 				<button type="button" aria-pressed={mode === 'source'} onClick={() => setMode('source')}>{t('filePreview.source')}</button>
 			</div>}
-			<span>{preview && preview.kind !== 'directory' ? fileSize(preview.size, locale) : t('filePreview.title')}</span>
+			{!embedded && <span>{preview && preview.kind !== 'directory' ? fileSize(preview.size, locale) : t('filePreview.title')}</span>}
 			{headerActions}
-			{embedded && preview && previewWorkspacePath(target.cwd, preview.path) && bridge?.openWorkspacePathInEditor && <button type="button" disabled={busy !== null} aria-label={t('workbench.openInEditor')} title={t('workbench.openInEditor')} onClick={() => void act('editor')}><Icon name="code" width="14" height="14" /></button>}
 			<button type="button" className="pd-result-file-preview-refresh" disabled={!bridge || loading || busy !== null} title={t('filePreview.refresh')} aria-label={t('filePreview.refresh')} onClick={retryPreview}><Icon name="refresh" width="14" height="14" /></button>
+			{embedded ? <details ref={moreActions} className="pd-result-file-preview-more" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }} onKeyDown={event => { if (event.key === 'Escape' && event.currentTarget.open) { event.preventDefault(); event.stopPropagation(); event.currentTarget.open = false; event.currentTarget.querySelector('summary')?.focus(); } }}>
+				<summary aria-label={t('filePreview.moreActions')} title={t('filePreview.moreActions')}><Icon name="more" width="15" height="15" /></summary>
+				<div className="pd-result-file-preview-more-content">
+					{preview && preview.kind !== 'directory' && <span>{fileSize(preview.size, locale)}</span>}
+					{preview && previewWorkspacePath(target.cwd, preview.path) && bridge?.openWorkspacePathInEditor && <button type="button" disabled={busy !== null} onClick={() => { if (moreActions.current) moreActions.current.open = false; void act('editor'); }}><Icon name="code" width="14" height="14" />{t('workbench.openInEditor')}</button>}
+					<button type="button" className="pd-result-file-preview-open" disabled={!bridge || busy !== null} onClick={() => { if (moreActions.current) moreActions.current.open = false; void act('open'); }}><Icon name="arrowUp" width="14" height="14" />{busy === 'open' ? t('filePreview.opening') : openLabel}</button>
+					<button type="button" className="pd-result-file-preview-reveal" disabled={!bridge || busy !== null} onClick={() => { if (moreActions.current) moreActions.current.open = false; void act('reveal'); }}><Icon name="folder" width="14" height="14" />{busy === 'reveal' ? t('filePreview.opening') : t('filePreview.reveal')}</button>
+				</div>
+			</details> : <>
 			<button type="button" className="pd-result-file-preview-open" disabled={!bridge || busy !== null} onClick={() => void act('open')}><Icon name="arrowUp" width="14" height="14" />{busy === 'open' ? t('filePreview.opening') : openLabel}</button>
 			<button type="button" className="pd-result-file-preview-reveal" disabled={!bridge || busy !== null} onClick={() => void act('reveal')}><Icon name="folder" width="14" height="14" />{busy === 'reveal' ? t('filePreview.opening') : t('filePreview.reveal')}</button>
+			</>}
 		</div>
 		{actionError && <p className="pd-result-file-preview-error" role="alert">{actionError}</p>}
 		<ScopedErrorBoundary scope="preview" resetKeys={[readKey, retry, mode]} onError={previewFailed} onReset={retryPreview}><div className={`pd-result-file-preview-body${preview ? ` is-${preview.kind}` : ''}${markdown && sourceView ? ' is-markdown' : ''}`} aria-busy={loading}>
@@ -247,8 +268,8 @@ export function ResultFilePreviewDialogRoot({ onOpenHtml, onOpenFile }: { onOpen
 	const target = useResultFilePreviewStore(state => state.target);
 	const origin = useResultFilePreviewStore(state => state.origin);
 	const close = useResultFilePreviewStore(state => state.close);
-	// Keep the dedicated HTML surface when supplied; route other files to tabs.
-	const handler = onOpenHtml && target && isHtmlResultPath(target.path) ? onOpenHtml : onOpenFile;
+	// HTML source locations use the file reader; plain HTML links keep their interactive surface.
+	const handler = onOpenHtml && target && isHtmlResultPath(target.path) && !target.line ? onOpenHtml : onOpenFile;
 	const route = useRef(handler);
 	route.current = handler;
 	const routed = Boolean(handler);

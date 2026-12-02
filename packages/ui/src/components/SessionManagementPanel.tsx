@@ -233,10 +233,10 @@ export function SessionManagementPanel() {
       </HoverTooltip>
     </header>
 
-    <p className="pd-session-management-warning">
+    {selectedRows.length > 0 && !bulkTarget && <p className="pd-session-management-warning">
       <Icon name="trash" width="14" height="14" />
       <span>{t('sessions.deleteNotice')}</span>
-    </p>
+    </p>}
 
     <div className="pd-session-management-toolbar">
       <label className="pd-session-management-search">

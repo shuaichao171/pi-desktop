@@ -15,8 +15,6 @@ export function parseResultFileReference(value: string, mode: 'link' | 'auto' = 
       path = url.pathname + url.hash;
     } catch { return null; }
   } else if (path.startsWith('sandbox:/')) path = path.slice('sandbox:'.length);
-  // Markdown-to-HTML percent-encodes "\" as %5C, so "E:%5Cproj" is still a drive path.
-  else if (/^[a-z][a-z\d+.-]*:/i.test(path) && !/^[a-z]:(?:[\\/]|%5c|%2f)/i.test(path)) return null;
   try { path = decodeURIComponent(path); } catch { /* A native filename may contain a literal percent sign. */ }
   // Markdown producers also emit /E:/... outside file: URLs. Normalize only
   // this drive-root form, after decoding, before the shared path validation.
@@ -27,6 +25,8 @@ export function parseResultFileReference(value: string, mode: 'link' | 'auto' = 
   const line = positiveInteger(location?.[1] ?? location?.[3]);
   const column = positiveInteger(location?.[2] ?? location?.[4]);
   if (location) path = path.slice(0, location.index);
+  // Check schemes after location extraction: page.html:120:5 is a file, not a URI.
+  // Numeric protocol payloads (tel:123, javascript:1) still fail the known-file check below.
   // Decoding must not turn an encoded destination back into a remote/active URI.
   if (!path || /[<>|?*]/.test(path) || /^(?:#|www\.)/i.test(path)
     || /^[a-z][a-z\d+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)

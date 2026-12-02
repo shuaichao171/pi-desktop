@@ -22,7 +22,7 @@ function elements(node) {
   return [node, ...[node.props?.children].flat(Infinity).flatMap(elements)];
 }
 
-function mount({ read, reveal = async () => {}, target: initialTarget = { cwd: '/workspace', path: 'report.bin' } }) {
+function mount({ read, reveal = async () => {}, target: initialTarget = { cwd: '/workspace', path: 'report.bin' }, resolvedPath, onResolved }) {
   const hooks = [], revealed = [], opened = [], reads = [], listeners = new Set();
   let cursor = 0, dirty = false, closes = 0, target = initialTarget;
   const slot = () => hooks[cursor++] ?? (hooks[cursor - 1] = {});
@@ -77,7 +77,7 @@ function mount({ read, reveal = async () => {}, target: initialTarget = { cwd: '
   const render = () => {
     for (let round = 0; round < 30; round++) {
       cursor = 0; dirty = false;
-      const tree = exports.ResultFilePreviewDialog({ target, onClose() { closes++; } });
+      const tree = exports.ResultFilePreviewDialog({ target, resolvedPath, onResolved, onClose() { closes++; } });
       for (const item of hooks) if (item.pending) {
         item.pending = false; item.cleanup?.(); item.cleanup = item.callback();
       }
@@ -115,6 +115,65 @@ test('unsupported ordinary files retain the preview fallback UI', async t => {
   assert.deepEqual(app.revealed, []);
   assert.deepEqual(app.opened, []);
   assert.equal(app.closes, 0);
+});
+
+test('refresh binds to the resolved file and never retries candidates after that file disappears', async t => {
+  const target = { cwd: '/workspace', path: 'report.md', candidates: ['/first/report.md', '/second/report.md'] };
+  const resolved = [];
+  const app = mount({ target, onResolved: (request, path) => resolved.push({ request, path }), read: value => {
+    if (value.path === '/first/report.md') throw new Error('Original file removed');
+    return preview('text', { path: '/first/report.md', text: '# First report' });
+  } });
+  t.after(app.unmount);
+  app.render();
+  const nodes = await app.settle();
+  assert.equal(resolved.length, 1);
+  assert.equal(resolved[0].path, '/first/report.md');
+  assert.deepEqual(app.reads, [target], 'binding does not trigger a second read');
+  nodes.find(node => node.props?.className === 'pd-result-file-preview-refresh').props.onClick();
+  app.render();
+  const refreshed = await app.settle();
+  assert.deepEqual(app.reads[1], { ...target, path: '/first/report.md', candidates: undefined });
+  assert.ok(refreshed.some(node => node.props?.role === 'alert'));
+  assert.ok(refreshed.some(node => node.type === 'p' && String(node.props.children).includes('Original file removed')));
+  assert.equal(resolved.length, 1);
+});
+
+test('a remounted retained reader loads its resolved path without old candidates', async t => {
+  const target = { cwd: '/workspace', path: 'report.md', candidates: ['/second/report.md'] };
+  const app = mount({ target, resolvedPath: '/first/report.md', read: value => preview('text', { path: value.path, text: '# First report' }) });
+  t.after(app.unmount);
+  app.render();
+  await app.settle();
+  assert.deepEqual(app.reads, [{ ...target, path: '/first/report.md', candidates: undefined }]);
+});
+
+test('HTML source links open the reader at the requested line and column', async t => {
+  const target = { cwd: '/workspace', path: 'page.html', line: 120, column: 5 };
+  const app = mount({ target, read: () => preview('html', { path: '/workspace/page.html', text: '<main>Example</main>' }) });
+  t.after(app.unmount);
+  app.render();
+  const nodes = await app.settle();
+  const reader = nodes.find(node => node.type === 'WorkbenchTextView');
+  assert.equal(reader?.props.initialLine, 120);
+  assert.equal(reader?.props.initialColumn, 5);
+  assert.equal(reader?.props.active, true);
+  assert.equal(nodes.some(node => node.type === 'HtmlFilePreview'), false);
+});
+
+test('plain HTML stays interactive and a later source link selects the reader without refetching', async t => {
+  const target = { cwd: '/workspace', path: 'page.html' };
+  const app = mount({ target, read: () => preview('html', { path: '/workspace/page.html', text: '<main>Example</main>' }) });
+  t.after(app.unmount);
+  app.render();
+  const nodes = await app.settle();
+  assert.ok(nodes.some(node => node.type === 'HtmlFilePreview'));
+  assert.equal(nodes.some(node => node.type === 'WorkbenchTextView'), false);
+  const sourceNodes = app.setTarget({ ...target, line: 120, column: 5 });
+  const reader = sourceNodes.find(node => node.type === 'WorkbenchTextView');
+  assert.equal(reader?.props.initialLine, 120);
+  assert.equal(reader?.props.initialColumn, 5);
+  assert.equal(app.reads.length, 1);
 });
 
 test('blocked unsupported files reveal the resolved candidate and close the preview', async t => {

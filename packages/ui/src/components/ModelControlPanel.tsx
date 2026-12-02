@@ -54,7 +54,7 @@ export function ModelControlPanel({ models, model, modelLabel, effort, speed, di
 			<div className="pd-model-control-top">
 				{speed ? <button type="button" data-model-speed className="pd-model-icon-button" aria-pressed={fastModeEnabled(speed)} aria-label={`${speed.name}: ${speedValue?.name ?? speed.currentValue}`} title={`${speed.name}: ${speedValue?.name ?? speed.currentValue}`} disabled={disabled} onClick={() => setView('speed')}><FastIcon /></button> : <span />}
 				<div className="pd-model-control-current">
-					{effort && <strong>{label}</strong>}
+					{effort && <strong title={label}>{label}</strong>}
 					<button type="button" data-model-model disabled={disabled} onClick={() => setView('models')} aria-label={`${t('composer.selectModel')}: ${modelLabel}`}><span>{modelLabel}</span><Icon name="chevronRight" width="13" height="13" /></button>
 				</div>
 				<button type="button" data-model-close className="pd-model-icon-button" onClick={onClose} aria-label={t('composer.pickerClose')}><Icon name="close" width="15" height="15" /></button>

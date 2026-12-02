@@ -57,7 +57,7 @@ function AgentQuotaSection({ agentId }: { agentId: string }) {
 			<strong>{t('agentQuota.title')}</strong>
 			{quota?.plan && <span className="pd-mcp-chip">{quota.plan}</span>}
 			<span className="pd-mcp-footer-spacer" />
-			<HoverTooltip title={t('agentQuota.refresh')} align="end">
+			<HoverTooltip title={t('agentQuota.refresh')} description={t('agentQuota.hint')} align="end">
 				<button type="button" className="pd-mcp-icon-button is-ghost" disabled={loading} aria-label={t('agentQuota.refresh')} onClick={() => setRequest((current) => ({ tick: current.tick + 1, refresh: true }))}><Icon name="refresh" width="14" height="14" className={loading ? 'is-spinning' : undefined} /></button>
 			</HoverTooltip>
 		</header>
@@ -65,7 +65,6 @@ function AgentQuotaSection({ agentId }: { agentId: string }) {
 		{quota && quota.windows.length > 0 && <AgentQuotaBars windows={quota.windows} />}
 		{quota?.ok && !quota.windows.length && <p className="pd-agent-quota-muted">{t('agentQuota.none')}</p>}
 		{quota && !quota.ok && <p className="pd-agent-quota-error" role="alert">{t('agentQuota.failed', { error: quota.error ?? '' })}{quota.windows.length ? ` ${t('agentQuota.stale')}` : ''}</p>}
-		<p className="pd-agent-quota-muted">{t('agentQuota.hint')}</p>
 	</section>;
 }
 
@@ -179,7 +178,7 @@ export function AgentsSettingsPanel() {
 		<header className="pd-mcp-head">
 			<div>
 				<h2>{t('agents.title')}</h2>
-				<p>{t('agents.description')}</p>
+				<p>{t('agents.descriptionShort')}</p>
 			</div>
 			<div className="pd-mcp-toolbar">
 				<HoverTooltip title={t('agents.probe')} align="end">
@@ -188,7 +187,11 @@ export function AgentsSettingsPanel() {
 				{addButton}
 			</div>
 		</header>
-		<p className="pd-mcp-callout"><Icon name="alert" width="14" height="14" />{t('agents.lockNotice')}</p>
+		<details className="pd-agent-help">
+			<summary>{t('agents.usageHelp')}</summary>
+			<p>{t('agents.description')}</p>
+			<p>{t('agents.lockNotice')}</p>
+		</details>
 		{error && !editorOpen && <p className="pd-mcp-callout pd-mcp-error" role="alert">{error}</p>}
 		{loading && !agents.length && <p className="pd-mcp-loading" role="status">{t('agents.loading')}</p>}
 		{!supported && <p className="pd-mcp-callout">{t('agents.unsupported')}</p>}

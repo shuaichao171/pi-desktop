@@ -79,6 +79,35 @@ test('result links extract line and column suffixes without confusing Windows dr
   assertReference('C:/project/src/main.ts', { path: 'C:/project/src/main.ts' });
 });
 
+test('bare filenames with source locations are files rather than URI schemes', () => {
+  for (const mode of ['link', 'auto']) {
+    assertReference('page.html:120:5', { path: 'page.html', line: 120, column: 5 }, mode);
+    assertReference('page.htm:120', { path: 'page.htm', line: 120 }, mode);
+    assertReference('page.html:120:5-123:8', { path: 'page.html', line: 120, column: 5 }, mode);
+    assertReference('page.html%3A120%3A5', { path: 'page.html', line: 120, column: 5 }, mode);
+    assertReference('README.md:12', { path: 'README.md', line: 12 }, mode);
+    assertReference('Dockerfile:3', { path: 'Dockerfile', line: 3 }, mode);
+  }
+  const text = 'Open page.html:120:5, then README.md:12.';
+  assert.deepEqual(resultFileTextMatches(text).map(({ reference }) => reference), [
+    { path: 'page.html', line: 120, column: 5 },
+    { path: 'README.md', line: 12 },
+  ]);
+});
+
+test('numeric URI payloads cannot masquerade as file line locations', () => {
+  for (const mode of ['link', 'auto']) {
+    for (const value of [
+      'javascript:120:5', 'javascript%3A120%3A5', 'data:120', 'data%3A120',
+      'tel:123456', 'mailto:123', 'https:120:5', 'http:120',
+      'custom-protocol:120:5', 'custom.protocol:120:5', 'C:120:5',
+      'javascript:page.html:120:5', 'javascript%3Apage.html%3A120%3A5',
+      'https://example.com/page.html:120:5', 'https%3A%2F%2Fexample.com%2Fpage.html%3A120%3A5',
+      'page.html:stream', 'page.html:120:bad',
+    ]) assert.equal(parseResultFileReference(value, mode), null, `${mode}: ${value}`);
+  }
+});
+
 test('result links reject web links, actions, anchors, and control characters', () => {
   for (const value of [
     '',

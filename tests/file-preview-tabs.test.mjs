@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   createInitialWorkbenchTabs, getActiveWorkbenchTab, openResultFileWorkbenchTab,
-  openFileWorkbenchTab, openHtmlWorkbenchTab, pinFileWorkbenchTab, WorkbenchTabsStore,
+  openFileWorkbenchTab, openHtmlWorkbenchTab, pinFileWorkbenchTab, resolveFileWorkbenchTab, WorkbenchTabsStore,
 } from '../packages/ui/src/workbenchTabs.ts';
 
 const cwd = 'C:/preview-project';
@@ -29,19 +29,139 @@ test('single-click file previews reuse a slot until pinned, without replacing HT
   assert.equal(state.tabs.filter(tab => tab.kind === 'file' && tab.isPreview).length, 1);
 });
 
-test('location-only links reuse identity and refresh resolution hints without unpinning', () => {
+test('location-only links reuse identity without replacing resolution hints or unpinning', () => {
   let state = openResultFileWorkbenchTab(createInitialWorkbenchTabs('New'), target('src/file.ts', { line: 650, column: 8, candidates: ['D:/old/file.ts'] }), 1);
   const id = state.activeId;
   state = pinFileWorkbenchTab(state, id);
-  state = openResultFileWorkbenchTab(state, target('C:/preview-project/src/file.ts', { line: 20, column: 2, candidates: ['D:/new/file.ts'] }), 2);
+  state = openResultFileWorkbenchTab(state, target('C:/preview-project/src/file.ts', { line: 20, column: 2, candidates: ['D:/old/file.ts'] }), 2);
   assert.equal(state.tabs.length, 1);
   assert.equal(state.activeId, id);
   assert.equal(getActiveWorkbenchTab(state).isPreview, false);
   assert.equal(getActiveWorkbenchTab(state).locationKey, 2);
-  assert.deepEqual(getActiveWorkbenchTab(state).target, target('src/file.ts', { line: 20, column: 2, candidates: ['D:/new/file.ts'] }), 'equivalent absolute links keep the original read identity');
+  assert.deepEqual(getActiveWorkbenchTab(state).target, target('src/file.ts', { line: 20, column: 2, candidates: ['D:/old/file.ts'] }), 'equivalent absolute links keep the original read identity');
   state = openResultFileWorkbenchTab(state, getActiveWorkbenchTab(state).target, 3);
   assert.equal(state.activeId, id);
   assert.equal(getActiveWorkbenchTab(state).locationKey, 3, 'the same location can be requested again');
+});
+
+test('same-name links from different conversations keep pinned files bound to their resolved paths', () => {
+  const first = target('report.md', { candidates: ['D:/first/report.md'] });
+  const second = target('report.md', { candidates: ['D:/second/report.md'] });
+  let state = openResultFileWorkbenchTab(createInitialWorkbenchTabs('New'), first, 1);
+  const firstId = state.activeId;
+  state = resolveFileWorkbenchTab(state, firstId, first, 'D:/first/report.md');
+  state = pinFileWorkbenchTab(state, firstId);
+  const pinned = state.tabs.find(tab => tab.id === firstId);
+  state = openResultFileWorkbenchTab(state, second, 2);
+  const secondId = state.activeId;
+  assert.notEqual(secondId, firstId);
+  assert.equal(state.tabs.length, 2);
+  assert.deepEqual(state.tabs.find(tab => tab.id === firstId), pinned, 'opening another conversation link cannot overwrite the pinned request');
+  state = resolveFileWorkbenchTab(state, secondId, second, 'D:/second/report.md');
+  assert.equal(getActiveWorkbenchTab(state).resolvedPath, 'D:/second/report.md');
+  assert.equal(state.tabs.find(tab => tab.id === firstId).resolvedPath, 'D:/first/report.md');
+  assert.deepEqual(state.tabs.find(tab => tab.id === firstId).target.candidates, ['D:/first/report.md']);
+  state = openResultFileWorkbenchTab(state, { ...first, line: 7, column: 2 }, 3);
+  assert.equal(state.activeId, firstId, 'the original link still navigates its own retained file');
+  assert.equal(getActiveWorkbenchTab(state).target.line, 7);
+  assert.equal(getActiveWorkbenchTab(state).isPreview, false);
+});
+
+test('candidate ordering distinguishes unresolved same-name requests even when the first read is pending', () => {
+  const first = target('report.md', { candidates: ['D:/first/report.md', 'D:/second/report.md'] });
+  const second = target('report.md', { candidates: [...first.candidates].reverse() });
+  let state = openResultFileWorkbenchTab(createInitialWorkbenchTabs('New'), first, 1);
+  const pinnedId = state.activeId;
+  state = pinFileWorkbenchTab(state, pinnedId);
+  state = openResultFileWorkbenchTab(state, second, 2);
+  assert.notEqual(state.activeId, pinnedId);
+  assert.deepEqual(state.tabs.find(tab => tab.id === pinnedId).target, first);
+  assert.deepEqual(getActiveWorkbenchTab(state).target, second);
+});
+
+test('resolving a new alias merges it into the existing pinned reader and applies the latest location', () => {
+  const first = target('report.md', { candidates: ['D:/shared/report.md'], line: 1 });
+  const alias = target('linked/report.md', { candidates: ['D:/alias/report.md'], line: 120, column: 5 });
+  let state = openResultFileWorkbenchTab(createInitialWorkbenchTabs('New'), first, 1);
+  const pinnedId = state.activeId;
+  state = resolveFileWorkbenchTab(state, pinnedId, first, 'D:/shared/report.md');
+  state = pinFileWorkbenchTab(state, pinnedId);
+  state = openResultFileWorkbenchTab(state, alias, 2);
+  const aliasId = state.activeId;
+  state = openResultFileWorkbenchTab(state, { ...alias, line: 200, column: 9 }, 3);
+  state = resolveFileWorkbenchTab(state, aliasId, alias, 'd:/SHARED/report.md');
+  assert.equal(state.tabs.length, 1);
+  assert.equal(state.activeId, pinnedId);
+  assert.equal(getActiveWorkbenchTab(state).resolvedPath, 'D:/shared/report.md');
+  assert.equal(getActiveWorkbenchTab(state).isPreview, false);
+  assert.equal(getActiveWorkbenchTab(state).locationKey, 3);
+  assert.deepEqual(getActiveWorkbenchTab(state).target, { ...first, line: 200, column: 9 }, 'merge preserves the retained file request while using the latest navigation');
+});
+
+test('absolute links to a resolved fallback reuse its retained reader without changing candidates', () => {
+  const input = target('report.md', { candidates: ['D:/actual/report.md'] });
+  let state = openResultFileWorkbenchTab(createInitialWorkbenchTabs('New'), input, 1);
+  const id = state.activeId;
+  state = resolveFileWorkbenchTab(state, id, input, 'D:/actual/report.md');
+  state = pinFileWorkbenchTab(state, id);
+  state = openResultFileWorkbenchTab(state, target('d:/ACTUAL/report.md', { line: 50, column: 3 }), 2);
+  assert.equal(state.activeId, id);
+  assert.equal(state.tabs.length, 1);
+  assert.equal(getActiveWorkbenchTab(state).locationKey, 2);
+  assert.deepEqual(getActiveWorkbenchTab(state).target, { ...input, line: 50, column: 3 });
+  assert.equal(getActiveWorkbenchTab(state).resolvedPath, 'D:/actual/report.md');
+});
+
+test('late reads cannot bind a reused preview slot or replace an already resolved file', () => {
+  const first = target('report.md', { candidates: ['D:/first/report.md'] });
+  const second = target('report.md', { candidates: ['D:/second/report.md'] });
+  let state = openResultFileWorkbenchTab(createInitialWorkbenchTabs('New'), first, 1);
+  const slotId = state.activeId;
+  state = openResultFileWorkbenchTab(state, second, 2);
+  assert.equal(state.activeId, slotId);
+  assert.equal(resolveFileWorkbenchTab(state, slotId, first, 'D:/first/report.md'), state, 'a stale request may not bind the next file using its slot');
+  assert.equal(resolveFileWorkbenchTab(state, slotId, { ...second, cwd: 'C:/other-project' }, 'D:/second/report.md'), state, 'a different workspace cannot bind this request');
+  assert.equal(resolveFileWorkbenchTab(state, 'closed-tab', second, 'D:/second/report.md'), state);
+  state = resolveFileWorkbenchTab(state, slotId, second, 'D:/second/report.md');
+  assert.equal(resolveFileWorkbenchTab(state, slotId, second, 'D:/replacement/report.md'), state, 'once resolved the read identity cannot move to a different file');
+});
+
+test('background alias resolution merges without stealing focus or changing the retained location', () => {
+  const first = target('report.md', { candidates: ['D:/shared/report.md'], line: 7, column: 2 });
+  const alias = target('alias.md', { candidates: ['D:/shared/report.md'], line: 100 });
+  let state = openResultFileWorkbenchTab(createInitialWorkbenchTabs('New'), first, 1);
+  const pinnedId = state.activeId;
+  state = resolveFileWorkbenchTab(state, pinnedId, first, 'D:/shared/report.md');
+  state = pinFileWorkbenchTab(state, pinnedId);
+  state = openResultFileWorkbenchTab(state, alias, 2);
+  const aliasId = state.activeId;
+  state = openHtmlWorkbenchTab(state, target('scene.html'));
+  const htmlId = state.activeId;
+  state = resolveFileWorkbenchTab(state, aliasId, alias, 'D:/shared/report.md');
+  assert.equal(state.activeId, htmlId);
+  assert.equal(state.tabs.some(tab => tab.id === aliasId), false);
+  assert.deepEqual(state.tabs.find(tab => tab.id === pinnedId).target, first);
+  assert.equal(state.tabs.find(tab => tab.id === pinnedId).locationKey, 1);
+});
+
+test('retained fallback files persist only their resolved absolute target and location', () => {
+  const input = target('report.md', { candidates: ['D:/first/report.md', 'D:/fallback/report.md'], line: 120, column: 5 });
+  let state = openResultFileWorkbenchTab(createInitialWorkbenchTabs('New'), input, 1);
+  const id = state.activeId;
+  state = resolveFileWorkbenchTab(state, id, input, 'D:/first/report.md');
+  state = pinFileWorkbenchTab(state, id);
+  const store = new WorkbenchTabsStore();
+  store.write(cwd, state);
+  const serialized = store.serialize();
+  assert.equal(serialized.includes('D:/fallback/report.md'), false);
+  const restored = new WorkbenchTabsStore(serialized).read(cwd, 'New');
+  assert.equal(restored.tabs.length, 1);
+  assert.equal(restored.activeId, id);
+  assert.deepEqual(getActiveWorkbenchTab(restored).target, target('D:/first/report.md', { line: 120, column: 5 }));
+  assert.equal(getActiveWorkbenchTab(restored).path, undefined, 'an outside file is not mislabeled as a workspace-relative file');
+  state = openResultFileWorkbenchTab(restored, target('D:/first/report.md', { line: 200 }), 2);
+  assert.equal(state.activeId, id);
+  assert.equal(state.tabs.length, 1);
 });
 
 test('legacy workspace file tabs and conversation references resolve to a single file tab', () => {

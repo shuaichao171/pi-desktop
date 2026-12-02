@@ -678,7 +678,7 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 	);
 	const pairingGroup = (
 		<SettingsGroup title={t('settings.remote.groupPairing')} description={t('settings.remote.groupPairingDesc')}>
-			{state && !state.running && <p className="pd-remote-hint" data-role="pairing-needs-server">{t('settings.remote.pairNeedsServer')}</p>}
+			{!isPage && state && !state.running && <p className="pd-remote-hint" data-role="pairing-needs-server">{t('settings.remote.pairNeedsServer')}</p>}
 			<SettingsRow title={t('settings.remote.createPairing')} stacked>
 				<div className="pd-remote-inline-inputs pd-remote-pairing-fields">
 					<label className="pd-remote-pair-field"><span>{t('settings.remote.pairRole')}</span>
@@ -733,7 +733,6 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 				</div>
 			</SettingsRow>
 			{isPage && state?.running && pairingEndpoint && !pairingEndpoint.isHttps && !['loopback', 'webrtc'].includes(pairingEndpoint.kind) && <p className="pd-remote-pairing-transport"><Icon name="shield" width="14" height="14" />{t('remote.page.httpPairingHint')}</p>}
-			{isPage && !createdPairing && <div className="pd-remote-pairing-empty"><span><Icon name="smartphone" width="32" height="32" /></span><strong>{t(state?.running ? 'remote.page.readyToPair' : 'remote.page.prepareToPair')}</strong><p>{t(state?.running ? 'remote.page.readyToPairHint' : 'settings.remote.pairNeedsServer')}</p></div>}
 
 			{createdPairing && (
 				<div className="pd-settings-group-pad">
@@ -884,11 +883,12 @@ export function RemoteAccessPanel({ variant = 'settings' }: { variant?: 'setting
 					{overview}
 					{unreachableNote}
 					{feedback}
-					<div className="pd-remote-connect">
-						{appGroup}
+					<div className={`pd-remote-connect${state?.sessions.length ? ' has-paired-devices' : ''}`}>
+						{!state?.sessions.length && appGroup}
 						{pairingGroup}
 					</div>
 					{devicesGroup}
+					{Boolean(state?.sessions.length) && <details className="pd-remote-app-download"><summary>{t('remote.page.groupApp')}</summary>{appGroup}</details>}
 					<details className="pd-remote-advanced">
 						<summary><Icon name="settings" width="20" height="20" /><span><strong>{t('remote.page.advancedTitle')}</strong><small>{t('remote.page.advancedHint')}</small></span>{networkError && <span className="pd-remote-network-warning"><Icon name="alert" width="14" height="14" />{t('remote.page.networkWarning')}</span>}<Icon name="chevronDown" width="16" height="16" /></summary>
 						{networkError && <p className="pd-remote-feedback is-error" role="alert">{networkError}</p>}

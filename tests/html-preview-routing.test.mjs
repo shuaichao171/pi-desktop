@@ -14,7 +14,7 @@ const compile = path => ts.transpileModule(readFileSync(new URL(path, import.met
 const storeSource = compile('../packages/ui/src/resultFilePreviewStore.ts');
 const rootSource = compile('../packages/ui/src/components/ResultFilePreviewDialog.tsx');
 
-function mount(route = true) {
+function mount(route = true, fileRoute = false) {
   const state = { bridge: {}, cwd: '/work', sessionId: 'one', sessionPath: null, navigationRequestId: 0, navigationPending: false };
   const useChatStore = Object.assign(select => select(state), { getState: () => state });
   let previewState;
@@ -32,7 +32,7 @@ function mount(route = true) {
       throw new Error(specifier);
     },
   });
-  const hooks = [], pending = [], routed = [];
+  const hooks = [], pending = [], routed = [], files = [];
   let cursor = 0;
   const slot = () => hooks[cursor++] ?? (hooks[cursor - 1] = {});
   const root = {};
@@ -56,12 +56,15 @@ function mount(route = true) {
     },
   });
   return {
-    state, routed,
+    state, routed, files,
     open: target => previewState.open(target),
     get target() { return previewState.target; },
     render(beforeEffects) {
       cursor = 0;
-      const tree = root.ResultFilePreviewDialogRoot(route ? { onOpenHtml: (target, origin) => routed.push({ target, origin }) } : {});
+      const tree = root.ResultFilePreviewDialogRoot({
+        ...(route ? { onOpenHtml: (target, origin) => routed.push({ target, origin }) } : {}),
+        ...(fileRoute ? { onOpenFile: (target, origin) => files.push({ target, origin }) } : {}),
+      });
       beforeEffects?.();
       while (pending.length) pending.shift()();
       return tree;
@@ -71,7 +74,7 @@ function mount(route = true) {
 
 test('main-window preview requests route HTML targets with resolution hints to tabs', () => {
   const app = mount();
-  const target = { cwd: '/work', path: 'report.HTML', candidates: ['/output/report.HTML'], line: 5 };
+  const target = { cwd: '/work', path: 'report.HTML', candidates: ['/output/report.HTML'] };
   app.open(target);
   assert.equal(app.render(), null, 'the HTML request must not briefly open a modal');
   assert.equal(app.routed.length, 1);
@@ -80,6 +83,30 @@ test('main-window preview requests route HTML targets with resolution hints to t
   assert.equal(app.target, null, 'the consumed request is cleared');
   app.render();
   assert.equal(app.routed.length, 1);
+});
+
+test('HTML line links route to file tabs with their source location and resolution hints', () => {
+  for (const location of [{ line: 120 }, { line: 120, column: 5 }]) {
+    const app = mount(true, true);
+    const target = { cwd: '/work', path: 'page.html', candidates: ['/output/page.html'], ...location };
+    app.open(target);
+    assert.equal(app.render(), null, 'the source request must not briefly open a modal');
+    assert.equal(app.routed.length, 0, 'source navigation must not reach the interactive HTML tab');
+    assert.equal(app.files.length, 1);
+    assert.deepEqual(app.files[0].target, target);
+    assert.equal(app.files[0].origin.sessionId, 'one');
+    assert.equal(app.target, null);
+  }
+});
+
+test('HTML source links retain the source-reader modal when file tabs are unavailable', () => {
+  const app = mount();
+  const target = { cwd: '/work', path: 'page.html', line: 120, column: 5 };
+  app.open(target);
+  const tree = app.render();
+  assert.equal(tree.type.name, 'ResultFilePreviewDialog');
+  assert.deepEqual(tree.props.target, target);
+  assert.equal(app.routed.length, 0);
 });
 
 test('ordinary previews and compact-window HTML retain the modal fallback', () => {

@@ -26,6 +26,8 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	const [message, setMessage] = useState('');
 	const [notice, setNotice] = useState<{ tone: 'error' | 'info'; text: string } | null>(null);
 	const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+	const [pushAfterCommit, setPushAfterCommit] = useState(false);
+	const moreActions = useRef<HTMLDetailsElement>(null);
 
 	useEffect(() => {
 		let alive = true;
@@ -54,6 +56,7 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	useEffect(() => {
 		const onKey = (event: KeyboardEvent) => {
 			if (event.target instanceof Element && event.target.closest('.pd-extension-request')) return;
+			if (event.key === 'Escape' && moreActions.current?.open) { event.preventDefault(); event.stopPropagation(); moreActions.current.open = false; moreActions.current.querySelector('summary')?.focus(); return; }
 			if (event.key === 'Escape' && !busy) { event.stopPropagation(); onClose(); }
 		};
 		window.addEventListener('keydown', onKey, true);
@@ -147,10 +150,9 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 			>
 				<header className="pd-commit-header">
 					<h2>{t('chat.commitTitle')}</h2>
-					<p>{t('chat.commitDescription')}</p>
 				</header>
-				<label className="pd-commit-label">提交范围<select disabled={busy} value={scope} onChange={event => { setScope(event.target.value as CommitScope); setMessage(''); }}><option value="all">当前工作区全部更改</option><option value="stagedOnly">仅已暂存（保留未暂存内容）</option></select></label>
-				<button type="button" className="pd-btn pd-commit-secondary" disabled={busy || loading} onClick={() => setRevision(value => value + 1)}>刷新范围预览</button>
+				<div className="pd-commit-scope-row"><label className="pd-commit-label">提交范围<select disabled={busy} value={scope} onChange={event => { setScope(event.target.value as CommitScope); setMessage(''); }}><option value="all">当前工作区全部更改</option><option value="stagedOnly">仅已暂存（保留未暂存内容）</option></select></label>
+				<button type="button" className="pd-btn pd-commit-secondary" aria-label={t('chat.commitRefresh')} title={t('chat.commitRefresh')} disabled={busy || loading} onClick={() => setRevision(value => value + 1)}>↻</button></div>
 				{preview?.truncated && <p role="status">差异说明上下文已截断，实际提交范围以下列文件和已确认索引为准。</p>}
 				{loading && <p className="pd-commit-status">{t('chat.commitLoading')}</p>}
 				{status && !status.isRepository && <p className="pd-commit-status pd-commit-warning">{t('chat.commitNoRepo')}</p>}
@@ -173,9 +175,11 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 							</li>
 						))}
 					</ul>}
-					<label className="pd-commit-label" htmlFor="pd-commit-message">
+					<div className="pd-commit-message-heading"><label className="pd-commit-label" htmlFor="pd-commit-message">
 						{t('chat.commitMessageLabel')}
-					</label>
+					</label>{entries.length > 0 && <button type="button" className="pd-btn pd-commit-secondary" data-action="generate-commit-message" disabled={busy} onClick={() => { void generate(); }}>
+						{working === 'generate' ? t('chat.commitGenerating') : t('chat.commitGenerate')}
+					</button>}</div>
 					<textarea
 						id="pd-commit-message"
 						ref={textareaRef}
@@ -184,26 +188,22 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 						rows={4}
 					placeholder={t('chat.commitPlaceholder')}
 					onChange={(event) => setMessage(event.target.value)}
-					onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) { event.preventDefault(); void submit(); } }}
+						onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) { event.preventDefault(); void submit(pushAfterCommit); } }}
 				/>
+					{entries.length > 0 && typeof api?.syncWorkspaceGit === 'function' && <label className="pd-commit-push-option"><input type="checkbox" checked={pushAfterCommit} disabled={busy} onChange={event => setPushAfterCommit(event.target.checked)} />{t('chat.commitPushAfter')}</label>}
 				</>}
 				{notice && <p className={notice.tone === 'error' ? 'pd-commit-status pd-commit-warning' : 'pd-commit-status pd-commit-ok'}>{notice.text}</p>}
 				<footer className="pd-commit-actions">
 					<button type="button" className="pd-btn pd-commit-secondary" disabled={busy} onClick={onClose}>{t('chat.commitCancel')}</button>
-				{status?.isRepository &&
+				{status?.isRepository && <details ref={moreActions} className="pd-commit-more" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}>
+					<summary>{t('chat.commitMoreActions')}</summary>
 					<button type="button" className="pd-btn pd-commit-secondary" disabled={busy || typeof api?.syncWorkspaceGit !== 'function'} onClick={() => { void pushOnly(); }}>
 						{working === 'push' ? t('chat.pushing') : t('chat.pushOnly')}
 					</button>
-				}
+				</details>}
 				{status?.isRepository && entries.length > 0 && <>
-					<button type="button" className="pd-btn pd-commit-secondary" data-action="generate-commit-message" disabled={busy} onClick={() => { void generate(); }}>
-						{working === 'generate' ? t('chat.commitGenerating') : t('chat.commitGenerate')}
-					</button>
-					<button type="button" className="pd-btn is-primary pd-commit-primary" data-action="commit-and-push" disabled={!canCommit || typeof api?.syncWorkspaceGit !== 'function'} onClick={() => { void submit(true); }}>
-						{working === 'commit' ? t('chat.commitSubmitting') : t('chat.commitAndPush')}
-					</button>
-					<button type="button" className="pd-btn is-primary pd-commit-primary" data-action="commit" disabled={!canCommit} onClick={() => { void submit(); }}>
-						{working === 'commit' ? t('chat.commitSubmitting') : t('chat.commitSubmit')}
+					<button type="button" className="pd-btn is-primary pd-commit-primary" data-action={pushAfterCommit ? 'commit-and-push' : 'commit'} disabled={!canCommit} onClick={() => { void submit(pushAfterCommit); }}>
+						{working === 'commit' ? t('chat.commitSubmitting') : t(pushAfterCommit ? 'chat.commitAndPush' : 'chat.commitSubmit')}
 					</button>
 				</>}
 				</footer>
