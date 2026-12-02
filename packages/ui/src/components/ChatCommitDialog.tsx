@@ -190,10 +190,12 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 				{notice && <p className={notice.tone === 'error' ? 'pd-commit-status pd-commit-warning' : 'pd-commit-status pd-commit-ok'}>{notice.text}</p>}
 				<footer className="pd-commit-actions">
 					<button type="button" className="pd-btn pd-commit-secondary" disabled={busy} onClick={onClose}>{t('chat.commitCancel')}</button>
-				{status?.isRepository && entries.length > 0 && <>
+				{status?.isRepository &&
 					<button type="button" className="pd-btn pd-commit-secondary" disabled={busy || typeof api?.syncWorkspaceGit !== 'function'} onClick={() => { void pushOnly(); }}>
 						{working === 'push' ? t('chat.pushing') : t('chat.pushOnly')}
 					</button>
+				}
+				{status?.isRepository && entries.length > 0 && <>
 					<button type="button" className="pd-btn pd-commit-secondary" data-action="generate-commit-message" disabled={busy} onClick={() => { void generate(); }}>
 						{working === 'generate' ? t('chat.commitGenerating') : t('chat.commitGenerate')}
 					</button>
