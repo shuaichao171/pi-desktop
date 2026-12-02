@@ -13,7 +13,7 @@ import { IPC_CHANNELS, requireDialogResponse, type AgentEventEnvelope, type UiEx
 import { getAppLocale } from './appLocale';
 import { rendererLaunchUrl, validatePaiSession, validatePaiWorkspace } from './desktopLaunch';
 import { guardExternalNavigation } from './externalLinks';
-import { createIsolatedAgentService } from './agentClient';
+import { createIsolatedAgentService, type AgentHostEngineOptions } from './agentClient';
 import { paneHeldSessionPaths, paneSlotForSender, paneSlots, registerPaneSlot, unregisterPaneSlot, type PaiPaneSlot } from './paneRegistry';
 
 interface PaneExtensionDialog {
@@ -30,6 +30,7 @@ const pendingUnreadPaths = new Set<string>();
 const parentWindowsWatched = new WeakSet<BrowserWindow>();
 
 let hooks: {
+	engineOptions: AgentHostEngineOptions;
 	updateKeepAwakeBusy(): void;
 	isAutomationRunning(cwd: string, path: string): boolean;
 	markBackgroundActivity(path: string): void;
@@ -40,6 +41,8 @@ let hooks: {
 /** Called from ipc.ts once: injects the main-process collaborators so this
  * module stays free of ipc.ts imports (no cycles). */
 export function initSplitPanes(collaborators: {
+	/** Shares the configured engine resolver with the main and pai agent hosts. */
+	engineOptions: AgentHostEngineOptions;
 	updateKeepAwakeBusy(): void;
 	isAutomationRunning(cwd: string, path: string): boolean;
 	markBackgroundActivity(path: string): void;
@@ -119,7 +122,7 @@ export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; 
 		onHostCrash: () => {
 			setTimeout(() => void recoverPaneAgent(entry), 250);
 		},
-	});
+	}, hooks?.engineOptions);
 	registerPaneSlot(entry);
 	notifyPanesChanged(parentWin);
 	// Attach immediately: an unattached WebContentsView does not advance page

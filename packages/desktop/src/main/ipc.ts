@@ -1592,6 +1592,7 @@ export function registerIpc(options: {
 		catch (error) { showPaiErrorDialog(undefined, error instanceof Error ? error.message : String(error)); }
 	}
 	initSplitPanes({
+		engineOptions: agentEngineOptions,
 		updateKeepAwakeBusy,
 		trackRuntime,
 		isAutomationRunning: (_cwd, path) => automationExecutor.isSessionRunning(path),

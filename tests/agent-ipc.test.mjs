@@ -9,13 +9,13 @@ import { test } from 'node:test';
 
 const stubs = {
   electron: `
-    export const app = { getPath: () => globalThis.__ipcUserData, getVersion: () => '0.1.7-test' };
+    export const app = { getPath: () => globalThis.__ipcUserData, getAppPath: () => globalThis.__ipcUserData, getVersion: () => '0.1.7-test' };
     export const nativeTheme = { shouldUseDarkColors: false };
     export const shell = { showItemInFolder: () => {} };
     export const Menu = { buildFromTemplate: () => ({}) };
     export const nativeImage = { createFromPath: () => ({ isEmpty: () => true }) };
     export const Tray = class {};
-    export const WebContentsView = class {};
+    export const WebContentsView = class { constructor() { return globalThis.__ipcCreatePaneView?.() ?? this; } };
     export const BrowserWindow = {
       getAllWindows: () => globalThis.__ipcWindows ?? [],
       fromWebContents: (sender) => globalThis.__ipcWindows?.find((win) => win.webContents === sender),
@@ -29,8 +29,9 @@ const stubs = {
     export const powerSaveBlocker = { start: () => 1, stop: () => {}, isStarted: () => false };
   `,
   './agentClient': `
-    export function createIsolatedAgentService(ui) {
+    export function createIsolatedAgentService(ui, engine) {
       globalThis.__ipcAgentUi = ui;
+      globalThis.__ipcAgentEngine = engine;
       return globalThis.__ipcAgent;
     }
   `,
@@ -392,6 +393,53 @@ test('split panes route to their own agent, stay out of main-window features, an
   assert.equal(paneDisposed, 1);
   assert.equal(paneContents.isDestroyed(), true);
   assert.deepEqual(call(mainSender, channels.splitPaneList), []);
+});
+
+test('opening a split pane uses the configured custom Pi engine and retains it for recovery', async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'pi-pane-engine-'));
+  const main = createIpcWindow();
+  main.contentView = {
+    children: [], getBounds: () => ({ width: 1200, height: 800 }),
+    addChildView(view) { this.children.push(view); },
+    removeChildView(view) { this.children = this.children.filter(child => child !== view); },
+  };
+  globalThis.__ipcUserData = root;
+  globalThis.__ipcWindows = [main];
+  globalThis.__ipcHandlers = new Map();
+  const enginePath = join(root, 'custom-engine');
+  await writeFile(join(root, 'desktop-settings.json'), JSON.stringify({
+    notificationsEnabled: true, closeBehavior: 'tray', keepAwakeWhileRunning: true,
+    piEngine: { mode: 'custom', path: enginePath },
+  }));
+  const starts = [];
+  globalThis.__ipcAgent = {
+    onEvent() {}, onBackgroundActivity() {}, async dispose() {},
+    async init() { starts.push(globalThis.__ipcAgentEngine?.resolveEngineDir()); },
+  };
+  globalThis.__ipcCreatePaneView = () => {
+    const webContents = Object.assign(new EventEmitter(), {
+      destroyed: false, isDestroyed() { return this.destroyed; },
+      send() {}, setWindowOpenHandler() {}, async loadFile() {},
+      close() { this.destroyed = true; this.emit('destroyed'); },
+    });
+    return { webContents, setBackgroundColor() {}, setBounds() {} };
+  };
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?split-pane-engine');
+  const { closeSplitPane } = await import('../packages/desktop/src/main/splitPanes.ts');
+  const { paneSlots } = await import('../packages/desktop/src/main/paneRegistry.ts');
+  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  t.after(async () => {
+    for (const pane of paneSlots().filter(pane => pane.parentWin === main)) await closeSplitPane(pane, { skipConfirm: true });
+    await ipc.disposeServices();
+    delete globalThis.__ipcCreatePaneView;
+    await rm(root, { recursive: true, force: true });
+  });
+  ipc.registerIpc({ getDialogWindow: () => main });
+  globalThis.__ipcHandlers.get(IPC_CHANNELS.splitPaneOpen)({ sender: main.webContents, senderFrame: main.webContents.mainFrame }, root);
+  assert.deepEqual(starts, [enginePath]);
+  globalThis.__ipcAgentUi.onHostCrash();
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.deepEqual(starts, [enginePath, enginePath]);
 });
 
 test('composer workspace selection creates a fresh session, including the first detach to home, while normal selection restores history', async (t) => {
