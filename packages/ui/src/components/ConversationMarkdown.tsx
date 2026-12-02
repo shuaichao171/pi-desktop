@@ -7,6 +7,7 @@ import { renderMarkdownPre } from './CodeBlock';
 import { MarkdownImage } from './MarkdownImage';
 import { MarkdownTable } from './MarkdownTable';
 import { ResultFileLink } from './ResultFileLink';
+import { FilePreviewBaseContext } from './FilePreviewBaseContext';
 
 // Windows path recovery must run before linkification reads the parsed paths.
 const plugins = [remarkGfm, remarkWindowsPathEscapes, remarkResultFiles];
@@ -20,6 +21,7 @@ function urlTransform(url: string, key: string): string {
 }
 
 /** Streaming and highlight re-renders are frequent; identical text must not re-run remark. */
-export const ConversationMarkdown = memo(function ConversationMarkdown({ children }: { children: string }) {
-  return <Markdown remarkPlugins={plugins} components={components} urlTransform={urlTransform}>{children}</Markdown>;
+export const ConversationMarkdown = memo(function ConversationMarkdown({ children, baseFilePath }: { children: string; baseFilePath?: string }) {
+  const markdown = <Markdown remarkPlugins={plugins} components={components} urlTransform={urlTransform}>{children}</Markdown>;
+  return baseFilePath ? <FilePreviewBaseContext.Provider value={baseFilePath}>{markdown}</FilePreviewBaseContext.Provider> : markdown;
 });

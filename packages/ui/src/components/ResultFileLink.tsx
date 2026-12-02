@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ExitPresence } from './ExitPresence';
 import type { ResultFileTarget } from '@pidesktop/shared';
 import { useChatStore } from '../store';
@@ -11,11 +11,15 @@ import { runWithFeedback } from '../operationFeedback';
 import type { ContextMenuPoint } from '../contextMenuPosition';
 import { SidebarPopover } from './SidebarPopover';
 import { Icon } from './Icons';
+import { FilePreviewBaseContext } from './FilePreviewBaseContext';
+import { resolvePreviewReference } from '../filePreviewBase';
 import './resultFileLink.css';
 
 export function ResultFileLink({ href, children, title }: { href?: string; children?: ReactNode; title?: string }) {
   const { t } = useT();
-  const reference = href ? parseResultFileReference(href) : null;
+  const baseFilePath = useContext(FilePreviewBaseContext);
+  const parsed = href ? parseResultFileReference(href) : null;
+  const reference = parsed ? { ...parsed, path: resolvePreviewReference(parsed.path, baseFilePath) } : null;
   const bridge = useChatStore(state => state.bridge);
   const cwd = useChatStore(state => state.cwd);
   const sessionPath = useChatStore(state => state.sessionPath);
@@ -63,9 +67,9 @@ export function ResultFileLink({ href, children, title }: { href?: string; child
     });
   };
   return <>
-    <a ref={anchor} href={href} className="pd-result-file-link" data-result-file={reference.path} title={title ?? reference.path}
+    <a ref={anchor} href={baseFilePath ? `${reference.path}${reference.line ? `:${reference.line}${reference.column ? `:${reference.column}` : ''}` : ''}` : href} className="pd-result-file-link" data-result-file={reference.path} title={title ?? reference.path}
       aria-haspopup="menu" aria-expanded={menu} aria-disabled={!available || undefined}
-      onClick={event => { event.preventDefault(); if (available) openPreview(withFallback()); }} onAuxClick={event => event.preventDefault()}
+      onClick={event => { event.preventDefault(); if (!available) return; if (event.ctrlKey || event.metaKey) act('open'); else openPreview(withFallback()); }} onAuxClick={event => event.preventDefault()}
       onContextMenu={event => { event.preventDefault(); if (available) { setMenuPoint({ x: event.clientX, y: event.clientY }); setMenu(true); } }}
       onKeyDown={event => {
         if (event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10') { event.preventDefault(); if (available) { setMenuPoint(undefined); setMenu(true); } }

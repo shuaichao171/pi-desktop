@@ -1,5 +1,6 @@
 import { workspaceMemoryKey } from './workbenchMemory.ts';
 import type { ResultFileTarget } from '@pidesktop/shared';
+import { previewWorkspacePath } from './filePreviewBase.ts';
 
 export type WorkbenchTabKind = 'launcher' | 'git' | 'terminal' | 'files' | 'file' | 'command' | 'page' | 'web' | 'subagents' | 'html';
 
@@ -11,6 +12,10 @@ export interface WorkbenchTabItem {
 	path?: string;
 	/** Local HTML result target, including paths outside the workspace and resolution hints. */
 	target?: ResultFileTarget;
+	/** A replaceable file preview; double-clicking its tab keeps it open. */
+	isPreview?: boolean;
+	/** Repeated links may locate the same line without reloading the reader. */
+	locationKey?: number;
 	/**
 	 * `page` tabs: `path` was recorded by a successful write or by reopening a clean page, never by a
 	 * title keystroke. Older builds bound `path` on every title change, so only a saved path may be
@@ -172,6 +177,37 @@ export function openFileWorkbenchTab(state: WorkbenchTabsState, path: string): W
 	return insertTab(state, { id: nextTabId('file'), kind: 'file', title: fileTabTitle(normalized), path: normalized });
 }
 
+function sanitizeFileTarget(value: unknown): ResultFileTarget | null {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const target = value as Record<string, unknown>;
+	if (!localResultPath(target.cwd) || !/^(?:[a-z]:[\\/]|\/)/i.test(target.cwd) || !localResultPath(target.path)) return null;
+	const candidates = Array.isArray(target.candidates) ? target.candidates.filter((path): path is string => localResultPath(path) && /^(?:[a-z]:[\\/]|\/)/i.test(path)).slice(0, 8) : [];
+	const line = Number.isSafeInteger(target.line) && Number(target.line) > 0 ? Number(target.line) : undefined;
+	const column = Number.isSafeInteger(target.column) && Number(target.column) > 0 ? Number(target.column) : undefined;
+	return { cwd: target.cwd, path: target.path, ...(line ? { line } : {}), ...(column ? { column } : {}), ...(candidates.length ? { candidates } : {}) };
+}
+
+/** Transcript references and workspace files share one identity, independent of line location. */
+export function openResultFileWorkbenchTab(state: WorkbenchTabsState, input: ResultFileTarget, locationKey = 0): WorkbenchTabsState {
+	const target = sanitizeFileTarget(input);
+	if (!target) return state;
+	const key = htmlTargetKey(target);
+	const existing = state.tabs.find(item => item.kind === 'file' && (item.target || item.path) && htmlTargetKey(item.target ?? { cwd: target.cwd, path: item.path! }) === key);
+	if (existing) {
+		// Keep the read identity stable across relative/absolute spellings; only the location changes.
+		const previousTarget = existing.target ?? { cwd: target.cwd, path: existing.path! };
+		const nextTarget = { ...target, path: previousTarget.path };
+		return { tabs: state.tabs.map(item => item.id === existing.id ? { ...item, target: nextTarget, locationKey } : item), activeId: existing.id };
+	}
+	const previous = state.tabs.find(item => item.kind === 'file' && item.isPreview);
+	const tab: WorkbenchTabItem = { id: previous?.id ?? nextTabId('file'), kind: 'file', title: fileTabTitle(target.path), path: previewWorkspacePath(target.cwd, target.path) ?? undefined, target, isPreview: true, locationKey };
+	return previous ? { tabs: state.tabs.map(item => item.id === previous.id ? tab : item), activeId: tab.id } : insertTab(state, tab);
+}
+
+export function pinFileWorkbenchTab(state: WorkbenchTabsState, id: string): WorkbenchTabsState {
+	return { ...state, tabs: state.tabs.map(item => item.id === id && item.kind === 'file' ? { ...item, isPreview: false } : item) };
+}
+
 export function isHtmlResultPath(path: string): boolean { return /\.html?$/i.test(path); }
 
 function localResultPath(value: unknown): value is string {
@@ -315,6 +351,10 @@ function sanitizeTab(raw: unknown): WorkbenchTabItem | null {
 		return target ? { id, kind, title: fileTabTitle(target.path), target } : null;
 	}
 	if (kind === 'file') {
+		if (item.target) {
+			const target = sanitizeFileTarget(item.target);
+			return target ? { id, kind, title: fileTabTitle(target.path), path: previewWorkspacePath(target.cwd, target.path) ?? undefined, target } : null;
+		}
 		if (!isSafeRelativePath(item.path)) return null;
 		return { id, kind, title: fileTabTitle(item.path), path: item.path };
 	}
@@ -426,7 +466,7 @@ export class WorkbenchTabsStore {
 		const key = workspaceMemoryKey(cwd);
 		if (!key) return;
 		// A forged cache entry must not restore a result owned by another workspace.
-		const tabs = state.tabs.filter(tab => tab.kind !== 'html' || tab.target && workspaceMemoryKey(tab.target.cwd) === key);
+		const tabs = state.tabs.filter(tab => !tab.target || workspaceMemoryKey(tab.target.cwd) === key);
 		if (tabs.length !== state.tabs.length) {
 			state = tabs.length ? { tabs, activeId: tabs.some(tab => tab.id === state.activeId) ? state.activeId : tabs[0]!.id } : createInitialWorkbenchTabs('新标签页');
 		}
@@ -448,7 +488,7 @@ export class WorkbenchTabsStore {
 		const truncatedTabIds: string[] = [];
 		const payload: Array<[string, WorkbenchTabsState]> = [];
 		for (const [key, state] of this.entries) {
-			const tabs = state.tabs.map((item) => {
+			const tabs = state.tabs.filter(item => !item.isPreview).map((item) => {
 				const prepared = prepareTabForStorage(item, limit);
 				if (prepared.truncated) truncatedTabIds.push(item.id);
 				return prepared.tab;

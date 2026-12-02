@@ -30,7 +30,7 @@ export function installResultFilePressRescue(): void {
 	if (installed || typeof window === 'undefined') return;
 	installed = true;
 	window.addEventListener('pointerdown', (event: PointerEvent) => {
-		if (event.button !== 0) { press = null; return; }
+		if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) { press = null; return; }
 		const target = event.target instanceof Element ? event.target : null;
 		const link = target?.closest('a.pd-result-file-link');
 		const href = link?.getAttribute('href');
@@ -39,7 +39,7 @@ export function installResultFilePressRescue(): void {
 	window.addEventListener('pointerup', (event: PointerEvent) => {
 		const pending = press;
 		press = null;
-		if (!pending || event.button !== 0) return;
+		if (!pending || event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) return;
 		if (!sameResultFileSession(pending.origin, resultFileSessionSnapshot(useChatStore.getState()))) return;
 		// A drag that moved away from the link is a selection, not a click.
 		if (Math.abs(event.clientX - pending.x) > 6 || Math.abs(event.clientY - pending.y) > 6) return;

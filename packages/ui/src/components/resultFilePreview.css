@@ -31,13 +31,18 @@
 .pd-result-file-preview-actions > span { flex: 1; min-width: 100px; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); }
 .pd-result-file-preview-actions > button, .pd-result-file-preview-state > button, .pd-result-file-preview-zoom > button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; max-width: 100%; padding: 4px 10px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-sm); background: var(--pd-surface); color: var(--pd-text); font-size: var(--pd-font-caption); line-height: 1.5; overflow-wrap: anywhere; }
 .pd-result-file-preview-actions button svg { flex-shrink: 0; }
-.pd-result-file-preview-actions button:first-of-type svg { transform: rotate(45deg); }
+.pd-result-file-preview-open > svg { transform: rotate(45deg); }
+.pd-result-file-preview-mode { display: inline-flex; flex: 0 0 auto; gap: 2px; padding: 2px; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-sm); }
+.pd-result-file-preview-mode button { min-height: 26px; padding: 3px 10px; border: 0; border-radius: var(--pd-radius-xs); background: transparent; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); }
+.pd-result-file-preview-mode button[aria-pressed='true'] { background: var(--pd-selected); color: var(--pd-text); }
 .pd-result-file-preview-actions button:hover:not(:disabled), .pd-result-file-preview-state button:hover:not(:disabled), .pd-result-file-preview-zoom button:hover:not(:disabled) { background: var(--pd-surface-hover); }
 .pd-result-file-preview-zoom > button[aria-pressed='true'] { background: var(--pd-selected); border-color: var(--pd-focus-border); }
 .pd-result-file-preview button:disabled { opacity: .5; cursor: default; }
 .pd-result-file-preview :is(button, input, [tabindex]):focus-visible { outline: 2px solid var(--pd-focus-border); outline-offset: 2px; }
 .pd-result-file-preview-error { flex: 0 0 auto; max-height: 90px; margin: 0; padding: 8px 20px; overflow: auto; color: var(--pd-danger); background: var(--pd-danger-surface); font-size: var(--pd-font-caption); overflow-wrap: anywhere; }
 .pd-result-file-preview-body { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: var(--pd-bg); }
+.pd-result-file-preview-view { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.pd-result-file-preview-view[hidden] { display: none; }
 .pd-result-file-preview-state { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 12px; min-height: 0; padding: 24px; overflow: auto; text-align: center; }
 .pd-result-file-preview-state > svg { flex-shrink: 0; color: var(--pd-text-subtle); }
 .pd-result-file-preview-state > strong { font-size: var(--pd-font-lg); font-weight: var(--pd-weight-semibold); }
@@ -55,6 +60,17 @@
 .pd-result-file-preview .pd-workbench-reader { min-width: 0; }
 .pd-result-file-preview .pd-workbench-reader-tools { padding: 9px 12px; background: var(--pd-surface); }
 .pd-result-file-preview .pd-workbench-reader-notice { padding-block: 4px; }
+.pd-result-file-preview-markdown { flex: 1; min-width: 0; min-height: 0; padding: 24px 32px; overflow: auto; overflow-wrap: anywhere; }
+.pd-result-file-preview-markdown > :first-child { margin-top: 0; }
+.pd-result-file-preview.is-embedded { display: flex; flex: 1; flex-direction: column; width: 100%; height: 100%; min-width: 0; min-height: 0; max-width: none; max-height: none; margin: 0; border: 0; border-radius: 0; background: var(--pd-bg); box-shadow: none; }
+.pd-result-file-preview.is-embedded .pd-result-file-preview-header { gap: 8px; padding: 12px 14px 8px; }
+.pd-result-file-preview.is-embedded .pd-result-file-preview-heading h2 { font-size: var(--pd-font-caption); }
+.pd-result-file-preview.is-embedded .pd-result-file-preview-heading p { margin-top: 2px; font-size: var(--pd-font-xs); }
+.pd-result-file-preview.is-embedded .pd-result-file-preview-actions { gap: 6px; padding: 0 14px 10px; }
+.pd-result-file-preview.is-embedded .pd-result-file-preview-actions > span { min-width: 0; }
+.pd-result-file-preview.is-embedded .pd-result-file-preview-actions > button { padding-inline: 7px; font-size: var(--pd-font-xs); }
+.pd-result-file-preview.is-embedded .pd-result-file-preview-markdown { padding: 20px; }
+.pd-result-file-preview.is-embedded .pd-result-file-preview-image { padding: 12px; }
 
 /* Markdown sources: VS Code Monokai palette, fixed in both app themes. */
 .pd-result-file-preview-body.is-markdown {
@@ -118,6 +134,10 @@
   .pd-result-file-preview-actions { gap: 6px; padding: 0 12px 10px; }
   .pd-result-file-preview-actions > span { flex-basis: 100%; }
   .pd-result-file-preview-actions > button { flex: 1; padding-inline: 6px; }
+  .pd-result-file-preview.is-embedded { width: 100%; height: 100%; border-radius: 0; }
+  .pd-result-file-preview.is-embedded .pd-result-file-preview-actions > span { flex-basis: auto; }
+  .pd-result-file-preview-actions > .pd-result-file-preview-refresh { flex: 0 0 auto; }
+  .pd-result-file-preview-markdown { padding: 18px; }
   .pd-result-file-preview-image { padding: 10px; }
   .pd-result-file-preview-state { padding: 18px; }
 }

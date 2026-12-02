@@ -48,6 +48,10 @@
 .pd-workbench-code-line.is-removed { background: color-mix(in srgb, var(--pd-danger) 14%, transparent); }
 .pd-workbench-code-line.is-meta code { color: var(--pd-text-subtle); }
 .pd-workbench-code-line.is-stderr code { color: var(--pd-danger); }
+.pd-workbench-code-line.is-location { background: color-mix(in srgb, var(--pd-brand) 12%, var(--pd-bg)); box-shadow: inset 3px 0 var(--pd-brand); }
+.pd-workbench-code-line.is-location > .pd-workbench-line-number { color: var(--pd-text); }
+.pd-workbench-code-line[data-location-column] > code { position: relative; }
+.pd-workbench-code-line[data-location-column] > code::after { content: ''; position: absolute; top: .15em; bottom: .15em; left: var(--pd-location-column-offset, 0px); width: 2px; background: var(--pd-brand); pointer-events: none; }
 .pd-workbench-reader .hljs-keyword, .pd-workbench-reader .hljs-selector-tag { color: var(--pd-hl-keyword); }
 .pd-workbench-reader .hljs-string, .pd-workbench-reader .hljs-regexp { color: var(--pd-hl-string); }
 .pd-workbench-reader .hljs-comment, .pd-workbench-reader .hljs-meta { color: var(--pd-hl-comment); font-style: italic; }

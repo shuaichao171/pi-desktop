@@ -636,3 +636,4 @@
 	border: 0;
 	background: #ffffff;
 }
+.pd-workbench-tab.is-preview .pd-workbench-tab-label { font-style: italic; }

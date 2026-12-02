@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ComponentPropsWithoutRef } from 'react';
+import { useContext, useEffect, useRef, useState, type ComponentPropsWithoutRef } from 'react';
 import type { ResultFilesBridge } from '@pidesktop/shared';
 import { useT } from '../i18n';
 import { parseResultFileReference } from '../resultFileReferences';
@@ -6,6 +6,8 @@ import { useChatStore } from '../store';
 import { ImagePreviewDialog } from './ImagePreviewDialog';
 import { Icon } from './Icons';
 import { ResultFileLink } from './ResultFileLink';
+import { FilePreviewBaseContext } from './FilePreviewBaseContext';
+import { resolvePreviewReference } from '../filePreviewBase';
 
 type ImageProps = ComponentPropsWithoutRef<'img'> & { node?: unknown };
 type LoadedImage = { mimeType: string; data: string };
@@ -49,8 +51,10 @@ function loadWorkspaceImage(bridge: ResultFilesBridge, cwd: string, path: string
  */
 export function MarkdownImage(props: ImageProps) {
 	const cwd = useChatStore((state) => state.cwd);
+	const baseFilePath = useContext(FilePreviewBaseContext);
+	const src = props.src ? resolvePreviewReference(props.src, baseFilePath) : props.src;
 	// A changed destination must never keep the previous thumbnail or zoom dialog.
-	return <MarkdownImageContent key={JSON.stringify([cwd, props.src])} {...props} cwd={cwd} />;
+	return <MarkdownImageContent key={JSON.stringify([cwd, src])} {...props} src={src} cwd={cwd} />;
 }
 
 function MarkdownImageContent({ node: _node, src, alt, title, cwd }: ImageProps & { cwd: string }) {

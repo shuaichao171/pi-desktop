@@ -22,6 +22,7 @@ import { WorkbenchGitFeatures } from './WorkbenchGitFeatures';
 import { WorkspaceTerminalPane } from './WorkspaceTerminalPane';
 import { WorkbenchLauncherView, WorkbenchPageView, WorkbenchWebView } from './WorkbenchTabViews';
 import { WorkbenchHtmlPreview } from './WorkbenchHtmlPreview';
+import { ResultFilePreviewDialog } from './ResultFilePreviewDialog';
 import { resultFileSessionSnapshot, sameResultFileSession, type ResultFileSessionSnapshot } from '../resultFileContext';
 import { workspaceMemoryKey } from '../workbenchMemory';
 import { useWorkbenchSubagents } from './WorkbenchSubagentsContext';
@@ -29,7 +30,8 @@ import { useWorkbenchMemory } from '../useWorkbenchMemory';
 import {
 	closeWorkbenchTab,
 	getActiveWorkbenchTab,
-	openFileWorkbenchTab,
+	openResultFileWorkbenchTab,
+	pinFileWorkbenchTab,
 	openHtmlWorkbenchTab,
 	isHtmlResultPath,
 	openNewLauncherWorkbenchTab,
@@ -51,7 +53,7 @@ const OfficeFilePreview = lazy(() => import('./OfficeFilePreview'));
 
 export type WorkbenchTab = WorkbenchTabKind;
 type CommandRun = { id: string; command: string; cwd: string };
-export interface WorkbenchOpenRequest { cwd: string; path: string; requestId: number; htmlTarget?: ResultFileTarget; origin?: ResultFileSessionSnapshot }
+export interface WorkbenchOpenRequest { cwd: string; path: string; requestId: number; htmlTarget?: ResultFileTarget; fileTarget?: ResultFileTarget; origin?: ResultFileSessionSnapshot }
 export interface WorkbenchTabRequest { kind: 'git' | 'launcher' | 'files' | 'terminal' | 'command' | 'page' | 'subagents'; requestId: number }
 
 let sharedTabsStore: WorkbenchTabsStore | undefined;
@@ -436,9 +438,7 @@ export function WorkbenchSidePane({
 			mutateTabs(state => openHtmlWorkbenchTab(state, openRequest.htmlTarget ?? { cwd, path: openRequest.path }));
 			return;
 		}
-		setDirectory(parentDirectory(openRequest.path));
-		mutateTabs((state) => openFileWorkbenchTab(state, openRequest.path));
-		setFileRevision((value) => value + 1);
+		mutateTabs((state) => openResultFileWorkbenchTab(state, openRequest.fileTarget ?? { cwd, path: openRequest.path }, openRequest.requestId));
 	}, [open, bridge, cwd, openRequest]);
 
 	useEffect(() => {
@@ -586,9 +586,7 @@ export function WorkbenchSidePane({
 			mutateTabs(state => openHtmlWorkbenchTab(state, { cwd, path: entry.path }));
 			return;
 		}
-		setFileLoading(true); setFileError(null); setFileText(''); setOfficePreview(null);
-		setSelectedFile(entry.path);
-		setFileRevision(value => value + 1);
+		mutateTabs(state => openResultFileWorkbenchTab(state, { cwd, path: entry.path }, Date.now()));
 	}
 
 	function openDiff(path: string, source: DiffSource = 'unstaged') {
@@ -599,7 +597,7 @@ export function WorkbenchSidePane({
 	}
 
 	useEffect(() => {
-		if (!bridge || !cwd || !open || (tab !== 'files' && tab !== 'file') || !previewFilePath) return;
+		if (!bridge || !cwd || !open || tab !== 'files' || !previewFilePath) return;
 		const request = ++fileRequest.current;
 		const current = () => request === fileRequest.current && currentCwdRef.current === cwd;
 		setFileLoading(true); setFileError(null); setFileText(''); setOfficePreview(null);
@@ -892,7 +890,7 @@ export function WorkbenchSidePane({
 						const isActive = item.id === activeTab.id;
 						const label = item.kind === 'launcher' ? launcherTitle : item.kind === 'subagents' ? t('fleet.title') : item.title;
 						return (
-							<div key={item.id} className={`pd-workbench-tab${isActive ? ' is-active' : ''}`} data-tab-kind={item.kind}>
+							<div key={item.id} className={`pd-workbench-tab${isActive ? ' is-active' : ''}${item.isPreview ? ' is-preview' : ''}`} data-tab-kind={item.kind}>
 								<button
 									type="button"
 									role="tab"
@@ -905,12 +903,14 @@ export function WorkbenchSidePane({
 									className="pd-workbench-tab-main"
 									title={item.target?.path ?? item.path ?? item.url ?? label}
 									onClick={() => mutateTabs((state) => ({ ...state, activeId: item.id }))}
+									onDoubleClick={() => { if (item.isPreview) mutateTabs(state => pinFileWorkbenchTab(state, item.id)); }}
 									onKeyDown={event => tabKeyDown(event, item.id)}
 								>
 									{tabIcon(item)}
 									<span className="pd-workbench-tab-label">{label}</span>
 									{item.dirty && <span className="pd-workbench-tab-dirty" aria-hidden="true" />}
 								</button>
+								{item.isPreview && <button type="button" className="pd-workbench-tab-close pd-workbench-tab-pin" aria-label={t('filePreview.keepOpen')} title={t('filePreview.keepOpen')} onClick={() => mutateTabs(state => pinFileWorkbenchTab(state, item.id))}><Icon name="pin" width="12" height="12" /></button>}
 								<button
 									type="button"
 									className="pd-workbench-tab-close"
@@ -965,7 +965,7 @@ export function WorkbenchSidePane({
 						cwd={cwd}
 						gitChangeCount={gitStatus?.isRepository ? gitStatus.entries.length : 0}
 						onOpenFile={(path) => {
-							mutateTabs((state) => isHtmlResultPath(path) ? openHtmlWorkbenchTab(state, { cwd, path }) : openFileWorkbenchTab(state, path));
+							mutateTabs((state) => isHtmlResultPath(path) ? openHtmlWorkbenchTab(state, { cwd, path }) : openResultFileWorkbenchTab(state, { cwd, path }, Date.now()));
 							setFileRevision((value) => value + 1);
 						}}
 						onOpenUrl={(url) => mutateTabs((state) => openWebWorkbenchTab(state, url))}
@@ -1006,20 +1006,14 @@ export function WorkbenchSidePane({
 					</div>
 				))}
 
-				{tab === 'file' && activeTab.path && (
-					<section className="pd-workbench-file-tab" aria-label={activeTab.path}>
-						<div className="pd-workbench-file-tab-head">
-							<strong className="pd-workbench-file-tab-path" title={activeTab.path}>{activeTab.path}</strong>
-							<span className="pd-workbench-preview-actions">
-								<HoverTooltip title={t('workbench.refresh')}><button type="button" className="pd-icon-button" onClick={() => setFileRevision((value) => value + 1)} aria-label={t('workbench.refresh')}><Icon name="refresh" width="14" height="14" /></button></HoverTooltip>
-								{cwd && <HoverTooltip title={t('workbench.addToChat')}><button type="button" className="pd-icon-button" onClick={() => requestAddContext({ kind: 'file', workspace: cwd, path: activeTab.path! })} aria-label={t('workbench.addToChat')}><Icon name="plus" width="14" height="14" /></button></HoverTooltip>}
-								<HoverTooltip title={t('workbench.openInEditor')}><button type="button" className="pd-icon-button" onClick={() => void openInEditor(activeTab.path!, !officePreview && !/\.(?:md|markdown)$/i.test(activeTab.path!) ? previewTopLine : undefined)} aria-label={t('workbench.openInEditor')}><Icon name="code" width="14" height="14" /></button></HoverTooltip>
-								<HoverTooltip title={t('workbench.revealInFolder')}><button type="button" className="pd-icon-button" onClick={() => void revealPath(activeTab.path!)} aria-label={t('workbench.revealInFolder')}><Icon name="folder" width="14" height="14" /></button></HoverTooltip>
-							</span>
-						</div>
-						<div className="pd-workbench-file-tab-body">{renderFilePreviewBody(activeTab.path)}</div>
-					</section>
-				)}
+				{tabsState.tabs.filter(item => item.kind === 'file' && (item.target || item.path) && (!item.target || workspaceMemoryKey(item.target.cwd) === workspaceMemoryKey(cwd)) && (item.id === activeTab.id || visitedTabs.has(item.id))).map(item => {
+					const target = item.target ? { ...item.target, cwd } : { cwd, path: item.path! };
+					return <section key={`${cwd}:${item.id}`} className="pd-workbench-tab-view pd-workbench-file-tab" hidden={item.id !== activeTab.id} aria-label={target.path}>
+						<ResultFilePreviewDialog embedded active={open && !suspended && item.id === activeTab.id} target={target} locationKey={item.locationKey} onClose={() => handleCloseTab(item.id)} headerActions={<>
+							{item.path && <button type="button" aria-label={t('workbench.addToChat')} onClick={() => requestAddContext({ kind: 'file', workspace: cwd, path: item.path! })}><Icon name="plus" width="14" height="14" /></button>}
+						</>} />
+					</section>;
+				})}
 
 				{!cwd && (tab === 'files' || tab === 'git' || tab === 'command' || tab === 'terminal') && <div className="pd-workbench-empty">{t('workbench.emptyWorkspace')}</div>}
 

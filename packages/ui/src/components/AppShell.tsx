@@ -510,6 +510,13 @@ export function AppShell() {
 		setWorkbenchOpen(true);
 		setWorkbenchRequest({ cwd: target.cwd, path: target.path, htmlTarget: target, origin, requestId: ++navigationRequest.current });
 	}
+	function openFileResult(target: ResultFileTarget, origin: ResultFileSessionSnapshot): void {
+		const state = useChatStore.getState();
+		if (state.navigationPending || !sameResultFileSession(origin, resultFileSessionSnapshot(state))) return;
+		setMainView('chat');
+		setWorkbenchOpen(true);
+		setWorkbenchRequest({ cwd: target.cwd, path: target.path, fileTarget: target, origin, requestId: ++navigationRequest.current });
+	}
 	function openSideChat(): void {
 		const state = useChatStore.getState();
 		const targetCwd = state.cwd;
@@ -659,7 +666,7 @@ export function AppShell() {
 			<ExitPresence show={settingsOpen} surface="pd-settings-overlay">{settingsOpen && <Suspense fallback={null}><SettingsPanel initialPage={settingsInitialPage} modelManagementTarget={settingsInitialPage === 'model' ? modelManagementTarget : undefined} onClose={() => setSettingsOpen(false)} themePreference={themePreference} onThemePreferenceChange={setThemePreference} colorPreferences={colorPreferences} onColorPreferencesChange={setColorPreferences} colorSaveFailed={colorSaveFailed} /></Suspense>}</ExitPresence>
 			<ExitPresence show={searchOpen} surface="pd-search-widget">{searchOpen && <div className="pd-search-error-host"><ScopedErrorBoundary scope="search" onReset={() => setSearchOpen(false)}><Suspense fallback={null}><SearchDialog anchor={searchButtonRef.current} commands={searchCommands} onClose={() => setSearchOpen(false)} onSelectSession={selectSearchSession} onSelectFile={selectSearchFile} /></Suspense></ScopedErrorBoundary></div>}</ExitPresence>
 			<FolderProjectDropZone onAdded={revealAddedProjects} />
-			<ResultFilePreviewDialogRoot onOpenHtml={openHtmlResult} />
+			<ResultFilePreviewDialogRoot onOpenHtml={openHtmlResult} onOpenFile={openFileResult} />
 			{windowClosePrompt && <WindowCloseDialog key={windowClosePrompt.id} prompt={windowClosePrompt} onRespond={respondWindowClose} />}
 		</div>
 		</WorkbenchSubagentsProvider>
