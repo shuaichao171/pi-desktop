@@ -311,23 +311,32 @@ export function WorkbenchPageView({
 		}
 	}
 
-	async function saveToWorkspace(forceOverwrite = false) {
+	async function saveToWorkspace(overwritePath: string | null = null) {
 		if (!canWrite || saving || loadingDisk || needsDiskLoad) return;
-		const target = normalizeWorkspaceRelativePath(tab.title);
+		const current = tabRef.current;
+		const currentTarget = normalizeWorkspaceRelativePath(current.title);
+		// Confirmation only authorizes the path shown in the prompt, never a later title.
+		if (overwritePath !== null && overwritePath !== currentTarget) {
+			setConfirmOverwritePath(null);
+			return;
+		}
+		const target = overwritePath ?? currentTarget;
 		if (!target) return;
-		const titleAtSave = tab.title;
-		const contentAtSave = content;
+		const titleAtSave = current.title;
+		const contentAtSave = current.content ?? '';
 		// Only a path recorded by a successful write may be overwritten silently. Drafts restored from older
 		// builds carry a `path` that merely mirrors their title, so a first save, a different path, or a
 		// truncated draft must never silently clobber an existing file on disk.
-		const ownsTarget = Boolean(tab.pathSaved && tab.path && normalizeWorkspaceRelativePath(tab.path) === target);
-		const allowOverwrite = forceOverwrite || (ownsTarget && !tab.truncated);
+		const ownsTarget = Boolean(current.pathSaved && current.path && normalizeWorkspaceRelativePath(current.path) === target);
+		const allowOverwrite = overwritePath !== null || (ownsTarget && !current.truncated);
 		setSaving(true);
 		setStatus(null);
+		setConfirmOverwritePath(null);
 		try {
 			const result = await bridge!.writeWorkspaceFile!(target, contentAtSave, { overwrite: allowOverwrite });
 			if (result && result.saved === false && result.reason === 'exists') {
-				setConfirmOverwritePath(target);
+				// A rename while the write was pending invalidates that target's collision.
+				if (normalizeWorkspaceRelativePath(tabRef.current.title) === target) setConfirmOverwritePath(target);
 				return;
 			}
 			setConfirmOverwritePath(null);
@@ -427,7 +436,7 @@ export function WorkbenchPageView({
 							type="button"
 							className="pd-workbench-page-status-btn is-danger"
 							disabled={saving}
-							onClick={() => void saveToWorkspace(true)}
+							onClick={() => void saveToWorkspace(confirmOverwritePath)}
 						>
 							{t('workbenchTabs.pageConfirmOverwrite')}
 						</button>

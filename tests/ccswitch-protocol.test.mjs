@@ -51,6 +51,23 @@ test('default state uses effective Windows handler instead of Electron HKCU-only
   assert.match(main, /isCcSwitchLaunch\(process\.argv\) \? \{ windowMode: 'full'/);
 });
 
+test('cancelling uninstall for default-app settings preserves the pai App Paths registration', () => {
+  const installer = readFileSync(new URL('../packages/desktop/build/installer.nsh', import.meta.url), 'utf8');
+  const uninstall = installer.match(/!macro customUnInstall\r?\n([\s\S]*?)!macroend/)[1];
+  const prompt = uninstall.indexOf('MessageBox MB_YESNO');
+  const openSettings = uninstall.indexOf('ExecShell "open" "ms-settings:defaultapps"');
+  const cancel = uninstall.indexOf('Abort "$3"');
+  const proceed = uninstall.indexOf('pai_ccswitch_proceed:');
+  const forceRestore = uninstall.indexOf('-InstallDirectory "$INSTDIR" -Force');
+  const deleteAppPaths = uninstall.indexOf('DeleteRegKey SHCTX "${PAI_APP_PATH_KEY}"');
+  assert.ok(prompt >= 0 && prompt < openSettings && openSettings < cancel && cancel < proceed,
+    'Yes opens Settings and aborts; only No reaches the continue label');
+  assert.ok(proceed < forceRestore && forceRestore < deleteAppPaths,
+    'both forced protocol removal and App Paths cleanup must follow the cancellation point');
+  assert.doesNotMatch(uninstall.slice(0, cancel), /\b(?:DeleteRegKey|DeleteRegValue|Delete|RMDir)\b/,
+    'cancellation must not follow any installer cleanup');
+});
+
 test('Windows sandbox exercises complete backup/restore, re-enable, moved executable and foreign-owner guard', { skip: process.platform !== 'win32' }, async t => {
   // Every registry path, including reg.exe copy, is redirected into this random
   // non-Classes sandbox. Never read/write real associations or launch handlers.

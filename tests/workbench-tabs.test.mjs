@@ -363,6 +363,105 @@ test('WorkbenchPageView hydrates saved clean pages from disk and guards truncate
 	assert.equal(truncatedView.getTab().dirty, false);
 });
 
+test('WorkbenchPageView discards a delayed save collision after the target is renamed', async () => {
+	const writes = [];
+	let resolveWrite;
+	const bridge = {
+		writeWorkspaceFile(path, content, options) {
+			writes.push({ path, content, overwrite: options.overwrite });
+			return new Promise((resolve) => { resolveWrite = resolve; });
+		},
+	};
+	const view = mountPageView({ id: 'p-collision', kind: 'page', title: 'A.md', content: 'Draft', dirty: true }, bridge);
+	const save = (tree) => view.findButtons(tree).find((b) => b.props.className === 'pd-workbench-page-save');
+	const confirm = (tree) => view.findButtons(tree).find((b) => String(b.props.className).includes('is-danger'));
+	let tree = view.render();
+	save(tree).props.onClick();
+	tree = view.render();
+	view.findByType('input', tree)[0].props.onChange({ target: { value: 'B.md' } });
+	view.render();
+	resolveWrite({ saved: false, reason: 'exists' });
+	await new Promise((resolve) => setImmediate(resolve));
+	tree = view.render();
+	assert.equal(confirm(tree), undefined, 'A.md collision must not authorize overwriting B.md');
+	assert.equal(view.findAllText(tree).some((text) => text.includes('pageExistsConfirm')), false);
+	assert.equal(view.getTab().path, undefined);
+	assert.equal(view.getTab().dirty, true);
+
+	save(tree).props.onClick();
+	assert.deepEqual(writes, [
+		{ path: 'A.md', content: 'Draft', overwrite: false },
+		{ path: 'B.md', content: 'Draft', overwrite: false },
+	]);
+	resolveWrite({ saved: false, reason: 'exists' });
+	await new Promise((resolve) => setImmediate(resolve));
+	tree = view.render();
+	assert.ok(view.findAllText(tree).includes('workbenchTabs.pageExistsConfirm:{"path":"B.md"}'));
+	confirm(tree).props.onClick();
+	assert.deepEqual(writes[2], { path: 'B.md', content: 'Draft', overwrite: true });
+	resolveWrite({ saved: true });
+	await new Promise((resolve) => setImmediate(resolve));
+	view.render();
+	assert.equal(view.getTab().path, 'B.md');
+	assert.equal(view.getTab().dirty, false);
+});
+
+test('WorkbenchPageView refuses an old overwrite action after the target changes', async () => {
+	const writes = [];
+	const bridge = {
+		async writeWorkspaceFile(path, content, options) {
+			writes.push({ path, content, overwrite: options.overwrite });
+			return { saved: false, reason: 'exists' };
+		},
+	};
+	const view = mountPageView({ id: 'p-stale-confirm', kind: 'page', title: 'A.md', content: 'Draft', dirty: true }, bridge);
+	let tree = view.render();
+	view.findButtons(tree).find((b) => b.props.className === 'pd-workbench-page-save').props.onClick();
+	await new Promise((resolve) => setImmediate(resolve));
+	tree = view.render();
+	const oldConfirm = view.findButtons(tree).find((b) => String(b.props.className).includes('is-danger'));
+	assert.ok(view.findAllText(tree).includes('workbenchTabs.pageExistsConfirm:{"path":"A.md"}'));
+	view.findByType('input', tree)[0].props.onChange({ target: { value: 'B.md' } });
+	tree = view.render();
+	assert.equal(view.findButtons(tree).some((b) => String(b.props.className).includes('is-danger')), false);
+	oldConfirm.props.onClick();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(writes, [{ path: 'A.md', content: 'Draft', overwrite: false }], 'stale confirmation must not write either file');
+	assert.equal(view.getTab().path, undefined);
+});
+
+test('WorkbenchPageView binds confirmation to the normalized path and saves the latest draft', async () => {
+	const writes = [];
+	let resolveWrite;
+	const bridge = {
+		writeWorkspaceFile(path, content, options) {
+			writes.push({ path, content, overwrite: options.overwrite });
+			return new Promise((resolve) => { resolveWrite = resolve; });
+		},
+	};
+	const view = mountPageView({ id: 'p-normalized-confirm', kind: 'page', title: ' docs\\A.md ', content: 'v1', dirty: true }, bridge);
+	let tree = view.render();
+	view.findButtons(tree).find((b) => b.props.className === 'pd-workbench-page-save').props.onClick();
+	tree = view.render();
+	view.findByType('input', tree)[0].props.onChange({ target: { value: 'docs/A.md' } });
+	view.findByType('textarea', tree)[0].props.onChange({ target: { value: 'v2' } });
+	view.render();
+	resolveWrite({ saved: false, reason: 'exists' });
+	await new Promise((resolve) => setImmediate(resolve));
+	tree = view.render();
+	assert.ok(view.findAllText(tree).includes('workbenchTabs.pageExistsConfirm:{"path":"docs/A.md"}'));
+	view.findButtons(tree).find((b) => String(b.props.className).includes('is-danger')).props.onClick();
+	assert.deepEqual(writes, [
+		{ path: 'docs/A.md', content: 'v1', overwrite: false },
+		{ path: 'docs/A.md', content: 'v2', overwrite: true },
+	]);
+	resolveWrite({ saved: true });
+	await new Promise((resolve) => setImmediate(resolve));
+	view.render();
+	assert.equal(view.getTab().content, 'v2');
+	assert.equal(view.getTab().dirty, false);
+});
+
 test('WorkbenchPageView keeps edits typed while a save is in flight instead of writing the saved snapshot back', async () => {
 	const writes = [];
 	let resolveWrite;

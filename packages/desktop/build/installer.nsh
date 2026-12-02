@@ -84,14 +84,6 @@
     Push $1
     Push $2
     Push $3
-    ReadRegStr $0 SHCTX "${PAI_APP_PATH_KEY}" "PiDesktopManaged"
-    ReadRegStr $1 SHCTX "${PAI_APP_PATH_KEY}" ""
-    ; Another install may have taken ownership since this copy was installed.
-    ${If} $0 == "${PAI_MANAGED_VALUE}"
-    ${OrIf} $0 == "${PAI_MANAGED_VALUE_LEGACY}"
-    ${AndIf} $1 == "$INSTDIR\bin\pai.exe"
-      DeleteRegKey SHCTX "${PAI_APP_PATH_KEY}"
-    ${EndIf}
     ; Updates invoke this old uninstaller too: keep the opt-in association then.
     ${IfNot} ${isUpdated}
       InitPluginsDir
@@ -114,6 +106,16 @@
         Pop $0
         Pop $1
       ${EndIf}
+    ${EndIf}
+    ; The default-app prompt may cancel the uninstall. Keep every launch entry
+    ; intact until that decision is complete, including the pai App Paths alias.
+    ReadRegStr $0 SHCTX "${PAI_APP_PATH_KEY}" "PiDesktopManaged"
+    ReadRegStr $1 SHCTX "${PAI_APP_PATH_KEY}" ""
+    ; Another install may have taken ownership since this copy was installed.
+    ${If} $0 == "${PAI_MANAGED_VALUE}"
+    ${OrIf} $0 == "${PAI_MANAGED_VALUE_LEGACY}"
+    ${AndIf} $1 == "$INSTDIR\bin\pai.exe"
+      DeleteRegKey SHCTX "${PAI_APP_PATH_KEY}"
     ${EndIf}
     Pop $3
     Pop $2
