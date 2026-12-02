@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createPrivateKey, createPublicKey } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -72,6 +72,36 @@ function legacyConfig(token) {
     cloudflareMode: 'named', cloudflareTunnelToken: token, cloudflarePublicHostname: 'pi.example.com',
   };
 }
+
+test('a failed remote configuration write preserves the active configuration and later patch base', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-remote-config-write-failure-'));
+  await import('electron');
+  const { registerRemoteAccessIpc } = await import('../packages/desktop/src/main/remote/remoteAccessIpc.ts');
+  const { REMOTE_ACCESS_CHANNELS } = await import('../packages/shared/src/remoteAccess.ts');
+  const controller = registerRemoteAccessIpc({
+    userDataDir: dir, appVersion: () => '0.0.0-test', getInitialSnapshot: async () => ({}),
+    getPendingDialogs: () => [], handlers: {}, requireTrustedSender: () => {},
+  });
+  t.after(async () => {
+    await controller.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const frame = {};
+  const event = { sender: { isDestroyed: () => false, mainFrame: frame }, senderFrame: frame };
+  const setConfig = globalThis.__remoteConfigElectron.handlers.get(REMOTE_ACCESS_CHANNELS.setConfig);
+  const previous = controller.getState().config;
+  const configPath = join(dir, 'remote-access.json');
+  // A directory cannot be replaced with the writer's temporary file, even when
+  // the test runner has elevated permissions. No network service is started.
+  mkdirSync(configPath);
+  await assert.rejects(setConfig(event, { port: previous.port === 47322 ? 47323 : 47322 }));
+  assert.deepEqual(controller.getState().config, previous);
+  rmdirSync(configPath);
+  const saved = await setConfig(event, { machineLabel: 'Recovered settings' });
+  assert.equal(saved.config.port, previous.port);
+  assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).port, previous.port);
+  assert.equal(saved.config.machineLabel, 'Recovered settings');
+});
 
 test('the Cloudflare tunnel token is stored encrypted and legacy plaintext files are migrated', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-remote-config-'));

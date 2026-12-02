@@ -457,8 +457,10 @@ export function registerRemoteAccessIpc(options: {
   async function applyConfigInternal(next: PersistedRemoteAccessConfig): Promise<UiRemoteAccessState> {
     if (disposed) return buildState();
     const previous = config;
-    config = next;
     await writeStateFileAsync(configPath, toStoredConfig(next));
+    // A failed write must not change the base for the next settings patch or
+    // hide which ports/tunnels are still running under the previous config.
+    config = next;
     if (disposed) return buildState();
     lastError = null;
 
