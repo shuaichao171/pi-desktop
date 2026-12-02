@@ -380,7 +380,7 @@ test('cancel also stops turns queued behind the running one; they never reach th
 		const delivered = [];
 		const slow = conversation.prompt({ text: 'slow please', onDelivered: () => delivered.push('slow') });
 		const queued = conversation.prompt({ text: 'go', onDelivered: () => delivered.push('go') });
-		await new Promise((resolve) => setTimeout(resolve, 150));
+		await until(() => r.events.some(event => event.type === 'message_update' && event.assistantMessageEvent?.type === 'text_delta' && event.assistantMessageEvent.delta === 'working'), 'slow prompt reached the agent');
 		conversation.cancel();
 		assert.equal((await slow).stopReason, 'cancelled');
 		assert.equal((await queued).stopReason, 'cancelled');
