@@ -27,7 +27,7 @@ export function parseOfficePreview(bytes: Uint8Array, format: 'docx' | 'xlsx' | 
   if (bytes.length > OFFICE_LIMITS.archive) throw new Error('Office file is too large');
   let total = 0;
   const parts = unzipSync(bytes, { filter: entry => {
-    const wanted = format === 'docx' ? entry.name === 'word/document.xml' : format === 'pptx' ? /^ppt\/slides\/slide\d+\.xml$/.test(entry.name) : /^(?:xl\/(?:workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|styles\.xml|worksheets\/sheet\d+\.xml))$/.test(entry.name);
+    const wanted = format === 'docx' ? entry.name === 'word/document.xml' : format === 'pptx' ? /^ppt\/(?:presentation\.xml|_rels\/presentation\.xml\.rels|slides\/slide\d+\.xml)$/.test(entry.name) : /^(?:xl\/(?:workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|styles\.xml|worksheets\/sheet\d+\.xml))$/.test(entry.name);
     if (!wanted) return false;
     total += entry.originalSize;
     if (entry.originalSize > OFFICE_LIMITS.xml || total > OFFICE_LIMITS.expanded) throw new Error('Expanded Office content is too large');
@@ -87,10 +87,23 @@ export function parseOfficePreview(bytes: Uint8Array, format: 'docx' | 'xlsx' | 
   if (format === 'pptx') {
     const slides: OfficeSlide[] = [];
     let truncated = false, characters = 0;
-    const names = Object.keys(parts).filter(name => /^ppt\/slides\/slide\d+\.xml$/.test(name))
-      .sort((a, b) => Number(/(\d+)\.xml$/.exec(a)![1]) - Number(/(\d+)\.xml$/.exec(b)![1]));
-    if (!names.length) throw new Error('PowerPoint slides are missing');
-    if (names.length > OFFICE_LIMITS.slides) { truncated = true; names.length = OFFICE_LIMITS.slides; }
+    // Part filenames are stable identifiers, not presentation order: moving a
+    // slide does not rename it, and an archive may contain unreferenced parts.
+    const entries = array(read('ppt/presentation.xml')?.['p:presentation']?.['p:sldIdLst']?.['p:sldId']);
+    if (!entries.length) throw new Error('PowerPoint slides are missing');
+    const relations = new Map<string, string>();
+    for (const relation of array(read('ppt/_rels/presentation.xml.rels')?.Relationships?.Relationship)) {
+      if (relation['@_TargetMode'] === 'External') continue;
+      const target = String(relation['@_Target'] ?? '').replace(/^\//, '');
+      const path = target.startsWith('ppt/') ? target : `ppt/${target}`;
+      if (/^ppt\/slides\/slide\d+\.xml$/.test(path)) relations.set(relation['@_Id'], path);
+    }
+    if (entries.length > OFFICE_LIMITS.slides) truncated = true;
+    const names = entries.slice(0, OFFICE_LIMITS.slides).map(entry => {
+      const name = relations.get(entry['@_r:id']);
+      if (!name || !parts[name]) throw new Error('PowerPoint slide reference is missing or unsupported');
+      return name;
+    });
     // Ordered parsing keeps text runs in reading order; only a:t text nodes are read.
     for (const name of names) {
       const document = read(name, true);
@@ -108,7 +121,7 @@ export function parseOfficePreview(bytes: Uint8Array, format: 'docx' | 'xlsx' | 
         }
       };
       walk(document);
-      slides.push({ index: Number(/(\d+)\.xml$/.exec(name)![1]), texts });
+      slides.push({ index: slides.length + 1, texts });
     }
     return { format, slides, truncated };
   }
