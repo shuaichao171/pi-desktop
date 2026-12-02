@@ -14,6 +14,17 @@ export function WorkspaceTerminalPane({ active }: { active: boolean }) {
   const [revision, setRevision] = useState(0);
   const operation = useRef<symbol | null>(null), generation = useRef(0);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const pasteClipboard = () => {
+    const target = term.current, id = snapshot.current?.id, token = generation.current;
+    if (!target || !snapshot.current?.running) return;
+    // Clipboard reads are asynchronous. A workspace switch or terminal restart
+    // must not redirect the pending text (possibly a command) to a new shell.
+    void navigator.clipboard.readText().then(text => {
+      const current = useChatStore.getState();
+      if (text && generation.current === token && term.current === target && snapshot.current?.id === id &&
+          snapshot.current?.running && current.cwd === cwd && current.bridge === bridge) target.paste(text);
+    }).catch(() => {});
+  };
   useEffect(() => { generation.current++; operation.current = null; setBusy(false); setMenu(null); return () => { generation.current++; }; }, [cwd, api]);
   useEffect(() => {
     if (!menu) return;
@@ -39,7 +50,7 @@ export function WorkspaceTerminalPane({ active }: { active: boolean }) {
       }
       if (event.key.toLowerCase() === 'v' && modifier(event)) {
         event.preventDefault();
-        void navigator.clipboard.readText().then(text => { if (text && snapshot.current?.running) xterm.paste(text); }).catch(() => {});
+        pasteClipboard();
         return false;
       }
       return true;
@@ -81,7 +92,7 @@ export function WorkspaceTerminalPane({ active }: { active: boolean }) {
     {menu && createPortal(<div className="pd-terminal-menu-backdrop" onPointerDown={() => setMenu(null)} onContextMenu={event => { event.preventDefault(); setMenu(null); }}>
       <div className="pd-terminal-menu" role="menu" style={{ left: Math.min(menu.x, window.innerWidth - 168), top: Math.min(menu.y, window.innerHeight - 108) }} onPointerDown={event => event.stopPropagation()}>
         <button type="button" role="menuitem" disabled={!term.current?.hasSelection()} onClick={() => { const text = term.current?.getSelection(); if (text) void navigator.clipboard.writeText(text).catch(() => {}); setMenu(null); }}>复制选中内容</button>
-        <button type="button" role="menuitem" onClick={() => { void navigator.clipboard.readText().then(text => { if (text && snapshot.current?.running) term.current?.paste(text); }).catch(() => {}); setMenu(null); }}>粘贴</button>
+        <button type="button" role="menuitem" onClick={() => { pasteClipboard(); setMenu(null); }}>粘贴</button>
         <button type="button" role="menuitem" onClick={() => { term.current?.clear(); setMenu(null); }}>清空显示</button>
       </div>
     </div>, document.body)}
