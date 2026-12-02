@@ -34,7 +34,9 @@ const isRecord = (value: unknown): value is UiSideQuestion => {
 
 const isFile = (value: unknown): value is SideQuestionsFile => Boolean(value && typeof value === 'object'
 	&& (value as Partial<SideQuestionsFile>).version === 1
-	&& ((value as Partial<SideQuestionsFile>).records ?? null) !== null
+	&& typeof (value as Partial<SideQuestionsFile>).records === 'object'
+	&& (value as Partial<SideQuestionsFile>).records !== null
+	&& !Array.isArray((value as Partial<SideQuestionsFile>).records)
 	&& Object.entries((value as Partial<SideQuestionsFile>).records as Record<string, unknown>)
 		.every(([path, records]) => typeof path === 'string' && path.length > 0
 			&& Array.isArray(records) && (records as unknown[]).every(isRecord)));

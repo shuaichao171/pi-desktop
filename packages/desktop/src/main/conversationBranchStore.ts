@@ -15,8 +15,9 @@ interface ConversationBranchFile { version: 1; selections: Record<string, string
 
 const isFile = (value: unknown): value is ConversationBranchFile => Boolean(value && typeof value === 'object'
 	&& (value as Partial<ConversationBranchFile>).version === 1
-	&& (value as Partial<ConversationBranchFile>).selections !== undefined
-	&& ((value as Partial<ConversationBranchFile>).selections as Record<string, unknown>) !== null
+	&& typeof (value as Partial<ConversationBranchFile>).selections === 'object'
+	&& (value as Partial<ConversationBranchFile>).selections !== null
+	&& !Array.isArray((value as Partial<ConversationBranchFile>).selections)
 	&& Object.entries((value as Partial<ConversationBranchFile>).selections as Record<string, unknown>)
 		.every(([path, leaf]) => typeof path === 'string' && path.length > 0 && typeof leaf === 'string' && leaf.length > 0));
 
