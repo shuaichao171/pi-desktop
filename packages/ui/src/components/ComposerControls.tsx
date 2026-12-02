@@ -10,7 +10,8 @@ import type { ModelManagementTarget } from '../modelManagement';
 import { HoverTooltip } from './HoverTooltip';
 import { providerInitial, providerMarkStyle } from '../providerMark';
 import { Icon } from './Icons';
-import { CodexModelPanel, codexEffortLabel, codexFastEnabled, FastIcon } from './CodexModelPanel';
+import { ModelControlPanel, modelEffortLabel, fastModeEnabled, FastIcon } from './ModelControlPanel';
+import { ReasoningControl } from './ReasoningControl';
 import { imageCapability } from '../modelCapabilities';
 import './modelCapabilities.css';
 
@@ -108,8 +109,8 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 	const currentModel = models.find((item) => item.id === model && item.provider === provider);
 	const agentModels = external ? agent.models ?? [] : [];
 	const modelLabel = external ? agentModels.find((item) => item.id === model)?.name || model || agent.displayName : model ? modelName?.trim() || model : t('composer.selectModel');
-	// Agent session settings: reasoning effort shares the model panel (models left,
-	// effort right); everything else (mode, speed, ...) shares one menu.
+	// Model, reasoning and speed share a compact panel for every external agent.
+	// Permission and other session options remain in their own menu.
 	// The desktop's approval setting arrives with the agent's options; its labels follow the app language.
 	const agentOptions = external ? (agent.options ?? []).map((option) => option.id !== AGENT_APPROVAL_OPTION ? option : {
 		...option,
@@ -118,10 +119,9 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 			? { ...item, name: t(`composer.agentApproval.${item.value}`), description: t(`composer.agentApproval.${item.value}Description`) } : item),
 	}) : [];
 	const effortOption = agentOptions.find((option) => option.category === 'thought_level') ?? null;
-	const codexPanel = external && agent.id === 'codex';
-	const speedOption = codexPanel ? agentOptions.find((option) => option.category === 'speed' && option.values.length > 0) ?? null : null;
+	const speedOption = agentOptions.find((option) => option.category === 'speed' && option.values.length > 0) ?? null;
 	const otherOptions = agentOptions.filter((option) => option !== effortOption && option !== speedOption);
-	const effortLabel = codexPanel ? codexEffortLabel(effortOption, t) : effortOption ? effortOption.values.find((item) => item.value === effortOption.currentValue)?.name ?? effortOption.currentValue : '';
+	const effortLabel = modelEffortLabel(effortOption, t);
 	// Antigravity Orchestrator: planner / executor model + strength, saved to its own settings.json.
 	const orchestrator = external ? agent.orchestrator ?? null : null;
 	const orchestratorLabel = orchestrator ? `${compactOrchestratorLabel(orchestrator.planner.currentValue)} / ${compactOrchestratorLabel(orchestrator.executor.currentValue)}` : '';
@@ -272,7 +272,8 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 		if (!open || !positioned) return;
 		if (open === 'model') { searchRef.current?.focus(); return; }
 		const popover = popoverRef.current;
-		if (open === 'agentModel' && codexPanel) { popover?.querySelector<HTMLButtonElement>('[data-codex-model]')?.focus(); return; }
+		if (open === 'agentModel') { popover?.querySelector<HTMLElement>('.pd-reasoning-slider, [data-model-model]')?.focus(); return; }
+		if (open === 'thinking') { popover?.querySelector<HTMLElement>('.pd-reasoning-slider')?.focus(); return; }
 		const selected = popover?.querySelector<HTMLButtonElement>('[aria-checked="true"]:not(:disabled)');
 		const first = popover?.querySelector<HTMLButtonElement>('[role="menuitemradio"]:not(:disabled)');
 		(selected ?? first ?? popover?.querySelector<HTMLButtonElement>('.pd-composer-picker-head button'))?.focus();
@@ -353,7 +354,7 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 	function onPickerKeyDown(event: KeyboardEvent<HTMLDivElement>) {
 		if (event.nativeEvent.isComposing || event.keyCode === 229) return;
 		if (event.key === 'Escape') { event.stopPropagation(); event.preventDefault(); close('trigger'); return; }
-		if (event.target instanceof HTMLInputElement && event.target.type === 'range') return;
+		if (event.target instanceof HTMLElement && event.target.closest('[role="slider"]')) return;
 		if (open === 'model') {
 			const target = event.target instanceof HTMLElement ? event.target : null;
 			const providerButton = target?.closest<HTMLButtonElement>('[data-provider]');
@@ -430,16 +431,16 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 		</HoverTooltip>}
 		<HoverTooltip title={t('composer.selectModel')} description={external ? effortOption ? `${agent.displayName} · ${effortOption.name}: ${effortLabel}` : agent.displayName : model ? `${provider}/${model}` : t('composer.modelDescription')} disabled={open !== null}>
 			<button ref={modelRef} type="button" className="pd-composer-control pd-composer-model-trigger" onClick={() => toggle('model')} aria-label={`${t('composer.selectModel')}: ${modelLabel}${effortOption ? ` · ${effortOption.name}: ${effortLabel}` : ''}`} aria-haspopup="dialog" aria-expanded={open === 'model' || open === 'agentModel'} aria-controls={open === 'model' || open === 'agentModel' ? `pd-composer-${open}-picker` : undefined}>
-				<Icon name="spark" className="pd-model-trigger-icon" width="16" height="16" />{codexFastEnabled(speedOption) && <span className="pd-codex-fast-indicator" aria-label="Fast"><FastIcon /></span>}<span>{modelLabel}</span>{effortOption && effortLabel && <small className="pd-composer-model-effort" aria-hidden="true">{effortLabel}</small>}<Icon name="chevronDown" width="12" height="12" />
+				<Icon name="spark" className="pd-model-trigger-icon" width="16" height="16" />{fastModeEnabled(speedOption) && <span className="pd-model-fast-indicator" aria-label="Fast"><FastIcon /></span>}<span>{modelLabel}</span>{effortOption && effortLabel && <small className="pd-composer-model-effort" aria-hidden="true">{effortLabel}</small>}<Icon name="chevronDown" width="12" height="12" />
 			</button>
 		</HoverTooltip>
 		{capabilities.thinkingLevels && <HoverTooltip title={t('composer.pickerThinking')} description={!thinking ? t('composer.thinkingUnknown') : canThink ? undefined : t('composer.thinkingUnavailable')} disabled={open !== null}>
-			<button ref={thinkingRef} type="button" className="pd-composer-control pd-composer-thinking-trigger" aria-disabled={!canThink} onClick={() => toggle('thinking')} aria-label={`${t('composer.pickerThinking')}: ${thinkingLabel}`} aria-haspopup="menu" aria-expanded={open === 'thinking'} aria-controls={open === 'thinking' ? 'pd-composer-thinking-picker' : undefined}>
+			<button ref={thinkingRef} type="button" className="pd-composer-control pd-composer-thinking-trigger" aria-disabled={!canThink} onClick={() => toggle('thinking')} aria-label={`${t('composer.pickerThinking')}: ${thinkingLabel}`} aria-haspopup="dialog" aria-expanded={open === 'thinking'} aria-controls={open === 'thinking' ? 'pd-composer-thinking-picker' : undefined}>
 				<Icon name="lightbulb" width="16" height="16" /><span>{thinking ? t('composer.thinkingTrigger', { level: thinkingLabel }) : thinkingLabel}</span>{canThink && <Icon name="chevronDown" width="12" height="12" />}
 			</button>
 		</HoverTooltip>}
 		{orchestrator && <HoverTooltip title={t('composer.agentOrchestratorTitle')} description={t('composer.agentOrchestratorSummary', { planner: orchestrator.planner.currentValue, executor: orchestrator.executor.currentValue })} disabled={open !== null}>
-			<button ref={orchestratorRef} type="button" className="pd-composer-control pd-composer-agent-orchestrator-trigger" onClick={() => toggle('agentOrchestrator')} aria-label={`${t('composer.agentOrchestratorTitle')}: ${orchestratorLabel}`} aria-haspopup="menu" aria-expanded={open === 'agentOrchestrator'} aria-controls={open === 'agentOrchestrator' ? 'pd-composer-agentOrchestrator-picker' : undefined}>
+			<button ref={orchestratorRef} type="button" className="pd-composer-control pd-composer-agent-orchestrator-trigger" onClick={() => toggle('agentOrchestrator')} aria-label={`${t('composer.agentOrchestratorTitle')}: ${orchestratorLabel}`} aria-haspopup="dialog" aria-expanded={open === 'agentOrchestrator'} aria-controls={open === 'agentOrchestrator' ? 'pd-composer-agentOrchestrator-picker' : undefined}>
 				<Icon name="layers" width="15" height="15" /><span>{orchestratorLabel}</span><Icon name="chevronDown" width="12" height="12" />
 			</button>
 		</HoverTooltip>}
@@ -448,8 +449,8 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 				<Icon name="settings" width="15" height="15" />
 			</button>
 		</HoverTooltip>}
-			<ExitPresence show={open !== null} surface="pd-composer-config-popover">{open && createPortal(<div ref={popoverRef} id={`pd-composer-${open}-picker`} className={`pd-composer-config-popover is-${open}${open === 'agentModel' && codexPanel ? ' is-codex-model' : open === 'agentModel' && effortOption ? ' has-effort' : ''}`} style={position ?? { visibility: 'hidden' }} role={open === 'thinking' || open === 'agent' || (open === 'agentModel' && !codexPanel) || open === 'agentOrchestrator' || open === 'agentOptions' ? 'menu' : 'dialog'} aria-label={t(open === 'model' ? 'composer.pickerLabel' : pickerTitle)} onKeyDown={onPickerKeyDown}>
-			{!(open === 'agentModel' && codexPanel) && <div className="pd-composer-picker-head"><strong>{t(pickerTitle)}</strong>{open === 'model' && <span className="pd-composer-catalog-status" role="status">{showCatalogProgress && <><Icon name="loader" width="12" height="12" /><span>{t(catalog.models.length ? 'composer.pickerRefreshing' : 'composer.pickerLoading')}</span></>}</span>}<button type="button" onClick={() => close('trigger')} aria-label={t(pickerCloseLabel)}><Icon name="close" width="14" height="14" /></button></div>}
+			<ExitPresence show={open !== null} surface="pd-composer-config-popover">{open && createPortal(<div ref={popoverRef} id={`pd-composer-${open}-picker`} className={`pd-composer-config-popover is-${open}${open === 'agentModel' ? ' is-model-controls' : ''}`} style={position ?? { visibility: 'hidden' }} role={open === 'agent' || open === 'agentOptions' ? 'menu' : 'dialog'} aria-label={t(open === 'model' ? 'composer.pickerLabel' : pickerTitle)} onKeyDown={onPickerKeyDown}>
+			{open !== 'agentModel' && <div className="pd-composer-picker-head"><strong>{t(pickerTitle)}</strong>{open === 'model' && <span className="pd-composer-catalog-status" role="status">{showCatalogProgress && <><Icon name="loader" width="12" height="12" /><span>{t(catalog.models.length ? 'composer.pickerRefreshing' : 'composer.pickerLoading')}</span></>}</span>}<button type="button" onClick={() => close('trigger')} aria-label={t(pickerCloseLabel)}><Icon name="close" width="14" height="14" /></button></div>}
 			{open === 'model' ? <>
 				<div className="pd-composer-picker-tools">
 					<label className="pd-composer-picker-searchbox"><Icon name="search" width="14" height="14" /><input ref={searchRef} className="pd-composer-picker-search" type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t('composer.pickerSearchPlaceholder')} aria-label={t('composer.pickerSearchLabel')} /></label>
@@ -471,6 +472,7 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 					</section>
 				</div> : catalogLoading && !catalogModels.length ? <ModelCatalogSkeleton /> : <div className="pd-composer-picker-empty" role="status">{t(catalogFailed ? 'composer.pickerLoadFailed' : search || imagesOnly ? 'composer.pickerNoMatch' : 'composer.pickerEmpty')}</div>}
 				</div>
+				{canThink && model && <ReasoningControl key={`${provider}:${model}`} label={t('composer.pickerThinking')} caption={modelLabel} choices={levels.map((value) => ({ value, label: t(`composer.thinking.${value}`) }))} value={thinking ?? ''} disabled={!canChange} onChange={(value) => choose(() => setThinkingLevel(value as UiThinkingLevel), { refocus: '.pd-reasoning-slider' })} />}
 				<div className="pd-composer-model-actions">
 					<button type="button" disabled={pending} onClick={() => openManagement({ kind: 'add-provider' })}><Icon name="plus" width="15" height="15" /><span>{t('settings.providerAdd')}</span></button>
 					<button type="button" disabled={pending} onClick={() => openManagement({ kind: 'manage' })}><Icon name="settings" width="15" height="15" /><span>{t('settings.modelManagement')}</span></button>
@@ -484,25 +486,7 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 						<span className="pd-composer-agent-option">{agentMark(item.displayName, item.accentColor, item.id === PI_AGENT_ID)}<span>{item.displayName}</span>{'community' in item && item.community && <small>{t('composer.agentCommunity')}</small>}{status && <small>{status}</small>}{!current && agentLocked && item.readiness === 'ready' && <small className="is-handoff">{t('composer.agentHandoff')}</small>}</span>{current && <span aria-hidden="true">✓</span>}
 					</button>;
 				})}
-			</div><div className="pd-composer-model-actions"><button type="button" disabled={pending} onClick={() => openManagement({ kind: 'agents' })}><Icon name="settings" width="15" height="15" /><span>{t('composer.agentManage')}</span></button></div></> : open === 'agentModel' && codexPanel ? <CodexModelPanel models={agentModels} model={model} modelLabel={modelLabel} effort={effortOption} speed={speedOption} disabled={!canChange} onChoose={choose} onModel={(id) => setModel(`acp:${agent!.id}`, id)} onOption={setAgentOption} onClose={() => close('trigger')} /> : open === 'agentModel' ? (() => {
-				// With the effort column beside it, picking a model keeps the panel up for the effort.
-				const modelChoices = agentModels.length ? agentModels.map((item) => <button key={item.id} data-picker-option data-model-id={item.id} type="button" role="menuitemradio" aria-checked={item.id === model} disabled={!canChange}
-					onClick={() => void choose(() => setModel(`acp:${agent!.id}`, item.id), effortOption ? { refocus: `[data-model-id="${CSS.escape(item.id)}"]` } : undefined)}>{agentChoiceText(item.name, item.description)}{item.id === model && <span aria-hidden="true">✓</span>}</button>)
-					: <p className="pd-composer-agent-note">{t('composer.agentModelsPending')}</p>;
-				if (!effortOption) return <div className="pd-composer-thinking-options">{modelChoices}</div>;
-				return <div className="pd-composer-agent-model-browser">
-					<div className="pd-composer-agent-model-column" data-picker-column="model" role="group" aria-label={t('composer.agentModelColumn')}>
-						<div className="pd-composer-provider-heading"><strong>{t('composer.agentModelColumn')}</strong></div>
-						<div className="pd-composer-thinking-options">{modelChoices}</div>
-					</div>
-					<div className="pd-composer-agent-model-column is-effort" data-picker-column="effort" data-option-id={effortOption.id} role="group" aria-label={effortOption.name}>
-						<div className="pd-composer-provider-heading"><strong>{effortOption.name}</strong></div>
-						<div className="pd-composer-thinking-options">
-							{effortOption.values.map((item) => <button key={item.value} data-picker-option data-option-value={item.value} type="button" role="menuitemradio" aria-checked={item.value === effortOption.currentValue} disabled={!canChange} onClick={() => void choose(() => setAgentOption(effortOption.id, item.value))}>{agentChoiceText(item.name, item.description)}{item.value === effortOption.currentValue && <span aria-hidden="true">✓</span>}</button>)}
-						</div>
-					</div>
-				</div>;
-			})() : open === 'agentOrchestrator' && orchestrator ? <div className="pd-composer-thinking-options pd-composer-agent-settings pd-composer-orchestrator-body">
+			</div><div className="pd-composer-model-actions"><button type="button" disabled={pending} onClick={() => openManagement({ kind: 'agents' })}><Icon name="settings" width="15" height="15" /><span>{t('composer.agentManage')}</span></button></div></> : open === 'agentModel' ? <ModelControlPanel key={`${agent!.id}:${model}`} models={agentModels} model={model} modelLabel={modelLabel} effort={effortOption} speed={speedOption} disabled={!canChange} onChoose={choose} onModel={(id) => setModel(`acp:${agent!.id}`, id)} onOption={setAgentOption} onClose={() => close('trigger')} /> : open === 'agentOrchestrator' && orchestrator ? <div className="pd-composer-thinking-options pd-composer-agent-settings pd-composer-orchestrator-body">
 				{([
 					{ role: 'planner', optionId: ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION, title: t('composer.agentOrchestratorPlanner'), description: t('composer.agentOrchestratorPlannerDesc'), currentValue: orchestrator.planner.currentValue },
 					{ role: 'executor', optionId: ANTIGRAVITY_ORCHESTRATOR_EXECUTOR_OPTION, title: t('composer.agentOrchestratorExecutor'), description: t('composer.agentOrchestratorExecutorDesc'), currentValue: orchestrator.executor.currentValue },
@@ -524,17 +508,7 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 								</button>;
 							})}
 						</div>
-						{activeModel && activeModel.variants.some((variant) => variant.effort !== '') && <div className="pd-orchestrator-efforts" role="group" aria-label={`${entry.title} ${t('composer.agentOrchestratorStrength')}`}>
-							<span>{t('composer.agentOrchestratorStrength')}</span>
-							<div>
-								{activeModel.variants.map((variant) => {
-									const selected = variant.value === entry.currentValue;
-									return <button key={variant.value} data-picker-option data-orchestrator-effort={variant.effort} type="button" role="menuitemradio" aria-checked={selected} disabled={!canChange} onClick={() => void choose(() => setAgentOption(entry.optionId, variant.value), keep(`[data-orchestrator-effort="${CSS.escape(variant.effort)}"]`))}>
-										{variant.effortName || variant.value}
-									</button>;
-								})}
-							</div>
-						</div>}
+						{activeModel && activeModel.variants.some((variant) => variant.effort !== '') && <ReasoningControl key={activeModel.name} label={t('composer.agentOrchestratorStrength')} choices={activeModel.variants.map((variant) => ({ value: variant.value, label: variant.effortName || variant.value }))} value={entry.currentValue} disabled={!canChange || !matched} onChange={(value) => choose(() => setAgentOption(entry.optionId, value), keep('.pd-reasoning-slider'))} />}
 					</section>;
 				})}
 			</div> : open === 'agentOptions' ? <div className="pd-composer-thinking-options pd-composer-agent-settings">
@@ -542,9 +516,7 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 					<div className="pd-composer-provider-heading"><strong>{option.name}</strong></div>
 					{option.values.map((item) => <button key={item.value} data-picker-option data-option-value={item.value} type="button" role="menuitemradio" aria-checked={item.value === option.currentValue} disabled={!canChange} onClick={() => void choose(() => setAgentOption(option.id, item.value))}>{agentChoiceText(item.name, item.description)}{item.value === option.currentValue && <span aria-hidden="true">✓</span>}</button>)}
 				</div>)}
-			</div> : open === 'thinking' ? <div className="pd-composer-thinking-options">
-				{levels.map((level: UiThinkingLevel) => <button key={level} data-picker-option type="button" role="menuitemradio" aria-checked={thinking === level} disabled={!canChange} onClick={() => void choose(() => setThinkingLevel(level))}><span>{t(`composer.thinking.${level}`)}</span>{thinking === level && <span aria-hidden="true">✓</span>}</button>)}
-			</div> : <div className="pd-context-panel">
+			</div> : open === 'thinking' ? <ReasoningControl key={`${provider}:${model}`} label={t('composer.pickerThinking')} caption={modelLabel} choices={levels.map((value) => ({ value, label: t(`composer.thinking.${value}`) }))} value={thinking ?? ''} disabled={!canChange} onChange={(value) => choose(() => setThinkingLevel(value as UiThinkingLevel), { refocus: '.pd-reasoning-slider' })} /> : <div className="pd-context-panel">
 				<div className="pd-context-panel-row"><span>{t('composer.contextTokens')}</span><strong>{amount === null ? '—' : tokenLabel(amount)}</strong></div>
 				<div className="pd-context-panel-row"><span>{t('composer.contextWindowLabel')}</span><strong>{capacityLabel}</strong></div>
 				<div className="pd-context-panel-row"><span>{t('composer.contextPercent')}</span><strong>{percentLabel}{percent === null ? '' : '%'}</strong></div>

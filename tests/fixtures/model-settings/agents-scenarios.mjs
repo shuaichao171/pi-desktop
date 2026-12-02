@@ -31,6 +31,7 @@ export default async function agentsScenarios(review) {
   await review.screenshot('agents-acp-composer');
 
   await review.click('.pd-composer-model-trigger');
+  await review.click('.is-model-controls [data-model-model]');
   await review.waitFor('document.querySelectorAll(".pd-composer-config-popover.is-agentModel [role=menuitemradio]").length === 2');
   await review.screenshot('agents-acp-models');
   await review.key('Escape');
@@ -62,26 +63,25 @@ export default async function agentsScenarios(review) {
   await review.screenshot('agents-menu-locked');
   await review.key('Escape');
 
-  // Agent session settings: one panel holds the model (left) and reasoning effort (right); the rest share one menu.
-  await review.assert('!document.querySelector(".pd-composer-agent-effort-trigger") && document.querySelector(".pd-composer-model-trigger .pd-composer-model-effort")?.textContent === "Medium" && Boolean(document.querySelector(".pd-composer-agent-options-trigger"))', 'The model button shows the reasoning effort; there is no separate effort button, and the options menu appears');
+  // Every external agent shares the compact model / effort panel.
+  await review.assert('!document.querySelector(".pd-composer-agent-effort-trigger") && document.querySelector(".pd-composer-model-trigger .pd-composer-model-effort")?.textContent === "中" && Boolean(document.querySelector(".pd-composer-agent-options-trigger"))', 'The model button shows the localized reasoning effort without a separate effort button');
   await review.click('.pd-composer-model-trigger');
-  const panel = '.pd-composer-config-popover.is-agentModel.has-effort';
-  await review.waitFor(`document.querySelectorAll(${JSON.stringify(panel + ' [data-picker-column=model] [role=menuitemradio]')}).length === 2 && document.querySelectorAll(${JSON.stringify(panel + ' [data-picker-column=effort] [role=menuitemradio]')}).length === 3`);
-  await review.assert(`(() => { const popup = document.querySelector(${JSON.stringify(panel)}); const models = popup.querySelector('[data-picker-column=model]').getBoundingClientRect(); const effort = popup.querySelector('[data-picker-column=effort]').getBoundingClientRect(); return popup.textContent.includes('Most capable model') && models.right <= effort.left + 1 && Math.abs(models.top - effort.top) <= 1 && popup.querySelector('[data-picker-column=effort] .pd-composer-provider-heading').textContent === '推理强度'; })()`, 'Models sit on the left and reasoning effort on the right of one panel, with the agent descriptions');
-  await review.assert('document.activeElement?.closest("[data-picker-column=model]") && document.activeElement.getAttribute("aria-checked") === "true"', 'The current model has focus when the panel opens');
-  await review.key('ArrowRight');
-  await review.assert('document.activeElement?.closest("[data-picker-column=effort]") && document.activeElement.dataset.optionValue === "medium"', 'Arrow right moves to the current effort');
-  await review.key('ArrowLeft');
-  await review.assert('Boolean(document.activeElement?.closest("[data-picker-column=model]"))', 'Arrow left returns to the models');
+  const panel = '.pd-composer-config-popover.is-model-controls';
+  await review.waitFor('Boolean(document.querySelector(".is-model-controls .pd-reasoning-slider"))');
+  await review.assert('document.querySelector(".is-model-controls .pd-reasoning-slider").getAttribute("aria-valuetext") === "中" && document.activeElement?.hasAttribute("data-model-model")', 'Claude uses the same compact slider and model-entry focus as Codex');
   await review.screenshot('agents-acp-models-effort');
+  await review.click(panel + ' [data-model-model]');
+  await review.waitFor('document.querySelectorAll(".is-model-controls [role=menuitemradio]").length === 2');
+  await review.assert('document.querySelector(".is-model-controls [data-model-id=opus]").title.includes("Most capable model") && document.activeElement?.dataset.modelId === "sonnet"', 'The model list keeps agent descriptions and selected-model focus');
   await review.click(panel + ' [data-model-id=opus]');
-  await review.waitFor('window.__modelReview.calls.some(call => call.name === "setModel" && call.args[1] === "opus")');
-  await review.assert(`Boolean(document.querySelector(${JSON.stringify(panel)}))`, 'Choosing a model keeps the panel open for the effort');
-  await review.click(panel + ' [data-picker-column=effort] [data-option-value=high]');
-  await review.waitFor('!document.querySelector(".pd-composer-config-popover") && document.querySelector(".pd-composer-model-trigger .pd-composer-model-effort")?.textContent === "High"');
-  await review.assert('window.__modelReview.calls.some(call => call.name === "setAgentOption" && call.args[0] === "reasoning_effort" && call.args[1] === "high")', 'Choosing an effort changes the agent option and closes the panel');
+  await review.waitFor('window.__modelReview.calls.some(call => call.name === "setModel" && call.args[1] === "opus") && Boolean(document.querySelector(".is-model-controls .pd-reasoning-slider"))');
+  await review.evaluate('document.querySelector(".is-model-controls .pd-reasoning-slider").focus()');
+  await review.key('End');
+  await review.waitFor('document.querySelector(".pd-composer-model-trigger .pd-composer-model-effort")?.textContent === "高"');
+  await review.assert('window.__modelReview.calls.some(call => call.name === "setAgentOption" && call.args[0] === "reasoning_effort" && call.args[1] === "high") && Boolean(document.querySelector(".is-model-controls .pd-reasoning-slider"))', 'Changing effort commits the dynamic option and keeps the compact panel open');
+  await review.key('Escape');
   await review.click('.pd-composer-agent-options-trigger');
-  await review.waitFor('document.querySelectorAll(".pd-composer-config-popover.is-agentOptions [role=group]").length === 3');
+  await review.waitFor('document.querySelectorAll(".pd-composer-config-popover.is-agentOptions [role=group]").length === 2');
   // The desktop's approval setting follows the app language, not the label the host sent.
   const approval = '.pd-composer-config-popover.is-agentOptions [data-option-id=__desktop_approval]';
   await review.assert(`(() => { const group = document.querySelector(${JSON.stringify(approval)}); return group.getAttribute('aria-label') === '权限审批' && group.querySelector('[data-option-value=bypass]').getAttribute('aria-checked') === 'true' && group.querySelector('[data-option-value=bypass]').textContent.includes('自动通过 Agent 的所有权限请求') && group.querySelector('[data-option-value=agent]').textContent.includes('Agent 默认') && !group.textContent.includes('host label'); })()`, 'The approval setting is listed in the app language with bypass chosen');

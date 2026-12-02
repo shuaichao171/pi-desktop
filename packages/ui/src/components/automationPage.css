@@ -77,6 +77,10 @@
 .pd-automation-field :disabled { opacity: .6; }
 .pd-automation-field small { color: var(--pd-text-weak); line-height: 1.6; font-size: var(--pd-font-xs); }
 .pd-automation-field-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.pd-automation-thinking-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: var(--pd-weight-medium); }
+.pd-automation-thinking-heading strong { color: var(--pd-text); font-weight: var(--pd-weight-medium); }
+.pd-automation-thinking-default { display: flex; align-items: center; gap: 7px; min-height: 35px; }
+.pd-automation-thinking-default input { flex: 0 0 auto; width: 15px; height: 15px; min-height: 0; margin: 0; padding: 0; accent-color: var(--pd-brand); }
 .pd-automation-schedule-fields { padding-top: 17px; border-top: 1px solid var(--pd-border-soft); }
 .pd-automation-days { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 16px; padding: 0; border: 0; }
 .pd-automation-days legend { margin-bottom: 8px; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); }

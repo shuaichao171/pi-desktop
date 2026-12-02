@@ -521,7 +521,7 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'composer.thinking.high': { 'zh-CN': '高', 'en-US': 'High' },
   'composer.thinking.xhigh': { 'zh-CN': '极高', 'en-US': 'Extra high' },
   'composer.thinking.max': { 'zh-CN': '最高', 'en-US': 'Max' },
-  'composer.codexBack': { 'zh-CN': '返回模型设置', 'en-US': 'Back to model settings' },
+  'composer.modelControlsBack': { 'zh-CN': '返回模型设置', 'en-US': 'Back to model settings' },
   'composer.image': { 'zh-CN': '图片', 'en-US': 'Image' },
   'composer.text': { 'zh-CN': '文本', 'en-US': 'Text' },
   'composer.imageTypes': { 'zh-CN': '{name}：仅支持 PNG、JPEG 和 WebP 图片', 'en-US': '{name}: Only PNG, JPEG, and WebP images are supported' },

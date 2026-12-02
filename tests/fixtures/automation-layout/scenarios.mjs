@@ -7,6 +7,7 @@ export default async function automationLayoutScenarios(review) {
   await review.viewport(1440, 1000);
   await review.evaluate(String.raw`(() => {
     const fixture=window.__modelReview,bridge=window.piDesktop,clone=value=>structuredClone(value),cwd=fixture.snapshot.cwd+'-automation';
+    fixture.providers.find(provider=>provider.provider==='openai').models[0].thinkingLevels=['low','high'];
     bridge.listWorkspaces=async()=>[cwd];
     const state=window.__automationLayout={saves:[],toggles:[],cancels:[],deletes:[],failSave:false};
     const task={id:'active-plan',name:'项目提交审查',prompt:'检查项目最近的提交，列出需要关注的变更。',cwd,model:null,thinkingLevel:null,schedule:{kind:'interval',minutes:60},timeZone:'Asia/Shanghai',enabled:true,createdAt:'2026-11-28T00:00:00Z',updatedAt:'2026-11-30T00:00:00Z',nextRunAt:'2026-12-02T01:00:00Z',lastRunAt:'2026-12-01T01:00:00Z',scheduledRunCount:1,misfireGraceMinutes:30,maxScheduledRuns:3,dispatchRetryLimit:2};
@@ -59,6 +60,30 @@ export default async function automationLayoutScenarios(review) {
   await review.click('.pd-automation-card-edit');
   await review.waitFor('Boolean(document.querySelector(".pd-automation-form"))');
   await review.assert('document.querySelector(".pd-automation-advanced-options").open && document.querySelector(".pd-automation-interval-input input").value === "1" && document.querySelector(".pd-automation-interval-input select").value === "hours"', 'Task editing retains the interval and custom scheduling options');
+  const modelOptions = '.pd-automation-model-options:not(.pd-automation-advanced-options)';
+  const defaultThinking = '.pd-automation-thinking-default input';
+  const reasoningSlider = '.pd-automation-thinking .pd-reasoning-slider';
+  await review.click(`${modelOptions} summary`);
+  await review.assert(`document.querySelector('${defaultThinking}').checked && !document.querySelector('${reasoningSlider}')`, 'Following the default is separate from explicit reasoning levels');
+  await review.click(defaultThinking);
+  await review.waitFor(`document.querySelector('${reasoningSlider}')?.getAttribute('aria-valuetext') === '中'`);
+  await review.fill(`${modelOptions} select`, JSON.stringify(['openai', 'gpt-review']));
+  await review.assert(`document.querySelector('${defaultThinking}').checked && !document.querySelector('${reasoningSlider}')`, 'Choosing a model that does not support the previous effort returns to the default');
+  await review.click(defaultThinking);
+  await review.waitFor(`document.querySelector('${reasoningSlider}')?.getAttribute('aria-valuemax') === '1'`);
+  await review.evaluate(`document.querySelector('${reasoningSlider}').focus()`);
+  await review.key('End');
+  await review.waitFor(`document.querySelector('${reasoningSlider}')?.getAttribute('aria-valuetext') === '高'`);
+  await review.screenshot('automation-reasoning-slider');
+  await review.fill(`${modelOptions} select`, JSON.stringify(['review-gateway', 'review-fast']));
+  await review.assert(`document.querySelector('${defaultThinking}').checked && document.querySelector('${defaultThinking}').disabled && !document.querySelector('${reasoningSlider}')`, 'Non-reasoning models clear explicit effort and expose no slider');
+  await review.fill(`${modelOptions} select`, JSON.stringify(['openai', 'gpt-review']));
+  await review.click(defaultThinking);
+  await review.click(defaultThinking);
+  await review.assert(`document.querySelector('${defaultThinking}').checked && !document.querySelector('${reasoningSlider}')`, 'Restoring the default removes the explicit slider value');
+  await review.click(defaultThinking);
+  await review.evaluate(`document.querySelector('${reasoningSlider}').focus()`);
+  await review.key('End');
   await review.fill('.pd-automation-form input[maxLength="120"]', '项目提交审查 · 已调整');
   await review.fill('.pd-automation-schedule-fields input[max="100000"]', '4');
   await review.evaluate('window.__automationLayout.failSave = true');
@@ -69,6 +94,7 @@ export default async function automationLayoutScenarios(review) {
   await review.click('.pd-automation-form button[type=submit]');
   await review.waitFor('!document.querySelector(".pd-automation-dialog")');
   await review.assert('window.__automationLayout.saves.length === 2 && window.__automationLayout.saves.at(-1).id === "active-plan" && window.__automationLayout.saves.at(-1).maxScheduledRuns === 4 && document.querySelector(".pd-automation-card").textContent.includes("项目提交审查 · 已调整")', 'Successful editing updates the selected task and preserves the numeric save contract');
+  await review.assert('window.__automationLayout.saves.every(input=>input.model.provider==="openai" && input.model.id==="gpt-review" && input.thinkingLevel==="high")', 'The shared slider saves the explicit supported effort through the existing automation contract');
 
   await review.clickText('.pd-automation-card footer button', '暂停');
   await review.waitFor('window.__automationLayout.toggles.length === 1');
@@ -122,6 +148,7 @@ export default async function automationLayoutScenarios(review) {
   await review.click('.pd-automation-form button[type=submit]');
   await review.waitFor('!document.querySelector(".pd-automation-dialog")');
   await review.assert('window.__automationLayout.saves.length === 3 && !window.__automationLayout.saves[2].id && window.__automationLayout.snapshot.automations.some(task=>task.name==="模板创建的任务")', 'Saving a template creates a new task through the existing bridge');
+  await review.assert('window.__automationLayout.saves[2].model === null && window.__automationLayout.saves[2].thinkingLevel === null', 'New template tasks retain null model and reasoning defaults');
   await review.click('.pd-automation-new');
   await review.waitFor('Boolean(document.querySelector(".pd-automation-form"))');
   await review.assert('document.querySelector(".pd-automation-form input[maxlength]").value === ""', 'The new-task entry opens an empty editor independently of templates');
@@ -168,7 +195,7 @@ if (/[\\/]automation-layout[\\/]scenarios\.mjs$/.test(process.argv[1] ?? '') && 
     evaluate: async expression => { compile(expression); return true; },
     waitFor: async expression => compile(expression), assert: async expression => compile(expression),
     record: async (_name, expression) => compile(expression),
-    click: async () => {}, clickText: async () => {}, fill: async () => {},
+    click: async () => {}, clickText: async () => {}, fill: async () => {}, key: async () => {},
     viewport: async () => {}, reducedMotion: async () => {}, screenshot: async () => {},
   });
   console.log(`Prepared ${count} automation layout expressions: syntax valid; no browser launched.`);

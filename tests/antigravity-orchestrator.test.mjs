@@ -157,7 +157,7 @@ test('AcpConversation captures availableModels variants alongside configOptions 
 	assert.equal(built?.executor.currentValue, 'Gemini 4 Hydrogen (High)');
 });
 
-test('ComposerControls renders Orchestrator trigger with planner and executor summary', async () => {
+test('ComposerControls renders Orchestrator summary and shared reasoning controls respect model strengths', async () => {
 	const react = uiRequire('react');
 	const jsxRuntime = uiRequire('react/jsx-runtime');
 	const { renderToStaticMarkup } = uiRequire('react-dom/server');
@@ -228,7 +228,7 @@ test('ComposerControls renders Orchestrator trigger with planner and executor su
 			if (specifier === '../store') return { useChatStore: Object.assign((select) => select(chatState), { getState: () => chatState }) };
 			if (specifier === '../i18n') return { useT: () => ({ t: (k) => k, locale: 'zh-CN' }) };
 			if (specifier === '../modelPicker') return { groupModelsByProvider, selectModelProvider };
-			if (specifier === './CodexModelPanel') return loadComponent('CodexModelPanel');
+			if (['./ModelControlPanel', './ReasoningControl', './ReasoningSlider'].includes(specifier)) return loadComponent(specifier.slice(2));
 			if (specifier === './ExitPresence') return { ExitPresence: ({ children }) => children };
 			if (specifier === './HoverTooltip') return { HoverTooltip: ({ children }) => children };
 			if (specifier === './Icons') return { Icon: ({ name }) => react.createElement('span', { 'data-icon': name }) };
@@ -251,4 +251,21 @@ test('ComposerControls renders Orchestrator trigger with planner and executor su
 	assert.match(html, /pd-composer-agent-orchestrator-trigger/);
 	assert.match(html, /Neon \(XHigh\) \/ Hydrogen \(High\)/);
 	assert.doesNotMatch(html, /pd-composer-agent-effort-trigger/);
+
+	const { ReasoningControl } = loadComponent('ReasoningControl');
+	const strengthControl = (model, value) => renderToStaticMarkup(react.createElement(ReasoningControl, {
+		label: 'Reasoning strength',
+		choices: model.variants.map((variant) => ({ value: variant.value, label: variant.effortName })),
+		value,
+		onChange: () => {},
+	}));
+	const orchestrator = chatState.agent.orchestrator;
+	const plannerHtml = strengthControl(orchestrator.models[0], orchestrator.planner.currentValue);
+	assert.match(plannerHtml, /role="slider"/);
+	assert.match(plannerHtml, /aria-valuemax="1"/);
+	assert.match(plannerHtml, /aria-valuenow="1"/);
+	assert.match(plannerHtml, /aria-valuetext="Extra"/);
+	const executorHtml = strengthControl(orchestrator.models[1], orchestrator.executor.currentValue);
+	assert.doesNotMatch(executorHtml, /role="slider"/);
+	assert.match(executorHtml, /<strong>High<\/strong>/, 'a fixed-strength model remains a label without an unusable slider');
 });

@@ -12,6 +12,7 @@ import { ConversationMarkdown } from './ConversationMarkdown';
 import { HoverTooltip } from './HoverTooltip';
 import { Icon } from './Icons';
 import { SegmentedIndicator } from './SegmentedIndicator';
+import { ReasoningSlider } from './ReasoningSlider';
 import './automationPage.css';
 import { formatDate } from '../dateFormat';
 
@@ -109,6 +110,7 @@ function AutomationEditor({ initial, workspaces, models, busy, active, error, on
 	const [cwd, setCwd] = useState(initial.cwd);
 	const [modelKey, setModelKey] = useState(initial.model ? JSON.stringify([initial.model.provider, initial.model.id]) : '');
 	const [thinking, setThinking] = useState<UiThinkingLevel | ''>(initial.thinkingLevel ?? '');
+	const [thinkingPreview, setThinkingPreview] = useState<string | null>(null);
 	const [enabled, setEnabled] = useState(initial.enabled);
 	const [frequency, setFrequency] = useState<Frequency>(() => initial.schedule.kind !== 'weekly' ? initial.schedule.kind : initial.schedule.days.length === 7 ? 'daily' : initial.schedule.days.length === 5 && WEEKDAYS.every((day) => initial.schedule.kind === 'weekly' && initial.schedule.days.includes(day)) ? 'weekdays' : 'weekly');
 	const [intervalValue, setIntervalValue] = useState(String(initialInterval.value));
@@ -129,6 +131,9 @@ function AutomationEditor({ initial, workspaces, models, busy, active, error, on
 	const selectedModel = models.find((model) => JSON.stringify([model.provider, model.id]) === modelKey);
 	const missingModel = modelKey && !selectedModel;
 	const availableLevels = selectedModel?.thinkingLevels?.length ? selectedModel.thinkingLevels : LEVELS;
+	const canCustomizeThinking = !selectedModel || selectedModel.reasoning;
+	const thinkingChoices = availableLevels.map((value) => ({ value, label: t(`composer.thinking.${value}`) }));
+	const shownThinking = canCustomizeThinking ? thinkingPreview ?? thinking : '';
 	const intervalMinutes = toIntervalMinutes(intervalValue, intervalUnit);
 	const unitBounds = UNIT_BOUNDS[intervalUnit];
 	const draftSchedule: UiAutomationSchedule | null = frequency === 'interval'
@@ -146,6 +151,7 @@ function AutomationEditor({ initial, workspaces, models, busy, active, error, on
 
 	function handleModelChange(nextKey: string) {
 		setModelKey(nextKey);
+		setThinkingPreview(null);
 		const nextModel = models.find((model) => JSON.stringify([model.provider, model.id]) === nextKey);
 		if (nextModel && (!nextModel.reasoning || (nextModel.thinkingLevels?.length && thinking && !nextModel.thinkingLevels.includes(thinking)))) {
 			setThinking('');
@@ -190,7 +196,11 @@ function AutomationEditor({ initial, workspaces, models, busy, active, error, on
 					<label className="pd-automation-field"><span>{t('automation.project')}</span><select required value={cwd} onChange={(event) => setCwd(event.target.value)} disabled={busy}><option value="">{t('automation.chooseProject')}</option>{[...new Set([...workspaces, ...(cwd ? [cwd] : [])])].map((path) => <option key={path} value={path}>{pathLeaf(path)} — {path}</option>)}</select>{!workspaces.length && <small>{t('automation.noProjects')}</small>}</label>
 					<details className="pd-automation-model-options" open={Boolean(initial.model || initial.thinkingLevel)}><summary>{copy.options}<span>{selectedModel?.name || (modelKey ? initial.model?.id : t('automation.defaultModel'))} · {thinking ? t(`composer.thinking.${thinking}`) : t('automation.defaultThinking')}</span></summary><div className="pd-automation-field-pair">
 						<label className="pd-automation-field"><span>{t('automation.model')}</span><select value={modelKey} onChange={(event) => handleModelChange(event.target.value)} disabled={busy}><option value="">{t('automation.defaultModel')}</option>{missingModel && <option value={modelKey}>{initial.model?.id} ({t('automation.unavailable')})</option>}{models.map((model) => <option key={JSON.stringify([model.provider, model.id])} value={JSON.stringify([model.provider, model.id])}>{model.name} · {model.provider}</option>)}</select></label>
-						<label className="pd-automation-field"><span>{t('automation.thinking')}</span><select value={thinking} onChange={(event) => setThinking(event.target.value as UiThinkingLevel | '')} disabled={busy || Boolean(selectedModel && !selectedModel.reasoning)}><option value="">{t('automation.defaultThinking')}</option>{availableLevels.map((level) => <option key={level} value={level}>{t(`composer.thinking.${level}`)}</option>)}</select></label>
+						<div className="pd-automation-field pd-automation-thinking">
+							<div className="pd-automation-thinking-heading"><span>{t('automation.thinking')}</span>{shownThinking && <strong>{t(`composer.thinking.${shownThinking}`)}</strong>}</div>
+							<label className="pd-automation-thinking-default"><input type="checkbox" checked={!thinking || !canCustomizeThinking} disabled={busy || !canCustomizeThinking} onChange={(event) => { setThinkingPreview(null); setThinking(event.target.checked ? '' : availableLevels.includes('medium') ? 'medium' : availableLevels[0] ?? ''); }} /><span>{t('automation.defaultThinking')}</span></label>
+							{thinking && canCustomizeThinking && <ReasoningSlider key={`${modelKey}:${availableLevels.join(',')}`} choices={thinkingChoices} value={thinking} label={t('automation.thinking')} disabled={busy} onChange={(value) => { setThinkingPreview(null); setThinking(value as UiThinkingLevel); }} onPreview={setThinkingPreview} />}
+						</div>
 					</div></details>
 				</section>
 				<section className="pd-automation-editor-section pd-automation-schedule-fields" aria-label={copy.timeSection}><h3>{copy.timeSection}</h3>

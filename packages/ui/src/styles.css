@@ -1139,26 +1139,11 @@ html:has(dialog[open]) .pd-app-shell.is-frameless .pd-settings-overlay::before {
 .pd-composer-agent-setting { display: flex; flex-direction: column; gap: 2px; }
 .pd-composer-agent-setting + .pd-composer-agent-setting { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--pd-border); }
 .pd-composer-agent-setting > .pd-composer-provider-heading { flex: 0 0 auto; min-height: 24px; padding: 2px 9px 4px; }
-/* External agents: the model trigger also shows the reasoning effort, and one panel
-   holds both — models on the left, effort on the right. */
+/* Model triggers show their current reasoning setting beside the model name. */
 .pd-composer-model-effort { flex: 0 0 auto; max-width: 96px; overflow: hidden; color: var(--pd-text-weak); font-size: inherit; text-overflow: ellipsis; white-space: nowrap; }
 .pd-composer-model-effort::before { margin-right: 4px; content: '·'; }
-.pd-composer-config-popover.is-agentModel.has-effort { width: min(520px, calc(100vw - 16px)); }
-.pd-composer-agent-model-browser { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); flex: 1 1 auto; min-height: 0; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-md); overflow: hidden; }
-.pd-composer-agent-model-column { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.pd-composer-agent-model-column.is-effort { border-left: 1px solid var(--pd-border-soft); }
-.pd-composer-agent-model-column > .pd-composer-thinking-options { flex: 1 1 auto; min-height: 0; padding: 4px; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: thin; }
-@media (max-width: 480px) {
-  .pd-composer-agent-model-browser { grid-template-columns: minmax(0, 1fr); overflow: hidden auto; }
-  .pd-composer-agent-model-column.is-effort { border-top: 1px solid var(--pd-border-soft); border-left: 0; }
-}
 .pd-orchestrator-role-desc { margin: 2px 9px 4px; color: var(--pd-text-weak); font-size: var(--pd-font-xs); line-height: 1.35; }
 .pd-orchestrator-models { display: flex; flex-direction: column; gap: 2px; }
-.pd-orchestrator-efforts { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; padding: 4px 9px 2px; }
-.pd-orchestrator-efforts > span { flex: 0 0 auto; color: var(--pd-text-subtle); font-size: var(--pd-font-xs); }
-.pd-orchestrator-efforts > div { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
-.pd-orchestrator-efforts button { min-height: 24px; padding: 0 8px; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-sm); background: transparent; color: var(--pd-text-subtle); font-size: var(--pd-font-xs); }
-.pd-orchestrator-efforts button[aria-checked='true'] { border-color: color-mix(in srgb, var(--pd-brand) 45%, transparent); background: color-mix(in srgb, var(--pd-brand) 14%, transparent); color: var(--pd-text); font-weight: var(--pd-weight-medium); }
 .pd-composer-agent-orchestrator-trigger { flex: 0 1 auto; min-width: 42px; max-width: 210px; }
 .pd-composer-agent-orchestrator-trigger > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .pd-composer-agent-options-trigger { padding-inline: 7px; }
