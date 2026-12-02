@@ -13,7 +13,7 @@ import { ConversationRail } from './ConversationRail';
 import { useExtensionRequestPending } from './ExtensionDialogHost';
 import { Composer } from './Composer';
 import { GoalBeacon } from './GoalBeacon';
-import { FleetCard, SubagentWorkspace } from './FleetCard';
+import { SubagentWorkspace } from './FleetCard';
 import { ConversationSummaryDock } from './ConversationSummaryLayout';
 import { BackgroundTasksBar } from './BackgroundTasksBar';
 import { ChangesCard } from './ComposerChanges';
@@ -858,7 +858,6 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 				</div>
 				{!isEmpty && !sessionLoading && <ConversationRail messages={messages} getScrollElement={getScrollElement} markedIds={railMarkedIds ?? undefined} onJumpToMessage={jumpToMessage} />}
 				<GoalBeacon />
-				<FleetCard />
 				<BackgroundTasksBar />
 				<ProjectOfferBar />
 				<Composer header={showProjectBar ? <ComposerContextBar /> : undefined} onOpenModelManagement={onOpenModelManagement} />

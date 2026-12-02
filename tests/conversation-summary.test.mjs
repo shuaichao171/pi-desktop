@@ -192,3 +192,27 @@ test('source reads from a previous conversation cannot replace the new summary',
   assert.ok(app.render().some(node => textOf(node) === 'Current source'));
   assert.ok(!app.render().some(node => textOf(node).includes('Obsolete source')));
 });
+
+for (const kind of ['subagent', 'workflow']) {
+  for (const state of ['complete', 'running']) {
+    test(`${kind} dispatch activities do not inflate ${state} fleet counts`, t => {
+      const fleet = { runs: [{ id: 'batch', kind, label: 'analyst, reviewer', state, children: [
+        { id: 'analyst', kind: 'step', label: 'Analyst', state },
+        { id: 'reviewer', kind: 'step', label: 'Reviewer', state },
+      ] }] };
+      const app = mount({ width: 1400, fleet }); t.after(() => app.dispose());
+      // The dispatch tool has returned even while its delegated agents run.
+      app.state.activities = [{ id: 'dispatch', status: 'done', title: 'Dispatch', subagent: { runId: 'batch', agent: 'analyst, reviewer', async: true } }];
+      app.render();
+      const counts = textOf(app.find('pd-summary-agent-counts'));
+      assert.ok(counts.includes(`chat.summary.${state === 'complete' ? 'subagentsComplete' : 'subagentsRunning'}:2`), counts);
+      assert.ok(!counts.includes('subagentsComplete:3'), counts);
+      if (state === 'running') assert.ok(!counts.includes('subagentsComplete:'), counts);
+      assert.equal(app.render().filter(node => node.type === 'SubagentAvatar').length, 2, 'dispatch roots are not extra agent avatars');
+
+      app.state.activities = [...app.state.activities, { id: 'legacy', status: 'done', title: 'Older agent', subagent: { runId: 'legacy', agent: 'Older agent' } }];
+      app.render();
+      assert.ok(textOf(app.find('pd-summary-agent-counts')).includes(`chat.summary.subagentsComplete:${state === 'complete' ? 3 : 1}`), 'activities outside the fleet remain represented');
+    });
+  }
+}

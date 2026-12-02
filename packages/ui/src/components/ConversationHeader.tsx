@@ -2,6 +2,7 @@ import { useRef, type RefObject } from 'react';
 import { ChatHeaderMenu } from './ChatHeaderMenu';
 import { ChatTitle, type ChatTitleHandle } from './ChatTitle';
 import { ConversationSummary } from './ConversationSummary';
+import { SubagentPanelButton } from './FleetCard';
 import { HoverTooltip } from './HoverTooltip';
 import { Icon } from './Icons';
 import { WorkspaceOpenButton } from './WorkspaceOpenButton';
@@ -61,6 +62,7 @@ export function ConversationHeader({
 			</div>
 			{branches !== undefined && branches >= 2 && <span className="pd-conversation-header-branches" title={branchTitle ?? t('chat.branch.headerCount', { count: String(branches) })}><Icon name="gitBranch" width="12" height="12" />{branches}</span>}
 			<div className="pd-conversation-header-actions">
+				{paneMode && <SubagentPanelButton />}
 				<ChatHeaderMenu title={title} sessionPath={sessionPath} cwd={cwd ?? ''} paneMode={paneMode} onRename={() => titleRef.current?.beginRename()} onOpenCommit={onOpenCommit} />
 				{showRightActions && <>
 					<ConversationSummary cwd={cwd} onOpenCommit={onOpenCommit} onOpenTerminal={onOpenTerminal} onOpenChanges={onOpenChanges} onOpenMcpSettings={onOpenMcpSettings} onOpenPlugins={onOpenPlugins} />

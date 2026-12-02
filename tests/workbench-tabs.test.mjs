@@ -82,6 +82,26 @@ test('opening tools, files, URLs and pages replaces an active launcher tab and d
 	assert.equal(state.tabs.length, countWithLauncher);
 });
 
+test('subagents share the workbench with page drafts and restore as a singleton tab', () => {
+	let state = openPageWorkbenchTab(createInitialWorkbenchTabs('新标签页'), 'notes.md');
+	const page = getActiveWorkbenchTab(state);
+	state = updateWorkbenchTab(state, page.id, { content: 'Keep this draft', dirty: true });
+	state = openSingletonWorkbenchTab(state, 'subagents', '子代理');
+	const agents = getActiveWorkbenchTab(state);
+	state = openSingletonWorkbenchTab(state, 'files', '文件');
+	state = openSingletonWorkbenchTab(state, 'subagents', '子代理');
+	assert.equal(state.tabs.length, 3);
+	assert.equal(state.activeId, agents.id);
+	const store = new WorkbenchTabsStore();
+	store.write('/work/shared-tabs', state);
+	state = new WorkbenchTabsStore(store.serialize()).read('/work/shared-tabs', '新标签页');
+	assert.equal(getActiveWorkbenchTab(state).kind, 'subagents');
+	const closed = closeWorkbenchTab(state, agents.id, '新标签页');
+	assert.equal(closed.shouldClosePane, false);
+	assert.equal(getActiveWorkbenchTab(closed.state).kind, 'files');
+	assert.equal(closed.state.tabs.find(item => item.id === page.id).content, 'Keep this draft');
+});
+
 test('closing the last non-launcher tab resets to launcher, and closing the sole launcher tab closes the pane', () => {
 	let state = createInitialWorkbenchTabs('新标签页');
 	const soleLauncherClose = closeWorkbenchTab(state, state.activeId, '新标签页');

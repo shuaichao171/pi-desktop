@@ -77,6 +77,11 @@ test('Activity bar 手机远控 entry and the remote-control page layout (SSR)',
     assert.equal(bar({}).includes('pd-activity-remote'), false, 'pai windows and split panes (showRemote off) get no phone button');
     const active = bar({ showRemote: true, mainView: 'remote', sidebarAvailable: false, sidebarOpen: false });
     assert.match(active, /pd-activity-remote is-active" aria-label="手机远控" aria-current="page"/);
+    assert.deepEqual(railOrder(active), railOrder(bar({ showRemote: true })), 'Entering remote control preserves every rail button and its order');
+    const remoteSidebarToggle = active.match(/<button\b[^>]*class="[^"]*pd-activity-sessions[^"]*"[^>]*>/)?.[0] ?? '';
+    assert.match(remoteSidebarToggle, /\sdisabled(?:=""|(?=[\s>]))/, 'The sidebar toggle remains in place but is disabled on a page without a sidebar');
+    assert.ok(remoteSidebarToggle.includes(`aria-label="${translate('activity.navigationUnavailable')}"`));
+    assert.doesNotMatch(remoteSidebarToggle, /\saria-(?:controls|expanded)=/, 'The disabled toggle does not announce an unrelated navigation pane');
 
     const page = renderToStaticMarkup(createElement(RemoteControlPage));
     assert.ok(page.includes('data-view="remote"'));

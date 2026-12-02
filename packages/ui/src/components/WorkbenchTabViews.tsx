@@ -10,7 +10,7 @@ import { HoverTooltip } from './HoverTooltip';
 import { Icon } from './Icons';
 import { SidebarPopover } from './SidebarPopover';
 
-/** Codex-style "新标签页" launcher: file/URL omnibox + 2×2 quick-open cards + overflow menu. */
+/** Codex-style "新标签页" launcher: file/URL omnibox and quick-open pages. */
 export function WorkbenchLauncherView({
 	cwd,
 	gitChangeCount,
@@ -22,6 +22,7 @@ export function WorkbenchLauncherView({
 	onOpenNewPage,
 	onOpenFilesBrowser,
 	onOpenCommand,
+	onOpenSubagents,
 }: {
 	cwd: string;
 	gitChangeCount: number;
@@ -33,6 +34,7 @@ export function WorkbenchLauncherView({
 	onOpenNewPage(): void;
 	onOpenFilesBrowser(): void;
 	onOpenCommand(): void;
+	onOpenSubagents(): void;
 }) {
 	const { t } = useT();
 	const bridge = useChatStore((s) => s.bridge);
@@ -190,6 +192,14 @@ export function WorkbenchLauncherView({
 				</div>
 
 				<div className="pd-workbench-launcher-grid">
+					<button type="button" className="pd-workbench-launcher-card" onClick={onOpenSubagents}>
+						<span className="pd-workbench-launcher-card-top"><Icon name="subagents" width="18" height="18" /></span>
+						<span className="pd-workbench-launcher-card-title">{t('fleet.title')}</span>
+					</button>
+					<button type="button" className="pd-workbench-launcher-card" disabled={!cwd} onClick={onOpenFilesBrowser}>
+						<span className="pd-workbench-launcher-card-top"><Icon name="folder" width="18" height="18" /></span>
+						<span className="pd-workbench-launcher-card-title">{t('workbenchTabs.fileBrowser')}</span>
+					</button>
 					<button type="button" className="pd-workbench-launcher-card" disabled={!cwd} onClick={onOpenSideChat}>
 						<span className="pd-workbench-launcher-card-top">
 							<Icon name="messagePlus" width="18" height="18" />

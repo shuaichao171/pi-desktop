@@ -3,7 +3,8 @@
 // Verifies: rail renders leftmost with expected width; new-session opens a
 // conversation; Home returns to the preserved conversation; view icons select
 // pages idempotently; each page owns its sidebar state; rail and Ctrl+B only
-// toggle the current pane; narrow plugin/automation panes behave as drawers.
+// toggle the current pane; buttons keep their positions across pages, including
+// Remote; narrow plugin/automation panes behave as drawers.
 export default async function activityBarScenarios(review) {
   const check = async (value, message) => { if (value !== true) throw new Error(`Scenario check failed: ${message} (got ${JSON.stringify(value)})`); };
 
@@ -19,6 +20,9 @@ export default async function activityBarScenarios(review) {
   const rail = 'document.querySelector(".pd-activity-bar")';
   const sidebar = 'document.querySelector(".pd-sidebar")';
   const topBar = 'document.querySelector(".pd-top-bar")';
+  const railLayout = `JSON.stringify([...document.querySelectorAll('.pd-activity-bar-top .pd-activity-item, .pd-settings-entry')].map(button => { const { x, y, width, height } = button.getBoundingClientRect(); return { id: [...button.classList].filter(name => name !== 'is-active').join(' '), x, y, width, height }; }))`;
+  let expectedRailLayout = await review.evaluate(railLayout);
+  const assertStableRail = label => review.assert(`${railLayout} === ${JSON.stringify(expectedRailLayout)}`, `Rail buttons retain their order and positions ${label}`);
 
   // The window-wide top bar spans everything, including the rail.
   await review.waitFor(`Boolean(${topBar})`);
@@ -72,6 +76,7 @@ export default async function activityBarScenarios(review) {
   await review.click('.pd-activity-plugins');
   await review.waitFor(`Boolean(${plugins}) && !${plugins}.hidden`);
   await review.assert(activeView('plugins'), 'Only Plugins is active while its navigation is open');
+  await assertStableRail('on Plugins');
   await review.assert(`${toggle}.getAttribute('aria-expanded') === 'true'`, 'Plugins starts with its own open sidebar despite a collapsed conversation sidebar');
   await review.assert(`Boolean(${rail}.querySelector('.pd-activity-new-session'))`, 'New conversation remains available while plugin navigation replaces the conversation list');
   await review.click('.pd-activity-plugins');
@@ -84,6 +89,7 @@ export default async function activityBarScenarios(review) {
   await review.click('.pd-activity-automations');
   await review.waitFor(`Boolean(${automations}) && !${automations}.hidden && Boolean(document.querySelector('[data-automation-id="daily-review"]'))`);
   await review.assert(`${activeView('automations')} && ${toggle}.getAttribute('aria-expanded') === 'true'`, 'Automations starts with its own open task list despite the other collapsed panes');
+  await assertStableRail('on Automations');
   await review.click('.pd-activity-automations');
   await review.assert(activeView('automations'), 'Clicking Automations again keeps its page selected');
   await review.click('[data-automation-id="daily-review"]');
@@ -120,13 +126,18 @@ export default async function activityBarScenarios(review) {
   await review.assert(`${sidebar}.classList.contains('is-open') && window.__activityComposer.value === ${JSON.stringify(draft)}`, 'Home keeps the explicitly reopened conversation sidebar and its draft');
 
   await review.click('.pd-activity-remote');
-  await review.assert(`${activeView('remote')} && !${toggle}`, 'Remote has no sidebar and does not offer a misleading panel toggle');
+  await review.waitFor("Boolean(document.querySelector('.pd-remote-page .pd-remote-status-card'))");
+  await review.assert(`${activeView('remote')} && ${toggle}.disabled && !${toggle}.hasAttribute('aria-controls') && !${toggle}.hasAttribute('aria-expanded')`, 'Remote retains a disabled sidebar toggle without claiming to control another page');
+  await assertStableRail('on Remote');
+  await review.screenshot('activity-bar-remote-stable');
   await review.key('b', { ctrl: true });
   await review.assert(activeView('remote'), 'Ctrl+B on Remote does not navigate to another page');
   await review.click('.pd-activity-remote');
   await review.assert(activeView('remote'), 'Clicking Remote again keeps its page selected');
   await review.click('.pd-activity-home');
   await review.assert(`${sidebar}.classList.contains('is-open')`, 'Visiting Remote leaves the conversation sidebar preference unchanged');
+  await review.assert(`!${toggle}.disabled`, 'Returning Home restores the sidebar toggle');
+  await assertStableRail('after returning Home');
 
   // Settings entry opens the settings dialog.
   await review.click('.pd-settings-entry');
@@ -161,6 +172,14 @@ export default async function activityBarScenarios(review) {
   await review.screenshot('activity-bar-compact-narrow');
   await review.key('Escape');
   await review.waitFor(`!${sidebar}.classList.contains("is-open")`);
+  expectedRailLayout = await review.evaluate(railLayout);
+  await review.click('.pd-activity-remote');
+  await review.assert(`${activeView('remote')} && ${toggle}.disabled`, 'Narrow Remote keeps its unavailable sidebar button');
+  await assertStableRail('on narrow Remote');
+  await review.screenshot('activity-bar-remote-stable-narrow');
+  await review.click('.pd-activity-home');
+  await review.assert(`!${toggle}.disabled`, 'Returning Home on narrow windows restores the sidebar toggle');
+  await assertStableRail('on narrow Home');
   const scrim = 'document.querySelector(".pd-sidebar-scrim")';
   for (const [view, pane, selection] of [
     ['plugins', plugins, '.pd-plugins-nav-skills'],
@@ -169,6 +188,7 @@ export default async function activityBarScenarios(review) {
     await review.click(`.pd-activity-${view}`);
     await review.waitFor(`${pane}.hidden`);
     await review.assert(`${activeView(view)} && !${scrim}.classList.contains('is-open')`, `The narrow ${view} page starts without a drawer covering its content`);
+    await assertStableRail(`on narrow ${view}`);
     await review.click('.pd-activity-sessions');
     await review.waitFor(`!${pane}.hidden && ${scrim}.classList.contains('is-open')`);
     await review.assert(`(() => { const panel=${pane}.getBoundingClientRect(), bar=${topBar}.getBoundingClientRect(); return Math.abs(panel.top-bar.bottom)<2 && panel.bottom<=innerHeight+1 && panel.height>600 && panel.right<innerWidth && document.documentElement.scrollWidth<=innerWidth; })()`, `The ${view} drawer fills the body height instead of becoming a stacked page section`);

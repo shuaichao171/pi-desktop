@@ -17,7 +17,7 @@ function installNativeSubagents() {
       { id: 'native-reply', order: 1, role: 'assistant', text: '子代理正在分别检查数据接入与界面交互。', status: 'done' },
     ],
     activities: [
-      { id: 'native-delegate', order: 2, tool: 'subagent', title: 'capture', status: 'running', startedAt: now - 40000, subagent: { agent: 'capture', task: '记录子代理事件', runId: 'native-a', async: true } },
+      { id: 'native-delegate', order: 2, tool: 'subagent', title: 'capture', status: 'done', startedAt: now - 40000, endedAt: now - 39000, subagent: { agent: 'capture', task: '记录子代理事件', runId: 'native-a', async: true } },
       { id: 'native-unmatched', order: 3, tool: 'subagent', title: 'untracked', status: 'running', startedAt: now - 30000, subagent: { agent: 'untracked', task: '未匹配的历史任务', runId: 'missing-id', async: true } },
     ],
     historyTotal: 2, status: 'busy',
@@ -63,23 +63,26 @@ export default async function nativeSubagentScenarios(review) {
   await review.reloadWithFixture(`(${installNativeSubagents.toString()})()`);
   await review.reducedMotion(true);
   await review.viewport(1440, 1000);
-  await review.waitFor('Boolean(document.querySelector(".pd-fleet-strip"))');
-  await review.clickText('.pd-subagent-agent', 'untracked');
-  await review.assert('!document.querySelector(".pd-fleet-sidepanel") && [...document.querySelectorAll(".pd-subagent-head > .pd-activity-head")].find(x => x.textContent.includes("untracked"))?.getAttribute("aria-expanded") === "true"', 'An unknown run ID never opens a similarly named or unrelated agent');
-  await review.clickText('.pd-subagent-agent', 'capture');
+  await review.waitFor('Boolean(document.querySelector("[data-subagent-disclosure]"))');
+  await review.assert('!document.querySelector(".pd-fleet-card") && document.querySelector("[data-subagent-run=native-a]")?.dataset.subagentState === "running"', 'Native dispatch completion never creates a composer box or marks its live child complete');
+  await review.click('[data-subagent-run=missing-id] [data-subagent-disclosure]');
+  await review.assert('!document.querySelector(".pd-fleet-sidepanel[aria-hidden=false]") && document.querySelector("[data-subagent-run=missing-id] [data-subagent-disclosure]")?.getAttribute("aria-expanded") === "true" && !document.querySelector("[data-subagent-run=missing-id] .pd-subagent-agent-link")', 'An unknown run ID exposes its local details without linking to an unrelated agent');
+  await review.click('[data-subagent-run=native-a] [data-subagent-disclosure]');
+  await review.assert('!document.querySelector(".pd-fleet-sidepanel[aria-hidden=false]") && document.querySelector("[data-subagent-run=native-a] [data-subagent-disclosure]").getAttribute("aria-expanded") === "true"', 'The compact native line expands its activity before opening a side pane');
+  await review.click('[data-subagent-run=native-a] .pd-subagent-agent-link');
   await review.waitFor('document.querySelector(".pd-fleet-detail-heading h4")?.textContent === "capture"');
   await review.assert('window.__nativeFleet.calls.at(-1).args.includes(" native-a --lines 60") && document.querySelector(".pd-fleet-detail-meta").textContent.includes("review-model-a")', 'The native delegation row opens its exact child thread and uses model metadata from the fleet');
-  await review.assert('!document.querySelector(".pd-subagent-head button button") && [...document.querySelectorAll("[data-subagent-disclosure]")].some(x => x.getAttribute("aria-expanded") === "false")', 'The side-panel entry and inline disclosure are separate keyboard-accessible buttons');
+  await review.assert('!document.querySelector(".pd-subagent-item button button") && document.querySelector(".pd-subagent-agent-link")?.tagName === "BUTTON"', 'The side-panel entry and inline disclosure are separate keyboard-accessible buttons');
   await review.assert('[...document.querySelectorAll(".pd-fleet-detail-actions button")].map(x=>x.textContent.trim()).join("|") === "停止"', 'Native agents offer supported cancellation without inventing Pi steering commands');
   await review.screenshot('native-subagents-detail');
-  await review.click('.pd-fleet-panel-header button');
-  await review.assert('document.activeElement?.classList.contains("pd-activity-head")', 'Closing a native preview returns focus to its delegation row');
-  await review.click('[data-subagent-disclosure]');
-  await review.assert('!document.querySelector(".pd-fleet-sidepanel") && document.querySelector("[data-subagent-disclosure]").getAttribute("aria-expanded") === "true"', 'The independent disclosure shows the inline record without reopening the side panel');
+  await review.evaluate('document.querySelector(".pd-fleet-sidepanel").focus()');
+  await review.key('Escape');
+  await review.assert('document.activeElement?.classList.contains("pd-subagent-agent-link")', 'Closing a native preview returns focus to its inline agent entry');
+  await review.assert('!document.querySelector(".pd-fleet-sidepanel[aria-hidden=false]") && document.querySelector("[data-subagent-run=native-a] [data-subagent-disclosure]").getAttribute("aria-expanded") === "true"', 'Closing the side pane preserves expanded inline progress');
 
   // Keep A's transport promise pending, navigate to B, then deliver A's old result.
   await review.evaluate('window.__nativeFleet.delayed.add("native-a")');
-  await review.evaluate('document.querySelector("[data-subagent-run=native-a] .pd-activity-head").focus()');
+  await review.evaluate('document.querySelector("[data-subagent-run=native-a] .pd-subagent-agent-link").focus()');
   await review.key('Enter');
   await review.waitFor('document.querySelector(".pd-fleet-detail-scroll")?.getAttribute("aria-busy") === "true"');
   await review.clickText('.pd-fleet-detail-nav button', '返回子代理列表');
@@ -93,7 +96,7 @@ export default async function nativeSubagentScenarios(review) {
   await review.assert('document.querySelector(".pd-fleet-inspect-block ol > li")?.textContent.includes("记录 0") && document.querySelector("[data-message-role=thinking] > span").textContent !== "工具" && document.querySelector(".pd-fleet-detail-scroll").textContent.includes("截断")', 'All bounded server messages are shown, with a distinct thinking role and an explicit truncation notice');
 
   await review.clickText('.pd-fleet-detail-nav button', '返回子代理列表');
-  await review.assert('document.querySelector(".pd-fleet-node-preview")?.textContent === "记录子代理事件并核对父子关系"', 'Native task metadata is available even without a matching Pi tool payload');
+  await review.assert('document.querySelector(".pd-fleet-node-row[data-subagent-id=native-a]")?.title.includes("记录子代理事件并核对父子关系")', 'Native task metadata remains available in the agent row tooltip');
   await review.clickText('.pd-fleet-node-label', 'observer');
   await review.assert('!document.querySelector(".pd-fleet-detail-actions")', 'An observed native agent without cancellation capability has no stop action');
   await review.clickText('.pd-fleet-detail-nav button', '返回子代理列表');
@@ -107,9 +110,9 @@ export default async function nativeSubagentScenarios(review) {
   await review.assert('document.querySelector(".pd-fleet-detail-heading h4").textContent === "reviewer" && Boolean(document.querySelector(".pd-fleet-final-output"))', 'Finishing an earlier cancellation leaves the newly selected preview intact');
 
   await review.evaluate(`(() => { const f=window.__modelReview; const finish=nodes=>nodes.forEach(n=>{n.state='complete';n.canCancel=false;n.endedAt=Date.now();if(n.activity)delete n.activity.currentTool;if(n.children)finish(n.children)}); finish(f.snapshot.subagentFleet.runs); window.__nativeFleet.publishFleet(); for(const activity of f.snapshot.activities){activity.status=activity.id==='native-delegate'?'done':'interrupted';activity.endedAt=Date.now();f.emitAgent({type:'tool',activity:structuredClone(activity)})} f.snapshot.status='idle';f.emitAgent({type:'status',status:'idle'}); })()`);
-  await review.assert('Boolean(document.querySelector(".pd-fleet-strip")) && document.querySelector(".pd-fleet-detail-heading h4").textContent === "reviewer"', 'The current preview and history entry remain when all native agents finish');
+  await review.assert('document.querySelector("[data-subagent-run=native-a]")?.dataset.subagentState === "complete" && document.querySelector(".pd-fleet-detail-heading h4").textContent === "reviewer" && !document.querySelector(".pd-fleet-card")', 'Native completion updates the inline row and preserves the current preview without a composer box');
   await review.clickText('.pd-fleet-detail-nav button', '返回子代理列表');
-  await review.waitFor('document.querySelector(".pd-fleet-group > h4")?.textContent === "已结束4"');
+  await review.waitFor('document.querySelector("[data-fleet-group=finished] > h4")?.textContent === "已结束· 4"');
   await review.screenshot('native-subagents-completed-list');
   await review.clickText('.pd-fleet-node-label', 'capture');
   await review.waitFor('Boolean(document.querySelector(".pd-fleet-inspect-task"))');
@@ -123,9 +126,9 @@ export default async function nativeSubagentScenarios(review) {
   await review.click('.pd-fleet-detail-nav button[aria-label="刷新对话"]');
   await review.waitFor('window.__nativeFleet.pending.length === 1');
   await review.evaluate(`(() => { const f=window.__modelReview; f.snapshot.sessionId='native-next-session'; f.snapshot.sessionPath+='-next'; f.snapshot.subagentFleet=null; f.snapshot.activities=[]; f.emitAgent({...structuredClone(f.snapshot),type:'ready'}); })()`);
-  await review.waitFor('!document.querySelector(".pd-fleet-sidepanel") && !document.querySelector(".pd-fleet-strip")');
+  await review.waitFor('!document.querySelector(".pd-fleet-detail-heading") && !document.querySelector(".pd-subagent-item")');
   await review.evaluate('window.__nativeFleet.flush("native-a")');
-  await review.assert('!document.querySelector(".pd-fleet-sidepanel") && !document.querySelector(".pd-fleet-strip")', 'A late native reply cannot reopen another conversation’s preview');
+  await review.assert('!document.querySelector(".pd-fleet-detail-heading") && !document.querySelector(".pd-subagent-item")', 'A late native reply cannot restore another conversation’s preview');
 }
 
 if (process.argv.includes('--check')) {

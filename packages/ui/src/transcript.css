@@ -217,39 +217,27 @@
 .pd-transcript-find-scopes button.is-active { background: var(--pd-selected); color: var(--pd-text); }
 .pd-transcript-find-step:disabled { opacity: .35; cursor: default; }
 
-/* Compact child-agent records with an optional side-panel shortcut. */
-.pd-subagent-head { display: flex; align-items: center; min-width: 0; }
-.pd-subagent-head > .pd-activity-head { flex: 1; min-width: 0; }
-.pd-subagent-open { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 28px; height: 28px; border: 0; border-radius: var(--pd-radius-sm); background: transparent; color: var(--pd-text-weak); cursor: pointer; }
-.pd-subagent-open:hover { color: var(--pd-text); background: var(--pd-surface-hover); }
-.pd-subagent-open:focus-visible { outline: 2px solid var(--pd-focus-border); outline-offset: -2px; }
-.pd-subagent-task-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
-.pd-subagent-item .pd-activity-icon.is-running { color: var(--pd-brand); }
-.pd-subagent-item .pd-subagent-agent { flex: 0 1 auto; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--pd-text); font-weight: var(--pd-weight-semibold); font-size: var(--pd-font-sm); }
-.pd-subagent-item .pd-subagent-model { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border-radius: var(--pd-radius-xs); background: color-mix(in srgb, var(--pd-text) 7%, transparent); color: var(--pd-text-subtle); font: var(--pd-font-xs)/18px var(--pd-font-mono); }
-.pd-subagent-async-tag { flex: 0 0 auto; padding: 0 7px; border-radius: var(--pd-radius-pill); background: color-mix(in srgb, var(--pd-brand) 14%, transparent); color: var(--pd-brand); font-size: var(--pd-font-xs); line-height: 18px; }
-.pd-subagent-meta { flex: 0 0 auto; color: var(--pd-text-weak); font-size: var(--pd-font-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.pd-subagent-item.is-running .pd-activity-status { color: var(--pd-brand); }
-.pd-subagent-detail { display: flex; flex-direction: column; gap: 8px; }
-.pd-subagent-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--pd-border-soft); border-inline-start: 2px solid var(--pd-border-strong); border-radius: var(--pd-radius-md); background: var(--pd-surface); }
-.pd-subagent-item.is-running .pd-subagent-card { border-inline-start-color: var(--pd-brand); }
-.pd-subagent-item.is-done .pd-subagent-card { border-inline-start-color: var(--pd-success); }
-.pd-subagent-item.is-error .pd-subagent-card { border-inline-start-color: var(--pd-danger); }
-.pd-subagent-item.is-interrupted .pd-subagent-card { border-inline-start-color: var(--pd-warning); }
-.pd-subagent-task { margin: 0; color: var(--pd-text); font-size: var(--pd-font-sm); line-height: 1.6; overflow-wrap: anywhere; }
-.pd-subagent-current { display: flex; align-items: center; gap: 7px; min-width: 0; margin: 0; color: var(--pd-text-subtle); font-size: var(--pd-font-xs); }
-.pd-subagent-current code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border-radius: var(--pd-radius-xs); background: color-mix(in srgb, var(--pd-brand) 10%, transparent); color: var(--pd-text); font: var(--pd-font-xs)/18px var(--pd-font-mono); }
-.pd-subagent-live { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: var(--pd-brand); animation: pd-pulse 1.6s ease-in-out infinite; }
-@media (prefers-reduced-motion: reduce) { .pd-subagent-live { animation: none; } }
-.pd-subagent-async-hint { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--pd-text-subtle); font-size: var(--pd-font-xs); }
-.pd-subagent-async-hint > svg { flex: 0 0 auto; color: var(--pd-brand); }
-.pd-subagent-recent { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 0; padding: 0; list-style: none; }
-.pd-subagent-recent-chip { display: inline-flex; align-items: baseline; gap: 5px; max-width: 240px; min-width: 0; padding: 1px 8px; border-radius: var(--pd-radius-xs); background: color-mix(in srgb, var(--pd-text) 5%, transparent); color: var(--pd-text-weak); font-size: var(--pd-font-xs); line-height: 18px; }
-.pd-subagent-recent-chip + .pd-subagent-recent-chip::before { content: '›'; margin: 0 4px 0 -8px; color: var(--pd-text-weak); }
-.pd-subagent-recent-chip code { flex: 0 0 auto; color: var(--pd-text); font-family: var(--pd-font-mono); }
-.pd-subagent-recent-chip span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pd-subagent-foot { display: flex; align-items: center; gap: 12px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--pd-border-soft); }
-.pd-subagent-output { display: flex; flex: 1 1 auto; align-items: center; gap: 6px; min-width: 0; color: var(--pd-text-subtle); font-size: var(--pd-font-xs); }
+/* Delegations belong to the conversation: one quiet row and an indented activity rail. */
+.pd-subagent-head, .pd-subagent-agent-link { display: flex; align-items: center; gap: 7px; width: fit-content; max-width: 100%; min-width: 0; min-height: 32px; padding: 4px 2px; border: 0; border-radius: var(--pd-radius-sm); background: transparent; color: var(--pd-text-subtle); font: inherit; font-size: var(--pd-font-caption); text-align: start; cursor: pointer; }
+.pd-subagent-head:hover, .pd-subagent-agent-link:hover { color: var(--pd-text); }
+.pd-subagent-head:focus-visible, .pd-subagent-agent-link:focus-visible { outline: 2px solid var(--pd-focus-border); outline-offset: 2px; }
+.pd-subagent-item .pd-subagent-agent { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pd-subagent-state { flex: 0 0 auto; white-space: nowrap; }
+.pd-subagent-item.is-error .pd-subagent-state { color: var(--pd-danger); }
+.pd-subagent-item.is-interrupted .pd-subagent-state { color: var(--pd-text-weak); }
+.pd-subagent-head > .pd-chevron, .pd-subagent-agent-link > svg { flex: 0 0 auto; }
+.pd-subagent-agent-link > svg:last-child { color: var(--pd-text-weak); opacity: 0; transition: opacity 120ms ease; }
+.pd-subagent-agent-link:hover > svg:last-child, .pd-subagent-agent-link:focus-visible > svg:last-child { opacity: 1; }
+.pd-subagent-detail { display: flex; flex-direction: column; align-items: stretch; gap: 6px; min-width: 0; margin: 5px 0 9px 10px; padding: 0 0 2px 17px; border-inline-start: 1px solid var(--pd-border); }
+.pd-subagent-task { margin: 0; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); line-height: 1.6; overflow-wrap: anywhere; }
+.pd-subagent-meta { margin: 0; color: var(--pd-text-weak); font-size: var(--pd-font-xs); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.pd-subagent-current, .pd-subagent-recent-item { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 26px; margin: 0; padding: 2px; color: var(--pd-text-weak); font-size: var(--pd-font-sm); }
+.pd-subagent-current > svg, .pd-subagent-recent-item > svg { flex: 0 0 auto; }
+.pd-subagent-current code, .pd-subagent-recent-item code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--pd-text-subtle); font: inherit; }
+.pd-subagent-current > span { flex: 0 0 auto; }
+.pd-subagent-recent { display: flex; flex-direction: column; gap: 2px; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.pd-subagent-recent-item > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pd-subagent-output { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--pd-text-subtle); font-size: var(--pd-font-xs); }
 .pd-subagent-output > svg { flex: 0 0 auto; }
 .pd-subagent-output code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--pd-text); font-family: var(--pd-font-mono); }
-.pd-subagent-runid { flex: 0 0 auto; margin-inline-start: auto; color: var(--pd-text-weak); font-size: var(--pd-font-xs); font-family: var(--pd-font-mono); }
+@media (prefers-reduced-motion: reduce) { .pd-subagent-agent-link > svg:last-child { transition: none; } }

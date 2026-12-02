@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from 'react';
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import type { ResultFilePreview, WorkspaceCommandEvent, WorkspaceEntry, WorkspaceGitGraphCommit, WorkspaceGitStatus, WorkspaceGitSyncAction } from '@pidesktop/shared';
 import { useChatStore } from '../store';
@@ -21,6 +21,7 @@ import { contextMenuPosition, type ContextMenuPoint } from '../contextMenuPositi
 import { WorkbenchGitFeatures } from './WorkbenchGitFeatures';
 import { WorkspaceTerminalPane } from './WorkspaceTerminalPane';
 import { WorkbenchLauncherView, WorkbenchPageView, WorkbenchWebView } from './WorkbenchTabViews';
+import { useWorkbenchSubagents } from './WorkbenchSubagentsContext';
 import { useWorkbenchMemory } from '../useWorkbenchMemory';
 import {
 	closeWorkbenchTab,
@@ -46,7 +47,7 @@ const OfficeFilePreview = lazy(() => import('./OfficeFilePreview'));
 export type WorkbenchTab = WorkbenchTabKind;
 type CommandRun = { id: string; command: string; cwd: string };
 export interface WorkbenchOpenRequest { cwd: string; path: string; requestId: number }
-export interface WorkbenchTabRequest { kind: 'git' | 'launcher' | 'files' | 'terminal' | 'command' | 'page'; requestId: number }
+export interface WorkbenchTabRequest { kind: 'git' | 'launcher' | 'files' | 'terminal' | 'command' | 'page' | 'subagents'; requestId: number }
 
 let sharedTabsStore: WorkbenchTabsStore | undefined;
 function getTabsStore(launcherTitle: string): WorkbenchTabsStore {
@@ -68,6 +69,7 @@ function tabIcon(item: WorkbenchTabItem) {
 		case 'command': return <Icon name="play" width="13" height="13" />;
 		case 'page': return <Icon name="fileText" width="14" height="14" />;
 		case 'web': return <Icon name="globe" width="14" height="14" />;
+		case 'subagents': return <Icon name="subagents" width="14" height="14" />;
 	}
 }
 
@@ -117,8 +119,11 @@ export function WorkbenchSidePane({
 	onResizing?(resizing: boolean): void;
 }) {
 	const { t } = useT();
+	const subagents = useWorkbenchSubagents();
 	const launcherTitle = t('workbenchTabs.newTab');
 	const pane = useRef<HTMLElement>(null);
+	const tabstrip = useRef<HTMLDivElement>(null);
+	const tabPanelId = useId();
 	const fileList = useRef<HTMLDivElement>(null);
 	const menu = useRef<HTMLDivElement>(null);
 	const widthDrag = useRef<{ x: number; width: number } | null>(null);
@@ -183,10 +188,19 @@ export function WorkbenchSidePane({
 	}
 	const activeTab = getActiveWorkbenchTab(tabsState);
 	const tab = activeTab.kind;
+	// Keep visited editors and web documents alive when another tab is selected.
+	// Restored background tabs stay lazy until the user visits them.
+	const [visitedTabs, setVisitedTabs] = useState<Set<string>>(() => new Set());
+	useLayoutEffect(() => {
+		setVisitedTabs(previous => new Set([...previous].filter(id => tabsState.tabs.some(item => item.id === id)).concat(activeTab.id)));
+	}, [activeTab.id, tabsState.tabs.length, cwd]);
+	useLayoutEffect(() => {
+		if (open) tabstrip.current?.querySelector<HTMLElement>('.pd-workbench-tab.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+	}, [activeTab.id, open, width, expanded]);
 	const previewFilePath = activeTab.kind === 'file' ? (activeTab.path ?? null) : activeTab.kind === 'files' ? selectedFile : null;
 	useEffect(() => { onTabChange?.(tab); }, [tab, onTabChange]);
-	const openSingletonTab = (kind: 'git' | 'terminal' | 'files' | 'command') => {
-		const label = kind === 'git' ? t('workbenchTabs.changes') : kind === 'terminal' ? t('workbenchTabs.terminal') : kind === 'files' ? t('workbench.files') : t('workbench.command');
+	const openSingletonTab = (kind: 'git' | 'terminal' | 'files' | 'command' | 'subagents') => {
+		const label = kind === 'git' ? t('workbenchTabs.changes') : kind === 'terminal' ? t('workbenchTabs.terminal') : kind === 'files' ? t('workbench.files') : kind === 'subagents' ? t('fleet.title') : t('workbench.command');
 		if (kind === 'terminal') setTerminalVisited(true);
 		mutateTabs((state) => openSingletonWorkbenchTab(state, kind, label));
 	};
@@ -331,7 +345,7 @@ export function WorkbenchSidePane({
 		if (event.defaultPrevented || event.nativeEvent.isComposing) return;
 		if (event.key === 'Escape') { event.preventDefault(); if (menuTarget) closeMenu(); else onClose(); return; }
 		if (modal && event.key === 'Tab') {
-			const elements = [...(pane.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), [tabindex="0"], summary') ?? [])].filter(element => element.getClientRects().length > 0);
+			const elements = [...(pane.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex="0"], summary') ?? [])].filter(element => element.tabIndex >= 0 && element.getClientRects().length > 0);
 			const first = elements[0], last = elements.at(-1);
 			if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
 			else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
@@ -532,10 +546,8 @@ export function WorkbenchSidePane({
 		if (change.git && current.tab === 'git') { quietGitRef.current = true; setGitRevision((value) => value + 1); }
 	});
 	useEffect(() => {
-		if (!bridge?.watchWorkspace || !cwd || !open) return;
-		void bridge.watchWorkspace(cwd).catch(() => { /* manual refresh still works */ });
-		const unsubscribe = bridge.onWorkspaceChanged((event) => { if (event.cwd === autoRefreshState.current.cwd) autoRefresh.current(event); });
-		return () => { unsubscribe(); void bridge.watchWorkspace(null).catch(() => {}); };
+		if (!cwd || !open) return;
+		return bridge?.onWorkspaceChanged?.((event) => { if (event.cwd === autoRefreshState.current.cwd) autoRefresh.current(event); });
 	}, [bridge, cwd, open]);
 	const previousAgentStatus = useRef(agentStatus);
 	useEffect(() => {
@@ -831,16 +843,25 @@ export function WorkbenchSidePane({
 	);
 
 	function handleCloseTab(id: string) {
-		let closePane = false;
-		mutateTabs((current) => {
-			const result = closeWorkbenchTab(current, id, launcherTitle);
-			closePane = result.shouldClosePane;
-			return result.state;
-		});
-		if (closePane) onClose();
+		const { shouldClosePane } = closeWorkbenchTab(tabsState, id, launcherTitle);
+		const restoreFocus = tabstrip.current?.contains(document.activeElement);
+		mutateTabs(current => closeWorkbenchTab(current, id, launcherTitle).state);
+		if (shouldClosePane) onClose();
+		else if (restoreFocus) requestAnimationFrame(() => tabstrip.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus());
 	}
 
-	const showAddTabButton = !(tabsState.tabs.length === 1 && tabsState.tabs[0]?.kind === 'launcher');
+	function tabKeyDown(event: KeyboardEvent<HTMLButtonElement>, id: string) {
+		if (event.nativeEvent.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+		const index = tabsState.tabs.findIndex(item => item.id === id);
+		const nextIndex = event.key === 'Home' ? 0 : event.key === 'End' ? tabsState.tabs.length - 1
+			: event.key === 'ArrowRight' ? (index + 1) % tabsState.tabs.length
+				: event.key === 'ArrowLeft' ? (index - 1 + tabsState.tabs.length) % tabsState.tabs.length : null;
+		if (nextIndex === null) return;
+		event.preventDefault();
+		const next = tabsState.tabs[nextIndex]!;
+		mutateTabs(state => ({ ...state, activeId: next.id }));
+		tabstrip.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[nextIndex]?.focus();
+	}
 
 	return (
 		<aside ref={pane} className={`pd-workbench${open ? ' is-open' : ''}${expanded ? ' is-expanded' : ''}`} role={modal && open ? 'dialog' : 'complementary'} aria-modal={modal && open || undefined} aria-label={t('workbench.panel')} aria-hidden={!open} inert={!open || suspended} onKeyDown={paneKeyDown} style={{ '--pd-preview-ratio': `${previewRatio}%` } as CSSProperties}>
@@ -851,21 +872,25 @@ export function WorkbenchSidePane({
 				onKeyDown={event => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) { event.preventDefault(); onWidthChange?.(event.key === 'Home' ? 320 : event.key === 'End' ? 800 : width + (event.key === 'ArrowLeft' ? 16 : -16)); } }} />
 			<div className="pd-workbench-content">
 			<header className="pd-workbench-tabbar" aria-label={t('workbench.tabs')}>
-				<div className="pd-workbench-tabstrip" role="tablist">
+				<div ref={tabstrip} className="pd-workbench-tabstrip" role="tablist" aria-label={t('workbench.tabs')}>
 					{tabsState.tabs.map((item) => {
 						const isActive = item.id === activeTab.id;
-						const label = item.kind === 'launcher' ? launcherTitle : item.title;
+						const label = item.kind === 'launcher' ? launcherTitle : item.kind === 'subagents' ? t('fleet.title') : item.title;
 						return (
 							<div key={item.id} className={`pd-workbench-tab${isActive ? ' is-active' : ''}`} data-tab-kind={item.kind}>
 								<button
 									type="button"
 									role="tab"
+									id={`${tabPanelId}-${item.id}`}
+									aria-controls={tabPanelId}
 									aria-selected={isActive}
 									aria-current={isActive ? 'page' : undefined}
+									tabIndex={isActive ? 0 : -1}
 									data-segment-key={item.kind}
 									className="pd-workbench-tab-main"
 									title={item.path ?? item.url ?? label}
 									onClick={() => mutateTabs((state) => ({ ...state, activeId: item.id }))}
+									onKeyDown={event => tabKeyDown(event, item.id)}
 								>
 									{tabIcon(item)}
 									<span className="pd-workbench-tab-label">{label}</span>
@@ -882,19 +907,17 @@ export function WorkbenchSidePane({
 							</div>
 						);
 					})}
-					{showAddTabButton && (
-						<HoverTooltip title={launcherTitle}>
-							<button
-								type="button"
-								className="pd-workbench-tab-add"
-								aria-label={launcherTitle}
-								onClick={() => mutateTabs((state) => openNewLauncherWorkbenchTab(state, launcherTitle))}
-							>
-								<Icon name="plus" width="14" height="14" />
-							</button>
-						</HoverTooltip>
-					)}
 				</div>
+				<HoverTooltip title={launcherTitle}>
+					<button
+						type="button"
+						className="pd-workbench-tab-add"
+						aria-label={launcherTitle}
+						onClick={() => mutateTabs((state) => openNewLauncherWorkbenchTab(state, launcherTitle))}
+					>
+						<Icon name="plus" width="14" height="14" />
+					</button>
+				</HoverTooltip>
 				<div className="pd-workbench-tabbar-actions">
 					{onToggleExpanded && !modal && (
 						<HoverTooltip title={t(expanded ? 'workbenchTabs.restorePane' : 'workbenchTabs.expandPane')}>
@@ -921,7 +944,7 @@ export function WorkbenchSidePane({
 					</HoverTooltip>
 				</div>
 			</header>
-			<div className={`pd-workbench-body${previewExpanded && (tab === 'files' && selectedFile || tab === 'git' && diffPath) ? ' is-preview-expanded' : ''}`}>
+			<div id={tabPanelId} role="tabpanel" aria-labelledby={`${tabPanelId}-${activeTab.id}`} className={`pd-workbench-body${previewExpanded && (tab === 'files' && selectedFile || tab === 'git' && diffPath) ? ' is-preview-expanded' : ''}`}>
 				{tab === 'launcher' && (
 					<WorkbenchLauncherView
 						cwd={cwd}
@@ -937,27 +960,31 @@ export function WorkbenchSidePane({
 						onOpenNewPage={() => mutateTabs((state) => openPageWorkbenchTab(state, t('workbenchTabs.untitledPage')))}
 						onOpenFilesBrowser={() => openSingletonTab('files')}
 						onOpenCommand={() => openSingletonTab('command')}
+						onOpenSubagents={() => openSingletonTab('subagents')}
 					/>
 				)}
 
-				{tab === 'page' && (
+				<div ref={subagents?.setHost} className="pd-workbench-subagents-host" hidden={tab !== 'subagents'} />
+				{tabsState.tabs.filter(item => item.kind === 'page' && (item.id === activeTab.id || visitedTabs.has(item.id))).map(item => (
+					<div key={`${cwd}:${item.id}`} className="pd-workbench-tab-view" hidden={item.id !== activeTab.id}>
 					<WorkbenchPageView
-						key={activeTab.id}
 						cwd={cwd}
-						tab={activeTab}
-						storageWarning={storageWarningTabIds.includes(activeTab.id)}
-						onUpdate={(patch) => mutateTabs((state) => updateWorkbenchTab(state, activeTab.id, patch))}
-						onSaved={() => { setListingRevision((value) => value + 1); setGitRevision((value) => value + 1); }}
+						tab={item}
+						storageWarning={storageWarningTabIds.includes(item.id)}
+						onUpdate={(patch) => { if (currentCwdRef.current === cwd) mutateTabs((state) => updateWorkbenchTab(state, item.id, patch)); }}
+						onSaved={() => { if (currentCwdRef.current === cwd) { setListingRevision((value) => value + 1); setGitRevision((value) => value + 1); } }}
 					/>
-				)}
+					</div>
+				))}
 
-				{tab === 'web' && (
+				{tabsState.tabs.filter(item => item.kind === 'web' && (item.id === activeTab.id || visitedTabs.has(item.id))).map(item => (
+					<div key={`${cwd}:${item.id}`} className="pd-workbench-tab-view" hidden={item.id !== activeTab.id}>
 					<WorkbenchWebView
-						key={activeTab.id}
-						tab={activeTab}
-						onNavigate={(url) => mutateTabs((state) => updateWorkbenchTab(state, activeTab.id, { url, title: webTabTitle(url) }))}
+						tab={item}
+						onNavigate={(url) => mutateTabs((state) => updateWorkbenchTab(state, item.id, { url, title: webTabTitle(url) }))}
 					/>
-				)}
+					</div>
+				))}
 
 				{tab === 'file' && activeTab.path && (
 					<section className="pd-workbench-file-tab" aria-label={activeTab.path}>

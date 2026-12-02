@@ -7,6 +7,7 @@ import { useDisclosureChoice } from '../conversationDisclosure';
 import { ActivityDisclosure, ActivityLabel } from './ActivityDisclosure';
 import { ImagePreviewDialog, type PreviewImage } from './ImagePreviewDialog';
 import { useSubagentLink } from './FleetCard';
+import { SubagentAvatar } from './SubagentAvatar';
 import { Icon } from './Icons';
 import { ToolDiffView } from './toolRenderers/ToolDiffView';
 import { countToolGroup, isExplorationGroup, toolGroupSummaryParts } from '../toolGroupSummary';
@@ -232,48 +233,46 @@ const SubagentActivityItem = memo(function SubagentActivityItem({ activity }: { 
 	const { t } = useT();
 	const detailId = useId();
 	const [userExpanded, setUserExpanded] = useDisclosureChoice(`tool:${activity.id}`);
-	const running = activity.status === 'running';
 	const expanded = userExpanded ?? false;
 	const sub = activity.subagent!;
 	const agentLink = useSubagentLink(sub.runId);
-	const duration = useDurationLabel(activity);
+	// The dispatch tool can finish while the delegated agent is still working.
+	const node = agentLink?.node;
+	const state = node?.state ?? (activity.status === 'error' ? 'failed' : activity.status === 'interrupted' ? 'stopped' : activity.status === 'running' ? 'running' : sub.async ? 'dispatched' : 'complete');
+	const running = state === 'running' || state === 'queued';
+	const status = running ? 'running' : state === 'failed' || state === 'partial' ? 'error' : state === 'stopped' || state === 'rejected' || state === 'paused' ? 'interrupted' : 'done';
+	const name = node?.label || sub.agent;
+	const stateLabel = t(state === 'running' ? 'chat.subagent.started' : state === 'complete' ? 'chat.subagent.completed' : state === 'dispatched' ? 'chat.subagent.dispatched' : `fleet.state.${state}`);
+	const avatarId = node?.id ?? sub.runId ?? activity.id;
+	const currentTool = running ? node ? node.activity?.currentTool : sub.currentTool : null;
 	const detail = activity.detail ?? '';
 	const tokens = sub.tokens != null ? `${sub.tokens >= 1000 ? `${(sub.tokens / 1000).toFixed(1)}K` : sub.tokens} tokens` : null;
 	const progress = sub.turnCount != null ? t('chat.subagent.progress', { turn: sub.turnCount, tools: sub.toolCount ?? 0 }) : null;
-	const meta = [progress, tokens].filter(Boolean).join(' · ');
-	const recent = sub.recentTools ?? [];
+	const meta = [sub.model, progress, tokens].filter(Boolean).join(' · ');
+	const recent = (sub.recentTools ?? []).slice(-3);
 	return (
-		<div className={'pd-activity-item pd-subagent-item is-' + activity.status} data-subagent-run={sub.runId ?? undefined}>
-			<div className="pd-subagent-head">
-			<button type="button" className="pd-activity-head" onClick={agentLink ? agentLink.open : () => setUserExpanded(!expanded)} aria-expanded={agentLink ? undefined : expanded} aria-controls={agentLink?.panelId ?? detailId} aria-label={agentLink ? t('fleet.openAgent', { name: sub.agent }) : undefined}>
-				<span className={'pd-activity-icon is-' + activity.status} aria-hidden="true"><Icon name="plugins" width="14" height="14" /></span>
-				<span className="pd-activity-copy">
-					<span className="pd-activity-kind" title={activity.tool}><ActivityLabel active={running}>{t('chat.subagent.label')}</ActivityLabel></span>
-					<span className="pd-subagent-agent">{sub.agent}</span>
-					{sub.task && <span className="pd-subagent-task-preview" title={sub.task}>{sub.task}</span>}
-				</span>
-				{duration && <span className="pd-activity-duration">{duration}</span>}
-				<span className={'pd-activity-status is-' + activity.status}>{t(running && sub.async === true ? 'chat.subagent.background' : 'chat.tool.' + activity.status)}</span>
-				<Icon name={agentLink ? 'chevronRight' : 'chevronDown'} className={'pd-chevron' + (!agentLink && expanded ? ' is-open' : '')} width="14" height="14" />
+		<div className={'pd-activity-item pd-subagent-item is-' + status} data-subagent-run={sub.runId ?? undefined} data-subagent-state={state}>
+			<button type="button" className="pd-activity-head pd-subagent-head" data-subagent-disclosure onClick={() => setUserExpanded(!expanded)} aria-expanded={expanded} aria-controls={detailId} aria-label={`${t(expanded ? 'chat.subagent.collapseDetails' : 'chat.subagent.expandDetails', { name })} · ${stateLabel}`}>
+				<SubagentAvatar id={avatarId} size={18} />
+				<span className="pd-subagent-agent" title={name}>{name}</span>
+				<span className="pd-subagent-state"><ActivityLabel active={running}>{stateLabel}</ActivityLabel></span>
+				<Icon name="chevronDown" className={'pd-chevron' + (expanded ? ' is-open' : '')} width="13" height="13" />
 			</button>
-			{agentLink && <button type="button" className="pd-subagent-open" data-subagent-disclosure onClick={() => setUserExpanded(!expanded)} aria-expanded={expanded} aria-controls={detailId} aria-label={t(expanded ? 'chat.subagent.collapseDetails' : 'chat.subagent.expandDetails', { name: sub.agent })} title={t(expanded ? 'chat.subagent.collapseDetails' : 'chat.subagent.expandDetails', { name: sub.agent })}><Icon name="chevronDown" className={'pd-chevron' + (expanded ? ' is-open' : '')} width="14" height="14" /></button>}
-			</div>
 			<ActivityDisclosure id={detailId} expanded={expanded}>
-				<div className="pd-activity-detail pd-subagent-detail">
-					<div className="pd-subagent-card">
-						{(sub.model || meta) && <div className="pd-subagent-meta">{[sub.model, meta].filter(Boolean).join(' · ')}</div>}
-						{sub.task && <p className="pd-subagent-task" title={sub.task}>{sub.task}</p>}
-						{running && sub.currentTool && <p className="pd-subagent-current"><span className="pd-subagent-live" aria-hidden="true" />{t('chat.subagent.currentTool')}<code>{sub.currentTool}</code></p>}
-						{recent.length > 0 && <ol className="pd-subagent-recent">{recent.map((item, index) => (
-							<li key={index} className="pd-subagent-recent-chip" title={item.args ? `${item.tool} ${item.args}` : item.tool}><code>{item.tool}</code>{item.args && <span>{item.args}</span>}</li>
-						))}</ol>}
-						{(sub.outputReference || sub.runId) && <div className="pd-subagent-foot">
-							{sub.outputReference && <span className="pd-subagent-output"><Icon name="file" width="12" height="12" />{t('chat.subagent.output')}<code title={sub.outputReference}>{sub.outputReference}</code></span>}
-							{sub.runId && <span className="pd-subagent-runid" title={sub.runId}>run {sub.runId.slice(0, 8)}</span>}
-						</div>}
-					</div>
-					{running && sub.async === true && <p className="pd-subagent-async-hint"><Icon name="clock" width="12" height="12" />{t('chat.subagent.asyncHint')}</p>}
-					{detail ? <pre className="pd-activity-output is-wrapped">{detail}</pre> : <p className="pd-activity-no-output">{t(running ? 'chat.tool.waiting' : 'chat.tool.noOutput')}</p>}
+				<div className="pd-subagent-detail">
+					{agentLink && <button type="button" className="pd-subagent-open pd-subagent-agent-link" onClick={agentLink.open} aria-controls={agentLink.panelId} aria-label={t('fleet.openAgent', { name })} title={t('fleet.openAgent', { name })}>
+						<SubagentAvatar id={avatarId} size={18} /><span className="pd-subagent-agent">{name}</span><span className="pd-subagent-state">{stateLabel}</span><Icon name="chevronRight" width="13" height="13" />
+					</button>}
+					{recent.length > 0 && <ol className="pd-subagent-recent">{recent.map((item, index) => (
+						<li key={index} className="pd-subagent-recent-item" title={item.args ? `${item.tool} ${item.args}` : item.tool}><Icon name="terminal" width="16" height="16" /><code>{item.tool}</code>{item.args && <span>{item.args}</span>}</li>
+					))}</ol>}
+					{running && <p className="pd-subagent-current"><Icon name={currentTool ? 'terminal' : 'clock'} width="16" height="16" />{currentTool ? <><span>{t('chat.subagent.currentTool')}</span><code>{currentTool}</code></> : <span>{t('chat.subagent.waiting')}</span>}</p>}
+					{!agentLink?.canInspect && <>
+						{sub.task && <p className="pd-subagent-task">{sub.task}</p>}
+						{meta && <p className="pd-subagent-meta">{meta}</p>}
+						{sub.outputReference && <span className="pd-subagent-output"><Icon name="file" width="12" height="12" />{t('chat.subagent.output')}<code title={sub.outputReference}>{sub.outputReference}</code></span>}
+						{detail ? <pre className="pd-activity-output is-wrapped">{detail}</pre> : !running && <p className="pd-activity-no-output">{t('chat.tool.noOutput')}</p>}
+					</>}
 				</div>
 			</ActivityDisclosure>
 		</div>

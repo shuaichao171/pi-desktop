@@ -105,14 +105,20 @@ export function ConversationSummary({
 		setGitStatus(null); setMcpSnapshot(null);
 		if (!visible) return;
 		let cancelled = false;
-		if (cwd && typeof bridge?.getWorkspaceGitStatus === 'function') {
+		let gitRequest = 0;
+		const refreshGit = () => {
+			if (!cwd || typeof bridge?.getWorkspaceGitStatus !== 'function') return;
+			const request = ++gitRequest;
 			void bridge.getWorkspaceGitStatus().then(
-				(status) => { if (!cancelled) setGitStatus(status); },
-				() => { if (!cancelled) setGitStatus(null); },
+				(status) => { if (!cancelled && request === gitRequest) setGitStatus(status); },
+				() => { if (!cancelled && request === gitRequest) setGitStatus(null); },
 			);
-		} else {
-			setGitStatus(null);
-		}
+		};
+		refreshGit();
+		// The dock can stay open across checkouts, commits and external file edits.
+		const unsubscribe = bridge?.onWorkspaceChanged?.((event) => {
+			if (event.cwd === cwd && event.git) refreshGit();
+		});
 		const mcpBridge = bridge as (typeof bridge & Partial<McpFeaturesBridge>) | null;
 		if (typeof mcpBridge?.getMcpSnapshot === 'function') {
 			setSourcesLoading(true);
@@ -124,7 +130,7 @@ export function ConversationSummary({
 			setMcpSnapshot(null);
 			setSourcesLoading(false);
 		}
-		return () => { cancelled = true; };
+		return () => { cancelled = true; unsubscribe?.(); };
 	}, [visible, bridge, cwd, sessionId, fileChanges]);
 
 	const subagentRows = useMemo<SummarySubagentRow[]>(() => {
@@ -134,8 +140,14 @@ export function ConversationSummary({
 			activities.flatMap((item) => item.subagent?.runId ? [[item.subagent.runId, item.subagent.task] as const] : []),
 		);
 		if (subagentFleet) {
-			for (const { rootId, node } of flattenFleetAgents(subagentFleet.runs)) {
+			// Dispatch roots and host monitors are represented by the fleet too, even
+			// though only their agent lanes appear in the summary.
+			const rememberRun = (node: UiSubagentFleetNode) => {
 				seenRunIds.add(node.id);
+				for (const child of node.children ?? []) rememberRun(child);
+			};
+			for (const root of subagentFleet.runs) rememberRun(root);
+			for (const { rootId, node } of flattenFleetAgents(subagentFleet.runs)) {
 				rows.push({
 					key: `fleet:${rootId}:${node.id}`,
 					label: node.label,

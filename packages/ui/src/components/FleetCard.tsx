@@ -1,4 +1,5 @@
-import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { isSubagentFleetNodeActive, subagentFleetNodeHasActive, type UiSubagentFleetNode, type UiSubagentInspectReply } from '@pidesktop/shared';
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
@@ -6,6 +7,7 @@ import { operationFeedback } from '../operationFeedback';
 import { ConversationMarkdown } from './ConversationMarkdown';
 import { Icon, type IconName } from './Icons';
 import { SubagentAvatar } from './SubagentAvatar';
+import { useWorkbenchSubagents } from './WorkbenchSubagentsContext';
 import { fleetAgents as agentsOf, isSubagentBatch as isBatch, relativeSubagentTime, subagentHistoryPage, SUBAGENT_HISTORY_PAGE_SIZE } from '../subagentPresentation';
 import './fleetCard.css';
 
@@ -15,7 +17,7 @@ export const SUBAGENT_PANEL_OPEN_EVENT = 'pi-subagent-panel-open';
 export function requestOpenSubagentPanel(target?: Selection): void {
 	window.dispatchEvent(new CustomEvent(SUBAGENT_PANEL_OPEN_EVENT, { detail: target ?? null }));
 }
-const FleetContext = createContext<{ open: boolean; panelId: string; targets: Map<string, Selection>; toggle(): void; openRun(target: Selection): void } | null>(null);
+const FleetContext = createContext<{ panelId: string; canInspect: boolean; targets: Map<string, Selection & { node: UiSubagentFleetNode }>; openRun(target: Selection): void } | null>(null);
 const isLive = isSubagentFleetNodeActive;
 const glyphs: Record<UiSubagentFleetNode['state'], IconName> = {
 	queued: 'clock', running: 'loader', complete: 'check', failed: 'close', partial: 'alert', paused: 'square', stopped: 'square', rejected: 'minusCircle',
@@ -66,27 +68,15 @@ function displayLabel(node: UiSubagentFleetNode): string {
 export function useSubagentLink(runId: string | null | undefined) {
 	const context = useContext(FleetContext);
 	const target = runId ? context?.targets.get(runId) : undefined;
-	return context && target ? { panelId: context.panelId, open: () => context.openRun(target) } : null;
+	return context && target ? { panelId: context.panelId, canInspect: context.canInspect, node: target.node, open: () => context.openRun(target) } : null;
 }
 
-/** The composer keeps a small entry point; the agents and transcripts live in a side panel. */
-export function FleetCard() {
+/** Small-window headers have no workbench or summary menu. */
+export function SubagentPanelButton() {
 	const { t } = useT();
 	const fleet = useChatStore((s) => s.subagentFleet);
-	const context = useContext(FleetContext);
-	if (!context || !fleet?.runs.length) return null;
-	const shown = fleet.runs.flatMap(agentsOf);
-	if (!shown.length) return null;
-	const running = shown.filter(isLive).length;
-	return <div className="pd-fleet-card">
-		<button type="button" className="pd-fleet-strip" onClick={context.toggle} aria-expanded={context.open} aria-controls={context.panelId} aria-label={t(context.open ? 'fleet.collapse' : 'fleet.expand')}>
-			<Icon name="plugins" width="15" height="15" />
-			<span className="pd-fleet-strip-title">{t('fleet.title')}</span>
-			<span className="pd-fleet-summary">{t(running ? 'fleet.activeCount' : 'fleet.total', { count: running || shown.length })}</span>
-			<span className="pd-fleet-avatars" aria-hidden="true">{shown.slice(0, 4).map((node) => <SubagentAvatar key={`${node.kind}:${node.id}`} id={node.id} size={20} />)}</span>
-			<Icon name={context.open ? 'chevronRight' : 'panel'} width="14" height="14" />
-		</button>
-	</div>;
+	if (!fleet?.runs.length) return null;
+	return <button type="button" className="pd-icon-button pd-subagent-panel-trigger" aria-label={t('fleet.expand')} title={t('fleet.expand')} onClick={() => requestOpenSubagentPanel()}><Icon name="subagents" width="17" height="17" /></button>;
 }
 
 function InspectContent({ reply }: { reply: UiSubagentInspectReply }) {
@@ -109,6 +99,7 @@ function InspectContent({ reply }: { reply: UiSubagentInspectReply }) {
 /** Owns presentation and on-demand commands; the current session's snapshots stay authoritative. */
 export function SubagentWorkspace({ children }: { children: ReactNode }) {
 	const { t, locale } = useT();
+	const workbench = useWorkbenchSubagents();
 	const bridge = useChatStore((s) => s.bridge);
 	const sessionId = useChatStore((s) => s.sessionId);
 	const cwd = useChatStore((s) => s.cwd);
@@ -125,7 +116,16 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 	const actionRef = useRef<symbol | null>(null);
 	const viewRevision = useRef(0);
 	const inspectId = useRef<string | null>(null);
-	const [open, setOpen] = useState(false);
+	const [standaloneOpen, setStandaloneOpen] = useState(false);
+	const open = workbench ? workbench.visible : standaloneOpen;
+	const openWorkbench = workbench?.open;
+	const closeWorkbench = workbench?.close;
+	const setOpen = useCallback((value: boolean) => {
+		if (openWorkbench && closeWorkbench) {
+			if (value) openWorkbench();
+			else closeWorkbench();
+		} else setStandaloneOpen(value);
+	}, [openWorkbench, closeWorkbench]);
 	const [selection, setSelection] = useState<Selection | null>(null);
 	const [commands, setCommands] = useState<Set<string>>(new Set());
 	const [pending, setPending] = useState(false);
@@ -138,7 +138,7 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 	useLayoutEffect(() => {
 		viewRevision.current += 1;
 		inspectId.current = null;
-		setOpen(false); setSelection(null); setRequest(null); setAcceptedReply(null); setSteering(false); setMessage(''); setPending(false); setCommands(new Set());
+		setStandaloneOpen(false); setSelection(null); setRequest(null); setAcceptedReply(null); setSteering(false); setMessage(''); setPending(false); setCommands(new Set());
 		setHistoryLimit(SUBAGENT_HISTORY_PAGE_SIZE);
 		actionRef.current = null;
 		return () => { inspectId.current = null; actionRef.current = null; };
@@ -152,11 +152,11 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 	const page = useMemo(() => subagentHistoryPage(runs, historyLimit), [runs, historyLimit]);
 	const hasRuns = runs.length > 0;
 	useEffect(() => {
-		if (!hasRuns) { viewRevision.current += 1; inspectId.current = null; setOpen(false); setSelection(null); setRequest(null); setAcceptedReply(null); setSteering(false); setMessage(''); }
+		if (!hasRuns) { viewRevision.current += 1; inspectId.current = null; setStandaloneOpen(false); setSelection(null); setRequest(null); setAcceptedReply(null); setSteering(false); setMessage(''); }
 	}, [hasRuns]);
 	const targets = useMemo(() => {
-		const result = new Map<string, Selection>();
-		const visit = (nodes: UiSubagentFleetNode[], rootId: string) => { for (const node of nodes) { if (node.kind !== 'host-step') result.set(node.id, { rootId, nodeId: node.id }); if (node.children) visit(node.children, rootId); } };
+		const result = new Map<string, Selection & { node: UiSubagentFleetNode }>();
+		const visit = (nodes: UiSubagentFleetNode[], rootId: string) => { for (const node of nodes) { if (node.kind !== 'host-step') result.set(node.id, { rootId, nodeId: node.id, node }); if (node.children) visit(node.children, rootId); } };
 		for (const root of runs) visit([root], root.id);
 		return result;
 	}, [runs]);
@@ -173,8 +173,34 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 		inspectId.current = null;
 		setSelection(null); setRequest(null); setAcceptedReply(null); setSteering(false); setMessage('');
 	}, []);
-	const close = useCallback(() => { back(); setOpen(false); triggerRef.current?.focus(); }, [back]);
-	useLayoutEffect(() => { if (open) (selection ? panelRef.current?.querySelector<HTMLButtonElement>('[data-fleet-back]') : panelRef.current)?.focus(); }, [open, selection]);
+	const close = useCallback(() => {
+		back(); setOpen(false);
+		const trigger = triggerRef.current;
+		// Wait for the workbench's modal focus trap and its default restoration to settle.
+		window.requestAnimationFrame(() => {
+			if (trigger?.isConnected && trigger.getClientRects().length) trigger.focus();
+			else document.querySelector<HTMLElement>('.pd-conversation-summary-btn, .pd-subagent-panel-trigger')?.focus();
+		});
+	}, [back, setOpen]);
+	const focusedSelectionRef = useRef(selection);
+	useLayoutEffect(() => {
+		const selectionChanged = focusedSelectionRef.current !== selection;
+		focusedSelectionRef.current = selection;
+		const navigatingTabs = document.activeElement instanceof HTMLElement && document.activeElement.closest('.pd-workbench-tabstrip');
+		if (open && (selectionChanged || !navigatingTabs)) (selection ? panelRef.current?.querySelector<HTMLButtonElement>('[data-fleet-back]') : panelRef.current)?.focus();
+	}, [open, selection, workbench?.host]);
+	function panelKeyDown(event: KeyboardEvent<HTMLElement>) {
+		// Portal events follow the conversation's React tree, not the workbench DOM ancestor.
+		if (workbench) event.stopPropagation();
+		if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+		if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); return; }
+		const dialog = workbench && event.key === 'Tab' ? panelRef.current?.closest('.pd-workbench[aria-modal="true"]') : null;
+		if (!dialog) return;
+		const elements = [...dialog.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex="0"], summary')].filter(element => element.tabIndex >= 0 && element.getClientRects().length > 0);
+		const first = elements[0], last = elements.at(-1);
+		if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+		else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+	}
 	const root = selection ? runs.find((node) => node.id === selection.rootId) : undefined;
 	const selected = root && selection ? findNode([root], selection.nodeId) : undefined;
 	const native = fleet?.source === 'codex';
@@ -241,7 +267,7 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 	}, [open, selection, selected?.kind, request, commands]);
 	useEffect(() => {
 		const onOpenRequest = (event: Event) => {
-			if (runs.length === 0) return;
+			if (runs.length === 0 && !openWorkbench) return;
 			const detail = (event as CustomEvent<Selection | null>).detail;
 			triggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 			setOpen(true);
@@ -254,7 +280,7 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 		};
 		window.addEventListener(SUBAGENT_PANEL_OPEN_EVENT, onOpenRequest);
 		return () => window.removeEventListener(SUBAGENT_PANEL_OPEN_EVENT, onOpenRequest);
-	}, [runs, back]);
+	}, [runs, back, setOpen, openWorkbench]);
 	const batchCount = (node: UiSubagentFleetNode) => t(node.kind === 'workflow' ? 'fleet.batchSteps' : 'fleet.batchAgents', { count: agentsOf(node).length });
 	const renderRow = (node: UiSubagentFleetNode, rootId: string, live: boolean): ReactNode => {
 		if (node.kind === 'host-step') return null;
@@ -298,15 +324,12 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 	// Counts are agents, not dispatches: one parallel call of two agents reads as 2.
 	const agents = page.agents;
 	const activeCount = page.active.length;
-	return <FleetContext.Provider value={{ open, panelId, targets, toggle: () => { if (open) close(); else { triggerRef.current = document.activeElement as HTMLElement; setOpen(true); } }, openRun: (target) => { triggerRef.current = document.activeElement as HTMLElement; setOpen(true); const rootNode = runs.find((run) => run.id === target.rootId); const node = rootNode && findNode([rootNode], target.nodeId); if (node) choose(node, target.rootId); } }}>
-		<div className={`pd-fleet-workspace${open && runs.length ? ' has-subagents-panel' : ''}`}>
-			{children}
-			{open && runs.length > 0 && <aside id={panelId} className="pd-fleet-sidepanel" data-subagent-source={fleet?.source ?? 'pi'} ref={panelRef} tabIndex={-1} aria-label={t('fleet.title')} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); close(); } }}>
-				<header className="pd-fleet-panel-header"><Icon name="plugins" width="15" height="15" /><h3>{t('fleet.title')}</h3><span>{agents.length}</span><button type="button" onClick={close} aria-label={t('fleet.close')}><Icon name="close" width="15" height="15" /></button></header>
+	const panel = (workbench ? Boolean(workbench.host) : open && runs.length > 0) ? <aside id={panelId} className={`pd-fleet-sidepanel${workbench ? ' is-workbench-tab' : ''}`} data-subagent-source={fleet?.source ?? 'pi'} ref={panelRef} tabIndex={-1} aria-label={t('fleet.title')} aria-hidden={!open} inert={!open} onKeyDown={panelKeyDown}>
+				{!workbench && <header className="pd-fleet-panel-header"><Icon name="plugins" width="15" height="15" /><h3>{t('fleet.title')}</h3><span>{agents.length}</span><button type="button" onClick={close} aria-label={t('fleet.close')}><Icon name="close" width="15" height="15" /></button></header>}
 				{selection ? <>
 					<div className="pd-fleet-detail-nav"><button type="button" data-fleet-back onClick={back}><Icon name="arrowLeft" width="13" height="13" />{t('fleet.back')}</button>{selected && selected.kind !== 'host-step' && commands.has('subagents-inspect-rpc') && <button type="button" onClick={() => void inspect(selection)} aria-label={t('fleet.refresh')}><Icon name="refresh" width="14" height="14" /></button>}</div>
 					{selected ? <>
-						<div className="pd-fleet-detail-heading" data-fleet-state={selected.state}><StateGlyph state={selected.state} /><h4>{displayLabel(selected)}{isBatch(selected) && !soleLane(selected) ? ` · ${batchCount(selected)}` : ''}</h4><span>{t(`fleet.state.${selected.state}`)}</span></div>
+						<div className="pd-fleet-detail-heading" data-fleet-state={selected.state}><span className="pd-fleet-avatar" aria-hidden="true"><SubagentAvatar id={soleLane(selected)?.id ?? selected.id} size={28} /></span><h4>{displayLabel(selected)}{isBatch(selected) && !soleLane(selected) ? ` · ${batchCount(selected)}` : ''}</h4><span>{t(`fleet.state.${selected.state}`)}</span></div>
 						<div className="pd-fleet-detail-meta">{selectedModel && <code>{selectedModel}</code>}{selected.activity?.currentTool && <code>{selected.activity.currentTool}</code>}{selected.activity?.turnCount != null && <span>{t('fleet.turns', { count: selected.activity.turnCount })}</span>}{selected.activity?.toolCount != null && <span>{t('fleet.tools', { count: selected.activity.toolCount })}</span>}<time>{elapsed(selected, now)}</time></div>
 						<div className="pd-fleet-detail-scroll" aria-busy={Boolean(request && !reply && !request.error)}>
 							{reply ? <InspectContent reply={reply} /> : request?.error ? <p className="pd-fleet-inspect-error" role="alert">{request.error}</p> : <p className="pd-fleet-empty" role="status">{t(request ? 'fleet.loading' : selected.kind === 'host-step' ? 'fleet.hostStep' : 'fleet.inspectUnavailable')}</p>}
@@ -327,7 +350,11 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 					})}
 					{fleet && fleet.omittedRuns + fleet.omittedChildren > 0 && <p className="pd-fleet-empty">{t('fleet.omitted', { count: fleet.omittedRuns + fleet.omittedChildren })}</p>}
 				</div>}
-			</aside>}
+			</aside> : null;
+	return <FleetContext.Provider value={{ panelId, canInspect: commands.has('subagents-inspect-rpc'), targets, openRun: (target) => { triggerRef.current = document.activeElement as HTMLElement; setOpen(true); const rootNode = runs.find((run) => run.id === target.rootId); const node = rootNode && findNode([rootNode], target.nodeId); if (node) choose(node, target.rootId); } }}>
+		<div className={`pd-fleet-workspace${!workbench && open && runs.length ? ' has-subagents-panel' : ''}`}>
+			{children}
+			{workbench ? workbench.host && createPortal(panel, workbench.host) : panel}
 		</div>
 	</FleetContext.Provider>;
 }

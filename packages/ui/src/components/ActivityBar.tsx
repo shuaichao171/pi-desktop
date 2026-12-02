@@ -30,7 +30,7 @@ export function ActivityBar({ mainView, onOpenView, onNewSession, onOpenSettings
 	const { t } = useT();
 	const platform = useChatStore((s) => s.appInfo?.platform);
 	const sidebarName = t(mainView === 'plugins' ? 'plugins.views' : mainView === 'automations' ? 'automation.taskList' : 'activity.sessionsView');
-	const sidebarLabel = t(sidebarOpen ? 'activity.collapseNavigation' : 'activity.expandNavigation', { name: sidebarName });
+	const sidebarLabel = sidebarAvailable ? t(sidebarOpen ? 'activity.collapseNavigation' : 'activity.expandNavigation', { name: sidebarName }) : t('activity.navigationUnavailable');
 	const sidebarId = mainView === 'plugins' ? 'pd-plugins-navigation' : mainView === 'automations' ? 'pd-automation-navigation' : 'pd-chat-navigation';
 	const newSessionKeys = bindingKeysFor('newSession');
 	const newSessionShortcut = platform === 'darwin' ? newSessionKeys.replace(/Ctrl/gi, '⌘').replace(/Shift/gi, '⇧').replace(/Alt/gi, '⌥').replace(/\+/g, '') : newSessionKeys;
@@ -41,9 +41,10 @@ export function ActivityBar({ mainView, onOpenView, onNewSession, onOpenSettings
 				<HoverTooltip title={t('activity.homeHint')}>
 					<button type="button" className={`pd-activity-item pd-activity-home${mainView === 'chat' ? ' is-active' : ''}`} aria-label={t('activity.homeView')} aria-current={mainView === 'chat' ? 'page' : undefined} onClick={() => onOpenView('chat')}><Icon name="homeSolid" width="22" height="22" /></button>
 				</HoverTooltip>
-				{sidebarAvailable && <HoverTooltip title={sidebarLabel} shortcut={platform === 'darwin' ? '⌘B' : 'Ctrl+B'}>
-					<button type="button" className="pd-activity-item pd-activity-sessions" aria-label={sidebarLabel} aria-controls={sidebarId} aria-expanded={sidebarOpen} onClick={onToggleSidebar}><Icon name="panel" width="20" height="20" /></button>
-				</HoverTooltip>}
+				{/* Keep every rail slot stable even when the current page has no sidebar. */}
+				<HoverTooltip title={sidebarLabel} shortcut={sidebarAvailable ? (platform === 'darwin' ? '⌘B' : 'Ctrl+B') : undefined}>
+					<button type="button" className="pd-activity-item pd-activity-sessions" disabled={!sidebarAvailable} aria-label={sidebarLabel} aria-controls={sidebarAvailable ? sidebarId : undefined} aria-expanded={sidebarAvailable ? sidebarOpen : undefined} onClick={onToggleSidebar}><Icon name="panel" width="20" height="20" /></button>
+				</HoverTooltip>
 				{/* New conversation stays pinned on the rail regardless of sidebar state. */}
 				<HoverTooltip title={t('sidebar.newConversation')} shortcut={newSessionShortcut || undefined}>
 					<button type="button" className="pd-activity-item pd-activity-new-session" disabled={navigationPending} aria-label={t('sidebar.newConversation')} aria-keyshortcuts={newSessionKeys || undefined} onClick={() => void onNewSession()}><Icon name="plus" width="20" height="20" /></button>

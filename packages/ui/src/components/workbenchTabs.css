@@ -2,7 +2,7 @@
 
 .pd-workbench-tabbar {
 	display: flex;
-	flex: 0 0 44px;
+	flex: 0 0 48px;
 	align-items: center;
 	gap: 6px;
 	min-width: 0;
@@ -14,7 +14,7 @@
 
 .pd-workbench-tabstrip {
 	display: flex;
-	flex: 1 1 auto;
+	flex: 0 1 auto;
 	align-items: center;
 	gap: 4px;
 	min-width: 0;
@@ -28,12 +28,12 @@
 
 .pd-workbench-tab {
 	display: inline-flex;
-	flex: 0 1 auto;
+	flex: 0 0 auto;
 	align-items: center;
 	gap: 6px;
 	min-width: 0;
-	max-width: 200px;
-	height: 30px;
+	max-width: 180px;
+	height: 34px;
 	padding: 0 6px 0 10px;
 	border: 1px solid transparent;
 	border-radius: var(--pd-radius-md);
@@ -49,8 +49,7 @@
 }
 
 .pd-workbench-tab.is-active {
-	border-color: var(--pd-border-soft);
-	background: var(--pd-surface);
+	background: var(--pd-selected);
 	color: var(--pd-text);
 }
 
@@ -127,6 +126,28 @@
 .pd-workbench-tab-add:hover {
 	background: var(--pd-surface-hover);
 	color: var(--pd-text);
+}
+
+.pd-workbench-tab-main:focus-visible,
+.pd-workbench-tab-close:focus-visible,
+.pd-workbench-tab-add:focus-visible {
+	outline: 2px solid var(--pd-focus-border);
+	outline-offset: -2px;
+}
+
+/* A hidden tab keeps its editor/iframe state without occupying layout or focus. */
+.pd-workbench-tab-view {
+	display: flex;
+	flex: 1 1 auto;
+	flex-direction: column;
+	min-width: 0;
+	min-height: 0;
+	overflow: hidden;
+}
+
+.pd-workbench-tab-view[hidden],
+.pd-workbench-subagents-host[hidden] {
+	display: none;
 }
 
 .pd-workbench-tabbar-actions {

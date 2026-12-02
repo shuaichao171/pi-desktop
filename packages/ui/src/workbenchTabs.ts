@@ -1,6 +1,6 @@
 import { workspaceMemoryKey } from './workbenchMemory.ts';
 
-export type WorkbenchTabKind = 'launcher' | 'git' | 'terminal' | 'files' | 'file' | 'command' | 'page' | 'web';
+export type WorkbenchTabKind = 'launcher' | 'git' | 'terminal' | 'files' | 'file' | 'command' | 'page' | 'web' | 'subagents';
 
 export interface WorkbenchTabItem {
 	id: string;
@@ -154,7 +154,7 @@ function insertTab(state: WorkbenchTabsState, tab: WorkbenchTabItem): WorkbenchT
 
 export function openSingletonWorkbenchTab(
 	state: WorkbenchTabsState,
-	kind: 'git' | 'terminal' | 'files' | 'command',
+	kind: 'git' | 'terminal' | 'files' | 'command' | 'subagents',
 	title: string,
 ): WorkbenchTabsState {
 	const existing = state.tabs.find((item) => item.kind === kind);
@@ -258,7 +258,7 @@ function sanitizeTab(raw: unknown): WorkbenchTabItem | null {
 	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
 	const item = raw as Record<string, unknown>;
 	const kind = item.kind;
-	if (kind !== 'launcher' && kind !== 'git' && kind !== 'terminal' && kind !== 'files' && kind !== 'file' && kind !== 'command' && kind !== 'page' && kind !== 'web') {
+	if (kind !== 'launcher' && kind !== 'git' && kind !== 'terminal' && kind !== 'files' && kind !== 'file' && kind !== 'command' && kind !== 'page' && kind !== 'web' && kind !== 'subagents') {
 		return null;
 	}
 	const id = typeof item.id === 'string' && item.id.trim() ? item.id.slice(0, 64) : nextTabId(kind);

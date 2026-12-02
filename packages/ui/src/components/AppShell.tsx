@@ -5,6 +5,8 @@ import type { UiAppearanceState, UiSessionSearchResult, UiWindowClosePrompt, UiW
 import { ChatView, type SearchMessageTarget } from './ChatView';
 import { ConversationHeader } from './ConversationHeader';
 import { ConversationSummaryProvider } from './ConversationSummaryLayout';
+import { WorkbenchSubagentsProvider } from './WorkbenchSubagentsContext';
+import { SubagentPanelButton } from './FleetCard';
 import { SPLIT_PANE_OPENED_EVENT, useSplitPaneRegions } from './splitPaneRegions';
 import { ScopedErrorBoundary } from './ScopedErrorBoundary';
 import { ActivityBar } from './ActivityBar';
@@ -83,7 +85,8 @@ function hasBlockingModal(): boolean {
 
 export function AppShell() {
 	const { t } = useT();
-	const windowMode = useChatStore((state) => state.appInfo?.windowMode);
+	const appInfo = useChatStore((state) => state.appInfo);
+	const windowMode = appInfo?.windowMode;
 	const [paiLaunch] = useState(() => new URLSearchParams(window.location.search).get('mode') === 'pai');
 	const paiMode = windowMode === 'pai' || paiLaunch;
 	const [paneLaunch] = useState(() => new URLSearchParams(window.location.search).get('mode') === 'pane');
@@ -526,6 +529,13 @@ export function AppShell() {
 	const conversationCwd = useChatStore((state) => state.cwd);
 	const conversationId = useChatStore((state) => state.sessionId);
 	const conversationPath = useChatStore((state) => state.sessionPath);
+	// The summary and workbench share one main-window watcher. Keeping its
+	// lifetime here lets the dock refresh while the tabbed sidebar is folded.
+	useEffect(() => {
+		if (!appInfo || paiMode || paneMode || mainView !== 'chat' || !conversationCwd || typeof commandBridge?.watchWorkspace !== 'function') return;
+		void commandBridge.watchWorkspace(conversationCwd).catch(() => {});
+		return () => { void commandBridge.watchWorkspace(null).catch(() => {}); };
+	}, [appInfo, commandBridge, conversationCwd, mainView, paiMode, paneMode]);
 	// Conversation-tree badge: distinct branch paths of the loaded session.
 	const branchTree = useChatStore((state) => state.branchTree);
 	const branchCount = useMemo(() => branchTree ? buildConversationTreeIndex(branchTree).leafCount : 0, [branchTree]);
@@ -563,6 +573,7 @@ export function AppShell() {
 			<div className={`pd-app-shell is-pai${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}`}>
 				<div className="pd-main-view">
 				<div className="pd-chat-view-host"><ChatView compact navigationError={navigation.error} onOpenModelManagement={openModelManagement} historyControls={<div className="pd-pai-controls">
+					<SubagentPanelButton />
 					<HoverTooltip title={t('sidebar.newSession')}><button className="pd-icon-button" type="button" disabled={navigationPending} aria-label={t('sidebar.newSession')} onClick={() => { void useChatStore.getState().newSession().catch(() => {}); }}><Icon name="plus" width="17" height="17" /></button></HoverTooltip>
 					<HoverTooltip title={t('sidebar.settings')}><button className="pd-icon-button pd-pai-settings" type="button" aria-label={t('sidebar.settings')} onClick={() => { setSettingsInitialPage('general'); setSettingsOpen(true); }}><Icon name="settings" width="17" height="17" /></button></HoverTooltip>
 				</div>} /></div>
@@ -582,6 +593,7 @@ export function AppShell() {
 	);
 	return (
 		<ExtensionDialogHost chatVisible={mainView === 'chat'} notificationTarget={notificationTarget} globalNotices={MAIN_GLOBAL_NOTICES}>
+		<WorkbenchSubagentsProvider visible={workbenchOpen && mainView === 'chat' && workbenchTab === 'subagents'} onOpen={() => openWorkbenchTab('subagents')} onClose={closeWorkbench}>
 		<div className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}`} style={{ '--pd-sidebar-width': `${sidebarWidth}px`, '--pd-workbench-width': `${effectiveWorkbenchWidth}px` } as CSSProperties}>
 			{!paneMode && !paiMode && <CcSwitchImportReceiver />}
 			<LoadedSessionSwitcher onNavigate={() => setMainView('chat')} />
@@ -641,6 +653,7 @@ export function AppShell() {
 			<ResultFilePreviewDialogRoot />
 			{windowClosePrompt && <WindowCloseDialog key={windowClosePrompt.id} prompt={windowClosePrompt} onRespond={respondWindowClose} />}
 		</div>
+		</WorkbenchSubagentsProvider>
 		</ExtensionDialogHost>
 	);
 }

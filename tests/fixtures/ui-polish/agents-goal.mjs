@@ -1,5 +1,5 @@
-// Subagent and goal surfaces: the transcript's child-agent cards, the fleet strip
-// above the composer and the goal beacon, collapsed and expanded, in both themes.
+// Subagent and goal surfaces: inline child-agent activity, the shared workbench
+// and the goal beacon, collapsed and expanded, in both themes.
 // node tests/fixtures/model-settings/run.mjs --run --theme=dark --scenario=../ui-polish/agents-goal.mjs
 // node tests/fixtures/model-settings/run.mjs --run --theme=light --scenario=../ui-polish/agents-goal.mjs
 function seedAgentsAndGoals() {
@@ -69,7 +69,7 @@ export default async function agentsGoalScenarios(review) {
 
   await review.evaluate(`(${seedAgentsAndGoals.toString()})()`);
   await review.click('.pd-turn-summary');
-  await review.waitFor('Boolean(document.querySelector(".pd-goal-beacon")) && Boolean(document.querySelector(".pd-fleet-card")) && document.querySelectorAll(".pd-subagent-item").length === 2');
+  await review.waitFor('Boolean(document.querySelector(".pd-goal-beacon")) && !document.querySelector(".pd-fleet-card") && document.querySelectorAll(".pd-subagent-item").length === 2');
   await review.evaluate('document.querySelector(".pd-composer-shell > textarea")?.blur()');
   await review.screenshot(`agents-01-collapsed-${theme}`);
 
@@ -78,7 +78,8 @@ export default async function agentsGoalScenarios(review) {
   await review.screenshot(`agents-02-goal-open-${theme}`);
   await review.click('.pd-goal-strip');
 
-  await review.click('.pd-fleet-strip');
+  await review.click('.pd-conversation-summary-btn');
+  await review.click('.pd-summary-subagents-trigger');
   await review.waitFor('Boolean(document.querySelector(".pd-fleet-sidepanel .pd-fleet-node"))');
   await review.screenshot(`agents-03-fleet-open-${theme}`);
 }

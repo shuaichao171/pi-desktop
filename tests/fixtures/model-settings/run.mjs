@@ -187,7 +187,7 @@ try {
       const revision = ++fixtureReload;
       ({ identifier: scenarioScript } = await send('Page.addScriptToEvaluateOnNewDocument', { source: `${source}\nwindow.__reviewFixtureReload = ${revision};` }));
       await send('Page.reload');
-      await waitFor(`window.__reviewFixtureReload === ${revision} && window.__modelReview?.ready === true && Boolean(document.querySelector('.pd-activity-bar, .pd-app-shell.is-pai'))`);
+      await waitFor(`window.__reviewFixtureReload === ${revision} && window.__modelReview?.ready === true && Boolean(document.querySelector('.pd-activity-bar, .pd-app-shell.is-pai, .pd-app-shell.is-pane'))`);
       await settle();
       logs.steps.push({ fixtureReload: revision });
     },
