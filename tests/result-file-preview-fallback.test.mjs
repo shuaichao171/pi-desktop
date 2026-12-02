@@ -1,0 +1,295 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { test } from 'node:test';
+import vm from 'node:vm';
+import * as resultFileContext from '../packages/ui/src/resultFileContext.ts';
+
+const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
+const ts = require('typescript');
+const source = ts.transpileModule(readFileSync(new URL('../packages/ui/src/components/ResultFilePreviewDialog.tsx', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const preview = (kind, extra = {}) => ({ path: '/resolved/report.bin', name: 'report.bin', size: 100, kind, ...extra });
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
+function elements(node) {
+  if (!node || typeof node !== 'object') return [];
+  return [node, ...[node.props?.children].flat(Infinity).flatMap(elements)];
+}
+
+function mount({ read, reveal = async () => {}, target: initialTarget = { cwd: '/workspace', path: 'report.bin' } }) {
+  const hooks = [], revealed = [], opened = [], reads = [], listeners = new Set();
+  let cursor = 0, dirty = false, closes = 0, target = initialTarget;
+  const slot = () => hooks[cursor++] ?? (hooks[cursor - 1] = {});
+  const bridge = {
+    previewResultFile(value) { reads.push(structuredClone(value)); return Promise.resolve().then(() => read(value)); },
+    revealResultFile(value) { revealed.push(structuredClone(value)); return Promise.resolve().then(() => reveal(value)); },
+    openResultFile: async value => { opened.push(structuredClone(value)); },
+  };
+  const state = { bridge, cwd: '/workspace', sessionId: 'session-1', sessionPath: '/sessions/one.jsonl', navigationRequestId: 0 };
+  const exports = {};
+  const jsx = (type, props) => ({ type, props });
+  vm.runInNewContext(source, {
+    exports, document: { body: {}, activeElement: null }, HTMLElement: class {},
+    require(specifier) {
+      if (specifier === 'react') return {
+        lazy: () => 'OfficeFilePreview', Suspense: 'Suspense',
+        useId: () => 'preview-title',
+        useCallback(callback, deps) {
+          const item = slot();
+          if (!item.deps || deps.some((value, index) => !Object.is(value, item.deps[index]))) { item.deps = deps; item.value = callback; }
+          return item.value;
+        },
+        useRef(initial) { const item = slot(); if (!('current' in item)) item.current = initial; return item; },
+        useState(initial) {
+          const item = slot();
+          if (!('value' in item)) item.value = typeof initial === 'function' ? initial() : initial;
+          return [item.value, value => {
+            const next = typeof value === 'function' ? value(item.value) : value;
+            if (!Object.is(next, item.value)) { item.value = next; dirty = true; }
+          }];
+        },
+        useEffect(callback, deps) {
+          const item = slot();
+          if (!item.deps || deps.length !== item.deps.length || deps.some((value, index) => !Object.is(value, item.deps[index]))) {
+            item.deps = deps; item.callback = callback; item.pending = true;
+          }
+        },
+      };
+      if (specifier === 'react/jsx-runtime') return { jsx, jsxs: jsx };
+      if (specifier === 'react-dom') return { createPortal: node => node };
+      if (specifier === '../store') return {
+        useChatStore: Object.assign(select => select(state), {
+          getState: () => state,
+          subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+        }),
+      };
+      if (specifier === '../resultFileContext') return resultFileContext;
+      if (specifier === '../i18n') return { useT: () => ({ t: key => key, locale: 'en' }) };
+      return new Proxy({}, { get: (_object, property) => String(property) });
+    },
+  });
+  const render = () => {
+    for (let round = 0; round < 30; round++) {
+      cursor = 0; dirty = false;
+      const tree = exports.ResultFilePreviewDialog({ target, onClose() { closes++; } });
+      for (const item of hooks) if (item.pending) {
+        item.pending = false; item.cleanup?.(); item.cleanup = item.callback();
+      }
+      if (!dirty) return elements(tree);
+    }
+    throw new Error('Preview render did not converge');
+  };
+  return {
+    render, revealed, opened, reads,
+    get closes() { return closes; },
+    async settle() { let nodes; for (let index = 0; index < 4; index++) { await flush(); nodes = render(); } return nodes; },
+    setTarget(next) { target = next; return render(); },
+    switchSession() { state.sessionId = 'session-2'; state.sessionPath = '/sessions/two.jsonl'; for (const notify of listeners) notify(); },
+    unmount() { for (const item of hooks) item.cleanup?.(); },
+  };
+}
+
+test('blocked scripts keep their usable text preview without invoking the operating system', async t => {
+  const app = mount({ read: () => preview('text', { systemOpenBlocked: true, path: '/resolved/tool.py', text: 'print("hello")' }) });
+  t.after(app.unmount);
+  app.render();
+  const nodes = await app.settle();
+  assert.equal(nodes.find(node => node.type === 'WorkbenchTextView')?.props.text, 'print("hello")');
+  assert.deepEqual(app.revealed, []);
+  assert.deepEqual(app.opened, []);
+  assert.equal(app.closes, 0);
+});
+
+test('unsupported ordinary files retain the preview fallback UI', async t => {
+  const app = mount({ read: () => preview('unsupported', { path: '/resolved/archive.zip', reason: 'unsupported' }) });
+  t.after(app.unmount);
+  app.render();
+  const nodes = await app.settle();
+  assert.ok(nodes.some(node => node.type === 'strong' && node.props.children === 'filePreview.none'));
+  assert.deepEqual(app.revealed, []);
+  assert.deepEqual(app.opened, []);
+  assert.equal(app.closes, 0);
+});
+
+test('blocked unsupported files reveal the resolved candidate and close the preview', async t => {
+  const target = { cwd: '/workspace', path: 'report.txt', candidates: ['/other/tool.exe'], line: 2 };
+  const app = mount({ target, read: () => preview('unsupported', { systemOpenBlocked: true, path: '/other/tool.exe' }) });
+  t.after(app.unmount);
+  app.render();
+  await app.settle();
+  assert.deepEqual(app.revealed, [{ ...target, path: '/other/tool.exe', candidates: undefined }]);
+  assert.deepEqual(app.opened, [], 'blocked files must never reach the default application');
+  assert.equal(app.closes, 1);
+});
+
+test('failed automatic reveal keeps the error visible and does not retry on rerender', async t => {
+  const app = mount({ read: () => preview('unsupported', { systemOpenBlocked: true }), reveal: async () => { throw new Error('Explorer unavailable'); } });
+  t.after(app.unmount);
+  app.render();
+  let nodes = await app.settle();
+  for (let index = 0; index < 5; index++) { app.render(); nodes = await app.settle(); }
+  assert.equal(app.revealed.length, 1);
+  assert.equal(app.closes, 0);
+  assert.ok(nodes.some(node => node.props?.role === 'alert' && String(node.props.children).includes('Explorer unavailable')));
+  assert.deepEqual(app.opened, []);
+});
+
+test('retrying a failed media preview does not reveal its stale result while the new read is pending', async t => {
+  const retryRead = deferred();
+  let reads = 0;
+  const app = mount({
+    read: () => ++reads === 1 ? preview('image', { systemOpenBlocked: true, dataUrl: 'data:image/png;base64,AAAA' }) : retryRead.promise,
+    reveal: async () => { throw new Error('Explorer unavailable'); },
+  });
+  t.after(app.unmount);
+  app.render();
+  const image = (await app.settle()).find(node => node.type === 'img');
+  image.props.onError();
+  const failedNodes = app.render();
+  assert.equal(app.revealed.length, 1);
+  // Let the rejected reveal enqueue its final busy/error updates, then retry
+  // before that render. Both effects see the old image on the retry commit.
+  await flush();
+  const retryButton = failedNodes.find(node => node.type === 'button' && node.props.children === 'filePreview.retry');
+  assert.ok(retryButton);
+  retryButton.props.onClick();
+  app.render();
+  await app.settle();
+  assert.equal(reads, 2);
+  assert.equal(app.revealed.length, 1, 'the new request must not reuse the old image or its decode failure');
+  assert.equal(app.closes, 0);
+  retryRead.resolve(preview('image', { systemOpenBlocked: true, dataUrl: 'data:image/png;base64,BBBB' }));
+  const loadedNodes = await app.settle();
+  assert.equal(loadedNodes.find(node => node.type === 'img')?.props.src, 'data:image/png;base64,BBBB');
+  assert.equal(app.revealed.length, 1, 'the usable retry result must remain previewed');
+  assert.deepEqual(app.opened, []);
+});
+
+test('a preview request superseded by another file cannot reveal its late result', async t => {
+  const old = deferred();
+  const app = mount({ read: target => target.path === 'report.bin' ? old.promise : preview('text', { path: '/resolved/new.txt', text: 'new file' }) });
+  t.after(app.unmount);
+  app.render();
+  await flush();
+  app.setTarget({ cwd: '/workspace', path: 'new.txt' });
+  await app.settle();
+  old.resolve(preview('unsupported', { systemOpenBlocked: true }));
+  const nodes = await app.settle();
+  assert.equal(nodes.find(node => node.type === 'WorkbenchTextView')?.props.text, 'new file');
+  assert.deepEqual(app.revealed, []);
+  assert.equal(app.closes, 0);
+});
+
+test('switching conversations prevents a pending blocked preview from revealing a file', async t => {
+  const pending = deferred();
+  const app = mount({ read: () => pending.promise });
+  t.after(app.unmount);
+  app.render();
+  await flush();
+  app.switchSession();
+  pending.resolve(preview('unsupported', { systemOpenBlocked: true }));
+  await app.settle();
+  assert.deepEqual(app.revealed, []);
+  assert.equal(app.closes, 1, 'the context switch closes the dialog without launching Explorer');
+});
+
+test('preview lookup errors do not reveal an unverified target', async t => {
+  const app = mount({ read: async () => { throw new Error('ENOENT: missing file'); } });
+  t.after(app.unmount);
+  app.render();
+  const nodes = await app.settle();
+  assert.ok(nodes.some(node => node.type === 'p' && String(node.props.children).includes('ENOENT')));
+  assert.deepEqual(app.revealed, []);
+  assert.equal(app.closes, 0);
+});
+
+for (const [kind, type, dataUrl] of [['image', 'img', 'data:image/png;base64,AAAA'], ['pdf', 'iframe', 'data:application/pdf;base64,AAAA']]) {
+  test(`a blocked ${kind} reveals only after the media preview fails`, async t => {
+    const app = mount({ read: () => preview(kind, { systemOpenBlocked: true, dataUrl }) });
+    t.after(app.unmount);
+    app.render();
+    const nodes = await app.settle();
+    assert.equal(app.revealed.length, 0, 'a usable media preview stays in the application');
+    const media = nodes.find(node => node.type === type);
+    assert.ok(media);
+    media.props.onError();
+    app.render();
+    await app.settle();
+    assert.equal(app.revealed.length, 1);
+    assert.equal(app.closes, 1);
+    assert.deepEqual(app.opened, []);
+  });
+}
+
+test('blocked application directories are revealed rather than launched', async t => {
+  const app = mount({ read: () => preview('directory', { systemOpenBlocked: true, path: '/resolved/Tool.app' }) });
+  t.after(app.unmount);
+  app.render();
+  await app.settle();
+  assert.equal(app.revealed[0]?.path, '/resolved/Tool.app');
+  assert.equal(app.closes, 1);
+  assert.deepEqual(app.opened, []);
+});
+
+for (const systemOpenBlocked of [true, false]) {
+  test(`a rendering failure ${systemOpenBlocked ? 'reveals a blocked file' : 'keeps ordinary files inside the error UI'}`, async t => {
+    const app = mount({ read: () => preview('text', { systemOpenBlocked, text: 'document' }) });
+    t.after(app.unmount);
+    app.render();
+    const nodes = await app.settle();
+    assert.equal(app.revealed.length, 0);
+    const boundary = nodes.find(node => node.type === 'ScopedErrorBoundary');
+    assert.equal(typeof boundary?.props.onError, 'function');
+    boundary.props.onError();
+    app.render();
+    await app.settle();
+    assert.equal(app.revealed.length, systemOpenBlocked ? 1 : 0);
+    assert.equal(app.closes, systemOpenBlocked ? 1 : 0);
+    assert.deepEqual(app.opened, []);
+  });
+
+  test(`an Office parsing failure ${systemOpenBlocked ? 'reveals a blocked target' : 'does not launch Explorer for ordinary documents'}`, async t => {
+    const app = mount({ read: () => preview('office', { systemOpenBlocked, officeFormat: 'docx', bytesBase64: 'UEsDBA==' }) });
+    t.after(app.unmount);
+    app.render();
+    const nodes = await app.settle();
+    assert.equal(app.revealed.length, 0);
+    const office = nodes.find(node => node.type === 'OfficeFilePreview');
+    assert.equal(typeof office?.props.onPreviewError, 'function');
+    office.props.onPreviewError();
+    app.render();
+    await app.settle();
+    assert.equal(app.revealed.length, systemOpenBlocked ? 1 : 0);
+    assert.equal(app.closes, systemOpenBlocked ? 1 : 0);
+    assert.deepEqual(app.opened, []);
+  });
+}
+
+for (const revealFinishesFirst of [true, false]) {
+  test(`manual reveal before preview completion suppresses duplicate automatic reveal (${revealFinishesFirst ? 'reveal resolves first' : 'preview resolves first'})`, async t => {
+    const reading = deferred(), revealing = deferred();
+    const app = mount({ read: () => reading.promise, reveal: () => revealing.promise });
+    t.after(app.unmount);
+    const nodes = app.render();
+    const button = nodes.find(node => node.type === 'button' && [node.props.children].flat(Infinity).includes('filePreview.reveal'));
+    assert.ok(button);
+    button.props.onClick();
+    app.render();
+    assert.equal(app.revealed.length, 1);
+    if (revealFinishesFirst) { revealing.resolve(); await app.settle(); }
+    reading.resolve(preview('unsupported', { systemOpenBlocked: true }));
+    await app.settle();
+    if (!revealFinishesFirst) { revealing.resolve(); await app.settle(); }
+    app.render();
+    await app.settle();
+    assert.equal(app.revealed.length, 1, 'the automatic fallback must not repeat a manual reveal for the same preview request');
+    assert.deepEqual(app.opened, []);
+    assert.equal(app.closes, 0, 'manual reveal keeps its existing dialog behavior');
+  });
+}

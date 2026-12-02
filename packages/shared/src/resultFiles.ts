@@ -21,6 +21,8 @@ export interface ResultFilePreview {
   bytesBase64?: string;
   truncated?: boolean;
   reason?: 'too-large' | 'unsupported';
+  /** The OS file association could execute this file; preview or reveal it instead. */
+  systemOpenBlocked?: boolean;
 }
 
 export interface ResultFilesBridge {

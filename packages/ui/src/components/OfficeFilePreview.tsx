@@ -8,7 +8,7 @@ function Paragraph({ value }: { value: OfficeParagraph }) {
 }
 function columnName(index: number): string { let name = ''; for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) name = String.fromCharCode(65 + (n - 1) % 26) + name; return name; }
 
-export default function OfficeFilePreview({ bytesBase64, format }: { bytesBase64: string; format: 'docx' | 'xlsx' | 'pptx' }) {
+export default function OfficeFilePreview({ bytesBase64, format, onPreviewError }: { bytesBase64: string; format: 'docx' | 'xlsx' | 'pptx'; onPreviewError?: () => void }) {
   const { t, locale } = useT();
   const [preview, setPreview] = useState<OfficePreview | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -28,6 +28,7 @@ export default function OfficeFilePreview({ bytesBase64, format }: { bytesBase64
     } catch (cause) { clearTimeout(timeout); setError(cause instanceof Error ? cause.message : String(cause)); worker?.terminate(); }
     return () => { active = false; clearTimeout(timeout); worker?.terminate(); };
   }, [bytesBase64, format, locale]);
+  useEffect(() => { if (error) onPreviewError?.(); }, [error, onPreviewError]);
   if (error) return <div className="pd-result-file-preview-state" role="alert"><strong>{t('officePreview.unavailable')}</strong><p>{error}</p></div>;
   if (!preview) return <div className="pd-result-file-preview-state" role="status"><p>{t('officePreview.reading')}</p></div>;
   const sheet = preview.format === 'xlsx' ? preview.sheets[sheetIndex] : undefined;

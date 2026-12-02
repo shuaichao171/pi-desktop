@@ -4,7 +4,7 @@ import { useT } from '../i18n';
 import { ErrorDetails } from './ErrorDetails';
 import { Icon } from './Icons';
 
-export interface ScopedErrorBoundaryProps { children: ReactNode; scope: UiDiagnosticEvent['scope']; resetKeys?: readonly unknown[]; onReset?: () => void }
+export interface ScopedErrorBoundaryProps { children: ReactNode; scope: UiDiagnosticEvent['scope']; resetKeys?: readonly unknown[]; onReset?: () => void; onError?: () => void }
 export function resetKeysChanged(previous: readonly unknown[] = [], current: readonly unknown[] = []): boolean {
   return previous.length !== current.length || previous.some((value, index) => !Object.is(value, current[index]));
 }
@@ -17,6 +17,7 @@ function ScopedFailure({ error, scope, onRetry }: { error: Error; scope: UiDiagn
 export class ScopedErrorBoundary extends Component<ScopedErrorBoundaryProps, { error: Error | null }> {
   state: { error: Error | null } = { error: null };
   static getDerivedStateFromError(error: unknown) { return { error: asError(error) }; }
+  componentDidCatch() { this.props.onError?.(); }
   componentDidUpdate(previous: ScopedErrorBoundaryProps) {
     if (this.state.error && (previous.scope !== this.props.scope || resetKeysChanged(previous.resetKeys, this.props.resetKeys))) this.setState({ error: null });
   }

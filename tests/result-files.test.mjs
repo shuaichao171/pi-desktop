@@ -94,6 +94,39 @@ test('Python result files remain previewable but never reach the OS file associa
   assert.equal((await service.previewResultFile({ cwd, path: join(root, 'script.py') })).text, 'print("hello")');
 });
 
+test('previews identify blocked system handlers without hiding readable script content', async t => {
+  const { root, cwd, service } = fixture(t);
+  writeFileSync(join(cwd, 'script.py'), 'print("hello")');
+  writeFileSync(join(cwd, 'script.pyc'), Buffer.from([0, 1, 2, 3]));
+  writeFileSync(join(cwd, 'installer.exe'), 'MZ');
+  writeFileSync(join(cwd, 'archive.zip'), Buffer.from([0, 1, 2, 3]));
+  mkdirSync(join(cwd, 'Tool.app'));
+  for (const [path, kind, blocked] of [
+    ['script.py', 'text', true], ['script.pyc', 'unsupported', true],
+    ['installer.exe', 'unsupported', true], ['archive.zip', 'unsupported', undefined],
+    ['Tool.app', 'directory', true],
+  ]) {
+    const preview = await service.previewResultFile({ cwd, path });
+    assert.equal(preview.kind, kind, path);
+    assert.equal(preview.systemOpenBlocked, blocked, path);
+  }
+  assert.equal((await service.previewResultFile({ cwd, path: 'script.py' })).text, 'print("hello")');
+
+  // Both the named link and a resolved fallback participate in the open guard.
+  const binary = join(root, 'elsewhere.pyc');
+  const text = join(root, 'elsewhere.txt');
+  writeFileSync(binary, Buffer.from([0, 1, 2, 3]));
+  writeFileSync(text, 'readable');
+  const fallback = await service.previewResultFile({ cwd, path: 'report.txt', candidates: [binary] });
+  assert.equal(fallback.path, realpathSync.native(binary));
+  assert.equal(fallback.kind, 'unsupported');
+  assert.equal(fallback.systemOpenBlocked, true);
+  const namedScript = await service.previewResultFile({ cwd, path: 'missing.py', candidates: [text] });
+  assert.equal(namedScript.kind, 'text');
+  assert.equal(namedScript.systemOpenBlocked, true);
+  assert.equal(namedScript.text, 'readable');
+});
+
 test('result file requests reject URLs, devices, invalid locations and missing files', async t => {
   const { cwd, service } = fixture(t);
   const requests = [null, [], {}, { cwd: '.', path: 'file.txt' }, { cwd, path: '' }, { cwd, path: 'a\0b' },

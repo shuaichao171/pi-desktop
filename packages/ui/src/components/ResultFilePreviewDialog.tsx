@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useId, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { ResultFilePreview, ResultFileTarget } from '@pidesktop/shared';
 import { resultFileSessionSnapshot, sameResultFileSession } from '../resultFileContext';
@@ -32,16 +32,18 @@ export function ResultFilePreviewDialog({ target, onClose }: { target: ResultFil
 	const closed = useRef(false);
 	const request = useRef(0);
 	const actionLock = useRef(false);
+	const automaticRevealRequest = useRef<number | null>(null);
 	const closeCallback = useRef(onClose);
 	closeCallback.current = onClose;
 	const origin = useRef(resultFileSessionSnapshot(useChatStore.getState()));
 	const [retry, setRetry] = useState(0);
-	const [result, setResult] = useState<{ key: string; preview: ResultFilePreview } | null>(null);
+	const [result, setResult] = useState<{ key: string; requestId: number; preview: ResultFilePreview } | null>(null);
 	const [loadError, setLoadError] = useState<string | null>(null);
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [busy, setBusy] = useState<'open' | 'reveal' | null>(null);
 	const [zoom, setZoom] = useState<number | null>(null);
 	const [mediaError, setMediaError] = useState(false);
+	const previewFailed = useCallback(() => setMediaError(true), []);
 	const targetKey = JSON.stringify([target.cwd, target.path, target.line, target.column]);
 	const preview = result?.key === targetKey ? result.preview : null;
 	const name = preview?.name ?? fileName(target.path);
@@ -98,15 +100,37 @@ export function ResultFilePreviewDialog({ target, onClose }: { target: ResultFil
 		}
 		const current = () => isCurrentContext() && request.current === currentRequest;
 		void bridge.previewResultFile(target).then(value => {
-			if (current()) setResult({ key: targetKey, preview: value });
+			if (current()) setResult({ key: targetKey, requestId: currentRequest, preview: value });
 		}).catch((cause: unknown) => { if (current()) setLoadError(errorMessage(cause)); });
 		return () => { if (request.current === currentRequest) request.current++; };
 	}, [bridge, targetKey, retry]);
+
+	useEffect(() => {
+		if (!bridge || !preview?.systemOpenBlocked || result?.requestId !== request.current || !isCurrentContext() || actionLock.current) return;
+		const unavailable = mediaError || preview.kind === 'unsupported' || preview.kind === 'directory'
+			|| (preview.kind === 'image' && !imageSource)
+			|| (preview.kind === 'pdf' && !pdfSource);
+		const currentRequest = request.current;
+		if (!unavailable || automaticRevealRequest.current === currentRequest) return;
+		automaticRevealRequest.current = currentRequest;
+		actionLock.current = true; setBusy('reveal'); setActionError(null);
+		// Use the resolved path: a relative mention may have matched a fallback
+		// outside the workspace. Never try the blocked system file association.
+		void bridge.revealResultFile({ ...target, path: preview.path, candidates: undefined }).then(() => {
+			if (isCurrentContext() && request.current === currentRequest) close();
+		}).catch((cause: unknown) => {
+			if (isCurrentContext() && request.current === currentRequest) setActionError(errorMessage(cause));
+		}).finally(() => {
+			actionLock.current = false;
+			if (isCurrentContext()) setBusy(null);
+		});
+	}, [bridge, result, mediaError, busy]);
 
 	async function act(action: 'open' | 'reveal') {
 		if (!bridge || actionLock.current || !isCurrentContext()) return;
 		const currentRequest = request.current;
 		actionLock.current = true; setBusy(action); setActionError(null);
+		if (action === 'reveal') automaticRevealRequest.current = currentRequest;
 		try {
 			await (action === 'open' ? bridge.openResultFile(target) : bridge.revealResultFile(target));
 		} catch (cause) {
@@ -151,14 +175,14 @@ export function ResultFilePreviewDialog({ target, onClose }: { target: ResultFil
 			<button type="button" disabled={!bridge || busy !== null} onClick={() => void act('reveal')}><Icon name="folder" width="14" height="14" />{busy === 'reveal' ? t('filePreview.opening') : t('filePreview.reveal')}</button>
 		</div>
 		{actionError && <p className="pd-result-file-preview-error" role="alert">{actionError}</p>}
-		<ScopedErrorBoundary scope="preview" resetKeys={[targetKey, retry]}><div className={`pd-result-file-preview-body${preview ? ` is-${preview.kind}` : ''}${markdown ? ' is-markdown' : ''}`} aria-busy={loading}>
+		<ScopedErrorBoundary scope="preview" resetKeys={[targetKey, retry]} onError={previewFailed} onReset={retryPreview}><div className={`pd-result-file-preview-body${preview ? ` is-${preview.kind}` : ''}${markdown ? ' is-markdown' : ''}`} aria-busy={loading}>
 			{loadError ? <div className="pd-result-file-preview-state" role="alert"><Icon name="file" width="32" height="32" /><strong>{t('filePreview.failed')}</strong><p>{loadError}</p><button type="button" onClick={retryPreview}>{t('filePreview.retry')}</button></div> : loading ?
 				<div className="pd-result-file-preview-state" role="status"><p>{t('filePreview.loading')}</p></div> : preview?.kind === 'text' ?
 				<WorkbenchTextView key={`${targetKey}:${retry}`} path={preview.path} text={preview.text ?? ''} omitted={preview.truncated} onQuote={(quote) => requestCodeQuote({ cwd: target.cwd, path: target.path, ...quote })} /> : preview?.kind === 'image' ? <>
 					<div className="pd-result-file-preview-zoom"><button type="button" aria-pressed={zoom === null} onClick={() => setZoom(null)}>{t('filePreview.fitToWindow')}</button><button type="button" aria-pressed={zoom === 1} onClick={() => setZoom(1)}>100%</button><button type="button" aria-label={t('filePreview.zoomOut')} disabled={zoom === .25} onClick={() => changeZoom(-.25)}>−</button><output>{zoom === null ? t('filePreview.fit') : `${Math.round(zoom * 100)}%`}</output><button type="button" aria-label={t('filePreview.zoomIn')} disabled={zoom === 4} onClick={() => changeZoom(.25)}>+</button></div>
 					{mediaError || !imageSource ? <div className="pd-result-file-preview-state" role="alert"><p>{t('filePreview.imageFailed')}</p><button type="button" onClick={retryPreview}>{t('filePreview.retry')}</button></div> : <div className={`pd-result-file-preview-image${zoom === null ? ' is-fit' : ''}`}><img key={`${targetKey}:${retry}`} src={imageSource} alt={name} style={zoom === null ? undefined : { zoom }} onError={() => setMediaError(true)} /></div>}
 				</> : preview?.kind === 'office' && preview.bytesBase64 && preview.officeFormat ?
-				<Suspense fallback={<div className="pd-result-file-preview-state" role="status">{t('filePreview.loading')}</div>}><OfficeFilePreview key={`${targetKey}:${retry}`} bytesBase64={preview.bytesBase64} format={preview.officeFormat} /></Suspense> : preview?.kind === 'pdf' && pdfSource && !mediaError ?
+				<Suspense fallback={<div className="pd-result-file-preview-state" role="status">{t('filePreview.loading')}</div>}><OfficeFilePreview key={`${targetKey}:${retry}`} bytesBase64={preview.bytesBase64} format={preview.officeFormat} onPreviewError={previewFailed} /></Suspense> : preview?.kind === 'pdf' && pdfSource && !mediaError ?
 				<iframe className="pd-result-file-preview-pdf" title={`${t('filePreview.pdf')}: ${name}`} src={pdfSource} onError={() => setMediaError(true)} /> : preview?.kind === 'html' && htmlSource ?
 				<div className="pd-result-file-preview-html">
 					<p className="pd-result-file-preview-note">{t('filePreview.htmlStatic')}{preview.truncated ? t('filePreview.htmlTruncated') : null}</p>

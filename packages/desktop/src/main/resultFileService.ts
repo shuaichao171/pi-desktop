@@ -87,7 +87,7 @@ export class ResultFileService {
     if (!current || !sameDirectory(current, cwd)) throw new Error('对话已切换，请重新打开文件');
   }
 
-  private async resolveTarget(request: unknown): Promise<{ cwd: string; path: string }> {
+  private async resolveTarget(request: unknown): Promise<{ cwd: string; path: string; systemOpenBlocked: boolean }> {
     const target = validateTarget(request);
     this.assertCurrent(target.cwd);
     const directory = await realpath(target.cwd);
@@ -111,14 +111,13 @@ export class ResultFileService {
     const info = await stat(path);
     if (!info.isFile() && !info.isDirectory()) throw new Error('此路径不是普通文件或文件夹');
     this.assertCurrent(target.cwd);
-    return { cwd: target.cwd, path };
+    return { cwd: target.cwd, path, systemOpenBlocked: isExecutableResultFile(target.path) || isExecutableResultFile(path) };
   }
 
   async openResultFile(request: unknown, openPath: (path: string) => Promise<string>): Promise<void> {
-    const requested = validateTarget(request).path;
     const target = await this.resolveTarget(request);
     // Check both the link text and the resolved file: a symlink must not hide a script.
-    if (isExecutableResultFile(requested) || isExecutableResultFile(target.path)) {
+    if (target.systemOpenBlocked) {
       throw new Error('出于安全考虑，不会直接运行可执行文件或脚本。请使用“打开所在位置”后自行确认。');
     }
     this.assertCurrent(target.cwd);
@@ -136,11 +135,12 @@ export class ResultFileService {
     const target = await this.resolveTarget(request);
     const info = await stat(target.path);
     this.assertCurrent(target.cwd);
-    const base = { path: target.path, name: basename(target.path), size: info.size };
+    const base = { path: target.path, name: basename(target.path), size: info.size, ...(target.systemOpenBlocked ? { systemOpenBlocked: true } : {}) };
     if (info.isDirectory()) return { ...base, kind: 'directory' };
     if (!info.isFile()) throw new Error('此路径不是普通文件');
-    const handle = await open(target.path, 'r');
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
     try {
+      handle = await open(target.path, 'r');
       const opened = await handle.stat();
       if (!opened.isFile()) throw new Error('此路径不是普通文件');
       base.size = opened.size;
@@ -188,8 +188,14 @@ export class ResultFileService {
       return text === null
         ? { ...base, kind: 'unsupported', reason: 'unsupported' }
         : { ...base, kind: 'text', text, truncated };
+    } catch (error) {
+      this.assertCurrent(target.cwd);
+      // A resolved executable that cannot be read should still offer a safe
+      // destination. The renderer reveals it instead of launching its handler.
+      if (target.systemOpenBlocked) return { ...base, kind: 'unsupported', reason: 'unsupported' };
+      throw error;
     } finally {
-      await handle.close();
+      await handle?.close();
       this.assertCurrent(target.cwd);
     }
   }
