@@ -78,7 +78,9 @@ export class AcpConnection {
 			markExited();
 		};
 		child.once('error', (error) => finish(null, null, error));
-		child.once('exit', (code, signal) => finish(code, signal));
+		// exit can precede the last stdout/stderr data. Wait for stdio to close
+		// before rejecting outstanding requests or discarding buffered frames.
+		child.once('close', (code, signal) => finish(code, signal));
 	}
 
 	/** Resolve and start the agent; throws when the executable cannot be found. */
