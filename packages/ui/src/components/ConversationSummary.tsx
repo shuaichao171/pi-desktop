@@ -85,12 +85,16 @@ export function ConversationSummary({
 	const subagentFleet = useChatStore((s) => s.subagentFleet);
 	const activities = useChatStore((s) => s.activities);
 	const fileChanges = useChatStore((s) => s.fileChanges);
-	const [open, setOpen] = useState(false);
+	const [openScope, setOpenScope] = useState<string | null>(null);
 	const [subagentsExpanded, setSubagentsExpanded] = useState(true);
 	const layout = useSummaryLayout();
 	const sessionId = useChatStore((s) => s.sessionId);
+	const scope = JSON.stringify([cwd, sessionId]);
+	// A previous conversation's open popover must not acknowledge this one's work.
+	const open = !layout?.wide && openScope === scope;
 	const docked = Boolean(layout?.docked && layout.dock);
 	const visible = docked || open;
+	const [seenSubagents, setSeenSubagents] = useState(() => new Map<string, Set<string>>());
 	const [gitStatus, setGitStatus] = useState<WorkspaceGitStatus | null>(null);
 	const [mcpSnapshot, setMcpSnapshot] = useState<UiMcpSnapshot | null>(null);
 	const [sourcesLoading, setSourcesLoading] = useState(false);
@@ -98,9 +102,9 @@ export function ConversationSummary({
 	const [branchRequest, setBranchRequest] = useState<BranchOpenRequest>();
 	const [featureRequest, setFeatureRequest] = useState<WorkbenchGitFeatureOpenRequest>();
 	const requestId = useRef(0);
-	useEffect(() => { setOpen(false); setGitStatus(null); setBranchRequest(undefined); setFeatureRequest(undefined); }, [cwd, bridge]);
+	useEffect(() => { setOpenScope(null); setGitStatus(null); setBranchRequest(undefined); setFeatureRequest(undefined); }, [cwd, bridge]);
 
-	useEffect(() => { setOpen(false); }, [layout?.wide, cwd, sessionId]);
+	useEffect(() => { setOpenScope(null); }, [layout?.wide, cwd, sessionId]);
 	useEffect(() => {
 		setGitStatus(null); setMcpSnapshot(null);
 		if (!visible) return;
@@ -172,12 +176,23 @@ export function ConversationSummary({
 		return rows;
 	}, [activities, subagentFleet, t]);
 
-	const activeSubagents = useMemo(() => {
+	const activeSubagentKeys = useMemo(() => {
 		if (subagentFleet) {
-			return flattenFleetAgents(subagentFleet.runs).filter(({ node }) => isSubagentFleetNodeActive(node)).length;
+			return flattenFleetAgents(subagentFleet.runs)
+				.filter(({ node }) => isSubagentFleetNodeActive(node))
+				.map(({ rootId, node }) => `fleet:${rootId}:${node.id}`);
 		}
-		return subagentRows.filter((row) => row.status === 'running').length;
+		return subagentRows.filter((row) => row.status === 'running').map((row) => row.key);
 	}, [subagentFleet, subagentRows]);
+	const activeSubagents = activeSubagentKeys.length;
+	const hasUnseenSubagents = activeSubagentKeys.some(key => !seenSubagents.get(scope)?.has(key));
+	useEffect(() => {
+		if (!visible || !hasUnseenSubagents) return;
+		// Reading the summary acknowledges task identities, not their streaming updates.
+		setSeenSubagents(previous => new Map(previous).set(scope, new Set([
+			...(previous.get(scope) ?? []), ...activeSubagentKeys,
+		])));
+	}, [visible, hasUnseenSubagents, scope, activeSubagentKeys]);
 
 	const sourceRows = useMemo<SummarySourceRow[]>(() => {
 		if (!mcpSnapshot) return [];
@@ -210,7 +225,7 @@ export function ConversationSummary({
 	const visibleSources = sourceRows.slice(0, 5);
 
 	function close() {
-		setOpen(false);
+		setOpenScope(null);
 	}
 	function repositoryAction(action: SummaryRepositoryAction) {
 		const anchor = triggerRef.current;
@@ -298,9 +313,9 @@ export function ConversationSummary({
 						</div>);
 	return <>
 		<HoverTooltip title={t('chat.summary.label')}>
-			<button ref={triggerRef} type="button" className={`pd-conversation-action-btn pd-conversation-summary-btn${visible ? ' is-active' : ''}${activeSubagents > 0 ? ' has-live-subagents' : ''}`}
+			<button ref={triggerRef} type="button" className={`pd-conversation-action-btn pd-conversation-summary-btn${visible ? ' is-active' : ''}${!visible && hasUnseenSubagents ? ' has-unseen-subagents' : ''}`}
 				aria-label={t('chat.summary.label')} aria-haspopup={layout?.wide ? undefined : 'dialog'} aria-expanded={visible}
-				onClick={() => { if (layout?.wide) layout.toggleDock(); else setOpen(value => !value); }}>
+				onClick={() => { if (layout?.wide) layout.toggleDock(); else setOpenScope(value => value === scope ? null : scope); }}>
 				<Icon name="summary" width="16" height="16" />
 			</button>
 		</HoverTooltip>

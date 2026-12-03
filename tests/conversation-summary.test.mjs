@@ -18,7 +18,7 @@ const textOf = node => node == null || node === false ? '' : typeof node !== 'ob
 
 function mount({ width = 1000, fleet = null, bridge = null } = {}) {
   const hooks = new Map(), pending = [], observers = new Set(), panelCalls = [];
-  const state = { bridge, subagentFleet: fleet, activities: [], fileChanges: [], sessionId: 'session-one' };
+  const state = { bridge, subagentFleet: fleet, activities: [], fileChanges: [], sessionId: 'session-one', cwd: '/workspace/project' };
   let activeHooks, cursor, dirty = true, layout, dock, tree, currentWidth = width;
   const dockElement = { parentElement: { getBoundingClientRect: () => ({ width: currentWidth }) } };
   const triggerElement = { id: 'summary-trigger' };
@@ -83,7 +83,7 @@ function mount({ width = 1000, fleet = null, bridge = null } = {}) {
       provider.type.context.current = provider.props.value;
       dock = renderComponent('dock', layout.ConversationSummaryDock);
       dock.props.ref(dockElement);
-      tree = renderComponent('summary', summary.ConversationSummary, { cwd: '/workspace/project' });
+      tree = renderComponent('summary', summary.ConversationSummary, { cwd: state.cwd });
       const trigger = elements(tree).find(node => node.type === 'button' && node.props.className?.includes('pd-conversation-summary-btn'));
       trigger.props.ref.current = triggerElement;
       while (pending.length) pending.shift()();
@@ -191,6 +191,95 @@ test('source reads from a previous conversation cannot replace the new summary',
   requests[0](snapshot('Obsolete source')); await flush();
   assert.ok(app.render().some(node => textOf(node) === 'Current source'));
   assert.ok(!app.render().some(node => textOf(node).includes('Obsolete source')));
+});
+
+const runningAgent = (id, extra = {}) => ({ id, kind: 'subagent', label: id, state: 'running', ...extra });
+const hasSummaryDot = app => app.trigger().props.className.split(' ').includes('has-unseen-subagents');
+
+test('opening the summary acknowledges active agents without changing their running count', t => {
+  const app = mount({ fleet: { runs: [runningAgent('first')] } });
+  t.after(() => app.dispose());
+  assert.equal(hasSummaryDot(app), true);
+  app.click('pd-conversation-summary-btn');
+  assert.equal(hasSummaryDot(app), false, 'viewing the summary clears its dot');
+  assert.ok(textOf(app.find('pd-summary-agent-counts')).includes('chat.summary.subagentsRunning:1'));
+  app.click('pd-conversation-summary-btn');
+  assert.equal(hasSummaryDot(app), false, 'closing the summary does not restore an acknowledged dot');
+
+  app.state.subagentFleet = { generatedAt: 200, runs: [runningAgent('first', {
+    updatedAt: 200, activity: { currentTool: 'read', toolCount: 3 },
+  })] };
+  assert.equal(hasSummaryDot(app), false, 'progress snapshots for the same agent do not notify again');
+  app.state.subagentFleet = { runs: [runningAgent('second', { state: 'queued' })] };
+  assert.equal(hasSummaryDot(app), true, 'a new agent notifies even when the active count is unchanged');
+  app.click('pd-conversation-summary-btn');
+  assert.equal(hasSummaryDot(app), false);
+  app.state.subagentFleet = { runs: [runningAgent('second')] };
+  app.click('pd-conversation-summary-btn');
+  assert.equal(hasSummaryDot(app), false, 'queued-to-running is still the same acknowledged agent');
+});
+
+test('an unseen agent ceasing to run clears the summary dot', t => {
+  const app = mount({ fleet: { runs: [runningAgent('first')] } });
+  t.after(() => app.dispose());
+  assert.equal(hasSummaryDot(app), true);
+  app.state.subagentFleet = { runs: [runningAgent('first', { state: 'complete' })] };
+  assert.equal(hasSummaryDot(app), false);
+  app.state.subagentFleet = null;
+  assert.equal(hasSummaryDot(app), false);
+});
+
+test('visible summary rails acknowledge incoming agents and remain clear after narrowing', t => {
+  const app = mount({ width: 1400, fleet: { runs: [runningAgent('first')] } });
+  t.after(() => app.dispose());
+  assert.ok(app.portal());
+  assert.equal(hasSummaryDot(app), false);
+  app.state.subagentFleet = { runs: [runningAgent('first'), runningAgent('second')] };
+  assert.equal(hasSummaryDot(app), false, 'new agents arriving in a visible rail are already viewed');
+  app.resize(900);
+  assert.equal(hasSummaryDot(app), false, 'resizing does not make viewed agents unread');
+  app.state.subagentFleet = { runs: [runningAgent('first'), runningAgent('second'), runningAgent('third')] };
+  assert.equal(hasSummaryDot(app), true);
+  app.resize(1400);
+  assert.equal(hasSummaryDot(app), false);
+  app.click('pd-conversation-summary-btn');
+  assert.equal(hasSummaryDot(app), false, 'dismissing the visible rail preserves its acknowledgement');
+});
+
+test('an open summary cannot acknowledge another conversation and acknowledgements survive switching back', t => {
+  const app = mount({ fleet: { runs: [runningAgent('shared-id')] } });
+  t.after(() => app.dispose());
+  app.click('pd-conversation-summary-btn');
+  assert.equal(hasSummaryDot(app), false);
+  app.state.sessionId = 'session-two';
+  assert.equal(app.popover(), undefined);
+  assert.equal(hasSummaryDot(app), true, 'another conversation with the same agent id needs its own acknowledgement');
+  app.click('pd-conversation-summary-btn');
+  assert.equal(hasSummaryDot(app), false);
+  app.state.sessionId = 'session-one';
+  assert.equal(app.popover(), undefined);
+  assert.equal(hasSummaryDot(app), false, 'returning to a read conversation preserves its acknowledgement');
+  app.state.cwd = '/workspace/other-project';
+  assert.equal(hasSummaryDot(app), true, 'workspace identity also scopes acknowledgements');
+});
+
+test('legacy activity-only agents follow the same summary acknowledgement behavior', t => {
+  const app = mount();
+  t.after(() => app.dispose());
+  const activity = id => ({ id, title: id, status: 'running', subagent: { runId: id, agent: id } });
+  app.state.activities = [activity('first')];
+  assert.equal(hasSummaryDot(app), true);
+  app.click('pd-conversation-summary-btn');
+  assert.equal(hasSummaryDot(app), false);
+  app.state.activities = [activity('first'), activity('second')];
+  assert.equal(hasSummaryDot(app), false, 'agents arriving while the popover is open are viewed');
+  app.click('pd-conversation-summary-btn');
+  app.state.activities = [activity('first'), activity('second')];
+  assert.equal(hasSummaryDot(app), false, 'fresh objects do not create fresh notifications');
+  app.state.activities = [activity('third')];
+  assert.equal(hasSummaryDot(app), true);
+  app.state.activities = [{ ...activity('third'), status: 'done' }];
+  assert.equal(hasSummaryDot(app), false);
 });
 
 for (const kind of ['subagent', 'workflow']) {

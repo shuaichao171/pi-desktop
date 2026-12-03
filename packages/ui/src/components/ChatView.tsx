@@ -857,10 +857,12 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 					</button>
 				</div>
 				{!isEmpty && !sessionLoading && <ConversationRail messages={messages} getScrollElement={getScrollElement} markedIds={railMarkedIds ?? undefined} onJumpToMessage={jumpToMessage} />}
-				<GoalBeacon />
-				<BackgroundTasksBar />
-				<ProjectOfferBar />
-				<Composer header={showProjectBar ? <ComposerContextBar /> : undefined} onOpenModelManagement={onOpenModelManagement} />
+				<div className="pd-conversation-footer">
+					<GoalBeacon />
+					<BackgroundTasksBar />
+					<ProjectOfferBar />
+					<Composer header={showProjectBar ? <ComposerContextBar /> : undefined} onOpenModelManagement={onOpenModelManagement} />
+				</div>
 			</div>
 			<ConversationSummaryDock />
 			</div>

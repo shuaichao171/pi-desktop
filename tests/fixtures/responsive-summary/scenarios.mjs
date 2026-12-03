@@ -1,23 +1,91 @@
 // Owned renderer-only browser: no model calls, credentials or real projects.
-export default async function responsiveSummary(review) {
-  await review.reloadWithFixture(`(() => {
+function installSummaryFixture(messageCount = 12) {
     const f = window.__modelReview, now = Date.now();
-    f.snapshot.messages = [
-      { id: 'summary-user', order: 0, role: 'user', text: '检查摘要布局和子智能体任务。', status: 'done', timestamp: now - 60000 },
-      { id: 'summary-answer', order: 1, role: 'assistant', text: '已完成 13 项任务。你可以从摘要查看子智能体的历史记录。', status: 'done', timestamp: now },
-    ];
-    f.snapshot.historyTotal = 2;
+    f.snapshot.messages = Array.from({ length: messageCount }, (_, index) => ({
+      id: index === messageCount - 2 ? 'summary-user' : index === messageCount - 1 ? 'summary-answer' : `summary-message-${index}`,
+      order: index, role: index % 2 ? 'assistant' : 'user', status: 'done', timestamp: now - (messageCount - index) * 60000,
+      text: index === messageCount - 1 ? '已完成 13 项任务。你可以从摘要查看子智能体的历史记录。'
+        : `第 ${index + 1} 条布局记录。\n\n` + '检查摘要展开和关闭时，消息内容平滑让出空间，滚动条仍然留在聊天窗格的右边。'.repeat(9),
+    }));
+    f.snapshot.historyTotal = messageCount;
     f.snapshot.subagentFleet = { source: 'codex', generatedAt: now, omittedRuns: 0, omittedChildren: 0,
       runs: Array.from({length:13}, (_, i) => ({ id: 'summary-agent-' + i, kind: 'subagent', label: 'Review task ' + (i + 1), state: 'complete', startedAt: now - 90000000, endedAt: now - 86400000 })) };
     window.piDesktop.getWorkspaceGitStatus = async () => ({ isRepository: true, branch: 'main', entries: [], ahead: 0, behind: 0, truncated: false });
     window.piDesktop.listSlashCommands = async () => [{ name: 'subagents-inspect-rpc', description: 'Inspect', source: 'builtin' }];
-  })()`);
+}
+
+function installLayoutSampler() {
+  window.__summaryLayout?.stop();
+  const rect = selector => {
+    const box = document.querySelector(selector)?.getBoundingClientRect();
+    return box ? { left: box.left, right: box.right, width: box.width, height: box.height } : null;
+  };
+  const sample = () => {
+    const list = rect('.pd-message-list');
+    const card = document.querySelector('.pd-summary-dock .pd-summary-card')?.getBoundingClientRect();
+    const coveredContent = list && card && Boolean(document.elementFromPoint(list.right - 2, card.top + 24)?.closest('.pd-summary-dock'));
+    return {
+      surface: rect('.pd-conversation-surface'), transcript: rect('.pd-transcript'),
+      list, footer: rect('.pd-conversation-footer'),
+      composer: rect('.pd-composer-shell'), card: rect('.pd-summary-dock .pd-summary-card'), coveredContent,
+    };
+  };
+  let frame;
+  const helper = window.__summaryLayout = {
+    samples: [sample()],
+    stop() { cancelAnimationFrame(frame); },
+    summary() {
+      const samples = [...this.samples, sample()];
+      const first = samples[0], last = samples.at(-1);
+      const intermediates = (part, metric = box => box.width) => {
+        if (!first[part] || !last[part]) return 0;
+        const min = Math.min(metric(first[part]), metric(last[part])), max = Math.max(metric(first[part]), metric(last[part]));
+        return samples.filter(entry => entry[part] && metric(entry[part]) > min + 1 && metric(entry[part]) < max - 1).length;
+      };
+      return { first, last, frames: samples.length,
+        scrollbarEdgeDrift: Math.max(...samples.map(entry => Math.abs(entry.transcript.right - entry.surface.right))),
+        coveredContentFrames: samples.filter(entry => entry.coveredContent).length,
+        listIntermediateFrames: intermediates('list'), composerIntermediateFrames: intermediates('composer', box => (box.left + box.right) / 2) };
+    },
+  };
+  const tick = () => { helper.samples.push(sample()); frame = requestAnimationFrame(tick); };
+  frame = requestAnimationFrame(tick);
+}
+
+export default async function responsiveSummary(review) {
+  const scrollEdge = `(() => { const surface=document.querySelector('.pd-conversation-surface').getBoundingClientRect(); const scroller=document.querySelector('.pd-conversation-body.is-empty') ?? document.querySelector('.pd-transcript'); return Math.abs(surface.right-scroller.getBoundingClientRect().right)<=1; })()`;
+  const noOverlap = `(() => {
+    const card=document.querySelector('.pd-summary-dock .pd-summary-card').getBoundingClientRect();
+    const content=document.querySelector('.pd-message-list') ?? document.querySelector('.pd-empty-state');
+    const composer=document.querySelector('.pd-composer-shell').getBoundingClientRect();
+    return content.getBoundingClientRect().right<=card.left+1 && composer.right<=card.left+1;
+  })()`;
+  const finishMotion = async () => {
+    await review.evaluate('Promise.race([Promise.allSettled(document.getAnimations().filter(a => a.effect?.getTiming().iterations !== Infinity).map(a => a.finished)), new Promise(resolve => setTimeout(resolve, 1500))])');
+    await review.settle();
+  };
+  const checkLayout = async name => {
+    await review.assert(scrollEdge, `${name}: the native conversation scrollbar stays at the pane's right edge`);
+    await review.assert(noOverlap, `${name}: message and composer content leave room for the summary`);
+    await review.assert('document.documentElement.scrollWidth <= innerWidth', `${name}: no horizontal page overflow`);
+  };
+  const checkAnimation = async name => {
+    await finishMotion();
+    await review.evaluate('window.__summaryLayout.stop()');
+    await review.record(name, 'window.__summaryLayout.summary()');
+    await review.assert('window.__summaryLayout.summary().scrollbarEdgeDrift <= 1', `${name}: the scrollbar does not drift during motion`);
+    await review.assert('window.__summaryLayout.summary().coveredContentFrames === 0', `${name}: the appearing summary never intercepts the moving conversation`);
+    await review.assert('window.__summaryLayout.summary().listIntermediateFrames >= 2 && window.__summaryLayout.summary().composerIntermediateFrames >= 2', `${name}: messages resize and the composer moves through intermediate frames`);
+  };
+
+  await review.reloadWithFixture(`(${installSummaryFixture.toString()})()`);
   await review.reducedMotion(true);
   await review.viewport(1800, 1000);
   await review.waitFor('Boolean(document.querySelector(".pd-summary-dock:not([hidden]) .pd-summary-card"))');
   await review.assert('document.querySelector(".pd-summary-dock").textContent.includes("13 完成")', 'Completed agents remain in the embedded summary');
   await review.assert('!document.querySelector(".pd-summary-popover")', 'Wide layout mounts only the embedded summary');
-  await review.assert(`(() => { const body=document.querySelector('.pd-conversation-body').getBoundingClientRect(), dock=document.querySelector('.pd-summary-dock').getBoundingClientRect(); return body.right<=dock.left+1; })()`, 'The summary reserves space beside the conversation');
+  await review.assert(`(() => { const transcript=document.querySelector('.pd-transcript'); return transcript.scrollHeight>transcript.clientHeight+100; })()`, 'The fixture has real overflowing conversation content');
+  await checkLayout('Wide summary');
   await review.screenshot('summary-wide');
   await review.click('.pd-summary-disclosure');
   await review.assert('!document.querySelector(".pd-summary-subagents-trigger")', 'The subagent summary collapses independently');
@@ -31,8 +99,10 @@ export default async function responsiveSummary(review) {
   await review.assert('document.querySelectorAll("[data-fleet-group=finished] .pd-fleet-node-row").length === 13', 'Show more reveals the remaining history');
   await review.evaluate('document.querySelector(".pd-fleet-sidepanel").focus()');
   await review.key('Escape');
+  await review.assert(scrollEdge, 'The scrollbar remains at the pane edge after closing the subagent panel');
   await review.viewport(1000, 800);
   await review.waitFor('document.querySelector(".pd-summary-dock").hidden && !document.querySelector(".pd-summary-popover")');
+  await review.assert(scrollEdge, 'The narrow layout keeps the transcript scrollbar at the pane edge');
   await review.click('.pd-conversation-summary-btn');
   await review.waitFor('Boolean(document.querySelector(".pd-summary-popover"))');
   await review.assert('!document.querySelector(".pd-summary-dock .pd-summary-card")', 'Narrow layout mounts only the requested popover');
@@ -40,9 +110,58 @@ export default async function responsiveSummary(review) {
   await review.key('Escape');
   await review.viewport(1800, 1000);
   await review.waitFor('Boolean(document.querySelector(".pd-summary-dock:not([hidden]) .pd-summary-card"))');
+  await checkLayout('Restored wide summary');
   const rect = await review.evaluate(`(() => { const r=document.querySelector('[data-message-id="summary-answer"]').getBoundingClientRect(); return {x:r.left+40,y:r.top+20}; })()`);
   await review.mouseMove(rect.x, rect.y);
   await review.assert('Boolean(document.querySelector("[data-message-id=summary-answer] time[datetime]"))', 'The message exposes its actual timestamp');
   await review.screenshot('message-hover-time');
-  await review.assert('document.documentElement.scrollWidth <= innerWidth', 'Resizing produces no horizontal page overflow');
+
+  // Record real animation frames instead of checking only the settled endpoints.
+  await review.reducedMotion(false);
+  await review.evaluate(`(${installLayoutSampler.toString()})()`);
+  await review.click('.pd-conversation-summary-btn');
+  await checkAnimation('summary-close-motion');
+  await review.assert('document.querySelector(".pd-conversation-summary-btn").getAttribute("aria-expanded") === "false"', 'Closing the summary restores the full conversation width');
+  await review.evaluate(`(${installLayoutSampler.toString()})()`);
+  await review.click('.pd-conversation-summary-btn');
+  await checkAnimation('summary-open-motion');
+  await checkLayout('Animated open summary');
+  await review.screenshot('summary-animated-open');
+
+  // A long history renders absolute virtual rows, which must inherit the same
+  // content width while keeping the original native scroll element.
+  await review.reducedMotion(true);
+  await review.reloadWithFixture(`(${installSummaryFixture.toString()})(80)`);
+  await review.waitFor('Boolean(document.querySelector(".pd-virtual-row")) && Boolean(document.querySelector(".pd-summary-dock .pd-summary-card"))');
+  await checkLayout('Virtualized history');
+  await review.assert(`(() => { const card=document.querySelector('.pd-summary-dock .pd-summary-card').getBoundingClientRect(); return [...document.querySelectorAll('.pd-virtual-row')].every(row=>row.getBoundingClientRect().right<=card.left+1); })()`, 'Virtual rows cannot extend underneath the summary');
+  await review.click('.pd-conversation-summary-btn');
+  await review.assert(scrollEdge, 'Virtualized history keeps its scrollbar position when the summary closes');
+  await review.click('.pd-conversation-summary-btn');
+  await checkLayout('Virtualized history reopened');
+  await review.screenshot('summary-virtualized');
+
+  // Empty drafts scroll their body instead of their transcript in short windows.
+  await review.viewport(1800, 400);
+  await review.reloadWithFixture(`(${installSummaryFixture.toString()})(0)`);
+  await review.waitFor('Boolean(document.querySelector(".pd-conversation-body.is-empty")) && Boolean(document.querySelector(".pd-summary-dock .pd-summary-card"))');
+  await checkLayout('Short empty conversation');
+  await review.assert(`(() => { const body=document.querySelector('.pd-conversation-body'), surface=document.querySelector('.pd-conversation-surface'); return Math.abs(body.getBoundingClientRect().right-surface.getBoundingClientRect().right)<=1; })()`, 'The empty draft body also keeps its scrollbar at the pane edge');
+  await review.screenshot('summary-empty-short');
+  await review.viewport(1000, 600);
+  await review.waitFor('document.querySelector(".pd-summary-dock").hidden');
+  await review.assert(scrollEdge, 'Resizing an empty conversation removes the reserved width without moving its scrollbar');
+}
+
+if (process.argv.includes('--check')) {
+  let expressions = 0;
+  const compile = source => { new Function(source); expressions++; };
+  const noop = async () => {};
+  await responsiveSummary({
+    reloadWithFixture: async source => compile(source), waitFor: async source => compile(source),
+    evaluate: async source => { compile(source); return { x: 100, y: 100 }; },
+    assert: async source => compile(source), record: async (_name, source) => compile(source),
+    reducedMotion: noop, viewport: noop, screenshot: noop, click: noop, key: noop, mouseMove: noop, settle: noop,
+  });
+  console.log(`Prepared ${expressions} responsive-summary expressions; no browser launched.`);
 }
