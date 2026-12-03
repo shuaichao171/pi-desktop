@@ -1,6 +1,6 @@
 import type { UiFileDiff, UiFileDiffScope } from './index';
 export type CommitScope = 'all' | 'stagedOnly';
-export interface WorkspaceCommitPreview { id: string; cwd: string; scope: CommitScope; branch: string | null; head: string | null; files: { path: string; status: string }[]; context: string; truncated: boolean; createdAt: string }
+export interface WorkspaceCommitPreview { id: string; cwd: string; scope: CommitScope; branch: string | null; head: string | null; files: { path: string; status: string }[]; additions: number; deletions: number; context: string; truncated: boolean; createdAt: string }
 export interface TaskWorktree { id: string; project: string; cwd: string; branch: string; ref: string; commit: string; createdAt: string; sessionPath?: string; sessionMissing?: boolean; missing?: boolean }
 export interface GitDeliveryPreview { id: string; cwd: string; branch: string; head: string; upstream: string | null; remotes: { name: string; url: string; github: boolean }[]; ghAvailable: boolean; savedPr?: string }
 export interface GitDeliveryResult { branch: string; head: string; remote: string; url?: string; existing?: boolean }

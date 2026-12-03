@@ -32,9 +32,29 @@ test('preview version rejects changed index and handles unborn all-scope commits
   const { root, git } = await repository(t), service = new WorkspaceCommitService(() => root);
   t.after(() => service.dispose());
   await writeFile(join(root, 'new.txt'), 'first\n'); const first = await service.preview({ cwd: root, scope: 'all' });
+  assert.deepEqual([first.additions, first.deletions], [1, 0]);
   await writeFile(join(root, 'new.txt'), 'second\n'); await assert.rejects(service.commit({ id: first.id, message: 'stale' }), /已改变/);
   const fresh = await service.preview({ cwd: root, scope: 'all' }); await service.commit({ id: fresh.id, message: 'first commit' });
   assert.equal((await git('show', 'HEAD:new.txt')).stdout, 'second\n'); assert.equal((await git('status', '--porcelain')).stdout, '');
+});
+test('commit preview line counts follow the scoped tree and remain complete when context is truncated', async t => {
+  const { root, git } = await repository(t), cwd = join(root, 'src'); await mkdir(cwd);
+  await writeFile(join(cwd, 'text.txt'), 'old\nkeep\nremove\n');
+  await writeFile(join(cwd, 'binary.dat'), Buffer.from([0, 1, 2]));
+  await writeFile(join(root, 'outside.txt'), 'outside\n'); await git('add', '.'); await git('commit', '-qm', 'base');
+  await writeFile(join(cwd, 'text.txt'), 'new\nkeep\n');
+  await writeFile(join(cwd, 'binary.dat'), Buffer.from([0, 3, 4]));
+  await writeFile(join(root, 'outside.txt'), 'outside\nignored\n'); await git('add', '.');
+  await writeFile(join(cwd, 'text.txt'), 'latest\nkeep\nextra\n');
+  await writeFile(join(cwd, 'untracked.txt'), `${'x'.repeat(80)}\n`.repeat(1000));
+  const service = new WorkspaceCommitService(() => cwd); t.after(() => service.dispose());
+  const staged = await service.preview({ cwd, scope: 'stagedOnly' });
+  assert.deepEqual([staged.additions, staged.deletions], [1, 2]);
+  assert.deepEqual(staged.files.map(file => file.path), ['binary.dat', 'text.txt']);
+  const all = await service.preview({ cwd, scope: 'all' });
+  assert.deepEqual([all.additions, all.deletions], [1002, 2]);
+  assert.equal(all.truncated, true);
+  assert.deepEqual(all.files.map(file => file.path), ['binary.dat', 'text.txt', 'untracked.txt']);
 });
 test('failed index publication rolls back HEAD and leaves the original staged tree', async t => {
   const { root, git } = await repository(t); await writeFile(join(root, 'a'), 'one'); await git('add', '.'); await git('commit', '-qm', 'base'); const head = (await git('rev-parse', 'HEAD')).stdout;

@@ -1001,24 +1001,34 @@ div.pd-hover-tooltip:has(.pd-update-notes-body) { max-width: min(400px, calc(100
 .pd-workspace-open-error { top: calc(100% + 4px); }
 
 /* Commit dialog (zcode-style) */
-.pd-commit-backdrop { position: fixed; inset: 0; z-index: var(--pd-z-commit); display: flex; align-items: center; justify-content: center; padding: 32px; background: var(--pd-overlay); backdrop-filter: blur(2px); }
-.pd-commit-dialog { display: flex; flex-direction: column; gap: 10px; width: min(560px, 100%); max-height: min(560px, calc(100vh - 64px)); overflow: auto; padding: 18px; border: 1px solid var(--pd-dialog-border); border-radius: var(--pd-radius-lg); background: var(--pd-dialog); box-shadow: 0 18px 48px rgb(0 0 0 / 0.35); }
-.pd-commit-header h2 { margin: 0; font-size: var(--pd-font-lg); font-weight: var(--pd-weight-semibold); }
-.pd-commit-header p { margin: 4px 0 0; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); }
-.pd-commit-meta { display: flex; gap: 24px; margin: 0; }
-.pd-commit-meta dt { color: var(--pd-text-subtle); font-size: var(--pd-font-sm); }
-.pd-commit-meta dd { margin: 2px 0 0; font-size: var(--pd-font-base); font-family: var(--pd-font-mono); }
-.pd-commit-files { display: flex; flex-direction: column; gap: 2px; max-height: 168px; overflow: auto; margin: 0; padding: 8px; list-style: none; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-md); background: var(--pd-bg); }
-.pd-commit-files li { display: flex; align-items: baseline; gap: 8px; font-size: var(--pd-font-caption); }
-.pd-commit-files code { flex: 0 0 auto; min-width: 2ch; color: var(--pd-warning); font-family: var(--pd-font-mono); font-size: var(--pd-font-sm); }
-.pd-commit-files span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
-.pd-commit-label { color: var(--pd-text-subtle); font-size: var(--pd-font-sm); }
-.pd-commit-dialog textarea { width: 100%; min-height: 88px; padding: 8px 10px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-md); background: var(--pd-bg); color: var(--pd-text); font: inherit; font-size: var(--pd-font-base); resize: vertical; }
-.pd-commit-dialog textarea:focus-visible { outline: none; border-color: var(--pd-brand); }
-.pd-commit-status { margin: 0; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); }
+.pd-commit-backdrop { position: fixed; inset: 0; z-index: var(--pd-z-commit); display: flex; align-items: center; justify-content: center; padding: 16px; background: transparent; }
+.pd-commit-dialog { display: flex; flex-direction: column; width: min(420px, 92vw); max-height: calc(100dvh - 32px); overflow: auto; padding: 4px; border: 1px solid color-mix(in srgb, var(--pd-text) 15%, transparent); border-radius: var(--pd-radius-dialog); background: color-mix(in srgb, var(--pd-menu) 96%, var(--pd-text)); color: var(--pd-text); font-size: var(--pd-font-base); box-shadow: var(--pd-shadow-popover); }
+.pd-commit-header { display: flex; min-height: 40px; align-items: center; padding: 0 10px; }
+.pd-commit-branch-picker { display: flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; }
+.pd-commit-branch-picker > svg { flex: 0 0 auto; }
+:root .pd-commit-dialog select.pd-commit-branch { field-sizing: content; width: auto; max-width: 100%; min-width: 0; height: 30px; padding: 2px 25px 2px 0; border: 0; border-radius: 4px; background-color: transparent; color: var(--pd-text); font: inherit; text-overflow: ellipsis; box-shadow: none; }
+:root .pd-commit-dialog textarea#pd-commit-message { display: block; width: 100%; height: 80px; min-height: 80px; padding: 8px 10px; border: 0; border-radius: 0; outline: 0; background: transparent; box-shadow: none; color: var(--pd-text); font: inherit; line-height: 1.5; resize: none; }
+.pd-commit-dialog textarea::placeholder { color: var(--pd-text-subtle); opacity: 1; }
+.pd-commit-dialog textarea:disabled { opacity: .7; }
+.pd-commit-scope-row { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 8px 12px 12px; }
+.pd-commit-include-unstaged { display: flex; align-items: center; gap: 8px; min-width: 0; margin-right: auto; cursor: pointer; }
+.pd-commit-include-unstaged input { appearance: none; display: grid; place-content: center; flex: 0 0 14px; width: 14px; height: 14px; margin: 0; border: 1px solid color-mix(in srgb, var(--pd-text) 35%, transparent); border-radius: 4px; background: color-mix(in srgb, var(--pd-text) 8%, transparent); color: var(--pd-text); cursor: pointer; }
+.pd-commit-include-unstaged input:checked::after { content: ''; width: 7px; height: 4px; border-left: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: translateY(-1px) rotate(-45deg); }
+.pd-commit-include-unstaged:has(input:disabled) { opacity: .6; cursor: default; }
+.pd-commit-diff { display: inline-flex; flex: 0 0 auto; gap: 4px; font-variant-numeric: tabular-nums; }
+.pd-commit-diff-additions { color: var(--pd-success); }
+.pd-commit-diff-deletions { color: var(--pd-danger); }
+.pd-commit-status { margin: 0; padding: 0 12px 10px; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); overflow-wrap: anywhere; }
 .pd-commit-warning { color: var(--pd-danger); }
 .pd-commit-ok { color: var(--pd-success); }
-.pd-commit-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+.pd-commit-refresh { margin-left: 8px; padding: 0; border: 0; background: transparent; color: var(--pd-text); text-decoration: underline; cursor: pointer; }
+.pd-commit-actions { display: flex; flex-direction: column; gap: 4px; padding: 4px 0; border-top: 1px solid color-mix(in srgb, var(--pd-text) 12%, transparent); }
+.pd-commit-action { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 6px 10px; border: 0; border-radius: 10px; background: transparent; color: var(--pd-text-subtle); font: inherit; line-height: 1.4; text-align: left; cursor: pointer; }
+.pd-commit-action > svg { flex: 0 0 auto; width: 16px; height: 16px; }
+.pd-commit-action.is-primary, .pd-commit-action:hover:not(:disabled), .pd-commit-action:focus-visible { background: color-mix(in srgb, var(--pd-text) 14%, transparent); color: var(--pd-text); }
+.pd-commit-actions:has(.pd-commit-action:not(.is-primary):hover:not(:disabled), .pd-commit-action:not(.is-primary):focus-visible) .is-primary:not(:hover) { background: transparent; color: var(--pd-text-subtle); }
+.pd-commit-action:disabled { opacity: .45; cursor: default; }
+.pd-commit-action kbd { flex: 0 0 auto; margin-left: auto; padding: 0 5px; border-radius: var(--pd-radius-pill); background: color-mix(in srgb, var(--pd-text) 12%, transparent); color: inherit; font: inherit; font-size: var(--pd-font-sm); line-height: 1.4; }
 
 /* Global update toast (startup auto-check visibility) */
 .pd-update-notice { display: flex; flex-direction: column; flex-shrink: 0; gap: 8px; width: 100%; padding: 11px 12px 11px 14px; border: 1px solid var(--pd-border); border-left: 3px solid var(--pd-brand); border-radius: var(--pd-radius-lg); background: var(--pd-surface); box-shadow: var(--pd-shadow-popover); pointer-events: auto; }
@@ -1034,12 +1044,12 @@ div.pd-hover-tooltip:has(.pd-update-notes-body) { max-width: min(400px, calc(100
 .pd-conversation-title-group { display: flex; flex: 0 1 auto; align-items: center; gap: 2px; min-width: 0; max-width: 100%; }
 .pd-conversation-header-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--pd-text); font-size: var(--pd-font-base); font-weight: var(--pd-weight-semibold); }
 .pd-conversation-header-branches { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 3px; padding: 1px 7px; border: 1px solid var(--pd-border); border-radius: 999px; color: var(--pd-text-subtle); font-size: var(--pd-font-xs); font-variant-numeric: tabular-nums; }
-.pd-chat-title-button, .pd-chat-title-input { display: block; width: 100%; min-width: 0; height: 28px; padding: 0 8px; border: 1.5px solid transparent; border-radius: var(--pd-radius-md); background: transparent; color: var(--pd-text); font: inherit; font-size: var(--pd-font-base); font-weight: var(--pd-weight-semibold); line-height: 25px; text-align: left; -webkit-app-region: no-drag; user-select: text; }
-.pd-chat-title-button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; transition: background-color .12s ease; }
+.pd-chat-title-button, .pd-chat-title-input { display: block; width: 100%; min-width: 0; height: 28px; padding: 0 8px; border: 1.5px solid transparent; border-radius: var(--pd-radius-md); background: transparent; color: var(--pd-text); font: inherit; font-size: var(--pd-font-base); font-weight: var(--pd-weight-semibold); line-height: 25px; text-align: left; -webkit-app-region: no-drag; }
+.pd-chat-title-button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; transition: background-color .12s ease; user-select: none; }
 .pd-chat-title-button:not([aria-disabled='true']):hover { background: var(--pd-surface-hover); }
 .pd-chat-title-button:focus-visible { outline: 2px solid var(--pd-focus-border); outline-offset: -2px; background: var(--pd-surface-hover); }
 .pd-chat-title-button[aria-disabled='true'] { cursor: default; }
-.pd-chat-title-input { appearance: none; border-color: var(--pd-focus-border); background: var(--pd-surface); }
+.pd-chat-title-input { appearance: none; border-color: var(--pd-focus-border); background: var(--pd-surface); user-select: text; }
 .pd-chat-title-input:focus { outline: none; outline-offset: 0; border-color: var(--pd-brand); box-shadow: 0 0 0 2px color-mix(in srgb, var(--pd-brand) 30%, transparent); }
 .pd-composer-picker-search:focus { outline: none; outline-offset: 0; border-color: var(--pd-focus-border); box-shadow: 0 0 0 3px color-mix(in srgb, var(--pd-brand) 18%, transparent); }
 @media (forced-colors: active) {
@@ -1536,14 +1546,3 @@ html:has(dialog[open]) .pd-app-shell.is-frameless .pd-settings-overlay::before {
 .pd-file-badge.is-other { --pd-file-accent: var(--pd-text-weak); }
 
 /* Compact commit controls. */
-.pd-commit-scope-row, .pd-commit-message-heading { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.pd-commit-scope-row > label, .pd-commit-message-heading > label { flex: 1; min-width: 0; margin: 0; }
-.pd-commit-scope-row select { width: 100%; min-width: 0; }
-.pd-commit-scope-row > button { align-self: flex-end; }
-.pd-commit-message-heading > button { flex: 0 0 auto; }
-.pd-commit-push-option { display: flex; align-items: center; gap: 7px; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); }
-.pd-commit-push-option input { accent-color: var(--pd-brand); }
-.pd-commit-more { position: relative; }
-.pd-commit-more > summary { padding: 7px 9px; color: var(--pd-text-subtle); cursor: pointer; font-size: var(--pd-font-sm); }
-.pd-commit-more > button { position: absolute; right: 0; bottom: calc(100% + 5px); z-index: 1; white-space: nowrap; background: var(--pd-dialog); box-shadow: var(--pd-shadow-popover); }
-.pd-commit-more > summary:focus-visible { outline: 2px solid var(--pd-focus-border); outline-offset: 2px; }

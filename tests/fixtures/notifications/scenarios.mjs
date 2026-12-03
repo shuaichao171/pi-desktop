@@ -108,12 +108,12 @@ export default async function notificationScenarios(review) {
   await review.screenshot('notifications-above-composer-stacked');
   await review.waitFor('!document.querySelector("[data-notification-id=notice-brief]") && Boolean(document.querySelector("[data-notification-id=notice-review]"))');
   await review.assert(`window.__notificationsReview.dismissed.includes('notice-brief')`, 'A notice disappears on its own while a longer one stays');
-  await review.click('.pd-top-bar-workspace-button');
+  await review.click('.pd-conversation-tabs-btn');
   await review.waitFor('document.querySelector(".pd-workbench")?.classList.contains("is-open")');
   await review.assert(centered, 'Update notifications follow the composer when the workbench opens');
   await review.assert(aboveComposer, 'Floating notices follow the composer when the workbench opens');
   await review.screenshot('notifications-with-workbench');
-  await review.click('.pd-top-bar-workspace-button');
+  await review.click('.pd-workbench-close');
   await review.click('.pd-activity-sessions');
   await review.assert(centered, 'Update notifications stay above the composer when the sidebar collapses');
   await review.assert(aboveComposer, 'Floating notices stay above the composer when the sidebar collapses');

@@ -3,6 +3,8 @@
 // Turn-level settlement: one card per completed run, lazy diffs via getFileChangeDiffs. It never invokes Git or edits workspace files.
 export default async function fileChangesScenarios(review) {
   const card = '.pd-conversation-changes';
+  const panel = '.pd-changes-panel';
+  const panelClose = `${panel} header button[aria-label]`;
   const row = path => `${card} .pd-composer-changes-file[title=${JSON.stringify(path)}]`;
   const selected = path => `document.querySelector('.pd-changes-file.is-selected')?.title === ${JSON.stringify(path)}`;
   const visibleRows = `[...document.querySelectorAll('${card} .pd-composer-changes-file')].filter(window.__changesReview.visible)`;
@@ -12,7 +14,8 @@ export default async function fileChangesScenarios(review) {
   await review.viewport(1440, 1000);
   await review.evaluate(`(() => {
     const fixture = window.__modelReview;
-    const state = window.__changesReview = { path: fixture.snapshot.sessionPath, copied: null };
+    const state = window.__changesReview = { path: fixture.snapshot.sessionPath, copied: null, abortCalls: 0 };
+    window.piDesktop.abort = async () => { state.abortCalls++; };
     state.visible = node => !!node && !node.closest('[hidden],[inert],[aria-hidden="true"]') && node.getClientRects().length > 0 && getComputedStyle(node).visibility !== 'hidden' && getComputedStyle(node).display !== 'none';
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { state.copied = text; } } });
     state.textFile = (path) => ({ path, kind: 'modified' });
@@ -86,14 +89,41 @@ export default async function fileChangesScenarios(review) {
   await review.assert('(() => { const card=document.querySelector(".pd-turn-changes")?.getBoundingClientRect(), answer=document.querySelector(".pd-turn-answer")?.getBoundingClientRect(); return !!card && !!answer && Math.abs(card.left-answer.left)<=1 && Math.abs(card.right-answer.right)<=1; })()', 'The wide turn card aligns both horizontal edges with the turn answer column');
   await review.screenshot('changes-turn-card-dark-1440');
 
-  // The main card button and the explicit review action both open the same review UI.
+  // Review stays beside the conversation without a modal backdrop or focus trap.
   await review.click(`${card} .pd-changes-card-main`);
-  await review.waitFor('document.querySelector(".pd-changes-dialog")?.open === true && Boolean(document.querySelector(".pd-changes-diff .pd-changes-code"))');
+  await review.waitFor('Boolean(document.querySelector(".pd-changes-panel .pd-changes-diff .pd-changes-code"))');
+  await review.assert('!document.querySelector("dialog[open], [aria-modal=true]") && document.querySelector(".pd-changes-panel")?.tagName === "ASIDE"', 'Changes open in a nonmodal aside');
+  await review.assert('(() => { const panel=document.querySelector(".pd-changes-panel").getBoundingClientRect(), chat=document.querySelector(".pd-chat-review-conversation").getBoundingClientRect(); return chat.width >= 360 && chat.right <= panel.left + 1 && Math.abs(chat.top-panel.top) <= 1 && panel.right <= innerWidth; })()', 'The wide review panel sits to the right without covering the conversation');
+  await review.assert('document.activeElement?.matches(".pd-changes-panel header button[aria-label]")', 'Opening review focuses its close button');
+  await review.evaluate('window.__changesReview.status("busy")');
   await review.key('Escape');
+  await review.waitFor('!document.querySelector(".pd-changes-panel") && document.activeElement?.matches(".pd-changes-card-main")');
+  await review.assert('window.__changesReview.abortCalls === 0', 'Escape inside review closes it without aborting the active agent');
+  await review.evaluate('window.__changesReview.status("idle")');
   await review.click(`${card} .pd-composer-changes-review`);
-  await review.waitFor('document.querySelector(".pd-changes-dialog")?.open === true && Boolean(document.querySelector(".pd-changes-diff .pd-changes-code"))');
-  await review.screenshot('changes-dialog-dark-1440');
+  await review.waitFor('Boolean(document.querySelector(".pd-changes-panel .pd-changes-diff .pd-changes-code"))');
+  await review.evaluate('void (window.__changesReview.panelNode=document.querySelector(".pd-changes-panel"))');
+  await review.fill('.pd-composer-shell textarea', '继续对照变更');
   await review.key('Escape');
+  await review.assert('document.querySelector(".pd-changes-panel") === window.__changesReview.panelNode && document.activeElement?.matches(".pd-composer-shell textarea") && document.activeElement.value === "继续对照变更"', 'Typing and pressing Escape in the composer keeps the review panel open');
+  await review.fill('.pd-composer-shell textarea', '');
+  await review.click(row('assets/header.png'));
+  await review.waitFor(selected('assets/header.png'));
+  await review.assert('document.querySelector(".pd-changes-panel") === window.__changesReview.panelNode', 'Clicking another conversation file reuses the mounted review panel');
+  await review.click(row('src/engine.ts'));
+  await review.waitFor(selected('src/engine.ts'));
+  await review.click('.pd-changes-file.is-selected');
+  await review.assert('document.querySelector(".pd-changes-file.is-selected")?.getAttribute("aria-expanded") === "false" && !document.querySelector(".pd-changes-diff")', 'Clicking the selected file header collapses its diff');
+  await review.click(row('src/engine.ts'));
+  await review.waitFor('document.querySelector(".pd-changes-file.is-selected")?.getAttribute("aria-expanded") === "true" && Boolean(document.querySelector(".pd-changes-diff .pd-changes-code"))');
+  await review.assert('document.querySelector(".pd-changes-panel") === window.__changesReview.panelNode', 'Reopening the same file from its conversation card expands the existing panel');
+  await review.evaluate('window.__changesReview.widthBefore=document.querySelector(".pd-changes-panel").getBoundingClientRect().width; document.querySelector(".pd-changes-panel-resize").focus()');
+  await review.key('ArrowLeft');
+  await review.assert('document.querySelector(".pd-changes-panel").getBoundingClientRect().width > window.__changesReview.widthBefore && document.querySelector(".pd-chat-review-conversation").getBoundingClientRect().width >= 360', 'The keyboard resize handle widens the panel while preserving readable chat width');
+  await review.key('ArrowRight');
+  await review.screenshot('changes-panel-dark-1440');
+  await review.click(panelClose);
+  await review.waitFor('!document.querySelector(".pd-changes-panel") && document.activeElement?.matches(".pd-composer-changes-file") && document.activeElement.title === "src/engine.ts"');
   await review.click(`${card} .pd-changes-show-more`);
   await review.waitFor(`${visibleRows}.length === window.__changesReview.items.length`);
   await review.click(`${card} .pd-changes-show-more`);
@@ -120,6 +150,7 @@ export default async function fileChangesScenarios(review) {
   await review.waitFor('window.__changesReview.copied === window.__changesReview.fileDiffs.at(-1).diff');
   await review.evaluate(`(() => { const button=${diffControl('换行|wrap')}; if(!button) throw new Error('Diff wrap control missing');window.__changesReview.wrapBefore=button.getAttribute('aria-pressed');button.click(); })()`);
   await review.assert(`(${diffControl('换行|wrap')})?.getAttribute('aria-pressed') !== window.__changesReview.wrapBefore && document.querySelector('.pd-changes-file.is-selected').title === window.__changesReview.lastPath`, 'Wrap toggle changes reading state without changing the selected file');
+  await review.evaluate('window.__changesReview.focusSelected()');
   await review.key('Escape');
 
   // A removed selection falls back once; its reappearance must not steal selection.
@@ -132,12 +163,12 @@ export default async function fileChangesScenarios(review) {
   await review.assert('document.querySelector(".pd-changes-file.is-selected").title === window.__changesReview.fallbackPath', 'Reappearing files do not restore a stale, previously removed selection');
   await review.key('Escape');
 
-  // A session ID can be reused across imports; the file path remains part of isolation.
+  // Both a session ID and a turn ID can be reused; the session path isolates review state.
   await review.click(`${card} .pd-composer-changes-review`);
-  await review.waitFor('document.querySelector(".pd-changes-dialog")?.open === true');
-  await review.evaluate('window.__changesReview.ready(window.__changesReview.path+"-other",[window.__changesReview.textFile("other-session/only.ts")],"idle","shared-changes-session","other-run")');
-  await review.waitFor('!document.querySelector(".pd-changes-dialog") && document.querySelector(".pd-conversation-changes")?.textContent.includes("only.ts")');
-  await review.assert(`!document.querySelector('${card}').textContent.includes('engine.ts') && ${visibleRows}.length === 0 && !document.querySelector('${card} .pd-changes-show-more')`, 'Same ID with a new session path closes stale review state and renders a single-file title without duplicate file rows');
+  await review.waitFor('Boolean(document.querySelector(".pd-changes-panel"))');
+  await review.evaluate('window.__changesReview.ready(window.__changesReview.path+"-other",[window.__changesReview.textFile("other-session/only.ts")],"idle","shared-changes-session","changes-run")');
+  await review.waitFor('!document.querySelector(".pd-changes-panel") && document.querySelector(".pd-conversation-changes")?.textContent.includes("only.ts")');
+  await review.assert(`!document.querySelector('${card}').textContent.includes('engine.ts') && ${visibleRows}.length === 0 && !document.querySelector('${card} .pd-changes-show-more')`, 'Reusing both IDs with a new session path closes stale review and renders the new single-file title');
   await review.click(`${card} .pd-changes-card-main`);
   await review.waitFor(selected('other-session/only.ts'));
   await review.key('Escape');
@@ -153,6 +184,32 @@ export default async function fileChangesScenarios(review) {
   await review.waitFor(`document.querySelector('.pd-transcript-end.pd-transcript-changes .pd-conversation-changes')?.textContent.includes('本次对话')`);
   await review.screenshot('changes-legacy-card-dark-1440');
 
+  // Two completed turns can edit the same path; opening the next card changes the diff scope.
+  await review.evaluate(`(() => {
+    const state=window.__changesReview, fixture=window.__modelReview, path=state.firstPath, now=Date.now();
+    const runs=['scope-first','scope-second','scope-next'].map((id,index)=>({id,startedAt:now-30000+index*10000,finishedAt:now-20000+index*10000,status:'completed'}));
+    const items=[state.textFile(path)];
+    const nextItems=[state.textFile('src/next-first.ts'),state.textFile('src/next-selected.ts')];
+    fixture.fileDiffByScope=Object.fromEntries(runs.map((run,index)=>[JSON.stringify({kind:'turn',runId:run.id}),index<2 ? [state.diffFor(path,index===0?'FIRST_TURN':'SECOND_TURN')] : [state.diffFor(nextItems[0].path,'NEXT_FIRST'),state.diffFor(nextItems[1].path,'NEXT_SELECTED')]]));
+    const messages=runs.flatMap((run,index)=>[{id:run.id+'-user',runId:run.id,order:index*2,role:'user',status:'done',text:'第 '+(index+1)+' 轮修改'}, {id:run.id+'-answer',runId:run.id,order:index*2+1,role:'assistant',status:'done',text:'本轮修改完成。'}]);
+    Object.assign(fixture.snapshot,{runs,messages,activities:[],historyTotal:6,fileChanges:[...items,...nextItems],fileChangeTurns:runs.map((run,index)=>({runId:run.id,items:index<2 ? items : nextItems})),fileChangeActiveRunId:null});
+    fixture.emitAgent({...structuredClone(fixture.snapshot),type:'ready'});
+  })()`);
+  await review.waitFor('document.querySelectorAll(".pd-conversation-changes").length === 3');
+  await review.click('.pd-conversation-turn .pd-changes-card-main');
+  await review.waitFor('document.querySelector(".pd-changes-code")?.textContent.includes("FIRST_TURN")');
+  await review.evaluate('void (window.__changesReview.panelNode=document.querySelector(".pd-changes-panel"))');
+  await review.evaluate('document.querySelectorAll(".pd-conversation-changes .pd-changes-card-main")[1].click()');
+  await review.waitFor('document.querySelector(".pd-changes-code")?.textContent.includes("SECOND_TURN")');
+  await review.assert('document.querySelector(".pd-changes-panel") === window.__changesReview.panelNode && !document.querySelector(".pd-changes-code").textContent.includes("FIRST_TURN")', 'Switching turns for the same path updates the scoped diff without remounting review');
+  await review.evaluate(`document.querySelector(${JSON.stringify(row('src/next-selected.ts'))}).scrollIntoView({ block: 'center' })`);
+  await review.waitFor(`(() => { const item=document.querySelector(${JSON.stringify(row('src/next-selected.ts'))}), box=item.getBoundingClientRect(); return item.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2)); })()`);
+  await review.click(row('src/next-selected.ts'));
+  await review.waitFor(`${selected('src/next-selected.ts')} && document.querySelector('.pd-changes-code')?.textContent.includes('NEXT_SELECTED')`);
+  await review.assert('document.querySelector(".pd-changes-panel") === window.__changesReview.panelNode && !document.querySelector(".pd-changes-code").textContent.includes("NEXT_FIRST")', 'Switching to a different turn preserves the requested non-first file instead of selecting its first row');
+  await review.click(panelClose);
+  await review.evaluate('delete window.__modelReview.fileDiffByScope');
+
   // Verify both themes at wide and narrow widths through the real appearance setting.
   await review.evaluate('window.__changesReview.ready(window.__changesReview.path,window.__changesReview.items)');
   await review.waitFor(`${visibleRows}.length === 3`);
@@ -160,9 +217,13 @@ export default async function fileChangesScenarios(review) {
   await review.assert('document.documentElement.scrollWidth <= innerWidth', 'Narrow dark file card does not overflow the application');
   await review.screenshot('changes-card-dark-680');
   await review.click(`${card} .pd-composer-changes-review`);
-  await review.assert('document.querySelector(".pd-changes-dialog").getBoundingClientRect().right <= innerWidth && document.querySelector(".pd-changes-dialog").getBoundingClientRect().left >= 0', 'Narrow dark dialog remains inside the viewport');
-  await review.assert('(() => { const label=document.querySelector(".pd-changes-file .pd-change-filename"), directory=label?.querySelector("small")?.getBoundingClientRect(), filename=label?.querySelector(":scope > span")?.getBoundingClientRect(); return !!directory && !!filename && Math.abs(directory.right-filename.left)<=1; })()', 'Narrow dialog keeps the first file directory directly adjacent to its filename');
-  await review.screenshot('changes-dialog-dark-680');
+  await review.assert('(() => { const panel=document.querySelector(".pd-changes-panel").getBoundingClientRect(), chat=document.querySelector(".pd-chat-review-conversation").getBoundingClientRect(); return panel.right <= innerWidth && panel.left >= 0 && panel.bottom <= innerHeight && chat.height > 0 && chat.bottom <= panel.top + 1; })()', 'Narrow review stacks below the visible conversation and remains inside the viewport');
+  await review.assert('(() => { const label=document.querySelector(".pd-changes-file .pd-change-filename"), directory=label?.querySelector("small")?.getBoundingClientRect(), filename=label?.querySelector(":scope > span")?.getBoundingClientRect(); return !!directory && !!filename && Math.abs(directory.right-filename.left)<=1; })()', 'Narrow panel keeps the first file directory directly adjacent to its filename');
+  await review.fill('.pd-composer-shell textarea', '窄窗口继续输入');
+  await review.assert('Boolean(document.querySelector(".pd-changes-panel")) && document.activeElement?.value === "窄窗口继续输入"', 'The narrow split keeps the composer usable alongside review');
+  await review.fill('.pd-composer-shell textarea', '');
+  await review.screenshot('changes-panel-dark-680');
+  await review.evaluate('window.__changesReview.focusSelected()');
   await review.key('Escape');
   await review.viewport(1440, 1000);
   await review.click('.pd-settings-entry');
@@ -172,16 +233,16 @@ export default async function fileChangesScenarios(review) {
   await review.waitFor('!document.querySelector(".pd-settings-dialog") && document.documentElement.dataset.theme === "light"');
   await review.screenshot('changes-card-light-1440');
   await review.click(`${card} .pd-composer-changes-review`);
-  await review.screenshot('changes-dialog-light-1440');
+  await review.screenshot('changes-panel-light-1440');
   await review.key('Escape');
   await review.viewport(680, 1000);
   await review.assert('document.documentElement.scrollWidth <= innerWidth', 'Narrow light file card does not overflow the application');
   await review.screenshot('changes-card-light-680');
   await review.click(`${card} .pd-composer-changes-review`);
-  await review.screenshot('changes-dialog-light-680');
+  await review.screenshot('changes-panel-light-680');
   await review.evaluate('window.__changesReview.publish([])');
-  await review.waitFor('!document.querySelector(".pd-conversation-changes,.pd-composer-changes,.pd-changes-dialog") && document.activeElement?.matches(".pd-composer-shell textarea")');
-  await review.assert('window.__changesReview.visible(document.activeElement) && !document.activeElement.closest("[inert]")', 'Removing every file while review is open closes the empty dialog and restores focus to the visible composer');
+  await review.waitFor('!document.querySelector(".pd-conversation-changes,.pd-composer-changes,.pd-changes-panel") && document.activeElement?.matches(".pd-composer-shell textarea")');
+  await review.assert('window.__changesReview.visible(document.activeElement) && !document.activeElement.closest("[inert]")', 'Removing every file while review is open closes the empty panel and restores focus to the visible composer');
   await review.evaluate('window.__changesReview.publish(window.__changesReview.items)');
   await review.waitFor(`${visibleRows}.length === 3`);
   await review.evaluate('document.querySelector(".pd-conversation-changes .pd-composer-changes-file").focus(); window.__changesReview.publish([window.__changesReview.items.at(-1)])');
@@ -195,6 +256,6 @@ if (process.argv.includes('--check')) {
   let count = 0;
   const compile = expression => { new Function(expression); count++; };
   const noop = async () => {};
-  await fileChangesScenarios({ evaluate: async value => compile(value), waitFor: async value => compile(value), assert: async value => compile(value), record: async (_name, value) => compile(value), reducedMotion: noop, viewport: noop, click: noop, clickText: noop, key: noop, screenshot: noop });
+  await fileChangesScenarios({ evaluate: async value => compile(value), waitFor: async value => compile(value), assert: async value => compile(value), record: async (_name, value) => compile(value), reducedMotion: noop, viewport: noop, click: noop, clickText: noop, fill: noop, key: noop, screenshot: noop });
   console.log(`Prepared ${count} file-changes expressions; no browser launched.`);
 }

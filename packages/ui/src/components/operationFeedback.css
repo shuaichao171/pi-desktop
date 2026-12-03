@@ -1,6 +1,20 @@
-.pd-operation-feedback { display: flex; flex-direction: column; flex-shrink: 0; gap: 8px; width: 100%; pointer-events: none; }
+.pd-operation-feedback { display: flex; flex-direction: column; flex-shrink: 0; gap: 5px; width: 100%; min-height: 0; pointer-events: none; }
+.pd-operation-feedback-toggle { display: flex; align-items: center; align-self: flex-end; gap: 6px; min-height: 24px; padding: 2px 8px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-md); background: var(--pd-surface); color: var(--pd-text-subtle); font-size: var(--pd-font-sm); pointer-events: auto; cursor: pointer; }
+.pd-operation-feedback-toggle:hover { background: var(--pd-surface-hover); color: var(--pd-text); }
+.pd-operation-feedback-toggle:focus-visible { outline: 2px solid var(--pd-brand); outline-offset: 2px; }
+.pd-operation-feedback-list { position: relative; min-height: 0; padding-bottom: var(--stack-peek); isolation: isolate; }
+.pd-operation-feedback:not(.is-expanded) .pd-operation-notice:not(:first-child) { position: absolute; inset: 0 0 var(--stack-peek); transform: translateY(calc(var(--notice-depth) * 8px)) scaleX(calc(1 - var(--notice-depth) * .035)); overflow: hidden; pointer-events: none; }
+.pd-operation-feedback:not(.is-expanded) .pd-operation-notice:not(:first-child) > * { opacity: 0; }
+.pd-operation-feedback:not(.is-expanded) .pd-operation-notice:nth-child(n + 4) { visibility: hidden; }
+.pd-operation-feedback.is-expanded .pd-operation-feedback-list { display: flex; flex-direction: column; gap: 8px; max-height: min(360px, 40dvh); padding: 2px 4px; overflow-y: auto; overscroll-behavior: contain; pointer-events: auto; }
+.pd-operation-feedback.is-expanded .pd-operation-notice { flex: 0 0 auto; }
+/* Keep the newest result against the composer while older results unfold upward. */
+.pd-composer-notice-stack .pd-operation-feedback-toggle { order: 1; }
+.pd-composer-notice-stack .pd-operation-feedback-list { padding-top: var(--stack-peek); padding-bottom: 0; }
+.pd-composer-notice-stack .pd-operation-feedback:not(.is-expanded) .pd-operation-notice:not(:first-child) { inset: var(--stack-peek) 0 0; transform: translateY(calc(var(--notice-depth) * -8px)) scaleX(calc(1 - var(--notice-depth) * .035)); }
+.pd-composer-notice-stack .pd-operation-feedback.is-expanded .pd-operation-feedback-list { flex-direction: column-reverse; padding: 2px 4px 0; }
 /* Same card language as plugin notices: raised surface, accent edge by kind. */
-.pd-operation-notice { pointer-events: auto; padding: 11px 12px 11px 14px; border: 1px solid var(--pd-border); border-left: 3px solid var(--pd-brand); border-radius: var(--pd-radius-lg); background: var(--pd-surface); color: var(--pd-text); box-shadow: var(--pd-shadow-popover); font-size: var(--pd-font-caption); line-height: 1.5; overflow-wrap: anywhere; }
+.pd-operation-notice { position: relative; pointer-events: auto; padding: 11px 12px 11px 14px; border: 1px solid var(--pd-border); border-left: 3px solid var(--pd-brand); border-radius: var(--pd-radius-lg); background: var(--pd-surface); color: var(--pd-text); box-shadow: var(--pd-shadow-popover); font-size: var(--pd-font-caption); line-height: 1.5; overflow-wrap: anywhere; transition: transform 180ms ease; }
 .pd-operation-notice.is-error { border-left-color: var(--pd-danger); }
 .pd-operation-notice.is-warning { border-left-color: var(--pd-danger); }
 .pd-operation-notice.is-success { border-left-color: var(--pd-success); }
@@ -20,3 +34,4 @@
 .pd-operation-notice details p { max-height: 180px; margin: 6px 0 0; padding: 8px 10px; overflow: auto; border-radius: var(--pd-radius-sm); background: var(--pd-surface-muted); color: var(--pd-text-subtle); font-family: var(--pd-font-mono); font-size: var(--pd-font-sm); white-space: pre-wrap; user-select: text; }
 .pd-operation-notice-retry { flex: 0 0 auto; margin-left: auto; min-height: 28px; padding: 4px 12px; border: 1px solid var(--pd-border-strong); border-radius: var(--pd-radius-sm); background: transparent; color: var(--pd-text); font-size: var(--pd-font-caption); }
 .pd-operation-notice-retry:hover { background: var(--pd-surface-hover); }
+@media (prefers-reduced-motion: reduce) { .pd-operation-notice { transition: none; } }

@@ -39,7 +39,7 @@ export const ConversationTurn = memo(function ConversationTurn({ entry, messages
   entry: ConversationTurnEntry; messages: UiMessage[]; activities: UiToolActivity[]; run?: UiConversationRun;
   /** This run's recorded file changes; rendered as the turn's settlement card. */
   changes?: UiFileChange[];
-  /** Shared review dialog API (owned by ChatView). */
+  /** Shared review pane API (owned by ChatView). */
   changesReview: ChangesReviewApi;
   legacyRunning: boolean; highlightedId: string | null; findIds: Set<string>; query: string;
   reveal: { id: string; request: number } | null; canRegenerateId: string | null;

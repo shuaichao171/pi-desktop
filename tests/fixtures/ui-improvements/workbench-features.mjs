@@ -10,7 +10,7 @@ export default async function workbenchFeatures(review) {
     mock('listWorkspaceEntries',()=>[]);
     mock('getWorkspaceGitStatus',()=>({isRepository:true,branch:'codex/review',entries:[{path:'partial.ts',status:'MM'}],truncated:false}));
     mock('getWorkspaceGitLog',()=>[]);
-    mock('getWorkspaceCommitPreview',request=>{state.scopes.push(request.scope);return {id:'preview-'+request.scope,cwd,scope:request.scope,branch:'codex/review',head:'a'.repeat(40),files:[{path:request.scope==='stagedOnly'?'partial-index.ts':'full-worktree.ts',status:'M'}],context:request.scope==='stagedOnly'?'INDEX_CONTENT_ONLY':'ALL_CONTENT',createdAt:new Date().toISOString(),truncated:false};});
+    mock('getWorkspaceCommitPreview',request=>{state.scopes.push(request.scope);return {id:'preview-'+request.scope,cwd,scope:request.scope,branch:'codex/review',head:'a'.repeat(40),files:[{path:request.scope==='stagedOnly'?'partial-index.ts':'full-worktree.ts',status:'M'}],additions:request.scope==='stagedOnly'?12:51,deletions:request.scope==='stagedOnly'?3:14,context:request.scope==='stagedOnly'?'INDEX_CONTENT_ONLY':'ALL_CONTENT',createdAt:new Date().toISOString(),truncated:false};});
     mock('generateCommitMessage',context=>{state.generated.push(context);return 'Commit approved index';});
     mock('commitWorkspacePreview',request=>{state.commits.push(request);return 'abcdef123456';});
     mock('getFileCheckpoint',()=>({id:'checkpoint',version:'v1',cwd,sessionId:fixture.snapshot.sessionId,completedAt:new Date().toISOString(),restored:false,files:[{path:'manual.txt',kind:'modified',status:'conflict',reason:'回合后文件已改变，不能覆盖当前内容'},{path:'image.png',kind:'modified',status:'uncovered',reason:'二进制文件未覆盖'}]}));
@@ -29,17 +29,15 @@ export default async function workbenchFeatures(review) {
   })()`);
   await review.click('.pd-chat-header-more');
   await review.evaluate(`[...document.querySelectorAll('[role=menuitem]')].find(button=>/提交|Commit/.test(button.textContent)).click()`);
-  await review.waitFor('Boolean(document.querySelector(".pd-commit-files"))');
-  await review.evaluate(`(() => {const select=document.querySelector('.pd-commit-label select');select.value='stagedOnly';select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
-  await review.waitFor('document.querySelector(".pd-commit-files")?.textContent.includes("partial-index.ts")');
-  // Message generation stays beside the message field, separate from submission.
-  await review.click('.pd-commit-message-heading [data-action="generate-commit-message"]');
-  await review.waitFor('document.querySelector("#pd-commit-message")?.value==="Commit approved index"');
-  await review.assert('window.__workbenchFeatures.generated[0]==="INDEX_CONTENT_ONLY"','Generated message uses staged-only content');
+  await review.waitFor('Boolean(document.querySelector(".pd-commit-include-unstaged input:not(:disabled)"))');
+  await review.click('.pd-commit-include-unstaged input');
+  await review.waitFor('document.querySelector(".pd-commit-diff-additions")?.textContent === "+12"');
+  await review.assert('document.querySelector("#pd-commit-message").value === "" && document.querySelector("[data-action=commit]").disabled === false', 'Blank messages remain submittable after changing scope');
   await review.screenshot('commit-staged-only-preview');
-  // Commit only: the dialog now also offers commit-and-push, which this fixture does not exercise.
+  // An empty message is generated from the exact scoped preview during submission.
   await review.click('.pd-commit-actions [data-action="commit"]');
   await review.waitFor('window.__workbenchFeatures.commits.length===1');
+  await review.assert('window.__workbenchFeatures.generated[0]==="INDEX_CONTENT_ONLY"','Generated message uses staged-only content');
   await review.assert('window.__workbenchFeatures.commits[0].id==="preview-stagedOnly"','Commit consumes the exact preview identity');
   await review.waitFor('!document.querySelector(".pd-commit-dialog")');
 

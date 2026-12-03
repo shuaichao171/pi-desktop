@@ -17,7 +17,7 @@ import { SubagentWorkspace } from './FleetCard';
 import { ConversationSummaryDock } from './ConversationSummaryLayout';
 import { BackgroundTasksBar } from './BackgroundTasksBar';
 import { ChangesCard } from './ComposerChanges';
-import { ChangesDialog } from './ChangesDialog';
+import { ChangesPanel } from './ChangesPanel';
 import { useFileChangeDiffs } from '../fileChangeDiffs';
 import { fallbackTurnChanges, mergeTurnFileChanges, sessionFileChanges, withUnavailableDiffs } from '../fileChangeSummary';
 import { useChangesFind } from '../useChangesFind';
@@ -261,15 +261,19 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	// The domain is the loaded transcript window in timeline order: message text
 	// plus tool activity titles. Folded turns keep their hits via the turn id.
 	const findMatches = useMemo(() => transcriptFindMatches(timeline, messages, activities, findQuery), [timeline, messages, activities, findQuery]);
-	// Changes find scope (12): matches inside recorded diffs, stepping opens the review dialog.
+	// Changes find scope (12): matches inside recorded diffs, stepping opens the review pane.
 	const [findScope, setFindScope] = useState<'conversation' | 'changes'>('conversation');
 	// -1: no file opened yet, so the first step lands on the first (or last) match.
 	const [changesFindFile, setChangesFindFile] = useState(-1);
-	// One shared review dialog serves cards, the live summary and find stepping.
-	const [changesReview, setChangesReview] = useState<{ scope: UiFileDiffScope; path: string; trigger: HTMLElement | null } | null>(null);
+	// Keep a single pane mounted across file/turn selections, scoped to its transcript.
+	const reviewOwner = JSON.stringify([cwd, sessionPath, sessionId]);
+	const [reviewRequest, setChangesReview] = useState<{ owner: string; scope: UiFileDiffScope; path: string; trigger: HTMLElement | null; requestId: number } | null>(null);
+	const reviewSequence = useRef(0);
+	const changesReview = reviewRequest?.owner === reviewOwner && !sessionLoading ? reviewRequest : null;
+	useEffect(() => { setChangesReview(null); }, [reviewOwner]);
 	const openChangesReview = useCallback((scope: UiFileDiffScope, path: string, trigger?: HTMLElement | null) => {
-		setChangesReview({ scope, path, trigger: trigger ?? null });
-	}, []);
+		setChangesReview({ owner: reviewOwner, scope, path, trigger: trigger ?? null, requestId: ++reviewSequence.current });
+	}, [reviewOwner]);
 	const reviewItems = useMemo(() => {
 		if (!changesReview) return [];
 		if (changesReview.scope.kind === 'conversation') return sessionChanges;
@@ -280,7 +284,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	const findDiffs = useFileChangeDiffs(findOpen && findScope === 'changes' ? { kind: 'conversation' } : null);
 	// Fallback-listed paths have no recorded diff; once a scope's diffs load they
 	// degrade to "recorded but unavailable" instead of "no text differences".
-	const reviewDialogDiffs = useMemo(() => {
+	const reviewPanelDiffs = useMemo(() => {
 		const loaded = changesReview && changesReview.scope.kind === 'conversation' && findOpen && findScope === 'changes' ? findDiffs : reviewDiffs;
 		return loaded === null || !changesReview ? null : withUnavailableDiffs(loaded, reviewItems);
 	}, [changesReview, findOpen, findScope, findDiffs, reviewDiffs, reviewItems]);
@@ -789,6 +793,8 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		<main className={`pd-main${settledEmpty ? ' is-empty' : ''}${compact ? ' is-compact' : ''}`}>
 			{historyControls && <div className="pd-compact-controls">{historyControls}</div>}
 
+			<div className={`pd-chat-review-layout${changesReview && reviewItems.length > 0 ? ' has-changes' : ''}`}>
+			<div className="pd-chat-review-conversation">
 			<SubagentWorkspace>
 			<div className="pd-conversation-surface">
 			<div ref={bodyRef} className={`pd-conversation-body${settledEmpty ? ' is-empty' : ''}${extensionRequestPending ? ' has-extension-request' : ''}`}>
@@ -864,15 +870,17 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 					<Composer header={showProjectBar ? <ComposerContextBar /> : undefined} onOpenModelManagement={onOpenModelManagement} />
 				</div>
 			</div>
-			<ConversationSummaryDock />
+			<ConversationSummaryDock reviewOpen={changesReview !== null && reviewItems.length > 0} />
 			</div>
 			</SubagentWorkspace>
-			{changesReview !== null && reviewItems.length > 0 && <ChangesDialog
-				key={`${changesReview.scope.kind}:${changesReview.scope.kind === 'turn' ? changesReview.scope.runId : ''}:${changesReview.path}`}
-				items={reviewItems} diffs={reviewDialogDiffs}
+			</div>
+			{changesReview !== null && reviewItems.length > 0 && <ChangesPanel
+				items={reviewItems} diffs={reviewPanelDiffs} requestId={changesReview.requestId}
+				scopeLabel={t(changesReview.scope.kind === 'turn' ? 'composerChanges.thisTurn' : 'composerChanges.thisConversation')}
 				initialPath={changesReview.path} returnFocus={changesReview.trigger}
 				getReturnFocus={() => document.querySelector<HTMLElement>('.pd-conversation-changes .pd-changes-card-main') ?? document.querySelector<HTMLTextAreaElement>('.pd-composer-shell textarea')}
 				onClose={() => setChangesReview(null)} />}
+			</div>
 
 		</main>
 		</JumpToMessageContext.Provider>

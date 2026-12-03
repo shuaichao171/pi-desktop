@@ -2,14 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import type { CommitScope, WorkbenchFeaturesBridge, WorkspaceCommitPreview } from '@pidesktop/shared/workbenchFeatures';
 import { useT } from '../i18n';
 import { useChatStore } from '../store';
+import { Icon } from './Icons';
 
 function errorText(cause: unknown): string {
 	return cause instanceof Error ? cause.message : String(cause);
 }
 
-/**
- * Preview, generated description, and final commit share the same scoped tree.
- */
+/** Preview, generated message, and final commit share the same scoped tree. */
 export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	const { t } = useT();
 	const cwd = useChatStore(state => state.cwd), bridge = useChatStore(state => state.bridge);
@@ -17,197 +16,206 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	const [preview, setPreview] = useState<WorkspaceCommitPreview | null>(null);
 	const [scope, setScope] = useState<CommitScope>('all');
 	const [revision, setRevision] = useState(0);
-	const status = preview ? { isRepository: true, branch: preview.branch, entries: preview.files } : null;
+	const [branches, setBranches] = useState<string[]>([]);
 	const actionLock = useRef(false);
+	const generatedMessage = useRef(false);
 	const generation = useRef(0), closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const [loading, setLoading] = useState(true);
-	const [working, setWorking] = useState<'generate' | 'commit' | 'push' | null>(null);
+	const [working, setWorking] = useState<'generate' | 'commit' | 'push' | 'branch' | null>(null);
+	const [activeAction, setActiveAction] = useState<'commit' | 'commit-and-push' | 'push'>('commit');
 	const [done, setDone] = useState(false);
+	const [committedHash, setCommittedHash] = useState<string | null>(null);
 	const [message, setMessage] = useState('');
 	const [notice, setNotice] = useState<{ tone: 'error' | 'info'; text: string } | null>(null);
 	const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-	const [pushAfterCommit, setPushAfterCommit] = useState(false);
-	const moreActions = useRef<HTMLDetailsElement>(null);
+	const dialogRef = useRef<HTMLElement | null>(null);
+	const busy = working !== null || done;
+	const canCommit = !busy && !loading && !committedHash && Boolean(preview?.files.length);
+	const canPush = !busy && !loading && Boolean(preview) && typeof api?.syncWorkspaceGit === 'function';
+	const shortcut = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? '⌘↵' : 'Ctrl+↵';
+
+	useEffect(() => {
+		if (typeof document === 'undefined') return;
+		const trigger = document.activeElement;
+		textareaRef.current?.focus();
+		return () => { if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus(); };
+	}, []);
 
 	useEffect(() => {
 		let alive = true;
-		generation.current++; actionLock.current = false; setWorking(null); setDone(false);
+		generation.current++; actionLock.current = false;
+		if (generatedMessage.current) { setMessage(''); generatedMessage.current = false; }
+		setWorking(null); setDone(false); setCommittedHash(null);
 		if (closeTimer.current) clearTimeout(closeTimer.current);
-		if (!api) return;
 		setLoading(true); setPreview(null); setNotice(null);
-		void api.getWorkspaceCommitPreview({ cwd, scope }).then((snapshot) => {
-			if (alive) {
-				setPreview(snapshot);
-				setLoading(false);
-			}
+		if (api) void api.getWorkspaceCommitPreview({ cwd, scope }).then(snapshot => {
+			if (alive) { setPreview(snapshot); setLoading(false); }
 		}).catch((cause: unknown) => {
-			if (alive) {
-				setLoading(false);
-				setNotice({ tone: 'error', text: errorText(cause) });
-			}
+			if (alive) { setLoading(false); setNotice({ tone: 'error', text: errorText(cause) }); }
 		});
+		else { setLoading(false); setNotice({ tone: 'error', text: t('chat.commitNoRepo') }); }
 		return () => { alive = false; generation.current++; if (closeTimer.current) clearTimeout(closeTimer.current); };
 	}, [api, cwd, scope, revision]);
 
-	const busy = working !== null || done;
-	const entries = status?.entries ?? [];
-	const canCommit = !busy && status?.isRepository && entries.length > 0 && message.trim().length > 0;
+	useEffect(() => {
+		if (busy) dialogRef.current?.focus();
+	}, [busy]);
+
+	useEffect(() => {
+		let alive = true;
+		setBranches([]);
+		if (typeof api?.getWorkspaceBranches === 'function') void api.getWorkspaceBranches().then(result => {
+			if (alive) setBranches(result.branches);
+		}).catch(() => { /* The preview still supplies the current branch. */ });
+		return () => { alive = false; };
+	}, [api, cwd, revision]);
 
 	useEffect(() => {
 		const onKey = (event: KeyboardEvent) => {
 			if (event.target instanceof Element && event.target.closest('.pd-extension-request')) return;
-			if (event.key === 'Escape' && moreActions.current?.open) { event.preventDefault(); event.stopPropagation(); moreActions.current.open = false; moreActions.current.querySelector('summary')?.focus(); return; }
-			if (event.key === 'Escape' && !busy) { event.stopPropagation(); onClose(); }
+			if (event.key === 'Escape' && !busy && !event.defaultPrevented) { event.preventDefault(); event.stopPropagation(); onClose(); }
 		};
-		window.addEventListener('keydown', onKey, true);
-		return () => window.removeEventListener('keydown', onKey, true);
+		window.addEventListener('keydown', onKey);
+		return () => window.removeEventListener('keydown', onKey);
 	}, [busy, onClose]);
 
-	async function generate() {
-		if (!api || busy || actionLock.current || !preview) return;
-		const token = generation.current, current = () => token === generation.current && useChatStore.getState().cwd === cwd && useChatStore.getState().bridge === bridge;
-		actionLock.current = true;
-		setWorking('generate');
-		setNotice(null);
+	function isCurrent(token: number) {
+		return token === generation.current && useChatStore.getState().cwd === cwd && useChatStore.getState().bridge === bridge;
+	}
+
+	async function switchBranch(branch: string) {
+		if (!api || busy || actionLock.current || branch === preview?.branch) return;
+		const token = generation.current;
+		actionLock.current = true; setWorking('branch'); setNotice(null);
 		try {
-			const draft = await api.generateCommitMessage(preview.context);
-			if (!current()) return;
-			setMessage(draft);
-			textareaRef.current?.focus();
-		} catch (cause: unknown) {
-			if (current()) setNotice({ tone: 'error', text: t('chat.commitGenerateFailed', { message: errorText(cause) }) });
+			const result = await api.checkoutWorkspaceBranch(branch);
+			if (!isCurrent(token)) return;
+			if (!result.ok) { setNotice({ tone: 'error', text: result.issue.message }); return; }
+			setPreview(null); setLoading(true); setRevision(value => value + 1);
+		} catch (cause) {
+			if (isCurrent(token)) setNotice({ tone: 'error', text: errorText(cause) });
 		} finally {
-			if (current()) { actionLock.current = false; setWorking(null); }
+			if (isCurrent(token)) { actionLock.current = false; setWorking(null); }
 		}
 	}
 
-	// zcode commit dialog: commit, commit-and-push, and push-only share one scoped
-	// tree; a push after the commit reuses the same success/error channel.
 	async function submit(withPush = false) {
 		if (!api || !canCommit || !preview || actionLock.current) return;
-		if (withPush && typeof api.syncWorkspaceGit !== 'function') {
-			setNotice({ tone: 'error', text: t('chat.pushUnavailable') });
-			return;
-		}
-		const token = generation.current, current = () => token === generation.current && useChatStore.getState().cwd === cwd && useChatStore.getState().bridge === bridge;
+		if (withPush && !canPush) return;
+		const token = generation.current;
 		actionLock.current = true;
-		setWorking('commit');
-		setNotice(null);
+		setActiveAction(withPush ? 'commit-and-push' : 'commit'); setNotice(null);
+		let commitMessage = message.trim();
 		try {
-			const hash = await api.commitWorkspacePreview({ id: preview.id, message });
-			if (!current()) return;
-			if (withPush) {
-				setNotice({ tone: 'info', text: t('chat.commitPushing', { hash }) });
+			if (!commitMessage) {
+				setWorking('generate');
 				try {
-					await api.syncWorkspaceGit('push');
-				} catch (cause: unknown) {
-					// The commit already succeeded — report it precisely and keep the
-					// dialog open so the standalone push action can retry.
-					if (current()) setNotice({ tone: 'error', text: t('chat.commitPushFailedAfter', { hash, message: errorText(cause) }) });
+					commitMessage = (await api.generateCommitMessage(preview.context)).trim();
+					if (!isCurrent(token)) return;
+					if (!commitMessage) throw new Error(t('chat.commitGeneratedEmpty'));
+					generatedMessage.current = true;
+					setMessage(commitMessage);
+				} catch (cause) {
+					if (isCurrent(token)) setNotice({ tone: 'error', text: t('chat.commitGenerateFailed', { message: errorText(cause) }) });
 					return;
 				}
-				if (!current()) return;
-				setNotice({ tone: 'info', text: t('chat.commitPushDone', { hash }) });
-			} else {
-				setNotice({ tone: 'info', text: t('chat.commitDone', { hash }) });
 			}
+			setWorking('commit');
+			const hash = await api.commitWorkspacePreview({ id: preview.id, message: commitMessage });
+			if (!isCurrent(token)) return;
+			// A failed push must never reuse an already consumed commit preview.
+			setCommittedHash(hash);
+			if (withPush) {
+				setWorking('push'); setNotice({ tone: 'info', text: t('chat.commitPushing', { hash }) });
+				try { await api.syncWorkspaceGit('push'); }
+				catch (cause) {
+					if (isCurrent(token)) setNotice({ tone: 'error', text: t('chat.commitPushFailedAfter', { hash, message: errorText(cause) }) });
+					return;
+				}
+				if (!isCurrent(token)) return;
+			}
+			setNotice({ tone: 'info', text: t(withPush ? 'chat.commitPushDone' : 'chat.commitDone', { hash }) });
 			setDone(true);
-			closeTimer.current = setTimeout(() => { if (current()) onClose(); }, 1400);
-		} catch (cause: unknown) {
-			if (current()) setNotice({ tone: 'error', text: t('chat.commitFailed', { message: errorText(cause) }) });
+			closeTimer.current = setTimeout(() => { if (isCurrent(token)) onClose(); }, 1400);
+		} catch (cause) {
+			if (isCurrent(token)) setNotice({ tone: 'error', text: t('chat.commitFailed', { message: errorText(cause) }) });
 		} finally {
-			if (current()) { actionLock.current = false; setWorking(null); }
+			if (isCurrent(token)) { actionLock.current = false; setWorking(null); }
 		}
 	}
 
 	async function pushOnly() {
-		if (!api || busy || actionLock.current || typeof api.syncWorkspaceGit !== 'function') return;
-		const token = generation.current, current = () => token === generation.current && useChatStore.getState().cwd === cwd && useChatStore.getState().bridge === bridge;
+		if (!api || !canPush || actionLock.current) return;
+		const token = generation.current;
 		actionLock.current = true;
-		setWorking('push');
-		setNotice(null);
+		setActiveAction('push'); setWorking('push'); setNotice(null);
 		try {
 			await api.syncWorkspaceGit('push');
-			if (!current()) return;
-			setNotice({ tone: 'info', text: t('chat.pushDone') });
+			if (!isCurrent(token)) return;
+			setNotice({ tone: 'info', text: committedHash ? t('chat.commitPushDone', { hash: committedHash }) : t('chat.pushDone') });
 			setDone(true);
-			closeTimer.current = setTimeout(() => { if (current()) onClose(); }, 1400);
-		} catch (cause: unknown) {
-			if (current()) setNotice({ tone: 'error', text: t('chat.pushFailed', { message: errorText(cause) }) });
+			closeTimer.current = setTimeout(() => { if (isCurrent(token)) onClose(); }, 1400);
+		} catch (cause) {
+			if (isCurrent(token)) setNotice({ tone: 'error', text: t('chat.pushFailed', { message: errorText(cause) }) });
 		} finally {
-			if (current()) { actionLock.current = false; setWorking(null); }
+			if (isCurrent(token)) { actionLock.current = false; setWorking(null); }
 		}
 	}
 
+	const progressLabel = working === 'generate' ? t('chat.commitGenerating') : working === 'push' ? t('chat.pushing') : t('chat.commitSubmitting');
 	return (
 		<div className="pd-commit-backdrop" onClick={() => { if (!busy) onClose(); }}>
-			<section
-				className="pd-commit-dialog"
-				role="dialog"
-				aria-modal="true"
-				aria-label={t('chat.commitTitle')}
-				onClick={(event) => event.stopPropagation()}
-			>
+			<section ref={dialogRef} className="pd-commit-dialog" role="dialog" aria-modal="true" aria-label={t('chat.commitTitle')} aria-busy={busy || loading} tabIndex={-1}
+				onClick={event => event.stopPropagation()}
+				onKeyDown={event => {
+					if (event.nativeEvent.isComposing) return;
+					if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void submit(); }
+					if (event.key === 'Tab') {
+						const controls = [...(dialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled)') ?? [])];
+						const next = event.shiftKey ? controls.at(-1) : controls[0];
+						if (!controls.length || document.activeElement === dialogRef.current || document.activeElement === (event.shiftKey ? controls[0] : controls.at(-1))) { event.preventDefault(); next?.focus(); }
+					}
+				}}>
 				<header className="pd-commit-header">
-					<h2>{t('chat.commitTitle')}</h2>
+					<label className="pd-commit-branch-picker">
+						<Icon name="gitBranch" width="16" height="16" />
+						<select className="pd-commit-branch" aria-label={t('chat.commitBranchLabel')} value={preview?.branch ?? ''} disabled={busy || loading || Boolean(committedHash) || typeof api?.checkoutWorkspaceBranch !== 'function'} onChange={event => { void switchBranch(event.target.value); }}>
+							<option value={preview?.branch ?? ''}>{preview?.branch || (loading ? '…' : 'HEAD')}</option>
+							{branches.filter(branch => branch !== preview?.branch).map(branch => <option key={branch} value={branch}>{branch}</option>)}
+						</select>
+					</label>
 				</header>
-				<div className="pd-commit-scope-row"><label className="pd-commit-label">提交范围<select disabled={busy} value={scope} onChange={event => { setScope(event.target.value as CommitScope); setMessage(''); }}><option value="all">当前工作区全部更改</option><option value="stagedOnly">仅已暂存（保留未暂存内容）</option></select></label>
-				<button type="button" className="pd-btn pd-commit-secondary" aria-label={t('chat.commitRefresh')} title={t('chat.commitRefresh')} disabled={busy || loading} onClick={() => setRevision(value => value + 1)}>↻</button></div>
-				{preview?.truncated && <p role="status">差异说明上下文已截断，实际提交范围以下列文件和已确认索引为准。</p>}
-				{loading && <p className="pd-commit-status">{t('chat.commitLoading')}</p>}
-				{status && !status.isRepository && <p className="pd-commit-status pd-commit-warning">{t('chat.commitNoRepo')}</p>}
-				{status?.isRepository && <>
-					<dl className="pd-commit-meta">
-						<div>
-							<dt>{t('chat.commitBranchLabel')}</dt>
-							<dd>{status.branch || '—'}</dd>
-						</div>
-						<div>
-							<dt>{t('chat.commitChangesLabel')}</dt>
-							<dd>{entries.length ? t('chat.commitFilesCount', { count: String(entries.length) }) : t('chat.commitEmpty')}</dd>
-						</div>
-					</dl>
-					{entries.length > 0 && <ul className="pd-commit-files">
-						{entries.slice(0, 200).map((entry) => (
-							<li key={`${entry.status}-${entry.path}`} title={entry.path}>
-								<code>{entry.status.trim() || 'M'}</code>
-								<span>{entry.path}</span>
-							</li>
-						))}
-					</ul>}
-					<div className="pd-commit-message-heading"><label className="pd-commit-label" htmlFor="pd-commit-message">
-						{t('chat.commitMessageLabel')}
-					</label>{entries.length > 0 && <button type="button" className="pd-btn pd-commit-secondary" data-action="generate-commit-message" disabled={busy} onClick={() => { void generate(); }}>
-						{working === 'generate' ? t('chat.commitGenerating') : t('chat.commitGenerate')}
-					</button>}</div>
-					<textarea
-						id="pd-commit-message"
-						ref={textareaRef}
-						value={message}
-						disabled={busy}
-						rows={4}
-					placeholder={t('chat.commitPlaceholder')}
-					onChange={(event) => setMessage(event.target.value)}
-						onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) { event.preventDefault(); void submit(pushAfterCommit); } }}
-				/>
-					{entries.length > 0 && typeof api?.syncWorkspaceGit === 'function' && <label className="pd-commit-push-option"><input type="checkbox" checked={pushAfterCommit} disabled={busy} onChange={event => setPushAfterCommit(event.target.checked)} />{t('chat.commitPushAfter')}</label>}
-				</>}
-				{notice && <p className={notice.tone === 'error' ? 'pd-commit-status pd-commit-warning' : 'pd-commit-status pd-commit-ok'}>{notice.text}</p>}
+				<textarea id="pd-commit-message" ref={textareaRef} value={message} disabled={busy || Boolean(committedHash)} rows={3} maxLength={4000}
+					aria-label={t('chat.commitMessageLabel')} placeholder={t('chat.commitPlaceholder')} onChange={event => { generatedMessage.current = false; setMessage(event.target.value); }} />
+				<div className="pd-commit-scope-row">
+					<label className="pd-commit-include-unstaged"><input type="checkbox" checked={scope === 'all'} disabled={busy || loading || Boolean(committedHash)} onChange={event => { setLoading(true); setPreview(null); setScope(event.target.checked ? 'all' : 'stagedOnly'); }} />{t('chat.commitIncludeUnstaged')}</label>
+					{preview && <span className="pd-commit-diff" title={t('chat.commitFilesCount', { count: String(preview.files.length) })} aria-label={t('chat.commitDiffStats', { additions: String(preview.additions ?? 0), deletions: String(preview.deletions ?? 0) })}>
+						<span className="pd-commit-diff-additions">+{preview.additions ?? 0}</span><span className="pd-commit-diff-deletions">-{preview.deletions ?? 0}</span>
+					</span>}
+				</div>
+				{loading && <p className="pd-commit-status" role="status">{t('chat.commitLoading')}</p>}
+				{working === 'branch' && <p className="pd-commit-status" role="status">{t('composer.branchSwitching')}</p>}
+				{!loading && preview && !preview.files.length && !notice && <p className="pd-commit-status" role="status">{t('chat.commitEmpty')}</p>}
+				{notice && <div className={`pd-commit-status ${notice.tone === 'error' ? 'pd-commit-warning' : 'pd-commit-ok'}`} role={notice.tone === 'error' ? 'alert' : 'status'}>
+					<span>{notice.text}</span>
+					{notice.tone === 'error' && !committedHash && <button type="button" className="pd-commit-refresh" disabled={busy || loading} onClick={() => setRevision(value => value + 1)}>{t('chat.commitRefresh')}</button>}
+				</div>}
 				<footer className="pd-commit-actions">
-					<button type="button" className="pd-btn pd-commit-secondary" disabled={busy} onClick={onClose}>{t('chat.commitCancel')}</button>
-				{status?.isRepository && <details ref={moreActions} className="pd-commit-more" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}>
-					<summary>{t('chat.commitMoreActions')}</summary>
-					<button type="button" className="pd-btn pd-commit-secondary" disabled={busy || typeof api?.syncWorkspaceGit !== 'function'} onClick={() => { void pushOnly(); }}>
-						{working === 'push' ? t('chat.pushing') : t('chat.pushOnly')}
+					<button type="button" className="pd-commit-action is-primary" data-action="commit" disabled={!canCommit} onClick={() => { void submit(); }}>
+						<Icon name="gitCommit" /><span>{working && working !== 'branch' && activeAction === 'commit' ? progressLabel : t('chat.commitSubmit')}</span><kbd>{shortcut}</kbd>
 					</button>
-				</details>}
-				{status?.isRepository && entries.length > 0 && <>
-					<button type="button" className="pd-btn is-primary pd-commit-primary" data-action={pushAfterCommit ? 'commit-and-push' : 'commit'} disabled={!canCommit} onClick={() => { void submit(pushAfterCommit); }}>
-						{working === 'commit' ? t('chat.commitSubmitting') : t(pushAfterCommit ? 'chat.commitAndPush' : 'chat.commitSubmit')}
+					<button type="button" className="pd-commit-action" data-action="commit-and-push" disabled={!canCommit || !canPush} onClick={() => { void submit(true); }}>
+						<PushIcon /><span>{working && working !== 'branch' && activeAction === 'commit-and-push' ? progressLabel : t('chat.commitAndPush')}</span>
 					</button>
-				</>}
+					<button type="button" className="pd-commit-action" data-action="push" disabled={!canPush} onClick={() => { void pushOnly(); }}>
+						<PushIcon /><span>{working && working !== 'branch' && activeAction === 'push' ? progressLabel : t('chat.pushOnly')}</span>
+					</button>
 				</footer>
 			</section>
 		</div>
 	);
+}
+
+function PushIcon() {
+	return <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 17a4 4 0 0 1-.5-8A6.5 6.5 0 0 1 18 7.5a4.5 4.5 0 0 1 .5 9M12 20V10m-4 4 4-4 4 4" /></svg>;
 }

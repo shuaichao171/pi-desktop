@@ -47,12 +47,20 @@ export class WorkspaceCommitService {
       const names = (await this.git(repository, ['diff-tree', '-r', '--no-renames', '--name-status', '-z', base, tree])).stdout.split('\0');
       const files: WorkspaceCommitPreview['files'] = [];
       for (let i = 0; i + 1 < names.length; i += 2) if (names[i] && names[i + 1]) files.push({ status: names[i]!, path: prefix ? names[i + 1]!.slice(prefix.length + 1) : names[i + 1]! });
+      // Count the exact candidate tree, independent of the truncated model context.
+      // NUL-delimited records also support paths containing tabs or newlines.
+      const numstat = (await this.git(repository, ['diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', base, tree])).stdout;
+      let additions = 0, deletions = 0;
+      for (const record of numstat.split('\0')) {
+        const counts = /^(\d+)\t(\d+)\t/.exec(record);
+        if (counts) { additions += Number(counts[1]); deletions += Number(counts[2]); }
+      }
       const fullDiff = (await this.git(repository, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', base, tree])).stdout;
       const context = `# Commit scope: ${scope}\n${files.map(file => `${file.status} ${file.path}`).join('\n')}\n\n${fullDiff.slice(0, 64 * 1024)}`;
       const indexBytes = await this.readIndex(index);
       const worktree = (await this.git(root, ['diff', '--binary', '--no-ext-diff', '--no-textconv', '--', '.'])).stdout;
       const fingerprint = digest(JSON.stringify([head, branch, tree, indexBytes && digest(indexBytes), worktree]));
-      return { root, repository, directory, index, indexBytes, tree, fingerprint, prefix, preview: { id: randomUUID(), cwd, scope, branch, head, files, context, truncated: fullDiff.length > 64 * 1024, createdAt: new Date().toISOString() } };
+      return { root, repository, directory, index, indexBytes, tree, fingerprint, prefix, preview: { id: randomUUID(), cwd, scope, branch, head, files, additions, deletions, context, truncated: fullDiff.length > 64 * 1024, createdAt: new Date().toISOString() } };
     } catch (error) { await rm(directory, { recursive: true, force: true }); throw error; }
   }
   async preview(request: { cwd: string; scope: CommitScope }): Promise<WorkspaceCommitPreview> {

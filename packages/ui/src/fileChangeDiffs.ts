@@ -13,18 +13,23 @@ export type FileDiffMap = Map<string, UiFileDiff>;
 export function useFileChangeDiffs(scope: UiFileDiffScope | null): FileDiffMap | null {
 	const bridge = useChatStore((s) => s.bridge);
 	const changes = useChatStore((s) => s.fileChanges);
-	const [diffs, setDiffs] = useState<FileDiffMap | null>(null);
+	const cwd = useChatStore((s) => s.cwd);
+	const sessionPath = useChatStore((s) => s.sessionPath);
+	const sessionId = useChatStore((s) => s.sessionId);
 	const kind = scope?.kind;
 	const runId = scope?.kind === 'turn' ? scope.runId : undefined;
+	const key = JSON.stringify([cwd, sessionPath, sessionId, kind, runId]);
+	const [result, setResult] = useState<{ key: string; bridge: typeof bridge; changes: typeof changes; diffs: FileDiffMap } | null>(null);
 	useEffect(() => {
 		if (!scope || !bridge) return;
 		let cancelled = false;
-		setDiffs(null);
+		const complete = (diffs: FileDiffMap) => { if (!cancelled) setResult({ key, bridge, changes, diffs }); };
 		bridge.getFileChangeDiffs(scope)
-			.then((list) => { if (!cancelled) setDiffs(new Map(list.map((item) => [item.path, item]))); })
-			.catch(() => { if (!cancelled) setDiffs(new Map()); });
+			.then((list) => complete(new Map(list.map((item) => [item.path, item]))))
+			.catch(() => complete(new Map()));
 		return () => { cancelled = true; };
-		// The scope object is rebuilt per render; depend on its identity fields only.
-	}, [kind, runId, bridge, changes]);
-	return scope ? diffs : null;
+		// Identity fields avoid refetching for rebuilt scope objects. Reject old
+		// scopes synchronously so a same-path selection never flashes another turn.
+	}, [key, bridge, changes]);
+	return scope && result?.key === key && result.bridge === bridge && result.changes === changes ? result.diffs : null;
 }

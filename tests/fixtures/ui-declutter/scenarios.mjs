@@ -21,6 +21,7 @@ function installDeclutterFixture() {
   mock('getWorkspaceCommitPreview', ({ scope }) => ({
     id: 'declutter-commit', cwd, scope, branch: 'review-fixture', head: 'a'.repeat(40),
     files: [{ path: 'src/view.tsx', status: ' M' }, { path: 'src/view.css', status: ' M' }],
+    additions: 51, deletions: 14,
     context: 'Fixture diff only', truncated: false, createdAt: '2026-12-03T00:00:00Z',
   }));
   mock('generateCommitMessage', () => 'refactor: simplify interface hints');
@@ -61,17 +62,11 @@ export default async function declutterScenarios(review) {
     await review.click('.pd-summary-repository-trigger');
     await review.waitFor('Boolean(document.querySelector("[data-summary-action=commit]:not(:disabled)"))');
     await review.click('[data-summary-action=commit]');
-    await review.waitFor('document.querySelectorAll(".pd-commit-files li").length === 2');
+    await review.waitFor('document.querySelector(".pd-commit-diff-additions")?.textContent === "+51"');
     await review.fill('#pd-commit-message', 'refactor: simplify interface hints');
-    await review.assert('document.querySelectorAll(".pd-commit-dialog .is-primary").length === 1 && document.querySelector("[data-action=commit]")?.disabled === false && !document.querySelector(".pd-commit-push-option input").checked && !document.querySelector(".pd-commit-more").open', 'Commit starts with one primary action and opt-in push');
-    await review.click('.pd-commit-push-option input');
-    await review.assert('document.querySelectorAll(".pd-commit-dialog .is-primary").length === 1 && Boolean(document.querySelector("[data-action=commit-and-push]:not(:disabled)"))', 'Opting into push updates the same primary action');
+    await review.assert('document.querySelectorAll(".pd-commit-dialog .is-primary").length === 1 && document.querySelector("[data-action=commit]")?.disabled === false && document.querySelector(".pd-commit-include-unstaged input").checked', 'Commit has one primary action and includes unstaged changes by default');
+    await review.assert('document.querySelectorAll(".pd-commit-actions [data-action]").length === 3 && [...document.querySelectorAll(".pd-commit-actions [data-action]")].every(button => button.getClientRects().length > 0 && !button.disabled)', 'Commit, commit-and-push, and push-only remain visible');
     await review.screenshot('declutter-commit-' + suffix);
-    await review.click('.pd-commit-more summary');
-    await review.assert('document.querySelector(".pd-commit-more").open && document.querySelector(".pd-commit-more button").getClientRects().length > 0 && !document.querySelector(".pd-commit-more button").disabled', 'Push-only remains reachable in More actions');
-    await review.screenshot('declutter-commit-more-' + suffix);
-    await review.key('Escape');
-    await review.assert('Boolean(document.querySelector(".pd-commit-dialog")) && !document.querySelector(".pd-commit-more").open', 'Escape first closes the additional commit actions');
     await review.key('Escape');
     await review.waitFor('!document.querySelector(".pd-commit-dialog")');
     await review.assert('window.__declutterReview.writes.length === 0', 'Inspecting commit and push options performs no Git write');

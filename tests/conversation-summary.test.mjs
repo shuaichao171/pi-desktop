@@ -40,6 +40,7 @@ function mount({ width = 1000, fleet = null, bridge = null } = {}) {
     },
     useRef(initial) { const item = slot(); if (!('current' in item)) item.current = initial; return item; },
     useMemo(callback, deps) { const item = slot(); if (!same(item.deps, deps)) { item.deps = deps; item.value = callback(); } return item.value; },
+    useCallback(callback, deps) { return react.useMemo(() => callback, deps); },
     useEffect: effect, useLayoutEffect: effect,
   };
   const t = (key, params) => `${key}${params?.count === undefined ? '' : `:${params.count}`}`;
@@ -81,7 +82,7 @@ function mount({ width = 1000, fleet = null, bridge = null } = {}) {
       dirty = false;
       const provider = renderComponent('provider', layout.ConversationSummaryProvider, { children: null });
       provider.type.context.current = provider.props.value;
-      dock = renderComponent('dock', layout.ConversationSummaryDock);
+      dock = renderComponent('dock', layout.ConversationSummaryDock, {});
       dock.props.ref(dockElement);
       tree = renderComponent('summary', summary.ConversationSummary, { cwd: state.cwd });
       const trigger = elements(tree).find(node => node.type === 'button' && node.props.className?.includes('pd-conversation-summary-btn'));

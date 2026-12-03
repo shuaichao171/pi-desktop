@@ -7,7 +7,7 @@ import './composerChanges.css';
 
 const INITIAL_FILES = 3;
 
-/** One shared review dialog for every changes entry; ChatView owns the dialog. */
+/** One shared review pane for every changes entry; ChatView owns the pane. */
 export type ChangesReviewApi = (scope: UiFileDiffScope, path: string, trigger?: HTMLElement | null) => void;
 
 const composerFocus = () => document.querySelector<HTMLTextAreaElement>('.pd-composer-shell textarea');
@@ -44,16 +44,16 @@ export function ChangesCard({ items, scope, variant, review }: { items: UiFileCh
 	const title = single ? (t('composerChanges.editedSingle', { name: single.path.split(/[\\/]/).at(-1) ?? '' })) : t('changes.count', { count: items.length });
 	const visible = showAll ? items : items.slice(0, INITIAL_FILES);
 	const openReview = (path: string, event: MouseEvent<HTMLButtonElement>) => review(scope, path, event.currentTarget);
-	const fileRows = (files: UiFileChange[]) => files.map(item => <button key={item.path} type="button" className="pd-composer-changes-file" data-change-path={item.path} title={item.path} aria-label={t('changes.diffFor', { path: item.path })} aria-haspopup="dialog" onClick={event => openReview(item.path, event)}>
+	const fileRows = (files: UiFileChange[]) => files.map(item => <button key={item.path} type="button" className="pd-composer-changes-file" data-change-path={item.path} title={item.path} aria-label={t('changes.diffFor', { path: item.path })} onClick={event => openReview(item.path, event)}>
 		<FileLabel item={item} /><Icon name="chevronRight" width="12" height="12" />
 	</button>);
 	return <section className="pd-composer-changes pd-conversation-changes" aria-label={t('changes.files')} onFocusCapture={() => { entryHasFocus.current = true; }} onBlurCapture={event => trackBlur(event, entryHasFocus)}>
 		<div className="pd-changes-card-header">
-			<button ref={primary} type="button" className="pd-changes-card-main" aria-haspopup="dialog" onClick={event => openReview(items[0]!.path, event)}>
+			<button ref={primary} type="button" className="pd-changes-card-main" onClick={event => openReview(items[0]!.path, event)}>
 				<span className="pd-changes-card-icon"><Icon name="file" width="21" height="21" /></span>
 				<span className="pd-changes-card-copy"><strong title={single?.path}>{title}</strong><span className="pd-changes-card-subtitle"><span>{variant === 'turn' ? (t('composerChanges.thisTurn')) : (t('composerChanges.thisConversation'))}</span></span></span>
 			</button>
-			<button type="button" className="pd-composer-changes-review" aria-haspopup="dialog" onClick={event => openReview(items[0]!.path, event)}>{t('changes.review')}<Icon name="arrowRight" width="13" height="13" /></button>
+			<button type="button" className="pd-composer-changes-review" onClick={event => openReview(items[0]!.path, event)}>{t('changes.review')}<Icon name="arrowRight" width="13" height="13" /></button>
 		</div>
 		{!single && <div id={listId} className="pd-composer-changes-files">{fileRows(visible)}
 			{items.length > INITIAL_FILES && <button type="button" className="pd-changes-show-more" aria-expanded={showAll} aria-controls={listId} onClick={() => setShowAll(value => !value)}>{showAll ? (t('composerChanges.collapse')) : (t('composerChanges.showMore', { count: items.length - INITIAL_FILES }))}<Icon name={showAll ? 'chevronUp' : 'chevronDown'} width="13" height="13" /></button>}

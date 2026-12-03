@@ -10,37 +10,40 @@ const source = ts.transpileModule(readFileSync(new URL('../packages/ui/src/compo
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 const flush = () => new Promise(resolve => setImmediate(resolve));
-function buttons(node) {
-  if (!node || typeof node !== 'object') return [];
-  return [...(node.type === 'button' ? [node] : []), ...[node.props?.children].flat(Infinity).flatMap(buttons)];
-}
+const changedFiles = [{ path: 'src/app.ts', status: 'M' }];
 function elements(node) {
   if (!node || typeof node !== 'object') return [];
   return [node, ...[node.props?.children].flat(Infinity).flatMap(elements)];
 }
-function mount(files, hasPush = true) {
-  const hooks = [], pushes = [], commits = [], timers = [];
-  let cursor = 0;
-  let tree;
+function mount(files = changedFiles, options = {}) {
+  const hooks = [], pushes = [], commits = [], generated = [], scopes = [], timers = [];
+  let cursor = 0, tree;
   const slot = () => hooks[cursor++] ?? (hooks[cursor - 1] = {});
   const state = { cwd: '/workspace', bridge: {
-    getWorkspaceCommitPreview: async () => ({ id: 'preview', branch: 'main', files }),
-    commitWorkspacePreview: async value => { commits.push(value); return 'abc123'; },
-    ...(hasPush ? { syncWorkspaceGit: async action => { pushes.push(action); } } : {}),
+    getWorkspaceBranches: async () => ({ isRepository: true, current: 'main', detached: false, branches: ['main', 'feature/test'] }),
+    getWorkspaceCommitPreview: async ({ scope }) => {
+      scopes.push(scope);
+      return { id: 'preview-' + scope, cwd: state.cwd, branch: 'main', scope, files, context: 'DIFF:' + scope, additions: 51, deletions: 14 };
+    },
+    generateCommitMessage: async context => { generated.push(context); return options.generate ? options.generate(context) : 'Update app from diff'; },
+    commitWorkspacePreview: async value => { commits.push(value); return options.commit ? options.commit(value) : 'abc123'; },
+    ...(options.hasPush !== false ? { syncWorkspaceGit: async action => { pushes.push(action); return options.push?.(action); } } : {}),
   } };
   const exports = {};
   vm.runInNewContext(source, {
     exports, window: { addEventListener() {}, removeEventListener() {} },
+    document: { activeElement: null }, navigator: { platform: 'Win32' }, HTMLElement: class HTMLElement {},
     setTimeout: callback => { timers.push(callback); return timers.length; }, clearTimeout() {},
     require(specifier) {
       if (specifier === 'react') return {
-        useState(initial) { const item = slot(); if (!('value' in item)) item.value = initial; return [item.value, value => { item.value = typeof value === 'function' ? value(item.value) : value; }]; },
+        useState(initial) { const item = slot(); if (!('value' in item)) item.value = typeof initial === 'function' ? initial() : initial; return [item.value, value => { item.value = typeof value === 'function' ? value(item.value) : value; }]; },
         useRef(initial) { const item = slot(); if (!('current' in item)) item.current = initial; return item; },
-        useEffect(callback, deps) { const item = slot(); if (!item.deps || deps.some((value, index) => value !== item.deps[index])) { item.deps = deps; item.callback = callback; item.pending = true; } },
+        useEffect(callback, deps) { const item = slot(); if (!item.deps || !deps || deps.some((value, index) => value !== item.deps[index])) { item.deps = deps; item.callback = callback; item.pending = true; } },
       };
       if (specifier === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
       if (specifier === '../store') return { useChatStore: Object.assign(select => select(state), { getState: () => state }) };
       if (specifier === '../i18n') return { useT: () => ({ t: key => key }) };
+      if (specifier === './Icons') return { Icon: 'icon' };
       throw new Error(`Unexpected import: ${specifier}`);
     },
   });
@@ -48,40 +51,165 @@ function mount(files, hasPush = true) {
     cursor = 0;
     tree = exports.ChatCommitDialog({ onClose() {} });
     for (const item of hooks) if (item.pending) { item.pending = false; item.cleanup?.(); item.cleanup = item.callback(); }
-    return buttons(tree);
+    return elements(tree);
   };
-  return { render, pushes, commits, elements: () => elements(tree) };
+  const all = () => elements(tree);
+  return {
+    render, pushes, commits, generated, scopes, state, elements: all,
+    action: name => all().find(node => node.type === 'button' && node.props['data-action'] === name),
+    textarea: () => all().find(node => node.type === 'textarea'),
+    checkbox: () => all().find(node => node.type === 'input' && node.props.type === 'checkbox'),
+    dialog: () => all().find(node => node.type === 'section' && node.props.role === 'dialog'),
+    unmount: () => hooks.forEach(item => item.cleanup?.()),
+  };
+}
+async function ready(files, options) {
+  const app = mount(files, options); app.render(); await flush(); app.render(); return app;
 }
 
-test('a clean repository can push existing commits without manufacturing a new change', async () => {
-  const app = mount([]); app.render(); await flush();
-  const controls = app.render();
-  const push = controls.find(button => button.props.children === 'chat.pushOnly');
-  assert.ok(push, 'push-only remains available when the commit preview has no changed files');
-  assert.equal(push.props.disabled, false);
-  assert.equal(controls.some(button => button.props['data-action'] === 'commit'), false);
-  push.props.onClick(); await flush();
+test('a clean repository can push existing commits while commit actions stay disabled', async () => {
+  const app = await ready([]);
+  assert.equal(app.action('commit').props.disabled, true);
+  assert.equal(app.action('commit-and-push').props.disabled, true);
+  assert.equal(app.action('push').props.disabled, false);
+  app.action('push').props.onClick(); await flush();
   assert.deepEqual(app.pushes, ['push']);
+  assert.deepEqual(app.commits, []);
+  assert.deepEqual(app.generated, []);
 });
 
-test('clean-repository push remains disabled when the connected bridge does not support it', async () => {
-  const app = mount([], false); app.render(); await flush();
-  const push = app.render().find(button => button.props.children === 'chat.pushOnly');
-  assert.ok(push);
-  assert.equal(push.props.disabled, true);
+test('push actions stay disabled when the connected bridge does not support push', async () => {
+  const app = await ready(changedFiles, { hasPush: false });
+  assert.equal(app.action('push').props.disabled, true);
+  assert.equal(app.action('commit-and-push').props.disabled, true);
+  assert.equal(app.action('commit').props.disabled, false);
 });
 
-test('the single commit action only pushes when the user opts in', async () => {
+test('handwritten messages bypass generation and only commit-and-push pushes', async () => {
   for (const withPush of [false, true]) {
-    const app = mount([{ path: 'src/app.ts', status: 'M' }]);
-    app.render(); await flush(); app.render();
-    app.elements().find(node => node.type === 'textarea').props.onChange({ target: { value: 'Update app' } });
-    app.elements().find(node => node.type === 'input' && node.props.type === 'checkbox').props.onChange({ target: { checked: withPush } });
-    const primary = app.render().filter(button => button.props.className?.includes('is-primary'));
-    assert.equal(primary.length, 1);
-    assert.equal(primary[0].props.disabled, false);
-    primary[0].props.onClick(); await flush();
-    assert.deepEqual(JSON.parse(JSON.stringify(app.commits)), [{ id: 'preview', message: 'Update app' }]);
+    const app = await ready();
+    app.textarea().props.onChange({ target: { value: 'Update app' } }); app.render();
+    app.action(withPush ? 'commit-and-push' : 'commit').props.onClick(); await flush();
+    assert.deepEqual(JSON.parse(JSON.stringify(app.commits)), [{ id: 'preview-all', message: 'Update app' }]);
+    assert.deepEqual(app.generated, []);
     assert.deepEqual(app.pushes, withPush ? ['push'] : []);
+  }
+});
+
+test('empty and whitespace-only messages generate from the selected preview before committing', async () => {
+  for (const value of ['', ' \n\t ']) {
+    const app = await ready();
+    app.textarea().props.onChange({ target: { value } }); app.render();
+    assert.equal(app.action('commit').props.disabled, false);
+    app.action('commit').props.onClick(); await flush();
+    assert.deepEqual(app.generated, ['DIFF:all']);
+    assert.deepEqual(JSON.parse(JSON.stringify(app.commits)), [{ id: 'preview-all', message: 'Update app from diff' }]);
+    assert.deepEqual(app.pushes, []);
+  }
+});
+
+test('generation errors and empty model output never commit or push and can be retried', async () => {
+  for (const generate of [() => { throw new Error('Model unavailable'); }, () => ' \n ']) {
+    const app = await ready(changedFiles, { generate });
+    app.action('commit-and-push').props.onClick(); await flush(); app.render();
+    assert.deepEqual(app.commits, []);
+    assert.deepEqual(app.pushes, []);
+    assert.equal(app.action('commit').props.disabled, false);
+    assert.ok(app.elements().some(node => node.props?.className?.includes('pd-commit-warning')));
+  }
+});
+
+test('staged-only message generation and commit consume the same preview', async () => {
+  const app = await ready();
+  assert.equal(app.checkbox().props.checked, true);
+  app.checkbox().props.onChange({ target: { checked: false } }); app.render(); await flush(); app.render();
+  app.action('commit').props.onClick(); await flush();
+  assert.deepEqual(app.scopes, ['all', 'stagedOnly']);
+  assert.deepEqual(app.generated, ['DIFF:stagedOnly']);
+  assert.equal(app.commits[0].id, 'preview-stagedOnly');
+});
+
+test('changing scope after a failed commit discards its generated message and generates for the new preview', async () => {
+  let attempts = 0;
+  const app = await ready(changedFiles, {
+    generate: context => 'Message for ' + context,
+    commit: () => { if (++attempts === 1) throw new Error('Preview changed'); return 'abc123'; },
+  });
+  app.action('commit').props.onClick(); await flush(); app.render();
+  assert.equal(app.textarea().props.value, 'Message for DIFF:all');
+  assert.equal(app.action('commit').props.disabled, false);
+  app.checkbox().props.onChange({ target: { checked: false } }); app.render(); await flush(); app.render();
+  assert.equal(app.textarea().props.value, '', 'A generated description cannot survive a scope change');
+  app.action('commit').props.onClick(); await flush();
+  assert.deepEqual(app.generated, ['DIFF:all', 'DIFF:stagedOnly']);
+  assert.deepEqual(JSON.parse(JSON.stringify(app.commits)), [
+    { id: 'preview-all', message: 'Message for DIFF:all' },
+    { id: 'preview-stagedOnly', message: 'Message for DIFF:stagedOnly' },
+  ]);
+});
+
+test('editing a generated message makes it a handwritten message that survives scope changes', async () => {
+  let attempts = 0;
+  const app = await ready(changedFiles, {
+    commit: () => { if (++attempts === 1) throw new Error('Preview changed'); return 'abc123'; },
+  });
+  app.action('commit').props.onClick(); await flush(); app.render();
+  assert.equal(app.textarea().props.value, 'Update app from diff');
+  app.textarea().props.onChange({ target: { value: 'My edited description' } }); app.render();
+  app.checkbox().props.onChange({ target: { checked: false } }); app.render(); await flush(); app.render();
+  assert.equal(app.textarea().props.value, 'My edited description');
+  app.action('commit').props.onClick(); await flush();
+  assert.deepEqual(app.generated, ['DIFF:all'], 'The edited message bypasses a second model call');
+  assert.deepEqual(JSON.parse(JSON.stringify(app.commits[1])), { id: 'preview-stagedOnly', message: 'My edited description' });
+});
+
+test('repeated clicks cannot start concurrent generation or duplicate commits', async () => {
+  let finish;
+  const app = await ready(changedFiles, { generate: () => new Promise(resolve => { finish = resolve; }) });
+  const submit = app.action('commit').props.onClick;
+  submit(); submit(); await flush(); app.render();
+  assert.deepEqual(app.generated, ['DIFF:all']);
+  assert.equal(app.action('commit').props.disabled, true);
+  assert.equal(app.checkbox().props.disabled, true);
+  finish('Generated once'); await flush();
+  assert.equal(app.commits.length, 1);
+});
+
+test('a failed post-commit push retries push without creating another commit', async () => {
+  let attempts = 0;
+  const app = await ready(changedFiles, { push: () => { if (++attempts === 1) throw new Error('Network unavailable'); } });
+  app.action('commit-and-push').props.onClick(); await flush(); app.render();
+  assert.equal(app.commits.length, 1);
+  assert.equal(app.action('commit').props.disabled, true);
+  assert.equal(app.action('commit-and-push').props.disabled, true);
+  assert.equal(app.action('push').props.disabled, false);
+  app.action('push').props.onClick(); await flush();
+  assert.equal(app.commits.length, 1);
+  assert.deepEqual(app.pushes, ['push', 'push']);
+});
+
+test('generation completion after changing workspace or unmounting never commits', async () => {
+  for (const abandon of [app => { app.state.cwd = '/other'; }, app => app.unmount()]) {
+    let finish;
+    const app = await ready(changedFiles, { generate: () => new Promise(resolve => { finish = resolve; }) });
+    app.action('commit').props.onClick(); await flush();
+    abandon(app); finish('Old workspace message'); await flush();
+    assert.deepEqual(app.commits, []);
+    assert.deepEqual(app.pushes, []);
+  }
+});
+
+test('Ctrl or Command Enter submits without pushing and ignores composition', async () => {
+  for (const modifier of ['ctrlKey', 'metaKey']) {
+    const app = await ready();
+    let prevented = 0;
+    const key = { key: 'Enter', [modifier]: true, nativeEvent: { isComposing: true }, preventDefault() { prevented++; } };
+    app.dialog().props.onKeyDown(key); await flush();
+    assert.equal(app.commits.length, 0);
+    key.nativeEvent.isComposing = false;
+    app.dialog().props.onKeyDown(key); await flush();
+    assert.equal(prevented, 1);
+    assert.equal(app.commits.length, 1);
+    assert.deepEqual(app.pushes, []);
   }
 });
