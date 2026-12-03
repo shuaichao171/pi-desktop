@@ -498,7 +498,7 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 							{!paiMode && <SettingsGroup title={t('settings.sidebarSections')} description={t('settings.sidebarSectionsDescription')}>
 								{SIDEBAR_SECTION_SETTINGS.filter(section => section.id !== 'loaded-sessions' || bridge?.loadSession).map(section => <SettingsRow key={section.id} title={t(section.label)} description={t(section.description)}
 									footer={sidebarSectionSaveFailed === section.id && <p className="pd-settings-feedback" role="status">{t('settings.sidebarSectionSaveFailed')}</p>}>
-									<SettingsSwitch setting={`sidebar-${section.id}`} label={t(section.label)} checked={isSidebarSectionVisible(section.id, sidebarSectionLayout)} onChange={next => setSidebarSectionSaveFailed(setSidebarSectionVisible(section.id, next) ? null : section.id)} />
+									<SettingsSwitch setting={`sidebar-${section.id}`} label={t(section.label)} checked={isSidebarSectionVisible(section.id, sidebarSectionLayout)} disabled={section.id === 'unassigned-sessions'} onChange={next => setSidebarSectionSaveFailed(setSidebarSectionVisible(section.id, next) ? null : section.id)} />
 								</SettingsRow>)}
 							</SettingsGroup>}
 							{desktopSettings && <SettingsGroup title={t('settings.groupSystem')}>

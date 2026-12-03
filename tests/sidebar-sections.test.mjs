@@ -37,7 +37,7 @@ function memoryStorage(value) {
   return { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), clear: () => values.clear() };
 }
 
-test('all four regions default to enabled and each setting survives reload without changing layout', () => {
+test('configurable regions persist visibility while unassigned conversations stay visible', () => {
   const storage = memoryStorage({ collapsed: ['project-groups'], heights: { 'unassigned-sessions': 260 }, hidden: [] });
   const sections = mount(storage);
   for (const id of sections.SIDEBAR_SECTION_IDS) {
@@ -46,7 +46,7 @@ test('all four regions default to enabled and each setting survives reload witho
   }
   const reloaded = mount(storage);
   for (const id of sections.SIDEBAR_SECTION_IDS) {
-    assert.equal(reloaded.isSidebarSectionVisible(id), false);
+    assert.equal(reloaded.isSidebarSectionVisible(id), id === 'unassigned-sessions');
     reloaded.toggleSidebarSectionVisible(id);
   }
   assert.deepEqual(plain(mount(storage).getSidebarSectionLayout()), {
@@ -54,12 +54,36 @@ test('all four regions default to enabled and each setting survives reload witho
   });
 });
 
-test('legacy preferences preserve hidden regions and enable the new loaded section', () => {
-  const sections = mount(memoryStorage({ hidden: ['project-groups', 'unknown', 'project-groups'], collapsed: ['project:example'], heights: { example: 100, invalid: 1 } }));
+test('legacy preferences restore unassigned visibility while preserving other hidden regions', () => {
+  const sections = mount(memoryStorage({ hidden: ['project-groups', 'unknown', 'project-groups', 'unassigned-sessions'], collapsed: ['project:example', 'unassigned-sessions'], heights: { example: 100, invalid: 1 } }));
   assert.deepEqual(plain(sections.getSidebarSectionLayout()), {
-    hidden: ['project-groups'], collapsed: ['project:example'], heights: { example: 100 },
+    hidden: ['project-groups'], collapsed: ['project:example', 'unassigned-sessions'], heights: { example: 100 },
   });
   assert.equal(sections.isSidebarSectionVisible('loaded-sessions'), true);
+  assert.equal(sections.isSidebarSectionVisible('unassigned-sessions'), true);
+});
+
+test('direct updates and another window cannot hide unassigned conversations or reset their layout', () => {
+  const storage = memoryStorage();
+  const sections = mount(storage);
+  let notifications = 0;
+  sections.subscribeSidebarSectionLayout(() => { notifications += 1; });
+  assert.equal(sections.setSidebarSectionVisible('unassigned-sessions', false), true);
+  assert.equal(sections.toggleSidebarSectionVisible('unassigned-sessions'), true);
+  assert.equal(notifications, 0, 'fixed visibility produces no spurious local updates');
+  sections.updateSidebarSectionLayout({ hidden: ['unassigned-sessions', 'loaded-sessions'], collapsed: ['unassigned-sessions'], heights: { 'unassigned-sessions': 280 } });
+  assert.deepEqual(plain(sections.getSidebarSectionLayout()), {
+    hidden: ['loaded-sessions'], collapsed: ['unassigned-sessions'], heights: { 'unassigned-sessions': 280 },
+  });
+  assert.equal(JSON.parse(storage.getItem(key)).hidden.includes('unassigned-sessions'), false);
+  storage.setItem(key, JSON.stringify({ hidden: ['unassigned-sessions'], collapsed: ['unassigned-sessions'], heights: { 'unassigned-sessions': 300 } }));
+  sections.storageEvent({ key, storageArea: storage });
+  assert.equal(sections.isSidebarSectionVisible('unassigned-sessions'), true);
+  assert.equal(sections.isSidebarSectionVisible('loaded-sessions'), true);
+  assert.deepEqual(plain(sections.getSidebarSectionLayout()), {
+    hidden: [], collapsed: ['unassigned-sessions'], heights: { 'unassigned-sessions': 300 },
+  });
+  assert.equal(sections.isSidebarSectionVisible('unassigned-sessions', { hidden: ['unassigned-sessions'] }), true);
 });
 
 test('cross-window changes update subscribers without writing back or reacting to unrelated storage', () => {
@@ -88,10 +112,13 @@ test('blocked persistence still applies local changes and corrupt storage falls 
   const sections = mount({ getItem() { throw new Error('blocked'); }, setItem() { throw new Error('full'); } });
   let notifications = 0;
   sections.subscribeSidebarSectionLayout(() => { notifications += 1; });
-  assert.equal(sections.setSidebarSectionVisible('unassigned-sessions', false), false);
-  assert.equal(sections.isSidebarSectionVisible('unassigned-sessions'), false);
+  assert.equal(sections.setSidebarSectionVisible('loaded-sessions', false), false);
+  assert.equal(sections.isSidebarSectionVisible('loaded-sessions'), false);
+  assert.equal(notifications, 1);
+  assert.equal(sections.setSidebarSectionVisible('loaded-sessions', false), false);
   assert.equal(notifications, 1);
   assert.equal(sections.setSidebarSectionVisible('unassigned-sessions', false), false);
+  assert.equal(sections.isSidebarSectionVisible('unassigned-sessions'), true);
   assert.equal(notifications, 1);
   const corrupt = mount({ getItem: () => '{broken', setItem() {} });
   assert.ok(corrupt.SIDEBAR_SECTION_IDS.every(id => corrupt.isSidebarSectionVisible(id)));

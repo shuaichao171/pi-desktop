@@ -12,8 +12,9 @@ import {
 /**
  * Shared reactive store for the left sidebar's collapsible / hideable sections:
  * "Loaded sessions", "Groups", "Ungrouped", and "Unassigned sessions".
- * All four are visible (enabled) by default and stay in sync across the
- * sidebar, Settings dialog, and split-pane renderers via localStorage.
+ * All four are visible by default; unassigned conversations always remain
+ * available. Preferences stay in sync across the sidebar, Settings dialog,
+ * and split-pane renderers via localStorage.
  */
 
 export { SIDEBAR_SECTION_IDS, type SidebarSectionId, type SidebarSectionLayout };
@@ -21,7 +22,12 @@ export { SIDEBAR_SECTION_IDS, type SidebarSectionId, type SidebarSectionLayout }
 const DEFAULT_LAYOUT: SidebarSectionLayout = { collapsed: [], heights: {}, hidden: [] };
 const listeners = new Set<() => void>();
 
-let layout: SidebarSectionLayout = readSidebarSectionLayout();
+function normalizeVisibleSections(value: SidebarSectionLayout): SidebarSectionLayout {
+	const normalized = normalizeSidebarSectionLayout(value);
+	return { ...normalized, hidden: normalized.hidden.filter(id => id !== 'unassigned-sessions') };
+}
+
+let layout: SidebarSectionLayout = normalizeVisibleSections(readSidebarSectionLayout());
 
 function sameLayout(a: SidebarSectionLayout, b: SidebarSectionLayout): boolean {
 	if (a.collapsed.length !== b.collapsed.length || a.hidden.length !== b.hidden.length) return false;
@@ -35,7 +41,7 @@ function sameLayout(a: SidebarSectionLayout, b: SidebarSectionLayout): boolean {
 }
 
 function publish(next: SidebarSectionLayout): void {
-	const normalized = normalizeSidebarSectionLayout(next);
+	const normalized = normalizeVisibleSections(next);
 	if (sameLayout(layout, normalized)) return;
 	layout = normalized;
 	for (const listener of listeners) listener();
@@ -46,7 +52,7 @@ export function getSidebarSectionLayout(): SidebarSectionLayout {
 }
 
 export function isSidebarSectionVisible(id: SidebarSectionId, current: SidebarSectionLayout = layout): boolean {
-	return !current.hidden.includes(id);
+	return id === 'unassigned-sessions' || !current.hidden.includes(id);
 }
 
 /** Applies locally even when persistence fails; returns whether it was saved. */
@@ -54,12 +60,13 @@ export function updateSidebarSectionLayout(
 	updater: SidebarSectionLayout | ((current: SidebarSectionLayout) => SidebarSectionLayout),
 ): boolean {
 	const raw = typeof updater === 'function' ? updater(layout) : updater;
-	const next = normalizeSidebarSectionLayout(raw);
+	const next = normalizeVisibleSections(raw);
 	publish(next);
 	return saveSidebarSectionLayout(next);
 }
 
 export function setSidebarSectionVisible(id: SidebarSectionId, visible: boolean): boolean {
+	if (id === 'unassigned-sessions') visible = true;
 	return updateSidebarSectionLayout((current) => {
 		const isHidden = current.hidden.includes(id);
 		if (visible === !isHidden) return current;

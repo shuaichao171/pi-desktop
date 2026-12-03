@@ -23,7 +23,7 @@ import { SessionBulkDeleteDialog, type SessionDeleteTarget } from './SessionBulk
 import { ProjectCreationDialog } from './ProjectCreationDialog';
 import { ProjectRemovalDialog, type ProjectRemovalSummary } from './ProjectRemovalDialog';
 import { advanceRecentlyViewed, assignProjectToGroup, buildSidebarGroups, buildSidebarProjectGroups, clearPinnedProjects, collectSidebarSessions, groupSidebarProjects, groupSessionsByDate, mergeSidebarProjectOrder, moveProjectToGroupPosition, moveSidebarProjectGroup, orderSidebarProjects, readPinnedProjects, readSidebarPreferences, readSidebarProjectGroups, reorderSidebarProjectPositions, saveSidebarPreferences, saveSidebarProjectGroups, selectProjectSessionRows, selectSidebarSessions, sidebarProjectPaths, sidebarWorkspaceKey, splitSidebarProjects, type SidebarPreferences, type SidebarSession } from '../sidebarOrganization';
-import { isSidebarSectionVisible, setSidebarSectionVisible, toggleSidebarSectionVisible, useSidebarSectionLayout, type SidebarSectionId } from '../sidebarSections';
+import { isSidebarSectionVisible, toggleSidebarSectionVisible, useSidebarSectionLayout, type SidebarSectionId } from '../sidebarSections';
 import { HoverTooltip } from './HoverTooltip';
 import { SESSION_PREVIEW_OPEN_DELAY_MS, SessionHoverPreview } from './SessionHoverPreview';
 import { Icon, type IconName } from './Icons';
@@ -39,6 +39,7 @@ import './sidebarOrganization.css';
 
 /** pi-subagents builtin child sessions follow "<agent>: <task excerpt>" (deriveChildSessionName). */
 const SUBAGENT_CHILD_TITLE_PATTERN = /^(?:scout|researcher|evidence-auditor|worker|reviewer|oracle|delegate):\s/;
+type SubmenuKey = 'open' | 'custom' | 'move' | 'appearance' | 'views';
 type Popup = { anchor: HTMLElement; trigger?: HTMLElement; point?: ContextMenuPoint } & (
 	| { kind: 'filter' }
 	| { kind: 'region'; regionId: SidebarSectionId; title: string }
@@ -162,7 +163,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const [sectionLimits, setSectionLimits] = useState<Record<string, number>>({});
 	const [popup, setPopup] = useState<Popup | null>(null);
 	// Flyout of the open context menu ("打开方式 ›", "移动到分组 ›"); it closes with its menu.
-	const [submenu, setSubmenu] = useState<{ key: 'open' | 'custom' | 'move' | 'appearance'; anchor: HTMLElement; keyboard: boolean } | null>(null);
+	const [submenu, setSubmenu] = useState<{ key: SubmenuKey; anchor: HTMLElement; keyboard: boolean } | null>(null);
 	const [barFlyout, setBarFlyout] = useState<{ anchor: HTMLElement; keyboard: boolean } | null>(null);
 	const barTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 	/** The fourth-level flyout opened from a 项目背景条 row: presets swatches, custom CSS, or animation tiers. */
@@ -1228,7 +1229,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		openersRequested.current = true;
 		void bridge.listWorkspaceOpeners().then(setOpeners, () => { openersRequested.current = false; setOpeners([]); });
 	}
-	function openSubmenu(key: 'open' | 'custom' | 'move' | 'appearance', anchor: HTMLElement, keyboard: boolean) {
+	function openSubmenu(key: SubmenuKey, anchor: HTMLElement, keyboard: boolean) {
 		clearSubmenuTimer();
 		if (key === 'open') loadOpeners();
 		setSubmenu((current) => current?.key === key && current.anchor === anchor && current.keyboard === keyboard ? current : { key, anchor, keyboard });
@@ -1264,7 +1265,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		barSubTimer.current = setTimeout(() => setBarSubFlyout(null), 220);
 	}
 	/** A context-menu row: icon, label, then its single-key accelerator or a flyout chevron. */
-	function menuItem(options: { icon: IconName; label: string; shortcut?: string; onSelect?(button: HTMLButtonElement): void; disabled?: boolean; danger?: boolean; submenu?: 'open' | 'custom' | 'move' | 'appearance'; action?: string }) {
+	function menuItem(options: { icon: IconName; label: string; shortcut?: string; onSelect?(button: HTMLButtonElement): void; disabled?: boolean; danger?: boolean; submenu?: SubmenuKey; action?: string }) {
 		const flyout = options.submenu;
 		return <button type="button" role="menuitem" className={`pd-menu-item${options.danger ? ' pd-sidebar-menu-danger' : ''}`} data-action={options.action}
 			data-shortcut={options.shortcut} data-shortcut-label={flyout || !options.shortcut ? undefined : options.shortcut === 'Delete' ? 'Del' : options.shortcut}
@@ -1342,8 +1343,16 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		setNavigating(true);
 		void perform(async () => { try { const preparation = newSession({ cwd: workspace }); onNavigate(); await preparation; } finally { setNavigating(false); } });
 	}
-	function checkbox(label: string, checked: boolean, action: () => void) {
-		return <button type="button" role="menuitemcheckbox" className="pd-menu-check-item" aria-checked={checked} onClick={action}><span>{label}</span>{checked && <Icon name="check" width="14" height="14" />}</button>;
+	function checkbox(label: string, checked: boolean, action: () => void, disabled = false, hint?: string) {
+		return <button type="button" role="menuitemcheckbox" className="pd-menu-check-item" aria-checked={checked} disabled={disabled} title={hint} onClick={action}><span>{label}</span>{checked && <Icon name="check" width="14" height="14" />}</button>;
+	}
+	function sectionViewOptions() {
+		return <>
+			{bridge?.loadSession && checkbox(t('loaded.title'), regionVisible('loaded-sessions'), () => toggleRegionVisibility('loaded-sessions'))}
+			{checkbox(t('sidebar.groups'), regionVisible('project-groups'), () => toggleRegionVisibility('project-groups'))}
+			{checkbox(t('sidebar.ungrouped'), regionVisible('ungrouped-projects'), () => toggleRegionVisibility('ungrouped-projects'))}
+			{checkbox(t('sidebar.unassigned'), true, () => {}, true, t('settings.sidebarUnassignedDescription'))}
+		</>;
 	}
 	function radio(label: string, selected: boolean, action: () => void) {
 		return <button type="button" role="menuitemradio" aria-checked={selected} onClick={action}><span>{label}</span>{selected && <Icon name="check" width="14" height="14" />}</button>;
@@ -1512,13 +1521,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		</div>}
 		<ExitPresence show={Boolean(popup)} surface="pd-sidebar-popover">{popup && <SidebarPopover key={popup.kind} anchor={popup.anchor} trigger={popup.trigger} point={popup.point} label={t(popup.kind === 'region' ? 'sidebar.regionActions' : popup.kind === 'rename-loaded-session' ? 'sidebar.rename' : popup.kind === 'filter' ? 'sidebar.viewOptions' : popup.kind === 'rename-project' ? 'sidebar.projectNicknameEdit' : popup.kind === 'add-custom-command' ? 'sidebar.customCommandAdd' : popup.kind === 'add-custom-open' ? 'sidebar.customOpenAdd' : popup.kind === 'rename-custom-entry' ? 'sidebar.customRename' : popup.kind === 'edit-group' ? popup.group ? 'sidebar.renameGroup' : 'sidebar.newGroup' : popup.kind === 'project-group' ? 'sidebar.groupActions' : popup.kind === 'project' ? 'sidebar.projectActions' : 'sidebar.menuTitle')} dialog={popup.kind === 'rename-loaded-session' || popup.kind === 'edit-group' || popup.kind === 'rename-project' || popup.kind === 'add-custom-command' || popup.kind === 'add-custom-open' || popup.kind === 'rename-custom-entry'} className={popup.kind === 'region' || popup.kind === 'loaded-session' || popup.kind === 'session' || popup.kind === 'project' || popup.kind === 'project-group' ? 'pd-context-menu' : undefined} onClose={() => setPopup(null)}>
 			{popup.kind === 'region' && <>
-				{menuItem({ icon: 'eyeOff', label: t('sidebar.hideRegion', { name: popup.title }), shortcut: 'H', action: 'hide-region', onSelect: () => {
-					const id = popup.regionId;
-					setPopup(null);
-					if (id === 'project-groups') setCreatingProjectGroup(false);
-					setSidebarSectionVisible(id, false);
-				} })}
-				<p className="pd-sidebar-menu-note">{t('sidebar.hideRegionHint')}</p>
+				{menuItem({ icon: 'eye', label: t('sidebar.views'), submenu: 'views', action: 'section-views' })}
 			</>}
 			{popup.kind === 'loaded-session' && <>
 				<div className="pd-sidebar-menu-label">{t('sidebar.projectActions')}</div>
@@ -1543,10 +1546,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 				<button type="button" role="menuitem" onClick={() => { setPopup(null); onFocusedChatsChange?.(false); }}>{t('sidebar.priorityBack')}<Icon name="arrowLeft" width="14" height="14" /></button>
 			</> : <>
 				<div className="pd-sidebar-menu-label">{t('sidebar.showRegions')}</div>
-				{bridge?.loadSession && checkbox(t('loaded.title'), regionVisible('loaded-sessions'), () => toggleRegionVisibility('loaded-sessions'))}
-				{checkbox(t('sidebar.groups'), regionVisible('project-groups'), () => toggleRegionVisibility('project-groups'))}
-				{checkbox(t('sidebar.ungrouped'), regionVisible('ungrouped-projects'), () => toggleRegionVisibility('ungrouped-projects'))}
-				{checkbox(t('sidebar.unassigned'), regionVisible('unassigned-sessions'), () => toggleRegionVisibility('unassigned-sessions'))}
+				{sectionViewOptions()}
 				<hr />
 				<div className="pd-sidebar-menu-label">{t('sidebar.filterHeading')}</div>
 				{(['all', 'unread', 'pinned'] as const).map((filter) => <div key={filter}>{radio(t(filter === 'all' ? 'sidebar.allSessions' : filter === 'unread' ? 'sidebar.onlyUnread' : 'sidebar.onlyPinned'), preferences.filter === filter, () => preference({ filter }))}</div>)}
@@ -1647,6 +1647,8 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 			{popup.kind === 'project-group' && <>
 				{menuItem({ icon: 'trash', label: t('sidebar.dissolveGroup'), shortcut: 'D', disabled: pending, onSelect: () => { const groupId = popup.groupId; setPopup(null); setProjectGroupItems(current => current.filter(group => group.id !== groupId)); } })}
 				<p className="pd-sidebar-menu-note">{t('sidebar.dissolveProjectGroupHint')}</p>
+				<hr />
+				{menuItem({ icon: 'eye', label: t('sidebar.views'), submenu: 'views', action: 'section-views' })}
 			</>}
 			{popup.kind === 'session' && <>
 				{menuItem({ icon: 'panelRight', label: t('sidebar.openIn'), shortcut: 'O', submenu: 'open' })}
@@ -1670,8 +1672,9 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 					setPopup(null);
 				} })}
 			</>}
-			{submenu && (popup.kind === 'session' || popup.kind === 'project' || popup.kind === 'loaded-session') && <SidebarSubmenu anchor={submenu.anchor} label={t(submenu.key === 'open' ? 'sidebar.openIn' : submenu.key === 'appearance' ? 'sidebar.appearance' : submenu.key === 'custom' ? 'sidebar.customCommand' : 'sidebar.moveToGroup')} autoFocus={submenu.keyboard}
+			{submenu && (popup.kind === 'region' || popup.kind === 'project-group' || popup.kind === 'session' || popup.kind === 'project' || popup.kind === 'loaded-session') && <SidebarSubmenu anchor={submenu.anchor} label={t(submenu.key === 'views' ? 'sidebar.views' : submenu.key === 'open' ? 'sidebar.openIn' : submenu.key === 'appearance' ? 'sidebar.appearance' : submenu.key === 'custom' ? 'sidebar.customCommand' : 'sidebar.moveToGroup')} autoFocus={submenu.keyboard}
 				onPointerEnter={clearSubmenuTimer} onClose={(restore) => { const anchor = submenu.anchor; setSubmenu(null); if (restore) anchor.focus(); }}>
+				{submenu.key === 'views' && sectionViewOptions()}
 				{submenu.key === 'open' && popup.kind === 'session' && <>
 					{submenuItem({ key: 'new-window', label: t('sidebar.openInNewWindow'), index: 1, icon: 'maximize', disabled: !bridge?.openSessionInNewWindow || sessionBusy(popup.session), onSelect: () => openInNewWindow(popup.session) })}
 					{submenuItem({ key: 'split-pane', label: t('sidebar.openInSplitPane'), index: 2, icon: 'panelRight', disabled: !bridge?.openSplitPane || sessionBusy(popup.session), onSelect: () => openInSplitPane(popup.session) })}
