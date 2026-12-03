@@ -1,15 +1,16 @@
-.pd-composer-config-popover.is-agentModel.is-model-controls { width: min(320px, calc(100vw - 16px)); padding: 10px; border-radius: 22px; overflow-y: auto; }
-.pd-model-control-panel { display: flex; flex-direction: column; min-height: 0; gap: 12px; }
+.pd-composer-config-popover.is-agentModel.is-model-controls { width: min(320px, calc(100vw - 16px)); padding: 12px; border-radius: 22px; overflow-y: auto; }
+.pd-model-control-panel { display: flex; flex-direction: column; min-height: 0; gap: 10px; }
 .pd-model-control-top { display: grid; grid-template-columns: 28px minmax(0, 1fr) 28px; align-items: start; gap: 4px; }
 .pd-model-icon-button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; color: var(--pd-text-subtle); background: transparent; }
 .pd-model-icon-button:hover:not(:disabled) { background: var(--pd-surface-hover); color: var(--pd-text); }
 .pd-model-icon-button[aria-pressed='true'] { color: var(--pd-brand); background: var(--pd-selected); }
-.pd-model-control-current { display: flex; flex-direction: column; align-items: center; min-width: 0; gap: 2px; padding-block: 4px; }
-.pd-model-control-current > strong { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; line-height: 1.3; }
-.pd-model-control-current > button { display: flex; align-items: center; justify-content: center; gap: 2px; max-width: 100%; min-height: 24px; padding: 2px 4px; border: 0; border-radius: 5px; background: transparent; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); }
+.pd-model-control-current { display: flex; flex-direction: column; align-items: center; min-width: 0; gap: 2px; padding-block: 2px; text-align: center; }
+.pd-model-control-current > strong { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; line-height: 22px; }
+/* Equal space on both sides centers the model text independently of its chevron. */
+.pd-model-control-current > button { position: relative; display: flex; align-items: center; justify-content: center; max-width: 100%; min-height: 24px; padding: 2px 19px; border: 0; border-radius: 5px; background: transparent; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); line-height: 20px; }
 .pd-model-control-current > button:hover:not(:disabled) { background: var(--pd-surface-hover); color: var(--pd-text); }
-.pd-model-control-current > button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pd-model-control-current svg { flex-shrink: 0; }
+.pd-model-control-current > button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pd-model-control-current > button > svg { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); }
 .pd-model-list-head { display: flex; align-items: center; gap: 5px; flex-shrink: 0; color: var(--pd-text-subtle); }
 .pd-model-list-head > strong { flex: 1; font-size: var(--pd-font-caption); }
 .pd-model-choice-list { min-height: 0; max-height: 340px; overflow-y: auto; scrollbar-width: thin; }
