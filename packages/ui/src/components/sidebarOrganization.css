@@ -197,6 +197,27 @@ body.pd-sidebar-dragging * { cursor: grabbing !important; }
 .pd-session-child-badge { flex: 0 0 auto; margin-left: 6px; padding: 0 6px; border: 1px solid var(--pd-border-soft); border-radius: 999px; color: var(--pd-text-subtle); font-size: var(--pd-font-xs); line-height: 16px; white-space: nowrap; }
 
 .pd-sidebar-project-subgroup { margin-bottom: 4px; }
+/* Follow the rendered width, including a viewport-constrained drawer or peek.
+   The final ~68px of the 548px sidebar allows two columns of projects/sessions. */
+.pd-sidebar { container: project-sidebar / inline-size; }
+@container project-sidebar (min-width: 480px) {
+	.pd-sidebar-project-subgroup,
+	.pd-sidebar-region:is([data-region-id='ungrouped-projects'], [data-region-id='unassigned-sessions']) > .pd-sidebar-region-content {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		align-content: start;
+		align-items: start;
+		column-gap: 8px;
+	}
+	.pd-sidebar-project-subgroup > [data-project-path],
+	.pd-sidebar-region-content > [data-project-path],
+	.pd-sidebar-region-content > .pd-session-item { min-width: 0; }
+	/* Group titles, empty hints and pagination keep the full available width.
+	   A project's own conversation list stays a normal single-column block. */
+	.pd-sidebar-project-subgroup > .pd-sidebar-group-heading,
+	.pd-sidebar-region-content > .pd-session-empty,
+	.pd-sidebar-region-content > .pd-session-more { grid-column: 1 / -1; }
+}
 /* Full-width rows: hierarchy is expressed by leading indent only. */
 /* Group rows sit one notch left of project rows: they are containers, not items. */
 .pd-sidebar-group-heading[data-project-group-target] .pd-sidebar-group-toggle { padding-left: 3px; }

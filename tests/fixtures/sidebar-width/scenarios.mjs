@@ -1,0 +1,169 @@
+// Real renderer and trusted input; projects, conversations and writes stay in memory.
+// node tests/fixtures/model-settings/run.mjs --run --scenario=../sidebar-width/scenarios.mjs
+function installSidebarWidthFixture(reset = false) {
+  const fixture = window.__modelReview, bridge = window.piDesktop;
+  const clone = value => structuredClone(value);
+  const home = fixture.snapshot.cwd;
+  const names = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot', 'Golf'];
+  const paths = Object.fromEntries(names.map(name => [name, `C:/sidebar-width/${name}`]));
+  const row = (cwd, id, name, index) => ({ id, path: `${cwd}/${id}.jsonl`, name, firstMessage: name,
+    modified: new Date(Date.UTC(2026, 9, 1, 12, 0, -index)).toISOString(), messageCount: 2 });
+  const rows = Object.fromEntries(names.map(name => [paths[name], Array.from({ length: name === 'Alpha' ? 4 : 2 }, (_, index) =>
+    row(paths[name], `${name}-${index}`, `${name} 项目内对话 ${index + 1}：检查长标题与操作按钮`, index))]));
+  rows[home] = Array.from({ length: 9 }, (_, index) => row(home, `unassigned-${index}`, `无归属对话 ${index + 1}：继续检查侧栏宽度`, index));
+  if (reset) {
+    localStorage.removeItem('pi-desktop.sidebar-width');
+    localStorage.setItem('pi-desktop.focused-chats', 'false');
+    localStorage.setItem('pi-desktop.sidebar-organization.v1', JSON.stringify({ collapsed: [], projectOrder: names.map(name => paths[name]) }));
+    localStorage.setItem('pi-desktop.sidebar-sections.v1', JSON.stringify({ collapsed: [], hidden: [], heights: {} }));
+    localStorage.setItem('pi-desktop.project-groups.v1', JSON.stringify([
+      { id: 'width-group', name: '双列项目测试分组', projects: [paths.Alpha, paths.Bravo, paths.Charlie] },
+    ]));
+  }
+  const state = window.__sidebarWidthReview = { paths, rows, pointers: [] };
+  bridge.getDefaultWorkspace = async () => home;
+  bridge.listConversationWorkspaces = async () => [home];
+  bridge.listWorkspaces = async () => names.map(name => paths[name]);
+  bridge.listSessions = async cwd => clone(rows[cwd] ?? []);
+  bridge.listSessionsPage = async (cwd, offset, limit) => {
+    const entries = rows[cwd] ?? [];
+    return { sessions: clone(entries.slice(offset, offset + limit)), total: entries.length, hasMore: offset + limit < entries.length, revision: 1 };
+  };
+  bridge.listSessionGroups = async () => [];
+  bridge.listPinnedWorkspaces = async () => [];
+  bridge.sessionPreview = async (_cwd, path) => ({ lastAssistant: `检查完成：${path.split('/').pop()}` });
+  for (const type of ['pointerdown', 'pointermove', 'pointerup']) document.addEventListener(type, event => {
+    if (!(event.target instanceof Element) || (!event.target.closest('.pd-sidebar, .pd-sidebar-resize') && event.buttons !== 1)) return;
+    state.pointers.push({ type, trusted: event.isTrusted, buttons: event.buttons });
+  }, true);
+  Object.assign(fixture.snapshot, { cwd: home, sessionId: rows[home][0].id, sessionPath: rows[home][0].path,
+    status: 'idle', messages: [], activities: [], runs: [], historyTotal: 0, error: null });
+  fixture.emitAgent({ ...clone(fixture.snapshot), type: 'ready' });
+  fixture.emitAgent({ type: 'status', status: 'idle' });
+}
+
+export default async function sidebarWidthScenarios(review) {
+  const q = JSON.stringify;
+  const sidebar = '.pd-sidebar';
+  const resize = '.pd-sidebar-resize';
+  const group = '.pd-sidebar-project-subgroup[data-project-group-container="width-group"]';
+  const ungrouped = '.pd-sidebar-region[data-region-id="ungrouped-projects"] > .pd-sidebar-region-content';
+  const unassigned = '.pd-sidebar-region[data-region-id="unassigned-sessions"] > .pd-sidebar-region-content';
+  const lists = [`${group} > [data-project-path]`, `${ungrouped} > [data-project-path]`, `${unassigned} > .pd-session-item`];
+  const currentWidth = `Number(document.querySelector(${q(resize)}).getAttribute('aria-valuenow'))`;
+  const fixture = reset => `(${installSidebarWidthFixture.toString()})(${reset});`;
+  const ready = `document.querySelectorAll('.pd-sidebar-group[data-section-key^="project:"]').length === 7 && document.querySelectorAll(${q(`${unassigned} > .pd-session-item`)}).length === 5`;
+
+  async function assertColumns(columns, label) {
+    for (const selector of lists) await review.assert(`(() => {
+      const rows = [...document.querySelectorAll(${q(selector)})].map(e => e.getBoundingClientRect());
+      if (rows.length < 3) return false;
+      return ${columns === 2
+        ? 'Math.abs(rows[0].top - rows[1].top) < 1 && rows[1].left > rows[0].right && Math.abs(rows[0].left - rows[2].left) < 1 && rows[2].top >= rows[0].bottom - 1'
+        : 'Math.abs(rows[0].left - rows[1].left) < 1 && rows[1].top >= rows[0].bottom - 1'};
+    })()`, `${label}: ${selector} uses ${columns} column(s)`);
+    await review.assert(`(() => {
+      const projects = [...document.querySelectorAll('.pd-sidebar-group[data-section-key^="project:"]')];
+      return projects.length === 7 && projects.every(project => {
+        const rows = [...project.querySelectorAll('.pd-sidebar-group-content > .pd-session-item')].map(e => e.getBoundingClientRect());
+        return rows.length >= 2 && rows.every((rect, index) => !index || Math.abs(rect.left - rows[0].left) < 1 && rect.top >= rows[index - 1].bottom - 1);
+      });
+    })()`, `${label}: conversations stay in one column beneath their project`);
+  }
+
+  async function assertFits(label) {
+    await review.assert(`(() => {
+      const side = document.querySelector(${q(sidebar)}).getBoundingClientRect();
+      const selectors = '.pd-sidebar-region-content, .pd-sidebar-project-subgroup, .pd-sidebar-group, .pd-session-item, .pd-session-row';
+      return [...document.querySelectorAll('.pd-sidebar ' + selectors.split(', ').join(', .pd-sidebar '))].every(node => {
+        const rect = node.getBoundingClientRect();
+        return rect.width > 0 && rect.left >= side.left - 1 && rect.right <= side.right + 1 && node.scrollWidth <= node.clientWidth + 1;
+      });
+    })()`, `${label}: project and conversation rows have no horizontal overflow`);
+  }
+
+  async function resizeTo(width) {
+    const start = await review.evaluate(`(() => { const e = document.querySelector(${q(resize)}), r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + 120, width: Number(e.getAttribute('aria-valuenow')) }; })()`);
+    await review.mouseDown(start.x, start.y);
+    await review.mouseMove(start.x + width - start.width, start.y, 3);
+    await review.mouseUp();
+    await review.waitFor(`${currentWidth} === ${Math.max(232, Math.min(548, width))}`);
+  }
+
+  await review.waitFor('window.__modelReview?.ready === true && Boolean(document.querySelector(".pd-activity-bar"))');
+  await review.viewport(1440, 1200);
+  await review.reducedMotion(true);
+  await review.reloadWithFixture(fixture(true));
+  await review.waitFor(ready);
+  await review.assert(`${currentWidth} === 274 && document.querySelector(${q(resize)}).getAttribute('aria-valuemax') === '548'`, 'Default sidebar is 274 px and its accessible maximum is twice that width');
+  await assertColumns(1, 'Default width');
+  await assertFits('Default width');
+  await review.mouseMove(1100, 800);
+  await review.screenshot('sidebar-width-default');
+
+  // The sidebar has a 1 px border: 480 px outer width is below the 480 px content query.
+  await resizeTo(480);
+  await assertColumns(1, 'Just below the content breakpoint');
+  await resizeTo(481);
+  await assertColumns(2, 'At the content breakpoint');
+  await assertFits('At the content breakpoint');
+  await resizeTo(900);
+  await review.assert(`${currentWidth} === 548`, 'Pointer resizing clamps to the maximum 548 px');
+  await review.evaluate(`document.querySelector(${q(resize)}).focus()`);
+  await review.key('ArrowRight');
+  await review.assert(`${currentWidth} === 548`, 'Keyboard resizing cannot exceed the maximum');
+  await review.key('ArrowLeft');
+  await review.assert(`${currentWidth} === 532`, 'Keyboard resizing reduces the sidebar by one 16 px step');
+  await review.key('ArrowRight');
+  await assertColumns(2, 'Maximum width');
+  await assertFits('Maximum width');
+  await review.assert(`(() => {
+    const list = document.querySelector(${q(unassigned)}), button = list.querySelector(':scope > .pd-session-more');
+    const rect = button.getBoundingClientRect(), rows = [...list.querySelectorAll(':scope > .pd-session-item')].map(e => e.getBoundingClientRect());
+    return rect.left <= rows[0].left + 1 && rect.right >= rows[1].right - 1 && rect.top >= rows.at(-1).bottom - 1 && getComputedStyle(button).position === 'sticky';
+  })()`, 'Unassigned Show more spans both columns and retains its sticky positioning');
+  await review.mouseMove(1100, 800);
+  await review.screenshot('sidebar-width-max');
+
+  // A gap under the shorter right project must resolve to that column, not the left heading.
+  const project = name => `${group} > [data-project-path="C:/sidebar-width/${name}"]`;
+  const start = await review.evaluate(`(() => { const r = document.querySelector(${q(`${project('Charlie')} .pd-sidebar-group-toggle`)}).getBoundingClientRect(); return { x: r.left + 60, y: r.top + r.height / 2 }; })()`);
+  await review.mouseDown(start.x, start.y);
+  await review.mouseMove(start.x + 12, start.y);
+  await review.waitFor(`Boolean(document.querySelector('.pd-sidebar-drag-ghost'))`);
+  const gap = await review.evaluate(`(() => {
+    const r = document.querySelector(${q(project('Bravo'))}).getBoundingClientRect(), x = r.left + r.width / 2, y = r.bottom + 4;
+    const hit = document.elementFromPoint(x, y);
+    if (!hit?.closest(${q(group)}) || hit.closest('[data-project-path]')) throw new Error('Expected right-column group gap');
+    return { x, y };
+  })()`);
+  await review.mouseMove(gap.x, gap.y, 3);
+  await review.waitFor(`document.querySelector(${q(`${project('Bravo')} > .pd-sidebar-group`)}).dataset.projectDrop === 'after'`);
+  await review.assert(`!document.querySelector(${q(`${project('Alpha')} > .pd-sidebar-group`)}).dataset.projectDrop`, 'Dragging over right-column whitespace chooses the right project');
+  await review.assert(`(() => { const r = document.querySelector('.pd-sidebar-drag-ghost').getBoundingClientRect(); return Math.abs(r.left - ${gap.x + 6}) < 1 && Math.abs(r.top + r.height / 2 - ${gap.y}) < 1; })()`, 'Container sizing leaves the drag ghost aligned with the viewport pointer');
+  await review.key('Escape');
+  await review.mouseUp();
+  await review.assert(`window.__sidebarWidthReview.pointers.some(event => event.type === 'pointermove' && event.buttons === 1) && window.__sidebarWidthReview.pointers.every(event => event.trusted)`, 'Resize and drag checks use trusted pointer events');
+
+  await review.reloadWithFixture(fixture(false));
+  await review.waitFor(ready);
+  await review.assert(`${currentWidth} === 548 && localStorage.getItem('pi-desktop.sidebar-width') === '548'`, 'Reload preserves the maximum sidebar width');
+  await assertColumns(2, 'Restored width');
+  await resizeTo(100);
+  await review.assert(`${currentWidth} === 232`, 'Pointer resizing clamps to the existing minimum 232 px');
+  await review.evaluate(`document.querySelector(${q(resize)}).focus()`);
+  await review.key('ArrowLeft');
+  await review.assert(`${currentWidth} === 232`, 'Keyboard resizing cannot go below the minimum');
+  await review.key('ArrowRight');
+  await review.assert(`${currentWidth} === 248`, 'Keyboard resizing grows from the minimum by 16 px');
+  await resizeTo(548);
+
+  await review.viewport(500, 1000);
+  if (!(await review.evaluate(`document.querySelector(${q(sidebar)}).classList.contains('is-open')`))) await review.click('.pd-top-bar-sidebar-toggle');
+  await review.waitFor(`document.querySelector(${q(sidebar)}).classList.contains('is-open')`);
+  await review.assert(`document.querySelector(${q(sidebar)}).getBoundingClientRect().width < 481 && localStorage.getItem('pi-desktop.sidebar-width') === '548'`, 'Narrow drawer uses its actual width without overwriting the saved desktop width');
+  await assertColumns(1, 'Narrow window with a saved maximum width');
+  await assertFits('Narrow window');
+  await review.mouseMove(490, 900);
+  await review.screenshot('sidebar-width-narrow');
+}

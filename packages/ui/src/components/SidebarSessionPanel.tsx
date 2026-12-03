@@ -633,7 +633,9 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 			const heading = candidate.querySelector<HTMLElement>('.pd-sidebar-group-heading');
 			const rect = (heading ?? candidate).getBoundingClientRect();
 			const edge = pointerRef.current.y < rect.top + rect.height / 2 ? 'before' : 'after';
-			const distance = Math.abs(pointerRef.current.y - (edge === 'before' ? rect.top : rect.bottom));
+			// Include the column when snapping from whitespace in the wide layout.
+			const dx = Math.max(rect.left - pointerRef.current.x, 0, pointerRef.current.x - rect.right);
+			const distance = Math.hypot(dx, pointerRef.current.y - (edge === 'before' ? rect.top : rect.bottom));
 			if (!best || distance < best.distance) best = { workspace: candidate.dataset.projectPath!, edge, distance };
 		}
 		return best ? { ...best, group: groupContainer?.dataset.projectGroupContainer ?? null } : null;

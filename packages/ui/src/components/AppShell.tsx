@@ -54,8 +54,9 @@ const NARROW_WINDOW_QUERY = '(max-width: 880px)';
 // Stable elements: a fresh JSX value each render would re-render the composer's notice slot.
 const PAI_GLOBAL_NOTICES = <OperationFeedback />;
 const MAIN_GLOBAL_NOTICES = <><OperationFeedback /><UpdateNotice /></>;
+const DEFAULT_SIDEBAR_WIDTH = 274;
 const MIN_SIDEBAR_WIDTH = 232;
-const MAX_SIDEBAR_WIDTH = 420;
+const MAX_SIDEBAR_WIDTH = DEFAULT_SIDEBAR_WIDTH * 2;
 type MainView = 'chat' | 'automations' | 'plugins' | 'remote';
 
 function readStoredPreference(key: string): string | null {
@@ -70,7 +71,7 @@ function writeStoredPreference(key: string, value: string): void {
 
 function readSidebarWidth(): number {
 	const stored = Number(readStoredPreference('pi-desktop.sidebar-width'));
-	return Number.isFinite(stored) && stored >= MIN_SIDEBAR_WIDTH && stored <= MAX_SIDEBAR_WIDTH ? stored : 274;
+	return Number.isFinite(stored) && stored >= MIN_SIDEBAR_WIDTH && stored <= MAX_SIDEBAR_WIDTH ? stored : DEFAULT_SIDEBAR_WIDTH;
 }
 
 function readThemePreference(): ThemePreference {
