@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import * as resultFileContext from '../packages/ui/src/resultFileContext.ts';
+import * as filePreviewBase from '../packages/ui/src/filePreviewBase.ts';
 
 const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
 const ts = require('typescript');
@@ -22,14 +23,14 @@ function elements(node) {
   return [node, ...[node.props?.children].flat(Infinity).flatMap(elements)];
 }
 
-function mount({ read, reveal = async () => {}, target: initialTarget = { cwd: '/workspace', path: 'report.bin' }, resolvedPath, onResolved }) {
+function mount({ read, open = async () => {}, reveal = async () => {}, target: initialTarget = { cwd: '/workspace', path: 'report.bin' }, resolvedPath, onResolved, embedded = false }) {
   const hooks = [], revealed = [], opened = [], reads = [], listeners = new Set();
   let cursor = 0, dirty = false, closes = 0, target = initialTarget;
   const slot = () => hooks[cursor++] ?? (hooks[cursor - 1] = {});
   const bridge = {
     previewResultFile(value) { reads.push(structuredClone(value)); return Promise.resolve().then(() => read(value)); },
     revealResultFile(value) { revealed.push(structuredClone(value)); return Promise.resolve().then(() => reveal(value)); },
-    openResultFile: async value => { opened.push(structuredClone(value)); },
+    openResultFile(value) { opened.push(structuredClone(value)); return Promise.resolve().then(() => open(value)); },
   };
   const state = { bridge, cwd: '/workspace', sessionId: 'session-1', sessionPath: '/sessions/one.jsonl', navigationRequestId: 0 };
   const exports = {};
@@ -70,6 +71,7 @@ function mount({ read, reveal = async () => {}, target: initialTarget = { cwd: '
         }),
       };
       if (specifier === '../resultFileContext') return resultFileContext;
+      if (specifier === '../filePreviewBase') return filePreviewBase;
       if (specifier === '../i18n') return { useT: () => ({ t: key => key, locale: 'en' }) };
       return new Proxy({}, { get: (_object, property) => String(property) });
     },
@@ -77,7 +79,7 @@ function mount({ read, reveal = async () => {}, target: initialTarget = { cwd: '
   const render = () => {
     for (let round = 0; round < 30; round++) {
       cursor = 0; dirty = false;
-      const tree = exports.ResultFilePreviewDialog({ target, resolvedPath, onResolved, onClose() { closes++; } });
+      const tree = exports.ResultFilePreviewDialog({ target, resolvedPath, onResolved, embedded, onClose() { closes++; } });
       for (const item of hooks) if (item.pending) {
         item.pending = false; item.cleanup?.(); item.cleanup = item.callback();
       }
@@ -146,6 +148,73 @@ test('a remounted retained reader loads its resolved path without old candidates
   app.render();
   await app.settle();
   assert.deepEqual(app.reads, [{ ...target, path: '/first/report.md', candidates: undefined }]);
+});
+
+for (const embedded of [false, true]) {
+  test(`${embedded ? 'embedded' : 'modal'} preview actions keep the bound file while refreshing and after failure`, async t => {
+    const target = { cwd: '/workspace', path: 'report.md', candidates: ['/first/report.md', '/second/report.md'], line: 12, column: 3 };
+    const bound = { ...target, path: '/first/report.md', candidates: undefined };
+    const refresh = deferred();
+    let removed = false;
+    const dispatch = value => { if (removed && value.path === bound.path) throw new Error('Original file removed'); };
+    const app = mount({ embedded, target, open: dispatch, reveal: dispatch, read: () => removed ? refresh.promise : preview('text', { path: bound.path, text: '# Report' }) });
+    t.after(app.unmount);
+    app.render();
+    let nodes = await app.settle();
+    removed = true;
+    nodes.find(node => node.props?.className === 'pd-result-file-preview-refresh').props.onClick();
+    app.render();
+    nodes = await app.settle();
+    for (const phase of ['loading', 'failed']) {
+      if (phase === 'failed') {
+        refresh.reject(new Error('Original file removed'));
+        nodes = await app.settle();
+      }
+      for (const action of ['open', 'reveal']) {
+        nodes.find(node => node.props?.className === `pd-result-file-preview-${action}`).props.onClick();
+        nodes = await app.settle();
+        assert.deepEqual((action === 'open' ? app.opened : app.revealed).at(-1), bound, `${phase} ${action} must not resolve the original relative path again`);
+        assert.ok(nodes.some(node => node.props?.className === 'pd-result-file-preview-error' && String(node.props.children).includes('Original file removed')));
+      }
+    }
+    assert.deepEqual(app.reads, [target, bound]);
+    assert.equal(app.closes, 0);
+  });
+
+  test(`${embedded ? 'embedded' : 'modal'} remounted preview uses its saved binding for actions even when the first read fails`, async t => {
+    const target = { cwd: '/workspace', path: 'report.md', candidates: ['/second/report.md'] };
+    const bound = { ...target, path: '/first/report.md', candidates: undefined };
+    const pending = deferred();
+    const app = mount({ embedded, target, resolvedPath: bound.path, read: () => pending.promise });
+    t.after(app.unmount);
+    let nodes = app.render();
+    nodes.find(node => node.props?.className === 'pd-result-file-preview-open').props.onClick();
+    await app.settle();
+    pending.reject(new Error('Original file removed'));
+    nodes = await app.settle();
+    nodes.find(node => node.props?.className === 'pd-result-file-preview-reveal').props.onClick();
+    await app.settle();
+    assert.deepEqual(app.reads, [bound]);
+    assert.deepEqual(app.opened, [bound]);
+    assert.deepEqual(app.revealed, [bound]);
+  });
+}
+
+test('reusing the preview for another file clears the previous action binding', async t => {
+  const next = { cwd: '/workspace', path: 'other.md', candidates: ['/other/other.md'] };
+  const app = mount({ read: value => {
+    if (value.path === next.path) throw new Error('Other file unavailable');
+    return preview('text');
+  } });
+  t.after(app.unmount);
+  app.render();
+  await app.settle();
+  app.setTarget(next);
+  const nodes = await app.settle();
+  nodes.find(node => node.props?.className === 'pd-result-file-preview-open').props.onClick();
+  await app.settle();
+  assert.deepEqual(app.reads.at(-1), next);
+  assert.deepEqual(app.opened, [next]);
 });
 
 test('HTML source links open the reader at the requested line and column', async t => {

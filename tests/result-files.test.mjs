@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { test } from 'node:test';
@@ -73,6 +73,26 @@ test('relative misses fall back to conversation-mentioned absolute paths', async
   const script = join(elsewhere, 'setup.js');
   writeFileSync(script, 'echo hi');
   await assert.rejects(service.openResultFile({ cwd, path: 'setup.js', candidates: [script] }, async () => ''), /可执行文件或脚本/);
+});
+
+test('bound result files report a missing original instead of opening a workspace namesake', async t => {
+  const { root, cwd, service } = fixture(t);
+  const original = join(root, 'report.md');
+  writeFileSync(original, '# Original report');
+  const target = { cwd, path: 'report.md', candidates: [original] };
+  const preview = await service.previewResultFile(target);
+  assert.equal(preview.text, '# Original report');
+  const bound = { ...target, path: preview.path, candidates: undefined };
+
+  renameSync(original, join(root, 'moved-report.md'));
+  writeFileSync(join(cwd, 'report.md'), '# Unrelated report');
+  assert.equal((await service.previewResultFile(target)).text, '# Unrelated report', 'the old relative target now resolves to a different file');
+
+  const dispatched = [];
+  await assert.rejects(service.previewResultFile(bound), { code: 'ENOENT' });
+  await assert.rejects(service.openResultFile(bound, async path => { dispatched.push(path); return ''; }), { code: 'ENOENT' });
+  await assert.rejects(service.revealResultFile(bound, path => dispatched.push(path)), { code: 'ENOENT' });
+  assert.deepEqual(dispatched, [], 'a missing bound file must never reach an OS open or reveal action');
 });
 
 test('Python result files remain previewable but never reach the OS file association', async t => {

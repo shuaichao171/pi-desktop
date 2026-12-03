@@ -63,7 +63,9 @@ export function ResultFilePreviewDialog({ target, resolvedPath, onResolved, onCl
 	resolveCallback.current = onResolved;
 	const targetKey = JSON.stringify([target.cwd, target.path, target.line, target.column]);
 	const preview = result?.key === readKey ? result.preview : null;
-	const resolvedTarget = preview ? { ...target, path: preview.path, candidates: undefined } : target;
+	// Reads and actions share the binding even while a refresh is pending or failed.
+	const boundPath = resolvedPath ?? (resolvedRead.current?.key === readKey ? resolvedRead.current.path : undefined);
+	const resolvedTarget = boundPath ? { ...target, path: boundPath, candidates: undefined } : target;
 	const name = preview?.name ?? fileName(target.path);
 	const loading = !preview && !loadError;
 	const imageSource = preview?.kind === 'image' && /^data:image\/(?:png|jpeg|gif|webp|bmp|x-icon|avif);base64,/i.test(preview.dataUrl ?? '') ? preview.dataUrl : undefined;
@@ -133,9 +135,7 @@ export function ResultFilePreviewDialog({ target, resolvedPath, onResolved, onCl
 		const current = () => isCurrentContext() && request.current === currentRequest;
 		// Binding the successful read must not reload the reader. Refreshes and remounts
 		// use that absolute path without allowing old fallback candidates to replace it.
-		const boundPath = resolvedPath ?? (resolvedRead.current?.key === readKey ? resolvedRead.current.path : undefined);
-		const readTarget = boundPath ? { ...target, path: boundPath, candidates: undefined } : target;
-		void bridge.previewResultFile(readTarget).then(value => {
+		void bridge.previewResultFile(resolvedTarget).then(value => {
 			if (!current()) return;
 			resolvedRead.current = { key: readKey, path: value.path };
 			setResult({ key: readKey, requestId: currentRequest, preview: value });
@@ -156,7 +156,7 @@ export function ResultFilePreviewDialog({ target, resolvedPath, onResolved, onCl
 		actionLock.current = action; setBusy('reveal'); setActionError(null);
 		// Use the resolved path: a relative mention may have matched a fallback
 		// outside the workspace. Never try the blocked system file association.
-		void bridge.revealResultFile({ ...target, path: preview.path, candidates: undefined }).then(() => {
+		void bridge.revealResultFile(resolvedTarget).then(() => {
 			if (activeRef.current && isCurrentContext() && request.current === currentRequest) close();
 		}).catch((cause: unknown) => {
 			if (isCurrentContext() && request.current === currentRequest) setActionError(errorMessage(cause));

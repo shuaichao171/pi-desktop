@@ -78,6 +78,38 @@ export default async function fileTabIdentity(review) {
   await review.assert('document.querySelectorAll(".pd-workbench-tab[data-tab-kind=file]").length === 2 && window.__fileIdentity.reads.every(target=>Object.values(window.__fileIdentity.paths).includes(target.path)&&!target.candidates)', 'Reload restores both retained files from canonical paths without conversation candidates');
   await review.assert('window.__fileIdentity.actions.length === 0', 'File identity navigation never launches an external application');
   await review.screenshot('file-identity-canonical-restoration');
+
+  // Keep the original relative target alive so clearing the preview can expose
+  // accidental fallback to a newly created workspace namesake.
+  await review.reloadWithFixture(`(${installFileTabIdentity.toString()})()`);
+  await link('Open report');
+  await review.waitFor(activeReport('A'));
+  await review.click('.pd-workbench-tab.is-active .pd-workbench-tab-pin');
+  await review.evaluate(`(() => {
+    const state = window.__fileIdentity, bridge = window.piDesktop;
+    state.dispatches = [];
+    const resolve = target => {
+      if (target.path === state.paths.A) throw new Error('Original report moved');
+      return target.cwd + '/report.md';
+    };
+    bridge.previewResultFile = async target => {
+      state.reads.push(structuredClone(target));
+      return { path: resolve(target), name: 'report.md', kind: 'text', text: '# Workspace namesake', size: 20 };
+    };
+    for (const action of ['open', 'reveal']) bridge[action + 'ResultFile'] = async target => {
+      state.actions.push({ action, target: structuredClone(target) });
+      state.dispatches.push(resolve(target));
+    };
+  })()`);
+  await review.click(active + ' .pd-result-file-preview-refresh');
+  await review.waitFor(`document.querySelector('${active} .pd-result-file-preview-state[role=alert]')?.textContent.includes('Original report moved')`);
+  for (const action of ['open', 'reveal']) {
+    await review.click(active + ' .pd-result-file-preview-more summary');
+    await review.click(active + ' .pd-result-file-preview-' + action);
+    await review.waitFor(`document.querySelector('${active} .pd-result-file-preview-error')?.textContent.includes('Original report moved')`);
+  }
+  await review.assert('window.__fileIdentity.actions.length === 2 && window.__fileIdentity.actions.every(({target}) => target.path === window.__fileIdentity.paths.A && !target.candidates) && window.__fileIdentity.dispatches.length === 0', 'A failed refresh keeps both menu actions on the missing original, without opening the workspace namesake');
+  await review.screenshot('file-identity-missing-original-actions');
 }
 
 if (process.argv.includes('--check')) {
