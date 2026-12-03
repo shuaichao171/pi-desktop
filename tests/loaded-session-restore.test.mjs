@@ -35,6 +35,11 @@ function harness(overrides = {}) {
       if (id === './loadedSessions') return {
         getLoadedSessions: () => ({ main: entries, panes }),
         setLoadedPanes: next => { panes = next; },
+        removeLoadedSession: path => {
+          const index = entries.findIndex(entry => entry.path === path);
+          if (index >= 0) entries.splice(index, 1);
+        },
+        addLoadedSession: entry => { entries.push(entry); return true; },
       };
       if (id === './i18n' || id === './operationFeedback') return {};
       throw new Error(`Unexpected dependency: ${id}`);
@@ -87,4 +92,41 @@ test('suspending an in-flight restore still unpins it and stops later entries fr
   await restoring;
   assert.deepEqual([...pinned], []);
   assert.deepEqual(loads, [entries[0].path]);
+});
+
+test('removing a queued session during restore prevents it from being pinned again', async () => {
+  const { actions, entries, pinned, loads, finishLoad } = harness();
+  const kept = entries[0].path;
+  const removed = entries[1].path;
+  const restoring = actions.restoreLoadedSessions();
+  await actions.unloadSessionFromMain(removed);
+  finishLoad();
+  await restoring;
+  assert.deepEqual(entries.map(entry => entry.path), [kept]);
+  assert.deepEqual(loads, [kept]);
+  assert.deepEqual([...pinned], [kept]);
+});
+
+test('removing the session currently loading leaves it unpinned when restore finishes', async () => {
+  const { actions, entries, pinned, finishLoad } = harness();
+  const removed = entries[0].path;
+  const kept = entries[1].path;
+  const restoring = actions.restoreLoadedSessions();
+  await actions.unloadSessionFromMain(removed);
+  finishLoad();
+  await restoring;
+  assert.deepEqual(entries.map(entry => entry.path), [kept]);
+  assert.deepEqual([...pinned], [kept]);
+});
+
+test('re-adding a removed session preserves the pin shared with an in-flight restore', async () => {
+  const { actions, entries, pinned, finishLoad } = harness();
+  const removed = entries[0];
+  const restoring = actions.restoreLoadedSessions();
+  await actions.unloadSessionFromMain(removed.path);
+  const reloading = actions.loadSessionIntoMain(removed.cwd, removed.path);
+  finishLoad();
+  await Promise.all([restoring, reloading]);
+  assert.deepEqual([...pinned].sort(), entries.map(entry => entry.path).sort());
+  assert.equal(pinned.has(removed.path), true);
 });

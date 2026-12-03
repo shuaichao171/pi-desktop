@@ -77,6 +77,17 @@ export default async function sidebarPeekScenarios(review) {
   await review.waitFor(`!${exists(peek)}`);
 
   await hoverView('home', '.pd-sidebar');
+  const renamePoint = await pointFor('.pd-sidebar.is-peeking .pd-session-row');
+  await review.rightClick(renamePoint.x, renamePoint.y);
+  await review.click('.pd-sidebar-popover button[data-shortcut="R"]');
+  await review.waitFor("document.activeElement === document.querySelector('.pd-session-rename')");
+  await review.mouseMove(750, 500);
+  await pause();
+  await review.assert(exists('.pd-sidebar.is-peeking'), 'Inline rename holds the preview open while the pointer is outside');
+  await review.key('Escape');
+  await review.waitFor(`!${exists(peek)}`);
+
+  await hoverView('home', '.pd-sidebar');
   await hoverView('automations', '.pd-automation-sidebar');
   await review.waitFor(exists('.pd-automation-task[data-automation-id="peek-task"]'));
   await review.assert(`${exists('.pd-activity-home.is-active')} && !document.querySelector('.pd-chat-view-host').hidden`, 'Hovering another view keeps the current conversation visible');

@@ -39,3 +39,18 @@ test('command buffer accurately reports omission and keeps stderr and completion
   assert.equal(result.events.at(-1).type,'exit');
   assert.equal(commandOutput(result.events).text.length,120000);
 });
+
+test('desktop workbench sizing reserves chat space beside the actual visible sidebar', () => {
+  const chrome = 48 + 548;
+  assert.equal(clampWorkbenchWidth(800, 1280, chrome), 364);
+  assert.equal(clampWorkbenchWidth(800, 1280, chrome + 2), 362, 'frameless window borders also consume width');
+  assert.equal(clampWorkbenchWidth(Math.round(1280 * 0.56), 1280, chrome), 364);
+  assert.equal(clampWorkbenchWidth(800, 1280, 48), 800, 'hiding the sidebar releases its width');
+  assert.equal(clampWorkbenchWidth(800, 1440, chrome), 524);
+  for (const viewport of [1101, 1200, 1280, 1440, 1920]) {
+    const width = clampWorkbenchWidth(800, viewport, chrome);
+    assert.ok(width >= 320 && width <= 800);
+    assert.ok(viewport - chrome - width >= Math.min(320, viewport - chrome - 320), 'chat stays usable even at the desktop breakpoint');
+  }
+  assert.equal(clampWorkbenchWidth(800, 680, chrome), 656, 'overlay width ignores the underlying sidebar');
+});

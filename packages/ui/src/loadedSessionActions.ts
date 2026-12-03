@@ -60,6 +60,8 @@ export async function restoreLoadedSessions(): Promise<void> {
 	}
 	for (const entry of [...getLoadedSessions().main]) {
 		if (epoch !== restoreEpoch) return;
+		// An earlier load may have yielded while the user removed this queued entry.
+		if (!getLoadedSessions().main.some((current) => current.path === entry.path)) continue;
 		try {
 			await bridge.loadSession(entry.cwd, entry.path);
 			// A newer restore may share this in-flight load and has already pinned it.

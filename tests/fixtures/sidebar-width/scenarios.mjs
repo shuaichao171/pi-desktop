@@ -158,6 +158,41 @@ export default async function sidebarWidthScenarios(review) {
   await review.assert(`${currentWidth} === 248`, 'Keyboard resizing grows from the minimum by 16 px');
   await resizeTo(548);
 
+  // Both side panels occupy the same desktop row. A wide sidebar must not
+  // squeeze the conversation away when the workbench grows or expands.
+  await review.viewport(1280, 1000);
+  if (!(await review.evaluate("Boolean(document.querySelector('.pd-workbench.is-open'))"))) await review.click('.pd-conversation-tabs-btn');
+  await review.waitFor("Boolean(document.querySelector('.pd-workbench.is-open .pd-workbench-resize'))");
+  await review.evaluate("document.querySelector('.pd-workbench-resize').focus()");
+  await review.key('End');
+  await review.assert("document.querySelector('.pd-workbench-resize').getAttribute('aria-valuenow') === '362'", 'Workbench resizing accounts for the 548 px sidebar and window borders and leaves 320 px for chat');
+  await review.click('.pd-workbench-tabbar-actions button[aria-pressed]');
+  await review.assert("document.querySelector('.pd-workbench').classList.contains('is-expanded')", 'Workbench expansion is active');
+  async function assertChatSpace(minimum, label) {
+    await review.assert(`(() => {
+      const chat = document.querySelector('.pd-chat-view-host').getBoundingClientRect();
+      const pane = document.querySelector('.pd-workbench').getBoundingClientRect();
+      if (!(chat.width >= ${minimum} - 1 && chat.right <= pane.left + 1 && pane.right <= innerWidth + 1)) {
+        throw new Error(JSON.stringify({ chat: chat.toJSON(), pane: pane.toJSON(), viewport: innerWidth }));
+      }
+      return true;
+    })()`, label);
+  }
+  await assertChatSpace(320, 'Expanded workbench preserves chat and remains within the window');
+  await review.screenshot('sidebar-width-workbench-expanded');
+  await review.click('.pd-top-bar-sidebar-toggle');
+  await review.waitFor("document.querySelector('.pd-sidebar').classList.contains('is-collapsed')");
+  await review.assert("document.querySelector('.pd-workbench-resize').getAttribute('aria-valuenow') === '717'", 'Collapsed sidebar releases width to the expanded workbench');
+  await assertChatSpace(320, 'Chat remains usable with the sidebar collapsed');
+  await review.click('.pd-top-bar-sidebar-toggle');
+  await review.waitFor("document.querySelector('.pd-workbench-resize').getAttribute('aria-valuenow') === '362'");
+  await assertChatSpace(320, 'Restoring the wide sidebar reapplies the workbench constraint');
+  await review.viewport(1101, 1000);
+  await assertChatSpace(183, 'The smallest desktop window keeps both panels inside the viewport');
+  await review.viewport(1000, 1000);
+  await review.assert("document.querySelector('.pd-workbench').getAttribute('aria-modal') === 'true' && Number(document.querySelector('.pd-workbench-resize').getAttribute('aria-valuenow')) > 364", 'Overlay workbench does not reserve width for the underlying sidebar');
+  await review.click('.pd-workbench-close');
+
   await review.viewport(500, 1000);
   if (!(await review.evaluate(`document.querySelector(${q(sidebar)}).classList.contains('is-open')`))) await review.click('.pd-top-bar-sidebar-toggle');
   await review.waitFor(`document.querySelector(${q(sidebar)}).classList.contains('is-open')`);

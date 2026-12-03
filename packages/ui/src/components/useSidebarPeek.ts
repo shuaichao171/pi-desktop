@@ -217,28 +217,38 @@ export function useSidebarPeek(enabled: boolean) {
 			event.preventDefault();
 			closePeek();
 		};
+		const observer = new MutationObserver(() => {
+			if (!pointerInRailViewRef.current && !pointerInPeekRef.current && !shouldHoldOpen() && closeTimerRef.current === null) scheduleClose();
+		});
+		const observePeek = () => {
+			const peek = activePeekElement();
+			// Removing an inline editor can leave focus on the body without a focusin event.
+			if (peek) observer.observe(peek, { childList: true, subtree: true });
+		};
 		const onFocusIn = (event: FocusEvent) => {
+			// Lazy page previews may mount after this effect first runs.
+			observePeek();
 			if (isProtectedTarget(event.target as Node | null)) return;
 			if (!pointerInRailViewRef.current && !pointerInPeekRef.current) scheduleClose();
 		};
-		const onDialogClose = () => {
+		const onInteractionEnd = () => {
 			if (!pointerInRailViewRef.current && !pointerInPeekRef.current) scheduleClose();
 		};
-		const observer = new MutationObserver(() => {
-			if (!pointerInRailViewRef.current && !pointerInPeekRef.current && !shouldHoldOpen()) scheduleClose();
-		});
+		observePeek();
 		observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
 		observer.observe(document.body, { attributes: true, attributeFilter: ['class'] });
 		document.addEventListener('pointerdown', onPointerDown, true);
 		window.addEventListener('keydown', onKeyDown);
 		document.addEventListener('focusin', onFocusIn);
-		document.addEventListener('close', onDialogClose, true);
+		document.addEventListener('focusout', onInteractionEnd);
+		document.addEventListener('close', onInteractionEnd, true);
 		return () => {
 			observer.disconnect();
 			document.removeEventListener('pointerdown', onPointerDown, true);
 			window.removeEventListener('keydown', onKeyDown);
 			document.removeEventListener('focusin', onFocusIn);
-			document.removeEventListener('close', onDialogClose, true);
+			document.removeEventListener('focusout', onInteractionEnd);
+			document.removeEventListener('close', onInteractionEnd, true);
 		};
 	}, [peekView, closePeek, scheduleClose, shouldHoldOpen]);
 

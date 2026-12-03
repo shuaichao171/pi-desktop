@@ -62,8 +62,13 @@ export function groupGitEntries(entries: WorkspaceGitStatus['entries']): Record<
   };
 }
 
-export function clampWorkbenchWidth(width: number, viewport: number): number {
-  return Math.max(Math.min(320, viewport), Math.min(width, 800, viewport <= 1100 ? Math.max(320, viewport - 24) : viewport - 480));
+export function clampWorkbenchWidth(width: number, viewport: number, occupiedWidth = 0): number {
+  // Desktop sidebars share the row with the chat and workbench. Reserve room
+  // for the actual visible chrome plus a 320px chat, while keeping the
+  // workbench's existing 320px minimum on the smallest desktop windows.
+  // Overlay panels do not consume chat width and retain their viewport limit.
+  const maximum = viewport <= 1100 ? Math.max(320, viewport - 24) : viewport - Math.max(480, occupiedWidth + 320);
+  return Math.max(Math.min(320, viewport), Math.min(width, 800, maximum));
 }
 
 export function appendCommandOutput(previous: WorkspaceCommandEvent[], event: WorkspaceCommandEvent, previousLength = previous.reduce((sum, item) => sum + (item.data?.length ?? 0), 0)): { events: WorkspaceCommandEvent[]; length: number; omitted: boolean } {
