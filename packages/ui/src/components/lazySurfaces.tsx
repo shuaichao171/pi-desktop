@@ -23,6 +23,12 @@ export const ChatCommitDialog = lazy(() => loadCommit().then((module) => ({ defa
 // 工作台（文件树/Git 图/查找面板/终端）只在首次打开时挂载，整棵子树留在按需 chunk 里。
 export const WorkbenchSidePane = lazy(() => loadWorkbench().then((module) => ({ default: module.WorkbenchSidePane })));
 
+/** Warm the destination on hover/focus without mounting it or navigating. */
+export function preloadActivityView(view: 'automations' | 'plugins'): void {
+	const load = view === 'automations' ? loadAutomations : loadPlugins;
+	void load().catch(() => {});
+}
+
 let preloaded = false;
 /** Fetches every lazy surface once the window is idle; failures retry on first open. */
 export function preloadLazySurfaces(): () => void {

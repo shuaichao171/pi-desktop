@@ -4,6 +4,7 @@ import type { SidebarPeekView } from '../sidebarPeek';
 import { Icon } from './Icons';
 import { HoverTooltip } from './HoverTooltip';
 import { ActivityUpdate } from './ActivityUpdate';
+import { preloadActivityView } from './lazySurfaces';
 
 /** A view the activity bar can switch the sidebar/main area to. Builtin ids are
  * matched against the AppShell main view; contributions are reserved for the
@@ -28,12 +29,21 @@ interface ActivityBarProps {
 
 export function ActivityBar({ mainView, onOpenView, onOpenSettings, showRemote = false, peekEnabled = false, peekView = null, onHoverViewStart, onHoverViewEnd, onPressView }: ActivityBarProps) {
 	const { t } = useT();
-	const hoverProps = (view: SidebarPeekView) => ({
-		'data-peeking': peekView === view ? 'true' : undefined,
-		onPointerEnter: (event: PointerEvent<HTMLButtonElement>) => onHoverViewStart?.(view, event.pointerType),
-		onPointerLeave: () => onHoverViewEnd?.(view),
-		onPointerDown: () => onPressView?.(view),
-	});
+	const hoverProps = (view: SidebarPeekView) => {
+		const preload = () => {
+			if (view === 'automations' || view === 'plugins') preloadActivityView(view);
+		};
+		return {
+			'data-peeking': peekView === view ? 'true' : undefined,
+			onPointerEnter: (event: PointerEvent<HTMLButtonElement>) => {
+				preload();
+				onHoverViewStart?.(view, event.pointerType);
+			},
+			onFocus: preload,
+			onPointerLeave: () => onHoverViewEnd?.(view),
+			onPointerDown: () => onPressView?.(view),
+		};
+	};
 
 	return (
 		<nav className="pd-activity-bar" aria-label={t('activity.barLabel')}>
