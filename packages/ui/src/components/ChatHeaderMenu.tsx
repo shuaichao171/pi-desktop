@@ -12,6 +12,7 @@ import { SessionInfoPanel } from './SessionInfoPanel';
 import { SessionTreePanel } from './SessionTreePanel';
 import { SessionDeleteDialog } from './SessionDeleteDialog';
 import { runWithFeedback } from '../operationFeedback';
+import { setSessionArchivedWithUndo } from '../sessionArchive';
 import { isConversationWorkspace } from '../sidebarOrganization';
 import { managementCopy } from '../managementCopy';
 import { SPLIT_PANE_OPENED_EVENT } from './splitPaneRegions';
@@ -46,6 +47,7 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 	const conversationWorkspaces = useChatStore((s) => s.conversationWorkspaces);
 	const status = useChatStore((s) => s.status);
 	const navigationPending = useChatStore((s) => s.navigationPending);
+	const hostedChatWindow = useChatStore((s) => s.hostedChatWindow);
 	const sessionId = useChatStore((s) => s.sessionId);
 	const folderLabel = t(isConversationWorkspace(cwd, conversationWorkspaces) ? 'chat.openConversationFolder' : 'chat.menuOpenWorkspace');
 	const [anchor, setAnchor] = useState<HTMLElement | null>(null);
@@ -101,6 +103,10 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 		if (!sessionPath) return;
 		const target = sessionPath;
 		close();
+		if (typeof patch.archived === 'boolean') {
+			void setSessionArchivedWithUndo(target, patch.archived, title);
+			return;
+		}
 		void runWithFeedback({ id: `session-meta:${target}`, title, run: () => updateSessionMeta(target, patch) });
 	}
 
@@ -316,7 +322,7 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 			{menuItem({ icon: 'copy', label: t('chat.menuExportGroup'), submenu: 'export' })}
 			{onOpenCommit && menuItem({ icon: 'gitCommit', label: t('chat.menuCommit'), disabled: !cwd, onSelect: () => { close(); onOpenCommit(); } })}
 			<hr />
-			{menuItem({ icon: 'archive', label: t(session?.archived ? 'sidebar.unarchive' : 'sidebar.archive'), shortcut: 'A', disabled: !saved, onSelect: () => perform({ archived: !session?.archived }) })}
+			{menuItem({ icon: 'archive', label: t(session?.archived ? 'sidebar.unarchive' : 'sidebar.archive'), shortcut: 'A', disabled: !saved || hostedChatWindow, onSelect: () => perform({ archived: !session?.archived }) })}
 			{menuItem({ icon: 'trash', label: t('sidebar.deleteSession'), shortcut: 'Delete', danger: true, disabled: !saved, onSelect: () => { close(); setDeleteOpen(true); } })}
 			{notice && <p className="pd-sidebar-menu-note">{notice}</p>}
 			{submenu && <SidebarSubmenu

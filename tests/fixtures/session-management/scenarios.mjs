@@ -10,11 +10,11 @@ function installSessionManagementFixture() {
     { path: `${cwd}\\manage-beta.jsonl`, id: 'manage-beta', firstMessage: 'beta 分支调试记录', modified: '2026-10-07T09:00:00Z', messageCount: 3, cwd, registered: true, running: false, bytes: 2048 },
     { path: `E:\\elsewhere\\manage-foreign.jsonl`, id: 'manage-foreign', name: '其他工作区的会话', firstMessage: '其他工作区的会话', modified: '2026-10-06T09:00:00Z', messageCount: 2, cwd: 'E:\\elsewhere', registered: false, running: true, bytes: 1024 },
   ];
-  const state = { rows, meta: [], deletes: [] };
+  const state = { rows, meta: [], deletes: [], failMetaNext: false, failListing: false };
   Object.assign(fixture.snapshot, { sessionId: rows[0].id, sessionPath: rows[0].path });
   fixture.emitAgent({ ...clone(fixture.snapshot), type: 'ready' });
-  bridge.listMachineSessions = async () => clone(state.rows);
-  bridge.updateSessionMeta = async (path, patch) => { state.meta.push([path, clone(patch)]); const row = state.rows.find(item => item.path === path); if (row) Object.assign(row, patch); };
+  bridge.listMachineSessions = async () => { if (state.failListing) throw new Error('模拟列表断连'); return clone(state.rows); };
+  bridge.updateSessionMeta = async (path, patch) => { state.meta.push([path, clone(patch)]); if (state.failMetaNext) { state.failMetaNext = false; throw new Error('模拟归档断连'); } const row = state.rows.find(item => item.path === path); if (row) Object.assign(row, patch); };
   bridge.deleteSession = async path => { state.deletes.push(path); state.rows = state.rows.filter(item => item.path !== path); };
   window.__sessionManagementReview = state;
 }
@@ -42,6 +42,21 @@ export default async function sessionManagementScenarios(review) {
   await review.evaluate(`(() => { const row = document.querySelector('.pd-session-management-row[data-session-path$=\"manage-alpha.jsonl\"]'); [...row.querySelectorAll('button')].find(item => item.textContent === '取消归档').click(); })()`);
   await review.waitFor('window.__sessionManagementReview.meta.some(([path, patch]) => path.endsWith("manage-alpha.jsonl") && patch.archived === false)');
   await review.assert("window.__sessionManagementReview.meta.length === 1", 'Unarchive issues exactly one metadata update');
+
+  await review.waitFor("Boolean(document.querySelector('.pd-session-management .pd-operation-notice .pd-operation-notice-retry'))");
+  await review.assert("document.querySelectorAll('.pd-operation-notice').length === 1 && document.querySelector('.pd-operation-notice').closest('.pd-session-management') !== null", 'The settings page owns its Undo notice; the covered background does not render a second countdown');
+  await review.click('.pd-session-management .pd-operation-notice-retry');
+  await review.waitFor('window.__sessionManagementReview.meta.length === 2 && window.__sessionManagementReview.rows.find(row => row.id === "manage-alpha").archived === true');
+  await review.screenshot('session-management-local-undo');
+  await review.clickText('.pd-session-management-row[data-session-path$="manage-alpha.jsonl"] button', '取消归档');
+  await review.waitFor('window.__sessionManagementReview.rows.find(row => row.id === "manage-alpha").archived === false');
+
+  await review.evaluate('window.__sessionManagementReview.failMetaNext = true; window.__sessionManagementReview.failListing = true');
+  await review.clickText('.pd-session-management-row[data-session-path$="manage-beta.jsonl"] button', '归档');
+  await review.waitFor("Boolean(document.querySelector('.pd-session-management .pd-operation-notice.is-error')) && Boolean(document.querySelector('.pd-session-management-error'))");
+  await review.assert("[...document.querySelectorAll('.pd-session-management-row[data-session-path$=\"manage-beta.jsonl\"] button')].some(button => button.textContent === '归档') && !window.__sessionManagementReview.rows.find(row => row.id === 'manage-beta').archived", 'Archive failure restores the independent list even when authoritative refresh also fails');
+  await review.screenshot('session-management-offline-rollback');
+  await review.evaluate('window.__sessionManagementReview.failListing = false');
 
   await review.evaluate(`(() => { const row = document.querySelector('.pd-session-management-row[data-session-path$=\"manage-alpha.jsonl\"]'); [...row.querySelectorAll('button')].find(item => item.textContent === '重命名').click(); })()`);
   await review.waitFor("Boolean(document.querySelector('.pd-session-management-rename[open]'))");

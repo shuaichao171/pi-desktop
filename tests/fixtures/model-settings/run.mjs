@@ -17,6 +17,8 @@ const root = resolve(here, '../../..');
 const buildRoot = join(root, 'packages/desktop/out/renderer');
 const args = process.argv.slice(2);
 const option = (name, fallback) => args.find((entry) => entry.startsWith(`${name}=`))?.slice(name.length + 1) ?? fallback;
+const lazyDelay = Number(option('--delay-lazy-ms', '0'));
+assert(Number.isFinite(lazyDelay) && lazyDelay >= 0 && lazyDelay <= 5000, 'Invalid lazy chunk delay');
 const browserCache = process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'ms-playwright') : null;
 const installedBrowsers = browserCache ? await readdir(browserCache).catch(() => []) : [];
 const candidates = [
@@ -119,6 +121,8 @@ try {
       const rel = relative(buildRoot, file);
       if (rel.startsWith('..') || isAbsolute(rel)) { response.writeHead(403).end(); return; }
       const content = await readFile(file);
+      // Exercise real Suspense fallbacks without altering the production bundle.
+      if (lazyDelay && /(?:PluginsPage|AutomationPage|RemoteControlPage)-[^/\\]+\.(?:js|css)$/.test(file)) await delay(lazyDelay);
       response.writeHead(200, { 'Content-Type': ({ '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' })[extname(file)] ?? 'application/octet-stream', 'Cache-Control': 'no-store' });
       response.end(content);
     } catch { response.writeHead(404).end(); }

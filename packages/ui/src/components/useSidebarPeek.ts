@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
 	resolveSidebarPeekEnter,
+	isPointerInSidebarCorridor,
 	shouldHoldSidebarPeekOpen,
 	SIDEBAR_PEEK_CLOSE_DELAY_MS,
 	SIDEBAR_PEEK_OPEN_DELAY_MS,
+	SIDEBAR_PEEK_TRANSIT_DELAY_MS,
 	type SidebarPeekView,
 } from '../sidebarPeek';
 
@@ -65,6 +67,7 @@ export function useSidebarPeek(enabled: boolean) {
 
 	const openTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const transitCleanupRef = useRef<(() => void) | null>(null);
 	const pointerInRailViewRef = useRef<SidebarPeekView | null>(null);
 	const pointerInPeekRef = useRef(false);
 	const suppressedViewRef = useRef<SidebarPeekView | null>(null);
@@ -82,6 +85,8 @@ export function useSidebarPeek(enabled: boolean) {
 	const clearCloseTimer = useCallback(() => {
 		if (closeTimerRef.current !== null) clearTimeout(closeTimerRef.current);
 		closeTimerRef.current = null;
+		transitCleanupRef.current?.();
+		transitCleanupRef.current = null;
 	}, []);
 
 	const shouldHoldOpen = useCallback(() => shouldHoldSidebarPeekOpen({
@@ -100,13 +105,13 @@ export function useSidebarPeek(enabled: boolean) {
 		setPeek(null);
 	}, [clearCloseTimer, clearOpenTimer, setPeek]);
 
-	const scheduleClose = useCallback(() => {
+	const scheduleClose = useCallback((delay = SIDEBAR_PEEK_CLOSE_DELAY_MS) => {
 		clearCloseTimer();
 		if (peekViewRef.current === null) return;
 		closeTimerRef.current = setTimeout(() => {
-			closeTimerRef.current = null;
+			clearCloseTimer();
 			if (!shouldHoldOpen()) setPeek(null);
-		}, SIDEBAR_PEEK_CLOSE_DELAY_MS);
+		}, delay);
 	}, [clearCloseTimer, setPeek, shouldHoldOpen]);
 
 	useEffect(() => {
@@ -150,11 +155,25 @@ export function useSidebarPeek(enabled: boolean) {
 		}
 	}, [clearCloseTimer, clearOpenTimer, setPeek]);
 
-	const onRailPointerLeave = useCallback((view: SidebarPeekView) => {
+	const onRailPointerLeave = useCallback((view: SidebarPeekView, event: ReactPointerEvent<HTMLElement>) => {
 		if (suppressedViewRef.current === view) suppressedViewRef.current = null;
 		if (pointerInRailViewRef.current === view) pointerInRailViewRef.current = null;
 		clearOpenTimer();
 		if (peekViewRef.current !== null) scheduleClose();
+		const target = activePeekElement();
+		if (!target || event.pointerType === 'touch') return;
+		const origin = { x: event.clientX, y: event.clientY };
+		let previous = origin;
+		if (!isPointerInSidebarCorridor(origin, previous, origin, target.getBoundingClientRect())) return;
+		scheduleClose(SIDEBAR_PEEK_TRANSIT_DELAY_MS);
+		const onMove = (next: PointerEvent) => {
+			if (next.pointerType === 'touch') return;
+			const current = { x: next.clientX, y: next.clientY };
+			if (!target.isConnected || !isPointerInSidebarCorridor(origin, previous, current, target.getBoundingClientRect())) scheduleClose();
+			previous = current;
+		};
+		document.addEventListener('pointermove', onMove);
+		transitCleanupRef.current = () => document.removeEventListener('pointermove', onMove);
 	}, [clearOpenTimer, scheduleClose]);
 
 	const onRailPointerDown = useCallback((view: SidebarPeekView) => {

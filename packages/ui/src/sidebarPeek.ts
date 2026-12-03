@@ -4,6 +4,25 @@ export type SidebarPeekView = 'chat' | 'automations' | 'plugins' | 'remote';
 export const SIDEBAR_PEEK_OPEN_DELAY_MS = 120;
 /** Grace period when leaving the rail or peek surface so crossing the gap never drops the pane. */
 export const SIDEBAR_PEEK_CLOSE_DELAY_MS = 200;
+/** Upper bound for crossing diagonally from a rail button to its floating pane. */
+export const SIDEBAR_PEEK_TRANSIT_DELAY_MS = 1_000;
+
+interface Point { x: number; y: number }
+interface PeekBounds { left: number; right: number; top: number; bottom: number }
+
+/** A small tolerance absorbs hand jitter, while movement away from the pane ends protection. */
+export function isPointerInSidebarCorridor(origin: Point, previous: Point, current: Point, target: PeekBounds): boolean {
+	if (target.right <= target.left || target.bottom <= target.top) return false;
+	const direction = origin.x <= target.left ? 1 : origin.x >= target.right ? -1 : 0;
+	if (!direction || (current.x - previous.x) * direction < -2) return false;
+	const edge = direction === 1 ? target.left + 4 : target.right - 4;
+	const start = origin.x - direction * 4;
+	const progress = (current.x - start) / (edge - start);
+	if (progress < 0 || progress > 1) return false;
+	const top = origin.y + (target.top - 8 - origin.y) * progress;
+	const bottom = origin.y + (target.bottom + 8 - origin.y) * progress;
+	return current.y >= top - 4 && current.y <= bottom + 4;
+}
 
 export interface SidebarPeekTriggerInput {
 	enabled: boolean;

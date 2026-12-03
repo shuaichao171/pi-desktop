@@ -1,32 +1,27 @@
-// Focused verification for the zcode-style inline archive confirm and the
-// optimistic session-meta overlay (flip first, converge via refetch, roll back
-// on failure). Runs against the real renderer:
+// Immediate archive + Undo against the built renderer with trusted input.
 // node tests/fixtures/model-settings/run.mjs --run --scenario=../sidebar-titles/archive-confirm.mjs
-function installArchiveConfirmFixture() {
+function installArchiveFixture() {
   const fixture = window.__modelReview, bridge = window.piDesktop;
   const clone = value => structuredClone(value);
-  const cwd = 'C:\\archive-confirm-review\\project';
+  const cwd = 'C:\\archive-review\\project';
   const rows = [
     { id: 'keep', name: '保留的对话' },
     { id: 'target', name: '要归档的对话' },
     { id: 'other', name: '相邻的对话' },
   ].map((row, order) => ({ ...row, path: cwd + '\\' + row.id + '.jsonl', firstMessage: row.name, order,
     modified: '2026-09-27T00:00:00Z', messageCount: 2 }));
-  const state = { cwd, rows, writes: [], navigation: [], failNext: 0 };
-  bridge.getDefaultWorkspace = async () => 'C:\\archive-confirm-review\\home';
+  const state = { cwd, rows, writes: [], navigation: [], failNext: false, holdNext: false, pending: [] };
+  bridge.getDefaultWorkspace = async () => 'C:\\archive-review\\home';
   bridge.listWorkspaces = async () => [cwd];
   bridge.listSessions = async workspace => workspace === cwd ? clone(rows) : [];
   bridge.listSessionGroups = async () => [];
   bridge.updateSessionMeta = async (path, patch) => {
-    if (state.failNext > 0) {
-      state.failNext -= 1;
-      // Keep the optimistic flip painted long enough to observe the rollback.
-      await new Promise(resolve => setTimeout(resolve, 150));
-      throw new Error('模拟归档写入失败');
-    }
+    const fail = state.failNext; state.failNext = false;
+    state.writes.push({ path, patch: clone(patch) });
+    if (state.holdNext) { state.holdNext = false; await new Promise(resolve => state.pending.push(resolve)); }
+    if (fail) throw new Error('模拟归档写入失败');
     const row = rows.find(item => item.path === path);
     if (!row) throw new Error('Unexpected session metadata target');
-    state.writes.push({ path, patch: clone(patch) });
     Object.assign(row, patch);
   };
   bridge.switchSession = async path => { state.navigation.push(path); };
@@ -35,80 +30,57 @@ function installArchiveConfirmFixture() {
   localStorage.setItem('pi-desktop.sidebar-width', '274');
   localStorage.setItem('pi-desktop.sidebar-organization.v1', JSON.stringify({ mode: 'grouped' }));
   localStorage.setItem('pi-desktop.theme', 'dark');
-  window.__archiveConfirmReview = state;
+  localStorage.setItem('pi-desktop:operation-notice-timeout', '0');
+  window.__archiveReview = state;
 }
 
-export default async function archiveConfirmScenarios(review) {
-  const q = JSON.stringify, state = 'window.__archiveConfirmReview';
+export default async function archiveScenarios(review) {
+  const q = JSON.stringify, state = 'window.__archiveReview';
   const row = id => `.pd-session-item[data-session-path$="${id}.jsonl"]`;
   const archiveButton = id => `${row(id)} [data-session-action="archive"]`;
-  const armed = id => `document.querySelector(${q(row(id))})?.classList.contains('is-archive-confirming')`;
   const present = id => `Boolean(document.querySelector(${q(row(id))}))`;
-  const away = () => review.mouseMove(700, 600);
-  // Hover actions are hidden until the row is hovered; the harness checks
-  // hit-testing before it moves the pointer, so hover the row first (as the
-  // title scenarios do) and keep it hovered across the two clicks.
+  const undo = '.pd-operation-notice .pd-operation-notice-retry';
   const moveTo = async id => {
     const point = await review.evaluate(`(() => { const node = document.querySelector(${q(row(id))}); node.scrollIntoView({ block: 'nearest' }); const rect = node.getBoundingClientRect(); return { x: rect.left + 48, y: rect.top + rect.height / 2 }; })()`);
     await review.mouseMove(point.x, point.y);
     await review.waitFor(`document.querySelector(${q(row(id))}).matches(':hover')`);
   };
-
   await review.viewport(1440, 900);
-  await review.reloadWithFixture(`(${installArchiveConfirmFixture.toString()})()`);
+  await review.reloadWithFixture(`(${installArchiveFixture.toString()})()`);
   await review.waitFor('document.querySelectorAll(".pd-session-title-text").length === 3');
-  await away();
 
-  // 1. The first click only arms the confirm, and the armed button stays
-  //    visible even after the pointer leaves the row.
-  await moveTo('target');
-  await review.click(archiveButton('target'));
-  await review.waitFor(armed('target'));
-  await away();
-  await review.assert(`(() => { const item = document.querySelector(${q(row('target'))}); const button = item.querySelector('[data-session-action="archive"]'); return button.classList.contains('is-confirming') && button.getAttribute('aria-label').startsWith('确认归档') && getComputedStyle(item.querySelector('.pd-session-actions')).opacity === '1' && ${state}.writes.length === 0; })()`, 'The first archive click arms a hover-independent inline confirm and writes nothing');
-  await review.screenshot('archive-confirm-armed');
+  await review.evaluate(`${state}.holdNext = true`);
+  await moveTo('target'); await review.click(archiveButton('target'));
+  await review.waitFor(`!${present('target')} && ${state}.pending.length === 1`);
+  await review.assert(`${state}.writes.length === 1 && ${state}.writes[0].patch.archived === true && document.querySelector(${q(undo)}).textContent === '撤销'`, 'One click removes the row and exposes Undo while persistence is pending');
+  await review.screenshot('archive-pending-with-undo');
+  await review.click(undo);
+  await review.waitFor(present('target'));
+  await review.assert(`${state}.writes.length === 1 && ${state}.navigation.length === 0 && [...document.querySelectorAll('.pd-session-item[data-session-path]')].map(item => item.dataset.sessionPath).join('|') === ${state}.rows.map(item => item.path).join('|')`, 'Undo restores the original position and waits for the first write without switching conversations');
+  await review.evaluate(`${state}.pending.shift()()`);
+  await review.waitFor(`${state}.writes.length === 2 && ${state}.rows[1].archived === false && document.querySelector('.pd-operation-notice strong').textContent === '已撤销'`);
+  await review.screenshot('archive-undone');
 
-  // 2. Escape cancels the armed confirm.
-  await review.key('Escape');
-  await review.assert(`!${armed('target')} && ${state}.writes.length === 0`, 'Escape cancels the armed confirm without writing');
-
-  // 3. A press outside the confirming row cancels it; the pressed row is the
-  //    current conversation, so it does not navigate.
-  await moveTo('other');
-  await review.click(archiveButton('other'));
-  await review.waitFor(armed('other'));
-  await review.click(`${row('keep')} .pd-session-row`);
-  await review.assert(`!${armed('other')} && ${state}.writes.length === 0`, 'A click outside the confirming row cancels it');
-
-  // 4. The second click on the same row commits; the overlay removes the row
-  //    from the active list before persistence resolves.
-  await moveTo('target');
-  await review.click(archiveButton('target'));
-  await review.waitFor(armed('target'));
-  await review.click(archiveButton('target'));
-  await review.waitFor(`!document.querySelector(${q(row('target'))})`);
-  await review.assert(`${state}.writes.length === 1 && ${state}.writes[0].patch.archived === true && ${state}.rows.find(r => r.id === 'target').archived === true && ${state}.navigation.length === 0`, 'The confirming second click archives exactly its conversation without opening it');
-  await review.screenshot('archive-confirm-committed');
-
-  // 5. Unarchive stays immediate: in the archive view one click restores the
-  //    row, and the optimistic flip moves it back at once.
-  await review.click('.pd-sidebar-organize-actions button[aria-label="视图选项"]'); await review.clickText('.pd-sidebar-popover [role="menuitem"]', '查看已归档');
-  await review.waitFor(`Boolean(document.querySelector(${q(row('target'))}))`);
-  await moveTo('target');
-  await review.click(archiveButton('target'));
-  await review.waitFor(`!document.querySelector(${q(row('target'))})`);
+  await moveTo('target'); await review.click(archiveButton('target'));
+  await review.waitFor(`!${present('target')} && ${state}.rows[1].archived === true`);
+  await review.click('.pd-sidebar-organize-actions button[aria-label="视图选项"]');
+  await review.clickText('.pd-sidebar-popover [role="menuitem"]', '查看已归档');
+  await review.waitFor(present('target'));
+  await moveTo('target'); await review.click(archiveButton('target'));
+  await review.waitFor(`!${present('target')} && ${state}.rows[1].archived === false`);
+  await review.click(undo);
+  await review.waitFor(`${present('target')} && ${state}.rows[1].archived === true`);
+  await review.assert(`${state}.navigation.length === 0`, 'Unarchive is also reversible without navigation');
+  await moveTo('target'); await review.click(archiveButton('target'));
+  await review.waitFor(`!${present('target')}`);
   await review.click('.pd-sidebar-organize-toolbar button[aria-label="返回对话列表"]');
-  await review.waitFor(`Boolean(document.querySelector(${q(row('target'))}))`);
-  await review.assert(`${state}.writes.length === 2 && ${state}.writes[1].patch.archived === false && ${state}.rows.find(r => r.id === 'target').archived === false`, 'Restoring from the archive view is a single immediate click in both views');
+  await review.waitFor(present('target'));
 
-  // 6. A failed write rolls the optimistic flip back into the list.
-  await review.evaluate(`${state}.failNext = 1`);
-  await moveTo('target');
-  await review.click(archiveButton('target'));
-  await review.waitFor(armed('target'));
-  await review.click(archiveButton('target'));
-  await review.waitFor(`!document.querySelector(${q(row('target'))})`);
-  await review.waitFor(`Boolean(document.querySelector(${q(row('target'))}))`, 2000);
-  await review.assert(`${state}.writes.length === 2 && ${state}.rows.find(r => r.id === 'target').archived === false`, 'A failed archive write rolls the row back into the active list');
-  await review.screenshot('archive-confirm-rollback');
+  await review.evaluate(`${state}.failNext = true; ${state}.holdNext = true`);
+  await moveTo('target'); await review.click(archiveButton('target'));
+  await review.waitFor(`!${present('target')} && ${state}.pending.length === 1`);
+  await review.evaluate(`${state}.pending.shift()()`);
+  await review.waitFor(`${present('target')} && Boolean(document.querySelector('.pd-operation-notice.is-error'))`);
+  await review.assert(`${state}.rows[1].archived === false && document.querySelector('.pd-operation-notice.is-error').textContent.includes('模拟归档写入失败')`, 'A failed write rolls back the row and explains the failure');
+  await review.screenshot('archive-failed-and-restored');
 }

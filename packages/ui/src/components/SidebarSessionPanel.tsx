@@ -13,6 +13,8 @@ import { useT } from '../i18n';
 import { managementCopy } from '../managementCopy';
 import { resolveSessionIndicator, sessionRuntimeKey, summarizeSessionStates } from '../managementState';
 import { operationFeedback, runWithFeedback } from '../operationFeedback';
+import { setSessionArchivedWithUndo } from '../sessionArchive';
+import { revealActiveSession } from '../sidebarSessionReveal';
 import type { ContextMenuPoint } from '../contextMenuPosition';
 import { changedSidebarOrders, moveSidebarProject, moveSidebarSession } from '../sidebarDrag';
 import { isConversationWorkspace } from '../sidebarOrganization';
@@ -153,12 +155,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const platform = useChatStore(s => s.appInfo?.platform);
 	const focusKeys = bindingKeysFor('focusChats');
 	const focusShortcut = platform === 'darwin' ? focusKeys.replace(/Ctrl/gi, '⌘').replace(/Alt/gi, '⌥').replace(/Shift/gi, '⇧').replace(/\+/g, '') : focusKeys;
-	useEffect(() => { setPopup(null); setArchiveConfirm(null); if (focusedChats) setArchived(false); }, [focusedChats]);
-	// zcode pendingArchiveTaskId: a single row waits for a second click before
-	// its archive action commits (unarchive stays immediate — it is reversible).
-	const [archiveConfirm, setArchiveConfirm] = useState<string | null>(null);
-	const archiveConfirmRef = useRef<string | null>(null);
-	archiveConfirmRef.current = archiveConfirm;
+	useEffect(() => { setPopup(null); if (focusedChats) setArchived(false); }, [focusedChats]);
 	const [archiveSelection, setArchiveSelection] = useState(() => new Set<string>());
 	const [bulkTrashTarget, setBulkTrashTarget] = useState<SessionDeleteTarget[] | null>(null);
 	const archiveSelectAllRef = useRef<HTMLInputElement>(null);
@@ -417,6 +414,10 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const dragCapture = useRef<{ element: HTMLElement; pointerId: number } | null>(null);
 	const scrollRef = useRef<HTMLDivElement | null>(null);
 	const scrollFrameRef = useRef<number | null>(null);
+	useLayoutEffect(() => {
+		if (!visible || alternateViewOpen || focusedChats || !sessionPath || !scrollRef.current) return;
+		return revealActiveSession(scrollRef.current, sessionPath);
+	}, [visible, alternateViewOpen, focusedChats, archived, sessionPath, cwd]);
 	// --- Scroll edge fade (zcode WorkspaceSidebar) --------------------------------
 	// 对滚动容器直接应用 CSS mask(而非 overlay):上/下 32px 渐隐,滚到边界立即消失。
 	const [showScrollTopMask, setShowScrollTopMask] = useState(false);
@@ -469,30 +470,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 			return projectOrder.length === current.projectOrder.length ? current : { ...current, projectOrder };
 		});
 	}, [projectPaths]);
-	useEffect(() => { if (!visible) { setPopup(null); setArchiveConfirm(null); } }, [visible]);
-	// zcode: the pending confirm dies with its row — filtering, view switches or
-	// deletion that removes the session from the visible list clear the state.
-	useEffect(() => {
-		if (archiveConfirm && !sessions.some((session) => session.path === archiveConfirm)) setArchiveConfirm(null);
-	}, [sessions, archiveConfirm]);
-	// zcode inline-confirm dismissal: Escape anywhere or a press outside the
-	// confirming row cancels; presses inside the row (including the confirm
-	// button itself) keep waiting. Compare data-session-path instead of building
-	// a CSS selector — Windows paths contain characters selectors would escape.
-	useEffect(() => {
-		if (!archiveConfirm) return;
-		const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') setArchiveConfirm(null); };
-		const onPointerDown = (event: PointerEvent) => {
-			const row = event.target instanceof Element ? event.target.closest('.pd-session-item') : null;
-			if (row?.getAttribute('data-session-path') !== archiveConfirm) setArchiveConfirm(null);
-		};
-		window.addEventListener('keydown', onKeyDown, true);
-		window.addEventListener('pointerdown', onPointerDown, true);
-		return () => {
-			window.removeEventListener('keydown', onKeyDown, true);
-			window.removeEventListener('pointerdown', onPointerDown, true);
-		};
-	}, [archiveConfirm]);
+	useEffect(() => { if (!visible) setPopup(null); }, [visible]);
 	useEffect(() => {
 		if (!bridge || workspacePaths.length === 0 || pinSaving || pinWritePending.current) return;
 		let cancelled = false;
@@ -757,7 +735,6 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 			pressRef.current = null;
 			suppressDragClick.current = true;
 			setPopup(null);
-			setArchiveConfirm(null);
 			dragSnapshot.current = new Map(dragSections.map((section) => [section.key, section.sessions.map((session) => session.path)]));
 			projectDragOrder.current = press.item.kind === 'project' ? [...orderedWorkspaces] : null;
 			if (isProjectItem) {
@@ -908,7 +885,6 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 			press.dragging = true;
 			suppressDragClick.current = true;
 			setPopup(null);
-			setArchiveConfirm(null);
 			document.body.classList.add('pd-sidebar-dragging');
 		}
 		setSessionDrag({ cwd: press.session.workspace, path: press.session.path, title: titleOf(press.session), x: event.clientX, y: event.clientY, target: sessionDropTargetAt(event.clientX, event.clientY) });
@@ -995,7 +971,6 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const projectGroupIds = JSON.stringify(projectGroupItems.map(group => group.id).sort());
 	useEffect(() => {
 		finishDrag(false);
-		setArchiveConfirm(null);
 	}, [visible, preferences.mode, preferences.projectView, preferences.filter, preferences.sort, archived, projectMembership, projectPins, projectGroupIds]);
 
 	function preference(patch: Partial<SidebarPreferences>) { setPreferences((current) => ({ ...current, ...patch })); }
@@ -1129,8 +1104,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		const active = !alternateViewOpen && session.workspace === cwd && session.path === sessionPath;
 		const title = titleOf(session);
 		const pinLabel = t(session.pinned ? 'sidebar.unpinSession' : 'sidebar.pinSession');
-		const confirmingArchive = !session.archived && archiveConfirm === session.path;
-		const archiveLabel = t(confirmingArchive ? 'sidebar.confirmArchive' : session.archived ? 'sidebar.unarchiveSession' : 'sidebar.archiveSession');
+		const archiveLabel = t(session.archived ? 'sidebar.unarchiveSession' : 'sidebar.archiveSession');
 		const menuOpen = popup?.kind === 'session' && popup.session.path === session.path;
 		const dragItem = drag?.item;
 		const isDragSource = dragItem?.kind === 'session' && dragItem.path === session.path;
@@ -1139,28 +1113,15 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		const rowTint = indicator?.kind === 'failed' ? ' is-failed-row' : indicator?.kind === 'waiting' ? ' is-waiting-row' : '';
 		const togglePin = (event: ReactMouseEvent<HTMLButtonElement>) => sessionAction(session, event.currentTarget, () => updateSessionMeta(session.path, { pinned: !session.pinned }));
 		const toggleArchive = (event: ReactMouseEvent<HTMLButtonElement>) => {
-			// zcode inline confirm: unarchive is reversible and stays immediate;
-			// the destructive direction commits only on a second click of the same row.
-			if (session.archived) {
-				sessionAction(session, event.currentTarget, () => updateSessionMeta(session.path, { archived: false }));
-				return;
-			}
-			if (archiveConfirmRef.current !== session.path) {
-				setArchiveConfirm(session.path);
-				return;
-			}
-			setArchiveConfirm(null);
-			sessionAction(session, event.currentTarget, () => updateSessionMeta(session.path, { archived: true }));
+			sessionAction(session, event.currentTarget, () => setSessionArchivedWithUndo(session.path, !session.archived, title));
 		};
 		const pinButton = (className: string) => <HoverTooltip title={pinLabel} side="right" interactive={false}><button type="button" className={className} data-session-action="pin" aria-label={`${pinLabel}: ${title}`} aria-pressed={Boolean(session.pinned)} onClick={togglePin}><Icon name="pin" width="14" height="14" /></button></HoverTooltip>;
-		return <div className={`pd-session-item${active ? ' is-active' : ''}${isDragSource ? ' is-drag-source' : ''}${session.pinned ? ' is-pinned' : ''}${indicator ? ` has-indicator${rowTint}` : ''}${confirmingArchive ? ' is-archive-confirming' : ''}${archived ? ' has-archive-selection' : ''}${archived && archiveSelection.has(session.path) ? ' is-selected-for-trash' : ''}`} key={session.path} data-session-path={session.path}
+		return <div className={`pd-session-item${active ? ' is-active' : ''}${isDragSource ? ' is-drag-source' : ''}${session.pinned ? ' is-pinned' : ''}${indicator ? ` has-indicator${rowTint}` : ''}${archived ? ' has-archive-selection' : ''}${archived && archiveSelection.has(session.path) ? ' is-selected-for-trash' : ''}`} key={session.path} data-session-path={session.path}
 			data-drag-path={container && dragMode ? session.path : undefined} onPointerDown={container && dragMode ? (event) => beginDrag({ kind: 'session', path: session.path, from: container }, event) : (event) => beginSessionDrop(session, event)}
 			onContextMenu={(event) => {
 				if (renaming === session.path) return;
 				event.preventDefault();
 				event.stopPropagation();
-				// zcode: opening the row menu cancels a pending inline archive confirm.
-				setArchiveConfirm(null);
 				const anchor = event.currentTarget.querySelector<HTMLButtonElement>('.pd-session-row');
 				if (anchor) setPopup({ kind: 'session', anchor, point: { x: event.clientX, y: event.clientY }, session });
 			}}>
@@ -1178,7 +1139,6 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 						if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
 							event.preventDefault();
 							event.stopPropagation();
-							setArchiveConfirm(null);
 							setPopup({ kind: 'session', anchor: event.currentTarget, session });
 						}
 					}}>
@@ -1195,7 +1155,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 				{!archived && pinButton('pd-session-pin')}
 				<div className="pd-session-actions">
 					{archived && pinButton('pd-session-action pd-icon-button')}
-					<HoverTooltip title={archiveLabel} side="right" interactive={false}><button type="button" className={`pd-session-action pd-icon-button${confirmingArchive ? ' is-confirming' : ''}`} data-session-action="archive" aria-label={`${archiveLabel}: ${title}`} onClick={toggleArchive}><Icon name={confirmingArchive ? 'check' : session.archived ? 'rotateCcw' : 'archive'} width="15" height="15" /></button></HoverTooltip>
+					<HoverTooltip title={archiveLabel} side="right" interactive={false}><button type="button" className="pd-session-action pd-icon-button" data-session-action="archive" aria-label={`${archiveLabel}: ${title}`} onClick={toggleArchive}><Icon name={session.archived ? 'rotateCcw' : 'archive'} width="15" height="15" /></button></HoverTooltip>
 				</div>
 			</>}
 		</div>;
@@ -1401,7 +1361,6 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		const isCollapsed = sectionLayout.collapsed.includes(id);
 		const height = sectionLayout.heights[id] ?? (id === 'unassigned-sessions' ? 170 : 240);
 		const openRegionMenu = (anchor: HTMLElement, point?: ContextMenuPoint) => {
-			setArchiveConfirm(null);
 			setPopup({ kind: 'region', regionId: id, title, anchor, trigger: anchor, point });
 		};
 		const heading = <button type="button" className="pd-sidebar-region-heading" aria-expanded={!isCollapsed} onClick={() => toggleRegion(id)} onKeyDown={(event) => {
@@ -1480,7 +1439,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 			})}
 			{!dates.length && <div className="pd-session-empty">{t(loadingSessions ? 'sidebar.loading' : 'sidebar.noArchived')}</div>}
 		</div> : focusedChats ? <SidebarPriorities items={priorities} currentPath={alternateViewOpen ? null : sessionPath} filter={priorityFilter} loading={loadingSessions} projectNameFor={loadedProjectName} onOpen={openSession} onBack={() => onFocusedChatsChange?.(false)} onOptions={anchor => setPopup({ kind: 'filter', anchor })} errors={workspacePaths.map(workspace => workspaceRequests[workspace]?.phase === 'error' ? <div key={workspace} className="pd-workspace-list-error" role="alert"><strong>{projectDisplayName(workspace)} · {copy.loadFailed}</strong><p>{workspaceRequests[workspace]?.error}</p><button type="button" onClick={() => void refreshWorkspaceSessions(workspace)}>{copy.retry}</button></div> : null)} /> : <div className="pd-sidebar-regions" ref={scrollRef}>
-			{bridge?.loadSession && regionVisible('loaded-sessions') && <LoadedSessionsRegion titleFor={loadedTitle} projectNameFor={loadedProjectName} indicatorFor={loadedIndicator} onNavigate={onNavigate} onMenu={(row, anchor, point) => setPopup({ kind: 'loaded-session', workspace: row.cwd, path: row.path, anchor, point })} onRegionMenu={(anchor, point) => { setArchiveConfirm(null); setPopup({ kind: 'region', regionId: 'loaded-sessions', title: t('loaded.title'), anchor, trigger: anchor, point }); }} />}
+			{bridge?.loadSession && regionVisible('loaded-sessions') && <LoadedSessionsRegion titleFor={loadedTitle} projectNameFor={loadedProjectName} indicatorFor={loadedIndicator} onNavigate={onNavigate} onMenu={(row, anchor, point) => setPopup({ kind: 'loaded-session', workspace: row.cwd, path: row.path, anchor, point })} onRegionMenu={(anchor, point) => { setPopup({ kind: 'region', regionId: 'loaded-sessions', title: t('loaded.title'), anchor, trigger: anchor, point }); }} />}
 			{(loadingSessions) && sessions.length > 0 && <div className="pd-session-loading-hint" role="status"><Icon name="loader" className="pd-session-spinner" width="14" height="14" />{t('sidebar.refreshing')}</div>}
 			{regionVisible('project-groups') && region('project-groups', t('sidebar.groups'), <>
 				{projectOrganization.groups.map(group => {
@@ -1701,7 +1660,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 				})()}
 				{menuItem({ icon: 'pencil', label: t('sidebar.rename'), shortcut: 'R', onSelect: () => { renameCancelled.current = false; setRenaming(popup.session.path); setRenameDraft(titleOf(popup.session)); setPopup(null); } })}
 				{menuItem({ icon: 'gitBranch', label: t('sidebar.fork'), shortcut: 'F', disabled: !bridge?.forkSession || navigating || sessionBusy(popup.session), onSelect: () => forkFromMenu(popup.session) })}
-				{menuItem({ icon: 'archive', label: t(popup.session.archived ? 'sidebar.unarchive' : 'sidebar.archive'), shortcut: 'A', onSelect: () => { const s = popup.session; sessionAction(s, popup.anchor, () => updateSessionMeta(s.path, { archived: !s.archived })); } })}
+				{menuItem({ icon: 'archive', label: t(popup.session.archived ? 'sidebar.unarchive' : 'sidebar.archive'), shortcut: 'A', onSelect: () => { const s = popup.session; sessionAction(s, popup.anchor, () => setSessionArchivedWithUndo(s.path, !s.archived, titleOf(s))); } })}
 				<hr />
 				{menuItem({ icon: 'trash', label: t('sidebar.deleteSession'), shortcut: 'Delete', danger: true, onSelect: () => {
 					const s = popup.session;

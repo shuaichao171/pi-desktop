@@ -3,6 +3,9 @@ import { createPortal } from 'react-dom';
 import type { DataFeaturesBridge, UiMachineSessionSummary } from '../../../shared/src/dataFeatures';
 import { useT, type Translate } from '../i18n';
 import { useChatStore } from '../store';
+import { setSessionArchivedWithUndo } from '../sessionArchive';
+import { createOptimisticArchive } from '../optimisticArchive';
+import { OperationFeedback } from './OperationFeedback';
 import { HoverTooltip } from './HoverTooltip';
 import { Icon, type IconName } from './Icons';
 import { SessionBulkDeleteDialog, type SessionDeleteTarget } from './SessionBulkDeleteDialog';
@@ -100,6 +103,12 @@ export function SessionManagementPanel() {
   const dataBridge = bridge as (typeof bridge & Partial<DataFeaturesBridge>);
   const alive = useRef(true);
   const [rows, setRows] = useState<UiMachineSessionSummary[] | null>(null);
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
+  const archiveWrites = useRef(new Map<string, ReturnType<typeof createOptimisticArchive>>());
+  const archiveBridge = useRef(bridge);
+  if (archiveBridge.current !== bridge) { archiveWrites.current.clear(); archiveBridge.current = bridge; }
+  const loadRequest = useRef(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
@@ -115,10 +124,25 @@ export function SessionManagementPanel() {
 
   const reload = useCallback(async () => {
     if (typeof dataBridge?.listMachineSessions !== 'function') { setError(t('sessions.unsupported')); return; }
+    const request = ++loadRequest.current;
+    const current = () => alive.current && request === loadRequest.current && useChatStore.getState().bridge === bridge;
     setLoading(true); setError(null);
-    try { const next = await dataBridge.listMachineSessions(); if (alive.current) setRows(next); }
-    catch (cause) { if (alive.current) setError(cause instanceof Error ? cause.message : String(cause)); }
-    finally { if (alive.current) setLoading(false); }
+    try {
+      const next = await dataBridge.listMachineSessions();
+      if (current()) {
+        const overlaid = next.map(row => {
+          const write = archiveWrites.current.get(row.path);
+          if (!write) return row;
+          if (write.isPending()) return { ...row, archived: write.getArchived() };
+          write.reset(Boolean(row.archived));
+          return row;
+        });
+        rowsRef.current = overlaid;
+        setRows(overlaid);
+      }
+    }
+    catch (cause) { if (current()) setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { if (current()) setLoading(false); }
   }, [dataBridge, locale]);
 
   useEffect(() => { alive.current = true; void reload(); return () => { alive.current = false; }; }, [reload]);
@@ -196,9 +220,33 @@ export function SessionManagementPanel() {
   }
 
   async function applyArchive(row: UiMachineSessionSummary) {
-    await run(() => useChatStore.getState().updateSessionMeta(row.path, { archived: !row.archived }),
-      row.archived ? (t('sessions.unarchived')) : (t('sessions.archived')));
-    await reload();
+    setNotice(null);
+    let write = archiveWrites.current.get(row.path);
+    if (!write) {
+      write = createOptimisticArchive(Boolean(row.archived), value => {
+        if (useChatStore.getState().bridge !== bridge) return Promise.reject(new Error(t('operation.connectionChanged')));
+        return useChatStore.getState().updateSessionMeta(row.path, { archived: value });
+      }, value => {
+        if (useChatStore.getState().bridge !== bridge) return;
+        const next = rowsRef.current?.map(item => item.path === row.path ? { ...item, archived: value } : item) ?? null;
+        rowsRef.current = next;
+        if (alive.current && useChatStore.getState().bridge === bridge) setRows(next);
+      });
+      archiveWrites.current.set(row.path, write);
+    }
+    const target = write;
+    await setSessionArchivedWithUndo(row.path, !row.archived, label(row), {
+      getArchived: () => {
+        const current = rowsRef.current?.find(item => item.path === row.path);
+        return current ? target.getArchived() : undefined;
+      },
+      setArchived: async archived => {
+        try { await target.setArchived(archived); }
+        finally {
+          if (!target.isPending() && alive.current && useChatStore.getState().bridge === bridge) await reload();
+        }
+      },
+    });
   }
 
   async function applyDelete(paths: string[]) {
@@ -221,6 +269,7 @@ export function SessionManagementPanel() {
   const narrowed = searching || filter !== 'all';
 
   return <section className="pd-session-management" data-setting="sessions">
+    <OperationFeedback scopePrefix="session-archive:" />
     <header className="pd-session-management-head">
       <div>
         <h2>{t('sessions.title')}</h2>

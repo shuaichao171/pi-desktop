@@ -9,6 +9,7 @@ import { firstSummaryLine, loadSessionPreview, sessionPreviewCache, sessionPrevi
 import { HoverTooltip } from './HoverTooltip';
 import { Icon } from './Icons';
 import { SessionTime } from './SessionTime';
+import { revealActiveSession } from '../sidebarSessionReveal';
 import './sidebarPriorities.css';
 
 export const priorityFilterLabels = {
@@ -70,7 +71,11 @@ export function SidebarPriorities({ items, currentPath, filter, loading, project
 	onOptions(anchor: HTMLElement): void; onBack(): void; errors?: ReactNode;
 }) {
 	const { t } = useT();
-	return <section className="pd-sidebar-priorities" id="pd-sidebar-priorities" aria-label={t('sidebar.priorities')}>
+	const container = useRef<HTMLElement>(null);
+	useEffect(() => {
+		if (container.current && currentPath) return revealActiveSession(container.current, currentPath);
+	}, [currentPath]);
+	return <section ref={container} className="pd-sidebar-priorities" id="pd-sidebar-priorities" aria-label={t('sidebar.priorities')}>
 		<div className="pd-priorities-heading"><h2>{t('sidebar.priorities')}</h2><span className="pd-priorities-count">{items.length}</span>
 			<HoverTooltip title={t('sidebar.priorityOptions')}><button type="button" className="pd-icon-button" aria-label={t('sidebar.priorityOptions')} aria-haspopup="menu" onClick={event => onOptions(event.currentTarget)}><Icon name="settings" width="15" height="15" /></button></HoverTooltip>
 		</div>

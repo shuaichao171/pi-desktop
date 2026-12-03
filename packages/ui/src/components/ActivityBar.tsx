@@ -23,7 +23,7 @@ interface ActivityBarProps {
 	/** Currently hovered/peeking sidebar view, kept highlighted while the cursor moves into the floating pane. */
 	peekView?: SidebarPeekView | null;
 	onHoverViewStart?(view: SidebarPeekView, pointerType: string): void;
-	onHoverViewEnd?(view: SidebarPeekView): void;
+	onHoverViewEnd?(view: SidebarPeekView, event: PointerEvent<HTMLButtonElement>): void;
 	onPressView?(view: SidebarPeekView): void;
 }
 
@@ -40,7 +40,7 @@ export function ActivityBar({ mainView, onOpenView, onOpenSettings, showRemote =
 				onHoverViewStart?.(view, event.pointerType);
 			},
 			onFocus: preload,
-			onPointerLeave: () => onHoverViewEnd?.(view),
+			onPointerLeave: (event: PointerEvent<HTMLButtonElement>) => onHoverViewEnd?.(view, event),
 			onPointerDown: () => onPressView?.(view),
 		};
 	};

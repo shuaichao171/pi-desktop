@@ -23,6 +23,7 @@ import { WindowControls } from './WindowControls';
 import { ExtensionDialogHost, useExtensionRequestPending, useAnyExtensionRequestPending } from './ExtensionDialogHost';
 import { UpdateNotice } from './UpdateNotice';
 import { OperationFeedback } from './OperationFeedback';
+import { PageLoading } from './PageLoading';
 import { FolderProjectDropZone } from './FolderProjectDropZone';
 import { ResultFilePreviewDialogRoot } from './ResultFilePreviewDialog';
 import { WindowCloseDialog } from './WindowCloseDialog';
@@ -674,9 +675,9 @@ export function AppShell() {
 					<div key={paneId} data-pane-id={paneId} className="pd-split-pane-region" />,
 				])}
 			</div>}
-			{automationsMounted && <div className="pd-page-host" hidden={mainView !== 'automations'} inert={mainView !== 'automations'}><ScopedErrorBoundary scope="automation"><Suspense fallback={null}><AutomationPage active={mainView === 'automations'} navigationOpen={mainView === 'automations' && sidebarOpen} peek={sidebarPeek.surfaceFor('automations', peekHost)} narrow={narrow} onNavigate={() => openActivityView('automations')} onOpenSession={async (cwd, path) => { const selected = await useChatStore.getState().selectSession(cwd, path); if (selected) { setSearchMessageTarget(null); openActivityView('chat'); } return selected; }} /></Suspense></ScopedErrorBoundary></div>}
-			{pluginsMounted && <div className="pd-page-host" hidden={mainView !== 'plugins'} inert={mainView !== 'plugins'}><ScopedErrorBoundary scope="plugins"><Suspense fallback={null}><PluginsPage active={mainView === 'plugins'} navigationOpen={mainView === 'plugins' && sidebarOpen} peek={sidebarPeek.surfaceFor('plugins', peekHost)} narrow={narrow} onNavigate={() => openActivityView('plugins')} /></Suspense></ScopedErrorBoundary></div>}
-			{remoteMounted && <div className="pd-page-host" hidden={mainView !== 'remote'} inert={mainView !== 'remote'}><ScopedErrorBoundary scope="settings"><Suspense fallback={null}><RemoteControlPage navigationOpen={mainView === 'remote' && sidebarOpen} peek={sidebarPeek.surfaceFor('remote', peekHost)} narrow={narrow} /></Suspense></ScopedErrorBoundary></div>}
+			{automationsMounted && <div className="pd-page-host" hidden={mainView !== 'automations'} inert={mainView !== 'automations'}><ScopedErrorBoundary scope="automation"><Suspense fallback={<PageLoading title={t('automation.title')} navigationOpen={sidebarOpen && !narrow} />}><AutomationPage active={mainView === 'automations'} navigationOpen={mainView === 'automations' && sidebarOpen} peek={sidebarPeek.surfaceFor('automations', peekHost)} narrow={narrow} onNavigate={() => openActivityView('automations')} onOpenSession={async (cwd, path) => { const selected = await useChatStore.getState().selectSession(cwd, path); if (selected) { setSearchMessageTarget(null); openActivityView('chat'); } return selected; }} /></Suspense></ScopedErrorBoundary></div>}
+			{pluginsMounted && <div className="pd-page-host" hidden={mainView !== 'plugins'} inert={mainView !== 'plugins'}><ScopedErrorBoundary scope="plugins"><Suspense fallback={<PageLoading title={t('plugins.title')} navigationOpen={sidebarOpen && !narrow} />}><PluginsPage active={mainView === 'plugins'} navigationOpen={mainView === 'plugins' && sidebarOpen} peek={sidebarPeek.surfaceFor('plugins', peekHost)} narrow={narrow} onNavigate={() => openActivityView('plugins')} /></Suspense></ScopedErrorBoundary></div>}
+			{remoteMounted && <div className="pd-page-host" hidden={mainView !== 'remote'} inert={mainView !== 'remote'}><ScopedErrorBoundary scope="settings"><Suspense fallback={<PageLoading title={t('remote.page.title')} navigationOpen={sidebarOpen && !narrow} />}><RemoteControlPage navigationOpen={mainView === 'remote' && sidebarOpen} peek={sidebarPeek.surfaceFor('remote', peekHost)} narrow={narrow} /></Suspense></ScopedErrorBoundary></div>}
 			{/* Pages without a composer keep notices at the top of the view. */}
 			<div className="pd-notification-center">{mainView !== 'chat' && <><OperationFeedback /><UpdateNotice /></>}<div ref={setNotificationTarget} className="pd-extension-notification-slot" /></div>
 			</div>

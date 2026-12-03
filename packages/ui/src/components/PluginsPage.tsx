@@ -1,5 +1,5 @@
 import { PluginUpdateControls } from './PluginUpdateControls';
-import { useEffect, useId, useRef, useState, type ComponentProps, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { UiPluginCatalog, UiPluginDiscovery, UiPluginMutation, UiPluginPackage, UiPluginResource, UiPluginResourceKind, UiPluginResourcePreview, UiPluginScope } from '@pidesktop/shared';
 import { useChatStore } from '../store';
@@ -9,6 +9,7 @@ import { pluginResourceGroups } from '../managementState';
 import { createPluginCatalogCache } from '../pluginCatalogCache';
 import { PLUGIN_RECOMMENDATIONS, installedNpmPackage, installedRecommendation, npmPackageName, pluginSourceUrl } from '../pluginRecommendations';
 import { technicalInputAttributes } from '../technicalInputAttributes';
+import { restoreScrollWhenReady } from '../restoreScrollWhenReady';
 import { ConversationMarkdown } from './ConversationMarkdown';
 import { HoverTooltip } from './HoverTooltip';
 import { Icon } from './Icons';
@@ -180,6 +181,7 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 	const previewCopyTimer = useRef<number | null>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const listScroll = useRef(0);
+	const pendingListScroll = useRef<number | null>(null);
 	const busy = pendingKey !== null;
 	const ready = Boolean(bridge && cwd && status !== 'starting' && status !== 'uninitialized');
 	const canChange = Boolean(bridge && cwd && status === 'idle' && !settingsLoading && !navigationPending && !loading);
@@ -187,6 +189,12 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 	// with the reload deferred until every session is idle (agent runPluginMutation).
 	const canInstall = Boolean(bridge && cwd && (status === 'idle' || status === 'busy') && !settingsLoading && !navigationPending && !loading);
 	const contextCurrent = (token: number) => mounted.current && generation.current === token && useChatStore.getState().bridge === bridge && useChatStore.getState().cwd === cwd && useChatStore.getState().sessionId === sessionId;
+	useLayoutEffect(() => { pendingListScroll.current = null; listScroll.current = 0; }, [bridge, cwd, sessionId]);
+	useLayoutEffect(() => { pendingListScroll.current = null; }, [tab, query, scope, kind, enabledFilter]);
+	useLayoutEffect(() => {
+		if (!active || detailKey !== null || pendingListScroll.current === null || !scrollRef.current) return;
+		return restoreScrollWhenReady(scrollRef.current, pendingListScroll.current, () => { pendingListScroll.current = null; });
+	}, [active, detailKey, bridge, cwd, sessionId, tab, query, scope, kind, enabledFilter]);
 
 	useEffect(() => {
 		mounted.current = true;
@@ -318,15 +326,16 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 		catch (cause) { setError(errorMessage(cause)); }
 	}
 	function switchTab(next: PluginTab) {
+		pendingListScroll.current = null;
 		// Preserve search terms when moving between Recommended and Discover so users can widen a search seamlessly.
 		const keepQuery = (tab === 'recommended' && next === 'discover') || (tab === 'discover' && next === 'recommended');
 		setTab(next);
 		setDetailKey(null);
 		if (!keepQuery) setQuery('');
 	}
-	function showDetail(item: UiPluginPackage) { if (!detailKey) listScroll.current = scrollRef.current?.scrollTop ?? 0; setDetailQuery(''); setDetailPathCopied(false); setDetailKey(packageKey(item)); scrollRef.current?.scrollTo({ top: 0 }); onNavigate?.(); }
+	function showDetail(item: UiPluginPackage) { if (!detailKey) listScroll.current = scrollRef.current?.scrollTop ?? 0; pendingListScroll.current = null; setDetailQuery(''); setDetailPathCopied(false); setDetailKey(packageKey(item)); scrollRef.current?.scrollTo({ top: 0 }); onNavigate?.(); }
 	function navigateLibrary(skills = false) { switchTab('installed'); clearFilters(); setKind(skills ? 'skills' : 'all'); setFiltersOpen(skills); onNavigate?.(); scrollRef.current?.scrollTo({ top: 0 }); }
-	function backToList() { setDetailKey(null); requestAnimationFrame(() => { if (scrollRef.current) scrollRef.current.scrollTop = listScroll.current; }); }
+	function backToList() { pendingListScroll.current = listScroll.current; setDetailKey(null); }
 	function toggleResource(resource: UiPluginResource) { void mutate({ cwd, action: 'set-enabled', path: resource.path, kind: resource.kind, scope: resource.scope, enabled: !resource.enabled }, `toggle:${resourceKey(resource)}`); }
 
 	const canReveal = Boolean(bridge?.revealPluginPath && cwd);

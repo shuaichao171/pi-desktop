@@ -1081,14 +1081,15 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 		// Boolean flips stay protected until their IPC settles: a listing landing in
 		// between re-plays the pending flip instead of wiping it with stale rows.
 		const hasFlags = (['pinned', 'archived', 'unread'] as const).some((key) => typeof patch[key] === 'boolean');
-		const forget = hasFlags ? registerSessionMetaOverlay(path, patch) : null;
+		const forget = hasFlags ? registerSessionMetaOverlay(bridge, path, patch, overlay) : null;
 		try {
 			// Editors own mutation errors and retain their drafts. Do not turn a
 			// failed title/metadata edit into a chat failure, especially after switching.
-			await bridge.updateSessionMeta(path, patch);
+			await queueSessionMetaWrite(bridge, path, patch);
 		} catch (error) {
-			forget?.();
-			restoreSessionMetaOverlay(overlay);
+			forget?.(true);
+			if (get().bridge !== bridge) throw error;
+			restoreSessionMetaOverlay(overlay, patch);
 			// The restore above may have clobbered a newer in-flight flip of the same row.
 			if (pendingSessionMetaOverlays.has(path)) applySessionMetaOverlay(path, composePendingSessionPatch(path));
 			throw error;
@@ -2464,15 +2465,21 @@ function applySessionMetaOverlay(path: string, patch: UiSessionMetaPatch): Sessi
  * rows verbatim (the write never reached the main process). Lists that no
  * longer hold the session — deleted or refreshed meanwhile — are left alone.
  */
-function restoreSessionMetaOverlay(overlay: SessionMetaOverlay): void {
+function restoreSessionMetaOverlay(overlay: SessionMetaOverlay, patch: UiSessionMetaPatch): void {
 	if (!overlay.length) return;
+	const flags = (['pinned', 'archived', 'unread'] as const).filter(key => typeof patch[key] === 'boolean');
 	store.setState((state) => {
 		let changed = false;
 		const sessionsByWorkspace = { ...state.sessionsByWorkspace };
 		for (const { workspace, entry } of overlay) {
 			const sessions = sessionsByWorkspace[workspace];
 			if (!sessions?.some((session) => session.path === entry.path)) continue;
-			sessionsByWorkspace[workspace] = sessions.map((session) => session.path === entry.path ? entry : session);
+			sessionsByWorkspace[workspace] = sessions.map((session) => {
+				if (session.path !== entry.path) return session;
+				const restored = { ...session };
+				for (const key of flags) restored[key] = entry[key];
+				return restored;
+			});
 			changed = true;
 		}
 		if (!changed) return state;
@@ -2484,17 +2491,43 @@ function restoreSessionMetaOverlay(overlay: SessionMetaOverlay): void {
  * between the overlay and the IPC completion serves a snapshot read before the
  * commit and would wipe the flip (rows bounce back into the unarchived list);
  * every applied listing re-plays the still-pending patches on top. */
-const pendingSessionMetaOverlays = new Map<string, { patch: UiSessionMetaPatch }[]>();
+const pendingSessionMetaOverlays = new Map<string, { bridge: AgentBridge; patch: UiSessionMetaPatch; overlay: SessionMetaOverlay }[]>();
 
-function registerSessionMetaOverlay(path: string, patch: UiSessionMetaPatch): () => void {
-	const entry = { patch };
+// Apply optimistic flips immediately, but persist them in intent order. Undo
+// can arrive while the archive IPC is pending and must be written after it.
+const sessionMetaWrites = new WeakMap<AgentBridge, Map<string, Promise<void>>>();
+function queueSessionMetaWrite(bridge: AgentBridge, path: string, patch: UiSessionMetaPatch): Promise<void> {
+	let writes = sessionMetaWrites.get(bridge);
+	if (!writes) { writes = new Map(); sessionMetaWrites.set(bridge, writes); }
+	const previous = writes.get(path);
+	const write = (previous ?? Promise.resolve()).catch(() => {}).then(() => bridge.updateSessionMeta(path, patch));
+	writes.set(path, write);
+	void write.finally(() => { if (writes.get(path) === write) writes.delete(path); }).catch(() => {});
+	return write;
+}
+
+function registerSessionMetaOverlay(bridge: AgentBridge, path: string, patch: UiSessionMetaPatch, overlay: SessionMetaOverlay): (failed?: boolean) => void {
+	const entry = { bridge, patch, overlay };
 	const list = pendingSessionMetaOverlays.get(path) ?? [];
 	list.push(entry);
 	pendingSessionMetaOverlays.set(path, list);
-	return () => {
+	return (failed = false) => {
 		const current = pendingSessionMetaOverlays.get(path);
 		if (!current) return;
 		const index = current.indexOf(entry);
+		if (failed && index >= 0) {
+			// A queued undo captured the optimistic value, not a successful write.
+			// If this write failed, rebase the next writer's rollback for each flag
+			// so two failures cannot resurrect an archive that never happened.
+			for (const key of ['pinned', 'archived', 'unread'] as const) {
+				if (typeof patch[key] !== 'boolean') continue;
+				const next = current.slice(index + 1).find(item => item.bridge === bridge && typeof item.patch[key] === 'boolean');
+				for (const row of next?.overlay ?? []) {
+					const original = overlay.find(item => item.workspace === row.workspace);
+					if (original) row.entry = { ...row.entry, [key]: original.entry[key] };
+				}
+			}
+		}
 		if (index >= 0) current.splice(index, 1);
 		if (!current.length) pendingSessionMetaOverlays.delete(path);
 	};
@@ -2503,7 +2536,8 @@ function registerSessionMetaOverlay(path: string, patch: UiSessionMetaPatch): ()
 /** Compose the boolean flags of every still-pending flip for one path (later wins). */
 function composePendingSessionPatch(path: string): UiSessionMetaPatch {
 	const composed: UiSessionMetaPatch = {};
-	for (const { patch } of pendingSessionMetaOverlays.get(path) ?? []) {
+	for (const { bridge, patch } of pendingSessionMetaOverlays.get(path) ?? []) {
+		if (bridge !== store.getState().bridge) continue;
 		for (const key of ['pinned', 'archived', 'unread'] as const) {
 			if (typeof patch[key] === 'boolean') composed[key] = patch[key];
 		}

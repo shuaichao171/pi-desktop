@@ -1,5 +1,6 @@
 import { lazy } from 'react';
 import { loadHighlighter } from '../codeHighlighter';
+import { createIdlePreloadQueue } from '../idlePreloadQueue';
 
 /**
  * On-demand surfaces: they mount only when opened, so they ship as separate
@@ -29,19 +30,14 @@ export function preloadActivityView(view: 'automations' | 'plugins'): void {
 	void load().catch(() => {});
 }
 
-let preloaded = false;
-/** Fetches every lazy surface once the window is idle; failures retry on first open. */
-export function preloadLazySurfaces(): () => void {
-	if (preloaded) return () => {};
-	const run = () => {
-		preloaded = true;
-		void loadHighlighter();
-		for (const load of [loadSettings, loadSearch, loadPlugins, loadAutomations, loadRemoteControl, loadCommit, loadWorkbench]) void load().catch(() => {});
-	};
+/** Spread background work over idle turns; explicit hover/focus loads stay immediate. */
+export const preloadLazySurfaces = createIdlePreloadQueue([
+	loadHighlighter, loadSearch, loadPlugins, loadAutomations, loadSettings, loadRemoteControl, loadCommit, loadWorkbench,
+], (run) => {
 	if (typeof window.requestIdleCallback === 'function') {
-		const handle = window.requestIdleCallback(run, { timeout: 4_000 });
+		const handle = window.requestIdleCallback(run, { timeout: 2_000 });
 		return () => window.cancelIdleCallback(handle);
 	}
-	const timer = window.setTimeout(run, 1_500);
+	const timer = window.setTimeout(run, 250);
 	return () => window.clearTimeout(timer);
-}
+});

@@ -4,19 +4,41 @@ export interface OperationNotice {
 	title: string;
 	detail?: string;
 	retry?: () => Promise<unknown>;
+	action?: { label: string; run(): Promise<unknown> };
 }
 
 let notices: OperationNotice[] = [];
 const listeners = new Set<() => void>();
 const running = new Set<string>();
+const presentations = new Map<object, string>();
+const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+function clearPending(id: string) {
+	const timer = pendingTimers.get(id);
+	if (timer !== undefined) clearTimeout(timer);
+	pendingTimers.delete(id);
+}
 function emit() { for (const listener of listeners) listener(); }
 export const operationFeedback = {
 	getSnapshot: () => notices,
 	subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-	dismiss(id: string) { notices = notices.filter(item => item.id !== id); emit(); },
+	/** A modal can own its recovery actions so the background never times them out. */
+	presentLocally(prefix: string) {
+		const owner = {};
+		const changed = () => { notices = [...notices]; emit(); };
+		presentations.set(owner, prefix); changed();
+		return () => { presentations.delete(owner); changed(); };
+	},
+	isPresentedLocally(id: string) { return [...presentations.values()].some(prefix => id.startsWith(prefix)); },
+	dismiss(id: string) { clearPending(id); notices = notices.filter(item => item.id !== id); emit(); },
 	show(notice: OperationNotice) {
+		clearPending(notice.id);
 		notices = [...notices.filter(item => item.id !== notice.id), notice].slice(-12);
 		emit();
+	},
+	/** Keep quick operations quiet; dismissing/replacing a notice cancels its timer. */
+	pending(notice: OperationNotice, delay = 400) {
+		operationFeedback.dismiss(notice.id);
+		pendingTimers.set(notice.id, setTimeout(() => operationFeedback.show(notice), delay));
 	},
 };
 
@@ -24,7 +46,7 @@ export const operationFeedback = {
 export async function runWithFeedback(options: { id: string; title: string; run(): Promise<unknown>; showPending?: boolean; success?: string | ((result: unknown) => string | null); canRetry?(): boolean }): Promise<boolean> {
 	if (running.has(options.id)) return false;
 	running.add(options.id);
-	if (options.showPending !== false) operationFeedback.show({ id: options.id, title: options.title, kind: 'pending' });
+	if (options.showPending !== false) operationFeedback.pending({ id: options.id, title: options.title, kind: 'pending' });
 	else operationFeedback.dismiss(options.id);
 	try {
 		const result = await options.run();
