@@ -4,6 +4,13 @@ import { runUndoableOperation } from './undoableOperation.ts';
 import { operationFeedback } from './operationFeedback.ts';
 import { createOptimisticArchive } from './optimisticArchive.ts';
 
+const settledListeners = new Set<() => void>();
+/** Recovery notices can outlive the list that created them. Refresh its current owner. */
+export function subscribeSessionArchiveSettled(listener: () => void): () => void {
+	settledListeners.add(listener);
+	return () => { settledListeners.delete(listener); };
+}
+
 /** Shared by row actions, context menus and the conversation header. */
 export async function setSessionArchivedWithUndo(path: string, archived: boolean, title: string, adapter?: {
 	getArchived(): boolean | undefined;
@@ -36,6 +43,14 @@ export async function setSessionArchivedWithUndo(path: string, archived: boolean
 	// Keep its recovery action usable; persistence still validates the real path.
 	const available = () => useChatStore.getState().bridge === bridge && (!adapter || getArchived() !== undefined);
 	if (!bridge || before === undefined || !available() || before === archived) return Promise.resolve();
+	const writeArchived = async (value: boolean) => {
+		if (useChatStore.getState().bridge !== bridge) throw new Error(translate('operation.connectionChanged'));
+		if (!available()) throw new Error(translate('sessions.notFound'));
+		try { await setArchived(value); }
+		finally {
+			if (useChatStore.getState().bridge === bridge) for (const listener of settledListeners) listener();
+		}
+	};
 	return runUndoableOperation({
 		id: `session-archive:${path}`,
 		title: translate(archived ? 'sidebar.archiveSession' : 'sidebar.unarchiveSession'),
@@ -43,8 +58,8 @@ export async function setSessionArchivedWithUndo(path: string, archived: boolean
 		detail: title,
 		undoLabel: translate('operation.undo'),
 		undone: translate('operation.undone'),
-		run: async () => { if (available()) await setArchived(archived); },
-		undo: () => setArchived(before),
+		run: () => writeArchived(archived),
+		undo: () => writeArchived(before),
 		canUndo: () => available() && (getArchived() ?? (!adapter ? archived : undefined)) === archived,
 	});
 }

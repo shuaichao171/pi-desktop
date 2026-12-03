@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { useChatStore } from '../packages/ui/src/store.ts';
 import { operationFeedback } from '../packages/ui/src/operationFeedback.ts';
-import { setSessionArchivedWithUndo } from '../packages/ui/src/sessionArchive.ts';
+import { setSessionArchivedWithUndo, subscribeSessionArchiveSettled } from '../packages/ui/src/sessionArchive.ts';
 import { createOptimisticArchive } from '../packages/ui/src/optimisticArchive.ts';
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -136,4 +136,36 @@ test('independent machine-list archive and undo failures restore the confirmed b
   assert.equal(adapter.getArchived(), false);
   assert.equal(painted.at(-1), false);
   assert.equal(h.calls.length, 0, 'the standalone list uses its own persistence adapter');
+});
+
+test('an old archive notice refreshes the current list owner when undone after remount', async () => {
+  const h = host();
+  let originalRefreshes = 0, currentRefreshes = 0;
+  const original = subscribeSessionArchiveSettled(() => { originalRefreshes++; });
+  let current;
+  try {
+    const archive = setSessionArchivedWithUndo('session', true, 'Hello');
+    await settle(); h.calls[0].resolve(); await archive;
+    assert.equal(originalRefreshes, 1);
+    const action = operationFeedback.getSnapshot()[0].action;
+    original();
+    current = subscribeSessionArchiveSettled(() => { currentRefreshes++; });
+    const undo = action.run();
+    await settle(); h.calls[1].resolve(); await undo;
+    assert.equal(h.saved().archived, false);
+    assert.equal(originalRefreshes, 1, 'the unmounted list must not receive updates');
+    assert.equal(currentRefreshes, 1, 'the remounted list refreshes after the old recovery action');
+  } finally { original(); current?.(); }
+});
+
+test('retrying a failed archive after changing hosts cannot report a false success', async () => {
+  const previous = host();
+  const archive = setSessionArchivedWithUndo('session', true, 'Hello');
+  await settle(); previous.calls[0].reject(new Error('offline')); await archive;
+  const retry = operationFeedback.getSnapshot()[0].retry;
+  const current = host();
+  await retry();
+  assert.equal(current.calls.length, 0, 'the old action must not write to the new host');
+  assert.equal(operationFeedback.getSnapshot()[0].kind, 'error');
+  assert.equal(operationFeedback.getSnapshot()[0].action, undefined, 'no Undo for a write that never happened');
 });

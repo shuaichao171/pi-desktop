@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import type { DataFeaturesBridge, UiMachineSessionSummary } from '../../../shared/src/dataFeatures';
 import { useT, type Translate } from '../i18n';
 import { useChatStore } from '../store';
-import { setSessionArchivedWithUndo } from '../sessionArchive';
+import { setSessionArchivedWithUndo, subscribeSessionArchiveSettled } from '../sessionArchive';
 import { createOptimisticArchive } from '../optimisticArchive';
 import { OperationFeedback } from './OperationFeedback';
 import { HoverTooltip } from './HoverTooltip';
@@ -145,7 +145,12 @@ export function SessionManagementPanel() {
     finally { if (current()) setLoading(false); }
   }, [dataBridge, locale]);
 
-  useEffect(() => { alive.current = true; void reload(); return () => { alive.current = false; }; }, [reload]);
+  useEffect(() => {
+    alive.current = true;
+    const unsubscribe = subscribeSessionArchiveSettled(() => { void reload(); });
+    void reload();
+    return () => { alive.current = false; unsubscribe(); };
+  }, [reload]);
 
   const visible = useMemo(() => {
     const list = rows ?? [];
@@ -240,12 +245,7 @@ export function SessionManagementPanel() {
         const current = rowsRef.current?.find(item => item.path === row.path);
         return current ? target.getArchived() : undefined;
       },
-      setArchived: async archived => {
-        try { await target.setArchived(archived); }
-        finally {
-          if (!target.isPending() && alive.current && useChatStore.getState().bridge === bridge) await reload();
-        }
-      },
+      setArchived: archived => target.setArchived(archived),
     });
   }
 

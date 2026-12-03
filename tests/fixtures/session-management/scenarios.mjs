@@ -45,8 +45,12 @@ export default async function sessionManagementScenarios(review) {
 
   await review.waitFor("Boolean(document.querySelector('.pd-session-management .pd-operation-notice .pd-operation-notice-retry'))");
   await review.assert("document.querySelectorAll('.pd-operation-notice').length === 1 && document.querySelector('.pd-operation-notice').closest('.pd-session-management') !== null", 'The settings page owns its Undo notice; the covered background does not render a second countdown');
+  await review.clickText('.pd-settings-nav button', '外观');
+  await review.clickText('.pd-settings-nav button', '会话管理');
+  await review.waitFor("Boolean(document.querySelector('.pd-session-management-row[data-session-path$=\"manage-alpha.jsonl\"]'))");
   await review.click('.pd-session-management .pd-operation-notice-retry');
   await review.waitFor('window.__sessionManagementReview.meta.length === 2 && window.__sessionManagementReview.rows.find(row => row.id === "manage-alpha").archived === true');
+  await review.waitFor("[...document.querySelectorAll('.pd-session-management-row[data-session-path$=\"manage-alpha.jsonl\"] button')].some(button => button.textContent === '取消归档')");
   await review.screenshot('session-management-local-undo');
   await review.clickText('.pd-session-management-row[data-session-path$="manage-alpha.jsonl"] button', '取消归档');
   await review.waitFor('window.__sessionManagementReview.rows.find(row => row.id === "manage-alpha").archived === false');
