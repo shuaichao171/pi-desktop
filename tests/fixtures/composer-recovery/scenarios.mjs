@@ -56,7 +56,7 @@ export default async function composerRecoveryScenarios(review) {
   await review.fill(editor, 'Before selected after');
   await review.evaluate(`(() => {
     const editor = document.querySelector('${editor}');
-    editor.setSelectionRange(7, 15);
+    editor.setSelectionRange(7, 15, 'forward');
     const data = new DataTransfer();
     data.setData('text/plain', window.__composerRecovery.pasted);
     editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
@@ -64,9 +64,36 @@ export default async function composerRecoveryScenarios(review) {
   await review.waitFor('document.querySelectorAll(".pd-composer-attachment").length === 1');
   await review.assert(`document.querySelector('${editor}').value === 'Before selected after'`, 'Long paste becomes an attachment without replacing the selected draft text');
   await review.click('.pd-composer-attachment button[aria-label^="插回输入框"]');
-  await review.waitFor(`document.querySelector('${editor}').value === 'Before ' + window.__composerRecovery.pasted + ' after'`);
-  await review.assert(`!document.querySelector('.pd-composer-attachment') && document.activeElement === document.querySelector('${editor}') && document.activeElement.selectionStart === 7 + window.__composerRecovery.pasted.length && document.activeElement.selectionStart === document.activeElement.selectionEnd`, 'Restore inserts exact text at the saved selection, removes the attachment, and restores the caret');
+  await review.waitFor(`document.querySelector('${editor}').value === 'Before selected' + window.__composerRecovery.pasted + ' after'`);
+  await review.assert(`!document.querySelector('.pd-composer-attachment') && document.activeElement === document.querySelector('${editor}') && document.activeElement.selectionStart === 15 + window.__composerRecovery.pasted.length && document.activeElement.selectionStart === document.activeElement.selectionEnd`, 'Restore preserves the selected draft, inserts at its active end, removes the attachment, and restores the caret');
+  await review.waitFor(`window.__composerRecovery.saves.at(-1)?.text === 'Before selected' + window.__composerRecovery.pasted + ' after' && window.__composerRecovery.saves.at(-1)?.attachmentIds.length === 0`);
   await review.screenshot('composer-long-paste-restored');
+  for (const selection of [
+    { start: 7, end: 15, direction: 'backward', caret: 7 },
+    { start: 0, end: 21, direction: 'forward', caret: 21 },
+    { start: 0, end: 21, direction: 'backward', caret: 0 },
+    { start: 7, end: 7, direction: 'none', caret: 7 },
+    { start: 7, end: 15, direction: 'forward', caret: 15, keyboard: true },
+  ]) {
+    const draft = 'Before selected after';
+    const attachment = 'insert.txt';
+    const expected = draft.slice(0, selection.caret) + attachment + draft.slice(selection.caret);
+    await review.fill(editor, draft);
+    await review.evaluate(`window.__composerRecovery.upload([${JSON.stringify(attachment)}])`);
+    await review.waitFor('document.querySelectorAll(".pd-composer-attachment").length === 1');
+    await review.evaluate(`document.querySelector('${editor}').setSelectionRange(${selection.start}, ${selection.end}, ${JSON.stringify(selection.direction)})`);
+    if (selection.keyboard) {
+      await review.key('Tab', { shift: true });
+      await review.key('Tab', { shift: true });
+      await review.assert('document.activeElement.matches(\'.pd-composer-attachment button[aria-label^="插回输入框"]\')', 'Keyboard navigation reaches the restore button');
+      await review.key('Enter');
+    } else {
+      await review.click('.pd-composer-attachment button[aria-label^="插回输入框"]');
+    }
+    await review.waitFor(`document.querySelector('${editor}').value === ${JSON.stringify(expected)}`);
+    await review.assert(`!document.querySelector('.pd-composer-attachment') && document.activeElement === document.querySelector('${editor}') && document.activeElement.selectionStart === ${selection.caret + attachment.length} && document.activeElement.selectionStart === document.activeElement.selectionEnd`, `Restore preserves the draft for ${selection.direction} selection ${selection.start}:${selection.end}`);
+  }
+  await review.screenshot('composer-selection-preserved');
   await review.fill(editor, 'Editable draft');
   await review.evaluate('window.__composerRecovery.upload(["first.txt", "second.txt", "third.txt"])');
   await review.waitFor('document.querySelectorAll(".pd-composer-attachment").length === 3');

@@ -4,19 +4,29 @@ import { AttachmentRemovalHistory, canRestoreAttachmentText, insertAttachmentTex
 
 const text = (name, value = name) => ({ kind: 'text', name, mimeType: 'text/plain', text: value });
 
-test('attachment text replaces the selection and places the caret after the inserted text', () => {
-  assert.deepEqual(insertAttachmentText('Before selected after', text('paste.txt', '替换\n正文'), 7, 15), {
-    text: 'Before 替换\n正文 after', caret: 12,
+test('attachment text inserts at the caret without discarding surrounding draft text', () => {
+  assert.deepEqual(insertAttachmentText('Before selected after', text('paste.txt', '附件\n正文'), 15), {
+    text: 'Before selected附件\n正文 after', caret: 20,
   });
-  assert.deepEqual(insertAttachmentText('message', text('paste.txt', '!'), 7, 7), { text: 'message!', caret: 8 });
+  assert.deepEqual(insertAttachmentText('Before selected after', text('paste.txt', '附件\n正文'), 7), {
+    text: 'Before 附件\n正文selected after', caret: 12,
+  });
+});
+
+test('attachment text inserts at draft boundaries and clamps stale caret offsets', () => {
+  const attachment = text('paste.txt', '!');
+  assert.deepEqual(insertAttachmentText('message', attachment, 0), { text: '!message', caret: 1 });
+  assert.deepEqual(insertAttachmentText('message', attachment, 7), { text: 'message!', caret: 8 });
+  assert.deepEqual(insertAttachmentText('message', attachment, -1), { text: '!message', caret: 1 });
+  assert.deepEqual(insertAttachmentText('message', attachment, 99), { text: 'message!', caret: 8 });
 });
 
 test('text restoration preserves literal code and guards source-backed, PDF and oversized attachments', () => {
   const code = text('example.ts', 'const value = `literal`;\n');
-  assert.equal(insertAttachmentText('', code, 0, 0).text, code.text);
+  assert.equal(insertAttachmentText('', code, 0).text, code.text);
   assert.equal(canRestoreAttachmentText({ ...code, source: { kind: 'file' } }), false);
   assert.equal(canRestoreAttachmentText({ ...code, mimeType: 'text/x-pi-pdf-extract' }), false);
-  assert.equal(insertAttachmentText('', text('large', 'x'.repeat(MAX_RESTORED_TEXT_LENGTH + 1)), 0, 0), null);
+  assert.equal(insertAttachmentText('', text('large', 'x'.repeat(MAX_RESTORED_TEXT_LENGTH + 1)), 0), null);
   assert.equal(canRestoreAttachmentText({ kind: 'image', name: 'image.png', mimeType: 'image/png', data: 'abc' }), false);
 });
 

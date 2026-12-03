@@ -9,11 +9,10 @@ export function canRestoreAttachmentText(attachment: UiAttachment): attachment i
 		&& attachment.text.length > 0 && attachment.text.length <= MAX_RESTORED_TEXT_LENGTH;
 }
 
-export function insertAttachmentText(text: string, attachment: UiAttachment, start: number, end: number): { text: string; caret: number } | null {
+export function insertAttachmentText(text: string, attachment: UiAttachment, caret: number): { text: string; caret: number } | null {
 	if (!canRestoreAttachmentText(attachment)) return null;
-	const from = Math.max(0, Math.min(text.length, start));
-	const to = Math.max(from, Math.min(text.length, end));
-	return { text: text.slice(0, from) + attachment.text + text.slice(to), caret: from + attachment.text.length };
+	const at = Math.max(0, Math.min(text.length, caret));
+	return { text: text.slice(0, at) + attachment.text + text.slice(at), caret: at + attachment.text.length };
 }
 
 type RemovedAttachment = { attachment: UiAttachment; index: number };

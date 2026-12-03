@@ -440,7 +440,9 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 	function restoreAttachmentText(attachment: UiAttachment) {
 		if (sendingRef.current || queueEditing || inputLocked || currentKeyRef.current !== draftKey || !attachmentsRef.current.includes(attachment)) return;
 		const textarea = textareaRef.current;
-		const restored = insertAttachmentText(textRef.current, attachment, textarea?.selectionStart ?? textRef.current.length, textarea?.selectionEnd ?? textRef.current.length);
+		// Insert at the active end of the selection without discarding draft text.
+		const caret = textarea ? textarea.selectionDirection === 'backward' ? textarea.selectionStart : textarea.selectionEnd : textRef.current.length;
+		const restored = insertAttachmentText(textRef.current, attachment, caret);
 		if (!restored) return;
 		// Text attachments already contain their decoded text. Commit synchronously
 		// so no delayed file read can insert into a different conversation's draft.
