@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readingRows, literalMatches, groupGitEntries, clampWorkbenchWidth, appendCommandOutput, commandOutput } from '../packages/ui/src/workbenchReading.ts';
+import { readingRows, literalMatches, groupGitEntries, isWorkbenchOverlay, clampWorkbenchWidth, appendCommandOutput, commandOutput } from '../packages/ui/src/workbenchReading.ts';
 
 test('mixed patch sections, renames and truncation notices preserve correct old/new line numbers', () => {
   const text = '已暂存 / Staged\ndiff --git a/旧名 b/新名\nrename from 旧名\nrename to 新名\n--- a/旧名\n+++ b/新名\n@@ -3,2 +3,2 @@\n 相同\n-旧值\n+新值\n未暂存 / Unstaged\n@@ -7,0 +8,1 @@\n+追加\n… 仅显示前 1 MB 的差异 / Diff preview limited to the first 1 MB.\n';
@@ -47,10 +47,30 @@ test('desktop workbench sizing reserves chat space beside the actual visible sid
   assert.equal(clampWorkbenchWidth(Math.round(1280 * 0.56), 1280, chrome), 364);
   assert.equal(clampWorkbenchWidth(800, 1280, 48), 800, 'hiding the sidebar releases its width');
   assert.equal(clampWorkbenchWidth(800, 1440, chrome), 524);
-  for (const viewport of [1101, 1200, 1280, 1440, 1920]) {
+  for (const viewport of [1236, 1280, 1440, 1920]) {
     const width = clampWorkbenchWidth(800, viewport, chrome);
     assert.ok(width >= 320 && width <= 800);
-    assert.ok(viewport - chrome - width >= Math.min(320, viewport - chrome - 320), 'chat stays usable even at the desktop breakpoint');
+    assert.equal(isWorkbenchOverlay(viewport, chrome), false);
+    assert.ok(viewport - chrome - width >= 320, 'docked panels always leave at least 320px for chat');
   }
   assert.equal(clampWorkbenchWidth(800, 680, chrome), 656, 'overlay width ignores the underlying sidebar');
+});
+
+test('workbench overlay follows available space on both sides of the viewport breakpoint', () => {
+  const wideChrome = 48 + 2 + 548;
+  const defaultChrome = 48 + 2 + 274;
+  for (const viewport of [1099, 1100, 1101]) {
+    assert.equal(isWorkbenchOverlay(viewport, wideChrome), true, `wide sidebar at ${viewport}px requires an overlay`);
+    assert.equal(clampWorkbenchWidth(800, viewport, wideChrome), 800, 'overlay does not reserve space for the sidebar');
+    assert.equal(isWorkbenchOverlay(viewport, defaultChrome), viewport <= 1100, 'normal sidebar retains the existing breakpoint');
+  }
+  for (const viewport of [1237, 1238, 1239]) {
+    const overlay = isWorkbenchOverlay(viewport, wideChrome);
+    assert.equal(overlay, viewport < 1238);
+    const width = clampWorkbenchWidth(800, viewport, wideChrome);
+    assert.equal(width, overlay ? 800 : viewport - wideChrome - 320);
+    if (!overlay) assert.ok(viewport - wideChrome - width >= 320);
+  }
+  assert.equal(isWorkbenchOverlay(1101, 48 + 2), false, 'collapsing the sidebar restores docked mode');
+  assert.equal(clampWorkbenchWidth(800, 1101, 48 + 2), 621);
 });

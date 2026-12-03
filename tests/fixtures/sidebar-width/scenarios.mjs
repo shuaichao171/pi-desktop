@@ -187,8 +187,73 @@ export default async function sidebarWidthScenarios(review) {
   await review.click('.pd-top-bar-sidebar-toggle');
   await review.waitFor("document.querySelector('.pd-workbench-resize').getAttribute('aria-valuenow') === '362'");
   await assertChatSpace(320, 'Restoring the wide sidebar reapplies the workbench constraint');
-  await review.viewport(1101, 1000);
-  await assertChatSpace(183, 'The smallest desktop window keeps both panels inside the viewport');
+  async function assertOverlay(label) {
+    await review.assert(`(() => {
+      const pane = document.querySelector('.pd-workbench'), rect = pane.getBoundingClientRect();
+      const chat = document.querySelector('.pd-chat-view-host').getBoundingClientRect();
+      const scrim = document.querySelector('.pd-workbench-scrim');
+      return pane.getAttribute('aria-modal') === 'true' && pane.getAttribute('role') === 'dialog'
+        && getComputedStyle(pane).position === 'absolute' && rect.width >= 320
+        && rect.left >= 0 && rect.right <= innerWidth && chat.width >= 320
+        && chat.right >= innerWidth - 2 && rect.left < chat.right
+        && scrim.classList.contains('is-open') && !scrim.inert
+        && scrim.getAttribute('aria-hidden') === 'false' && getComputedStyle(scrim).display !== 'none'
+        && document.elementFromPoint(80, 100) === scrim
+        && document.documentElement.scrollWidth <= innerWidth;
+    })()`, label);
+  }
+  async function assertDocked(label) {
+    await assertChatSpace(320, label);
+    await review.assert(`(() => {
+      const pane = document.querySelector('.pd-workbench'), scrim = document.querySelector('.pd-workbench-scrim');
+      return pane.getAttribute('role') === 'complementary' && !pane.hasAttribute('aria-modal')
+        && getComputedStyle(pane).position === 'relative' && pane.getBoundingClientRect().width >= 320
+        && !scrim.classList.contains('is-open') && scrim.inert
+        && scrim.getAttribute('aria-hidden') === 'true' && getComputedStyle(scrim).display === 'none';
+    })()`, `${label}: nonmodal layout has no active scrim`);
+    await review.evaluate("document.querySelector('.pd-composer-shell textarea').focus()");
+    await review.assert("document.activeElement.matches('.pd-composer-shell textarea')", `${label}: chat focus is released`);
+  }
+
+  for (const width of [1238, 1237, 1238, 1239]) {
+    await review.viewport(width, 1000);
+    if (width < 1238) await assertOverlay(`${width}px uses an overlay when two 320px panels no longer fit`);
+    else await assertDocked(`${width}px keeps both panels at least 320px beside the 548px sidebar`);
+  }
+  for (const width of [1101, 1100, 1099, 1101]) {
+    await review.viewport(width, 1000);
+    await assertOverlay(`${width}px keeps the wide-sidebar chat usable on either side of the legacy breakpoint`);
+  }
+  await review.evaluate("document.querySelector('.pd-composer-shell textarea').focus()");
+  await review.assert("document.querySelector('.pd-workbench').contains(document.activeElement)", 'Dynamic overlay captures focus from the underlying chat');
+  await review.evaluate(`(() => {
+    window.__sidebarWidthReview.workbenchFocusables = () => [...document.querySelector('.pd-workbench').querySelectorAll('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex="0"], summary')]
+      .filter(element => element.tabIndex >= 0 && element.getClientRects().length > 0);
+    window.__sidebarWidthReview.workbenchFocusables().at(-1).focus();
+  })()`);
+  await review.key('Tab');
+  await review.assert("document.activeElement === window.__sidebarWidthReview.workbenchFocusables()[0]", 'Dynamic overlay wraps Tab to its first control');
+  await review.key('Tab', { shift: true });
+  await review.assert("document.activeElement === window.__sidebarWidthReview.workbenchFocusables().at(-1)", 'Dynamic overlay wraps Shift+Tab to its last control');
+  await review.screenshot('sidebar-width-workbench-overlay-1101');
+  await review.key('Escape');
+  await review.assert("!document.querySelector('.pd-workbench').classList.contains('is-open') && document.activeElement.matches('.pd-conversation-tabs-btn') && document.querySelector('.pd-workbench-scrim').inert", 'Escape closes the dynamic overlay, disables its scrim and restores the trigger');
+  await review.click('.pd-conversation-tabs-btn');
+  await assertOverlay('Reopening at 1101px restores the overlay');
+  await review.click('.pd-top-bar-sidebar-toggle');
+  await assertDocked('Collapsing the sidebar at 1101px restores the docked workbench');
+  await review.click('.pd-top-bar-sidebar-toggle');
+  await assertOverlay('Restoring the 548px sidebar at 1101px restores the overlay');
+  // The center of the full scrim may be covered by the workbench; click its exposed left edge.
+  await review.mouseDown(80, 100);
+  await review.mouseUp();
+  await review.assert("!document.querySelector('.pd-workbench').classList.contains('is-open') && document.activeElement.matches('.pd-conversation-tabs-btn')", 'Clicking the dynamic scrim closes the workbench and restores focus');
+  await resizeTo(274);
+  await review.click('.pd-conversation-tabs-btn');
+  await assertDocked('The default 274px sidebar still allows docking at 1101px');
+  await resizeTo(548);
+  await assertOverlay('Dragging the sidebar wider switches to an overlay without a window resize');
+  await review.assert("!document.querySelector('.pd-app-shell').classList.contains('is-sidebar-resizing') && localStorage.getItem('pi-desktop.sidebar-width') === '548' && localStorage.getItem('pi-desktop.workbench-width') === '362'", 'Crossing into overlay mode ends pointer resizing and preserves both width preferences');
   await review.viewport(1000, 1000);
   await review.assert("document.querySelector('.pd-workbench').getAttribute('aria-modal') === 'true' && Number(document.querySelector('.pd-workbench-resize').getAttribute('aria-valuenow')) > 364", 'Overlay workbench does not reserve width for the underlying sidebar');
   await review.click('.pd-workbench-close');

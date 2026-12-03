@@ -69,24 +69,22 @@
 .pd-search-scopes.pd-segmented[data-indicator-ready='true'] > button.is-active { background: transparent; border-color: transparent; }
 .pd-search-scopes.pd-segmented > .pd-segmented-indicator { border-color: var(--pd-border); border-radius: var(--pd-radius-sm); background: var(--pd-surface-hover); }
 
-@media (max-width: 1100px) {
-  .pd-app-shell > .pd-app-body > .pd-workbench {
-    --pd-workbench-size: min(var(--pd-workbench-width, 420px), calc(100vw - 24px));
-    position: absolute;
-    top: var(--pd-top-bar-height, 56px);
-    bottom: 0;
-    right: 0;
-    z-index: var(--pd-z-panel);
-    width: var(--pd-workbench-size);
-    height: auto;
-    border-left-width: 1px;
-    transform: translateX(100%);
-    box-shadow: var(--pd-shadow-popover);
-    transition: transform var(--pd-motion-normal, 280ms) var(--pd-ease-enter, cubic-bezier(.19, 1, .22, 1)),
-      opacity var(--pd-motion-fast, 150ms) ease, visibility 0s var(--pd-motion-normal, 280ms);
-  }
-  .pd-app-shell > .pd-app-body > .pd-workbench.is-open { transform: translateX(0); transition-delay: 0s; }
+.pd-app-shell.is-workbench-overlay > .pd-app-body > .pd-workbench {
+  --pd-workbench-size: min(var(--pd-workbench-width, 420px), calc(100vw - 24px));
+  position: absolute;
+  top: var(--pd-top-bar-height, 56px);
+  bottom: 0;
+  right: 0;
+  z-index: var(--pd-z-panel);
+  width: var(--pd-workbench-size);
+  height: auto;
+  border-left-width: 1px;
+  transform: translateX(100%);
+  box-shadow: var(--pd-shadow-popover);
+  transition: transform var(--pd-motion-normal, 280ms) var(--pd-ease-enter, cubic-bezier(.19, 1, .22, 1)),
+    opacity var(--pd-motion-fast, 150ms) ease, visibility 0s var(--pd-motion-normal, 280ms);
 }
+.pd-app-shell.is-workbench-overlay > .pd-app-body > .pd-workbench.is-open { transform: translateX(0); transition-delay: 0s; }
 @media (max-width: 880px) {
   .pd-app-shell > .pd-sidebar {
     visibility: hidden;
@@ -97,10 +95,11 @@
   .pd-app-shell > .pd-sidebar.is-open { visibility: visible; pointer-events: auto; transition-delay: 0s; }
 }
 @media (max-width: 650px) {
-  .pd-app-shell > .pd-app-body > .pd-workbench { --pd-workbench-size: min(100vw, var(--pd-workbench-width, 420px)); }
+  .pd-app-shell.is-workbench-overlay > .pd-app-body > .pd-workbench { --pd-workbench-size: min(100vw, var(--pd-workbench-width, 420px)); }
 }
 @media (prefers-reduced-motion: reduce) {
   .pd-app-shell > :is(.pd-sidebar, .pd-workbench, .pd-sidebar-scrim, .pd-workbench-scrim),
   .pd-app-shell > .pd-app-body > .pd-workbench,
+  .pd-app-shell.is-workbench-overlay > .pd-app-body > .pd-workbench,
   .pd-segmented > .pd-segmented-indicator { transition: none; }
 }

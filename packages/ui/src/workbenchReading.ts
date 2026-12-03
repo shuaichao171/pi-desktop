@@ -62,12 +62,14 @@ export function groupGitEntries(entries: WorkspaceGitStatus['entries']): Record<
   };
 }
 
+export function isWorkbenchOverlay(viewport: number, occupiedWidth = 0): boolean {
+  // Dock only when both the chat and workbench can keep their 320px minimum.
+  return viewport <= 1100 || viewport - occupiedWidth < 640;
+}
+
 export function clampWorkbenchWidth(width: number, viewport: number, occupiedWidth = 0): number {
-  // Desktop sidebars share the row with the chat and workbench. Reserve room
-  // for the actual visible chrome plus a 320px chat, while keeping the
-  // workbench's existing 320px minimum on the smallest desktop windows.
   // Overlay panels do not consume chat width and retain their viewport limit.
-  const maximum = viewport <= 1100 ? Math.max(320, viewport - 24) : viewport - Math.max(480, occupiedWidth + 320);
+  const maximum = isWorkbenchOverlay(viewport, occupiedWidth) ? Math.max(320, viewport - 24) : viewport - Math.max(480, occupiedWidth + 320);
   return Math.max(Math.min(320, viewport), Math.min(width, 800, maximum));
 }
 

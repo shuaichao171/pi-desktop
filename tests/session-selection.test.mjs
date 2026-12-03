@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { beforeEach, test } from 'node:test';
 import vm from 'node:vm';
 import { useChatStore } from '../packages/ui/src/store.ts';
-import { clampWorkbenchWidth } from '../packages/ui/src/workbenchReading.ts';
+import * as workbenchReading from '../packages/ui/src/workbenchReading.ts';
 import * as shortcutBindings from '../packages/ui/src/shortcuts/bindings.ts';
 
 const desktopRequire = createRequire(new URL('../packages/desktop/package.json', import.meta.url));
@@ -51,7 +51,7 @@ function mountSearch() {
         surfaceFor: (_view, host) => ({ active: false, host, onPointerEnter() {}, onPointerLeave() {} }),
       }) };
       if (specifier === '../useSessionNavigation') return { useSessionNavigation: () => ({}) };
-      if (specifier === '../workbenchReading') return { clampWorkbenchWidth };
+      if (specifier === '../workbenchReading') return workbenchReading;
       if (specifier === '../shortcuts/bindings') return shortcutBindings;
       if (specifier === './ExtensionDialogHost') return { ExtensionDialogHost: 'ExtensionDialogHost', useExtensionRequestPending: () => false, useAnyExtensionRequestPending: () => false };
       return new Proxy({}, { get: (_, name) => name });

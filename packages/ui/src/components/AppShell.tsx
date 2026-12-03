@@ -29,7 +29,7 @@ import { WindowCloseDialog } from './WindowCloseDialog';
 import { installResultFilePressRescue } from '../resultFilePressRescue';
 import { resultFileSessionSnapshot, sameResultFileSession, type ResultFileSessionSnapshot } from '../resultFileContext';
 import { installInputModality } from '../inputModality';
-import { clampWorkbenchWidth } from '../workbenchReading';
+import { clampWorkbenchWidth, isWorkbenchOverlay } from '../workbenchReading';
 import type { WorkbenchOpenRequest, WorkbenchTab, WorkbenchTabRequest } from './WorkbenchSidePane';
 import { operationFeedback, runWithFeedback } from '../operationFeedback';
 import { useChatStore } from '../store';
@@ -190,7 +190,6 @@ export function AppShell() {
 		return Number.isFinite(value) && value >= 320 && value <= 800 ? value : 420;
 	});
 	const [workbenchResizing, setWorkbenchResizing] = useState(false);
-	const workbenchOverlay = viewportWidth <= 1100;
 	useEffect(() => { const resize = () => setViewportWidth(window.innerWidth); window.addEventListener('resize', resize); return () => window.removeEventListener('resize', resize); }, []);
 	useEffect(() => { installResultFilePressRescue(); installInputModality(); }, []);
 	useEffect(() => preloadLazySurfaces(), []);
@@ -256,6 +255,8 @@ export function AppShell() {
 		shareAppearance({ theme: appearanceRef.current.themePreference, colors });
 	};
 	const isWindows = (platform ?? (navigator.userAgent.includes('Windows') ? 'win32' : '')) === 'win32';
+	const workbenchOccupiedWidth = 48 + (isWindows ? 2 : 0) + (!narrow && chatSidebarOpen ? sidebarWidth : 0);
+	const workbenchOverlay = isWorkbenchOverlay(viewportWidth, workbenchOccupiedWidth);
 	const history: HistoryNavigationProps = {
 		canGoBack: navigation.canGoBack,
 		canGoForward: navigation.canGoForward,
@@ -619,7 +620,6 @@ export function AppShell() {
 		</ExtensionDialogHost>
 	);
 
-	const workbenchOccupiedWidth = 48 + (isWindows ? 2 : 0) + (!narrow && chatSidebarOpen ? sidebarWidth : 0);
 	const effectiveWorkbenchWidth = clampWorkbenchWidth(
 		workbenchExpanded ? Math.max(workbenchWidth, Math.min(800, Math.round(viewportWidth * 0.56))) : workbenchWidth,
 		viewportWidth,
@@ -628,7 +628,7 @@ export function AppShell() {
 	return (
 		<ExtensionDialogHost chatVisible={mainView === 'chat'} notificationTarget={notificationTarget} globalNotices={MAIN_GLOBAL_NOTICES}>
 		<WorkbenchSubagentsProvider visible={workbenchOpen && mainView === 'chat' && workbenchTab === 'subagents'} onOpen={() => openWorkbenchTab('subagents')} onClose={closeWorkbench}>
-		<div className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}`} style={{ '--pd-sidebar-width': `${sidebarWidth}px`, '--pd-workbench-width': `${effectiveWorkbenchWidth}px` } as CSSProperties}>
+		<div className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}${workbenchOverlay ? ' is-workbench-overlay' : ''}`} style={{ '--pd-sidebar-width': `${sidebarWidth}px`, '--pd-workbench-width': `${effectiveWorkbenchWidth}px` } as CSSProperties}>
 			{!paneMode && !paiMode && <CcSwitchImportReceiver />}
 			<LoadedSessionSwitcher enabled={loadedSessionsVisible} onNavigate={() => setMainView('chat')} />
 			<TopBar mainView={mainView} sidebarOpen={sidebarOpen} sidebarAvailable onToggleSidebar={toggleSidebar} onNewSession={startNewSession} navigationPending={navigationPending} history={history} searchOpen={searchOpen} searchButtonRef={searchButtonRef} onOpenSearch={() => setSearchOpen(true)} isWindows={isWindows} />
@@ -680,7 +680,7 @@ export function AppShell() {
 			{/* Pages without a composer keep notices at the top of the view. */}
 			<div className="pd-notification-center">{mainView !== 'chat' && <><OperationFeedback /><UpdateNotice /></>}<div ref={setNotificationTarget} className="pd-extension-notification-slot" /></div>
 			</div>
-			<button type="button" className={`pd-workbench-scrim${workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-label={t('app.closeWorkbench')} aria-hidden={!workbenchOpen || mainView !== 'chat'} inert={!workbenchOpen || mainView !== 'chat'} tabIndex={-1} onClick={closeWorkbench} />
+			<button type="button" className={`pd-workbench-scrim${workbenchOverlay && workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-label={t('app.closeWorkbench')} aria-hidden={!workbenchOverlay || !workbenchOpen || mainView !== 'chat'} inert={!workbenchOverlay || !workbenchOpen || mainView !== 'chat'} tabIndex={-1} onClick={closeWorkbench} />
 			<ScopedErrorBoundary scope="workbench" resetKeys={[workbenchRequest?.cwd, workbenchRequest?.requestId]}>{workbenchMounted && <Suspense fallback={null}><WorkbenchSidePane open={workbenchOpen && mainView === 'chat'} modal={workbenchOverlay && !settingsOpen && !searchOpen} suspended={settingsOpen} width={effectiveWorkbenchWidth} expanded={workbenchExpanded} onToggleExpanded={() => setWorkbenchExpanded((value) => !value)} onWidthChange={value => { setWorkbenchExpanded(false); setWorkbenchWidth(clampWorkbenchWidth(value, viewportWidth, workbenchOccupiedWidth)); }} onResizing={setWorkbenchResizing} onClose={closeWorkbench} openRequest={workbenchRequest} terminalRequest={terminalRequest} tabRequest={workbenchTabRequest} onTabChange={setWorkbenchTab} onOpenSideChat={openSideChat} /></Suspense>}</ScopedErrorBoundary>
 			</div>
 			{commitOpen && mainView === 'chat' && <Suspense fallback={null}><ChatCommitDialog onClose={() => setCommitOpen(false)} /></Suspense>}
