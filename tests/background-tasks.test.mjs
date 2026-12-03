@@ -8,6 +8,22 @@ import { spawn } from 'node:child_process';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+async function waitFor(predicate, message, timeoutMs = 10000) {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		assert.ok(Date.now() < deadline, message);
+		await sleep(25);
+	}
+}
+
+async function cleanupTestChild(manager, child) {
+	manager.clear();
+	if (!child || child.exitCode !== null || child.signalCode !== null) return;
+	// These tests spawn a single Node sleeper, so only their own child needs cleanup.
+	child.kill('SIGKILL');
+	await waitFor(() => child.exitCode !== null || child.signalCode !== null, 'test child did not exit during cleanup');
+}
+
 /** Minimal fake child exposing the API BackgroundTaskManager uses. */
 function fakeChild(pid = 4242) {
 	const child = new EventEmitter();
@@ -182,31 +198,33 @@ test('registry persistence keeps concurrent running records and prunes history',
 	manager.clear();
 });
 
-test('real process end-to-end: spawn, log capture, stop kill', async () => {
+test('real process end-to-end: spawn, log capture, stop kill', async (t) => {
 	const { manager } = await makeManager({ adoptPollMs: 20 });
+	const { isPidAlive } = await import('../packages/agent/src/backgroundTasks.ts');
+	let sleeper;
+	t.after(() => cleanupTestChild(manager, sleeper));
 	const dir = mkdtempSync(join(tmpdir(), 'bgtask-'));
 	const { calls, hooks } = recorder();
 	manager.attach('session-g', hooks);
 	const record = manager.start({ sessionId: 'session-g', sessionDir: dir, cwd: dir, command: 'node sleeper' }, (logFile) => {
 		const fd = openSync(logFile, 'a');
-		const child = spawn(process.execPath, ['-e', 'console.log("started"); setTimeout(() => { console.log("done"); }, 60000);'], { cwd: dir, detached: true, stdio: ['ignore', fd, fd] });
+		const child = sleeper = spawn(process.execPath, ['-e', 'console.log("started"); setTimeout(() => { console.log("done"); }, 60000);'], { cwd: dir, detached: true, stdio: ['ignore', fd, fd] });
 		closeSync(fd);
 		child.unref();
 		return { child, pid: child.pid };
 	});
 	assert.ok(record.pid > 0, 'spawned child has a pid');
-	await sleep(400);
+	await waitFor(() => existsSync(record.logFile) && /started/.test(readFileSync(record.logFile, 'utf8')), 'child did not write its startup log');
 	assert.ok(existsSync(record.logFile), 'log file captured child stdout');
 	assert.match(readFileSync(record.logFile, 'utf8'), /started/);
 	assert.equal(manager.currentRecords('session-g')[0].status, 'running');
 	// Kill via manager.stop: exit event settles the record as failed (non-zero/signal exit).
 	assert.equal(manager.stop(record.taskId), true);
-	await sleep(600);
+	await waitFor(() => !isPidAlive(record.pid) && manager.currentRecords('session-g')[0].status !== 'running' && calls.prompts.length > 0, 'stopped child did not exit, settle and notify within 10 seconds');
 	const settledRecord = manager.currentRecords('session-g')[0];
 	assert.equal(settledRecord.status === 'failed' || settledRecord.status === 'completed', true);
 	assert.equal(settledRecord.status, 'failed');
 	assert.equal(calls.prompts.length, 1);
-	manager.clear();
 });
 
 test('exhausted delivery budget re-arms with a fresh budget on user activity', async () => {
@@ -571,15 +589,18 @@ test('onChange hook tracks start, settle, delivery, adopt and prune in stable ch
 	manager.clear();
 });
 
-test('stopping a re-adopted live task settles as failed (not completed/exitedOffline)', async () => {
+test('stopping a re-adopted live task settles as failed (not completed/exitedOffline)', async (t) => {
 	const { manager } = await makeManager({ adoptPollMs: 20 });
+	const { isPidAlive } = await import('../packages/agent/src/backgroundTasks.ts');
+	let sleeper;
+	t.after(() => cleanupTestChild(manager, sleeper));
 	const dir = mkdtempSync(join(tmpdir(), 'bgtask-adopted-stop-'));
 	const registryDir = join(dir, '.pi-desktop-background-tasks');
 	mkdirSync(registryDir, { recursive: true });
 	const logFile = join(registryDir, 'bg-adopted-stop.log');
 	writeFileSync(logFile, 'running\n', 'utf8');
 
-	const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000);'], {
+	sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000);'], {
 		cwd: dir,
 		detached: true,
 		stdio: 'ignore',
@@ -603,10 +624,11 @@ test('stopping a re-adopted live task settles as failed (not completed/exitedOff
 	const { calls, hooks } = recorder();
 	manager.attach('session-adopted-stop', hooks);
 	manager.adopt('session-adopted-stop', dir);
-	await sleep(60);
+	assert.equal(manager.currentRecords('session-adopted-stop')[0].status, 'running');
+	assert.equal(isPidAlive(sleeper.pid), true);
 
 	assert.equal(manager.stop('bg-adopted-stop', 'session-adopted-stop'), true);
-	await sleep(600);
+	await waitFor(() => !isPidAlive(sleeper.pid) && manager.currentRecords('session-adopted-stop')[0].status !== 'running' && calls.prompts.length > 0, 'stopped adopted child did not exit, settle and notify within 10 seconds');
 
 	const settled = manager.currentRecords('session-adopted-stop').find((item) => item.taskId === 'bg-adopted-stop');
 	assert.ok(settled);
@@ -615,5 +637,4 @@ test('stopping a re-adopted live task settles as failed (not completed/exitedOff
 	assert.equal(calls.prompts.length, 1);
 	assert.doesNotMatch(calls.prompts[0], /离线/);
 	assert.match(calls.prompts[0], /失败/);
-	manager.clear();
 });
