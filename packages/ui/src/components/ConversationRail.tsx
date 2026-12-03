@@ -1,8 +1,9 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useT } from '../i18n';
 import { bindingKeysFor, matchesShortcut } from '../shortcuts/bindings';
 import type { UiMessage } from '@pidesktop/shared';
+import './conversationRail.css';
 
 /**
  * Floating rail on the left edge of the conversation (Codex pattern): one marker
@@ -19,14 +20,13 @@ interface RailItem {
 
 interface HoverState {
 	id: string;
-	x: number;
-	y: number;
+	button: HTMLElement;
 }
 
 const MIN_ITEMS = 4;
 const READING_LINE_RATIO = 0.4;
 const MIN_CONTENT_GAP = 52;
-const PREVIEW_ESTIMATE_HEIGHT = 96;
+const USER_ROW_SELECTOR = '.pd-message-row.is-user[data-message-id]';
 
 function findRow(scroll: HTMLElement, id: string): HTMLElement | null {
 	return scroll.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
@@ -54,11 +54,15 @@ export const ConversationRail = memo(function ConversationRail({ messages, getSc
 	const itemIds = useMemo<string[]>(() => JSON.parse(itemIdsKey), [itemIdsKey]);
 
 	const [activeId, setActiveId] = useState<string | null>(null);
+	const [visibleIds, setVisibleIds] = useState<ReadonlySet<string>>(() => new Set());
 	const [hover, setHover] = useState<HoverState | null>(null);
-	const [hasRoom, setHasRoom] = useState(true);
+	const [railHost, setRailHost] = useState<HTMLElement | null>(null);
+	const [hasRoom, setHasRoom] = useState(false);
+	const [scrubbing, setScrubbing] = useState(false);
+	const tooltipId = useId();
 	const hoverFrameRef = useRef<{ id: string; frame: number } | null>(null);
 	const listRef = useRef<HTMLDivElement>(null);
-	const draggingRef = useRef<{ pointerId: number; itemId: string } | null>(null);
+	const draggingRef = useRef<{ pointerId: number; itemId: string; button: HTMLElement } | null>(null);
 	const suppressClickRef = useRef(false);
 
 	const scrollToItem = useCallback((id: string, behavior: ScrollBehavior) => {
@@ -96,21 +100,31 @@ export const ConversationRail = memo(function ConversationRail({ messages, getSc
 		clearHoverFrame();
 		const place = () => {
 			if (!button.isConnected) return;
-			const rect = button.getBoundingClientRect();
-			const y = Math.min(Math.max(rect.top + rect.height / 2 - PREVIEW_ESTIMATE_HEIGHT / 2, 8), window.innerHeight - PREVIEW_ESTIMATE_HEIGHT - 8);
-			const x = rect.right + 12;
-			setHover((current) => current?.id === id && current.x === x && current.y === y ? current : { id, x, y });
+			setHover((current) => current?.id === id && current.button === button ? current : { id, button });
 		};
 		if (immediate) { place(); return; }
 		// Coalesce pointer events within a frame without delaying every new marker.
 		hoverFrameRef.current = { id, frame: requestAnimationFrame(() => { hoverFrameRef.current = null; place(); }) };
 	}, [clearHoverFrame]);
 
-	// Track the message at the reading line so the rail reflects the scroll position.
+	// Cache mounted rows across scrolls; virtualized rows are rebound on DOM changes.
+	// Visible markers and the keyboard's single reading anchor are separate states.
 	useLayoutEffect(() => {
 		const scroll = getScrollElement();
 		if (!scroll) return;
 		const ids = new Set(itemIds);
+		let rows: HTMLElement[] = [];
+		const intersecting = new Set<string>();
+		const publishVisible = () => setVisibleIds(current => current.size === intersecting.size && [...current].every(id => intersecting.has(id)) ? current : new Set(intersecting));
+		const visibility = new IntersectionObserver(entries => {
+			for (const entry of entries) {
+				if (!rows.includes(entry.target as HTMLElement)) continue;
+				const id = (entry.target as HTMLElement).dataset.messageId!;
+				if (entry.isIntersecting) intersecting.add(id);
+				else intersecting.delete(id);
+			}
+			publishVisible();
+		}, { root: scroll, rootMargin: '-16px 0px 0px 0px' });
 		let frame = 0;
 		const update = () => {
 			frame = 0;
@@ -119,24 +133,39 @@ export const ConversationRail = memo(function ConversationRail({ messages, getSc
 			const line = rect.top + rect.height * READING_LINE_RATIO;
 			let current: string | null = null;
 			// Only inspect mounted user rows; virtualized history may contain thousands of IDs.
-			for (const row of scroll.querySelectorAll<HTMLElement>('.pd-message-row.is-user[data-message-id]')) {
+			for (const row of rows) {
 				const id = row.dataset.messageId!;
-				if (!ids.has(id)) continue;
 				if (row.getBoundingClientRect().top <= line) current = id;
 				else break;
 			}
-			setActiveId(current ?? itemIds[0]!);
+			// When virtualization omits earlier prompts, never fall back to the first
+			// prompt in the whole conversation while reading a later mounted window.
+			setActiveId(previous => current ?? rows[0]?.dataset.messageId ?? (previous && ids.has(previous) ? previous : itemIds[0]!));
 		};
 		const schedule = () => { if (frame === 0) frame = requestAnimationFrame(update); };
+		const refreshRows = () => {
+			const next = [...scroll.querySelectorAll<HTMLElement>(USER_ROW_SELECTOR)].filter(row => ids.has(row.dataset.messageId!));
+			for (const row of rows) if (!next.includes(row)) { visibility.unobserve(row); intersecting.delete(row.dataset.messageId!); }
+			for (const row of next) if (!rows.includes(row)) visibility.observe(row);
+			rows = next;
+			publishVisible();
+			schedule();
+		};
+		const mutations = new MutationObserver(records => {
+			if (records.some(record => [...record.addedNodes, ...record.removedNodes].some(node => node instanceof Element && (node.matches(USER_ROW_SELECTOR) || node.querySelector(USER_ROW_SELECTOR))))) refreshRows();
+		});
+		mutations.observe(scroll, { childList: true, subtree: true });
 		scroll.addEventListener('scroll', schedule, { passive: true });
 		const observer = new ResizeObserver(schedule);
 		observer.observe(scroll);
 		const list = scroll.querySelector('.pd-message-list');
 		if (list) observer.observe(list);
-		schedule();
+		refreshRows();
 		return () => {
 			scroll.removeEventListener('scroll', schedule);
 			observer.disconnect();
+			mutations.disconnect();
+			visibility.disconnect();
 			if (frame !== 0) cancelAnimationFrame(frame);
 		};
 	}, [itemIds, getScrollElement]);
@@ -145,16 +174,27 @@ export const ConversationRail = memo(function ConversationRail({ messages, getSc
 	useLayoutEffect(() => {
 		const scroll = getScrollElement();
 		if (!scroll) return;
+		setRailHost(scroll.parentElement);
+		let observedColumn: HTMLElement | null = null;
 		const measure = () => {
 			const column = scroll.querySelector<HTMLElement>('.pd-message-column');
+			if (column !== observedColumn) {
+				if (observedColumn) observer.unobserve(observedColumn);
+				if (column) observer.observe(column);
+				observedColumn = column;
+			}
 			if (!column) { setHasRoom(false); return; }
-			setHasRoom(column.getBoundingClientRect().left - scroll.getBoundingClientRect().left >= MIN_CONTENT_GAP);
+			const bounds = scroll.getBoundingClientRect();
+			const scale = scroll.offsetWidth > 0 ? bounds.width / scroll.offsetWidth : 1;
+			setHasRoom((column.getBoundingClientRect().left - bounds.left) / (scale || 1) >= MIN_CONTENT_GAP);
 		};
 		const observer = new ResizeObserver(measure);
+		const mutations = new MutationObserver(() => { if (!observedColumn?.isConnected) measure(); });
+		mutations.observe(scroll, { childList: true, subtree: true });
 		observer.observe(scroll);
 		window.addEventListener('resize', measure);
 		measure();
-		return () => { observer.disconnect(); window.removeEventListener('resize', measure); };
+		return () => { observer.disconnect(); mutations.disconnect(); window.removeEventListener('resize', measure); };
 	}, [items.length, getScrollElement]);
 
 	// Keep the reading position visible in long rails without moving targets under the pointer.
@@ -192,11 +232,25 @@ export const ConversationRail = memo(function ConversationRail({ messages, getSc
 	}, [itemIds, activeId, jump, getScrollElement]);
 
 	useEffect(() => () => clearHoverFrame(), [clearHoverFrame]);
+	useEffect(() => {
+		clearHoverFrame();
+		setHover(null);
+		const drag = draggingRef.current;
+		draggingRef.current = null;
+		// History can change during a press. Cancel capture before forgetting its
+		// owner, and never turn the subsequent release into a click on the old row.
+		if (drag) {
+			suppressClickRef.current = true;
+			if (drag.button.hasPointerCapture(drag.pointerId)) drag.button.releasePointerCapture(drag.pointerId);
+		}
+		setScrubbing(false);
+	}, [itemIds, hasRoom, clearHoverFrame]);
 
-	const markerFromPoint = useCallback((clientX: number, clientY: number): HTMLButtonElement | null => {
+	const markerFromPoint = useCallback((clientY: number): HTMLButtonElement | null => {
 		const list = listRef.current;
 		if (!list) return null;
-		const button = document.elementFromPoint(clientX, clientY)?.closest<HTMLButtonElement>('[data-rail-id]');
+		const rect = list.getBoundingClientRect();
+		const button = document.elementFromPoint(rect.left + rect.width / 2, Math.max(rect.top, Math.min(clientY, rect.bottom - 1)))?.closest<HTMLButtonElement>('[data-rail-id]');
 		return button && list.contains(button) ? button : null;
 	}, []);
 
@@ -208,7 +262,8 @@ export const ConversationRail = memo(function ConversationRail({ messages, getSc
 		if (!id) return;
 		suppressClickRef.current = false;
 		button.setPointerCapture(event.pointerId);
-		draggingRef.current = { pointerId: event.pointerId, itemId: id };
+		draggingRef.current = { pointerId: event.pointerId, itemId: id, button };
+		setScrubbing(true);
 		openHover(id, button, true);
 	};
 
@@ -216,8 +271,12 @@ export const ConversationRail = memo(function ConversationRail({ messages, getSc
 		const drag = draggingRef.current;
 		if (!drag || drag.pointerId !== event.pointerId) return;
 		draggingRef.current = null;
-		if (event.type === 'pointercancel' || event.type === 'lostpointercapture') {
-			suppressClickRef.current = false;
+		setScrubbing(false);
+		if (drag.button.hasPointerCapture(event.pointerId)) drag.button.releasePointerCapture(event.pointerId);
+		const bounds = listRef.current?.getBoundingClientRect();
+		const outside = !bounds || event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom;
+		if (event.type === 'pointercancel' || event.type === 'lostpointercapture' || outside) {
+			if (event.type !== 'pointerup') suppressClickRef.current = false;
 			clearHoverFrame();
 			setHover(null);
 		}
@@ -227,7 +286,7 @@ export const ConversationRail = memo(function ConversationRail({ messages, getSc
 		const drag = draggingRef.current;
 		if (!drag || drag.pointerId !== event.pointerId) return;
 		if (event.buttons % 2 === 0) { endDrag(event); return; }
-		const button = markerFromPoint(event.clientX, event.clientY);
+		const button = markerFromPoint(event.clientY);
 		const id = button?.dataset.railId;
 		if (!button || !id) { clearHoverFrame(); setHover(null); return; }
 		if (id !== drag.itemId) {
@@ -238,15 +297,26 @@ export const ConversationRail = memo(function ConversationRail({ messages, getSc
 		openHover(id, button);
 	};
 
-	if (items.length < MIN_ITEMS || !hasRoom) return null;
+	if (items.length < MIN_ITEMS || !hasRoom || !railHost) return null;
 
 	const previewItem = hover ? items.find((item) => item.id === hover.id) ?? null : null;
 
-	return (
-		<nav className="pd-conv-rail" aria-label={t('rail.ariaLabel')} onPointerLeave={() => { clearHoverFrame(); setHover(null); }}>
+	return createPortal(
+		<nav className="pd-conv-rail" aria-label={t('rail.ariaLabel')} onPointerLeave={() => { if (!draggingRef.current) { clearHoverFrame(); setHover(null); } }} onKeyDown={event => {
+			if (event.key === 'Escape' && hover) { event.preventDefault(); event.stopPropagation(); clearHoverFrame(); setHover(null); }
+		}}>
 			<div
 				ref={listRef}
 				className="pd-conv-rail-list"
+				data-scrubbing={scrubbing || undefined}
+				onScroll={event => {
+					clearHoverFrame();
+					// Native focus scrolling should keep its newly focused preview open.
+					const bounds = event.currentTarget.getBoundingClientRect();
+					const rect = hover?.button.getBoundingClientRect();
+					if (hover?.button === document.activeElement && rect && rect.top >= bounds.top && rect.bottom <= bounds.bottom + 1) return;
+					setHover(null);
+				}}
 				onPointerDown={handlePointerDown}
 				onPointerMove={handlePointerMove}
 				onPointerUp={endDrag}
@@ -260,13 +330,14 @@ export const ConversationRail = memo(function ConversationRail({ messages, getSc
 						className={'pd-conv-rail-item' + (markedIds?.has(item.id) ? ' is-marked' : '')}
 						data-rail-id={item.id}
 						data-previewed={item.id === hover?.id ? 'true' : undefined}
-						aria-current={item.id === activeId ? 'true' : undefined}
+						aria-current={visibleIds.has(item.id) || visibleIds.size === 0 && item.id === activeId ? 'true' : undefined}
+						aria-describedby={item.id === hover?.id ? tooltipId : undefined}
 						aria-label={t('rail.jump', { position: String(index + 1) })}
 						onClick={(event) => {
 							if (suppressClickRef.current && event.detail !== 0) { suppressClickRef.current = false; return; }
 							jump(item.id);
 						}}
-						onPointerEnter={(event) => { if (draggingRef.current == null) openHover(item.id, event.currentTarget); }}
+						onPointerEnter={(event) => { if (draggingRef.current == null && event.buttons === 0) openHover(item.id, event.currentTarget); }}
 						onPointerLeave={() => { if (draggingRef.current == null) clearHoverFrame(item.id); }}
 						onFocus={(event) => openHover(item.id, event.currentTarget, true)}
 						onBlur={() => { clearHoverFrame(item.id); setHover((current) => current?.id === item.id ? null : current); }}
@@ -275,16 +346,40 @@ export const ConversationRail = memo(function ConversationRail({ messages, getSc
 					</button>
 				))}
 			</div>
-			{previewItem && hover && createPortal(
-				<div className="pd-conv-rail-preview" style={{ left: hover.x, top: hover.y }} role="tooltip" aria-label={itemTitle(previewItem, t)}>
-					<div className="pd-conv-rail-preview-title">{itemTitle(previewItem, t)}</div>
-					{previewItem.preview ? <div className="pd-conv-rail-preview-body">{previewItem.preview}</div> : null}
-				</div>,
-				document.body,
-			)}
-		</nav>
+			{previewItem && hover && <RailPreview id={tooltipId} item={previewItem} anchor={hover.button} title={itemTitle(previewItem, t)} />}
+		</nav>, railHost,
 	);
 });
+
+function RailPreview({ id, item, anchor, title }: { id: string; item: RailItem; anchor: HTMLElement; title: string }) {
+	const ref = useRef<HTMLDivElement>(null);
+	useLayoutEffect(() => {
+		const preview = ref.current;
+		if (!preview) return;
+		let frame = 0;
+		const place = () => {
+			frame = 0;
+			const rect = anchor.getBoundingClientRect();
+			const width = preview.offsetWidth, height = preview.offsetHeight;
+			const x = Math.max(8, Math.min(rect.right + 12, window.innerWidth - width - 8));
+			const y = Math.max(8, Math.min(rect.top + rect.height / 2 - height / 2, window.innerHeight - height - 8));
+			preview.style.left = `${x}px`;
+			preview.style.top = `${y}px`;
+		};
+		const schedule = () => { if (!frame) frame = requestAnimationFrame(place); };
+		const observer = new ResizeObserver(schedule);
+		observer.observe(preview);
+		observer.observe(anchor);
+		window.addEventListener('resize', schedule);
+		document.addEventListener('scroll', schedule, true);
+		place();
+		return () => { observer.disconnect(); window.removeEventListener('resize', schedule); document.removeEventListener('scroll', schedule, true); if (frame) cancelAnimationFrame(frame); };
+	}, [anchor]);
+	return createPortal(<div ref={ref} id={id} className="pd-conv-rail-preview" role="tooltip" aria-label={title}>
+		<div className="pd-conv-rail-preview-title">{title}</div>
+		{item.preview ? <div className="pd-conv-rail-preview-body">{item.preview}</div> : null}
+	</div>, document.body);
+}
 
 function itemTitle(item: RailItem, t: (key: string, params?: Record<string, string>) => string): string {
 	return item.text ? item.text.split(/\r?\n/)[0]! : t('rail.noContent');

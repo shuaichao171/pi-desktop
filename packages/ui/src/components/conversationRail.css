@@ -1,0 +1,5 @@
+/* The rail lives beside the transcript, excluding the composer from its centre. */
+.pd-chat-content > .pd-conv-rail { display: flex; max-height: min(70vh, 640px, calc(100% - 24px)); }
+.pd-conv-rail .pd-conv-rail-list { min-height: 0; }
+.pd-conv-rail-list[data-scrubbing] .pd-conv-rail-line { transition: none; }
+.pd-conv-rail-preview { max-height: calc(100vh - 16px); overflow: hidden; }

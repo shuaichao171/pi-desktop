@@ -41,6 +41,10 @@ export default async function conversationRailScenarios(review) {
       if (title !== state.previews.at(-1)?.title) state.previews.push({ title, at: performance.now() });
     }).observe(document.body, { childList: true, subtree: true, characterData: true });
   })()`);
+  // A docked summary legitimately uses the left gutter at this pane width.
+  // Test the rail with the full transcript width, independent of dock defaults.
+  await review.waitFor('Boolean(document.querySelector(".pd-conversation-summary-btn"))');
+  if (await review.evaluate('document.querySelector(".pd-conversation-summary-btn").getAttribute("aria-expanded") === "true"')) await review.click('.pd-conversation-summary-btn');
   await review.waitFor('document.querySelectorAll(".pd-conv-rail-item").length === 30 && document.querySelector(".pd-conv-rail").getBoundingClientRect().width > 0');
   await review.assert('matchMedia("(prefers-reduced-motion: reduce)").matches === false', 'Rail interaction is tested with normal motion enabled');
   const point = index => review.evaluate(`(() => {
