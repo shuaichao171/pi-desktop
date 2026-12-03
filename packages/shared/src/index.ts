@@ -106,6 +106,7 @@ export const IPC_CHANNELS = {
   agentSuggestNextInput: 'agent:suggest-next-input',
   agentAbort: 'agent:abort',
   agentNewSession: 'agent:new-session',
+  agentPrewarmSession: 'agent:prewarm-session',
   agentSnapshot: 'agent:snapshot',
   agentResidentSnapshot: 'agent:resident-snapshot',
   agentActivateResident: 'agent:activate-resident',
@@ -1495,6 +1496,8 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   abort(): Promise<void>;
   /** Omitted cwd creates an independent folder. The returned scope remains valid for draft persistence after navigation. */
   newSession(options?: { cwd?: string }): Promise<UiNewSessionReceipt | void>;
+  /** Prepare the active empty conversation's agent without sending input or creating another conversation. */
+  prewarmSession?(scope: { cwd: string; sessionId: string; sessionPath: string | null }): Promise<boolean>;
   onExtensionDialog(listener: (request: UiExtensionDialogRequest) => void): () => void;
   onExtensionDialogClosed(listener: (id: string) => void): () => void;
   getPendingExtensionDialogs(): Promise<UiExtensionDialogRequest[]>;

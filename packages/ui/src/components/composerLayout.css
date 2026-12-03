@@ -7,6 +7,11 @@
 .pd-composer-shell[data-composer-layout] textarea { min-height: 76px; padding: 13px 16px 9px; }
 .pd-composer-shell[data-composer-layout] .pd-composer-attachments { padding: 10px 10px 0; }
 .pd-composer-shell[data-composer-layout] .pd-composer-attachment { border-radius: calc(var(--pd-radius-xl) - var(--pd-radius-md)); background: var(--pd-surface-muted, var(--pd-sidebar)); border-color: var(--pd-border-soft); }
+.pd-composer-attachment-history { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 6px 12px 0; color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
+.pd-composer-attachment-history button { padding: 2px 6px; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-xs); background: transparent; color: var(--pd-text); font: inherit; }
+.pd-composer-attachment-history button:hover:not(:disabled) { background: var(--pd-surface-hover); }
+.pd-composer-attachment-history button:disabled, .pd-composer-attachment button:disabled { opacity: .4; cursor: default; }
+.pd-composer-attachment-history button:focus-visible { outline: 2px solid var(--pd-brand); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { .pd-composer-shell[data-composer-layout] { transition: none; } }
 .pd-composer-error button { margin-inline-start: 10px; padding: 3px 8px; border: 1px solid currentColor; border-radius: var(--pd-radius-xs); color: inherit; white-space: nowrap; }
 .pd-composer-queue > p[role=status] { padding: 4px 13px 8px; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); }

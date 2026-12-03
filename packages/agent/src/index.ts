@@ -2233,10 +2233,16 @@ class SingleAgentService {
 		this.warmupAgent();
 	}
 
-	/**
-	 * Start the visible conversation's external agent so its live models and commands
-	 * arrive without holding up conversation navigation.
-	 */
+	/** Input intent may advance warmup only for an empty, idle conversation. */
+	prewarmInput(): boolean {
+		const session = this.runtime?.session;
+		if (!session || this.lifecycleOperation || this.closing || this.state.status !== 'idle'
+			|| this.activePromptCalls > 0 || !this.agentBinding || hasConversation(session.sessionManager.getEntries())) return false;
+		this.warmupAgent();
+		return this.acp !== null;
+	}
+
+	/** Start the visible conversation's external agent without holding up navigation. */
 	warmupAgent(): void {
 		const session = this.runtime?.session;
 		const binding = this.agentBinding;
@@ -3661,6 +3667,14 @@ export class AgentService {
 		this.remoteKey = null;
 		this.remoteAttached = false;
 		void this.trimContexts();
+	}
+
+	/** Stale typing notifications never activate or create another runtime. */
+	prewarmSession(requested: UiInputQueueScope): boolean {
+		const scope = requireInputQueueScope(requested);
+		if (this.closing || this.transition || this.queuedNavigation || !this.active?.matchesSession(scope)
+			|| scope.sessionPath && this.isSessionReserved(scope.sessionPath)) return false;
+		return this.active.prewarmInput();
 	}
 
 	/** Background previews never activate or create a runtime. */

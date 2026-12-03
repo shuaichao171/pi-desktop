@@ -1890,6 +1890,12 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'error.areaRetry': { 'zh-CN': '重试此区域', 'en-US': 'Retry this area' },
   'operation.failed': { 'zh-CN': '{title}失败', 'en-US': '{title} failed' },
   'operation.retry': { 'zh-CN': '重试', 'en-US': 'Retry' },
+  'composer.restoreAttachmentText': { 'zh-CN': '插回输入框', 'en-US': 'Insert into message' },
+  'composer.attachmentHistory': { 'zh-CN': '附件操作', 'en-US': 'Attachment changes' },
+  'composer.undoRemoveAttachment': { 'zh-CN': '撤销移除 {name}', 'en-US': 'Undo removing {name}' },
+  'composer.redoRemoveAttachment': { 'zh-CN': '重新移除 {name}', 'en-US': 'Remove {name} again' },
+  'composer.undoAttachment': { 'zh-CN': '撤销', 'en-US': 'Undo' },
+  'composer.redoAttachment': { 'zh-CN': '重做', 'en-US': 'Redo' },
   'operation.fullMessage': { 'zh-CN': '完整信息', 'en-US': 'Full message' },
   'operation.dismiss': { 'zh-CN': '关闭提示', 'en-US': 'Dismiss notification' },
   // SearchDialog

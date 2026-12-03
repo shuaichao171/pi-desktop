@@ -2946,6 +2946,8 @@ export function registerIpc(options: {
 		const slot = (paiSlotForSender(event.sender) as PaiWindowEntry | undefined) ?? paneSlotForSender(event.sender);
 		return slot ? newPaiConversation(slot, options) : newConversation(options);
 	});
+	handleRendererInvoke(IPC_CHANNELS.agentPrewarmSession, (event, scope: unknown) =>
+		agentFor(event).prewarmSession(requireInputQueueScope(scope)));
 	handleRendererInvoke(IPC_CHANNELS.agentExtensionDialogPending, (event) => {
 		if (isPaneSender(event)) return panePendingDialogRequests(event.sender);
 		return [...pendingDialogs.values()]

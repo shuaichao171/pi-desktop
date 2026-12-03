@@ -3,6 +3,8 @@ import { ExitPresence } from './ExitPresence';
 import { agentCapabilities, type UiAttachment, type UiContextRequest, type UiSlashCommand } from '@pidesktop/shared';
 import { inspectAttachmentFile, MAX_ATTACHMENTS } from '@pidesktop/shared/attachmentPolicy';
 import { clearSubmittedDraft, restoreSubmittedDraft, type ComposerDraft } from '../composerDrafts';
+import { AttachmentRemovalHistory, canRestoreAttachmentText, insertAttachmentText } from '../composerAttachmentRecovery';
+import { useDraftPrewarm } from '../useDraftPrewarm';
 import { useT, type Translate } from '../i18n';
 import { useChatStore } from '../store';
 import { Icon } from './Icons';
@@ -101,9 +103,13 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 	const draftKey = draftStorageKey(draftScope.cwd, draftScope.sessionPath);
 	const stopScopeKey = JSON.stringify([cwd, sessionPath, sessionId]);
 	const [text, setText] = useState(() => readDraft(draftKey));
+	useDraftPrewarm(text);
 	const historyCursor = useRef(new PromptHistoryCursor());
 	const [historyIndex, setHistoryIndex] = useState<number | null>(null);
 	const [attachments, setAttachments] = useState<UiAttachment[]>([]);
+	const attachmentHistory = useRef({ key: draftKey, bridge, history: new AttachmentRemovalHistory() });
+	const [, refreshAttachmentHistory] = useState(0);
+	const restoredAttachmentCaret = useRef<{ key: string; text: string; caret: number } | null>(null);
 	const [sending, setSending] = useState(false);
 	const stopRequestsRef = useRef(new Map<string, { bridge: typeof bridge }>());
 	const [stopRequests, setStopRequests] = useState(() => new Map(stopRequestsRef.current));
@@ -217,6 +223,10 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		// In-flight file/context reads follow their draft through every handoff.
 		// Only those jobs move: reopening the source conversation keeps its identity.
 		for (const target of attachmentTargets.current) if (target.key === from) target.key = to;
+		if (!background && attachmentHistory.current.key === from && attachmentHistory.current.bridge === bridge) {
+			attachmentHistory.current.key = to;
+			if (restoredAttachmentCaret.current?.key === from) restoredAttachmentCaret.current.key = to;
+		}
 		const hydration = draftHydrations.current.get(from);
 		if (hydration && !loadedDrafts.current.has(from)) {
 			draftHydrations.current.set(to, hydration);
@@ -326,6 +336,20 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		setRestoringDraft((pendingDraftRestoresRef.current.get(draftKey) ?? 0) > 0);
 	}, [draftKey, draftTransfer]);
 	useEffect(() => { setImagePreview(null); }, [draftKey]);
+	useLayoutEffect(() => {
+		if (attachmentHistory.current.key === draftKey && attachmentHistory.current.bridge === bridge) return;
+		attachmentHistory.current = { key: draftKey, bridge, history: new AttachmentRemovalHistory() };
+		restoredAttachmentCaret.current = null;
+		refreshAttachmentHistory(value => value + 1);
+	}, [draftKey, bridge]);
+	useLayoutEffect(() => {
+		const restored = restoredAttachmentCaret.current;
+		if (!restored) return;
+		restoredAttachmentCaret.current = null;
+		if (restored.key !== currentKeyRef.current || restored.text !== text || restored.text !== textRef.current) return;
+		textareaRef.current?.focus({ preventScroll: true });
+		textareaRef.current?.setSelectionRange(restored.caret, restored.caret);
+	}, [text, attachments, draftKey]);
 	useEffect(() => {
 		const quote = (event: Event) => {
 			const detail = (event as CustomEvent<{ cwd: string; sessionPath: string | null; messageId: string; text: string }>).detail;
@@ -404,6 +428,36 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			setAttachments(next);
 		}
 		else persistTransferredDraft(key);
+	}
+
+	function removeAttachment(attachment: UiAttachment) {
+		if (sendingRef.current || queueEditing || currentKeyRef.current !== draftKey) return;
+		changeAttachments(attachmentHistory.current.history.remove(attachmentsRef.current, attachment));
+		refreshAttachmentHistory(value => value + 1);
+		textareaRef.current?.focus({ preventScroll: true });
+	}
+
+	function restoreAttachmentText(attachment: UiAttachment) {
+		if (sendingRef.current || queueEditing || inputLocked || currentKeyRef.current !== draftKey || !attachmentsRef.current.includes(attachment)) return;
+		const textarea = textareaRef.current;
+		const restored = insertAttachmentText(textRef.current, attachment, textarea?.selectionStart ?? textRef.current.length, textarea?.selectionEnd ?? textRef.current.length);
+		if (!restored) return;
+		// Text attachments already contain their decoded text. Commit synchronously
+		// so no delayed file read can insert into a different conversation's draft.
+		restoredAttachmentCaret.current = { key: draftKey, ...restored };
+		changeText(restored.text);
+		changeAttachments(attachmentsRef.current.filter(item => item !== attachment));
+		attachmentHistory.current.history.forget(attachment);
+		refreshAttachmentHistory(value => value + 1);
+		setContextPicker(null);
+		setSlashTrigger(null);
+	}
+
+	function changeAttachmentHistory(direction: 'undo' | 'redo') {
+		if (sendingRef.current || queueEditing || currentKeyRef.current !== draftKey || attachmentHistory.current.key !== draftKey) return;
+		const history = attachmentHistory.current.history;
+		changeAttachments(direction === 'undo' ? history.undo(attachmentsRef.current, MAX_ATTACHMENTS) : history.redo(attachmentsRef.current));
+		refreshAttachmentHistory(value => value + 1);
 	}
 
 	function syncCompletions(value: string, start: number, end: number) {
@@ -623,6 +677,10 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			}
 			await pending;
 			applyDraftTransfer(useChatStore.getState().draftTransfer);
+			if (attachmentHistory.current.key === request.key && attachmentHistory.current.bridge === bridge) {
+				attachmentHistory.current.history.clear();
+				refreshAttachmentHistory(value => value + 1);
+			}
 			savePromptHistory(request.scope.cwd, value);
 			sendRequest.current = null;
 			if (!optimisticallyCleared && clearSubmittedDraft(draftsRef.current, request.key, { text: value, attachments: submittedAttachments })) {
@@ -727,8 +785,14 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 					{attachments.length > 0 && <div className="pd-composer-attachments" aria-label={t('composer.pendingAttachments')}>{attachments.map((attachment, index) => <div className={`pd-composer-attachment${attachment.kind === 'text' && attachment.source ? ' is-context' : ''}`} key={`${attachment.name}-${index}`}>
 						{attachment.kind === 'image' ? <button type="button" className="pd-composer-image-preview" aria-label={`${c('preview')}: ${attachment.name}`} onClick={(event) => setImagePreview({ index: attachments.slice(0, index).filter((item) => item.kind === 'image').length, trigger: event.currentTarget })}><img src={`data:${attachment.mimeType};base64,${attachment.data}`} alt="" /></button> : <span className="pd-composer-attachment-type">{attachment.source ? <Icon name={attachment.source.kind === 'session' ? 'message' : attachment.source.kind === 'directory' ? 'folder' : 'file'} width="16" height="16" /> : 'TXT'}</span>}
 						<HoverTooltip title={attachment.name} description={attachment.kind === 'text' && attachment.source ? `${attachment.source.workspace}\n${attachment.source.path}${attachment.source.truncated ? `\n${t('composer.contextTruncated')}` : ''}` : attachmentLabel(attachment, t)}><span className="pd-composer-attachment-name" tabIndex={0}>{attachment.name}<small>{attachmentLabel(attachment, t)}{attachment.kind === 'text' && attachment.source?.truncated ? ` · ${t('composer.contextTruncatedShort')}` : ''}</small></span></HoverTooltip>
-						<button type="button" onClick={() => { changeAttachments(attachmentsRef.current.filter((_, itemIndex) => itemIndex !== index)); textareaRef.current?.focus(); }} aria-label={t('composer.removeAttachment', { name: attachment.name })}><Icon name="close" width="14" height="14" /></button>
+						{canRestoreAttachmentText(attachment) && <HoverTooltip title={t('composer.restoreAttachmentText')}><button type="button" disabled={sending || queueEditing || inputLocked} onMouseDown={(event) => event.preventDefault()} onClick={() => restoreAttachmentText(attachment)} aria-label={`${t('composer.restoreAttachmentText')}: ${attachment.name}`}><Icon name="pencil" width="14" height="14" /></button></HoverTooltip>}
+						<button type="button" disabled={sending || queueEditing} onClick={() => removeAttachment(attachment)} aria-label={t('composer.removeAttachment', { name: attachment.name })}><Icon name="close" width="14" height="14" /></button>
 					</div>)}</div>}
+					{attachmentHistory.current.key === draftKey && (attachmentHistory.current.history.undoAttachment || attachmentHistory.current.history.redoAttachment) && <div className="pd-composer-attachment-history" role="group" aria-label={t('composer.attachmentHistory')}>
+						<span>{t('composer.attachmentHistory')}</span>
+						<button type="button" disabled={sending || queueEditing || !attachmentHistory.current.history.undoAttachment || attachments.length >= MAX_ATTACHMENTS} aria-label={t('composer.undoRemoveAttachment', { name: attachmentHistory.current.history.undoAttachment?.name ?? '' })} onClick={() => changeAttachmentHistory('undo')}>{t('composer.undoAttachment')}</button>
+						<button type="button" disabled={sending || queueEditing || !attachmentHistory.current.history.redoAttachment} aria-label={t('composer.redoRemoveAttachment', { name: attachmentHistory.current.history.redoAttachment?.name ?? '' })} onClick={() => changeAttachmentHistory('redo')}>{t('composer.redoAttachment')}</button>
+					</div>}
 					{attachmentJobs.length > 0 && <div className="pd-composer-attachment-jobs" aria-label={t('composer.attachmentJobs')}>{attachmentJobs.map((job) => (
 						<div key={job.id} className={`pd-composer-attachment-job is-${job.state}`}>
 							<Icon name={job.state === 'reading' ? 'loader' : 'file'} width="14" height="14" />

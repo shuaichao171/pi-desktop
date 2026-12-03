@@ -387,6 +387,7 @@ const bridge: AgentBridge = {
 		},
 	abort: () => invoke(IPC_CHANNELS.agentAbort),
 	newSession: (options) => invoke(IPC_CHANNELS.agentNewSession, options),
+	prewarmSession: (scope) => invoke(IPC_CHANNELS.agentPrewarmSession, scope),
 	onExtensionDialog,
 	onExtensionDialogClosed,
 	getPendingExtensionDialogs: () => invoke(IPC_CHANNELS.agentExtensionDialogPending),

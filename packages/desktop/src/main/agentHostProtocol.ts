@@ -84,6 +84,7 @@ export const AGENT_HOST_METHODS = [
 	'unloadSession',
 	'abort',
 	'newSession',
+	'prewarmSession',
 	'getRemoteSnapshot',
 	'clearRemoteFocus',
 	'remoteSwitchWorkspace',
