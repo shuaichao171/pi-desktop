@@ -13,7 +13,7 @@ interface RecordDelta {
 	unset: string[];
 	messages?: MessageEdit[];
 }
-const RECORD_FIELDS = ['parentId', 'title', 'task', 'model', 'state', 'startedAt', 'updatedAt', 'endedAt', 'activity', 'finalOutput', 'truncated', 'canCancel'] as const;
+const RECORD_FIELDS = ['parentId', 'title', 'task', 'model', 'state', 'startedAt', 'updatedAt', 'endedAt', 'activity', 'finalOutput', 'truncated', 'canCancel', 'hasLiveWork'] as const;
 
 /** Longest suffix of before matching a prefix of after, in linear time. */
 function overlap(before: string, after: string): number {
@@ -145,7 +145,7 @@ export function readCodexSubagentHistory(entries: readonly { type: string; custo
 		if (!retained.has(id) && retained.size >= 64) {
 			// Apply the live history budget when a child first appears, rather than
 			// slicing by first appearance after all its state changes were replayed.
-			const removable = [...retained.values()].find(old => old.state !== 'running' && old.state !== 'queued' && old.canCancel !== true
+			const removable = [...retained.values()].find(old => !(typeof old.hasLiveWork === 'boolean' ? old.hasLiveWork : old.state === 'running' || old.state === 'queued' || old.canCancel === true)
 				&& ![...retained.values()].some(child => child.parentId === old.id));
 			omittedRecords += 1;
 			if (!removable) continue;

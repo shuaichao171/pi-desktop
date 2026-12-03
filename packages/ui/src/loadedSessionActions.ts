@@ -44,13 +44,35 @@ export async function closeLoadedPane(paneId: number): Promise<void> {
 	await bridge?.closeSplitPane?.(paneId).catch(() => { /* Confirmation canceled. */ });
 }
 
-/** Startup: re-warm the persisted list in the background, dropping entries that no longer open. */
+let restoreEpoch = 0;
+let loadedSessionsSuspended = false;
+
+/** Startup or re-enable: re-warm the persisted list in the background, dropping entries that no longer open. */
 export async function restoreLoadedSessions(): Promise<void> {
 	const bridge = useChatStore.getState().bridge;
 	if (!bridge?.loadSession) return;
+	loadedSessionsSuspended = false;
+	const epoch = ++restoreEpoch;
 	if (bridge.describeSplitPanes) setLoadedPanes(await bridge.describeSplitPanes().catch(() => []));
 	for (const entry of [...getLoadedSessions().main]) {
-		try { await bridge.loadSession(entry.cwd, entry.path); }
-		catch { removeLoadedSession(entry.path); }
+		if (epoch !== restoreEpoch) return;
+		try {
+			await bridge.loadSession(entry.cwd, entry.path);
+			// A newer restore may share this in-flight load and has already pinned it.
+			// Only clean it up if the latest request still wants sessions suspended.
+			if (epoch !== restoreEpoch && loadedSessionsSuspended) await bridge.unloadSession?.(entry.path).catch(() => {});
+		}
+		catch {
+			if (epoch === restoreEpoch) removeLoadedSession(entry.path);
+		}
 	}
+}
+
+/** Turning off "Loaded sessions": unpin warm contexts in the agent while keeping the saved list intact for re-enabling. */
+export async function suspendLoadedSessions(): Promise<void> {
+	loadedSessionsSuspended = true;
+	restoreEpoch += 1;
+	const bridge = useChatStore.getState().bridge;
+	if (!bridge?.unloadSession) return;
+	await Promise.all(getLoadedSessions().main.map((entry) => bridge.unloadSession!(entry.path).catch(() => {})));
 }

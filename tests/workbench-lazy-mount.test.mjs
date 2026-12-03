@@ -125,6 +125,13 @@ function mountShell(storage, chatState = { appInfo: { platform: 'win32' }, cwd: 
 	const CONVERSATION_HEADER = Symbol('ConversationHeader');
 	const SIDEBAR = Symbol('Sidebar');
 	const SEARCH_DIALOG = Symbol('SearchDialog');
+	// 侧栏悬停与区域开关不属于工作台挂载测试；保持默认可见、未悬停状态。
+	const sidebarPeek = {
+		peekView: null,
+		closePeek() {}, onRailPointerEnter() {}, onRailPointerLeave() {}, onRailPointerDown() {}, onRailActivate() {},
+		onBridgePointerEnter() {}, onBridgePointerLeave() {},
+		surfaceFor: (_view, host) => ({ active: false, host, onPointerEnter() {}, onPointerLeave() {} }),
+	};
 	const context = {
 		exports: {}, document, window, navigator: { userAgent: 'Windows' }, localStorage: storage, URLSearchParams,
 		require: (specifier) => {
@@ -140,6 +147,8 @@ function mountShell(storage, chatState = { appInfo: { platform: 'win32' }, cwd: 
 			if (specifier === '../i18n') return { useT: () => ({ t: (key) => key }) };
 			if (specifier === './splitPaneRegions') return { useSplitPaneRegions: () => ({ paneIds: [], hostRef: { current: null } }), SPLIT_PANE_OPENED_EVENT: 'pi-split-pane-opened' };
 			if (specifier === '../useInterruptedRunResume') return { useInterruptedRunResume: () => {} };
+			if (specifier === '../sidebarSections') return { useSidebarSectionVisible: () => true };
+			if (specifier === './useSidebarPeek') return { useSidebarPeek: () => sidebarPeek };
 			if (specifier === '../useSessionNavigation') return { useSessionNavigation: () => ({ canGoBack: false, canGoForward: false, navigating: false, goBack: async () => {}, goForward: async () => {} }) };
 			if (specifier === '../workbenchReading') return workbenchReading;
 			if (specifier === '../shortcuts/bindings') return shortcutBindings;

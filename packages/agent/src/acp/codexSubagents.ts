@@ -17,6 +17,8 @@ export interface CodexSubagentRecord {
 	finalOutput?: string;
 	truncated?: boolean;
 	canCancel?: boolean;
+	/** Persist the live eviction guard; legacy activity receipts have no live child association. */
+	hasLiveWork?: boolean;
 }
 export interface CodexSubagentHistory { version: 1; records: CodexSubagentRecord[]; omittedRecords: number }
 
@@ -75,7 +77,10 @@ export class CodexSubagents {
 	constructor(onWorkChange?: (active: boolean) => void, onChange?: (history: CodexSubagentHistory) => void) { this.onWorkChange = onWorkChange; this.onChange = onChange; }
 
 	get history(): CodexSubagentHistory {
-		return { version: 1, omittedRecords: this.omittedRecords, records: Array.from(this.records.values(), record => ({ ...clone(record), canCancel: this.children.get(record.id)?.canCancel === true })) };
+		return { version: 1, omittedRecords: this.omittedRecords, records: Array.from(this.records.values(), record => {
+			const child = this.children.get(record.id);
+			return { ...clone(record), canCancel: child?.canCancel === true, hasLiveWork: Boolean(child?.running || child?.awaitingTurn || child?.canCancel) };
+		}) };
 	}
 
 	get fleet(): UiSubagentFleetSnapshot | null {

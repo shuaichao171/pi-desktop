@@ -199,3 +199,28 @@ test('invalid history identities cannot evict valid records from a full budget',
 	const validParentChange = readCodexSubagentHistory([...entries, entry(cycle[0])]);
 	assert.deepEqual(readCodexSubagentHistory([...entries, ...cycle.map(entry)]), validParentChange);
 });
+
+test('legacy activity receipts use the live eviction budget when replayed alongside native children', () => {
+	const entries = [], saved = new Map();
+	const tree = new CodexSubagents(undefined, history => {
+		for (const current of history.records) {
+			const previous = saved.get(current.id);
+			if (JSON.stringify(previous) === JSON.stringify(current)) continue;
+			entries.push(entry(codexSubagentEntry(current, previous)));
+			saved.set(current.id, current);
+		}
+	});
+	const send = (update) => tree.consume('root', { sessionId: 'root', update }, false, () => {}, () => {});
+	send({ sessionUpdate: 'subagent_update', sessionId: 'native', state: { state: 'running' } });
+	for (let index = 0; index < 65; index++) {
+		send({ sessionUpdate: 'tool_call', toolCallId: `start-${index}`,
+			rawInput: { agentThreadId: `legacy-${index}`, agentPath: `/root/legacy-${index}`, activityKind: 'started' } });
+	}
+	const expected = new CodexSubagents(); expected.restore(tree.history);
+	const replayed = readCodexSubagentHistory(entries);
+	assert.deepEqual(replayed, expected.history);
+	assert.ok(replayed.records.some(item => item.id === 'native'), 'a live native child must remain protected');
+	assert.ok(replayed.records.some(item => item.id === 'legacy-64'), 'the latest legacy activity must survive reopening');
+	assert.ok(!replayed.records.some(item => item.id === 'legacy-0'), 'old legacy activity has no live association to protect');
+	assert.equal(replayed.omittedRecords, 2);
+});

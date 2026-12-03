@@ -43,6 +43,13 @@ function mountSearch() {
       if (specifier === '../i18n') return { useT: () => ({ t: (value) => value }) };
       if (specifier === './splitPaneRegions') return { useSplitPaneRegions: () => ({ paneIds: [], hostRef: { current: null } }), SPLIT_PANE_OPENED_EVENT: 'pi-split-pane-opened' };
       if (specifier === '../useInterruptedRunResume') return { useInterruptedRunResume: () => {} };
+      if (specifier === '../sidebarSections') return { useSidebarSectionVisible: () => true };
+      if (specifier === './useSidebarPeek') return { useSidebarPeek: () => ({
+        peekView: null,
+        closePeek() {}, onRailPointerEnter() {}, onRailPointerLeave() {}, onRailPointerDown() {}, onRailActivate() {},
+        onBridgePointerEnter() {}, onBridgePointerLeave() {},
+        surfaceFor: (_view, host) => ({ active: false, host, onPointerEnter() {}, onPointerLeave() {} }),
+      }) };
       if (specifier === '../useSessionNavigation') return { useSessionNavigation: () => ({}) };
       if (specifier === '../workbenchReading') return { clampWorkbenchWidth };
       if (specifier === '../shortcuts/bindings') return shortcutBindings;
