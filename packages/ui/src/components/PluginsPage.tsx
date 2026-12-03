@@ -13,6 +13,7 @@ import { ConversationMarkdown } from './ConversationMarkdown';
 import { HoverTooltip } from './HoverTooltip';
 import { Icon } from './Icons';
 import { SegmentedIndicator } from './SegmentedIndicator';
+import type { SidebarPeekSurfaceProps } from './useSidebarPeek';
 import './pluginsPage.css';
 
 const KINDS: UiPluginResourceKind[] = ['extensions', 'skills', 'prompts', 'themes'];
@@ -130,7 +131,7 @@ function ResourceGroups({ resources, expanded, renderResource }: { resources: Ui
 	})}</div>;
 }
 
-export function PluginsPage({ active = true, navigationOpen = true, narrow = false, onNavigate }: { active?: boolean; navigationOpen?: boolean; narrow?: boolean; onNavigate?(): void }) {
+export function PluginsPage({ active = true, navigationOpen = true, narrow = false, onNavigate, peek }: { active?: boolean; navigationOpen?: boolean; narrow?: boolean; onNavigate?(): void; peek?: SidebarPeekSurfaceProps }) {
 	const { t, locale } = useT();
 	const copy = managementCopy(locale);
 	const bridge = useChatStore((state) => state.bridge);
@@ -366,13 +367,17 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 			})}</div></section>) : <div className="pd-plugin-empty"><Icon name="search" width="25" height="25" /><h2>{t('plugins.noMatches')}</h2><p>{t('plugins.recommendedEmptyHint')}</p>{query.trim() && <button type="button" className="pd-btn pd-plugin-button" onClick={() => setTab('discover')}>{t('plugins.searchInDiscover', { query: query.trim() })}<Icon name="arrowRight" width="14" height="14" /></button>}</div>}
 		</>;
 
-	return <main className="pd-main pd-plugins-page">
-		<aside id="pd-plugins-navigation" className={`pd-plugins-nav${navigationOpen ? ' is-open' : ''}${narrow ? ' is-narrow' : ''}`} hidden={!navigationOpen} inert={!navigationOpen} aria-label={t('plugins.customize')}>
+	const peeking = Boolean(!navigationOpen && peek?.active);
+	const sidebarVisible = navigationOpen || peeking;
+	const sidebar = <aside id="pd-plugins-navigation" className={`pd-plugins-nav${navigationOpen ? ' is-open' : ''}${narrow && !peeking ? ' is-narrow' : ''}${peeking ? ' is-peeking' : ''}`} data-tooltip-rail={peeking ? '' : undefined} hidden={!sidebarVisible} inert={!sidebarVisible} aria-label={t('plugins.customize')} onPointerEnter={peeking ? peek?.onPointerEnter : undefined} onPointerLeave={peeking ? peek?.onPointerLeave : undefined}>
 			<h2>{t('plugins.customize')}</h2>
 			<nav aria-label={t('plugins.views')}><button type="button" className={`pd-plugins-nav-catalog${!detail && (tab !== 'installed' || kind !== 'skills') ? ' is-active' : ''}`} onClick={() => { switchTab('recommended'); onNavigate?.(); }}><Icon name="plugins" width="18" height="18" /><span>{t('plugins.title')}</span></button><button type="button" className={`pd-plugins-nav-skills${!detail && tab === 'installed' && kind === 'skills' ? ' is-active' : ''}`} onClick={() => navigateLibrary(true)}><Icon name="box" width="18" height="18" /><span>{t('plugins.kind.skills')}</span></button></nav>
 			<button type="button" className="pd-plugins-nav-installed" onClick={() => navigateLibrary()}><span>{t('plugins.installed')}</span><span>{installedPackages.length}</span></button>
 			<div className="pd-plugins-nav-packages">{installedPackages.map((item) => <button type="button" key={packageKey(item)} className={`pd-plugins-nav-package${detailKey === packageKey(item) ? ' is-active' : ''}`} aria-current={detailKey === packageKey(item) ? 'page' : undefined} title={`${item.name} · ${t(`plugins.scope.${item.scope}`)}`} onClick={() => showDetail(item)}><PluginAvatar source={item.source} small /><span>{item.name}</span>{item.scope === 'project' && <Icon name="folder" width="12" height="12" />}</button>)}{!installedPackages.length && <p className="pd-plugins-nav-empty">{t(loading ? 'plugins.loading' : 'plugins.navEmpty')}</p>}</div>
-		</aside>
+		</aside>;
+
+	return <main className="pd-main pd-plugins-page">
+		{peeking && peek?.host ? createPortal(sidebar, peek.host) : sidebar}
 		<div className="pd-plugins-scroll" ref={scrollRef}><div className="pd-plugins-content">
 			{detail ? <>
 				<button type="button" className="pd-btn pd-plugin-button is-ghost pd-plugin-back" onClick={backToList}><Icon name="arrowLeft" width="15" height="15" />{t('plugins.back')}</button>

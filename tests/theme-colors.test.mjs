@@ -12,7 +12,7 @@ const luminance = color => {
   return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
 };
 const ratio = (a, b) => (Math.max(luminance(a), luminance(b)) + 0.05) / (Math.min(luminance(a), luminance(b)) + 0.05);
-const backgrounds = ['bg', 'sidebar', 'header', 'surface', 'surface-hover', 'surface-raised', 'surface-muted', 'selected', 'user-surface', 'code-surface'];
+const backgrounds = ['bg', 'sidebar', 'sidebar-peek', 'sidebar-peek-hover', 'sidebar-peek-selected', 'sidebar-peek-surface', 'sidebar-peek-tab', 'header', 'surface', 'surface-hover', 'surface-raised', 'surface-muted', 'selected', 'user-surface', 'code-surface'];
 
 test('saved neutral default migrates to brighter text while edited/custom palettes retain their ink', () => {
   const old = { preset:'default',accent:'#ffffff',surface:'#161616',ink:'#d4d4d4',contrast:50 };
@@ -105,6 +105,7 @@ test('generated palettes keep text and brand buttons readable across presets and
     }
     for (const choice of choices) {
       const tokens = buildThemeTokens(choice, mode);
+      assert.notEqual(tokens['--pd-sidebar-peek'], tokens['--pd-sidebar'], 'temporary sidebars remain distinct from docked sidebars');
       assert.deepEqual(Object.keys(tokens).sort(), tokenNames, 'every custom palette owns the same token set');
       for (const value of Object.values(tokens)) assert.match(value, /^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/, 'custom output cannot inject arbitrary CSS');
       assert.ok(['#000000', '#ffffff'].includes(tokens['--pd-brand-ink']));

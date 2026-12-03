@@ -15,6 +15,7 @@ import type { SearchCommand } from './SearchDialog';
 import type { ThemePreference } from './SettingsPanel';
 import { AutomationPage, ChatCommitDialog, PluginsPage, RemoteControlPage, SearchDialog, SettingsPanel, WorkbenchSidePane, preloadLazySurfaces } from './lazySurfaces';
 import { Sidebar } from './Sidebar';
+import { useSidebarPeek } from './useSidebarPeek';
 import { Icon } from './Icons';
 import { CcSwitchImportReceiver } from './CcSwitchImportReceiver';
 import { HoverTooltip } from './HoverTooltip';
@@ -47,6 +48,7 @@ import type { ModelManagementTarget } from '../modelManagement';
 import './shellMotion.css';
 import './paiWindow.css';
 import './notificationCenter.css';
+import './sidebarPeek.css';
 
 const NARROW_WINDOW_QUERY = '(max-width: 880px)';
 // Stable elements: a fresh JSX value each render would re-render the composer's notice slot.
@@ -140,20 +142,26 @@ export function AppShell() {
 	const [automationsMounted, setAutomationsMounted] = useState(false);
 	const [pluginsMounted, setPluginsMounted] = useState(false);
 	const [remoteMounted, setRemoteMounted] = useState(false);
-	useLayoutEffect(() => {
-		if (mainView === 'automations') setAutomationsMounted(true);
-		else if (mainView === 'plugins') setPluginsMounted(true);
-		else if (mainView === 'remote') setRemoteMounted(true);
-	}, [mainView]);
 	const sidebarOpen = narrow ? sidebarDrawer === mainView : desktopSidebars[mainView];
+	const peekEnabled = !sidebarOpen && !settingsOpen && !searchOpen && !paiMode && !paneMode;
+	const sidebarPeek = useSidebarPeek(peekEnabled);
+	const [peekHost, setPeekHost] = useState<HTMLDivElement | null>(null);
+	useLayoutEffect(() => {
+		if (mainView === 'automations' || sidebarPeek.peekView === 'automations') setAutomationsMounted(true);
+		if (mainView === 'plugins' || sidebarPeek.peekView === 'plugins') setPluginsMounted(true);
+		if (mainView === 'remote' || sidebarPeek.peekView === 'remote') setRemoteMounted(true);
+	}, [mainView, sidebarPeek.peekView]);
+	useEffect(() => sidebarPeek.closePeek(), [mainView, narrow, sidebarPeek.closePeek]);
 	const chatSidebarOpen = mainView === 'chat' && sidebarOpen;
 	// Page navigation is explicit and idempotent. Home reveals the mounted chat,
 	// preserving its session, draft and scroll position; it never starts a session.
 	function openActivityView(view: MainView) {
+		sidebarPeek.onRailActivate(view);
 		setMainView(view);
 		setSidebarDrawer(null);
 	}
 	function toggleSidebar() {
+		sidebarPeek.closePeek();
 		if (narrow) setSidebarDrawer((view) => view === mainView ? null : mainView);
 		else setDesktopSidebars((open) => ({ ...open, [mainView]: !open[mainView] }));
 	}
@@ -627,17 +635,25 @@ export function AppShell() {
 				mainView={mainView}
 				onOpenView={openActivityView}
 				showRemote={!paiMode && !paneMode}
+				peekEnabled={peekEnabled}
+				peekView={sidebarPeek.peekView}
+				onHoverViewStart={sidebarPeek.onRailPointerEnter}
+				onHoverViewEnd={sidebarPeek.onRailPointerLeave}
+				onPressView={sidebarPeek.onRailPointerDown}
 				onOpenSettings={() => { setSidebarDrawer(null); setSettingsInitialPage('general'); setSettingsOpen(true); }}
 			/>
+			<div ref={setPeekHost} className="pd-sidebar-peek-host" />
+			{sidebarPeek.peekView !== null && <div className="pd-sidebar-peek-bridge" aria-hidden="true" onPointerEnter={sidebarPeek.onBridgePointerEnter} onPointerLeave={sidebarPeek.onBridgePointerLeave} />}
 				<Sidebar
 					projectRevealRequest={projectRevealRequest}
 					open={chatSidebarOpen}
+					peek={sidebarPeek.surfaceFor('chat')}
 					focusedChats={focusedChats}
 					onFocusedChatsChange={setFocusedChats}
 					narrow={narrow}
 					onNavigate={() => openActivityView('chat')}
 					sessionsActive={mainView === 'chat'}
-					onOpenTerminal={() => { setMainView('chat'); setWorkbenchOpen(true); setTerminalRequest(value => value + 1); }}
+					onOpenTerminal={() => { openActivityView('chat'); setWorkbenchOpen(true); setTerminalRequest(value => value + 1); }}
 				/>
 			{!narrow && chatSidebarOpen && <div className="pd-sidebar-resize" role="separator" aria-label={t('app.resizeSidebar')} aria-orientation="vertical" aria-valuemin={MIN_SIDEBAR_WIDTH} aria-valuemax={MAX_SIDEBAR_WIDTH} aria-valuenow={sidebarWidth} tabIndex={0} onPointerDown={startResize} onPointerMove={moveResize} onPointerUp={stopResize} onPointerCancel={stopResize} onLostPointerCapture={stopResize} onKeyDown={(event) => {
 				if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
@@ -655,9 +671,9 @@ export function AppShell() {
 					<div key={paneId} data-pane-id={paneId} className="pd-split-pane-region" />,
 				])}
 			</div>}
-			{automationsMounted && <div className="pd-page-host" hidden={mainView !== 'automations'} inert={mainView !== 'automations'}><ScopedErrorBoundary scope="automation"><Suspense fallback={null}><AutomationPage active={mainView === 'automations'} navigationOpen={mainView === 'automations' && sidebarOpen} narrow={narrow} onNavigate={() => setSidebarDrawer(null)} onOpenSession={async (cwd, path) => { const selected = await useChatStore.getState().selectSession(cwd, path); if (selected) { setSearchMessageTarget(null); openActivityView('chat'); } return selected; }} /></Suspense></ScopedErrorBoundary></div>}
-			{pluginsMounted && <div className="pd-page-host" hidden={mainView !== 'plugins'} inert={mainView !== 'plugins'}><ScopedErrorBoundary scope="plugins"><Suspense fallback={null}><PluginsPage active={mainView === 'plugins'} navigationOpen={mainView === 'plugins' && sidebarOpen} narrow={narrow} onNavigate={() => setSidebarDrawer(null)} /></Suspense></ScopedErrorBoundary></div>}
-			{remoteMounted && <div className="pd-page-host" hidden={mainView !== 'remote'} inert={mainView !== 'remote'}><ScopedErrorBoundary scope="settings"><Suspense fallback={null}><RemoteControlPage navigationOpen={mainView === 'remote' && sidebarOpen} narrow={narrow} /></Suspense></ScopedErrorBoundary></div>}
+			{automationsMounted && <div className="pd-page-host" hidden={mainView !== 'automations'} inert={mainView !== 'automations'}><ScopedErrorBoundary scope="automation"><Suspense fallback={null}><AutomationPage active={mainView === 'automations'} navigationOpen={mainView === 'automations' && sidebarOpen} peek={sidebarPeek.surfaceFor('automations', peekHost)} narrow={narrow} onNavigate={() => openActivityView('automations')} onOpenSession={async (cwd, path) => { const selected = await useChatStore.getState().selectSession(cwd, path); if (selected) { setSearchMessageTarget(null); openActivityView('chat'); } return selected; }} /></Suspense></ScopedErrorBoundary></div>}
+			{pluginsMounted && <div className="pd-page-host" hidden={mainView !== 'plugins'} inert={mainView !== 'plugins'}><ScopedErrorBoundary scope="plugins"><Suspense fallback={null}><PluginsPage active={mainView === 'plugins'} navigationOpen={mainView === 'plugins' && sidebarOpen} peek={sidebarPeek.surfaceFor('plugins', peekHost)} narrow={narrow} onNavigate={() => openActivityView('plugins')} /></Suspense></ScopedErrorBoundary></div>}
+			{remoteMounted && <div className="pd-page-host" hidden={mainView !== 'remote'} inert={mainView !== 'remote'}><ScopedErrorBoundary scope="settings"><Suspense fallback={null}><RemoteControlPage navigationOpen={mainView === 'remote' && sidebarOpen} peek={sidebarPeek.surfaceFor('remote', peekHost)} narrow={narrow} /></Suspense></ScopedErrorBoundary></div>}
 			{/* Pages without a composer keep notices at the top of the view. */}
 			<div className="pd-notification-center">{mainView !== 'chat' && <><OperationFeedback /><UpdateNotice /></>}<div ref={setNotificationTarget} className="pd-extension-notification-slot" /></div>
 			</div>

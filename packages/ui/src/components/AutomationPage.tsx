@@ -13,6 +13,7 @@ import { HoverTooltip } from './HoverTooltip';
 import { Icon } from './Icons';
 import { SegmentedIndicator } from './SegmentedIndicator';
 import { ReasoningSlider } from './ReasoningSlider';
+import type { SidebarPeekSurfaceProps } from './useSidebarPeek';
 import './automationPage.css';
 import { formatDate } from '../dateFormat';
 
@@ -255,7 +256,7 @@ function AutomationEditor({ initial, workspaces, models, busy, active, error, on
 	</Modal>;
 }
 
-export function AutomationPage({ onOpenSession, active = true, navigationOpen = true, narrow = false, onNavigate }: { onOpenSession(cwd: string, path: string): Promise<boolean>; active?: boolean; navigationOpen?: boolean; narrow?: boolean; onNavigate?(): void }) {
+export function AutomationPage({ onOpenSession, active = true, navigationOpen = true, narrow = false, onNavigate, peek }: { onOpenSession(cwd: string, path: string): Promise<boolean>; active?: boolean; navigationOpen?: boolean; narrow?: boolean; onNavigate?(): void; peek?: SidebarPeekSurfaceProps }) {
 	const { t, locale } = useT();
 	const copy = managementCopy(locale);
 	const bridge = useChatStore((state) => state.bridge);
@@ -344,7 +345,10 @@ export function AutomationPage({ onOpenSession, active = true, navigationOpen = 
 	const modelByKey = useMemo(() => new Map(models.map((model) => [JSON.stringify([model.provider, model.id]), model])), [models]);
 	const visible = snapshot.automations.filter((task) => (filter === 'all' || taskGroup(task) === filter) && `${task.name} ${task.prompt} ${task.cwd}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
 	const selectedTask = selectedTaskId ? taskById.get(selectedTaskId) : undefined;
-	useEffect(() => { if (searchOpen && active && navigationOpen) searchRef.current?.focus(); }, [searchOpen, active, navigationOpen]);
+	const peeking = Boolean(!navigationOpen && peek?.active);
+	const sidebarVisible = navigationOpen || peeking;
+	// Focus only when the user opens search; a hover preview must not steal typing focus.
+	useEffect(() => { if (searchOpen) searchRef.current?.focus(); }, [searchOpen]);
 	useEffect(() => { if (query.trim() || filter !== 'all') setCollapsed({ active: false, paused: false, completed: false }); }, [query, filter]);
 	useEffect(() => { if (selectedTaskId && !loading && !taskById.has(selectedTaskId)) setSelectedTaskId(null); }, [selectedTaskId, taskById, loading]);
 	const historyTask = historyId && historyId !== 'all' ? taskById.get(historyId) : undefined;
@@ -356,8 +360,7 @@ export function AutomationPage({ onOpenSession, active = true, navigationOpen = 
 		row?.scrollIntoView({ block: 'center' }); row?.focus({ preventScroll: true });
 	}, [historyId, selectedRunId, active]);
 
-	return <main className="pd-main pd-automation-page">
-		<aside id="pd-automation-navigation" className={`pd-automation-sidebar${navigationOpen ? ' is-open' : ''}${narrow ? ' is-narrow' : ''}`} hidden={!navigationOpen} inert={!navigationOpen} aria-label={t('automation.taskList')}>
+	const sidebar = <aside id="pd-automation-navigation" className={`pd-automation-sidebar${navigationOpen ? ' is-open' : ''}${narrow && !peeking ? ' is-narrow' : ''}${peeking ? ' is-peeking' : ''}`} data-tooltip-rail={peeking ? '' : undefined} hidden={!sidebarVisible} inert={!sidebarVisible} aria-label={t('automation.taskList')} onPointerEnter={peeking ? peek?.onPointerEnter : undefined} onPointerLeave={peeking ? peek?.onPointerLeave : undefined}>
 			<header className="pd-automation-sidebar-heading">
 				<h1>{t('automation.taskList')}</h1>
 				<HoverTooltip title={t('automation.filter')}><button type="button" className={'pd-icon-button pd-automation-filter-toggle' + (filter !== 'all' ? ' is-active' : '')} aria-label={t('automation.filter')} aria-expanded={filterOpen} onClick={() => setFilterOpen((value) => !value)}><Icon name="filter" width="17" height="17" /></button></HoverTooltip>
@@ -386,7 +389,10 @@ export function AutomationPage({ onOpenSession, active = true, navigationOpen = 
 				</>}
 			</div>
 			<button type="button" className="pd-automation-sidebar-history" onClick={() => showHistory('all')} disabled={loading}><Icon name="clock" width="16" height="16" />{t('automation.history')}</button>
-		</aside>
+		</aside>;
+
+	return <main className="pd-main pd-automation-page">
+		{peeking && peek?.host ? createPortal(sidebar, peek.host) : sidebar}
 		<div className="pd-automation-scroll"><div className={'pd-automation-content' + (selectedTask ? ' has-selection' : '')}>
 			{(error || snapshot.error || catalogError) && <div className="pd-automation-error" role="alert">{error || snapshot.error || catalogError}<button type="button" onClick={() => setRetry((value) => value + 1)} disabled={busy}>{t('automation.retry')}</button></div>}
 			{selectedTask ? <>

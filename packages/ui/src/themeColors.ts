@@ -63,7 +63,9 @@ const LEGACY_DEFAULT_GENERATIONS: Array<Record<ColorMode, ThemeColors>> = [
 // inline overrides, while these values also support an accurate default preview.
 const DEFAULT_TOKENS: Record<ColorMode, Record<string, string>> = {
 	dark: {
-		'--pd-bg': '#161616', '--pd-sidebar': '#1c1c1c', '--pd-sidebar-hover': '#2e2e2e', '--pd-sidebar-selected': '#383838', '--pd-sidebar-surface': '#262626', '--pd-sidebar-tab': '#161616', '--pd-header': '#161616', '--pd-surface': '#222222',
+		'--pd-bg': '#161616', '--pd-sidebar': '#1c1c1c', '--pd-sidebar-hover': '#2e2e2e', '--pd-sidebar-selected': '#383838', '--pd-sidebar-surface': '#262626', '--pd-sidebar-tab': '#161616',
+		'--pd-sidebar-peek': '#2d2d2d', '--pd-sidebar-peek-hover': '#3b3b3b', '--pd-sidebar-peek-selected': '#454545', '--pd-sidebar-peek-surface': '#393939', '--pd-sidebar-peek-border': '#464646', '--pd-sidebar-peek-tab': '#222222',
+		'--pd-header': '#161616', '--pd-surface': '#222222',
 		'--pd-surface-hover': '#2d2d2d', '--pd-selected': '#2d2d2d', '--pd-border': '#363636', '--pd-border-soft': '#2c2c2c',
 		'--pd-text': '#e5e5e5', '--pd-text-subtle': '#b8b8b8', '--pd-text-weak': '#999999',
 		'--pd-brand': '#8aa4f8', '--pd-brand-hover': '#a6bafa', '--pd-brand-ink': '#000000',
@@ -76,7 +78,9 @@ const DEFAULT_TOKENS: Record<ColorMode, Record<string, string>> = {
 		'--pd-assistant-mark-bg': '#ffffff14', '--pd-brand-mark-bg': '#ffffff12',
 	},
 	light: {
-		'--pd-bg': '#f8f8f8', '--pd-sidebar': '#ececee', '--pd-sidebar-hover': '#e1e1e3', '--pd-sidebar-selected': '#d9d9de', '--pd-sidebar-surface': '#e5e5e7', '--pd-sidebar-tab': '#f8f8f8', '--pd-header': '#f8f8f8', '--pd-surface': '#f1f1f1',
+		'--pd-bg': '#f8f8f8', '--pd-sidebar': '#ececee', '--pd-sidebar-hover': '#e1e1e3', '--pd-sidebar-selected': '#d9d9de', '--pd-sidebar-surface': '#e5e5e7', '--pd-sidebar-tab': '#f8f8f8',
+		'--pd-sidebar-peek': '#ffffff', '--pd-sidebar-peek-hover': '#f1f1f4', '--pd-sidebar-peek-selected': '#e6e6ec', '--pd-sidebar-peek-surface': '#e8e8ec', '--pd-sidebar-peek-border': '#d8d8df', '--pd-sidebar-peek-tab': '#f2f2f5',
+		'--pd-header': '#f8f8f8', '--pd-surface': '#f1f1f1',
 		'--pd-surface-hover': '#ececec', '--pd-selected': '#e5e5e5', '--pd-border': '#e0e0e0', '--pd-border-soft': '#e9e9e9',
 		'--pd-text': '#262626', '--pd-text-subtle': '#666666', '--pd-text-weak': '#767676',
 		'--pd-brand': '#4a5fc1', '--pd-brand-hover': '#3d50a8', '--pd-brand-ink': '#ffffff',
@@ -236,6 +240,12 @@ export function buildThemeTokens(choice: ThemeColorChoice, mode: ColorMode): Rec
 	const sidebarHover = safeSurface(mix(sidebar, direction, light ? 0.05 : 0.1));
 	const sidebarSurface = safeSurface(mix(sidebar, direction, light ? 0.03 : 0.05));
 	const sidebarTab = safeSurface(mix(sidebar, bg, 0.62));
+	const sidebarPeek = light ? safeSurface(mix(bg, '#ffffff', 0.88)) : safeSurface(tone(0.075 + strength * 0.045));
+	const sidebarPeekHover = safeSurface(mix(sidebarPeek, direction, light ? 0.055 : 0.095));
+	const sidebarPeekSelected = safeSurface(mix(sidebarPeek, direction, light ? 0.095 : 0.14));
+	const sidebarPeekSurface = safeSurface(mix(sidebarPeek, direction, light ? 0.08 : 0.075));
+	const sidebarPeekBorder = mix(sidebarPeek, direction, light ? 0.15 : 0.16);
+	const sidebarPeekTab = safeSurface(mix(sidebarPeek, light ? direction : bg, light ? 0.045 : 0.42));
 	// zcode keeps the header on the chat surface itself — only the divider
 	// line separates them, so custom presets derive header straight from bg.
 	const header = bg;
@@ -245,7 +255,7 @@ export function buildThemeTokens(choice: ThemeColorChoice, mode: ColorMode): Rec
 	const dialog = light ? safeSurface(mix(bg, '#ffffff', 0.8)) : surface;
 	const dialogInset = light ? safeSurface(tone(0.012 + strength * 0.012)) : surface;
 	const field = light ? safeSurface(mix(bg, '#ffffff', 0.9)) : bg;
-	const backgrounds = [bg, surface, raised, hover, selected, user, code, sidebar, header, muted, dialog, dialogInset, field];
+	const backgrounds = [bg, surface, raised, hover, selected, user, code, sidebar, sidebarPeek, sidebarPeekHover, sidebarPeekSelected, sidebarPeekSurface, sidebarPeekTab, header, muted, dialog, dialogInset, field];
 	const text = readable(colors.ink, backgrounds, 7);
 	const subtle = readable(mix(bg, text, 0.72), backgrounds, 4.5);
 	const weak = readable(mix(bg, text, 0.54), backgrounds, 3);
@@ -255,6 +265,7 @@ export function buildThemeTokens(choice: ThemeColorChoice, mode: ColorMode): Rec
 	return {
 		'--pd-bg': bg, '--pd-sidebar': sidebar, '--pd-header': header,
 		'--pd-sidebar-hover': sidebarHover, '--pd-sidebar-selected': sidebarHover, '--pd-sidebar-surface': sidebarSurface, '--pd-sidebar-tab': sidebarTab,
+		'--pd-sidebar-peek': sidebarPeek, '--pd-sidebar-peek-hover': sidebarPeekHover, '--pd-sidebar-peek-selected': sidebarPeekSelected, '--pd-sidebar-peek-surface': sidebarPeekSurface, '--pd-sidebar-peek-border': sidebarPeekBorder, '--pd-sidebar-peek-tab': sidebarPeekTab,
 		'--pd-surface': surface, '--pd-surface-hover': hover, '--pd-selected': selected,
 		'--pd-border': border, '--pd-border-soft': tone(0.07 + strength * 0.10),
 		'--pd-text': text, '--pd-text-subtle': subtle, '--pd-text-weak': weak,

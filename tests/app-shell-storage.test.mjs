@@ -41,6 +41,7 @@ function mountShell(storage, chatState = { appInfo: { platform: 'win32' } }) {
       if (specifier === '../useInterruptedRunResume') return { useInterruptedRunResume: () => {} };
       if (specifier === '../useSessionNavigation') return { useSessionNavigation: () => ({}) };
       if (specifier === '../sidebarSections') return { useSidebarSectionVisible: () => true };
+      if (specifier === './useSidebarPeek') return { useSidebarPeek: () => ({ peekView: null, closePeek() {}, onRailActivate() {}, surfaceFor: () => ({ active: false }) }) };
       if (specifier === '../workbenchReading') return workbenchReading;
       if (specifier === '../shortcuts/bindings') return shortcutBindings;
       if (specifier === '../taskNotificationSound') return taskNotificationSound;

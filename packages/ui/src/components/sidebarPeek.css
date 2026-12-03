@@ -1,0 +1,70 @@
+/* Floating hover-peek sidebar shown when hovering left-rail view buttons while collapsed.
+ * Uses a distinct elevated surface (--pd-sidebar-peek) so it clearly reads as a temporary
+ * floating preview rather than the docked sidebar (--pd-sidebar). */
+.pd-sidebar-peek-host {
+  display: contents;
+}
+
+.pd-sidebar-peek-bridge {
+  position: absolute;
+  top: var(--pd-top-bar-height, 36px);
+  bottom: 0;
+  left: 48px;
+  z-index: calc(var(--pd-z-popover) - 1);
+  width: 10px;
+}
+
+.pd-activity-bar .pd-activity-item[data-peeking='true']:not(.is-active) {
+  background: var(--pd-sidebar-hover);
+  color: var(--pd-text);
+}
+
+.pd-app-body :is(.pd-sidebar, .pd-automation-sidebar, .pd-plugins-nav, .pd-remote-sidebar).is-peeking {
+  --pd-sidebar: var(--pd-sidebar-peek);
+  --pd-sidebar-hover: var(--pd-sidebar-peek-hover);
+  --pd-sidebar-selected: var(--pd-sidebar-peek-selected);
+  --pd-sidebar-surface: var(--pd-sidebar-peek-surface);
+  --pd-sidebar-tab: var(--pd-sidebar-peek-tab);
+  --pd-sidebar-active: var(--pd-sidebar-peek-selected);
+  position: absolute;
+  top: calc(var(--pd-top-bar-height, 36px) + 6px);
+  bottom: 6px;
+  left: 54px;
+  z-index: var(--pd-z-popover);
+  display: flex;
+  flex: none;
+  width: min(var(--pd-sidebar-width, 274px), calc(100% - 62px));
+  max-width: calc(100% - 62px);
+  height: auto;
+  border: 1px solid var(--pd-sidebar-peek-border);
+  border-radius: var(--pd-radius-lg);
+  background: var(--pd-sidebar-peek);
+  box-shadow: var(--pd-shadow-popover);
+  transform: none;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: none;
+  animation: pd-sidebar-peek-enter var(--pd-motion-fast) var(--pd-ease-enter) both;
+}
+
+.pd-app-body .pd-sidebar.is-peeking {
+  padding-top: 4px;
+}
+
+@keyframes pd-sidebar-peek-enter {
+  from {
+    opacity: 0;
+    translate: -6px 0;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pd-app-body :is(.pd-sidebar, .pd-automation-sidebar, .pd-plugins-nav, .pd-remote-sidebar).is-peeking {
+    animation: none;
+  }
+}
