@@ -51,6 +51,23 @@ export default async function filePreviewTabs(review) {
   await review.reloadWithFixture(`(${installFilePreviewTabs.toString()})()`);
   await review.viewport(1440, 1000);
   await review.reducedMotion(true);
+  // Cover the single-file close path in both the docked pane and narrow overlay.
+  for (const pinned of [false, true]) {
+    await review.viewport(pinned ? 680 : 1440, 1000);
+    await link('Report');
+    await review.waitFor(`Boolean(document.querySelector('${active} .pd-result-file-preview-markdown strong'))`);
+    if (pinned) await review.click('.pd-workbench-tab.is-active .pd-workbench-tab-pin');
+    await review.click('.pd-workbench-tab.is-active .pd-workbench-tab-close:not(.pd-workbench-tab-pin)');
+    await review.waitFor('!document.querySelector(".pd-workbench").classList.contains("is-open")');
+    await review.assert('document.querySelector(".pd-workbench").getAttribute("aria-hidden")==="true" && !document.querySelector(".pd-workbench-tab[data-tab-kind=file]") && !document.querySelector(".pd-workbench-scrim.is-open")', 'Closing the only file hides the pane and overlay without retaining the closed file');
+    await review.waitFor('document.activeElement.matches(".pd-conversation-tabs-btn")');
+    await review.screenshot(pinned ? 'file-preview-last-pinned-closed' : 'file-preview-last-tab-closed');
+    await review.click('.pd-conversation-tabs-btn');
+    await review.assert('document.querySelectorAll(".pd-workbench-tab").length===1 && document.querySelector(".pd-workbench-tab.is-active")?.dataset.tabKind==="launcher"', 'Explicit reopening does not resurrect the closed file');
+    await review.click('.pd-workbench-tab-close');
+    await review.assert('!document.querySelector(".pd-workbench").classList.contains("is-open")', 'The sole launcher still closes in one click');
+  }
+  await review.viewport(1440, 1000);
   await link('Code 650');
   await review.waitFor(visibleLocation(650));
   await review.assert('document.querySelector(".pd-workbench-tab.is-active")?.dataset.tabKind === "file" && document.querySelector(".pd-workbench-tab.is-active").classList.contains("is-preview") && !document.querySelector("dialog.pd-result-file-preview") && window.__fileTabs.actions.length === 0', 'File links open a replaceable workbench preview without a modal or external launch');

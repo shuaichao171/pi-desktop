@@ -346,9 +346,8 @@ export function updateWorkbenchTab(
 }
 
 /**
- * Closes a tab. Closing a non-launcher last tab resets to a fresh launcher tab;
- * closing the sole launcher tab signals `{ shouldClosePane: true }` so the
- * right-side workbench folds away cleanly.
+ * Closing the last tab folds away the workbench. Reset content tabs to a fresh
+ * launcher for the next explicit open so a closed file or tool does not reappear.
  */
 export function closeWorkbenchTab(
 	state: WorkbenchTabsState,
@@ -362,7 +361,7 @@ export function closeWorkbenchTab(
 		if (target.kind === 'launcher') {
 			return { state, shouldClosePane: true };
 		}
-		return { state: createInitialWorkbenchTabs(launcherTitle), shouldClosePane: false };
+		return { state: createInitialWorkbenchTabs(launcherTitle), shouldClosePane: true };
 	}
 	const remaining = state.tabs.filter((item) => item.id !== id);
 	const nextActive = state.activeId === id

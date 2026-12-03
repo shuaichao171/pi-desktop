@@ -13,6 +13,7 @@ import {
 	openHtmlWorkbenchTab,
 	openNewLauncherWorkbenchTab,
 	openPageWorkbenchTab,
+	openResultFileWorkbenchTab,
 	openSingletonWorkbenchTab,
 	openWebWorkbenchTab,
 	updateWorkbenchTab,
@@ -154,19 +155,37 @@ test('subagents share the workbench with page drafts and restore as a singleton 
 	assert.equal(closed.state.tabs.find(item => item.id === page.id).content, 'Keep this draft');
 });
 
-test('closing the last non-launcher tab resets to launcher, and closing the sole launcher tab closes the pane', () => {
+test('closing the last tab closes the pane and clears content before reopening', () => {
 	let state = createInitialWorkbenchTabs('新标签页');
 	const soleLauncherClose = closeWorkbenchTab(state, state.activeId, '新标签页');
 	assert.equal(soleLauncherClose.shouldClosePane, true);
 
-	state = openSingletonWorkbenchTab(state, 'git', '变更');
-	const lastToolClose = closeWorkbenchTab(state, state.activeId, '新标签页');
-	assert.equal(lastToolClose.shouldClosePane, false);
-	assert.equal(lastToolClose.state.tabs.length, 1);
-	assert.equal(getActiveWorkbenchTab(lastToolClose.state).kind, 'launcher');
+	const lastTabStates = [
+		...['git', 'terminal', 'files', 'command', 'subagents'].map(kind => openSingletonWorkbenchTab(state, kind, kind)),
+		openFileWorkbenchTab(state, 'README.md'),
+		openResultFileWorkbenchTab(state, { cwd: '/work', path: '/outside/SKILL.md' }),
+		openHtmlWorkbenchTab(state, { cwd: '/work', path: 'report.html' }),
+		openWebWorkbenchTab(state, 'https://example.com'),
+		openPageWorkbenchTab(state, 'notes.md'),
+	];
+	for (const opened of lastTabStates) {
+		const closed = closeWorkbenchTab(opened, opened.activeId, '新标签页');
+		assert.equal(closed.shouldClosePane, true, getActiveWorkbenchTab(opened).kind);
+		assert.equal(closed.state.tabs.length, 1);
+		assert.equal(getActiveWorkbenchTab(closed.state).kind, 'launcher');
+		const store = new WorkbenchTabsStore();
+		store.write('/work', closed.state);
+		const restored = new WorkbenchTabsStore(store.serialize()).read('/work', '新标签页');
+		assert.deepEqual(restored.tabs.map(tab => tab.kind), ['launcher']);
+	}
+});
 
-	state = openSingletonWorkbenchTab(lastToolClose.state, 'git', '变更');
+test('closing a tab keeps the pane open while other tabs remain', () => {
+	let state = openSingletonWorkbenchTab(createInitialWorkbenchTabs('新标签页'), 'git', '变更');
 	state = openSingletonWorkbenchTab(state, 'terminal', '终端');
+	const closeInactive = closeWorkbenchTab(state, state.tabs[0].id, '新标签页');
+	assert.equal(closeInactive.shouldClosePane, false);
+	assert.equal(closeInactive.state.activeId, state.activeId);
 	const closeActive = closeWorkbenchTab(state, state.activeId, '新标签页');
 	assert.equal(closeActive.shouldClosePane, false);
 	assert.equal(closeActive.state.tabs.length, 1);

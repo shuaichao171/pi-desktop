@@ -147,5 +147,7 @@ export default async function workbenchTabsScenario(review) {
   await review.waitFor(activeKind('launcher'));
   await createPage('last-empty');
   await review.click('.pd-workbench-tab-close');
-  await review.assert('document.querySelector(".pd-workbench").classList.contains("is-open") && document.querySelectorAll(".pd-workbench-tab").length === 1 && document.querySelector(".pd-workbench-tab.is-active")?.dataset.tabKind === "launcher"', 'Closing the last content page returns to a fresh launcher');
+  await review.assert('!document.querySelector(".pd-workbench").classList.contains("is-open")', 'Closing the last content page folds the sidebar immediately');
+  await review.click('.pd-conversation-tabs-btn');
+  await review.assert('document.querySelector(".pd-workbench").classList.contains("is-open") && document.querySelectorAll(".pd-workbench-tab").length === 1 && document.querySelector(".pd-workbench-tab.is-active")?.dataset.tabKind === "launcher"', 'Explicitly reopening starts with a fresh launcher instead of the closed page');
 }
