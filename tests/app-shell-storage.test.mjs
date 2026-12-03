@@ -40,6 +40,7 @@ function mountShell(storage, chatState = { appInfo: { platform: 'win32' } }) {
       if (specifier === './splitPaneRegions') return { useSplitPaneRegions: () => ({ paneIds: [], hostRef: { current: null } }), SPLIT_PANE_OPENED_EVENT: 'pi-split-pane-opened' };
       if (specifier === '../useInterruptedRunResume') return { useInterruptedRunResume: () => {} };
       if (specifier === '../useSessionNavigation') return { useSessionNavigation: () => ({}) };
+      if (specifier === '../sidebarSections') return { useSidebarSectionVisible: () => true };
       if (specifier === '../workbenchReading') return workbenchReading;
       if (specifier === '../shortcuts/bindings') return shortcutBindings;
       if (specifier === '../taskNotificationSound') return taskNotificationSound;

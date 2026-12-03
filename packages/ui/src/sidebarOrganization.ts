@@ -51,7 +51,6 @@ export type SidebarSession = UiSessionSummary & { workspace: string };
 
 const PREFERENCES_KEY = 'pi-desktop.sidebar-organization.v1';
 const PROJECT_GROUPS_KEY = 'pi-desktop.project-groups.v1';
-const SECTION_LAYOUT_KEY = 'pi-desktop.sidebar-sections.v1';
 
 function normalizePreferences(value: unknown): SidebarPreferences {
   const source = value && typeof value === 'object' && !Array.isArray(value)
@@ -109,24 +108,37 @@ export function saveSidebarProjectGroups(groups: SidebarProjectGroup[], storage?
   try { (storage ?? globalThis.localStorage)?.setItem(PROJECT_GROUPS_KEY, JSON.stringify(normalizeSidebarProjectGroups(groups))); } catch { /* Sidebar organization is cosmetic. */ }
 }
 
-const SECTION_IDS = ['project-groups', 'ungrouped-projects', 'unassigned-sessions'];
+export const SIDEBAR_SECTION_LAYOUT_KEY = 'pi-desktop.sidebar-sections.v1';
+export const SIDEBAR_SECTION_IDS = ['loaded-sessions', 'project-groups', 'ungrouped-projects', 'unassigned-sessions'] as const;
+export type SidebarSectionId = (typeof SIDEBAR_SECTION_IDS)[number];
+
+export function normalizeSidebarSectionLayout(value: unknown): SidebarSectionLayout {
+  const source = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const heights = source.heights && typeof source.heights === 'object' && !Array.isArray(source.heights) ? source.heights as Record<string, unknown> : {};
+  return {
+    collapsed: Array.isArray(source.collapsed) ? [...new Set(source.collapsed.filter((id): id is string => typeof id === 'string' && id.length > 0))] : [],
+    heights: Object.fromEntries(Object.entries(heights).filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]) && entry[1] >= 80 && entry[1] <= 1600)),
+    hidden: Array.isArray(source.hidden) ? [...new Set(source.hidden.filter((id): id is SidebarSectionId => typeof id === 'string' && (SIDEBAR_SECTION_IDS as readonly string[]).includes(id)))] : [],
+  };
+}
 
 export function readSidebarSectionLayout(storage?: Pick<Storage, 'getItem'>): SidebarSectionLayout {
   try {
-    const raw = (storage ?? globalThis.localStorage)?.getItem(SECTION_LAYOUT_KEY);
-    const value = raw ? JSON.parse(raw) as Record<string, unknown> : {};
-    const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-    const heights = source.heights && typeof source.heights === 'object' && !Array.isArray(source.heights) ? source.heights as Record<string, unknown> : {};
-    return {
-      collapsed: Array.isArray(source.collapsed) ? [...new Set(source.collapsed.filter((id): id is string => typeof id === 'string' && id.length > 0))] : [],
-      heights: Object.fromEntries(Object.entries(heights).filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]) && entry[1] >= 80 && entry[1] <= 1600)),
-      hidden: Array.isArray(source.hidden) ? [...new Set(source.hidden.filter((id): id is string => typeof id === 'string' && (SECTION_IDS as string[]).includes(id)))] : [],
-    };
+    const raw = (storage ?? globalThis.localStorage)?.getItem(SIDEBAR_SECTION_LAYOUT_KEY);
+    return normalizeSidebarSectionLayout(raw ? JSON.parse(raw) : undefined);
   } catch { return { collapsed: [], heights: {}, hidden: [] }; }
 }
 
-export function saveSidebarSectionLayout(layout: SidebarSectionLayout, storage?: Pick<Storage, 'setItem'>): void {
-  try { (storage ?? globalThis.localStorage)?.setItem(SECTION_LAYOUT_KEY, JSON.stringify(layout)); } catch { /* Sidebar layout is cosmetic. */ }
+export function saveSidebarSectionLayout(layout: SidebarSectionLayout, storage?: Pick<Storage, 'setItem'>): boolean {
+  try {
+    const target = storage ?? globalThis.localStorage;
+    if (!target) return false;
+    target.setItem(SIDEBAR_SECTION_LAYOUT_KEY, JSON.stringify(normalizeSidebarSectionLayout(layout)));
+    return true;
+  } catch {
+    /* Sidebar layout is cosmetic. */
+    return false;
+  }
 }
 
 export function assignProjectToGroup(groups: SidebarProjectGroup[], project: string, groupId: string | null): SidebarProjectGroup[] {

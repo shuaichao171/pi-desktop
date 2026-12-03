@@ -11,7 +11,7 @@ import './loadedSessionSwitcher.css';
 
 /** Owns the whole Ctrl+Tab gesture, including native-pane handoff. No animation:
  * this is a high-frequency keyboard surface, not a navigation preview. */
-export function LoadedSessionSwitcher({ paneMode = false, onNavigate }: { paneMode?: boolean; onNavigate(): void }) {
+export function LoadedSessionSwitcher({ paneMode = false, enabled = true, onNavigate }: { paneMode?: boolean; enabled?: boolean; onNavigate(): void }) {
   const { t } = useT();
   const bridge = useChatStore(state => state.bridge);
   const sessions = useChatStore(state => state.sessionsByWorkspace);
@@ -28,7 +28,7 @@ export function LoadedSessionSwitcher({ paneMode = false, onNavigate }: { paneMo
     let originPanePath: string | undefined;
     let modifier: UiLoadedSessionSwitchModifier | null = null;
     let forwarded: 1 | -1 | null = null;
-    const blocked = () => useChatStore.getState().navigationPending || Boolean(document.querySelector('[role="dialog"][aria-modal="true"]:not([data-loaded-switcher]), dialog[open]'));
+    const blocked = () => !enabled || useChatStore.getState().navigationPending || Boolean(document.querySelector('[role="dialog"][aria-modal="true"]:not([data-loaded-switcher]), dialog[open]'));
     const restoreFocus = () => { if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true }); };
     // A pane that handed the gesture off keeps forwarding keys until its host says the gesture
     // is over: once the host window took focus, the pane never sees the modifier release itself,
@@ -67,7 +67,7 @@ export function LoadedSessionSwitcher({ paneMode = false, onNavigate }: { paneMo
       void useChatStore.getState().bridge?.cycleLoadedSessionFromPane?.(direction, phase, modifier).catch(() => {});
     };
     const onLoadedCycleKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
+      if (!enabled || event.isComposing || event.keyCode === 229) return;
       if (paneMode && forwarded && (event.key === 'Escape' || event.key === 'Enter')) {
         event.preventDefault(); event.stopImmediatePropagation();
         forward(forwarded, event.key === 'Escape' ? 'cancel' : 'accept'); forwarded = null; return;
@@ -133,7 +133,7 @@ export function LoadedSessionSwitcher({ paneMode = false, onNavigate }: { paneMo
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [bridge, paneMode, platform]);
+  }, [bridge, paneMode, platform, enabled]);
 
   useLayoutEffect(() => {
     if (!view) return;

@@ -53,7 +53,11 @@ export async function restoreLoadedSessions(): Promise<void> {
 	if (!bridge?.loadSession) return;
 	loadedSessionsSuspended = false;
 	const epoch = ++restoreEpoch;
-	if (bridge.describeSplitPanes) setLoadedPanes(await bridge.describeSplitPanes().catch(() => []));
+	if (bridge.describeSplitPanes) {
+		const panes = await bridge.describeSplitPanes().catch(() => []);
+		if (epoch !== restoreEpoch) return;
+		setLoadedPanes(panes);
+	}
 	for (const entry of [...getLoadedSessions().main]) {
 		if (epoch !== restoreEpoch) return;
 		try {

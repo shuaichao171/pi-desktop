@@ -37,8 +37,9 @@ import { useT } from '../i18n';
 import { useSessionNavigation } from '../useSessionNavigation';
 import { useInterruptedRunResume } from '../useInterruptedRunResume';
 import { LoadedSessionSwitcher } from './LoadedSessionSwitcher';
-import { restoreLoadedSessions } from '../loadedSessionActions';
+import { restoreLoadedSessions, suspendLoadedSessions } from '../loadedSessionActions';
 import { SessionDragGhost, SplitDropZone } from './SessionDropOverlays';
+import { useSidebarSectionVisible } from '../sidebarSections';
 import { playTaskNotificationSound, shouldPlayTaskCompletionSound } from '../taskNotificationSound';
 import type { HistoryNavigationProps } from './HistoryNavigation';
 import { applyThemeColors, normalizeColorPreferences, readColorPreferences, writeColorPreferences, type ThemeColorPreferences } from '../themeColors';
@@ -94,14 +95,24 @@ export function AppShell() {
 	const navigation = useSessionNavigation();
 	// Conversations still running when the app last quit continue in the main window only.
 	useInterruptedRunResume(windowMode === 'full' && !paiMode && !paneMode);
-	// "Loaded sessions" are re-warmed in the background once the startup conversation is ready.
+	// "Loaded sessions" are re-warmed in the background once the startup conversation is ready,
+	// unless the user turned the section off (turning it back on restores them).
+	const loadedSessionsVisible = useSidebarSectionVisible('loaded-sessions');
 	const loadedRestoreReady = useChatStore((s) => windowMode === 'full' && !paiMode && !paneMode && Boolean(s.bridge?.loadSession) && Boolean(s.sessionId) && !s.navigationPending && !s.sessionLoading);
 	const loadedRestored = useRef(false);
 	useEffect(() => {
-		if (!loadedRestoreReady || loadedRestored.current) return;
+		if (!loadedRestoreReady) return;
+		if (!loadedSessionsVisible) {
+			if (loadedRestored.current) {
+				loadedRestored.current = false;
+				void suspendLoadedSessions();
+			}
+			return;
+		}
+		if (loadedRestored.current) return;
 		loadedRestored.current = true;
 		void restoreLoadedSessions();
-	}, [loadedRestoreReady]);
+	}, [loadedRestoreReady, loadedSessionsVisible]);
 	// Each page owns its desktop sidebar preference. Narrow drawers are temporary
 	// and must never overwrite those preferences or carry over to another page.
 	const [desktopSidebars, setDesktopSidebars] = useState<Record<MainView, boolean>>({ chat: true, plugins: true, automations: true, remote: true });
@@ -565,7 +576,7 @@ export function AppShell() {
 	if (paneMode) return (
 		<ExtensionDialogHost chatVisible notificationTarget={notificationTarget} globalNotices={PAI_GLOBAL_NOTICES}>
 			<div className="pd-app-shell is-pane">
-				<LoadedSessionSwitcher paneMode onNavigate={() => {}} />
+				<LoadedSessionSwitcher paneMode enabled={loadedSessionsVisible} onNavigate={() => {}} />
 				<ConversationHeader cwd={conversationCwd} title={currentTitle} sessionPath={conversationPath} branches={branchCount} paneMode closeLabel={t('pane.hide')} onClose={() => {
 					// Closing a pane only hides it; it is closed for real from "Loaded sessions".
 					const bridge = useChatStore.getState().bridge;
@@ -608,7 +619,7 @@ export function AppShell() {
 		<WorkbenchSubagentsProvider visible={workbenchOpen && mainView === 'chat' && workbenchTab === 'subagents'} onOpen={() => openWorkbenchTab('subagents')} onClose={closeWorkbench}>
 		<div className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}`} style={{ '--pd-sidebar-width': `${sidebarWidth}px`, '--pd-workbench-width': `${effectiveWorkbenchWidth}px` } as CSSProperties}>
 			{!paneMode && !paiMode && <CcSwitchImportReceiver />}
-			<LoadedSessionSwitcher onNavigate={() => setMainView('chat')} />
+			<LoadedSessionSwitcher enabled={loadedSessionsVisible} onNavigate={() => setMainView('chat')} />
 			<TopBar mainView={mainView} sidebarOpen={sidebarOpen} sidebarAvailable onToggleSidebar={toggleSidebar} onNewSession={startNewSession} navigationPending={navigationPending} history={history} searchOpen={searchOpen} searchButtonRef={searchButtonRef} onOpenSearch={() => setSearchOpen(true)} isWindows={isWindows} />
 			<div className="pd-app-body">
 			<button type="button" className={`pd-sidebar-scrim${narrow && sidebarOpen ? ' is-open' : ''}`} aria-label={t('app.closeSidebar')} aria-hidden={!narrow || !sidebarOpen} inert={!narrow || !sidebarOpen} tabIndex={-1} onClick={() => setSidebarDrawer(null)} />

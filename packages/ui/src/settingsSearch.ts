@@ -15,12 +15,18 @@ type SearchEntry = {
 	selector?: string;
 	windowsOnly?: boolean;
 	desktopSettings?: boolean;
+	sidebar?: boolean;
+	loadedSessions?: boolean;
 };
 
 // Index labels explicitly instead of mounting inactive pages and their editors.
 const SETTINGS_SEARCH_ENTRIES: SearchEntry[] = [
 	{ page: 'general', labelKey: 'settings.language', descriptionKey: 'settings.languageDescription', selector: '[data-setting="language"]' },
 	{ page: 'general', labelKey: 'settings.conversationStorage', descriptionKey: 'settings.conversationStorageDescription', selector: '[data-setting="conversation-storage"]' },
+	{ page: 'general', labelKey: 'loaded.title', descriptionKey: 'settings.sidebarLoadedSessionsDescription', selector: '[data-setting="sidebar-loaded-sessions"]', sidebar: true, loadedSessions: true },
+	{ page: 'general', labelKey: 'sidebar.groups', descriptionKey: 'settings.sidebarGroupsDescription', selector: '[data-setting="sidebar-project-groups"]', sidebar: true },
+	{ page: 'general', labelKey: 'sidebar.ungrouped', descriptionKey: 'settings.sidebarUngroupedDescription', selector: '[data-setting="sidebar-ungrouped-projects"]', sidebar: true },
+	{ page: 'general', labelKey: 'sidebar.unassigned', descriptionKey: 'settings.sidebarUnassignedDescription', selector: '[data-setting="sidebar-unassigned-sessions"]', sidebar: true },
 	{ page: 'conversation', labelKey: 'settings.busyInputBehavior', descriptionKey: 'settings.busyInputBehaviorDescription', selector: '[data-setting="busy-input-behavior"]' },
 	{ page: 'conversation', labelKey: 'settings.showReasoning', descriptionKey: 'settings.showReasoningDescription', selector: '[data-setting="show-reasoning"]' },
 	{ page: 'conversation', labelKey: 'settings.projectAutoAssign', descriptionKey: 'settings.projectAutoAssignDescription', selector: '[data-setting="project-auto-assign"]' },
@@ -57,7 +63,7 @@ const SETTINGS_SEARCH_ENTRIES: SearchEntry[] = [
 
 export type SettingsSearchResult = { page: SettingsPage; title: string; category: string; selector?: string };
 
-export function searchSettings(query: string, t: Translate, pages: SettingsPage[], options: { paiMode: boolean; windows: boolean; desktopSettings: boolean }): SettingsSearchResult[] {
+export function searchSettings(query: string, t: Translate, pages: SettingsPage[], options: { paiMode: boolean; windows: boolean; desktopSettings: boolean; loadedSessions?: boolean }): SettingsSearchResult[] {
 	const normalize = (value: string) => value.normalize('NFKC').toLocaleLowerCase();
 	const terms = normalize(query).trim().split(/\s+/).filter(Boolean);
 	if (!terms.length) return [];
@@ -67,6 +73,7 @@ export function searchSettings(query: string, t: Translate, pages: SettingsPage[
 		const entries: SearchEntry[] = [{ page, labelKey: SETTINGS_PAGE_LABELS[page] }, ...SETTINGS_SEARCH_ENTRIES.filter(entry => entry.page === page)];
 		for (const entry of entries) {
 			if ((entry.windowsOnly && (!options.windows || options.paiMode)) || (entry.desktopSettings && !options.desktopSettings)) continue;
+			if ((entry.sidebar && options.paiMode) || (entry.loadedSessions && !options.loadedSessions)) continue;
 			const title = t(entry.labelKey);
 			const haystack = normalize(`${category} ${title} ${entry.descriptionKey ? t(entry.descriptionKey) : ''}`);
 			if (!terms.every(term => haystack.includes(term))) continue;

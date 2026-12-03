@@ -40,7 +40,7 @@ export default async function generalSettingsScenarios(review) {
   await review.evaluate(`(${installPersonalizationFixture.toString()})()`);
   await review.click('.pd-settings-entry');
 
-  await review.waitFor("document.querySelectorAll('.pd-settings-content .pd-settings-group').length === 2");
+  await review.waitFor("document.querySelectorAll('.pd-settings-content .pd-settings-group').length === 3");
   await review.assert("!document.querySelector('[data-setting=show-reasoning], [data-setting=notifications], [data-setting=extension-notices]')", 'General keeps basic and system settings while chat and notifications have their own pages');
   await review.assert("document.querySelector('[data-setting=conversation-storage] input').getBoundingClientRect().width > 300", 'The storage path field fills its row');
   await review.assert("!document.querySelector('[data-action=save-conversation-storage]')", 'Storage save appears only after the path changes');

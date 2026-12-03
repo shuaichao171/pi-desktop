@@ -10,10 +10,11 @@ const source = ts.transpileModule(readFileSync(new URL('../packages/ui/src/loade
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-function harness() {
+function harness(overrides = {}) {
   const entries = [{ cwd: '/project', path: '/sessions/one.jsonl' }, { cwd: '/project', path: '/sessions/two.jsonl' }];
   const pinned = new Set();
   const loads = [];
+  let panes = [];
   let finishLoad;
   const pending = new Promise(resolve => { finishLoad = resolve; });
   const bridge = {
@@ -24,19 +25,40 @@ function harness() {
       return pending;
     },
     async unloadSession(path) { pinned.delete(path); },
+    ...overrides,
   };
   const actions = {};
   vm.runInNewContext(source, {
     exports: actions,
     require(id) {
       if (id === './store') return { useChatStore: { getState: () => ({ bridge }) } };
-      if (id === './loadedSessions') return { getLoadedSessions: () => ({ main: entries, panes: [] }) };
+      if (id === './loadedSessions') return {
+        getLoadedSessions: () => ({ main: entries, panes }),
+        setLoadedPanes: next => { panes = next; },
+      };
       if (id === './i18n' || id === './operationFeedback') return {};
       throw new Error(`Unexpected dependency: ${id}`);
     },
   });
-  return { actions, entries, pinned, loads, finishLoad };
+  return { actions, entries, pinned, loads, finishLoad, getPanes: () => panes };
 }
+
+test('a stale pane query cannot overwrite the snapshot from re-enabling loaded sessions', async () => {
+  const queries = [];
+  const { actions, getPanes, finishLoad } = harness({
+    describeSplitPanes: () => new Promise(resolve => queries.push(resolve)),
+  });
+  const firstRestore = actions.restoreLoadedSessions();
+  await actions.suspendLoadedSessions();
+  const secondRestore = actions.restoreLoadedSessions();
+  const currentPanes = [{ paneId: 2, sessionPath: '/sessions/current.jsonl' }];
+  queries[1](currentPanes);
+  finishLoad();
+  await secondRestore;
+  queries[0]([{ paneId: 1, sessionPath: '/sessions/old.jsonl' }]);
+  await firstRestore;
+  assert.deepEqual(getPanes(), currentPanes);
+});
 
 test('re-enabling loaded sessions during startup keeps the new restore pinned', async () => {
   const { actions, entries, pinned, finishLoad } = harness();

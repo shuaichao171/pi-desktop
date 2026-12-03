@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { UiSessionRuntimeState } from '@pidesktop/shared';
 import { sessionRuntimeKey } from '../managementState';
 import { useT } from '../i18n';
@@ -19,11 +19,12 @@ interface Row { key: string; kind: 'main' | 'pane'; cwd: string; path: string | 
  * window — loaded main-window conversations and all split panes (shown or hidden). It is
  * also a drop target: dragging a sidebar conversation here loads it.
  */
-export function LoadedSessionsRegion({ titleFor, projectNameFor, indicatorFor, onNavigate, onMenu }: { titleFor(path: string | null): string; projectNameFor?(cwd: string): string | null; indicatorFor?(path: string | null): LoadedSessionIndicator; onNavigate(): void; onMenu?(row: { cwd: string; path: string | null }, anchor: HTMLElement, point?: { x: number; y: number }): void }) {
+export function LoadedSessionsRegion({ titleFor, projectNameFor, indicatorFor, onNavigate, onMenu, onRegionMenu }: { titleFor(path: string | null): string; projectNameFor?(cwd: string): string | null; indicatorFor?(path: string | null): LoadedSessionIndicator; onNavigate(): void; onMenu?(row: { cwd: string; path: string | null }, anchor: HTMLElement, point?: { x: number; y: number }): void; onRegionMenu?(anchor: HTMLElement, point?: { x: number; y: number }): void }) {
 	const { t } = useT();
 	const { main, panes } = useLoadedSessions();
 	const drag = useSessionDrag();
 	const [collapsed, setCollapsed] = useState(false);
+	const headingRef = useRef<HTMLButtonElement>(null);
 	const currentPath = useChatStore((s) => s.sessionPath);
 	const currentBusy = useChatStore((s) => s.status === 'busy');
 	const runtimes = useChatStore((s) => s.sessionRuntimes);
@@ -49,12 +50,25 @@ export function LoadedSessionsRegion({ titleFor, projectNameFor, indicatorFor, o
 		if (await state.selectSession(row.cwd, row.path).catch(() => false)) onNavigate();
 	}
 
-	const heading = <button type="button" className="pd-sidebar-region-heading" aria-expanded={!collapsed} onClick={() => setCollapsed((value) => !value)}>
+	const heading = <button ref={headingRef} type="button" className="pd-sidebar-region-heading" aria-expanded={!collapsed} onClick={() => setCollapsed((value) => !value)}
+		onKeyDown={(event) => {
+			if (!onRegionMenu || (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10'))) return;
+			event.preventDefault();
+			event.stopPropagation();
+			onRegionMenu(event.currentTarget);
+		}}>
 		<Icon name="chevronRight" width="13" height="13" className={!collapsed ? 'is-expanded' : ''} /><span>{t('loaded.title')}</span>
 		{rows.length > 0 && <small>{rows.length}</small>}
 	</button>;
 
-	return <section className={`pd-sidebar-region pd-loaded-sessions${collapsed ? ' is-collapsed' : ''}${dropActive ? ' is-drop-active' : ''}${dropHover ? ' is-drop-hover' : ''}`} data-session-drop="loaded" aria-label={t('loaded.title')}>
+	return <section className={`pd-sidebar-region pd-loaded-sessions${collapsed ? ' is-collapsed' : ''}${dropActive ? ' is-drop-active' : ''}${dropHover ? ' is-drop-hover' : ''}`} data-session-drop="loaded" aria-label={t('loaded.title')}
+		onContextMenu={(event) => {
+			if (!onRegionMenu) return;
+			if (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"], .pd-loaded-session')) return;
+			event.preventDefault();
+			event.stopPropagation();
+			onRegionMenu(headingRef.current ?? event.currentTarget, { x: event.clientX, y: event.clientY });
+		}}>
 		<div className="pd-sidebar-region-heading-row">
 			{/* 大区标题与其他栏目标题一致：延迟约 0.3 秒、从侧栏右缘弹出，不遮挡标题行。 */}
 			<HoverTooltip title={t('loaded.hint')} description={t('loaded.hintDetail')} side="right" interactive={false} openDelayMs={SESSION_PREVIEW_OPEN_DELAY_MS}>{heading}</HoverTooltip>

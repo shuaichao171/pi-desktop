@@ -23,6 +23,7 @@ import { ConversationMetricsSettings } from './ConversationMetricsSettings';
 import { useTaskNotificationSoundEnabled } from '../taskNotificationSound';
 import { setNextInputSuggestionPreference, useNextInputSuggestionPreference } from '../nextInputSuggestion';
 import { useProjectAutoAssignEnabled } from '../projectAutoAssign';
+import { isSidebarSectionVisible, setSidebarSectionVisible, useSidebarSectionLayout, type SidebarSectionId } from '../sidebarSections';
 import { useExtensionNoticeDisplayEnabled } from '../extensionNoticeDisplay';
 import { OPERATION_NOTICE_TIMEOUT_SECOND_OPTIONS, useOperationNoticeTimeoutSeconds } from '../operationNoticeTimeout';
 import { useMessageStreamShowReasoning } from '../messageStreamShowReasoning';
@@ -36,6 +37,13 @@ import { searchSettings, SETTINGS_PAGE_LABELS, type SettingsPage, type SettingsS
 // Public source repository. window.open is intercepted by the main process,
 // which opens http(s) links in the system browser.
 const PROJECT_REPOSITORY_URL = 'https://github.com/shuaichao171/pi-desktop';
+
+const SIDEBAR_SECTION_SETTINGS: Array<{ id: SidebarSectionId; label: string; description: string }> = [
+	{ id: 'loaded-sessions', label: 'loaded.title', description: 'settings.sidebarLoadedSessionsDescription' },
+	{ id: 'project-groups', label: 'sidebar.groups', description: 'settings.sidebarGroupsDescription' },
+	{ id: 'ungrouped-projects', label: 'sidebar.ungrouped', description: 'settings.sidebarUngroupedDescription' },
+	{ id: 'unassigned-sessions', label: 'sidebar.unassigned', description: 'settings.sidebarUnassignedDescription' },
+];
 
 export type ThemePreference = 'system' | 'dark' | 'light';
 
@@ -174,6 +182,8 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 	const nextSuggestion = useNextInputSuggestionPreference();
 	const [projectAutoAssign, setProjectAutoAssign] = useProjectAutoAssignEnabled();
 	const [projectAutoAssignSaveFailed, setProjectAutoAssignSaveFailed] = useState(false);
+	const [sidebarSectionLayout] = useSidebarSectionLayout();
+	const [sidebarSectionSaveFailed, setSidebarSectionSaveFailed] = useState<SidebarSectionId | null>(null);
 	const suggestionModels = useChatStore((s) => s.models);
 	const [notificationSoundSaveFailed, setNotificationSoundSaveFailed] = useState(false);
 	const [operationNoticeTimeout, setOperationNoticeTimeout] = useOperationNoticeTimeoutSeconds();
@@ -437,7 +447,7 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 
 	const navLabel = (target: SettingsPage): string => t(SETTINGS_PAGE_LABELS[target]);
 	const searching = Boolean(searchQuery.trim());
-	const searchResults = searchSettings(searchQuery, t, SETTINGS_NAV.flatMap(group => group.pages.filter(item => !paiMode || !item.desktopOnly).map(item => item.page)), { paiMode, windows: appInfo?.platform === 'win32', desktopSettings: Boolean(desktopSettings) });
+	const searchResults = searchSettings(searchQuery, t, SETTINGS_NAV.flatMap(group => group.pages.filter(item => !paiMode || !item.desktopOnly).map(item => item.page)), { paiMode, windows: appInfo?.platform === 'win32', desktopSettings: Boolean(desktopSettings), loadedSessions: Boolean(bridge?.loadSession) });
 
 	return (
 		<div className="pd-settings-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget && !pendingLeave) requestLeave(); }}>
@@ -485,6 +495,12 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 								</SettingsRow>
 								<ConversationStorageSettings onDraftStateChange={reportDraftState} />
 							</SettingsGroup>
+							{!paiMode && <SettingsGroup title={t('settings.sidebarSections')} description={t('settings.sidebarSectionsDescription')}>
+								{SIDEBAR_SECTION_SETTINGS.filter(section => section.id !== 'loaded-sessions' || bridge?.loadSession).map(section => <SettingsRow key={section.id} title={t(section.label)} description={t(section.description)}
+									footer={sidebarSectionSaveFailed === section.id && <p className="pd-settings-feedback" role="status">{t('settings.sidebarSectionSaveFailed')}</p>}>
+									<SettingsSwitch setting={`sidebar-${section.id}`} label={t(section.label)} checked={isSidebarSectionVisible(section.id, sidebarSectionLayout)} onChange={next => setSidebarSectionSaveFailed(setSidebarSectionVisible(section.id, next) ? null : section.id)} />
+								</SettingsRow>)}
+							</SettingsGroup>}
 							{desktopSettings && <SettingsGroup title={t('settings.groupSystem')}>
 								{!paiMode && appInfo?.platform === 'win32' && <SettingsRow title={t('settings.closeBehavior')} description={t('settings.closeBehaviorDescription')}>
 									<div className="pd-language-options pd-seg" data-setting="tray" role="group" aria-label={t('settings.closeBehavior')}>
