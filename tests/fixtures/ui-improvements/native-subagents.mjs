@@ -127,6 +127,14 @@ export default async function nativeSubagentScenarios(review) {
   await review.waitFor('document.querySelector(".pd-image-preview")?.open === true && document.querySelector(".pd-image-preview img")?.naturalWidth===160');
   await review.key('ArrowRight');
   await review.assert('document.querySelector(".pd-image-preview header").textContent.includes("eyes-right.png") && document.querySelector(".pd-image-preview header").textContent.includes("2 / 2")', 'The image preview navigates only the selected child activity images');
+  await review.evaluate(`(() => {
+    const native=window.__nativeFleet, message=native.rich.find(message=>message.id==='rich-pair');
+    native.previewImages=message.images; message.images=[message.images[1]]; native.publishRich();
+  })()`);
+  await review.waitFor('document.querySelectorAll("[data-subagent-message-id=rich-pair] .pd-fleet-tool-images img").length===1');
+  await review.assert('document.querySelector(".pd-image-preview header").textContent.includes("eyes-right.png") && document.querySelector(".pd-image-preview header").textContent.includes("2 / 2") && document.querySelector(".pd-image-preview img")?.naturalWidth===160', 'An open image preview retains its selected images when a live tool update shrinks its attachments');
+  await review.screenshot('native-subagents-live-image-preview');
+  await review.evaluate('window.__nativeFleet.rich.find(message=>message.id==="rich-pair").images=window.__nativeFleet.previewImages; window.__nativeFleet.publishRich()');
   await review.key('Escape');
   await review.waitFor('!document.querySelector(".pd-image-preview")');
   await review.assert('document.querySelector(".pd-fleet-detail-heading h4")?.textContent === "capture" && Boolean(document.activeElement?.closest("[data-subagent-message-id=rich-pair] .pd-fleet-tool-images"))', 'Closing an image returns focus to its thumbnail and leaves the child transcript open');

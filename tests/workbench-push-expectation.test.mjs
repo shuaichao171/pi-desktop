@@ -98,6 +98,20 @@ test('approved pushes honor upstream mode and reject a differently named simple 
   assert.equal(f.git('config', 'branch.main.merge'), 'refs/heads/release');
 });
 
+test('upstream push modes can publish a new branch and establish its tracking target', async t => {
+  for (const mode of ['upstream', 'tracking']) {
+    await t.test(mode, async t => {
+      const f = fixture(t);
+      f.git('config', 'push.default', mode);
+      await f.service.gitSync('push', f.expected);
+      assert.equal(f.remoteGit('rev-parse', 'refs/heads/main'), f.head);
+      assert.equal(f.git('rev-parse', '--abbrev-ref', '@{upstream}'), 'origin/main');
+      await f.service.gitSync('push', f.expected);
+      assert.equal(f.remoteGit('for-each-ref', '--format=%(refname)'), 'refs/heads/main');
+    });
+  }
+});
+
 test('matching push mode is narrowed to the approved same-name branch, not its differently named upstream', async t => {
   const f = fixture(t);
   f.git('push', '-q', 'origin', 'HEAD:refs/heads/main', 'HEAD:refs/heads/release');

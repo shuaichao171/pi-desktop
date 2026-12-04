@@ -14,7 +14,7 @@ function SubagentToolStep({ message, attachmentsOnly = false }: { message: UiSub
 	const detailId = useId();
 	const [expanded, setExpanded] = useState(false);
 	const [copied, setCopied] = useState('');
-	const [preview, setPreview] = useState<{ index: number; trigger: HTMLElement } | null>(null);
+	const [preview, setPreview] = useState<{ images: PreviewImage[]; index: number; trigger: HTMLElement } | null>(null);
 	const copyRequest = useRef(0);
 	useEffect(() => () => { copyRequest.current++; }, []);
 	const tool = attachmentsOnly ? undefined : message.tool;
@@ -46,7 +46,7 @@ function SubagentToolStep({ message, attachmentsOnly = false }: { message: UiSub
 			<Icon name={expanded ? 'chevronDown' : 'chevronRight'} width="12" height="12" />
 		</button>
 		<div id={detailId} hidden={!expanded} className="pd-fleet-tool-content">
-			{expanded && images.length > 0 && <div className="pd-fleet-tool-images">{previews.map((image, index) => <button type="button" key={image.id} aria-label={t('chat.tool.previewImage', { name: image.name })} onClick={event => setPreview({ index, trigger: event.currentTarget })}>
+			{expanded && images.length > 0 && <div className="pd-fleet-tool-images">{previews.map((image, index) => <button type="button" key={image.id} aria-label={t('chat.tool.previewImage', { name: image.name })} onClick={event => setPreview({ images: previews, index, trigger: event.currentTarget })}>
 				<img src={`data:${images[index]!.mimeType};base64,${images[index]!.data}`} alt={image.name} loading="lazy" />
 			</button>)}</div>}
 			{tool?.files?.length ? <ul className="pd-fleet-tool-files">{tool.files.map(path => <li key={path} title={path}>{path}</li>)}</ul> : null}
@@ -59,7 +59,7 @@ function SubagentToolStep({ message, attachmentsOnly = false }: { message: UiSub
 			</details>}
 			{!raw && !images.length && !tool?.files?.length && <p className="pd-fleet-empty">{t(running ? 'chat.tool.waiting' : 'chat.tool.noOutput')}</p>}
 		</div>
-		{preview && <ImagePreviewDialog images={previews} initialIndex={preview.index} returnFocus={preview.trigger} onClose={() => setPreview(null)} />}
+		{preview && <ImagePreviewDialog images={preview.images} initialIndex={preview.index} returnFocus={preview.trigger} onClose={() => setPreview(null)} />}
 	</div>;
 }
 

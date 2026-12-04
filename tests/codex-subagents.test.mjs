@@ -189,6 +189,25 @@ test('replay can recover terminal history while saved live activity retains only
 	assert.deepEqual(saved.fleet.runs[0].activity, { turnCount: 3, toolCount: 7, lastActivityAt: 456 });
 });
 
+test('replayed unfinished tools are historical until a live tool update resumes them', () => {
+	const { tree, state, send } = setup();
+	state('history', 'running', {}, 'root', true);
+	send('history', { sessionUpdate: 'tool_call', toolCallId: 'cancelled', title: 'Read file', kind: 'read', status: 'in_progress' }, true);
+	state('history', 'idle', { state: { state: 'idle', stopReason: 'cancelled' } }, 'root', true);
+	assert.equal(tree.inspect('read', 'history').messages[0].tool.status, 'interrupted');
+	assert.equal(tree.fleet.runs[0].activity.currentTool, undefined);
+	assert.equal(tree.hasWork, false);
+	state('partial', 'running', {}, 'root', true);
+	send('partial', { sessionUpdate: 'tool_call', toolCallId: 'pending', title: 'Pending read', kind: 'read', status: 'pending' }, true);
+	assert.equal(tree.inspect('read', 'partial').messages[0].tool.status, 'interrupted');
+	state('partial', 'running');
+	send('partial', { sessionUpdate: 'tool_call_update', toolCallId: 'pending', status: 'in_progress' });
+	assert.equal(tree.inspect('read', 'partial').messages[0].tool.status, 'running');
+	assert.equal(tree.fleet.runs.find(node => node.id === 'partial').activity.currentTool, 'Pending read');
+	send('history', { sessionUpdate: 'tool_call_update', toolCallId: 'cancelled', status: 'failed', rawOutput: 'Cancelled' }, true);
+	assert.equal(tree.inspect('read', 'history').messages[0].tool.status, 'error');
+});
+
 test('tool updates preserve the ordered activity, command, title, output and child-owned images', () => {
 	const { tree, state, send, chunk } = setup();
 	state('child', 'running');

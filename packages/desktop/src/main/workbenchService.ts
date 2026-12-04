@@ -650,8 +650,12 @@ export class WorkbenchService {
 		} else {
 			const mode = pushMode || 'simple';
 			if (mode === 'upstream' || mode === 'tracking') {
-				if (!upstreamRef || remote !== upstreamRemote) throw unsupported();
-				ref = upstreamRef;
+				// Preserve the first-push flow: a new branch has no upstream yet,
+				// so publish its approved SHA under its own name and set tracking.
+				if (upstreamRemote && upstreamRef) {
+					if (remote !== upstreamRemote) throw unsupported();
+					ref = upstreamRef;
+				}
 			} else if (mode === 'simple') {
 				if (upstreamRef && remote === upstreamRemote && upstreamRef !== localRef) throw unsupported();
 			} else if (mode !== 'current' && mode !== 'matching') throw unsupported();

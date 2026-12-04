@@ -66,7 +66,10 @@ export function OperationFeedback({ scopePrefix }: { scopePrefix?: string } = {}
 	const expanded = visible.length > 1 && (manualExpanded ?? (hovered || focused));
 	useLayoutEffect(() => {
 		if (transferFocus.current && document.activeElement === document.body) {
-			stack.current?.querySelector<HTMLButtonElement>('.pd-operation-notice:not([inert]) button')?.focus({ preventScroll: true });
+			const target = stack.current?.querySelector<HTMLButtonElement>('.pd-operation-notice:not([inert]) button');
+			target?.focus({ preventScroll: true });
+			// An older card may have scrolled the new focus target out of view.
+			target?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 		}
 		transferFocus.current = false;
 		setFocused(stack.current?.contains(document.activeElement) ?? false);

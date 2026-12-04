@@ -420,7 +420,7 @@ export class CodexSubagents {
 			if (role === 'user' && r.messages.find(message => message.role === 'user') === r.messages.at(-1)) r.task = r.messages.at(-1)!.text.slice(0, 4000);
 			this.changed();
 		} else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
-			this.recordTool(r, update as AcpToolCall); this.changed();
+			this.recordTool(r, update as AcpToolCall, replay); this.changed();
 		} else if (update.sessionUpdate === 'config_option_update') {
 			const options = (update as { configOptions?: unknown }).configOptions;
 			if (Array.isArray(options)) {
@@ -432,12 +432,13 @@ export class CodexSubagents {
 			}
 		}
 	}
-	private recordTool(r: CodexSubagentRecord, call: AcpToolCall): void {
+	private recordTool(r: CodexSubagentRecord, call: AcpToolCall, replay: boolean): void {
 		if (typeof call.toolCallId !== 'string' || !call.toolCallId || call.toolCallId.length > 512) return;
 		const key = `tool:${call.toolCallId}`, existing = r.messages.find(message => message.id === key);
 		const old = existing?.tool, output = toolOutput(call), images = toolImages(call);
 		const label = text(call.title, 500) ?? old?.title ?? existing?.text.split('\n')[0] ?? piToolName(call.kind);
-		const status: UiSubagentInspectTool['status'] = call.status === 'completed' ? 'done' : call.status === 'failed' ? 'error' : call.status === 'pending' || call.status === 'in_progress' ? 'running' : old?.status;
+		// Replayed calls, like restored running tools, do not establish live activity.
+		const status: UiSubagentInspectTool['status'] = call.status === 'completed' ? 'done' : call.status === 'failed' ? 'error' : call.status === 'pending' || call.status === 'in_progress' ? replay ? 'interrupted' : 'running' : old?.status;
 		const tool: UiSubagentInspectTool = { name: call.kind ? piToolName(call.kind) : old?.name ?? 'tool', title: label,
 			...(old?.command ? { command: old.command } : {}), ...(old?.output !== undefined ? { output: old.output } : {}), ...(old?.files ? { files: [...old.files] } : {}), ...(status ? { status } : {}) };
 		const command = toolCommand(call.rawInput)?.slice(0, 4000), files = toolFiles(call);
