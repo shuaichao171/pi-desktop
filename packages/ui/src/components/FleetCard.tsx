@@ -4,7 +4,7 @@ import { isSubagentFleetNodeActive, subagentFleetNodeHasActive, type UiSubagentF
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
 import { operationFeedback } from '../operationFeedback';
-import { ConversationMarkdown } from './ConversationMarkdown';
+import { SubagentTranscript } from './SubagentTranscript';
 import { Icon, type IconName } from './Icons';
 import { SubagentAvatar } from './SubagentAvatar';
 import { useWorkbenchSubagents } from './WorkbenchSubagentsContext';
@@ -77,23 +77,6 @@ export function SubagentPanelButton() {
 	const fleet = useChatStore((s) => s.subagentFleet);
 	if (!fleet?.runs.length) return null;
 	return <button type="button" className="pd-icon-button pd-subagent-panel-trigger" aria-label={t('fleet.expand')} title={t('fleet.expand')} onClick={() => requestOpenSubagentPanel()}><Icon name="subagents" width="17" height="17" /></button>;
-}
-
-function InspectContent({ reply }: { reply: UiSubagentInspectReply }) {
-	const { t } = useT();
-	const messages = reply.messages ?? [];
-	const roleLabel = (role?: string) => t(role === 'assistant' ? 'fleet.role.assistant' : role === 'user' ? 'fleet.role.user' : role === 'thinking' || role === 'reasoning' ? 'fleet.role.thinking' : role === 'system' ? 'fleet.role.system' : 'fleet.role.tool');
-	return <>
-		{reply.error && <p className="pd-fleet-inspect-error" role="alert">{t('fleet.inspectFailed')}: {reply.error.message} <code>({reply.error.code})</code></p>}
-		{reply.task && <section className="pd-fleet-inspect-task"><h4>{t('fleet.inspectTask')}</h4><p>{reply.task}</p></section>}
-		{messages.length > 0 && <section className="pd-fleet-inspect-block"><h4>{t('fleet.inspectTranscript')}</h4><ol>{messages.map((message, index) => <li key={index} data-message-role={message.role}>
-			<span>{roleLabel(message.role)}</span>
-			<div className="pd-markdown"><ConversationMarkdown>{message.text}</ConversationMarkdown></div>
-		</li>)}</ol></section>}
-		{reply.finalOutput && <section className="pd-fleet-inspect-block"><h4>{t('fleet.inspectOutput')}</h4><div className="pd-markdown pd-fleet-final-output"><ConversationMarkdown>{reply.finalOutput}</ConversationMarkdown></div></section>}
-		{!reply.error && !reply.task && !messages.length && !reply.finalOutput && <p className="pd-fleet-empty">{t('fleet.noTranscript')}</p>}
-		{reply.truncated && <p className="pd-fleet-empty">{t('fleet.truncated')}</p>}
-	</>;
 }
 
 /** Owns presentation and on-demand commands; the current session's snapshots stay authoritative. */
@@ -208,14 +191,15 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 	const canStop = Boolean(selected && selected.kind !== 'host-step' && commands.has('subagents-stop') && (native ? selected.canCancel === true : selection?.rootId === selection?.nodeId && isLive(selected)));
 	const selectedModel = selected?.model ?? (selected ? activityByRun.get(selected.id)?.model : null);
 	useEffect(() => { if (request && inspectReply?.requestId === request.id) setAcceptedReply(inspectReply); }, [request?.id, inspectReply]);
-	const reply = request ? inspectReply?.requestId === request.id ? inspectReply : acceptedReply?.requestId === request.id ? acceptedReply : null : null;
+	const currentReply = request ? inspectReply?.requestId === request.id ? inspectReply : acceptedReply?.requestId === request.id ? acceptedReply : null : null;
+	const reply = request ? currentReply ?? acceptedReply : null;
 	const timeoutMessage = t('fleet.inspectTimeout');
 	useEffect(() => {
-		if (!request || reply || request.error) return;
+		if (!request || currentReply || request.error) return;
 		const id = request.id;
 		const timer = window.setTimeout(() => setRequest((current) => current?.id === id ? { id, error: timeoutMessage } : current), 15000);
 		return () => window.clearTimeout(timer);
-	}, [request, reply, timeoutMessage]);
+	}, [request, currentReply, timeoutMessage]);
 
 	const runCommand = useCallback(async (name: Command, args: string): Promise<boolean> => {
 		const state = useChatStore.getState();
@@ -236,12 +220,13 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 			if (actionRef.current === token) { actionRef.current = null; setPending(false); }
 		}
 	}, [commands, cwd, sessionId, scope, t]);
-	const inspect = async (target: Selection) => {
+	const inspect = async (target: Selection, preserveReply = false) => {
 		const state = useChatStore.getState();
 		if (!commands.has('subagents-inspect-rpc') || !state.bridge || !state.cwd || !state.sessionId || scopeRef.current !== scope || state.sessionId !== sessionId || state.cwd !== cwd) return;
 		const id = crypto.randomUUID();
 		inspectId.current = id;
-		setAcceptedReply(null);
+		// Refresh keeps the mounted transcript and its local expansion/reading state.
+		setAcceptedReply(preserveReply ? reply : null);
 		setRequest({ id });
 		try {
 			// Read-only requests may overlap: navigation never waits for an earlier agent.
@@ -327,13 +312,18 @@ export function SubagentWorkspace({ children }: { children: ReactNode }) {
 	const panel = (workbench ? Boolean(workbench.host) : open && runs.length > 0) ? <aside id={panelId} className={`pd-fleet-sidepanel${workbench ? ' is-workbench-tab' : ''}`} data-subagent-source={fleet?.source ?? 'pi'} ref={panelRef} tabIndex={-1} aria-label={t('fleet.title')} aria-hidden={!open} inert={!open} onKeyDown={panelKeyDown}>
 				{!workbench && <header className="pd-fleet-panel-header"><Icon name="plugins" width="15" height="15" /><h3>{t('fleet.title')}</h3><span>{agents.length}</span><button type="button" onClick={close} aria-label={t('fleet.close')}><Icon name="close" width="15" height="15" /></button></header>}
 				{selection ? <>
-					<div className="pd-fleet-detail-nav"><button type="button" data-fleet-back onClick={back}><Icon name="arrowLeft" width="13" height="13" />{t('fleet.back')}</button>{selected && selected.kind !== 'host-step' && commands.has('subagents-inspect-rpc') && <button type="button" onClick={() => void inspect(selection)} aria-label={t('fleet.refresh')}><Icon name="refresh" width="14" height="14" /></button>}</div>
+					<header className="pd-fleet-detail-header">
+						<div className="pd-fleet-detail-nav"><button type="button" data-fleet-back onClick={back} title={t('fleet.back')}><Icon name="arrowLeft" width="17" height="17" /><span className="pd-fleet-sr-only">{t('fleet.back')}</span></button></div>
+						{selected && <><div className="pd-fleet-detail-heading"><span className="pd-fleet-avatar" aria-hidden="true"><SubagentAvatar id={soleLane(selected)?.id ?? selected.id} size={28} /></span><h4 title={displayLabel(selected)}>{displayLabel(selected)}{isBatch(selected) && !soleLane(selected) ? ` · ${batchCount(selected)}` : ''}</h4></div>
+						<div className="pd-fleet-detail-meta" title={[reply?.model ?? selectedModel, reply?.effort ?? selected.effort].filter(Boolean).join(' · ')}>{(reply?.model ?? selectedModel) && <code>{reply?.model ?? selectedModel}</code>}{(reply?.effort ?? selected.effort) && <span> · {reply?.effort ?? selected.effort}</span>}</div></>}
+						<div className="pd-fleet-detail-nav">{selected && selected.kind !== 'host-step' && commands.has('subagents-inspect-rpc') && <button type="button" onClick={() => void inspect(selection, true)} aria-label={t('fleet.refresh')}><Icon name="refresh" width="14" height="14" /></button>}</div>
+					</header>
 					{selected ? <>
-						<div className="pd-fleet-detail-heading" data-fleet-state={selected.state}><span className="pd-fleet-avatar" aria-hidden="true"><SubagentAvatar id={soleLane(selected)?.id ?? selected.id} size={28} /></span><h4>{displayLabel(selected)}{isBatch(selected) && !soleLane(selected) ? ` · ${batchCount(selected)}` : ''}</h4><span>{t(`fleet.state.${selected.state}`)}</span></div>
-						<div className="pd-fleet-detail-meta">{selectedModel && <code>{selectedModel}</code>}{selected.activity?.currentTool && <code>{selected.activity.currentTool}</code>}{selected.activity?.turnCount != null && <span>{t('fleet.turns', { count: selected.activity.turnCount })}</span>}{selected.activity?.toolCount != null && <span>{t('fleet.tools', { count: selected.activity.toolCount })}</span>}<time>{elapsed(selected, now)}</time></div>
-						<div className="pd-fleet-detail-scroll" aria-busy={Boolean(request && !reply && !request.error)}>
-							{reply ? <InspectContent reply={reply} /> : request?.error ? <p className="pd-fleet-inspect-error" role="alert">{request.error}</p> : <p className="pd-fleet-empty" role="status">{t(request ? 'fleet.loading' : selected.kind === 'host-step' ? 'fleet.hostStep' : 'fleet.inspectUnavailable')}</p>}
+						<div className="pd-fleet-detail-scroll" aria-busy={Boolean(request && !currentReply && !request.error)}>
+							{reply && !currentReply && request?.error && <p className="pd-fleet-inspect-error" role="alert">{request.error}</p>}
+							{reply ? <SubagentTranscript key={`${cwd}:${sessionId}:${selected.id}`} reply={reply} /> : request?.error ? <p className="pd-fleet-inspect-error" role="alert">{request.error}</p> : <p className="pd-fleet-empty" role="status">{t(request ? 'fleet.loading' : selected.kind === 'host-step' ? 'fleet.hostStep' : 'fleet.inspectUnavailable')}</p>}
 							{selected.hostStep && <p className="pd-fleet-host-detail">{selected.hostStep.detail ?? selected.hostStep.reasonCode ?? selected.hostStep.state}</p>}
+							<div className="pd-fleet-detail-status" data-fleet-state={selected.state}><StateGlyph state={selected.state} /><span>{t(`fleet.state.${selected.state}`)}</span>{selected.activity?.toolCount != null && <span>{t('fleet.tools', { count: selected.activity.toolCount })}</span>}<time>{elapsed(selected, now)}</time></div>
 						</div>
 						{(canSteer || canStop) && <div className="pd-fleet-detail-actions">
 							{steering && canSteer ? <form className="pd-fleet-steer" onSubmit={(event) => { event.preventDefault(); if (message.trim()) void runCommand('subagents-steer', `${selected.id} ${message.trim()}`).then((ok) => { if (ok) { setMessage(''); setSteering(false); } }); }}>

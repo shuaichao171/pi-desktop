@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { CodexSubagents } from '../packages/agent/src/acp/codexSubagents.ts';
+import { SUBAGENT_IMAGE_LIMITS } from '../packages/agent/src/subagentTranscript.ts';
 
 function setup() {
 	const notices = [], changes = [], cancellations = [], work = [];
@@ -109,7 +110,7 @@ test('connection resets retain inspectable history and replay does not duplicate
 	const restored = new CodexSubagents(); restored.restore(history);
 	restored.consume('root', { sessionId: 'root', update: { sessionUpdate: 'subagent_update', sessionId: 'child' } }, true, () => {}, () => {});
 	restored.consume('root', { sessionId: 'child', update: { sessionUpdate: 'agent_message_chunk', messageId: 'm', content: { type: 'text', text: 'Earlier' } } }, true, () => {}, () => {});
-	assert.deepEqual(restored.inspect('read', 'child').messages, [{ role: 'assistant', text: 'Earlier' }]);
+	assert.deepEqual(restored.inspect('read', 'child').messages, [{ id: 'assistant:m', role: 'assistant', text: 'Earlier' }]);
 	assert.equal(restored.hasWork, false);
 });
 
@@ -134,13 +135,13 @@ test('reconnecting the same instance skips retained replay but keeps new child h
 	assert.equal(tree.hasWork, false);
 	state('unseen', 'running', {}, 'root', true);
 	chunk('unseen', 'agent', 'Recovered history', 'old', true);
-	assert.deepEqual(tree.inspect('request', 'unseen').messages, [{ role: 'assistant', text: 'Recovered history' }]);
+	assert.deepEqual(tree.inspect('request', 'unseen').messages, [{ id: 'assistant:old', role: 'assistant', text: 'Recovered history' }]);
 	state('child', 'running');
 	chunk('child', 'agent', 'New ', 'answer');
 	chunk('child', 'agent', 'answer', 'answer');
 	state('child', 'idle', { state: { state: 'idle', stopReason: 'end_turn' } });
 	const after = tree.inspect('request', 'child');
-	assert.deepEqual(after.messages, [...before.messages, { role: 'assistant', text: 'New answer' }], 'live chunks remain visible even when an agent reuses the message ID');
+	assert.deepEqual(after.messages, [...before.messages, { id: 'assistant:answer', role: 'assistant', text: 'New answer' }], 'live chunks remain visible even when an agent reuses the message ID');
 	assert.equal(after.finalOutput, 'New answer');
 	assert.equal(tree.fleet.runs[0].activity.turnCount, 2);
 });
@@ -186,4 +187,86 @@ test('replay can recover terminal history while saved live activity retains only
 	const saved = new CodexSubagents();
 	saved.restore({ version: 1, records: [{ id: 'running', parentId: 'root', state: 'running', messages: [], activity: { turnCount: 3, toolCount: 7, currentTool: 'stale', currentToolStartedAt: 123, lastActivityAt: 456 } }] });
 	assert.deepEqual(saved.fleet.runs[0].activity, { turnCount: 3, toolCount: 7, lastActivityAt: 456 });
+});
+
+test('tool updates preserve the ordered activity, command, title, output and child-owned images', () => {
+	const { tree, state, send, chunk } = setup();
+	state('child', 'running');
+	chunk('child', 'agent', 'Reading assets', 'before');
+	send('child', { sessionUpdate: 'tool_call', toolCallId: 'view', kind: 'execute', title: 'Measure eyes', status: 'in_progress',
+		rawInput: { command: ['python', 'measure.py'] }, locations: [{ path: 'eyes.png' }] });
+	chunk('child', 'agent', 'Building mask', 'after');
+	const image = { type: 'image', mimeType: 'image/png', data: 'aW1hZ2U=' };
+	send('child', { sessionUpdate: 'tool_call_update', toolCallId: 'view', content: [
+		{ type: 'content', content: { type: 'text', text: 'Two eyes found' } }, { type: 'content', content: image },
+	] });
+	send('child', { sessionUpdate: 'tool_call_update', toolCallId: 'view', status: 'completed' });
+	const detail = tree.inspect('read', 'child');
+	assert.deepEqual(detail.messages.map(message => message.id), ['assistant:before', 'tool:view', 'assistant:after']);
+	assert.deepEqual(detail.messages[1].tool, { name: 'bash', title: 'Measure eyes', command: 'python measure.py', output: 'Two eyes found', files: ['eyes.png'], status: 'done' });
+	assert.deepEqual(detail.messages[1].images, [{ mimeType: 'image/png', data: image.data }]);
+	assert.equal(detail.messages[1].text, 'Measure eyes\npython measure.py\nTwo eyes found');
+	assert.equal(tree.fleet.runs[0].activity.toolCount, 1);
+	assert.equal(tree.fleet.runs[0].activity.currentTool, undefined);
+	assert.equal(tree.history.records.length, 1, 'child images do not create parent tool records');
+	// Neither notification objects nor inspect/history consumers can mutate retained data.
+	image.data = 'Y2hhbmdlZA=='; detail.messages[1].images[0].data = 'ZWRpdA=='; detail.messages[1].tool.files.push('unrelated.png');
+	const snapshot = tree.history;
+	snapshot.records[0].messages[1].tool.title = 'Changed'; snapshot.records[0].messages[1].images[0].data = 'ZWRpdA==';
+	assert.equal(tree.inspect('read', 'child').messages[1].tool.title, 'Measure eyes');
+	assert.deepEqual(tree.inspect('read', 'child').messages[1].tool.files, ['eyes.png']);
+	assert.equal(tree.inspect('read', 'child').messages[1].images[0].data, 'aW1hZ2U=');
+});
+
+test('image-only child messages and explicit model effort survive history without live tool authority', () => {
+	const { tree, state, send } = setup();
+	state('child', 'running');
+	assert.equal(tree.inspect('read', 'child').effort, undefined);
+	send('child', { sessionUpdate: 'config_option_update', configOptions: [
+		{ category: 'model', currentValue: 'gpt-review' }, { id: 'reasoning_effort', currentValue: 'ultra' },
+	] });
+	send('root', { sessionUpdate: 'session_message', senderSessionId: 'root', recipientSessionId: 'child', content: [{ type: 'image', mimeType: 'image/png', data: 'dGFzaw==' }] });
+	send('child', { sessionUpdate: 'tool_call', toolCallId: 'view', title: 'View image', kind: 'read', status: 'in_progress',
+		rawOutput: { content: [{ type: 'image', mimeType: 'image/webp', data: 'dG9vbA==' }] } });
+	send('child', { sessionUpdate: 'agent_message_chunk', messageId: 'asset', content: { type: 'image', mimeType: 'image/png', data: 'YXNzZXQ=' } });
+	const history = tree.history;
+	const restored = new CodexSubagents(); restored.restore(history);
+	const detail = restored.inspect('read', 'child');
+	assert.equal(detail.model, 'gpt-review'); assert.equal(detail.effort, 'ultra');
+	assert.equal(restored.fleet.runs[0].effort, 'ultra');
+	assert.deepEqual(detail.messages.map(message => [message.role, message.images[0].data]), [['user', 'dGFzaw=='], ['tool', 'dG9vbA=='], ['assistant', 'YXNzZXQ=']]);
+	assert.equal(detail.messages[0].text, ''); assert.equal(detail.messages[2].text, '');
+	assert.equal(detail.messages[1].tool.status, 'interrupted');
+	assert.equal(restored.hasWork, false); assert.equal(restored.owns('child'), false);
+	history.records[0].messages[1].tool.title = 'Mutated'; history.records[0].messages[1].images[0].data = 'ZWRpdA==';
+	assert.equal(restored.inspect('read', 'child').messages[1].tool.title, 'View image');
+	assert.equal(restored.inspect('read', 'child').messages[1].images[0].data, 'dG9vbA==');
+	tree.clear(); assert.equal(tree.inspect('read', 'child').messages[1].tool.status, 'interrupted');
+});
+
+test('native inline images are bounded per image, transcript and total retained history', () => {
+	const { tree, state, send } = setup();
+	const image = (id, messageId, data = 'YQ==') => send(id, { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'image', mimeType: 'image/png', data } });
+	state('count', 'running');
+	for (let index = 0; index < SUBAGENT_IMAGE_LIMITS.count + 3; index++) image('count', String(index));
+	const counted = tree.inspect('read', 'count');
+	assert.equal(counted.messages.flatMap(message => message.images ?? []).length, SUBAGENT_IMAGE_LIMITS.count);
+	assert.equal(counted.truncated, true);
+	assert.ok(counted.messages.at(-1).images.length, 'recent child images remain available');
+	state('oversize', 'running'); image('oversize', 'huge', 'A'.repeat(SUBAGENT_IMAGE_LIMITS.imageChars + 4));
+	assert.equal(tree.inspect('read', 'oversize').truncated, true);
+	assert.equal(tree.inspect('read', 'oversize').messages.flatMap(message => message.images ?? []).length, 0);
+	const payload = 'A'.repeat(SUBAGENT_IMAGE_LIMITS.imageChars);
+	for (let child = 0; child < 6; child++) {
+		state(`large-${child}`, 'running');
+		for (let index = 0; index < 3; index++) image(`large-${child}`, String(index), payload);
+		const detail = tree.inspect('read', `large-${child}`);
+		assert.ok(detail.messages.flatMap(message => message.images ?? []).reduce((total, item) => total + item.data.length, 0) <= SUBAGENT_IMAGE_LIMITS.transcriptChars);
+		assert.equal(detail.truncated, true);
+	}
+	const history = tree.history;
+	const bytes = history.records.flatMap(record => record.messages).flatMap(message => message.images ?? []).reduce((total, item) => total + item.data.length, 0);
+	assert.ok(bytes <= SUBAGENT_IMAGE_LIMITS.historyChars);
+	const restored = new CodexSubagents(); restored.restore(history);
+	assert.equal(restored.history.records.flatMap(record => record.messages).flatMap(message => message.images ?? []).reduce((total, item) => total + item.data.length, 0), bytes);
 });

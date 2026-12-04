@@ -113,7 +113,7 @@ export default async function subagentScenarios(review) {
   await review.assert('window.__fleetCalls.find(x=>x.name === "subagents-stop").args === "research"', 'Stop only targets the selected root run');
   await review.evaluate(`(() => { const f=window.__modelReview; Object.assign(f.snapshot.subagentFleet.runs[0],{state:'complete',endedAt:Date.now()}); f.emitAgent({type:'subagent-fleet',fleet:structuredClone(f.snapshot.subagentFleet)}); })()`);
   await review.waitFor('!document.querySelector(".pd-fleet-detail-actions")');
-  await review.assert('document.querySelector(".pd-fleet-detail-heading").textContent.includes("已完成")', 'The open preview follows live completion and removes controls for finished work');
+  await review.assert('document.querySelector(".pd-fleet-detail-status[data-fleet-state=complete]")?.textContent.includes("已完成")', 'The open preview follows live completion and removes controls for finished work');
   await review.assert('document.querySelector("[data-subagent-run=research]")?.dataset.subagentState === "complete" && document.querySelector("[data-subagent-disclosure]").getAttribute("aria-expanded") === "true"', 'Fleet completion updates the inline state without collapsing its expanded activity');
   await review.clickText('.pd-fleet-detail-nav button', '返回子代理列表');
   await review.clickText('.pd-fleet-node-label', '组件审查');
@@ -177,7 +177,7 @@ export default async function subagentScenarios(review) {
   await review.waitFor('document.querySelector("[data-fleet-group=finished] > h4")?.textContent === "已结束· 1"');
   await review.assert('Boolean(document.querySelector(".pd-fleet-sidepanel[aria-hidden=false]")) && !document.querySelector(".pd-fleet-card")', 'All-completed retains the history panel without restoring a composer box');
   await review.click('.pd-fleet-node-row');
-  await review.assert('document.querySelector(".pd-fleet-detail-heading")?.textContent.includes("已完成") && !document.querySelector(".pd-fleet-detail-actions")', 'Completed history opens without unsupported actions when inspect is unavailable');
+  await review.assert('document.querySelector(".pd-fleet-detail-status[data-fleet-state=complete]")?.textContent.includes("已完成") && !document.querySelector(".pd-fleet-detail-actions")', 'Completed history opens without unsupported actions when inspect is unavailable');
   await review.clickText('.pd-fleet-detail-nav button', '返回子代理列表');
   await review.screenshot('subagents-all-completed');
 

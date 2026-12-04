@@ -104,6 +104,7 @@ import { requireElicitationResponse } from '../../shared/src/elicitation.ts';
 import { AcpConversation } from './acp/conversation.ts';
 import { CodexSubagents, type CodexSubagentHistory, type CodexSubagentRecord } from './acp/codexSubagents.ts';
 import { CODEX_SUBAGENT_ENTRY, codexSubagentActivity, codexSubagentEntry, readCodexSubagentHistory, retainSubagentFleet } from './subagentHistory.ts';
+import { boundSubagentImages, projectSubagentMessage } from './subagentTranscript.ts';
 import type { AcpElicitationResponse, AcpFormRequest } from './acp/elicitation.ts';
 import { planText, toolCommand, type PiImageContent, type PiShapedEvent } from './acp/turnAssembler.ts';
 import type { AcpRequestPermissionOutcome, AcpRequestPermissionParams } from './acp/protocol.ts';
@@ -251,6 +252,9 @@ function projectFleetNode(raw: unknown, depth: number): UiSubagentFleetNode | nu
 		id,
 		kind: kindRaw as UiSubagentFleetNode['kind'],
 		label,
+		task: fleetText(source.task),
+		model: fleetText(source.model),
+		effort: fleetText(source.effort),
 		state: stateRaw as UiSubagentFleetNode['state'],
 		startedAt: fleetCount(source.startedAt),
 		updatedAt: fleetCount(source.updatedAt),
@@ -354,15 +358,17 @@ function projectSubagentInspectReply(raw: unknown): UiSubagentInspectReply | nul
 	const requestId = fleetText(source.requestId);
 	if (!requestId) return null;
 	const messages: UiSubagentInspectMessage[] = [];
+	let truncated = source.truncated === true;
 	if (Array.isArray(source.messages)) {
 		for (const message of source.messages.slice(0, 200)) {
-			if (typeof message !== 'object' || message === null) continue;
-			const record = message as Record<string, unknown>;
-			const text = typeof record.text === 'string' ? record.text : '';
-			if (!text.trim()) continue;
-			messages.push({ role: fleetText(record.role), text: text.slice(0, 4000) });
+			const projected = projectSubagentMessage(message, 4000);
+			if (projected.message) messages.push(projected.message);
+			truncated ||= projected.truncated;
 		}
+		truncated ||= source.messages.length > 200;
 	}
+	const imageBudget = boundSubagentImages(messages);
+	truncated ||= imageBudget.truncated;
 	const error = typeof source.error === 'object' && source.error !== null ? source.error as Record<string, unknown> : null;
 	return {
 		requestId,
@@ -370,10 +376,12 @@ function projectSubagentInspectReply(raw: unknown): UiSubagentInspectReply | nul
 		childId: fleetText(source.childId),
 		status: fleetText(source.status),
 		label: fleetText(source.label),
+		model: fleetText(source.model),
+		effort: fleetText(source.effort),
 		task: typeof source.task === 'string' ? source.task.slice(0, 4000) : undefined,
 		messages: messages.length ? messages : undefined,
 		finalOutput: typeof source.finalOutput === 'string' ? source.finalOutput.slice(0, 12000) : undefined,
-		truncated: source.truncated === true ? true : undefined,
+		truncated: truncated ? true : undefined,
 	error: error ? { code: fleetText(error.code) ?? 'error', message: fleetText(error.message) ?? 'Unknown error' } : undefined,
 	};
 }

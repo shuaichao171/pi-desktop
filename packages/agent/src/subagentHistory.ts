@@ -13,7 +13,12 @@ interface RecordDelta {
 	unset: string[];
 	messages?: MessageEdit[];
 }
-const RECORD_FIELDS = ['parentId', 'title', 'task', 'model', 'state', 'startedAt', 'updatedAt', 'endedAt', 'activity', 'finalOutput', 'truncated', 'canCancel', 'hasLiveWork'] as const;
+const RECORD_FIELDS = ['parentId', 'title', 'task', 'model', 'effort', 'state', 'startedAt', 'updatedAt', 'endedAt', 'activity', 'finalOutput', 'truncated', 'canCancel', 'hasLiveWork'] as const;
+
+function sameMessageMetadata(left: Message, right: Message): boolean {
+	const { text: _leftText, ...leftFields } = left, { text: _rightText, ...rightFields } = right;
+	return JSON.stringify(leftFields) === JSON.stringify(rightFields);
+}
 
 /** Longest suffix of before matching a prefix of after, in linear time. */
 function overlap(before: string, after: string): number {
@@ -59,13 +64,13 @@ export function codexSubagentEntry(record: CodexSubagentRecord, previous?: Codex
 	const delta: RecordDelta = { id: record.id, delta: 1, set, unset };
 	if (JSON.stringify(record.messages) !== JSON.stringify(previous.messages)) {
 		delta.messages = record.messages.map(message => {
-			const same = previous.messages.findIndex(old => old.id === message.id && old.role === message.role && old.text === message.text);
+			const same = previous.messages.findIndex(old => old.text === message.text && sameMessageMetadata(old, message));
 			if (same >= 0) return same;
 			// ACP may reuse the default stream id across turns. Choose the smallest
 			// edit, rather than diffing every later turn against the first message.
 			let best: MessageEdit = message, size = JSON.stringify(message).length;
 			if (message.id !== undefined) previous.messages.forEach((old, index) => {
-				if (old.id !== message.id || old.role !== message.role) return;
+				if (!sameMessageMetadata(old, message)) return;
 				const edit = { index, text: editText(old.text, message.text) }, length = JSON.stringify(edit).length;
 				if (length < size) { best = edit; size = length; }
 			});

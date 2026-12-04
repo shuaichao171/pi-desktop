@@ -49,6 +49,8 @@ export interface UiSubagentFleetNode {
 	/** Metadata supplied by the child session, independent of parent tool output. */
 	task?: string;
 	model?: string;
+	/** Reasoning effort reported by the child; never inherited from the parent. */
+	effort?: string;
 	/** Native agents expose cancellation per child; absent for plugin-owned runs. */
 	canCancel?: boolean;
 	state: UiSubagentFleetState;
@@ -71,10 +73,29 @@ export interface UiSubagentFleetSnapshot {
 	runs: UiSubagentFleetNode[];
 }
 
-/** One message of an inspect reply's transcript tail. */
+export interface UiSubagentInspectImage {
+	mimeType: string;
+	data: string;
+	name?: string;
+}
+
+export interface UiSubagentInspectTool {
+	name: string;
+	title?: string;
+	status?: 'running' | 'done' | 'error' | 'interrupted';
+	command?: string;
+	output?: string;
+	files?: string[];
+}
+
+/** One message of an inspect reply's transcript tail, in occurrence order. */
 export interface UiSubagentInspectMessage {
+	id?: string;
 	role?: string;
 	text: string;
+	tool?: UiSubagentInspectTool;
+	/** Bounded child-owned images; these are not parent tool-result references. */
+	images?: UiSubagentInspectImage[];
 }
 
 /** Defensive projection of a `pi-subagents.inspect-reply` (version 1). */
@@ -85,6 +106,8 @@ export interface UiSubagentInspectReply {
 	childId?: string;
 	status?: string;
 	label?: string;
+	model?: string;
+	effort?: string;
 	/** The child session's first user message, when attributable. */
 	task?: string;
 	/** Transcript tail, newest last, bounded (--lines). */
