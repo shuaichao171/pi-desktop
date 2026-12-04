@@ -973,6 +973,9 @@ export interface WorkspaceGitStatus {
 /** Network Git actions from the workbench (ZCode git action menu). */
 export type WorkspaceGitSyncAction = 'fetch' | 'pull' | 'push';
 
+/** Identity approved by the commit dialog; head may be the returned abbreviated commit hash. */
+export interface WorkspaceGitPushExpectation { cwd: string; branch: string; head: string }
+
 /** Structured result for a branch switch. Known worktree blockers stay in-band so the UI can offer a safe recovery flow. */
 export interface WorkspaceGitCheckoutIssue { code: 'dirty' | 'branch-in-use' | 'conflict' | 'unknown'; message: string; paths: string[] }
 export type WorkspaceGitCheckoutResult =
@@ -1337,7 +1340,7 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   /** Commit history with parents and refs for the git graph (4.5). */
   getWorkspaceGitGraph(limit?: number): Promise<WorkspaceGitGraphCommit[]>;
   /** Fetch, fast-forward pull or push the current branch (sets the upstream on a first push). */
-  syncWorkspaceGit(action: WorkspaceGitSyncAction): Promise<void>;
+  syncWorkspaceGit(action: WorkspaceGitSyncAction, expected?: WorkspaceGitPushExpectation): Promise<void>;
   /** Creates a local branch, optionally switching to it (4.5). */
   createWorkspaceGitBranch(name: string, checkout: boolean): Promise<void>;
   /** Opens a workspace file in VS Code, optionally at a line (4.7). */

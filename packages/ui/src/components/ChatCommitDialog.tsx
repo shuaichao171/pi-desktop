@@ -31,7 +31,10 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	const dialogRef = useRef<HTMLElement | null>(null);
 	const busy = working !== null || done;
 	const canCommit = !busy && !loading && !committedHash && Boolean(preview?.files.length);
-	const canPush = !busy && !loading && Boolean(preview) && typeof api?.syncWorkspaceGit === 'function';
+	const canPush = !busy && !loading && Boolean(preview?.branch) && typeof api?.syncWorkspaceGit === 'function';
+	const pushHead = committedHash ?? preview?.head;
+	const newFileCount = preview?.files.filter(file => file.status.trim() === 'A').length ?? 0;
+	const binaryFileCount = preview?.files.filter(file => file.binary).length ?? 0;
 	const shortcut = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? '⌘↵' : 'Ctrl+↵';
 
 	useEffect(() => {
@@ -127,7 +130,7 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 			setCommittedHash(hash);
 			if (withPush) {
 				setWorking('push'); setNotice({ tone: 'info', text: t('chat.commitPushing', { hash }) });
-				try { await api.syncWorkspaceGit('push'); }
+				try { await api.syncWorkspaceGit('push', { cwd: preview.cwd, branch: preview.branch!, head: hash }); }
 				catch (cause) {
 					if (isCurrent(token)) setNotice({ tone: 'error', text: t('chat.commitPushFailedAfter', { hash, message: errorText(cause) }) });
 					return;
@@ -145,12 +148,13 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	}
 
 	async function pushOnly() {
-		if (!api || !canPush || actionLock.current) return;
+		if (!api || !canPush || !preview?.branch || !pushHead || actionLock.current) return;
 		const token = generation.current;
 		actionLock.current = true;
 		setActiveAction('push'); setWorking('push'); setNotice(null);
 		try {
-			await api.syncWorkspaceGit('push');
+			// The snapshot remains the retry target even if a terminal changes HEAD.
+			await api.syncWorkspaceGit('push', { cwd: preview.cwd, branch: preview.branch, head: pushHead });
 			if (!isCurrent(token)) return;
 			setNotice({ tone: 'info', text: committedHash ? t('chat.commitPushDone', { hash: committedHash }) : t('chat.pushDone') });
 			setDone(true);
@@ -171,7 +175,7 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 					if (event.nativeEvent.isComposing) return;
 					if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void submit(); }
 					if (event.key === 'Tab') {
-						const controls = [...(dialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled)') ?? [])];
+						const controls = [...(dialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), summary') ?? [])].filter(control => control.getClientRects().length > 0);
 						const next = event.shiftKey ? controls.at(-1) : controls[0];
 						if (!controls.length || document.activeElement === dialogRef.current || document.activeElement === (event.shiftKey ? controls[0] : controls.at(-1))) { event.preventDefault(); next?.focus(); }
 					}
@@ -193,12 +197,28 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 						<span className="pd-commit-diff-additions">+{preview.additions ?? 0}</span><span className="pd-commit-diff-deletions">-{preview.deletions ?? 0}</span>
 					</span>}
 				</div>
+				{preview && preview.files.length > 0 && <details className="pd-commit-files">
+					<summary>
+						<span>{t('chat.commitFilesCount', { count: preview.files.length })}</span>
+						{newFileCount > 0 && <span className="pd-commit-file-new">{t('chat.commitNewFilesCount', { count: newFileCount })}</span>}
+						{binaryFileCount > 0 && <span className="pd-commit-file-binary">{t('chat.commitBinaryFilesCount', { count: binaryFileCount })}</span>}
+					</summary>
+					<ul>{preview.files.map(file => {
+						const status = file.status.trim();
+						const label = status === 'A' ? t('chat.commitFileNew') : status === 'D' ? t('chat.commitFileDeleted') : status === 'M' ? t('chat.commitFileModified') : status === 'T' ? t('chat.commitFileTypeChanged') : status;
+						return <li key={file.path} data-file-status={status}>
+							<span className="pd-commit-file-path" title={file.path}>{file.path}</span>
+							<span className="pd-commit-file-status">{label}</span>
+							{file.binary && <span className="pd-commit-file-binary">{t('chat.commitFileBinary')}</span>}
+						</li>;
+					})}</ul>
+				</details>}
 				{loading && <p className="pd-commit-status" role="status">{t('chat.commitLoading')}</p>}
 				{working === 'branch' && <p className="pd-commit-status" role="status">{t('composer.branchSwitching')}</p>}
 				{!loading && preview && !preview.files.length && !notice && <p className="pd-commit-status" role="status">{t('chat.commitEmpty')}</p>}
 				{notice && <div className={`pd-commit-status ${notice.tone === 'error' ? 'pd-commit-warning' : 'pd-commit-ok'}`} role={notice.tone === 'error' ? 'alert' : 'status'}>
 					<span>{notice.text}</span>
-					{notice.tone === 'error' && !committedHash && <button type="button" className="pd-commit-refresh" disabled={busy || loading} onClick={() => setRevision(value => value + 1)}>{t('chat.commitRefresh')}</button>}
+					{notice.tone === 'error' && <button type="button" className="pd-commit-refresh" disabled={busy || loading} onClick={() => { setLoading(true); setPreview(null); setRevision(value => value + 1); }}>{t('chat.commitRefresh')}</button>}
 				</div>}
 				<footer className="pd-commit-actions">
 					<button type="button" className="pd-commit-action is-primary" data-action="commit" disabled={!canCommit} onClick={() => { void submit(); }}>
@@ -207,7 +227,7 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 					<button type="button" className="pd-commit-action" data-action="commit-and-push" disabled={!canCommit || !canPush} onClick={() => { void submit(true); }}>
 						<PushIcon /><span>{working && working !== 'branch' && activeAction === 'commit-and-push' ? progressLabel : t('chat.commitAndPush')}</span>
 					</button>
-					<button type="button" className="pd-commit-action" data-action="push" disabled={!canPush} onClick={() => { void pushOnly(); }}>
+					<button type="button" className="pd-commit-action" data-action="push" disabled={!canPush || !pushHead} onClick={() => { void pushOnly(); }}>
 						<PushIcon /><span>{working && working !== 'branch' && activeAction === 'push' ? progressLabel : t('chat.pushOnly')}</span>
 					</button>
 				</footer>
