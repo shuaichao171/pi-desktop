@@ -37,6 +37,7 @@ import {
 } from '@pidesktop/shared/remoteClient';
 import { loadSavedEnvironments, removeSavedEnvironment, saveEnvironment } from './storage';
 import { createMobileWebRtcTransport, isMobileWebRtcRecovering, recoverMobileWebRtcConnections } from './webRtcTransport';
+import { createMobileRelayTransport } from './relayTransport';
 import { createMobileNetworkChangeDetector } from './remoteNetwork';
 import { loadRemoteNavigationData, RemoteSessionListRequests } from './remoteNavigation';
 import { loadRemoteMessageAttachment, RemoteAttachmentScopeError } from './remoteAttachments';
@@ -155,7 +156,8 @@ const nativeTransport: RemoteClientTransport = {
   fetch: (input: string, init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal }) =>
     globalThis.fetch(input, init),
   createWebSocket: (url: string) => new globalThis.WebSocket(url) as unknown as WebSocketLike,
-  forRoute: (route: SavedRemoteRoute) => route.kind === 'webrtc' ? createMobileWebRtcTransport(route.webRtc) : nativeTransport,
+  forRoute: (route: SavedRemoteRoute) => route.kind === 'relay' ? createMobileRelayTransport(route.relay)
+    : route.kind === 'webrtc' ? createMobileWebRtcTransport(route.webRtc) : nativeTransport,
 };
 
 function currentMobileOs(): 'ios' | 'android' | 'unknown' {

@@ -15,6 +15,7 @@ const ENV_INDEX_KEY = 'pidesktop_remote_env_index_v1';
 const META_FILE_NAME = 'pidesktop-remote-envs.json';
 const tokenKey = (envId: string) => `pidesktop_remote_tok_${envId.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 const webRtcKey = (envId: string) => `pidesktop_remote_rtc_${envId.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+const relayKey = (envId: string) => `pidesktop_remote_relay_${envId.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 const metaKey = (envId: string) => `pidesktop_remote_meta_${envId.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 
 type StoredEnvironmentMeta = Omit<SavedRemoteEnvironment, 'accessToken'>;
@@ -136,9 +137,17 @@ async function hydrateEnvironments(
     const key = meta.routes.some((route) => route.webRtc)
       ? await SecureStore.getItemAsync(webRtcKey(meta.environmentId))
       : null;
-    const routes = key
-      ? meta.routes.map((route) => route.webRtc ? { ...route, webRtc: { ...route.webRtc, key } } : route)
-      : meta.routes;
+    const savedRelayKey = meta.routes.some((route) => route.relay)
+      ? await SecureStore.getItemAsync(relayKey(meta.environmentId))
+      : null;
+    const routes = meta.routes.map((route) => ({
+      ...route,
+      ...(route.webRtc && key ? { webRtc: { ...route.webRtc, key } } : {}),
+      ...(route.relay ? { relay: {
+        url: route.relay.url, room: route.relay.room, hostPublicKey: route.relay.hostPublicKey,
+        ...(savedRelayKey ? { key: savedRelayKey } : {}),
+      } } : {}),
+    }));
     results.push({ ...meta, routes, accessToken });
   }
   return results;
@@ -156,19 +165,25 @@ export function saveEnvironment(env: SavedRemoteEnvironment): Promise<SavedRemot
     const existingMeta = await readMetadataList();
     const { accessToken, routes, ...metadata } = env;
     const key = routes.find((route) => route.webRtc?.key)?.webRtc?.key;
+    const newRelayKey = routes.find((route) => route.relay?.key)?.relay?.key;
     const meta: StoredEnvironmentMeta = {
       ...metadata,
       routes: routes.map((route) => {
-        if (!route.webRtc) return route;
-        const { signalingUrl, room, hostPublicKey } = route.webRtc;
-        return { ...route, webRtc: { signalingUrl, room, hostPublicKey } };
+        const { webRtc, relay, ...rest } = route;
+        return {
+          ...rest,
+          ...(webRtc ? { webRtc: { signalingUrl: webRtc.signalingUrl, room: webRtc.room, hostPublicKey: webRtc.hostPublicKey } } : {}),
+          ...(relay ? { relay: { url: relay.url, room: relay.room, hostPublicKey: relay.hostPublicKey } } : {}),
+        };
       }),
     };
     const nextMeta = [meta, ...existingMeta.filter((item) => item.environmentId !== env.environmentId)];
     await SecureStore.setItemAsync(tokenKey(env.environmentId), accessToken);
     if (key) await SecureStore.setItemAsync(webRtcKey(env.environmentId), key);
+    if (newRelayKey) await SecureStore.setItemAsync(relayKey(env.environmentId), newRelayKey);
     await writeMetadataList(nextMeta);
     if (!meta.routes.some((route) => route.webRtc)) await safeDeleteSecureItem(webRtcKey(env.environmentId));
+    if (!meta.routes.some((route) => route.relay)) await safeDeleteSecureItem(relayKey(env.environmentId));
     return hydrateEnvironments(nextMeta, new Map([[env.environmentId, accessToken]]));
   });
 }
@@ -182,6 +197,7 @@ export function removeSavedEnvironment(environmentId: string): Promise<SavedRemo
       safeDeleteSecureItem(tokenKey(environmentId)),
       safeDeleteSecureItem(metaKey(environmentId)),
       safeDeleteSecureItem(webRtcKey(environmentId)),
+      safeDeleteSecureItem(relayKey(environmentId)),
     ]);
     return hydrateEnvironments(nextMeta);
   });

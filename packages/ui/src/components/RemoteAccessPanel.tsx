@@ -71,9 +71,12 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 	const [cfHostnameDraft, setCfHostnameDraft] = useState('');
 	const [rtcUrlDraft, setRtcUrlDraft] = useState('');
 	const [rtcTokenDraft, setRtcTokenDraft] = useState('');
+	const [relayUrlDraft, setRelayUrlDraft] = useState('');
+	const [relayTokenDraft, setRelayTokenDraft] = useState('');
+	const defaultRelayUrl = state?.config.defaultRelayUrl;
 	const defaultRtcUrl = state?.config.defaultWebRtcSignalingUrl;
 	const usesDefaultRtc = Boolean(defaultRtcUrl && rtcUrlDraft.trim() === defaultRtcUrl);
-	const syncedDraftRef = useRef<{ label: string; port: string; tailscalePort: string; cfHostname: string; rtcUrl: string } | null>(null);
+	const syncedDraftRef = useRef<{ label: string; port: string; tailscalePort: string; cfHostname: string; rtcUrl: string; relayUrl: string } | null>(null);
 
 	// Pairing state (ephemeral: raw code stays only in memory while panel is open)
 	const [pairRole, setPairRole] = useState<RemoteAccessRole>('full');
@@ -119,6 +122,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 			tailscalePort: String(state.config.tailscaleServePort),
 			cfHostname: state.config.cloudflarePublicHostname,
 			rtcUrl: state.config.webRtcSignalingUrl ?? '',
+			relayUrl: state.config.relayUrl ?? '',
 		};
 		const prev = syncedDraftRef.current;
 		syncedDraftRef.current = next;
@@ -127,6 +131,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 		setTailscalePortDraft((current) => (!prev || current === prev.tailscalePort ? next.tailscalePort : current));
 		setCfHostnameDraft((current) => (!prev || current === prev.cfHostname ? next.cfHostname : current));
 		setRtcUrlDraft((current) => (!prev || current === prev.rtcUrl ? next.rtcUrl : current));
+		setRelayUrlDraft((current) => (!prev || current === prev.relayUrl ? next.relayUrl : current));
 	}, [state]);
 
 	// A stopped service cannot honor a QR shown earlier: drop it instead of leaving a stale code on screen.
@@ -199,6 +204,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 				setState(next);
 				if (patch.cloudflareTunnelToken !== undefined) setCfTokenDraft('');
 				if (patch.webRtcRegistrationToken !== undefined) setRtcTokenDraft('');
+				if (patch.relayRegistrationToken !== undefined) setRelayTokenDraft('');
 			});
 		},
 		[bridge, runAction],
@@ -295,7 +301,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 	const reachable = state?.endpoints.some((ep) => ep.kind !== 'loopback');
 	const connectionStatus = !state ? (error ? 'error' : 'loading') : state.error ? 'error' : !state.running
 		? (state.config.enabled ? 'starting' : 'off') : !reachable ? 'unreachable' : onlineCount ? 'connected' : 'ready';
-	const networkError = state?.webRtc?.error || cf?.error || ts?.error;
+	const networkError = state?.relay?.error || state?.webRtc?.error || cf?.error || ts?.error;
 	const connectionKinds = [...new Set(state?.running ? state.endpoints.filter((ep) => ep.kind !== 'loopback').map((ep) => ep.kind) : [])];
 
 	const statusCard = (
@@ -469,7 +475,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 				<SettingsRow title={t('settings.remote.endpoints')} stacked>
 					<div className="pd-remote-endpoints-block">
 						<div className="pd-remote-endpoints">
-							{state.endpoints.filter((ep) => ep.kind !== 'webrtc').map((ep) => (
+							{state.endpoints.filter((ep) => ep.kind !== 'webrtc' && ep.kind !== 'relay').map((ep) => (
 								<div key={ep.id} className="pd-remote-endpoint-item">
 									<div className="pd-remote-endpoint-info">
 										<div className="pd-remote-endpoint-title">
@@ -499,6 +505,30 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 	);
 	const tunnelsGroup = (
 		<SettingsGroup title={t('settings.remote.groupTunnels')} description={t('settings.remote.groupTunnelsDesc')}>
+			<SettingsRow title={t('settings.remote.relayTitle')} description={t('settings.remote.relayDescription')} stacked>
+				<div className="pd-remote-inline-inputs" data-setting="remote-relay">
+					<input type="url" className="pd-remote-input is-wide" aria-label={t('settings.remote.relayUrl')}
+						placeholder="wss://relay.example.com/relay" value={relayUrlDraft} disabled={busy}
+						onChange={(event) => setRelayUrlDraft(event.target.value)} />
+					<input type="password" autoComplete="new-password" className="pd-remote-input is-wide"
+						aria-label={t('settings.remote.relayToken')}
+						placeholder={t(state?.config.hasRelayRegistrationToken ? 'settings.remote.webRtcTokenSaved' : 'settings.remote.relayToken')}
+						value={relayTokenDraft} disabled={busy} onChange={(event) => setRelayTokenDraft(event.target.value)} />
+					<button type="button" className="pd-btn is-primary" disabled={busy || !state}
+						onClick={() => void saveConfig({ relayUrl: relayUrlDraft, relayRegistrationToken: relayTokenDraft })}>
+						{t('settings.remote.apply')}
+					</button>
+					{defaultRelayUrl && relayUrlDraft.trim() !== defaultRelayUrl && <button type="button" className="pd-btn" disabled={busy}
+						onClick={() => { setRelayUrlDraft(defaultRelayUrl); void saveConfig({ relayUrl: defaultRelayUrl, relayRegistrationToken: '' }); }}>
+						{t('settings.remote.webRtcUseDefault')}
+					</button>}
+				</div>
+				{state?.relay?.status === 'connecting' && <p className="pd-remote-hint">{t('settings.remote.relayConnecting')}</p>}
+				{state?.relay?.status === 'online' && <p className="pd-remote-hint">{t('settings.remote.relayOnline')}</p>}
+				{state?.relay?.error && <p className="pd-remote-hint" role="alert">{state.relay.error}</p>}
+			</SettingsRow>
+			{!state?.config.relayUrl && (state?.config.webRtcSignalingUrl || defaultRtcUrl) && <details>
+				<summary>{t('settings.remote.webRtcLegacy')}</summary>
 			<SettingsRow title={t('settings.remote.webRtcTitle')} description={t('settings.remote.webRtcDescription')} stacked>
 				<div className="pd-remote-inline-inputs" data-setting="remote-webrtc">
 					<input
@@ -543,6 +573,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 				{state?.webRtc?.status === 'online' && <p className="pd-remote-hint">{t('settings.remote.webRtcOnline')}</p>}
 				{state?.webRtc?.error && <p className="pd-remote-hint" role="alert">{state.webRtc.error}</p>}
 			</SettingsRow>
+			</details>}
 			<SettingsRow
 				title={t('settings.remote.tailscaleTitle')}
 				description={
@@ -712,7 +743,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 						>
 							{state.endpoints.map((ep) => (
 								<option key={ep.id} value={ep.httpBaseUrl}>
-									{ep.kind === 'webrtc' ? ep.label : `${ep.label} · ${ep.httpBaseUrl}`}
+									{ep.kind === 'webrtc' || ep.kind === 'relay' ? ep.label : `${ep.label} · ${ep.httpBaseUrl}`}
 								</option>
 							))}
 						</select>
@@ -740,7 +771,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 					</button>
 				</div>
 			</SettingsRow>
-			{isPage && state?.running && pairingEndpoint && !pairingEndpoint.isHttps && !['loopback', 'webrtc'].includes(pairingEndpoint.kind) && <p className="pd-remote-pairing-transport"><Icon name="shield" width="14" height="14" />{t('remote.page.httpPairingHint')}</p>}
+			{isPage && state?.running && pairingEndpoint && !pairingEndpoint.isHttps && !['loopback', 'webrtc', 'relay'].includes(pairingEndpoint.kind) && <p className="pd-remote-pairing-transport"><Icon name="shield" width="14" height="14" />{t('remote.page.httpPairingHint')}</p>}
 
 			{createdPairing && (
 				<div className="pd-settings-group-pad">

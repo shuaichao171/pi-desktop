@@ -89,6 +89,7 @@ jobs:
         shell: pwsh
         env:
           PI_DESKTOP_DEFAULT_WEBRTC_URL: ${{ vars.PI_DESKTOP_DEFAULT_WEBRTC_URL }}
+          PI_DESKTOP_DEFAULT_RELAY_URL: ${{ vars.PI_DESKTOP_DEFAULT_RELAY_URL }}
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
         run: |
@@ -203,6 +204,7 @@ jobs:
       - run: pnpm build
         env:
           PI_DESKTOP_DEFAULT_WEBRTC_URL: ${{ vars.PI_DESKTOP_DEFAULT_WEBRTC_URL }}
+          PI_DESKTOP_DEFAULT_RELAY_URL: ${{ vars.PI_DESKTOP_DEFAULT_RELAY_URL }}
       - name: Embed public update feed
         run: node scripts/prepare-update-config.mjs
       - name: Build signed and notarized native macOS package
@@ -274,6 +276,7 @@ jobs:
       - name: Build Linux packages and update metadata
         env:
           PI_DESKTOP_DEFAULT_WEBRTC_URL: ${{ vars.PI_DESKTOP_DEFAULT_WEBRTC_URL }}
+          PI_DESKTOP_DEFAULT_RELAY_URL: ${{ vars.PI_DESKTOP_DEFAULT_RELAY_URL }}
         run: pnpm dist:linux
       - name: Verify update metadata and Pi runtime
         shell: bash

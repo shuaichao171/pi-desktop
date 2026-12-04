@@ -73,6 +73,37 @@ function legacyConfig(token) {
   };
 }
 
+test('relay settings validate WSS, encrypt identity/admission keys, and never expose them to the renderer', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-relay-config-'));
+  await import('electron');
+  const { registerRemoteAccessIpc } = await import('../packages/desktop/src/main/remote/remoteAccessIpc.ts');
+  const { REMOTE_ACCESS_CHANNELS } = await import('../packages/shared/src/remoteAccess.ts');
+  const controller = registerRemoteAccessIpc({ userDataDir: dir, appVersion: () => 'test',
+    getInitialSnapshot: async () => ({}), getPendingDialogs: () => [], handlers: {}, requireTrustedSender() {} });
+  t.after(async () => { await controller.dispose(); rmSync(dir, { recursive: true, force: true }); });
+  const frame = {};
+  const event = { sender: { isDestroyed: () => false, mainFrame: frame }, senderFrame: frame };
+  const save = globalThis.__remoteConfigElectron.handlers.get(REMOTE_ACCESS_CHANNELS.setConfig);
+  for (const relayUrl of ['ws://relay.example.com/relay', 'wss://user:pass@relay.example.com/relay', 'wss://relay.example.com/relay?token=x']) {
+    await assert.rejects(save(event, { relayUrl }));
+  }
+  const token = 'test-admission-'.repeat(4);
+  const configured = await save(event, { relayUrl: 'wss://relay.example.com', relayRegistrationToken: token });
+  assert.equal(configured.config.relayUrl, 'wss://relay.example.com/relay');
+  assert.equal(configured.config.hasRelayRegistrationToken, true);
+  assert.equal(configured.config.relayRegistrationToken, undefined);
+  assert.equal(configured.config.relaySigningKey, undefined);
+  const stored = JSON.parse(readFileSync(join(dir, 'remote-access.json'), 'utf8'));
+  assert.match(stored.relaySigningKey, /^enc:/);
+  assert.match(stored.relayRegistrationToken, /^enc:/);
+  assert.equal(JSON.stringify(stored).includes(token), false);
+  const switched = await save(event, { relayUrl: 'wss://other.example.com/relay' });
+  assert.equal(switched.config.hasRelayRegistrationToken, false, 'admission keys never follow a changed relay address');
+  const disabled = await save(event, { relayUrl: '' });
+  assert.equal(disabled.config.relayUrl, '');
+  assert.equal(disabled.relay.status, 'off');
+});
+
 test('a failed remote configuration write preserves the active configuration and later patch base', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-remote-config-write-failure-'));
   await import('electron');

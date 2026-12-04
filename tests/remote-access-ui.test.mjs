@@ -26,6 +26,8 @@ test('RemoteAccessPanel renders cleanly and is indexed by Settings search (zh-CN
     const html = renderToStaticMarkup(createElement(RemoteAccessPanel));
     assert.ok(html.includes('data-setting="remote-access"'));
     assert.ok(html.includes(translate('settings.remote.title')));
+    assert.ok(html.includes('data-setting="remote-relay"'));
+    assert.ok(html.includes(translate('settings.remote.relayTitle')));
     assert.ok(html.includes(translate('settings.remote.tailscaleTitle')));
     assert.ok(html.includes(translate('settings.remote.cloudflareTitle')));
     assert.ok(html.includes(translate('settings.remote.generateQr')));

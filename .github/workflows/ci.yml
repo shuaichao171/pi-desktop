@@ -19,6 +19,7 @@ jobs:
           node-version: '22.19.0'
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: npm --prefix deploy/relay ci --ignore-scripts --no-audit --no-fund
       - run: node scripts/sync-pi.mjs --verify
       - run: pnpm typecheck
       - run: node scripts/run-tests.mjs --test-concurrency=1
@@ -110,6 +111,22 @@ jobs:
         working-directory: deploy/webrtc
       - run: npm test
         working-directory: deploy/webrtc
+
+  relay:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+          cache: npm
+          cache-dependency-path: deploy/relay/package-lock.json
+      - run: npm ci --no-audit --no-fund --ignore-scripts
+        working-directory: deploy/relay
+      - run: npm test
+        working-directory: deploy/relay
+      - run: docker build --tag pi-desktop-relay:test .
+        working-directory: deploy/relay
 
   package-macos:
     # Full packaging stays on main and pull requests; feature branches use the verify job.

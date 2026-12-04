@@ -31,6 +31,7 @@ import type {
 import type { UiAgentDescriptor, UiAgentStatus } from './agentRuntimes.ts';
 import type { UiInputQueue, UiInputQueueScope, UiPdfInputRequest, UiPdfInputResult } from './inputFeatures.ts';
 import { normalizeWebRtcSignalingUrl, WEBRTC_KEY_PATTERN, WEBRTC_ROOM_PATTERN, webRtcRemoteOrigin, type RemoteWebRtcRoute } from './remoteWebRtc.ts';
+import { normalizeRelayUrl, relayRemoteOrigin, type RemoteRelayRoute } from './remoteRelay.ts';
 
 export const REMOTE_PROTOCOL_VERSION = 1;
 export const REMOTE_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
@@ -72,7 +73,7 @@ export function scopesForRemoteRole(role: RemoteAccessRole): RemoteAccessScope[]
 /* Advertised Endpoints & Environment Descriptor                      */
 /* ------------------------------------------------------------------ */
 
-export type RemoteEndpointKind = 'loopback' | 'lan' | 'tailscale' | 'cloudflare' | 'custom' | 'webrtc';
+export type RemoteEndpointKind = 'loopback' | 'lan' | 'tailscale' | 'cloudflare' | 'custom' | 'webrtc' | 'relay';
 
 export interface RemoteAdvertisedEndpoint {
   readonly id: string;
@@ -222,6 +223,11 @@ export interface UiRemoteAccessConfig {
   /** Write-only host registration token for the self-hosted signaling service. */
   readonly webRtcRegistrationToken?: string;
   readonly hasWebRtcRegistrationToken?: boolean;
+  readonly relayUrl?: string;
+  readonly defaultRelayUrl?: string;
+  /** Write-only admission credential; never included in QR codes or state snapshots. */
+  readonly relayRegistrationToken?: string;
+  readonly hasRelayRegistrationToken?: boolean;
 }
 
 export interface UiRemoteTailscaleStatus {
@@ -256,6 +262,10 @@ export interface UiRemoteAccessState {
   readonly tailscale: UiRemoteTailscaleStatus;
   readonly cloudflare: UiRemoteCloudflareStatus;
   readonly webRtc?: {
+    readonly status: 'off' | 'connecting' | 'online' | 'error';
+    readonly error: string | null;
+  };
+  readonly relay?: {
     readonly status: 'off' | 'connecting' | 'online' | 'error';
     readonly error: string | null;
   };
@@ -427,6 +437,7 @@ export interface ParsedRemotePairingUrl {
   readonly environmentId?: string;
   readonly label?: string;
   readonly webRtc?: RemoteWebRtcRoute;
+  readonly relay?: RemoteRelayRoute;
 }
 
 export function buildRemotePairingUrl(input: {
@@ -435,7 +446,9 @@ export function buildRemotePairingUrl(input: {
   readonly environmentId: string;
   readonly label?: string;
   readonly webRtc?: RemoteWebRtcRoute;
+  readonly relay?: RemoteRelayRoute;
 }): string {
+  if (input.webRtc && input.relay) throw new Error('Choose one pairing transport');
   const params = new URLSearchParams();
   params.set('url', input.endpointUrl.replace(/\/+$/, ''));
   params.set('code', input.code);
@@ -444,6 +457,11 @@ export function buildRemotePairingUrl(input: {
     params.set('rtc', input.webRtc.signalingUrl);
     params.set('key', input.webRtc.key);
     params.set('pub', input.webRtc.hostPublicKey);
+  }
+  if (input.relay?.key) {
+    params.set('relay', normalizeRelayUrl(input.relay.url));
+    params.set('key', input.relay.key);
+    params.set('pub', input.relay.hostPublicKey);
   }
   if (input.label && input.label.trim()) {
     params.set('label', input.label.trim());
@@ -465,13 +483,21 @@ export function parseRemotePairingUrl(raw: string): ParsedRemotePairingUrl | nul
     const code = parsed.searchParams.get('code')?.trim() ?? '';
     if (!endpointUrl || !code) return null;
     let webRtc: RemoteWebRtcRoute | undefined;
+    let relayRoute: RemoteRelayRoute | undefined;
     try {
       const target = new URL(endpointUrl);
       if (target.protocol !== 'http:' && target.protocol !== 'https:') return null;
       const relay = parsed.searchParams.get('rtc');
       const key = parsed.searchParams.get('key');
       const hostPublicKey = parsed.searchParams.get('pub');
-      if (relay !== null || key !== null || hostPublicKey !== null || target.hostname.endsWith('.webrtc.invalid')) {
+      const relayUrl = parsed.searchParams.get('relay');
+      if (relayUrl !== null || target.hostname.endsWith('.relay.invalid')) {
+        const room = target.hostname.split('.')[0] ?? '';
+        if (relay !== null || !relayUrl || !key || !WEBRTC_KEY_PATTERN.test(key) ||
+            !hostPublicKey || !WEBRTC_KEY_PATTERN.test(hostPublicKey) || !WEBRTC_ROOM_PATTERN.test(room) ||
+            target.href !== `${relayRemoteOrigin(room)}/`) return null;
+        relayRoute = { url: normalizeRelayUrl(relayUrl), room, key, hostPublicKey };
+      } else if (relay !== null || key !== null || hostPublicKey !== null || target.hostname.endsWith('.webrtc.invalid')) {
         const room = target.hostname.split('.')[0] ?? '';
         if (
           !relay || !key || !WEBRTC_KEY_PATTERN.test(key) ||
@@ -491,6 +517,7 @@ export function parseRemotePairingUrl(raw: string): ParsedRemotePairingUrl | nul
       ...(environmentId ? { environmentId } : {}),
       ...(label ? { label } : {}),
       ...(webRtc ? { webRtc } : {}),
+      ...(relayRoute ? { relay: relayRoute } : {}),
     };
   }
   // Also accept direct http(s)://host:port/#code=<code>, #pair=<code>, or ?code=<code>

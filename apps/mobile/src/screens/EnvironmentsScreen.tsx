@@ -114,7 +114,7 @@ function HostCard({ env, onOpenChats }: { env: SavedRemoteEnvironment; onOpenCha
                     {active ? ` · ${t('hosts.inUse')}` : ''}
                   </Text>
                   <Text style={[styles.routeUrl, { color: theme.textMuted }]} numberOfLines={1}>
-                    {route.webRtc?.signalingUrl ?? route.httpBaseUrl}
+                    {route.relay?.url ?? route.webRtc?.signalingUrl ?? route.httpBaseUrl}
                   </Text>
                 </View>
               </View>
@@ -131,6 +131,9 @@ function HostCard({ env, onOpenChats }: { env: SavedRemoteEnvironment; onOpenCha
             <TextAction label={t('hosts.addRoute')} onPress={addRoute} disabled={!routeInput.trim()} />
           </View>
           <Text style={[styles.footnote, { color: theme.textMuted }]}>{t('hosts.routesHint')}</Text>
+          {env.routes.some((route) => route.kind === 'webrtc') && !env.routes.some((route) => route.kind === 'relay') ? (
+            <Text style={[styles.footnote, { color: theme.textMuted }]}>{t('hosts.relayPairingHint')}</Text>
+          ) : null}
           <View style={styles.forget}>
             <TextAction label={t('hosts.forget')} tone="danger" onPress={confirmForget} />
           </View>

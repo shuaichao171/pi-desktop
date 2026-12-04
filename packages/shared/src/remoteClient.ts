@@ -40,6 +40,7 @@ import type {
   UiSessionSummary,
 } from './index.ts';
 import { WEBRTC_CONNECT_TIMEOUT_MS, type RemoteWebRtcRoute } from './remoteWebRtc.ts';
+import { RELAY_CONNECT_TIMEOUT_MS, type RemoteRelayRoute } from './remoteRelay.ts';
 
 export interface SavedRemoteRoute {
   readonly id: string;
@@ -49,6 +50,7 @@ export interface SavedRemoteRoute {
   readonly wsBaseUrl: string;
   readonly learned: boolean;
   readonly webRtc?: RemoteWebRtcRoute;
+  readonly relay?: RemoteRelayRoute;
 }
 
 export interface SavedRemoteEnvironment {
@@ -146,6 +148,7 @@ const ROUTE_PRIORITY: Record<RemoteEndpointKind, number> = {
   lan: 1,
   tailscale: 2,
   webrtc: 2,
+  relay: 2,
   custom: 3,
   cloudflare: 4,
 };
@@ -203,7 +206,7 @@ export function mergeLearnedRemoteRoutes(
   const learned: SavedRemoteRoute[] = [];
 
   for (const endpoint of reported) {
-    if (endpoint.kind === 'loopback' || endpoint.kind === 'webrtc') continue;
+    if (endpoint.kind === 'loopback' || endpoint.kind === 'webrtc' || endpoint.kind === 'relay') continue;
     let origin: string;
     try {
       origin = normalizeOrigin(endpoint.httpBaseUrl);
@@ -285,22 +288,24 @@ export async function pairWithDesktop(input: {
   }
   const normalizedUrl = /^https?:\/\//i.test(endpointUrl) ? endpointUrl : `http://${endpointUrl}`;
   const origin = normalizeOrigin(normalizedUrl);
-  const kind = parsed?.webRtc ? 'webrtc' : classifyEndpointKind(origin);
+  const kind = parsed?.relay ? 'relay' : parsed?.webRtc ? 'webrtc' : classifyEndpointKind(origin);
   const primaryRoute: SavedRemoteRoute = {
     id: `manual:${kind}:${origin}`,
     kind,
-    label: kind === 'webrtc' ? 'WebRTC' : kind === 'lan' ? 'LAN' : kind === 'tailscale' ? 'Tailscale HTTPS' : kind === 'cloudflare' ? 'Cloudflare Tunnel' : new URL(origin).host,
+    label: kind === 'relay' ? 'WSS Relay' : kind === 'webrtc' ? 'WebRTC' : kind === 'lan' ? 'LAN' : kind === 'tailscale' ? 'Tailscale HTTPS' : kind === 'cloudflare' ? 'Cloudflare Tunnel' : new URL(origin).host,
     httpBaseUrl: origin,
     wsBaseUrl: httpToWsUrl(origin),
     learned: false,
     ...(parsed?.webRtc ? { webRtc: parsed.webRtc } : {}),
+    ...(parsed?.relay ? { relay: parsed.relay } : {}),
   };
   if (parsed?.webRtc && !input.transport.forRoute) throw new Error('This client does not support WebRTC pairing');
+  if (parsed?.relay && !input.transport.forRoute) throw new Error('This client does not support relay pairing');
   const selectedTransport = input.transport.forRoute?.(primaryRoute);
   const transport = selectedTransport ?? input.transport;
   try {
     // Verify the host answers as Pi Desktop and matches any environment ID encoded in the QR.
-    const descriptor = await fetchEnvironmentDescriptor(transport, origin, parsed?.webRtc ? WEBRTC_CONNECT_TIMEOUT_MS : 8_000);
+    const descriptor = await fetchEnvironmentDescriptor(transport, origin, parsed?.relay ? RELAY_CONNECT_TIMEOUT_MS : parsed?.webRtc ? WEBRTC_CONNECT_TIMEOUT_MS : 8_000);
     if (parsed?.environmentId && descriptor.environmentId !== parsed.environmentId) {
       throw new Error('Environment ID mismatch — the server at this address does not match the pairing code');
     }
@@ -668,7 +673,7 @@ export class RemoteConnectionClient {
   ): Promise<void> {
     const transport = this.transport.forRoute?.(route) ?? this.transport;
     this.routeTransport = transport;
-    const timeoutMs = route.kind === 'webrtc' ? WEBRTC_CONNECT_TIMEOUT_MS
+    const timeoutMs = route.kind === 'relay' ? RELAY_CONNECT_TIMEOUT_MS : route.kind === 'webrtc' ? WEBRTC_CONNECT_TIMEOUT_MS
       : route.kind === 'lan' || route.kind === 'loopback' ? 2_500 : 8_000;
     const descriptor = await fetchEnvironmentDescriptor(transport, route.httpBaseUrl, timeoutMs);
     if (!this.desired || generation !== this.connectGeneration) return;
@@ -690,7 +695,7 @@ export class RemoteConnectionClient {
       const checkHelloTimeout = () => {
         if (settled) return;
         const lastProgress = socket.lastReceiveProgressAt;
-        if (route.kind === 'webrtc' && generation === this.connectGeneration && lastProgress !== undefined) {
+        if ((route.kind === 'webrtc' || route.kind === 'relay') && generation === this.connectGeneration && lastProgress !== undefined) {
           const deadline = Math.min(
             lastProgress + WS_HELLO_IDLE_TIMEOUT_MS,
             helloStartedAt + WEBRTC_HELLO_MAX_TRANSFER_MS,
@@ -702,7 +707,7 @@ export class RemoteConnectionClient {
           }
         }
         settled = true;
-        const transferLimit = route.kind === 'webrtc' && Date.now() - helloStartedAt >= WEBRTC_HELLO_MAX_TRANSFER_MS;
+        const transferLimit = (route.kind === 'webrtc' || route.kind === 'relay') && Date.now() - helloStartedAt >= WEBRTC_HELLO_MAX_TRANSFER_MS;
         reject(new Error(transferLimit ? 'WebSocket handshake timed out: initial transfer exceeded 120 seconds'
           : 'WebSocket handshake timed out: no initial data progress for 10 seconds'));
       };
@@ -950,7 +955,7 @@ export class RemoteConnectionClient {
       }
       if (this.connectionProbe) return;
       const now = Date.now();
-      const progress = this.state.activeRoute?.kind === 'webrtc' ? this.socket.lastReceiveProgressAt : undefined;
+      const progress = this.state.activeRoute?.kind === 'webrtc' || this.state.activeRoute?.kind === 'relay' ? this.socket.lastReceiveProgressAt : undefined;
       const lastActivity = typeof progress === 'number' && Number.isFinite(progress) && progress <= now
         ? Math.max(this.lastPongAt, progress) : this.lastPongAt;
       if (now - lastActivity > this.heartbeatIntervalMs * 2.5) {
@@ -989,7 +994,7 @@ export class RemoteConnectionClient {
         try {
           const transport = this.transport.forRoute?.(candidate) ?? this.transport;
           const descriptor = await fetchEnvironmentDescriptor(
-            transport, candidate.httpBaseUrl, candidate.kind === 'webrtc' ? WEBRTC_CONNECT_TIMEOUT_MS : 2_000,
+            transport, candidate.httpBaseUrl, candidate.kind === 'relay' ? RELAY_CONNECT_TIMEOUT_MS : candidate.kind === 'webrtc' ? WEBRTC_CONNECT_TIMEOUT_MS : 2_000,
           ).finally(() => {
             if (transport !== this.transport) transport.dispose?.();
           });

@@ -1,12 +1,13 @@
 # Pi Desktop Remote (Expo / React Native)
 
-Companion mobile app for controlling Pi Desktop over LAN, Tailscale HTTPS, Cloudflare Tunnel, or self-hosted WebRTC.
+Companion mobile app for controlling Pi Desktop over an encrypted WebSocket relay, LAN, Tailscale HTTPS, or Cloudflare Tunnel. Existing WebRTC pairings remain supported during migration.
 
 ## Architecture
 
 - Shares wire protocol types and the multi-route connection runtime directly from `../../packages/shared/src/remoteAccess.ts` and `../../packages/shared/src/remoteClient.ts`.
 - Automatically learns LAN & Tailscale routes advertised by the desktop host and promotes back to direct LAN when on the same Wi-Fi network.
 - Stores per-environment session tokens in OS secure storage (`expo-secure-store`) and exchanges them for 60-second single-use WebSocket tickets before opening `/ws`.
+- Relay connections verify the desktop identity saved by the pairing QR and encrypt each transport chunk end to end before sending it over WSS. Relay pairing keys stay in secure storage; the server receives only a derived join capability and ciphertext.
 
 ## Local Development
 
@@ -82,4 +83,6 @@ Notes:
 2. Click **Generate QR** to mint a one-time pairing code (`Full control` or `Read-only`).
 3. In this app, tap **Scan QR** (or paste the `pidesktop://pair?...` link).
 
-Official desktop builds with a built-in WebRTC service select it once mobile access is enabled and the signaling server is online. Use the Android APK from the same release to scan the QR. For a custom VPS, configure the [self-hosted signaling and coturn services](../../deploy/webrtc/README.md) and select **WebRTC** before generating the QR.
+Use the Android APK from the same release as the desktop. For the new encrypted relay, select the relay route on the desktop and scan its QR. Both desktop and phone connect outward to the WSS service, so this route does not require WebRTC, ICE or TURN.
+
+Existing WebRTC routes keep their saved service address and remain available while the old service is running. They are not silently converted to relay routes. To switch, update both apps, select the encrypted relay on the desktop, generate a new QR and scan it. Legacy self-hosted WebRTC deployment remains documented in [the old deployment guide](../../deploy/webrtc/README.md).

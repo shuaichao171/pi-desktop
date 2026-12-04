@@ -227,8 +227,12 @@ const MESSAGES = {
   'hosts.addRoutePlaceholder': { zh: '线路地址（局域网 / Tailscale / 隧道）', en: 'Route URL (LAN / Tailscale / tunnel)' },
   'hosts.addRouteHttpsPlaceholder': { zh: 'HTTPS 线路地址（https://…）', en: 'HTTPS route URL (https://…)' },
   'hosts.routesHint': {
-    zh: '自动选用最快的线路：局域网、Tailscale 或 Cloudflare',
-    en: 'Uses the fastest route automatically: LAN, Tailscale or Cloudflare',
+    zh: '自动选择可用线路，优先局域网，也支持加密中继、Tailscale 和 Cloudflare。',
+    en: 'Automatically selects an available route, preferring LAN, with encrypted relay, Tailscale and Cloudflare support.',
+  },
+  'hosts.relayPairingHint': {
+    zh: '切换到新的加密中继：更新电脑和手机，在电脑上选择加密中继后生成新二维码，再用手机扫码配对。',
+    en: 'To switch to the encrypted relay, update both apps, select the encrypted relay on your computer, generate a new QR code and scan it here.',
   },
   'hosts.full': { zh: '完全控制', en: 'Full control' },
   'hosts.cancelConnect': { zh: '取消连接', en: 'Cancel' },

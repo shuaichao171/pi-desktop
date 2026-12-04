@@ -43,6 +43,9 @@ import { buildAdvertisedEndpoints, discoverHostAddresses } from './networkDiscov
 import { createRemoteServer, type RemoteRpcHandlers, type RemoteServerHandle } from './remoteServer.ts';
 import { disableTailscaleServe, enableTailscaleServe, probeTailscaleStatus } from './tailscaleService.ts';
 import { WebRtcHost } from './webRtcHost.ts';
+import { RelayHost, type RelayHostConfig } from './relayHost.ts';
+import { normalizeRelayUrl, relayRemoteOrigin, RELAY_PROTOCOL, type RemoteRelayRoute } from '@pidesktop/shared/remoteRelay';
+import { relayJoinToken } from '@pidesktop/shared/remoteRelayCrypto';
 
 interface PersistedRemoteAccessConfig {
   readonly version: 1;
@@ -60,9 +63,42 @@ interface PersistedRemoteAccessConfig {
   /** Legacy shared key, discarded when loading an earlier WebRTC configuration. */
   readonly webRtcKey?: string;
   readonly webRtcSigningKey?: string;
+  readonly relayUrl?: string;
+  readonly relayRegistrationToken?: string;
+  readonly relaySigningKey?: string;
 }
 
 const DEFAULT_WEBRTC_SIGNALING_URL = process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL ?? '';
+const DEFAULT_RELAY_URL = process.env.PI_DESKTOP_DEFAULT_RELAY_URL ?? '';
+const effectiveRelayUrl = (config: PersistedRemoteAccessConfig) => config.relayUrl ?? DEFAULT_RELAY_URL;
+
+function withRelayIdentity(config: PersistedRemoteAccessConfig): PersistedRemoteAccessConfig {
+  if (!effectiveRelayUrl(config) || config.relaySigningKey) return config;
+  const signingKey = config.webRtcSigningKey ?? generateKeyPairSync('ed25519').privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+  return { ...config, relaySigningKey: signingKey };
+}
+
+function buildRelayRegistration(config: PersistedRemoteAccessConfig): {
+  route: Required<RemoteRelayRoute>; host: Omit<RelayHostConfig, 'localPort'>;
+} | undefined {
+  const url = effectiveRelayUrl(config);
+  const signingKey = config.relaySigningKey;
+  if (!url || !signingKey) return undefined;
+  const identity = Buffer.from(signingKey, 'base64');
+  const privateKey = createPrivateKey({ key: identity, format: 'der', type: 'pkcs8' });
+  const { x } = createPublicKey(privateKey).export({ format: 'jwk' });
+  if (privateKey.asymmetricKeyType !== 'ed25519' || !x) throw new Error('Invalid relay signing key');
+  const hostPublicKey = Buffer.from(x, 'base64url').toString('hex');
+  const derive = (context: string) => createHmac('sha256', identity).update(`${RELAY_PROTOCOL}:${context}`).digest('hex');
+  const token = derive('host-ownership');
+  const key = derive('client-access');
+  const room = createHash('sha256').update(token).digest('hex').slice(0, 32);
+  return {
+    route: { url, room, key, hostPublicKey },
+    host: { url, room, token, key, signingKey, joinToken: relayJoinToken(key),
+      ...(config.relayRegistrationToken ? { registrationToken: config.relayRegistrationToken } : {}) },
+  };
+}
 
 function effectiveWebRtcUrl(config: PersistedRemoteAccessConfig): string {
   return config.webRtcSignalingUrl ?? DEFAULT_WEBRTC_SIGNALING_URL;
@@ -133,7 +169,10 @@ function isPersistedConfig(value: unknown): value is PersistedRemoteAccessConfig
     typeof c.cloudflarePublicHostname === 'string' &&
     (c.webRtcSignalingUrl === undefined || typeof c.webRtcSignalingUrl === 'string') &&
     (c.webRtcRegistrationToken === undefined || typeof c.webRtcRegistrationToken === 'string') &&
-    (c.webRtcSigningKey === undefined || typeof c.webRtcSigningKey === 'string')
+    (c.webRtcSigningKey === undefined || typeof c.webRtcSigningKey === 'string') &&
+    (c.relayUrl === undefined || typeof c.relayUrl === 'string') &&
+    (c.relayRegistrationToken === undefined || typeof c.relayRegistrationToken === 'string') &&
+    (c.relaySigningKey === undefined || typeof c.relaySigningKey === 'string')
   );
 }
 
@@ -144,6 +183,8 @@ function toStoredConfig(config: PersistedRemoteAccessConfig): PersistedRemoteAcc
     cloudflareTunnelToken: encryptSecret(config.cloudflareTunnelToken),
     ...(config.webRtcSigningKey ? { webRtcSigningKey: encryptSecret(config.webRtcSigningKey) } : {}),
     ...(config.webRtcRegistrationToken ? { webRtcRegistrationToken: encryptSecret(config.webRtcRegistrationToken) } : {}),
+    ...(config.relaySigningKey ? { relaySigningKey: encryptSecret(config.relaySigningKey) } : {}),
+    ...(config.relayRegistrationToken ? { relayRegistrationToken: encryptSecret(config.relayRegistrationToken) } : {}),
   };
 }
 
@@ -259,7 +300,13 @@ function normalizeConfigPatch(
   if (effectiveUrl && effectiveUrl !== DEFAULT_WEBRTC_SIGNALING_URL && !webRtcRegistrationToken) {
     throw new Error('请填写 VPS 的 WebRTC 注册密钥');
   }
-  return withWebRtcIdentity({
+  const relayUrl = typeof input.relayUrl === 'string'
+    ? input.relayUrl.trim() && normalizeRelayUrl(input.relayUrl) : current.relayUrl;
+  const effectiveRelay = relayUrl ?? DEFAULT_RELAY_URL;
+  const relayTokenInput = typeof input.relayRegistrationToken === 'string' ? input.relayRegistrationToken.trim() : '';
+  if (relayTokenInput && !/^[A-Za-z0-9_.-]{32,256}$/.test(relayTokenInput)) throw new Error('中继注册密钥需要 32–256 个字母、数字、下划线、点或连字符');
+  const relayRegistrationToken = relayTokenInput || (effectiveRelay === effectiveRelayUrl(current) ? current.relayRegistrationToken : undefined);
+  return withRelayIdentity(withWebRtcIdentity({
     version: 1,
     enabled: typeof input.enabled === 'boolean' ? input.enabled : current.enabled,
     port,
@@ -277,7 +324,10 @@ function normalizeConfigPatch(
       ? { webRtcSignalingUrl } : {}),
     ...(webRtcRegistrationToken ? { webRtcRegistrationToken } : {}),
     ...(current.webRtcSigningKey ? { webRtcSigningKey: current.webRtcSigningKey } : {}),
-  });
+    ...(relayUrl !== undefined ? { relayUrl } : {}),
+    ...(relayRegistrationToken ? { relayRegistrationToken } : {}),
+    ...(current.relaySigningKey ? { relaySigningKey: current.relaySigningKey } : {}),
+  }));
 }
 
 export interface RemoteAccessController {
@@ -315,15 +365,18 @@ export function registerRemoteAccessIpc(options: {
       cloudflareTunnelToken: legacyPlainToken ? stored.cloudflareTunnelToken : decryptSecret(stored.cloudflareTunnelToken),
       ...(stored.webRtcRegistrationToken ? { webRtcRegistrationToken: decryptSecret(stored.webRtcRegistrationToken) } : {}),
       ...(stored.webRtcSigningKey ? { webRtcSigningKey: decryptSecret(stored.webRtcSigningKey) } : {}),
+      ...(stored.relayRegistrationToken ? { relayRegistrationToken: decryptSecret(stored.relayRegistrationToken) } : {}),
+      ...(stored.relaySigningKey ? { relaySigningKey: decryptSecret(stored.relaySigningKey) } : {}),
     };
   } catch {
     config = DEFAULT_CONFIG();
   }
-  if (config.enabled) config = withWebRtcIdentity(config);
+  if (config.enabled) config = withRelayIdentity(withWebRtcIdentity(config));
 
   const authStore = new RemoteAuthStore(authPath);
   let server: RemoteServerHandle | null = null;
   let webRtcRegistration: ReturnType<typeof buildWebRtcRegistration>;
+  let relayRegistration: ReturnType<typeof buildRelayRegistration>;
   let lastError: string | null = null;
   let lastEndpointsKey = '';
   let tailscaleStatus: UiRemoteTailscaleStatus = {
@@ -354,7 +407,7 @@ export function registerRemoteAccessIpc(options: {
     if (disposed) return;
     const current = buildState();
     broadcastToRenderers(REMOTE_ACCESS_CHANNELS.changed, current, options.isMainWindow);
-    const directEndpoints = current.endpoints.filter((endpoint) => endpoint.kind !== 'webrtc');
+    const directEndpoints = current.endpoints.filter((endpoint) => endpoint.kind !== 'webrtc' && endpoint.kind !== 'relay');
     const endpointsKey = directEndpoints.map((e) => e.httpBaseUrl).join('|');
     if (endpointsKey !== lastEndpointsKey) {
       lastEndpointsKey = endpointsKey;
@@ -369,6 +422,7 @@ export function registerRemoteAccessIpc(options: {
     emitState();
   });
   const webRtc = new WebRtcHost(emitState);
+  const relay = new RelayHost(emitState);
 
   const unsubscribeAuth = authStore.onChanged(() => {
     emitState();
@@ -402,6 +456,13 @@ export function registerRemoteAccessIpc(options: {
         isHttps: true,
         isDefault: preferWebRtc || !hasNetwork,
       });
+    }
+    const relayRoute = relayRegistration?.route;
+    if (server && relayRoute && relay.getStatus().status === 'online') {
+      const origin = relayRemoteOrigin(relayRoute.room);
+      endpoints = endpoints.map((endpoint) => ({ ...endpoint, isDefault: false }));
+      endpoints.unshift({ id: `relay:${relayRoute.room}`, kind: 'relay', label: 'WSS Relay',
+        httpBaseUrl: origin, wsBaseUrl: origin.replace(/^https:/, 'wss:'), isHttps: true, isDefault: true });
     }
     return endpoints;
   };
@@ -437,6 +498,9 @@ export function registerRemoteAccessIpc(options: {
     webRtcSignalingUrl: effectiveWebRtcUrl(config),
     defaultWebRtcSignalingUrl: DEFAULT_WEBRTC_SIGNALING_URL,
     hasWebRtcRegistrationToken: Boolean(config.webRtcRegistrationToken),
+    relayUrl: effectiveRelayUrl(config),
+    defaultRelayUrl: DEFAULT_RELAY_URL,
+    hasRelayRegistrationToken: Boolean(config.relayRegistrationToken),
   });
 
   const buildState = (): UiRemoteAccessState => ({
@@ -449,6 +513,7 @@ export function registerRemoteAccessIpc(options: {
     tailscale: tailscaleStatus,
     cloudflare: cloudflared.getStatus(),
     webRtc: webRtc.getStatus(),
+    relay: relay.getStatus(),
     pairingGrants: authStore.listPairingGrants(),
     sessions: authStore.listSessions(),
     error: lastError,
@@ -473,6 +538,7 @@ export function registerRemoteAccessIpc(options: {
 
     if (needServerRestart && server) {
       webRtc.stop();
+      relay.stop();
       const stopping = server;
       server = null;
       try { await stopping.stop(); }
@@ -481,7 +547,9 @@ export function registerRemoteAccessIpc(options: {
 
     if (!next.enabled) {
       webRtcRegistration = undefined;
+      relayRegistration = undefined;
       webRtc.stop();
+      relay.stop();
       await cloudflared.stop();
       if (tailscaleStatus.active || previous.tailscaleServeEnabled) {
         await disableTailscaleServe({ servePort: previous.tailscaleServePort });
@@ -518,7 +586,11 @@ export function registerRemoteAccessIpc(options: {
     }
 
     if (disposed) return buildState();
-    webRtcRegistration = buildWebRtcRegistration(next);
+    // A configured relay replaces WebRTC. Old saved settings remain available during migration.
+    relayRegistration = buildRelayRegistration(next);
+    if (relayRegistration) relay.setConfig({ ...relayRegistration.host, localPort: server.port });
+    else relay.stop();
+    webRtcRegistration = relayRegistration ? undefined : buildWebRtcRegistration(next);
     if (webRtcRegistration) {
       webRtc.setConfig({ ...webRtcRegistration.host, localPort: server.port });
     } else {
@@ -615,6 +687,7 @@ export function registerRemoteAccessIpc(options: {
       const requestedUrl = typeof req.endpointUrl === 'string' ? req.endpointUrl.trim().replace(/\/+$/, '') : '';
       const requested = endpoints.find((e) => e.httpBaseUrl === requestedUrl);
       if (!requested && requestedUrl.endsWith('.webrtc.invalid')) throw new Error('WebRTC 信令尚未连通');
+      if (!requested && requestedUrl.endsWith('.relay.invalid')) throw new Error('WSS 中继尚未连通');
       const endpoint = requested ??
         endpoints.find((e) => e.isDefault) ?? endpoints.find((e) => e.kind !== 'loopback') ?? endpoints[0];
       const chosenEndpoint = endpoint?.httpBaseUrl;
@@ -636,6 +709,7 @@ export function registerRemoteAccessIpc(options: {
           environmentId: authStore.environmentId,
           label: config.machineLabel,
           ...(endpoint?.kind === 'webrtc' ? { webRtc: webRtcRegistration?.route } : {}),
+          ...(endpoint?.kind === 'relay' ? { relay: relayRegistration?.route } : {}),
         }),
       };
     });
@@ -711,6 +785,7 @@ export function registerRemoteAccessIpc(options: {
       disposed = true;
       unsubscribeAuth();
       webRtc.stop();
+      relay.stop();
       cloudflared.abortInstall();
       await serialize(async () => {
         await cloudflared.stop();
