@@ -8,26 +8,31 @@ const SummaryLayoutContext = createContext<{
 	dock: HTMLElement | null;
 	setDock(node: HTMLElement | null): void;
 	wide: boolean;
+	workbenchOpen: boolean;
 	docked: boolean;
 	animate: boolean;
 	measure(width: number): void;
 	toggleDock(): void;
 } | null>(null);
 
-export function ConversationSummaryProvider({ children }: { children: ReactNode }) {
+export function ConversationSummaryProvider({ children, workbenchOpen = false }: { children: ReactNode; workbenchOpen?: boolean }) {
 	const [dock, setDock] = useState<HTMLElement | null>(null);
 	const [layout, setLayout] = useState({ wide: false, dismissed: false, animate: false });
 	const measure = useCallback((width: number) => setLayout(previous => {
 		const wide = width >= SUMMARY_DOCK_MIN_WIDTH;
 		// A pane/viewport resize already changes the transcript width. Do not add
 		// a second animated reflow while releasing or reserving the summary space.
-		return wide === previous.wide ? previous : { wide, dismissed: false, animate: false };
+		// Responsive availability must never overwrite an explicit dismissal.
+		return wide === previous.wide && !previous.animate ? previous : { ...previous, wide, animate: false };
 	}), []);
 	const value = useMemo(() => ({
-		dock, setDock, wide: layout.wide, docked: layout.wide && !layout.dismissed, animate: layout.animate,
+		// Tabs own the side area while open; the summary remains available as a
+		// popover without reserving a second column, even on very wide windows.
+		dock, setDock, workbenchOpen, wide: layout.wide && !workbenchOpen,
+		docked: layout.wide && !workbenchOpen && !layout.dismissed, animate: layout.animate && !workbenchOpen,
 		measure,
 		toggleDock: () => setLayout(previous => ({ ...previous, dismissed: !previous.dismissed, animate: true })),
-	}), [dock, layout, measure]);
+	}), [dock, layout, measure, workbenchOpen]);
 	return <SummaryLayoutContext.Provider value={value}>{children}</SummaryLayoutContext.Provider>;
 }
 
@@ -39,17 +44,18 @@ export function ConversationSummaryDock({ reviewOpen = false }: { reviewOpen?: b
 	const layout = useSummaryLayout();
 	const dock = layout?.dock;
 	const measure = layout?.measure;
+	const workbenchOpen = layout?.workbenchOpen;
 	useLayoutEffect(() => {
 		const surface = dock?.parentElement;
 		if (!surface || !measure) return;
 		const update = () => measure(surface.getBoundingClientRect().width);
-		// File review changes the chat width in this commit. Measure before paint
+		// Tabs and file review change the chat width in this commit. Measure before paint
 		// so the old 300px reservation never squeezes the newly narrowed chat.
 		update();
 		const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update);
 		observer?.observe(surface);
 		return () => observer?.disconnect();
-	}, [dock, measure, reviewOpen]);
+	}, [dock, measure, reviewOpen, workbenchOpen]);
 	if (!layout) return null;
 	return <aside ref={layout.setDock} className="pd-summary-dock" data-animate={layout.animate} hidden={!layout.docked} aria-label={t('chat.summary.label')} />;
 }
