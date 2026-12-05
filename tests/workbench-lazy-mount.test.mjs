@@ -5,10 +5,14 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 import * as themeColors from '../packages/ui/src/themeColors.ts';
 import * as workbenchReading from '../packages/ui/src/workbenchReading.ts';
+import { resolveWorkbenchLayout } from '../packages/ui/src/workbenchLayout.ts';
 import * as shortcutBindings from '../packages/ui/src/shortcuts/bindings.ts';
 
 const desktopRequire = createRequire(new URL('../packages/desktop/package.json', import.meta.url));
 const typescript = desktopRequire('typescript');
+const SHELL_VIEWPORT = 1400;
+const WORKBENCH_LAYOUT = Symbol('WorkbenchLayout');
+const WORKBENCH_LAYOUT_CONTENT = Symbol('WorkbenchLayoutContent');
 const source = typescript.transpileModule(readFileSync(new URL('../packages/ui/src/components/AppShell.tsx', import.meta.url), 'utf8'), {
 	compilerOptions: { module: typescript.ModuleKind.CommonJS, jsx: typescript.JsxEmit.ReactJSX, target: typescript.ScriptTarget.ES2022 },
 }).outputText;
@@ -84,11 +88,18 @@ function createHookReact() {
 	return { react, render };
 }
 
-function findAll(node, type, out = []) {
+function findAll(node, type, out = [], layout = null) {
 	if (!node || typeof node !== 'object') return out;
-	if (Array.isArray(node)) { for (const child of node) findAll(child, type, out); return out; }
+	if (Array.isArray(node)) { for (const child of node) findAll(child, type, out, layout); return out; }
+	// The shell owns preferences while the isolated layout boundary owns pixels.
+	// Resolve its render-prop consumer at this fixture's viewport without mounting DOM.
+	if (node.type === WORKBENCH_LAYOUT) layout = resolveWorkbenchLayout(SHELL_VIEWPORT, node.props);
+	if (node.type === WORKBENCH_LAYOUT_CONTENT) {
+		assert.ok(layout, 'Workbench content must be under its layout boundary');
+		return findAll(node.props.children(layout), type, out, layout);
+	}
 	if (node.type === type) out.push(node);
-	if (node.props && 'children' in node.props) findAll(node.props.children, type, out);
+	if (node.props && 'children' in node.props) findAll(node.props.children, type, out, layout);
 	return out;
 }
 
@@ -112,7 +123,7 @@ function mountShell(storage, chatState = { appInfo: { platform: 'win32' }, cwd: 
 	};
 	const window = {
 		location: { search: '' },
-		innerWidth: 1400,
+		innerWidth: SHELL_VIEWPORT,
 		matchMedia: media,
 		addEventListener(type, callback, options) { if (type === 'keydown' && (options === true || options?.capture)) keydownCapture.push(callback); },
 		removeEventListener() {},
@@ -151,6 +162,7 @@ function mountShell(storage, chatState = { appInfo: { platform: 'win32' }, cwd: 
 			if (specifier === './useSidebarPeek') return { useSidebarPeek: () => sidebarPeek };
 			if (specifier === '../useSessionNavigation') return { useSessionNavigation: () => ({ canGoBack: false, canGoForward: false, navigating: false, goBack: async () => {}, goForward: async () => {} }) };
 			if (specifier === '../workbenchReading') return workbenchReading;
+			if (specifier === './WorkbenchLayout') return { WorkbenchLayout: WORKBENCH_LAYOUT, WorkbenchLayoutContent: WORKBENCH_LAYOUT_CONTENT };
 			if (specifier === '../shortcuts/bindings') return shortcutBindings;
 			if (specifier === '../taskNotificationSound') return { playTaskNotificationSound: async () => {}, shouldPlayTaskCompletionSound: () => false };
 			if (specifier === './lazySurfaces') return {

@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
+import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import { ExitPresence } from './ExitPresence';
 import { buildConversationTreeIndex } from '@pidesktop/shared';
 import type { ResultFileTarget, UiAppearanceState, UiSessionSearchResult, UiWindowClosePrompt, UiWindowClosePromptResponse, WorkspaceEntry } from '@pidesktop/shared';
@@ -6,6 +6,7 @@ import { ChatView, type SearchMessageTarget } from './ChatView';
 import { ConversationHeader } from './ConversationHeader';
 import { ConversationSummaryProvider } from './ConversationSummaryLayout';
 import { WorkbenchSubagentsProvider } from './WorkbenchSubagentsContext';
+import { WorkbenchLayout, WorkbenchLayoutContent } from './WorkbenchLayout';
 import { SubagentPanelButton } from './FleetCard';
 import { SPLIT_PANE_OPENED_EVENT, useSplitPaneRegions } from './splitPaneRegions';
 import { ScopedErrorBoundary } from './ScopedErrorBoundary';
@@ -30,7 +31,7 @@ import { WindowCloseDialog } from './WindowCloseDialog';
 import { installResultFilePressRescue } from '../resultFilePressRescue';
 import { resultFileSessionSnapshot, sameResultFileSession, type ResultFileSessionSnapshot } from '../resultFileContext';
 import { installInputModality } from '../inputModality';
-import { clampWorkbenchWidth, defaultImageWorkbenchWidth, isWorkbenchOverlay } from '../workbenchReading';
+import { clampWorkbenchWidth, isWorkbenchOverlay } from '../workbenchReading';
 import type { WorkbenchOpenRequest, WorkbenchTab, WorkbenchTabRequest } from './WorkbenchSidePane';
 import { operationFeedback, runWithFeedback } from '../operationFeedback';
 import { useChatStore } from '../store';
@@ -190,13 +191,11 @@ export function AppShell() {
 	// 工作台按首次打开挂载：未打开时文件树/Git 图/终端连同组件代码都不进启动渲染，
 	// 挂载一次后常驻（关闭仅隐藏，终端状态、宽度与 tab 不重置）。
 	const [workbenchMounted, setWorkbenchMounted] = useState(false);
-	const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
 	const [workbenchWidth, setWorkbenchWidth] = useState(() => {
 		const value = Number(readStoredPreference('pi-desktop.workbench-width'));
 		return Number.isFinite(value) && value >= 320 && value <= 800 ? value : 420;
 	});
 	const [workbenchResizing, setWorkbenchResizing] = useState(false);
-	useEffect(() => { const resize = () => setViewportWidth(window.innerWidth); window.addEventListener('resize', resize); return () => window.removeEventListener('resize', resize); }, []);
 	useEffect(() => { installResultFilePressRescue(); installInputModality(); }, []);
 	useEffect(() => preloadLazySurfaces(), []);
 	const agentStatus = useChatStore((state) => state.status);
@@ -263,7 +262,7 @@ export function AppShell() {
 	};
 	const isWindows = (platform ?? (navigator.userAgent.includes('Windows') ? 'win32' : '')) === 'win32';
 	const workbenchOccupiedWidth = 48 + (isWindows ? 2 : 0) + (!narrow && chatSidebarOpen ? sidebarWidth : 0);
-	const workbenchOverlay = isWorkbenchOverlay(viewportWidth, workbenchOccupiedWidth);
+	const [workbenchOverlay, setWorkbenchOverlay] = useState(() => isWorkbenchOverlay(window.innerWidth, workbenchOccupiedWidth));
 	const history: HistoryNavigationProps = {
 		canGoBack: navigation.canGoBack,
 		canGoForward: navigation.canGoForward,
@@ -627,20 +626,10 @@ export function AppShell() {
 		</ExtensionDialogHost>
 	);
 
-	const preferredWorkbenchWidth = workbenchImagePreview
-		? workbenchImageWidth ?? defaultImageWorkbenchWidth(viewportWidth, workbenchOccupiedWidth)
-		: workbenchWidth;
-	const maximumWorkbenchWidth = clampWorkbenchWidth(viewportWidth, viewportWidth, workbenchOccupiedWidth, workbenchImagePreview ? viewportWidth : 800);
-	const effectiveWorkbenchWidth = clampWorkbenchWidth(
-		workbenchExpanded ? Math.max(preferredWorkbenchWidth, workbenchImagePreview ? maximumWorkbenchWidth : Math.min(800, Math.round(viewportWidth * 0.56))) : preferredWorkbenchWidth,
-		viewportWidth,
-		workbenchOccupiedWidth,
-		workbenchImagePreview ? viewportWidth : 800,
-	);
 	return (
 		<ExtensionDialogHost chatVisible={mainView === 'chat'} notificationTarget={notificationTarget} globalNotices={MAIN_GLOBAL_NOTICES}>
 		<WorkbenchSubagentsProvider visible={workbenchOpen && mainView === 'chat' && workbenchTab === 'subagents'} onOpen={() => openWorkbenchTab('subagents')} onClose={closeWorkbench}>
-		<div className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}${workbenchOverlay ? ' is-workbench-overlay' : ''}`} style={{ '--pd-sidebar-width': `${sidebarWidth}px`, '--pd-workbench-width': `${effectiveWorkbenchWidth}px` } as CSSProperties}>
+		<WorkbenchLayout className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}`} sidebarWidth={sidebarWidth} occupiedWidth={workbenchOccupiedWidth} preferredWidth={workbenchWidth} imageWidth={workbenchImageWidth} imagePreview={workbenchImagePreview} expanded={workbenchExpanded} active={workbenchOpen && mainView === 'chat'} onOverlayChange={setWorkbenchOverlay}>
 			{!paneMode && !paiMode && <CcSwitchImportReceiver />}
 			<LoadedSessionSwitcher enabled={loadedSessionsVisible} onNavigate={() => setMainView('chat')} />
 			<TopBar mainView={mainView} sidebarOpen={sidebarOpen} sidebarAvailable onToggleSidebar={toggleSidebar} onNewSession={startNewSession} navigationPending={navigationPending} history={history} searchOpen={searchOpen} searchButtonRef={searchButtonRef} onOpenSearch={() => setSearchOpen(true)} isWindows={isWindows} />
@@ -692,10 +681,12 @@ export function AppShell() {
 			{/* Pages without a composer keep notices at the top of the view. */}
 			<div className="pd-notification-center">{mainView !== 'chat' && <><OperationFeedback /><UpdateNotice /></>}<div ref={setNotificationTarget} className="pd-extension-notification-slot" /></div>
 			</div>
-			<button type="button" className={`pd-workbench-scrim${workbenchOverlay && workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-label={t('app.closeWorkbench')} aria-hidden={!workbenchOverlay || !workbenchOpen || mainView !== 'chat'} inert={!workbenchOverlay || !workbenchOpen || mainView !== 'chat'} tabIndex={-1} onClick={closeWorkbench} />
+			<WorkbenchLayoutContent>{layout => <>
+			<button type="button" className={`pd-workbench-scrim${layout.overlay && workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-label={t('app.closeWorkbench')} aria-hidden={!layout.overlay || !workbenchOpen || mainView !== 'chat'} inert={!layout.overlay || !workbenchOpen || mainView !== 'chat'} tabIndex={-1} onClick={closeWorkbench} />
 			{/* Reserve the tab width during the lazy import so releasing the summary
 			    and opening tabs remain one layout change on their first use too. */}
-			<ScopedErrorBoundary scope="workbench" resetKeys={[workbenchRequest?.cwd, workbenchRequest?.requestId]}>{workbenchMounted && <Suspense fallback={<aside className={`pd-workbench${workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-hidden="true" inert />}><WorkbenchSidePane open={workbenchOpen && mainView === 'chat'} modal={workbenchOverlay && !settingsOpen && !searchOpen} suspended={settingsOpen} width={effectiveWorkbenchWidth} maximumWidth={maximumWorkbenchWidth} expanded={workbenchExpanded} onToggleExpanded={() => setWorkbenchExpanded((value) => !value)} onWidthChange={value => { setWorkbenchExpanded(false); const next = clampWorkbenchWidth(value, viewportWidth, workbenchOccupiedWidth, maximumWorkbenchWidth); if (workbenchImagePreview) setWorkbenchImageWidth(next); else setWorkbenchWidth(next); }} onResizing={setWorkbenchResizing} onClose={closeWorkbench} openRequest={workbenchRequest} terminalRequest={terminalRequest} tabRequest={workbenchTabRequest} onTabChange={setWorkbenchTab} onImagePreviewChange={setWorkbenchImagePreview} onOpenSideChat={openSideChat} /></Suspense>}</ScopedErrorBoundary>
+			<ScopedErrorBoundary scope="workbench" resetKeys={[workbenchRequest?.cwd, workbenchRequest?.requestId]}>{workbenchMounted && <Suspense fallback={<aside className={`pd-workbench${workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-hidden="true" inert />}><WorkbenchSidePane open={workbenchOpen && mainView === 'chat'} modal={layout.overlay && !settingsOpen && !searchOpen} suspended={settingsOpen} width={layout.width} maximumWidth={layout.maximumWidth} expanded={workbenchExpanded} onToggleExpanded={() => setWorkbenchExpanded((value) => !value)} onWidthChange={value => { setWorkbenchExpanded(false); const next = clampWorkbenchWidth(value, layout.viewportWidth, layout.occupiedWidth, layout.maximumWidth); if (workbenchImagePreview) setWorkbenchImageWidth(next); else setWorkbenchWidth(next); }} onResizing={setWorkbenchResizing} onClose={closeWorkbench} openRequest={workbenchRequest} terminalRequest={terminalRequest} tabRequest={workbenchTabRequest} onTabChange={setWorkbenchTab} onImagePreviewChange={setWorkbenchImagePreview} onOpenSideChat={openSideChat} /></Suspense>}</ScopedErrorBoundary>
+			</>}</WorkbenchLayoutContent>
 			</div>
 			{commitOpen && mainView === 'chat' && <Suspense fallback={null}><ChatCommitDialog onClose={() => setCommitOpen(false)} /></Suspense>}
 			<ExitPresence show={settingsOpen} surface="pd-settings-overlay">{settingsOpen && <Suspense fallback={null}><SettingsPanel initialPage={settingsInitialPage} modelManagementTarget={settingsInitialPage === 'model' ? modelManagementTarget : undefined} onClose={() => setSettingsOpen(false)} themePreference={themePreference} onThemePreferenceChange={setThemePreference} colorPreferences={colorPreferences} onColorPreferencesChange={setColorPreferences} colorSaveFailed={colorSaveFailed} /></Suspense>}</ExitPresence>
@@ -703,7 +694,7 @@ export function AppShell() {
 			<FolderProjectDropZone onAdded={revealAddedProjects} />
 			<ResultFilePreviewDialogRoot onOpenHtml={openHtmlResult} onOpenFile={openFileResult} />
 			{windowClosePrompt && <WindowCloseDialog key={windowClosePrompt.id} prompt={windowClosePrompt} onRespond={respondWindowClose} />}
-		</div>
+		</WorkbenchLayout>
 		</WorkbenchSubagentsProvider>
 		</ExtensionDialogHost>
 	);
