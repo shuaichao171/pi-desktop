@@ -586,11 +586,12 @@ export function registerRemoteAccessIpc(options: {
     }
 
     if (disposed) return buildState();
-    // A configured relay replaces WebRTC. Old saved settings remain available during migration.
+    // Keep existing WebRTC pairings reachable while users validate the relay.
+    // Each transport is disabled only through its own configuration.
     relayRegistration = buildRelayRegistration(next);
     if (relayRegistration) relay.setConfig({ ...relayRegistration.host, localPort: server.port });
     else relay.stop();
-    webRtcRegistration = relayRegistration ? undefined : buildWebRtcRegistration(next);
+    webRtcRegistration = buildWebRtcRegistration(next);
     if (webRtcRegistration) {
       webRtc.setConfig({ ...webRtcRegistration.host, localPort: server.port });
     } else {

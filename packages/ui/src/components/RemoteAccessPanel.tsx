@@ -527,7 +527,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 				{state?.relay?.status === 'online' && <p className="pd-remote-hint">{t('settings.remote.relayOnline')}</p>}
 				{state?.relay?.error && <p className="pd-remote-hint" role="alert">{state.relay.error}</p>}
 			</SettingsRow>
-			{!state?.config.relayUrl && (state?.config.webRtcSignalingUrl || defaultRtcUrl) && <details>
+			{(state?.config.webRtcSignalingUrl || defaultRtcUrl) && <details>
 				<summary>{t('settings.remote.webRtcLegacy')}</summary>
 			<SettingsRow title={t('settings.remote.webRtcTitle')} description={t('settings.remote.webRtcDescription')} stacked>
 				<div className="pd-remote-inline-inputs" data-setting="remote-webrtc">
@@ -568,6 +568,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 						}}
 					>{t('settings.remote.webRtcUseDefault')}</button>}
 				</div>
+				{state?.config.relayUrl && state.config.webRtcSignalingUrl && <p className="pd-remote-hint">{t('settings.remote.webRtcMigrationHint')}</p>}
 				{usesDefaultRtc && <p className="pd-remote-hint">{t('settings.remote.webRtcDefaultHint')}</p>}
 				{state?.webRtc?.status === 'connecting' && <p className="pd-remote-hint">{t('settings.remote.webRtcConnecting')}</p>}
 				{state?.webRtc?.status === 'online' && <p className="pd-remote-hint">{t('settings.remote.webRtcOnline')}</p>}

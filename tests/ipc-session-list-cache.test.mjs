@@ -159,7 +159,7 @@ test('分页参数与未知工作区沿用既有错误文案', async (t) => {
   assert.deepEqual(empty, { sessions: [], total: 0, hasMore: false, revision: empty.revision });
 });
 
-test('在途重列期间到达的 sessions-changed 失效不会被完成的重列吞掉', async (t) => {
+test('在途重列期间到达的 sessions-changed 失效不会被完成的重列吞掉', { timeout: 10_000 }, async (t) => {
   const temp = await realpath(tmpdir());
   const root = await mkdtemp(join(temp, 'pi-ipc-session-race-'));
   const project = join(root, 'project');
@@ -169,6 +169,8 @@ test('在途重列期间到达的 sessions-changed 失效不会被完成的重�
   const agentRows = [row(project, 1)];
   let listCalls = 0;
   let releaseList = null;
+  let notifyListStarted;
+  const nextListStarted = () => new Promise((resolve) => { notifyListStarted = resolve; });
   let agentEvents = null;
   globalThis.__ipcUserData = root;
   globalThis.__ipcWindows = [createIpcWindow()];
@@ -180,7 +182,10 @@ test('在途重列期间到达的 sessions-changed 失效不会被完成的重�
     getSnapshot: async () => ({ sessionPath: null }),
     listSessions(cwd) {
       listCalls += 1;
-      return new Promise((resolve) => { releaseList = () => resolve(cwd === project ? agentRows.map((entry) => ({ ...entry })) : []); });
+      return new Promise((resolve) => {
+        releaseList = () => resolve(cwd === project ? agentRows.map((entry) => ({ ...entry })) : []);
+        notifyListStarted();
+      });
     },
   };
   t.after(async () => {
@@ -193,8 +198,10 @@ test('在途重列期间到达的 sessions-changed 失效不会被完成的重�
   const valid = { sender: globalThis.__ipcWindows[0].webContents, senderFrame: globalThis.__ipcWindows[0].webContents.mainFrame };
   const full = (cwd) => globalThis.__ipcHandlers.get(IPC_CHANNELS.agentListSessions)(valid, cwd);
 
+  const firstStarted = nextListStarted();
   const first = full(project); // 开始在途重列（listSessions 未完成）
-  for (let i = 0; i < 1000 && !releaseList; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  // 由测试桩明确通知进入重列；若请求提前完成或拒绝，立即报告而非等待超时。
+  await Promise.race([firstStarted, first]);
   assert.equal(listCalls, 1, '重列已在途');
   agentRows.unshift(row(project, 0)); // 新会话落盘…
   agentEvents({ sequence: 2, event: { type: 'sessions-changed', cwd: project } }); // …失效恰在重列完成前到达
@@ -203,8 +210,9 @@ test('在途重列期间到达的 sessions-changed 失效不会被完成的重�
   assert.deepEqual(firstResult.map((entry) => entry.id), ['0', '1']);
   assert.equal(listCalls, 1);
   // 关键：在途期间到达的失效不被完成的重列吞掉——下一次服务必须重新列出（保守多列一次）。
+  const secondStarted = nextListStarted();
   const second = full(project);
-  for (let i = 0; i < 1000 && listCalls < 2; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  await Promise.race([secondStarted, second]);
   assert.equal(listCalls, 2, '在途期间到达的失效触发了重新列出');
   releaseList(); // 释放第二次列表，避免悬挂
   const secondResult = await second;

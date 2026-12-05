@@ -28,10 +28,11 @@ async function installRelayFixture() {
     Object.assign(state.config, publicPatch);
     if (relayRegistrationToken) state.config.hasRelayRegistrationToken = true;
     if (patch.relayUrl) {
-      state.relay = { status: 'online', error: null };
+      state.relay = { status: 'connecting', error: null };
+    }
+    if (patch.webRtcSignalingUrl === '') {
       state.webRtc = { status: 'off', error: null };
-      state.endpoints = [{ id: 'relay', kind: 'relay', label: 'WSS relay', httpBaseUrl: origin,
-        wsBaseUrl: origin.replace('https:', 'wss:'), isHttps: true, isDefault: true }, loopback];
+      state.endpoints = state.endpoints.filter(endpoint => endpoint.kind !== 'webrtc');
     }
     publish();
     return structuredClone(state);
@@ -71,10 +72,17 @@ export default async function relayScenarios(review) {
   await review.fill('[data-setting=remote-relay] input[type=url]', address);
   await review.fill('[data-setting=remote-relay] input[type=password]', credential);
   await review.click('[data-setting=remote-relay] button.is-primary');
-  await review.waitFor("window.__relayReview.calls.some(call => call.action === 'config') && !document.querySelector('[data-setting=remote-webrtc]')");
+  await review.waitFor("window.__relayReview.calls.some(call => call.action === 'config') && window.__relayReview.state.relay.status === 'connecting'");
   await review.assert(`(() => { const calls=window.__relayReview.calls.filter(call => call.action==='config'); return calls.length===1 && calls[0].patch.relayUrl===${JSON.stringify(address)} && calls[0].patch.relayRegistrationToken===${JSON.stringify(credential)}; })()`, 'Apply saves exactly the entered relay address and registration credential');
   await review.assert("document.querySelector('[data-setting=remote-relay] input[type=password]').value === '' && !('relayRegistrationToken' in window.__relayReview.state.config)", 'The credential draft is cleared and never returned in public state');
-  await review.assert("window.__relayReview.state.config.webRtcSignalingUrl === 'wss://legacy.example.invalid/webrtc' && !document.querySelector('[data-setting=remote-webrtc]')", 'Enabling relay hides compatibility controls without replacing the saved legacy address');
+  await review.assert("window.__relayReview.state.webRtc.status === 'online' && document.querySelector('[data-setting=remote-webrtc] input[type=url]').value === 'wss://legacy.example.invalid/webrtc'", 'Connecting relay retains the active legacy route and its controls');
+  await review.assert(`document.querySelector('[data-setting=remote-webrtc]').closest('.pd-settings-row').textContent.includes(${JSON.stringify(english ? 'Verify the WSS relay from your phone' : '请先用手机验证 WSS 中继可连接')})`, 'Migration guidance asks the user to verify the new route before disabling the old one');
+  await review.evaluate("window.__relayReview.state.relay = { status: 'error', error: 'Fixture relay unavailable' }; window.__relayReview.publish()");
+  await review.settle();
+  await review.assert("Boolean(document.querySelector('[data-setting=remote-webrtc]')) && window.__relayReview.state.webRtc.status === 'online' && document.querySelector('.pd-remote-pair-field.is-endpoint select').selectedOptions[0].textContent === 'WebRTC'", 'A failed relay keeps legacy controls and the WebRTC pairing route available');
+  await review.evaluate("(() => { const { state, origin, publish } = window.__relayReview; state.relay = { status: 'online', error: null }; state.endpoints = [{ id: 'relay', kind: 'relay', label: 'WSS relay', httpBaseUrl: origin, wsBaseUrl: origin.replace('https:', 'wss:'), isHttps: true, isDefault: true }, ...state.endpoints.map(endpoint => ({ ...endpoint, isDefault: false }))]; publish(); })()");
+  await review.settle();
+  await review.assert("Boolean(document.querySelector('[data-setting=remote-webrtc]')) && window.__relayReview.state.webRtc.status === 'online'", 'An online relay also preserves legacy controls and the active WebRTC route');
   await review.assert(`document.querySelector('[data-setting=remote-relay]').closest('.pd-settings-row').textContent.includes(${JSON.stringify(english ? 'Relay connected. Ready to pair.' : '中继已连接，可扫码配对。')})`, 'Online relay state explains that pairing is ready');
   await review.evaluate("document.querySelector('[data-setting=remote-relay]').scrollIntoView({block:'center'})");
   await review.screenshot(`relay-online-${locale}`);
@@ -95,4 +103,10 @@ export default async function relayScenarios(review) {
   await review.evaluate("document.querySelector('[data-testid=remote-pairing-qr]').scrollIntoView({block:'center'})");
   await review.screenshot(`relay-pairing-${locale}`);
   await review.record('relay-saved-and-paired', "({ relayUrl: window.__relayReview.state.config.relayUrl, route: document.querySelector('.pd-remote-pair-field.is-endpoint select').selectedOptions[0].textContent, status: window.__relayReview.state.relay.status, credentialInputCleared: document.querySelector('[data-setting=remote-relay] input[type=password]').value === '' })");
+
+  await review.click('.pd-remote-advanced > summary');
+  await review.fill('[data-setting=remote-webrtc] input[type=url]', '');
+  await review.click('[data-setting=remote-webrtc] button.is-primary');
+  await review.waitFor("window.__relayReview.state.webRtc.status === 'off'");
+  await review.assert(`(() => { const { state, calls } = window.__relayReview; const patch = calls.filter(call => call.action === 'config').at(-1).patch; return patch.webRtcSignalingUrl === '' && !('relayUrl' in patch) && state.config.relayUrl === ${JSON.stringify(address)} && state.relay.status === 'online' && state.endpoints.some(endpoint => endpoint.kind === 'relay'); })()`, 'The user can explicitly disable WebRTC while leaving the verified relay enabled');
 }

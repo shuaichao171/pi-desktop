@@ -2586,6 +2586,7 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'settings.remote.relayConnecting': { 'zh-CN': '正在连接中继…', 'en-US': 'Connecting to relay…' },
   'settings.remote.relayOnline': { 'zh-CN': '中继已连接，可扫码配对。', 'en-US': 'Relay connected. Ready to pair.' },
   'settings.remote.webRtcLegacy': { 'zh-CN': '旧版 WebRTC 连接', 'en-US': 'Legacy WebRTC connection' },
+  'settings.remote.webRtcMigrationHint': { 'zh-CN': '旧连接会继续保留。请先用手机验证 WSS 中继可连接，再清空信令地址并应用以关闭旧连接。', 'en-US': 'The legacy connection stays enabled. Verify the WSS relay from your phone before clearing the signaling URL and applying to disable the legacy connection.' },
   'settings.remote.webRtcDescription': { 'zh-CN': '配置自建信令和 TURN。手机会尝试直连，无法直连时走 VPS 中转。清空信令地址可关闭。', 'en-US': 'Connect through your signaling and TURN server. The phone tries a direct connection and uses the VPS when needed. Clear the signaling URL to turn it off.' },
   'settings.remote.webRtcUrl': { 'zh-CN': 'WebRTC 信令地址', 'en-US': 'WebRTC signaling URL' },
   'settings.remote.webRtcToken': { 'zh-CN': 'VPS 注册密钥', 'en-US': 'VPS registration token' },
