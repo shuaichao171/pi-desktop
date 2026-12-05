@@ -17,7 +17,7 @@ const stubs = {
   `,
   './ipc': `
     const env = globalThis.__startupTest;
-    export const { agentService, updateService, registerIpc, defaultWorkspaceAsync, disposeServices, readCurrentDesktopSettings, isAgentWorkActive, saveCloseChoice, sendAppCommand, openPaiWindow, stopIdleAgentsForWindow, requestWindowClosePrompt } = env;
+    export const { agentService, updateService, registerIpc, defaultWorkspaceAsync, disposeServices, readCurrentDesktopSettings, isAgentWorkActive, saveCloseChoice, sendAppCommand, openPaiWindow, stopIdleAgentsForWindow, requestWindowClosePrompt, attachFileClipboardWindow } = env;
   `,
   './appLocale': `export const getAppLocale = () => 'en-US';`,
   './tray': `export const appIconPath = () => ''; export const createAppTray = (options) => { globalThis.__startupTest.calls.trays += 1; globalThis.__startupTest.calls.trayOptions = options; }; export const destroyAppTray = () => {};`,
@@ -86,7 +86,7 @@ async function waitFor(condition, label) {
 async function createStartupHarness(t, { workspaceError, workspace, initialization = deferred(), shutdown = async () => {}, closeBehavior = 'quit', stopIdleAgentsOnTrayHide = true, confirmBusyClose = true, busy = false, closeChoice = 1, checkboxChecked = false, closePromptReply, useNativeCloseDialog = false, launchArgs, userData = 'test-user-data', startupLog, prefersDark = true, expectedSplashBackground, savedMaximized = false, maximizeShowsWindow = false } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const windows = [];
-  const calls = { init: [], startUpdates: 0, dispose: 0, quit: 0, errors: [], logs: [], consoleLogs: [], diagnostics: [], registered: 0, trays: 0, trayOptions: null, appCommands: [], singleInstanceLocks: 0, paths: {}, windowMode: null, messageBoxes: [], closePrompts: [], closeChoices: [], stopIdleAgents: [], paiWindows: [], pipeStarts: 0, workspaces: 0 };
+  const calls = { init: [], startUpdates: 0, dispose: 0, quit: 0, errors: [], logs: [], consoleLogs: [], diagnostics: [], registered: 0, trays: 0, trayOptions: null, appCommands: [], singleInstanceLocks: 0, paths: {}, windowMode: null, messageBoxes: [], closePrompts: [], closeChoices: [], stopIdleAgents: [], paiWindows: [], clipboardWindows: [], pipeStarts: 0, workspaces: 0 };
   const desktopSettingsState = { notificationsEnabled: true, closeBehavior, stopIdleAgentsOnTrayHide, confirmBusyClose };
   t.mock.method(console, 'error', (...args) => calls.logs.push(args));
   t.mock.method(console, 'log', (...args) => calls.consoleLogs.push(args));
@@ -199,6 +199,7 @@ async function createStartupHarness(t, { workspaceError, workspace, initializati
     }),
     sendAppCommand: (command) => calls.appCommands.push(command),
     openPaiWindow: (request) => { calls.paiWindows.push(request); },
+    attachFileClipboardWindow: (win) => { calls.clipboardWindows.push(win); },
     agentService: { init: (...args) => { calls.init.push(args); return initialization.promise; } },
     updateService: {
       setBeforeInstall: (callback) => { beforeInstall = callback; },
@@ -259,6 +260,7 @@ test('startup restores the agent in parallel and keeps the splash until the rend
   // init fires only after the real workspace stat resolves.
   await waitFor(() => harness.calls.init.length === 1, 'the agent boot to start');
   assert.equal(harness.calls.init.length, 1, 'agent initialization starts before the main window is shown');
+  assert.deepEqual(harness.calls.clipboardWindows, [main], 'only the full main window owns the clipboard listener');
   main.load.resolve();
   main.emit('ready-to-show');
   await settle();
@@ -381,6 +383,7 @@ test('multi boot opens a full-size isolated instance without the singleton, tray
   await waitFor(() => harness.calls.init.length === 1, 'the agent boot to start');
   assert.deepEqual(harness.calls.init, [[{ cwd: process.cwd(), fresh: true }]], 'a multi instance starts a fresh conversation in the default workspace');
   assert.equal(harness.calls.windowMode, 'multi');
+  assert.deepEqual(harness.calls.clipboardWindows, [], 'a multi instance does not attach another clipboard listener');
   assert.equal(harness.calls.singleInstanceLocks, 0, 'multi does not contend for the main application singleton');
   assert.equal(harness.calls.trays, 0);
   assert.equal(harness.calls.startUpdates, 0);

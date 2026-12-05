@@ -23,7 +23,11 @@ jobs:
       - run: node scripts/sync-pi.mjs --verify
       - run: pnpm typecheck
       - run: node scripts/run-tests.mjs --test-concurrency=1
+      - name: Smoke test native Windows file clipboard
+        run: node tests/fixtures/file-clipboard/native-smoke.mjs
       - run: pnpm build
+      - name: Smoke test built file clipboard worker in Electron
+        run: node tests/fixtures/file-clipboard/packaged-smoke.mjs
       - run: pnpm pack:dir
       - name: Verify packaged Pi runtime
         shell: pwsh
