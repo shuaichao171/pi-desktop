@@ -32,6 +32,8 @@ import { decodeWebRtcFrame, WEBRTC_FRAME_ENCODING } from '@pidesktop/shared/remo
 const ICE_RECOVERY_TIMEOUT_MS = 25_000;
 const ICE_RESTART_SIGNAL_TIMEOUT_MS = 4_000;
 const ICE_RESTART_ANSWER_TIMEOUT_MS = 6_000;
+const PATH_REFRESH_INTERVAL_MS = 5_000;
+const PATH_REFRESH_TIMEOUT_MS = 500;
 type MobileIcePeer = RTCPeerConnection & IceGatheringPeer & {
   addEventListener(type: 'connectionstatechange' | 'iceconnectionstatechange', listener: () => void): void;
   addEventListener(type: 'icecandidate', listener: (event: { candidate?: { toJSON(): unknown } | null }) => void): void;
@@ -76,6 +78,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
   let requestId = 0;
   let connectionFailure: ((error: Error) => void) | undefined;
   let webRtcPath: 'direct' | 'relay' | undefined;
+  let pathTimer: ReturnType<typeof setInterval> | undefined;
   let recoveryUntil: number | undefined;
   let recoveryGeneration = 0;
   let restart: (() => Promise<boolean> | undefined) | undefined;
@@ -93,6 +96,8 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
     if (disposed) return;
     trace('closed');
     disposed = true;
+    clearInterval(pathTimer);
+    webRtcPath = undefined;
     activeRecoveries.delete(recovery);
     cancelRecovery?.();
     connectionFailure?.(error);
@@ -188,6 +193,8 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
       let restartReason: 'network' | 'state' | 'desktop' = 'state';
       let restartTimes: number[] = [];
       let recoveryProbeId: number | undefined;
+      let pathEpoch = 0;
+      let pathRead: Promise<void> | undefined;
       const relay = new WebSocket(signalingUrl);
       signaling = relay;
 
@@ -210,20 +217,38 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
         resolveRecovery = undefined;
         recoveryPromise = undefined;
         finish?.(success);
+        if (success) void updatePath();
       };
       cancelRecovery = () => finishRecovery(false);
 
-      const updatePath = () => {
+      const invalidatePath = () => {
+        pathEpoch += 1;
+        webRtcPath = undefined;
+      };
+      const updatePath = (): Promise<void> => {
+        if (pathRead) return pathRead;
+        if (disposed || !peer || recoveryUntil !== undefined ||
+            (peer.iceConnectionState !== 'connected' && peer.iceConnectionState !== 'completed')) return Promise.resolve();
         const current = generation;
-        void peer?.getStats().then(webRtcPathFromStats).then((path) => {
-          if (!disposed && current === generation) webRtcPath = path;
-        }).catch(() => {});
+        const epoch = pathEpoch;
+        let timeout: ReturnType<typeof setTimeout> | undefined;
+        // Native stats can arrive late or hang. Bound each sample, and never let
+        // an old direct result authorize a handoff after a network change.
+        pathRead = Promise.race([
+          peer.getStats().then(webRtcPathFromStats),
+          new Promise<undefined>((done) => { timeout = setTimeout(() => done(undefined), PATH_REFRESH_TIMEOUT_MS); }),
+        ]).catch(() => undefined).then((path) => {
+          if (!disposed && current === generation && epoch === pathEpoch && recoveryUntil === undefined) webRtcPath = path;
+        }).finally(() => {
+          clearTimeout(timeout);
+          pathRead = undefined;
+        });
+        return pathRead;
       };
 
       const finishConnectedRecovery = () => {
         if (recoveryPromise && restartStarted && !waitingRestartReady && answerApplied && recoveryConnected) {
           trace('ice-recovered', generation);
-          updatePath();
           finishRecovery(true);
         }
       };
@@ -239,6 +264,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
           return Promise.resolve(false);
         }
         restartReason = reason;
+        invalidatePath();
         recoveryConnected = false;
         recoveryGeneration += 1;
         recoveryUntil = Date.now() + ICE_RECOVERY_TIMEOUT_MS;
@@ -422,6 +448,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
             peer = pc;
             const onConnectionChange = () => {
               if (disposed) return;
+              if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') invalidatePath();
               if (pc.connectionState === 'closed' || pc.iceConnectionState === 'closed') {
                 dispose(new Error(`WebRTC peer connection ${pc.connectionState}`));
               } else if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
@@ -438,6 +465,7 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
               } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
                 if (restartStarted && !waitingRestartReady) recoveryConnected = true;
                 finishConnectedRecovery();
+                void updatePath();
               }
             };
             pc.addEventListener('connectionstatechange', onConnectionChange);
@@ -490,12 +518,12 @@ export function createMobileWebRtcTransport(route: RemoteWebRtcRoute | undefined
               if (trickle) activeRecoveries.add(recovery);
               trace('channel-open');
               clearTimeout(timer);
-              connectionFailure = undefined;
-              void Promise.race([
-                pc.getStats().then(webRtcPathFromStats).catch(() => undefined),
-                new Promise<undefined>((resolveStats) => setTimeout(resolveStats, 500)),
-              ]).then((path) => {
-                webRtcPath = path;
+              // Candidate pairs can change without an ICE restart or a new
+              // connection-state event. Keep the promotion decision current.
+              pathTimer = setInterval(() => { void updatePath(); }, PATH_REFRESH_INTERVAL_MS);
+              void updatePath().then(() => {
+                if (disposed) return;
+                connectionFailure = undefined;
                 resolve();
               });
             });

@@ -51,10 +51,14 @@ export class WorkspaceCommitService {
       // NUL-delimited records also support paths containing tabs or newlines.
       const numstat = (await this.git(repository, ['diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', base, tree])).stdout;
       let additions = 0, deletions = 0;
+      const binaryPaths = new Set<string>();
       for (const record of numstat.split('\0')) {
-        const counts = /^(\d+)\t(\d+)\t/.exec(record);
-        if (counts) { additions += Number(counts[1]); deletions += Number(counts[2]); }
+        const counts = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(record);
+        if (!counts) continue;
+        if (counts[1] === '-' || counts[2] === '-') binaryPaths.add(prefix ? counts[3]!.slice(prefix.length + 1) : counts[3]!);
+        else { additions += Number(counts[1]); deletions += Number(counts[2]); }
       }
+      for (const file of files) if (binaryPaths.has(file.path)) file.binary = true;
       const fullDiff = (await this.git(repository, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', base, tree])).stdout;
       const context = `# Commit scope: ${scope}\n${files.map(file => `${file.status} ${file.path}`).join('\n')}\n\n${fullDiff.slice(0, 64 * 1024)}`;
       const indexBytes = await this.readIndex(index);

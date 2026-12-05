@@ -1,5 +1,5 @@
 import { dialog, shell, type IpcMainInvokeEvent } from 'electron';
-import { IPC_CHANNELS } from '@pidesktop/shared';
+import { IPC_CHANNELS, type WorkspaceGitPushExpectation } from '@pidesktop/shared';
 import { getAppLocale } from './appLocale';
 import { WorkbenchService, type ProjectNicknameStore } from './workbenchService';
 import { ResultFileService } from './resultFileService';
@@ -132,10 +132,11 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 		const count = typeof limit === 'number' ? limit : 30;
 		return service.gitLog(count);
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceGitSync, (_event, action: unknown) => {
+	handleRendererInvoke(IPC_CHANNELS.workspaceGitSync, (_event, action: unknown, expected?: WorkspaceGitPushExpectation) => {
 		if (action !== 'fetch' && action !== 'pull' && action !== 'push') throw new Error('Git 同步操作无效');
-		return service.gitSync(action);
+		return service.gitSync(action, expected);
 	});
+	handleRendererInvoke(IPC_CHANNELS.workspaceGitPushTarget, (_event, cwd: string, branch: string) => service.gitPushTarget(cwd, branch));
 	handleRendererInvoke(IPC_CHANNELS.workspaceGitGraph, (_event, limit: unknown) => {
 		const count = typeof limit === 'number' ? limit : 60;
 		return service.gitGraph(count);

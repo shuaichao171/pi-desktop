@@ -217,6 +217,31 @@ body.pd-sidebar-dragging * { cursor: grabbing !important; }
 	.pd-sidebar-project-subgroup > .pd-sidebar-group-heading,
 	.pd-sidebar-region-content > .pd-session-empty,
 	.pd-sidebar-region-content > .pd-session-more { grid-column: 1 / -1; }
+	/* Fixed columns with natural-height spans keep expanded projects from
+	   imposing their height on the opposite column. Source/tab order stays intact. */
+	.pd-sidebar-project-subgroup:has(> [data-project-path]),
+	.pd-sidebar-region[data-region-id='ungrouped-projects'] > .pd-sidebar-region-content:has(> [data-project-path]) {
+		grid-auto-flow: row dense;
+		grid-auto-rows: 1px;
+	}
+	.pd-sidebar-project-subgroup > [data-project-path],
+	.pd-sidebar-region[data-region-id='ungrouped-projects'] > .pd-sidebar-region-content > [data-project-path] {
+		grid-column: var(--pd-project-column);
+		grid-row-end: span var(--pd-project-row-span, 1);
+	}
+	.pd-sidebar-project-subgroup:has(> [data-project-path]) > .pd-sidebar-group-heading { grid-row-end: span var(--pd-project-row-span, 22); }
+	/* The divider is decorative and cannot intercept project clicks or drops. */
+	.pd-sidebar-project-subgroup:has(> [data-project-path] ~ [data-project-path]),
+	.pd-sidebar-region[data-region-id='ungrouped-projects'] > .pd-sidebar-region-content:has(> [data-project-path] ~ [data-project-path]) {
+		background-image: linear-gradient(var(--pd-border), var(--pd-border));
+		background-repeat: no-repeat;
+		background-position: center;
+		background-size: 1px 100%;
+	}
+	.pd-sidebar-project-subgroup:has(> [data-project-path] ~ [data-project-path]) {
+		background-position: center 22px;
+		background-size: 1px calc(100% - 22px);
+	}
 }
 /* Full-width rows: hierarchy is expressed by leading indent only. */
 /* Group rows sit one notch left of project rows: they are containers, not items. */

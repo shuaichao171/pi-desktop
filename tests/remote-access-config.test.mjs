@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createPrivateKey, createPublicKey } from 'node:crypto';
+import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -19,11 +19,14 @@ const electronStub = `
       state.webRtcViewCount = (state.webRtcViewCount ?? 0) + 1;
       this.webContents = {
         on: (name, listener) => listeners.set(name, listener),
-        setWindowOpenHandler() {}, close() {}, isDestroyed: () => false,
+        setWindowOpenHandler() {},
+        close() { state.webRtcCloseCount = (state.webRtcCloseCount ?? 0) + 1; },
+        isDestroyed: () => false,
         loadURL: async () => state.loadWebRtcView?.(() => listeners.get('render-process-gone')?.()),
         executeJavaScript: async (source) => {
           const start = 'globalThis.startPiWebRtcHost(';
           if (source.startsWith(start)) state.registration = JSON.parse(source.slice(start.length, -1));
+          else state.onWebRtcStatus?.();
           return { status: 'online', error: null };
         },
       };
@@ -72,6 +75,37 @@ function legacyConfig(token) {
     cloudflareMode: 'named', cloudflareTunnelToken: token, cloudflarePublicHostname: 'pi.example.com',
   };
 }
+
+test('relay settings validate WSS, encrypt identity/admission keys, and never expose them to the renderer', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-relay-config-'));
+  await import('electron');
+  const { registerRemoteAccessIpc } = await import('../packages/desktop/src/main/remote/remoteAccessIpc.ts');
+  const { REMOTE_ACCESS_CHANNELS } = await import('../packages/shared/src/remoteAccess.ts');
+  const controller = registerRemoteAccessIpc({ userDataDir: dir, appVersion: () => 'test',
+    getInitialSnapshot: async () => ({}), getPendingDialogs: () => [], handlers: {}, requireTrustedSender() {} });
+  t.after(async () => { await controller.dispose(); rmSync(dir, { recursive: true, force: true }); });
+  const frame = {};
+  const event = { sender: { isDestroyed: () => false, mainFrame: frame }, senderFrame: frame };
+  const save = globalThis.__remoteConfigElectron.handlers.get(REMOTE_ACCESS_CHANNELS.setConfig);
+  for (const relayUrl of ['ws://relay.example.com/relay', 'wss://user:pass@relay.example.com/relay', 'wss://relay.example.com/relay?token=x']) {
+    await assert.rejects(save(event, { relayUrl }));
+  }
+  const token = 'test-admission-'.repeat(4);
+  const configured = await save(event, { relayUrl: 'wss://relay.example.com', relayRegistrationToken: token });
+  assert.equal(configured.config.relayUrl, 'wss://relay.example.com/relay');
+  assert.equal(configured.config.hasRelayRegistrationToken, true);
+  assert.equal(configured.config.relayRegistrationToken, undefined);
+  assert.equal(configured.config.relaySigningKey, undefined);
+  const stored = JSON.parse(readFileSync(join(dir, 'remote-access.json'), 'utf8'));
+  assert.match(stored.relaySigningKey, /^enc:/);
+  assert.match(stored.relayRegistrationToken, /^enc:/);
+  assert.equal(JSON.stringify(stored).includes(token), false);
+  const switched = await save(event, { relayUrl: 'wss://other.example.com/relay' });
+  assert.equal(switched.config.hasRelayRegistrationToken, false, 'admission keys never follow a changed relay address');
+  const disabled = await save(event, { relayUrl: '' });
+  assert.equal(disabled.config.relayUrl, '');
+  assert.equal(disabled.relay.status, 'off');
+});
 
 test('a failed remote configuration write preserves the active configuration and later patch base', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-remote-config-write-failure-'));
@@ -319,3 +353,101 @@ test('a WebRTC renderer crash during loading cannot leave a restart pending afte
   assert.equal(host.getStatus().status, 'off');
   assert.equal(electron.webRtcViewCount, previousCount + 1);
 });
+
+for (const builtIn of [false, true]) {
+  test(`${builtIn ? 'a built-in' : 'manually enabling a'} relay preserves existing WebRTC pairings until explicitly disabled`, { timeout: 10_000 }, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-remote-migration-'));
+    const configPath = join(dir, 'remote-access.json');
+    const signalingUrl = 'wss://legacy.example.com/webrtc';
+    const relayUrl = 'wss://relay.example.com/relay';
+    const signingKey = generateKeyPairSync('ed25519').privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+    writeFileSync(configPath, JSON.stringify({
+      ...legacyConfig(''), enabled: true, exposureMode: 'local-only', port: builtIn ? 47396 : 47397,
+      cloudflareMode: 'off', webRtcSigningKey: 'plain:' + Buffer.from(signingKey).toString('base64'),
+      ...(!builtIn ? { webRtcSignalingUrl: signalingUrl, webRtcRegistrationToken: 'plain:' + Buffer.from('legacy-registration-'.repeat(3)).toString('base64') } : {}),
+    }));
+    const previousWebRtc = process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL;
+    const previousRelay = process.env.PI_DESKTOP_DEFAULT_RELAY_URL;
+    process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL = builtIn ? signalingUrl : '';
+    process.env.PI_DESKTOP_DEFAULT_RELAY_URL = builtIn ? relayUrl : '';
+    t.after(() => {
+      if (previousWebRtc === undefined) delete process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL;
+      else process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL = previousWebRtc;
+      if (previousRelay === undefined) delete process.env.PI_DESKTOP_DEFAULT_RELAY_URL;
+      else process.env.PI_DESKTOP_DEFAULT_RELAY_URL = previousRelay;
+    });
+
+    // Drive relay availability without a public service; keep the real WebRtcHost
+    // lifecycle so a stop/restart of an existing renderer is observable.
+    const { RelayHost } = await import('../packages/desktop/src/main/remote/relayHost.ts');
+    let relayConfig;
+    let relayStatus = { status: 'off', error: null };
+    t.mock.method(RelayHost.prototype, 'setConfig', (next) => {
+      if (JSON.stringify(next) === JSON.stringify(relayConfig)) return;
+      relayConfig = next;
+      relayStatus = { status: 'connecting', error: null };
+    });
+    t.mock.method(RelayHost.prototype, 'stop', () => {
+      relayConfig = undefined;
+      relayStatus = { status: 'off', error: null };
+    });
+    t.mock.method(RelayHost.prototype, 'getStatus', () => relayStatus);
+    await import('electron');
+    const electron = globalThis.__remoteConfigElectron;
+    // The host reads status asynchronously; resume after that result is applied.
+    const webRtcOnline = new Promise((resolve) => { electron.onWebRtcStatus = () => setImmediate(resolve); });
+    const { registerRemoteAccessIpc } = await import(`../packages/desktop/src/main/remote/remoteAccessIpc.ts?migration-${builtIn}`);
+    const { REMOTE_ACCESS_CHANNELS, parseRemotePairingUrl } = await import('../packages/shared/src/remoteAccess.ts');
+    const options = { userDataDir: dir, appVersion: () => 'test', getInitialSnapshot: async () => ({}),
+      getPendingDialogs: () => [], handlers: {}, requireTrustedSender() {} };
+    let controller = registerRemoteAccessIpc(options);
+    t.after(async () => {
+      delete electron.onWebRtcStatus;
+      await controller.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    await webRtcOnline;
+    const registration = structuredClone(electron.registration);
+    assert.equal(registration.signingKey, signingKey, 'the pre-upgrade identity is retained');
+    const viewCount = electron.webRtcViewCount;
+    const closeCount = electron.webRtcCloseCount ?? 0;
+    const frame = {};
+    const event = { sender: { isDestroyed: () => false, mainFrame: frame }, senderFrame: frame };
+    const save = (patch) => electron.handlers.get(REMOTE_ACCESS_CHANNELS.setConfig)(event, patch);
+    const pair = (input = {}) => electron.handlers.get(REMOTE_ACCESS_CHANNELS.createPairing)(event, input);
+    const legacyPair = parseRemotePairingUrl((await pair()).pairingUrl).webRtc;
+    assert.ok(legacyPair);
+    if (!builtIn) await save({ relayUrl });
+    assert.equal(controller.getState().relay.status, 'connecting');
+
+    for (const status of ['connecting', 'error', 'online']) {
+      relayStatus = { status, error: status === 'error' ? 'Relay unavailable' : null };
+      const state = controller.getState();
+      assert.equal(state.webRtc.status, 'online', `WebRTC survives relay ${status}`);
+      const legacyEndpoint = state.endpoints.find((endpoint) => endpoint.kind === 'webrtc');
+      assert.ok(legacyEndpoint);
+      assert.equal(state.endpoints.find((endpoint) => endpoint.isDefault)?.kind, status === 'online' ? 'relay' : 'webrtc');
+      const paired = parseRemotePairingUrl((await pair({ endpointUrl: legacyEndpoint.httpBaseUrl })).pairingUrl);
+      assert.deepEqual(paired.webRtc, legacyPair, 'saved phone routes remain valid');
+    }
+    assert.ok(parseRemotePairingUrl((await pair()).pairingUrl).relay, 'new pairings prefer the online relay');
+    await save({ machineLabel: 'Migrating PC' });
+    assert.equal(electron.webRtcViewCount, viewCount);
+    assert.equal(electron.webRtcCloseCount ?? 0, closeCount, 'enabling relay must not close an active WebRTC connection');
+    assert.deepEqual(electron.registration, registration);
+
+    await save({ webRtcSignalingUrl: '' });
+    assert.equal(controller.getState().webRtc.status, 'off');
+    assert.equal(controller.getState().relay.status, 'online');
+    assert.equal(electron.webRtcCloseCount, closeCount + 1);
+    assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).webRtcSignalingUrl, '');
+    await controller.dispose();
+    controller = registerRemoteAccessIpc(options);
+    await save({ machineLabel: 'Restarted PC' }); // Wait for the serialized boot operation.
+    assert.equal(controller.getState().webRtc.status, 'off', 'explicit opt-out survives restart and built-in defaults');
+    assert.equal(electron.webRtcViewCount, viewCount);
+    assert.equal(controller.getState().relay.status, 'connecting');
+    await save({ enabled: false });
+    assert.equal(controller.getState().relay.status, 'off');
+  });
+}

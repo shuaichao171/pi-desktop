@@ -36,7 +36,8 @@ import {
   type WebSocketLike,
 } from '@pidesktop/shared/remoteClient';
 import { loadSavedEnvironments, removeSavedEnvironment, saveEnvironment } from './storage';
-import { createMobileWebRtcTransport, isMobileWebRtcRecovering, recoverMobileWebRtcConnections } from './webRtcTransport';
+import { createMobileWebRtcTransport, recoverMobileWebRtcConnections } from './webRtcTransport';
+import { createMobileRelayTransport } from './relayTransport';
 import { createMobileNetworkChangeDetector } from './remoteNetwork';
 import { loadRemoteNavigationData, RemoteSessionListRequests } from './remoteNavigation';
 import { loadRemoteMessageAttachment, RemoteAttachmentScopeError } from './remoteAttachments';
@@ -155,7 +156,8 @@ const nativeTransport: RemoteClientTransport = {
   fetch: (input: string, init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal }) =>
     globalThis.fetch(input, init),
   createWebSocket: (url: string) => new globalThis.WebSocket(url) as unknown as WebSocketLike,
-  forRoute: (route: SavedRemoteRoute) => route.kind === 'webrtc' ? createMobileWebRtcTransport(route.webRtc) : nativeTransport,
+  forRoute: (route: SavedRemoteRoute) => route.kind === 'relay' ? createMobileRelayTransport(route.relay)
+    : route.kind === 'webrtc' ? createMobileWebRtcTransport(route.webRtc) : nativeTransport,
 };
 
 function currentMobileOs(): 'ios' | 'android' | 'unknown' {
@@ -269,7 +271,8 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   if (!clientRef.current) {
     clientRef.current = new RemoteConnectionClient(nativeTransport, {
       onStateChange: (next) => {
-        if (next.phase !== 'connected') historyPagerRef.current.invalidate();
+        if (next.phase === 'reconnecting') historyPagerRef.current.interrupt();
+        else if (next.phase !== 'connected') historyPagerRef.current.invalidate();
         setConnection(next);
       },
       onHello: (hello) => {
@@ -283,6 +286,14 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         setPendingDialogs([...hello.pendingDialogs]);
         void refreshNavigationData();
         void refreshWorkspaceSessions(hello.snapshot.cwd, false);
+      },
+      onHandoff: (hello) => {
+        // The conversation sequence is unchanged; retain loaded pages and scroll position.
+        // Dialogs are not sequenced agent events, so reconcile them from the new route.
+        setPendingDialogs([...hello.pendingDialogs]);
+        void historyPagerRef.current.resumeRefresh(() => snapshotRef.current,
+          (params, signal) => clientRef.current!.callWithOptions('agent.getHistoryPage', params, { timeoutMs: 120_000, signal }),
+          setSnapshotSynced).catch(() => { /* Keep visible history; the history footer offers a retry. */ });
       },
       onEvent: (event) => {
         if (event.channel === 'agent-event') {
@@ -389,7 +400,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const networkChanged = createMobileNetworkChangeDetector();
     const appSub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active' && !isMobileWebRtcRecovering()) {
+      if (nextState === 'active') {
         void clientRef.current?.probeOrReconnect();
       }
     });
@@ -398,8 +409,12 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         // Keep the same data channel while native ICE moves to the new route.
         // A bounded failure closes the transport and its existing supervisor
         // performs a fresh connection, including with legacy peers.
-        void recoverMobileWebRtcConnections().then(() => clientRef.current?.probeOrReconnect());
-      } else if (!isMobileWebRtcRecovering() && state.isConnected !== false) {
+        const recovery = recoverMobileWebRtcConnections();
+        // The supervisor can activate warm WSS immediately. Legacy WebRTC-only
+        // sessions retain their bounded native ICE recovery before the second probe.
+        void clientRef.current?.probeOrReconnect();
+        void recovery.then(() => clientRef.current?.probeOrReconnect());
+      } else if (state.isConnected !== false) {
         void clientRef.current?.probeOrReconnect();
       }
     });

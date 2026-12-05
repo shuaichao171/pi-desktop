@@ -107,6 +107,19 @@ export default async function operationStackScenarios(review) {
   await review.click(`${card('notice-2')} .pd-operation-notice-close`);
   await review.waitFor(`${count} === 5`);
   await review.assert(`${state}.writes.length === 7 && ${state}.rows.find(item => item.id === 'notice-2').archived === true && !document.querySelector(${q(card('notice-2'))})`, 'Closing an older card dismisses only its notification and leaves the archive operation intact');
+  await review.record('focus-after-dismissing-scrolled-old-notice', `(() => {
+    const active = document.activeElement, body = document.querySelector(${q(list)});
+    return { noticeId: active.closest('.pd-operation-notice')?.dataset.operationId,
+      scrollTop: body.scrollTop, activeRect: active.getBoundingClientRect().toJSON(), listRect: body.getBoundingClientRect().toJSON() };
+  })()`);
+  await review.assert(`(() => {
+    const active = document.activeElement, body = document.querySelector(${q(list)});
+    const rect = active.getBoundingClientRect(), viewport = body.getBoundingClientRect();
+    return body.contains(active) && active.matches('.pd-operation-notice-close')
+      && rect.top >= viewport.top - 1 && rect.bottom <= viewport.bottom + 1
+      && Math.abs(document.querySelector('.pd-composer-shell').getBoundingClientRect().top - ${state}.composerTop) < 1;
+  })()`, 'Dismissing an old notice keeps the transferred focus visible without moving the composer');
+  await review.screenshot('operation-notices-dismiss-old-focus');
 
   // Focus expands the group for keyboard users; the toggle can still explicitly collapse it.
   await leaveStack();
@@ -154,6 +167,7 @@ if (process.argv.includes('--check')) {
   await operationStackScenarios({
     evaluate: async value => compile(value), reloadWithFixture: async value => compile(value),
     waitFor: async value => compile(value), assert: async value => compile(value),
+    record: async (_name, value) => compile(value),
     viewport: noop, reducedMotion: noop, mouseMove: noop, click: noop, key: noop, screenshot: noop,
   });
   console.log(`Prepared ${count} operation-notice expressions; no browser launched.`);

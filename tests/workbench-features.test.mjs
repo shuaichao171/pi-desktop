@@ -32,6 +32,7 @@ test('preview version rejects changed index and handles unborn all-scope commits
   const { root, git } = await repository(t), service = new WorkspaceCommitService(() => root);
   t.after(() => service.dispose());
   await writeFile(join(root, 'new.txt'), 'first\n'); const first = await service.preview({ cwd: root, scope: 'all' });
+  assert.deepEqual(first.files, [{ status: 'A', path: 'new.txt' }]);
   assert.deepEqual([first.additions, first.deletions], [1, 0]);
   await writeFile(join(root, 'new.txt'), 'second\n'); await assert.rejects(service.commit({ id: first.id, message: 'stale' }), /已改变/);
   const fresh = await service.preview({ cwd: root, scope: 'all' }); await service.commit({ id: fresh.id, message: 'first commit' });
@@ -50,11 +51,66 @@ test('commit preview line counts follow the scoped tree and remain complete when
   const service = new WorkspaceCommitService(() => cwd); t.after(() => service.dispose());
   const staged = await service.preview({ cwd, scope: 'stagedOnly' });
   assert.deepEqual([staged.additions, staged.deletions], [1, 2]);
-  assert.deepEqual(staged.files.map(file => file.path), ['binary.dat', 'text.txt']);
+  assert.deepEqual(staged.files, [{ status: 'M', path: 'binary.dat', binary: true }, { status: 'M', path: 'text.txt' }]);
   const all = await service.preview({ cwd, scope: 'all' });
   assert.deepEqual([all.additions, all.deletions], [1002, 2]);
   assert.equal(all.truncated, true);
-  assert.deepEqual(all.files.map(file => file.path), ['binary.dat', 'text.txt', 'untracked.txt']);
+  assert.deepEqual(all.files, [{ status: 'M', path: 'binary.dat', binary: true }, { status: 'M', path: 'text.txt' }, { status: 'A', path: 'untracked.txt' }]);
+});
+
+test('commit preview binary flags follow candidate content for staged and all scopes', async t => {
+  const { root, git } = await repository(t), cwd = join(root, 'src'); await mkdir(cwd);
+  for (const name of ['staged-binary.dat', 'worktree-binary.dat']) await writeFile(join(cwd, name), 'base\n');
+  await writeFile(join(root, 'outside.dat'), 'base\n'); await git('add', '.'); await git('commit', '-qm', 'base');
+  await writeFile(join(cwd, 'staged-binary.dat'), Buffer.from([0, 1, 2]));
+  await writeFile(join(cwd, 'worktree-binary.dat'), 'staged text\n');
+  await writeFile(join(cwd, 'new-staged.dat'), Buffer.from([0, 3, 4]));
+  await writeFile(join(root, 'outside.dat'), Buffer.from([0, 5, 6])); await git('add', '.');
+  await writeFile(join(cwd, 'staged-binary.dat'), 'working text\n');
+  await writeFile(join(cwd, 'worktree-binary.dat'), Buffer.from([0, 7, 8]));
+  await writeFile(join(cwd, 'new-staged.dat'), 'working new text\n');
+  await writeFile(join(cwd, 'new-untracked.dat'), Buffer.from([0, 9, 10]));
+  const indexTree = (await git('write-tree')).stdout;
+  const service = new WorkspaceCommitService(() => cwd); t.after(() => service.dispose());
+  const staged = await service.preview({ cwd, scope: 'stagedOnly' });
+  assert.deepEqual(staged.files, [
+    { status: 'A', path: 'new-staged.dat', binary: true },
+    { status: 'M', path: 'staged-binary.dat', binary: true },
+    { status: 'M', path: 'worktree-binary.dat' },
+  ]);
+  assert.deepEqual([staged.additions, staged.deletions], [1, 1]);
+  const all = await service.preview({ cwd, scope: 'all' });
+  assert.deepEqual(all.files, [
+    { status: 'A', path: 'new-staged.dat' },
+    { status: 'A', path: 'new-untracked.dat', binary: true },
+    { status: 'M', path: 'staged-binary.dat' },
+    { status: 'M', path: 'worktree-binary.dat', binary: true },
+  ]);
+  assert.deepEqual([all.additions, all.deletions], [2, 1]);
+  assert.equal((await git('write-tree')).stdout, indexTree, 'preview does not alter the real index');
+});
+
+test('staged commit preview preserves tabs and newlines in text and binary paths', async t => {
+  const { root, git } = await repository(t), cwd = join(root, 'src'); await mkdir(cwd);
+  // Populate Git directly: Windows cannot create these names in the working tree.
+  await git('config', 'core.protectNTFS', 'false');
+  const blob = async input => (await runFeatureProcess('git', ['-C', root, 'hash-object', '-w', '--stdin'], { input })).stdout.trim();
+  const binary = await blob(Buffer.from([0, 1, 2])), text = await blob('first\nsecond\n');
+  const entries = [
+    { path: 'tab\tbinary.dat', object: binary, binary: true },
+    { path: 'line\nbinary.dat', object: binary, binary: true },
+    { path: 'tab\ttext.txt', object: text },
+    { path: 'line\ntext.txt', object: text },
+  ];
+  await runFeatureProcess('git', ['-C', root, 'update-index', '-z', '--index-info'], {
+    input: entries.map(entry => `100644 ${entry.object}\tsrc/${entry.path}\0`).join(''),
+  });
+  const indexTree = (await git('write-tree')).stdout;
+  const service = new WorkspaceCommitService(() => cwd); t.after(() => service.dispose());
+  const preview = await service.preview({ cwd, scope: 'stagedOnly' });
+  assert.deepEqual(preview.files, entries.sort((a, b) => a.path < b.path ? -1 : 1).map(({ path, binary }) => ({ status: 'A', path, ...(binary ? { binary } : {}) })));
+  assert.deepEqual([preview.additions, preview.deletions], [4, 0]);
+  assert.equal((await git('write-tree')).stdout, indexTree);
 });
 test('failed index publication rolls back HEAD and leaves the original staged tree', async t => {
   const { root, git } = await repository(t); await writeFile(join(root, 'a'), 'one'); await git('add', '.'); await git('commit', '-qm', 'base'); const head = (await git('rev-parse', 'HEAD')).stdout;

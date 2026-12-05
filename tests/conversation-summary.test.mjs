@@ -16,9 +16,9 @@ const same = (a, b) => a && b && a.length === b.length && a.every((value, index)
 const elements = node => !node || typeof node !== 'object' ? [] : [node, ...[node.props?.children].flat(Infinity).flatMap(elements)];
 const textOf = node => node == null || node === false ? '' : typeof node !== 'object' ? String(node) : [node.props?.children].flat(Infinity).map(textOf).join(' ');
 
-function mount({ width = 1000, fleet = null, bridge = null } = {}) {
+function mount({ width = 1000, fleet = null, bridge = null, workbenchOpen = false } = {}) {
   const hooks = new Map(), pending = [], observers = new Set(), panelCalls = [];
-  const state = { bridge, subagentFleet: fleet, activities: [], fileChanges: [], sessionId: 'session-one', cwd: '/workspace/project' };
+  const state = { bridge, subagentFleet: fleet, activities: [], fileChanges: [], sessionId: 'session-one', cwd: '/workspace/project', workbenchOpen };
   let activeHooks, cursor, dirty = true, layout, dock, tree, currentWidth = width;
   const dockElement = { parentElement: { getBoundingClientRect: () => ({ width: currentWidth }) } };
   const triggerElement = { id: 'summary-trigger' };
@@ -80,7 +80,7 @@ function mount({ width = 1000, fleet = null, bridge = null } = {}) {
     do {
       assert.ok(++iterations < 20, 'layout effects must settle without a resize feedback loop');
       dirty = false;
-      const provider = renderComponent('provider', layout.ConversationSummaryProvider, { children: null });
+      const provider = renderComponent('provider', layout.ConversationSummaryProvider, { children: null, workbenchOpen: state.workbenchOpen });
       provider.type.context.current = provider.props.value;
       dock = renderComponent('dock', layout.ConversationSummaryDock, {});
       dock.props.ref(dockElement);
@@ -98,6 +98,7 @@ function mount({ width = 1000, fleet = null, bridge = null } = {}) {
     trigger: () => find('pd-conversation-summary-btn'),
     get dock() { render(); return dock; },
     resize(next) { currentWidth = next; for (const observer of [...observers]) observer.callback(); render(); },
+    setWorkbench(open, width = currentWidth) { state.workbenchOpen = open; currentWidth = width; render(); },
     click(className) { const node = find(className); assert.ok(node && !node.props.disabled, `enabled ${className}`); node.props.onClick(); render(); },
     portal: () => render().find(node => node.type === 'portal'),
     popover: () => render().find(node => node.type === 'SidebarPopover'),
@@ -123,7 +124,7 @@ test('summary docks at its available-pane breakpoint and resizing narrow never o
   assert.equal(app.trigger().props['aria-haspopup'], 'dialog');
 });
 
-test('manual dock dismissal survives wide resizes and resets only when the layout mode changes', t => {
+test('manual dock dismissal survives breakpoint changes independently of narrow popovers', t => {
   const app = mount({ width: 1400 }); t.after(() => app.dispose());
   app.click('pd-conversation-summary-btn');
   assert.equal(app.dock.props.hidden, true);
@@ -135,10 +136,73 @@ test('manual dock dismissal survives wide resizes and resets only when the layou
   app.click('pd-conversation-summary-btn');
   assert.ok(app.popover(), 'narrow layout opens only by explicit user action');
   app.resize(1400);
-  assert.ok(app.portal());
+  assert.equal(app.portal(), undefined, 'resizing back must preserve the explicitly dismissed dock');
   assert.equal(app.popover(), undefined);
+  app.click('pd-conversation-summary-btn');
+  assert.ok(app.portal(), 'only an explicit wide-layout toggle restores the dock');
   app.resize(900);
   assert.equal(app.popover(), undefined, 'the previously open narrow popover must not reopen on return');
+});
+
+test('tabs reserve the side area even on wide windows while summary popovers leave them open', t => {
+  const app = mount({ width: 1900 }); t.after(() => app.dispose());
+  assert.ok(app.portal());
+  app.setWorkbench(true, 1480);
+  assert.equal(app.dock.props.hidden, true);
+  assert.equal(app.dock.props['data-animate'], false);
+  assert.equal(app.portal(), undefined);
+  assert.equal(app.popover(), undefined);
+  assert.equal(app.trigger().props['aria-haspopup'], 'dialog');
+  app.click('pd-conversation-summary-btn');
+  assert.ok(app.popover());
+  assert.equal(app.state.workbenchOpen, true, 'consulting the summary preserves the active tabs');
+  app.resize(1300);
+  assert.ok(app.popover());
+  assert.equal(app.portal(), undefined, 'dragging tab width cannot revive the dock');
+  app.setWorkbench(false, 1900);
+  assert.ok(app.portal());
+  assert.equal(app.popover(), undefined, 'a tab handoff closes the previous popover');
+  assert.equal(app.dock.props['data-animate'], false);
+});
+
+test('tab handoffs preserve manual dismissal and measure the final width before painting', t => {
+  const app = mount({ width: 1400 }); t.after(() => app.dispose());
+  app.click('pd-conversation-summary-btn');
+  app.setWorkbench(true, 980);
+  app.setWorkbench(false, 1400);
+  assert.equal(app.dock.props.hidden, true);
+  assert.equal(app.popover(), undefined);
+  app.click('pd-conversation-summary-btn');
+  assert.ok(app.portal());
+  assert.equal(app.dock.props['data-animate'], true, 'an explicit toggle keeps its animation');
+  app.setWorkbench(true, 980);
+  assert.equal(app.dock.props['data-animate'], false);
+  app.setWorkbench(false, 1400);
+  assert.ok(app.portal(), 'closing tabs measures the new wide pane without waiting for ResizeObserver');
+  assert.equal(app.dock.props['data-animate'], false, 'automatic restoration does not replay a manual animation');
+});
+
+test('narrow tab handoffs close popovers even without changing the responsive mode', t => {
+  const app = mount({ width: 900 }); t.after(() => app.dispose());
+  app.click('pd-conversation-summary-btn');
+  assert.ok(app.popover());
+  app.setWorkbench(true);
+  assert.equal(app.popover(), undefined, 'a keyboard shortcut opening tabs also closes the summary');
+  app.click('pd-conversation-summary-btn');
+  assert.ok(app.popover());
+  app.setWorkbench(false);
+  assert.equal(app.popover(), undefined);
+  app.setWorkbench(true);
+  assert.equal(app.popover(), undefined, 'the old popover must not return when the tabs return');
+});
+
+test('restoring open tabs at startup never reserves summary space', t => {
+  const app = mount({ width: 1900, workbenchOpen: true }); t.after(() => app.dispose());
+  assert.equal(app.dock.props.hidden, true);
+  assert.equal(app.portal(), undefined);
+  assert.equal(app.popover(), undefined);
+  app.setWorkbench(false);
+  assert.ok(app.portal());
 });
 
 test('switching conversation closes a narrow summary without dismissing the wide rail', t => {

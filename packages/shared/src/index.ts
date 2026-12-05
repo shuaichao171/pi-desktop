@@ -201,6 +201,7 @@ export const IPC_CHANNELS = {
   workspaceGitLog: 'workspace:git-log',
   workspaceGitGraph: 'workspace:git-graph',
   workspaceGitSync: 'workspace:git-sync',
+  workspaceGitPushTarget: 'workspace:git-push-target',
   workspaceGitCreateBranch: 'workspace:git-create-branch',
   workspaceOpenPathInEditor: 'workspace:open-path-in-editor',
   workspaceRevealPath: 'workspace:reveal-path',
@@ -973,6 +974,13 @@ export interface WorkspaceGitStatus {
 /** Network Git actions from the workbench (ZCode git action menu). */
 export type WorkspaceGitSyncAction = 'fetch' | 'pull' | 'push';
 
+/** Display-safe destination plus a fingerprint of its exact, unredacted address. */
+export interface WorkspaceGitPushTarget { remote: string; url: string; ref: string; fingerprint: string }
+/** Identity approved by the commit dialog; head may be the returned abbreviated commit hash. */
+export interface WorkspaceGitPushExpectation { cwd: string; branch: string; head: string; target: WorkspaceGitPushTarget }
+/** A successful publication may still need a local tracking-configuration repair. */
+export interface WorkspaceGitSyncResult { pushed: true; upstreamWarning?: string }
+
 /** Structured result for a branch switch. Known worktree blockers stay in-band so the UI can offer a safe recovery flow. */
 export interface WorkspaceGitCheckoutIssue { code: 'dirty' | 'branch-in-use' | 'conflict' | 'unknown'; message: string; paths: string[] }
 export type WorkspaceGitCheckoutResult =
@@ -1336,8 +1344,10 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   getWorkspaceGitLog(limit?: number): Promise<WorkspaceGitLogEntry[]>;
   /** Commit history with parents and refs for the git graph (4.5). */
   getWorkspaceGitGraph(limit?: number): Promise<WorkspaceGitGraphCommit[]>;
+  /** Resolve the local push configuration without contacting a remote. */
+  getWorkspaceGitPushTarget(cwd: string, branch: string): Promise<WorkspaceGitPushTarget>;
   /** Fetch, fast-forward pull or push the current branch (sets the upstream on a first push). */
-  syncWorkspaceGit(action: WorkspaceGitSyncAction): Promise<void>;
+  syncWorkspaceGit(action: WorkspaceGitSyncAction, expected?: WorkspaceGitPushExpectation): Promise<WorkspaceGitSyncResult | void>;
   /** Creates a local branch, optionally switching to it (4.5). */
   createWorkspaceGitBranch(name: string, checkout: boolean): Promise<void>;
   /** Opens a workspace file in VS Code, optionally at a line (4.7). */

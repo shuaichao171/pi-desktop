@@ -65,6 +65,13 @@ test('native child rows inspect, cancel and survive restart without the Pi plugi
 	await command('subagents-inspect-rpc', 'inspect-done done --lines 60');
 	assert.equal(events.findLast(event => event.type === 'subagent-inspect').reply.finalOutput, 'Verified output.');
 	assert.ok(events.findLast(event => event.type === 'subagent-inspect').reply.messages.some(message => message.text === 'Verified output.'));
+	const detail = events.findLast(event => event.type === 'subagent-inspect').reply;
+	assert.equal(detail.model, 'child-review-model'); assert.equal(detail.effort, 'high');
+	assert.deepEqual(detail.messages.map(message => message.id), ['tool:view-child-image', 'assistant:answer']);
+	assert.deepEqual(detail.messages[0].tool, { name: 'read', title: 'View child image', files: ['child.png'], status: 'done', output: '' });
+	assert.deepEqual(detail.messages[0].images, [{ mimeType: 'image/png', data: 'Y2hpbGQ=' }]);
+	assert.ok(!service.getSnapshot().activities.some(activity => activity.id === 'view-child-image'), 'child tool activity stays outside the parent transcript');
+	assert.throws(() => service.getToolResultImage(original.sessionPath, 'view-child-image', 0), 'child images are not resolved through the parent tool image endpoint');
 	await command('subagents-inspect-rpc', 'inspect-foreign done grandchild --lines 60');
 	assert.equal(events.findLast(event => event.type === 'subagent-inspect').reply.error.code, 'not_found');
 	await command('subagents-stop', 'grandchild');
@@ -87,6 +94,8 @@ test('native child rows inspect, cancel and survive restart without the Pi plugi
 	assert.equal(restoredEvents.findLast(event => event.type === 'session-runtime')?.runtime.subagentRunning, false);
 	await command('subagents-inspect-rpc', 'restored done --lines 60');
 	assert.equal(restoredEvents.findLast(event => event.type === 'subagent-inspect').reply.finalOutput, 'Verified output.');
+	assert.deepEqual(restoredEvents.findLast(event => event.type === 'subagent-inspect').reply.messages, detail.messages);
+	assert.equal(restoredEvents.findLast(event => event.type === 'subagent-inspect').reply.effort, 'high');
 	assert.deepEqual(service.getSnapshot().runs.map(run => [run.id, run.status]), runs);
 	assert.equal(await readFile(log, 'utf8'), beforeReopen, 'reading persisted details does not launch an ACP process');
 	await assert.rejects(command('subagents-stop', 'done'));

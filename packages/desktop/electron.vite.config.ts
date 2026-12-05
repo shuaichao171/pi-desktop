@@ -3,8 +3,10 @@ import { defineConfig, externalizeDepsPlugin } from 'electron-vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { normalizeWebRtcSignalingUrl } from '../shared/src/remoteWebRtc.ts';
+import { normalizeRelayUrl } from '../shared/src/remoteRelay.ts';
 
 const defaultWebRtcUrl = process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL?.trim();
+const defaultRelayUrl = process.env.PI_DESKTOP_DEFAULT_RELAY_URL?.trim();
 
 // React Refresh injects an inline bootstrap script only while Vite serves the UI.
 // Keep the packaged HTML's stricter CSP unchanged.
@@ -38,6 +40,7 @@ export default defineConfig({
 		define: {
 			'process.env.PI_DESKTOP_RELEASE_ANDROID': JSON.stringify(process.env.PI_DESKTOP_RELEASE_ANDROID ?? ''),
 			'process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL': JSON.stringify(defaultWebRtcUrl ? normalizeWebRtcSignalingUrl(defaultWebRtcUrl) : ''),
+			'process.env.PI_DESKTOP_DEFAULT_RELAY_URL': JSON.stringify(defaultRelayUrl ? normalizeRelayUrl(defaultRelayUrl) : ''),
 		},
 		plugins: [
 			externalizeDepsPlugin({ exclude: ['@pidesktop/agent', '@pidesktop/shared'] }),

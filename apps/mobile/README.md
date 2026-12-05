@@ -1,12 +1,14 @@
 # Pi Desktop Remote (Expo / React Native)
 
-Companion mobile app for controlling Pi Desktop over LAN, Tailscale HTTPS, Cloudflare Tunnel, or self-hosted WebRTC.
+Companion mobile app for controlling Pi Desktop over an encrypted WebSocket relay, WebRTC, LAN, Tailscale HTTPS, or Cloudflare Tunnel. With a new dual-route pairing, it connects through WSS first, checks P2P in the background, and switches during an idle window while keeping WSS on standby. Existing single-route pairings remain supported.
 
 ## Architecture
 
 - Shares wire protocol types and the multi-route connection runtime directly from `../../packages/shared/src/remoteAccess.ts` and `../../packages/shared/src/remoteClient.ts`.
-- Automatically learns LAN & Tailscale routes advertised by the desktop host and promotes back to direct LAN when on the same Wi-Fi network.
+- Learns eligible LAN & Tailscale routes advertised by the desktop host. HTTPS-paired credentials are never downgraded to plain HTTP LAN routes.
 - Stores per-environment session tokens in OS secure storage (`expo-secure-store`) and exchanges them for 60-second single-use WebSocket tickets before opening `/ws`.
+- Relay connections verify the desktop identity saved by the pairing QR and encrypt each transport chunk end to end before sending it over WSS. Relay pairing keys stay in secure storage; the server receives only a derived join capability and ciphertext.
+- Dual-route QR codes bind both transports to the paired desktop. WebRTC and relay keys are stored separately in secure storage, not in the environment metadata file or public descriptor.
 
 ## Local Development
 
@@ -82,4 +84,18 @@ Notes:
 2. Click **Generate QR** to mint a one-time pairing code (`Full control` or `Read-only`).
 3. In this app, tap **Scan QR** (or paste the `pidesktop://pair?...` link).
 
-Official desktop builds with a built-in WebRTC service select it once mobile access is enabled and the signaling server is online. Use the Android APK from the same release to scan the QR. For a custom VPS, configure the [self-hosted signaling and coturn services](../../deploy/webrtc/README.md) and select **WebRTC** before generating the QR.
+Use the Android APK from the same release as the desktop. Select the encrypted relay on the desktop and scan its QR. Both desktop and phone connect outward to the WSS service; WSS can operate on its own without WebRTC, ICE or TURN.
+
+For background P2P, update both apps, enable the desktop's WSS relay and WebRTC signaling connections, and wait until both are online before generating the WSS QR. Scan it once to save both routes. Older WSS clients ignore the optional `p2p` QR parameter and continue pairing over WSS. Existing saved pairings do not gain the additional route from a desktop OTA alone.
+
+Existing WebRTC routes keep their saved service address and remain available while that service is running. Compatible signaling, STUN and TURN services can stay on the existing server while WSS runs on another server; see the [WebRTC deployment guide](../../deploy/webrtc/README.md) and [WSS deployment guide](../../deploy/relay/README.md). Desktop OTA and Android APK distribution continue through GitHub Releases, not the relay.
+
+## WSS startup and P2P handoff
+
+- Initial connection uses WSS without waiting for background hole punching. A failed P2P attempt leaves WSS in use.
+- A candidate must authenticate the desktop and session, report a selected direct ICE path, and pass stability and RTT checks. A TURN path, an unknown path, or a measured RTT materially worse than the current WSS connection does not trigger promotion.
+- Promotion waits until no RPC is pending and the conversation is no longer busy. The first implementation does not proactively move an active streaming reply. The current connection stays available while the new connection prepares its snapshot.
+- After promotion, WSS remains on standby with heartbeat and control traffic, without ongoing business events. If P2P fails, the client tries to activate WSS and restores state from a new snapshot. RPCs with unknown outcomes are not automatically replayed.
+- Failed attempts use a cooldown to avoid switching repeatedly on unstable networks. WSS probing and recovery do not wait for a background WebRTC ICE restart.
+
+Automated coverage lives in the root `tests/` directory and `apps/mobile/tests/`. Before a release, verify initial WSS connection, real P2P promotion, no promotion while busy, and fallback across Wi-Fi/cellular changes on devices. These instructions do not constitute production or device validation.

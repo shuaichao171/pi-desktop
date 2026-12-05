@@ -1,6 +1,7 @@
-import type { UiSubagentFleetActivity, UiSubagentFleetNode, UiSubagentFleetSnapshot, UiSubagentFleetState, UiSubagentInspectMessage, UiSubagentInspectReply } from '@pidesktop/shared';
+import type { UiSubagentFleetActivity, UiSubagentFleetNode, UiSubagentFleetSnapshot, UiSubagentFleetState, UiSubagentInspectImage, UiSubagentInspectMessage, UiSubagentInspectReply, UiSubagentInspectTool } from '@pidesktop/shared';
 import type { AcpContentBlock, AcpSessionNotification, AcpToolCall } from './protocol.ts';
 import { contentText, piToolName, toolCommand } from './turnAssembler.ts';
+import { boundSubagentImages, cloneSubagentMessage, projectSubagentImages, projectSubagentMessage, SUBAGENT_IMAGE_LIMITS } from '../subagentTranscript.ts';
 
 export interface CodexSubagentRecord {
 	id: string;
@@ -8,12 +9,13 @@ export interface CodexSubagentRecord {
 	title: string;
 	task?: string;
 	model?: string;
+	effort?: string;
 	state: UiSubagentFleetState;
 	startedAt?: number;
 	updatedAt?: number;
 	endedAt?: number;
 	activity?: UiSubagentFleetActivity;
-	messages: (UiSubagentInspectMessage & { id?: string })[];
+	messages: UiSubagentInspectMessage[];
 	finalOutput?: string;
 	truncated?: boolean;
 	canCancel?: boolean;
@@ -30,7 +32,31 @@ const STATES = new Set<UiSubagentFleetState>(['queued', 'running', 'complete', '
 const object = (value: unknown): Record<string, unknown> | null => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const text = (value: unknown, max = 4000): string | undefined => typeof value === 'string' && value.trim() ? value.slice(0, max) : undefined;
 const time = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
-function clone(record: CodexSubagentRecord): CodexSubagentRecord { return { ...record, activity: record.activity ? { ...record.activity } : undefined, messages: record.messages.map(message => ({ ...message })) }; }
+function clone(record: CodexSubagentRecord): CodexSubagentRecord { return { ...record, activity: record.activity ? { ...record.activity } : undefined, messages: record.messages.map(cloneSubagentMessage) }; }
+function contentImages(value: unknown): { images?: UiSubagentInspectImage[]; truncated: boolean } {
+	const candidates: unknown[] = [];
+	if (Array.isArray(value)) for (const raw of value.slice(0, 100)) {
+		const item = object(raw);
+		if (item?.type === 'image') candidates.push(item);
+		else if (item?.type === 'resource') {
+			const resource = object(item.resource);
+			if (typeof resource?.mimeType === 'string' && resource.mimeType.startsWith('image/')) candidates.push({ mimeType: resource.mimeType, data: resource.blob });
+		}
+	}
+	const result = projectSubagentImages(candidates);
+	return { ...result, truncated: result.truncated || Array.isArray(value) && value.length > 100 };
+}
+function toolImages(call: AcpToolCall): { images?: UiSubagentInspectImage[]; truncated: boolean } | undefined {
+	if (Array.isArray(call.content)) return contentImages(call.content.flatMap(item => item?.type === 'content' ? [item.content] : []));
+	const raw = object(call.rawOutput);
+	if (Array.isArray(raw?.content)) return contentImages(raw.content);
+	return undefined;
+}
+function toolFiles(call: AcpToolCall): string[] | undefined {
+	if (Array.isArray(call.locations)) return call.locations.map(item => text(item?.path, 2048)).filter((path): path is string => !!path).slice(0, 64);
+	const raw = object(call.rawInput), path = text(raw?.path ?? raw?.file_path ?? raw?.filePath, 2048);
+	return path ? [path] : undefined;
+}
 function contentList(value: unknown): string {
 	return Array.isArray(value) ? value.slice(0, 100).map(item => contentText(item as AcpContentBlock)).filter(Boolean).join('\n').slice(0, MAX_TRANSCRIPT_CHARS) : '';
 }
@@ -88,7 +114,7 @@ export class CodexSubagents {
 		const nodes = new Map<string, UiSubagentFleetNode>();
 		for (const r of this.records.values()) nodes.set(r.id, { id: r.id, kind: 'subagent', label: r.title, state: r.state,
 			startedAt: r.startedAt, updatedAt: r.updatedAt, endedAt: r.endedAt, activity: r.activity ? { ...r.activity } : undefined,
-			task: r.task, model: r.model, canCancel: this.children.get(r.id)?.canCancel === true });
+			task: r.task, model: r.model, effort: r.effort, canCancel: this.children.get(r.id)?.canCancel === true });
 		const runs: UiSubagentFleetNode[] = [];
 		for (const r of this.records.values()) {
 			const node = nodes.get(r.id)!, parent = nodes.get(r.parentId);
@@ -107,26 +133,31 @@ export class CodexSubagents {
 			if (this.records.size >= MAX_RECORDS) { this.omittedRecords += 1; continue; }
 			const state = STATES.has(raw.state as UiSubagentFleetState) ? raw.state as UiSubagentFleetState : 'paused';
 			const r: CodexSubagentRecord = { id, parentId, title: text(raw.title, 300) ?? id, state: TERMINAL.has(state) ? state : 'paused',
-				task: text(raw.task), model: text(raw.model, 300), startedAt: time(raw.startedAt), updatedAt: time(raw.updatedAt), endedAt: time(raw.endedAt),
+				task: text(raw.task), model: text(raw.model, 300), effort: text(raw.effort, 100), startedAt: time(raw.startedAt), updatedAt: time(raw.updatedAt), endedAt: time(raw.endedAt),
 				messages: [], finalOutput: text(raw.finalOutput, MAX_CHILD_REPLY_CHARS), truncated: raw.truncated === true };
 			const activity = object(raw.activity);
 			if (activity) r.activity = { turnCount: time(activity.turnCount), toolCount: time(activity.toolCount), lastActivityAt: time(activity.lastActivityAt) };
 			if (Array.isArray(raw.messages)) for (const value of raw.messages.slice(-MAX_MESSAGES)) {
-				const item = object(value), valueText = text(item?.text, MAX_TRANSCRIPT_CHARS);
-				if (valueText) r.messages.push({ role: text(item?.role, 40), text: valueText, id: text(item?.id, 600) });
-				if (typeof item?.text === 'string' && item.text.length > MAX_TRANSCRIPT_CHARS) r.truncated = true;
+				const projected = projectSubagentMessage(value, MAX_TRANSCRIPT_CHARS);
+				if (projected.message) {
+					// Persisted running tools are history, not evidence of a live call.
+					if (projected.message.tool?.status === 'running') projected.message.tool.status = 'interrupted';
+					r.messages.push(projected.message);
+				}
+				if (projected.truncated) r.truncated = true;
 			}
 			if (Array.isArray(raw.messages) && raw.messages.length > MAX_MESSAGES) r.truncated = true;
 			if (typeof raw.finalOutput === 'string' && raw.finalOutput.length > MAX_CHILD_REPLY_CHARS) r.truncated = true;
 			this.trim(r); this.records.set(id, r); this.restoredRecords.add(id);
 		}
+		this.boundHistoryImages();
 		this.omittedRecords = Math.max(this.omittedRecords, Math.min(100_000, time(history.omittedRecords) ?? 0)) + Math.max(0, history.records.length - MAX_RECORDS);
 	}
 
 	inspect(requestId: string, rootId: string, childId?: string): UiSubagentInspectReply {
 		const id = childId ?? rootId, r = this.records.get(id);
 		if (!r || !this.descendsFrom(id, rootId)) return { requestId, asyncId: rootId, childId, error: { code: 'not_found', message: '子代理记录不存在或不属于此任务' } };
-		return { requestId, asyncId: rootId, childId, label: r.title, status: r.state, task: r.task, messages: r.messages.map(({ role, text }) => ({ role, text })), finalOutput: r.finalOutput, truncated: r.truncated };
+		return { requestId, asyncId: rootId, childId, label: r.title, model: r.model, effort: r.effort, status: r.state, task: r.task, messages: r.messages.map(cloneSubagentMessage), finalOutput: r.finalOutput, truncated: r.truncated };
 	}
 
 	cancel(id: string, notify: (id: string) => void): boolean {
@@ -171,6 +202,7 @@ export class CodexSubagents {
 		this.streams.clear(); this.observedTools.clear();
 		for (const record of this.records.values()) {
 			if (record.state === 'queued' || record.state === 'running') record.state = 'paused';
+			for (const message of record.messages) if (message.tool?.status === 'running') message.tool.status = 'interrupted';
 			// Reconnecting replays the same session into this instance. Retained
 			// transcripts need the same replay protection as records loaded from disk.
 			this.restoredRecords.add(record.id);
@@ -276,7 +308,17 @@ export class CodexSubagents {
 		return true;
 	}
 
-	private changed(): void { this.onChange?.(this.history); }
+	private changed(): void { this.boundHistoryImages(); this.onChange?.(this.history); }
+	private boundHistoryImages(): void {
+		let remaining: number = SUBAGENT_IMAGE_LIMITS.historyChars;
+		// Preserve recently active children first when the fleet-wide cap is hit.
+		const records = [...this.records.values()].sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
+		for (const record of records) {
+			const result = boundSubagentImages(record.messages, Math.min(remaining, SUBAGENT_IMAGE_LIMITS.transcriptChars));
+			remaining -= result.chars;
+			if (result.truncated) record.truncated = true;
+		}
+	}
 	private add(id: string, parentId: string, state: UiSubagentFleetState, replay: boolean): CodexSubagentRecord | null {
 		if (this.records.size >= MAX_RECORDS) {
 			const removable = [...this.records.keys()].find(key => {
@@ -305,28 +347,32 @@ export class CodexSubagents {
 		}
 		return false;
 	}
-	private append(r: CodexSubagentRecord, role: string, value: string, id?: string, stream = false): void {
+	private append(r: CodexSubagentRecord, role: string, value: string, id?: string, stream = false): UiSubagentInspectMessage {
 		const last = r.messages.at(-1);
-		if (stream && this.streams.get(r.id) === id && last?.role === role) last.text += value;
-		else r.messages.push({ role, text: value, ...(id ? { id } : {}) });
+		let message: UiSubagentInspectMessage;
+		if (stream && this.streams.get(r.id) === id && last?.role === role) { last.text += value; message = last; }
+		else { message = { role, text: value, ...(id ? { id } : {}) }; r.messages.push(message); }
 		if (stream && id) this.streams.set(r.id, id); else this.streams.delete(r.id);
 		r.updatedAt = Date.now(); this.trim(r);
+		return message;
 	}
 	private trim(r: CodexSubagentRecord): void {
 		if (r.messages.length > MAX_MESSAGES) { r.messages.splice(0, r.messages.length - MAX_MESSAGES); r.truncated = true; }
 		let length = r.messages.reduce((sum, message) => sum + message.text.length, 0);
 		while (length > MAX_TRANSCRIPT_CHARS && r.messages.length > 1) { length -= r.messages.shift()!.text.length; r.truncated = true; }
 		if (length > MAX_TRANSCRIPT_CHARS) { r.messages[0]!.text = '…' + r.messages[0]!.text.slice(1 - MAX_TRANSCRIPT_CHARS); r.truncated = true; }
+		if (boundSubagentImages(r.messages).truncated) r.truncated = true;
 	}
 	private observe(rootId: string, notification: AcpSessionNotification, replay: boolean, completedOutput?: string): void {
 		const parent = notification.sessionId, update = notification.update;
 		if (update.sessionUpdate === 'subagent_update') {
-			const u = update as { sessionId?: string; title?: string; task?: string; model?: string; state?: { state?: string; stopReason?: string; error?: { message?: string } } };
+			const u = update as { sessionId?: string; title?: string; task?: string; model?: string; effort?: string; reasoningEffort?: string; state?: { state?: string; stopReason?: string; error?: { message?: string } } };
 			if (!u.sessionId || !this.children.has(u.sessionId) || this.wouldCycle(u.sessionId, parent)) return;
 			const r = this.records.get(u.sessionId) ?? this.add(u.sessionId, parent, replay ? 'paused' : 'queued', replay);
 			if (!r) return;
 			const before = r.state, child = this.children.get(u.sessionId)!;
 			r.parentId = parent; r.title = text(u.title, 300) ?? r.title; r.task = text(u.task) ?? r.task; r.model = text(u.model, 300) ?? r.model;
+			r.effort = text(u.effort ?? u.reasoningEffort, 100) ?? r.effort;
 			if (!replay) {
 				if (child.running) { r.state = 'running'; r.endedAt = undefined; }
 				else if (child.awaitingTurn) { r.state = 'queued'; r.endedAt = undefined; }
@@ -338,6 +384,7 @@ export class CodexSubagents {
 					if (u.state.error?.message) this.append(r, 'tool', u.state.error.message);
 					this.streams.delete(r.id);
 					if (r.activity) { r.activity.currentTool = undefined; r.activity.currentToolStartedAt = undefined; }
+					for (const message of r.messages) if (message.tool?.status === 'running') message.tool.status = r.state === 'complete' ? 'done' : r.state === 'failed' ? 'error' : 'interrupted';
 				}
 				if (r.state === 'running' && before !== 'running') { r.activity = { ...r.activity, turnCount: (r.activity?.turnCount ?? 0) + 1 }; r.finalOutput = undefined; }
 				r.updatedAt = Date.now();
@@ -350,10 +397,12 @@ export class CodexSubagents {
 		}
 		if (update.sessionUpdate === 'session_message') {
 			const u = update as { senderSessionId?: string; recipientSessionId?: string; content?: unknown[] };
-			const r = u.recipientSessionId ? this.records.get(u.recipientSessionId) : undefined, value = contentList(u.content);
-			if (u.senderSessionId === parent && parent !== u.recipientSessionId && r && value && (!replay || !this.restoredRecords.has(r.id))) {
+			const r = u.recipientSessionId ? this.records.get(u.recipientSessionId) : undefined, value = contentList(u.content), images = contentImages(u.content);
+			if (u.senderSessionId === parent && parent !== u.recipientSessionId && r && (value || images.images?.length || images.truncated) && (!replay || !this.restoredRecords.has(r.id))) {
 				if (!r.task) r.task = value.slice(0, 4000);
-				this.append(r, 'user', value);
+				const message = this.append(r, 'user', value);
+				if (images.images) message.images = images.images;
+				if (images.truncated) r.truncated = true;
 				if (!replay && this.children.get(r.id)?.awaitingTurn) { r.state = 'queued'; r.endedAt = undefined; }
 				this.changed();
 			}
@@ -362,33 +411,50 @@ export class CodexSubagents {
 		const r = this.records.get(parent);
 		if (!r || (replay && this.restoredRecords.has(r.id))) return;
 		if (update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk' || update.sessionUpdate === 'user_message_chunk') {
-			const chunk = update as { messageId?: string; content?: AcpContentBlock }, value = contentText(chunk.content);
-			if (!value) return;
+			const chunk = update as { messageId?: string; content?: AcpContentBlock }, value = contentText(chunk.content), images = contentImages([chunk.content]);
+			if (!value && !images.images?.length && !images.truncated) return;
 			const role = update.sessionUpdate === 'agent_message_chunk' ? 'assistant' : update.sessionUpdate === 'agent_thought_chunk' ? 'thinking' : 'user';
-			this.append(r, role, value, `${role}:${chunk.messageId ?? ''}`, true);
+			const message = this.append(r, role, value, `${role}:${chunk.messageId ?? ''}`, true);
+			if (images.images) message.images = [...message.images ?? [], ...images.images];
+			if (images.truncated) r.truncated = true;
 			if (role === 'user' && r.messages.find(message => message.role === 'user') === r.messages.at(-1)) r.task = r.messages.at(-1)!.text.slice(0, 4000);
 			this.changed();
 		} else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
-			this.recordTool(r, update as AcpToolCall); this.changed();
+			this.recordTool(r, update as AcpToolCall, replay); this.changed();
 		} else if (update.sessionUpdate === 'config_option_update') {
 			const options = (update as { configOptions?: unknown }).configOptions;
 			if (Array.isArray(options)) {
 				const model = options.map(object).find(option => option?.category === 'model');
-				if (model && text(model.currentValue, 300)) { r.model = text(model.currentValue, 300); this.changed(); }
+				const effort = options.map(object).find(option => ['thought_level', 'reasoning_effort', 'effort'].includes(String(option?.category)) || ['reasoning_effort', 'reasoningEffort', 'reasoning-effort'].includes(String(option?.id)));
+				if (model && text(model.currentValue, 300)) r.model = text(model.currentValue, 300);
+				if (effort && text(effort.currentValue, 100)) r.effort = text(effort.currentValue, 100);
+				if (model || effort) this.changed();
 			}
 		}
 	}
-	private recordTool(r: CodexSubagentRecord, call: AcpToolCall): void {
+	private recordTool(r: CodexSubagentRecord, call: AcpToolCall, replay: boolean): void {
 		if (typeof call.toolCallId !== 'string' || !call.toolCallId || call.toolCallId.length > 512) return;
 		const key = `tool:${call.toolCallId}`, existing = r.messages.find(message => message.id === key);
-		const label = text(call.title, 500) ?? piToolName(call.kind), output = toolOutput(call), command = toolCommand(call.rawInput)?.slice(0, 4000);
-		if (existing) { if (output !== undefined) existing.text = `${text(call.title, 500) ?? existing.text.split('\n')[0]}${output ? `\n${output}` : ''}`; }
-		else this.append(r, 'tool', `${label}${command ? `\n${command}` : ''}${output ? `\n${output}` : ''}`, key);
+		const old = existing?.tool, output = toolOutput(call), images = toolImages(call);
+		const label = text(call.title, 500) ?? old?.title ?? existing?.text.split('\n')[0] ?? piToolName(call.kind);
+		// Replayed calls, like restored running tools, do not establish live activity.
+		const status: UiSubagentInspectTool['status'] = call.status === 'completed' ? 'done' : call.status === 'failed' ? 'error' : call.status === 'pending' || call.status === 'in_progress' ? replay ? 'interrupted' : 'running' : old?.status;
+		const tool: UiSubagentInspectTool = { name: call.kind ? piToolName(call.kind) : old?.name ?? 'tool', title: label,
+			...(old?.command ? { command: old.command } : {}), ...(old?.output !== undefined ? { output: old.output } : {}), ...(old?.files ? { files: [...old.files] } : {}), ...(status ? { status } : {}) };
+		const command = toolCommand(call.rawInput)?.slice(0, 4000), files = toolFiles(call);
+		if (command !== undefined) tool.command = command;
+		if (output !== undefined) tool.output = output;
+		if (files !== undefined) tool.files = files;
+		const message = existing ?? this.append(r, 'tool', '', key);
+		message.tool = tool;
+		message.text = `${label}${tool.command ? `\n${tool.command}` : ''}${tool.output ? `\n${tool.output}` : ''}`;
+		if (images) { if (images.images) message.images = images.images; else delete message.images; if (images.truncated) r.truncated = true; }
+		if (Array.isArray(call.locations) && call.locations.length > 64) r.truncated = true;
 		let ids = this.observedTools.get(r.id);
 		if (!ids) { ids = new Set(); this.observedTools.set(r.id, ids); }
 		if (!ids.has(call.toolCallId)) { ids.add(call.toolCallId); r.activity = { ...r.activity, toolCount: (r.activity?.toolCount ?? 0) + 1 }; }
 		if (ids.size > 200) ids.delete(ids.values().next().value!);
-		const done = call.status === 'completed' || call.status === 'failed';
+		const done = tool.status === 'done' || tool.status === 'error' || tool.status === 'interrupted';
 		r.activity = { ...r.activity, currentTool: done ? undefined : label, lastActivityAt: Date.now(), currentToolStartedAt: done ? undefined : r.activity?.currentToolStartedAt ?? Date.now() };
 		this.streams.delete(r.id); r.updatedAt = Date.now(); this.trim(r);
 	}
@@ -399,6 +465,7 @@ export class CodexSubagents {
 		const r = this.records.get(id) ?? this.add(id, rootId, 'paused', replay);
 		if (!r) return;
 		r.title = path.split('/').filter(Boolean).at(-1) ?? path; r.task = text(raw?.task) ?? text(raw?.prompt) ?? r.task; r.model = text(raw?.model, 300) ?? r.model;
+		r.effort = text(raw?.effort ?? raw?.reasoningEffort, 100) ?? r.effort;
 		// Legacy receipts can describe work, but do not grant a session capability.
 		if (!this.children.has(id)) r.state = raw?.activityKind === 'completed' ? 'complete' : raw?.activityKind === 'interrupted' ? 'stopped' : replay ? 'paused' : 'running';
 		if (TERMINAL.has(r.state)) r.endedAt = replay ? r.endedAt : Date.now();

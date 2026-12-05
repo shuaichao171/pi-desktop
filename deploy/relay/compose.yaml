@@ -1,0 +1,22 @@
+services:
+  relay:
+    build: .
+    env_file: .env
+    environment:
+      BIND_HOST: 0.0.0.0
+      PORT: 8796
+    ports:
+      - "443:8796"
+    volumes:
+      - ./tls:/run/tls:ro
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

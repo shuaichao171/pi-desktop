@@ -76,6 +76,7 @@ interface PendingWsTicket {
   readonly expiresAtMs: number;
   readonly attachmentMode?: RemoteAttachmentMode;
   readonly historyMode?: RemoteHistoryMode;
+  readonly deliveryMode?: 'standby-v1';
 }
 
 export interface AuthenticatedRemoteSession {
@@ -90,6 +91,7 @@ export interface AuthenticatedRemoteSession {
 export interface AuthenticatedRemoteSocketSession extends AuthenticatedRemoteSession {
   readonly attachmentMode?: RemoteAttachmentMode;
   readonly historyMode?: RemoteHistoryMode;
+  readonly deliveryMode?: 'standby-v1';
 }
 
 function sha256Hex(value: string): string {
@@ -381,7 +383,7 @@ export class RemoteAuthStore {
     return null;
   }
 
-  mintWebSocketTicket(sessionId: string, options?: { readonly attachmentMode?: RemoteAttachmentMode; readonly historyMode?: RemoteHistoryMode }): { readonly ticket: string; readonly expiresAt: string } | null {
+  mintWebSocketTicket(sessionId: string, options?: { readonly attachmentMode?: RemoteAttachmentMode; readonly historyMode?: RemoteHistoryMode; readonly deliveryMode?: 'standby-v1' }): { readonly ticket: string; readonly expiresAt: string } | null {
     this.pruneExpired();
     const exists = this.state.sessions.some((s) => s.sessionId === sessionId);
     if (!exists) return null;
@@ -412,6 +414,7 @@ export class RemoteAuthStore {
     this.tickets.set(ticketHash, { ticketHash, sessionId, expiresAtMs,
       ...(options?.attachmentMode === 'on-demand-v1' ? { attachmentMode: options.attachmentMode } : {}),
       ...(options?.historyMode === 'recent-v1' ? { historyMode: options.historyMode } : {}),
+      ...(options?.deliveryMode === 'standby-v1' ? { deliveryMode: options.deliveryMode } : {}),
     });
     return { ticket, expiresAt: new Date(expiresAtMs).toISOString() };
   }
@@ -435,6 +438,7 @@ export class RemoteAuthStore {
     return { ...this.toAuthenticated(session),
       ...(entry.attachmentMode ? { attachmentMode: entry.attachmentMode } : {}),
       ...(entry.historyMode ? { historyMode: entry.historyMode } : {}),
+      ...(entry.deliveryMode ? { deliveryMode: entry.deliveryMode } : {}),
     };
   }
 

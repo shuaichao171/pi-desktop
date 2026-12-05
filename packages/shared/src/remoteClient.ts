@@ -39,7 +39,9 @@ import type {
   UiSessionRuntimeSummary,
   UiSessionSummary,
 } from './index.ts';
-import { WEBRTC_CONNECT_TIMEOUT_MS, type RemoteWebRtcRoute } from './remoteWebRtc.ts';
+import { WEBRTC_CONNECT_TIMEOUT_MS, webRtcRemoteOrigin, type RemoteWebRtcRoute } from './remoteWebRtc.ts';
+import { RELAY_CONNECT_TIMEOUT_MS, type RemoteRelayRoute } from './remoteRelay.ts';
+import { RemoteStandbyConnection, type RemoteHello } from './remoteStandby.ts';
 
 export interface SavedRemoteRoute {
   readonly id: string;
@@ -49,6 +51,7 @@ export interface SavedRemoteRoute {
   readonly wsBaseUrl: string;
   readonly learned: boolean;
   readonly webRtc?: RemoteWebRtcRoute;
+  readonly relay?: RemoteRelayRoute;
 }
 
 export interface SavedRemoteEnvironment {
@@ -145,7 +148,8 @@ const ROUTE_PRIORITY: Record<RemoteEndpointKind, number> = {
   loopback: 0,
   lan: 1,
   tailscale: 2,
-  webrtc: 2,
+  webrtc: 3,
+  relay: 2,
   custom: 3,
   cloudflare: 4,
 };
@@ -203,7 +207,7 @@ export function mergeLearnedRemoteRoutes(
   const learned: SavedRemoteRoute[] = [];
 
   for (const endpoint of reported) {
-    if (endpoint.kind === 'loopback' || endpoint.kind === 'webrtc') continue;
+    if (endpoint.kind === 'loopback' || endpoint.kind === 'webrtc' || endpoint.kind === 'relay') continue;
     let origin: string;
     try {
       origin = normalizeOrigin(endpoint.httpBaseUrl);
@@ -285,22 +289,24 @@ export async function pairWithDesktop(input: {
   }
   const normalizedUrl = /^https?:\/\//i.test(endpointUrl) ? endpointUrl : `http://${endpointUrl}`;
   const origin = normalizeOrigin(normalizedUrl);
-  const kind = parsed?.webRtc ? 'webrtc' : classifyEndpointKind(origin);
+  const kind = parsed?.relay ? 'relay' : parsed?.webRtc ? 'webrtc' : classifyEndpointKind(origin);
   const primaryRoute: SavedRemoteRoute = {
     id: `manual:${kind}:${origin}`,
     kind,
-    label: kind === 'webrtc' ? 'WebRTC' : kind === 'lan' ? 'LAN' : kind === 'tailscale' ? 'Tailscale HTTPS' : kind === 'cloudflare' ? 'Cloudflare Tunnel' : new URL(origin).host,
+    label: kind === 'relay' ? 'WSS Relay' : kind === 'webrtc' ? 'WebRTC' : kind === 'lan' ? 'LAN' : kind === 'tailscale' ? 'Tailscale HTTPS' : kind === 'cloudflare' ? 'Cloudflare Tunnel' : new URL(origin).host,
     httpBaseUrl: origin,
     wsBaseUrl: httpToWsUrl(origin),
     learned: false,
     ...(parsed?.webRtc ? { webRtc: parsed.webRtc } : {}),
+    ...(parsed?.relay ? { relay: parsed.relay } : {}),
   };
   if (parsed?.webRtc && !input.transport.forRoute) throw new Error('This client does not support WebRTC pairing');
+  if (parsed?.relay && !input.transport.forRoute) throw new Error('This client does not support relay pairing');
   const selectedTransport = input.transport.forRoute?.(primaryRoute);
   const transport = selectedTransport ?? input.transport;
   try {
     // Verify the host answers as Pi Desktop and matches any environment ID encoded in the QR.
-    const descriptor = await fetchEnvironmentDescriptor(transport, origin, parsed?.webRtc ? WEBRTC_CONNECT_TIMEOUT_MS : 8_000);
+    const descriptor = await fetchEnvironmentDescriptor(transport, origin, parsed?.relay ? RELAY_CONNECT_TIMEOUT_MS : parsed?.webRtc ? WEBRTC_CONNECT_TIMEOUT_MS : 8_000);
     if (parsed?.environmentId && descriptor.environmentId !== parsed.environmentId) {
       throw new Error('Environment ID mismatch — the server at this address does not match the pairing code');
     }
@@ -330,6 +336,12 @@ export async function pairWithDesktop(input: {
         return (await response.json()) as RemotePairExchangeResponse;
       },
     );
+    if (exchanged.environmentId !== descriptor.environmentId || exchanged.descriptor?.environmentId !== descriptor.environmentId) {
+      throw new Error('Pairing response environment mismatch');
+    }
+    // Both identities come from the same trusted QR, never an unauthenticated descriptor.
+    const upgrade = parsed?.relay ? parsed.webRtcUpgrade : undefined;
+    const upgradeOrigin = upgrade ? webRtcRemoteOrigin(upgrade.room) : undefined;
     const baseEnv: SavedRemoteEnvironment = {
       environmentId: exchanged.environmentId,
       label: exchanged.label || exchanged.descriptor.label,
@@ -339,7 +351,10 @@ export async function pairWithDesktop(input: {
       scopes: exchanged.scopes,
       pairedOverHttps: origin.startsWith('https://'),
       expiresAt: exchanged.expiresAt,
-      routes: [primaryRoute],
+      routes: [primaryRoute, ...(upgrade && upgradeOrigin ? [{
+        id: `manual:webrtc:${upgradeOrigin}`, kind: 'webrtc' as const, label: 'WebRTC',
+        httpBaseUrl: upgradeOrigin, wsBaseUrl: httpToWsUrl(upgradeOrigin), learned: false, webRtc: upgrade,
+      }] : [])],
       addedAt: new Date().toISOString(),
       lastConnectedAt: new Date().toISOString(),
     };
@@ -355,6 +370,8 @@ export async function pairWithDesktop(input: {
 export interface RemoteConnectionCallbacks {
   onStateChange?: (state: RemoteConnectionState) => void;
   onHello?: (hello: Extract<RemoteWsServerMessage, { type: 'hello' }>) => void;
+  /** Same-sequence route change: reconcile dialogs without replacing loaded history. */
+  onHandoff?: (hello: RemoteHello) => void;
   onEvent?: (event: RemoteWsPushEvent) => void;
   onEnvironmentUpdated?: (env: SavedRemoteEnvironment) => void;
 }
@@ -412,11 +429,26 @@ export class RemoteConnectionClient {
   private readonly betterRouteCheckIntervalMs: number;
   private readonly onDemandAttachments: boolean;
   private readonly recentHistory: boolean;
+  private auxiliary: RemoteStandbyConnection | null = null;
+  private primaryPeer: RemoteStandbyConnection | null = null;
+  private handoffTimer: ReturnType<typeof setInterval> | null = null;
+  private handoffRunning = false;
+  private handoffEpoch = 0;
+  private nextHandoffAt = 0;
+  private lastEventSequence = -1;
+  private activityVersion = 0;
+  private streamBusy = false;
+  private lastActivityAt = 0;
+  private readonly handoffDelayMs: number;
+  private readonly handoffStabilityMs: number;
+  private auxiliaryReadyAt = 0;
+  private auxiliaryRtt = 0;
+  private recoveringRelay = false;
 
   constructor(
     transport: RemoteClientTransport,
     callbacks: RemoteConnectionCallbacks = {},
-    options?: { readonly heartbeatIntervalMs?: number; readonly betterRouteCheckIntervalMs?: number; readonly onDemandAttachments?: boolean; readonly recentHistory?: boolean },
+    options?: { readonly heartbeatIntervalMs?: number; readonly betterRouteCheckIntervalMs?: number; readonly onDemandAttachments?: boolean; readonly recentHistory?: boolean; readonly handoffDelayMs?: number; readonly handoffStabilityMs?: number },
   ) {
     this.transport = transport;
     this.callbacks = callbacks;
@@ -424,6 +456,8 @@ export class RemoteConnectionClient {
     this.betterRouteCheckIntervalMs = options?.betterRouteCheckIntervalMs ?? 60_000;
     this.onDemandAttachments = options?.onDemandAttachments === true;
     this.recentHistory = options?.recentHistory === true;
+    this.handoffDelayMs = options?.handoffDelayMs ?? 1_500;
+    this.handoffStabilityMs = options?.handoffStabilityMs ?? 1_500;
   }
 
   getState(): RemoteConnectionState {
@@ -484,14 +518,28 @@ export class RemoteConnectionClient {
     const socket = this.socket;
     const generation = this.connectGeneration;
     if (this.state.phase !== 'connected' || !socket) return;
-    if (this.isWebRtcRecovering()) return;
+    if (this.isWebRtcRecovering()) {
+      if (this.auxiliary?.route.kind === 'relay' && this.auxiliary.canActivate) {
+        await this.recoverViaRelay(4000, 'Network changed');
+      }
+      return;
+    }
     this.recoveryNeedsProbe = false;
     const alive = await this.probeConnection(socket, generation);
     if (!this.desired || generation !== this.connectGeneration || this.socket !== socket || this.state.phase !== 'connected') return;
-    if (this.isWebRtcRecovering()) return;
+    if (this.isWebRtcRecovering()) {
+      if (this.auxiliary?.route.kind === 'relay' && this.auxiliary.canActivate) {
+        await this.recoverViaRelay(4000, 'Network changed');
+      }
+      return;
+    }
     if (alive) {
       this.lastPongAt = Date.now();
       await this.checkForBetterRoute();
+      return;
+    }
+    if (this.auxiliary?.route.kind === 'relay' && this.auxiliary.canActivate) {
+      await this.recoverViaRelay(4000, 'Connection probe timed out');
       return;
     }
     this.clearTimers();
@@ -551,6 +599,8 @@ export class RemoteConnectionClient {
       throw new Error('Not connected to desktop');
     }
     if (options.signal?.aborted) throw new Error('RPC cancelled');
+    this.activityVersion++;
+    this.lastActivityAt = Date.now();
     const id = `rpc-${++this.rpcSeq}`;
     const payload: RemoteWsClientMessage = {
       type: 'rpc',
@@ -602,9 +652,14 @@ export class RemoteConnectionClient {
       clearInterval(this.betterRouteTimer);
       this.betterRouteTimer = null;
     }
+    if (this.handoffTimer) {
+      clearInterval(this.handoffTimer);
+      this.handoffTimer = null;
+    }
   }
 
   private teardownSocket(code?: number, reason?: string): void {
+    this.closeHandoff();
     const active = this.socket;
     const transport = this.routeTransport;
     this.socket = null;
@@ -634,8 +689,9 @@ export class RemoteConnectionClient {
     }
   }
 
-  private async mintWsTicket(transport: RemoteClientTransport, route: SavedRemoteRoute, accessToken: string): Promise<RemoteWsTicketResponse> {
+  private async mintWsTicket(transport: RemoteClientTransport, route: SavedRemoteRoute, accessToken: string, standby = false): Promise<RemoteWsTicketResponse> {
     const preferences = {
+      ...(standby ? { deliveryMode: 'standby-v1' } : {}),
       ...(this.onDemandAttachments ? { attachmentMode: 'on-demand-v1' } : {}),
       ...(this.recentHistory ? { historyMode: 'recent-v1' } : {}),
     };
@@ -668,7 +724,7 @@ export class RemoteConnectionClient {
   ): Promise<void> {
     const transport = this.transport.forRoute?.(route) ?? this.transport;
     this.routeTransport = transport;
-    const timeoutMs = route.kind === 'webrtc' ? WEBRTC_CONNECT_TIMEOUT_MS
+    const timeoutMs = route.kind === 'relay' ? RELAY_CONNECT_TIMEOUT_MS : route.kind === 'webrtc' ? WEBRTC_CONNECT_TIMEOUT_MS
       : route.kind === 'lan' || route.kind === 'loopback' ? 2_500 : 8_000;
     const descriptor = await fetchEnvironmentDescriptor(transport, route.httpBaseUrl, timeoutMs);
     if (!this.desired || generation !== this.connectGeneration) return;
@@ -690,7 +746,7 @@ export class RemoteConnectionClient {
       const checkHelloTimeout = () => {
         if (settled) return;
         const lastProgress = socket.lastReceiveProgressAt;
-        if (route.kind === 'webrtc' && generation === this.connectGeneration && lastProgress !== undefined) {
+        if ((route.kind === 'webrtc' || route.kind === 'relay') && generation === this.connectGeneration && lastProgress !== undefined) {
           const deadline = Math.min(
             lastProgress + WS_HELLO_IDLE_TIMEOUT_MS,
             helloStartedAt + WEBRTC_HELLO_MAX_TRANSFER_MS,
@@ -702,14 +758,14 @@ export class RemoteConnectionClient {
           }
         }
         settled = true;
-        const transferLimit = route.kind === 'webrtc' && Date.now() - helloStartedAt >= WEBRTC_HELLO_MAX_TRANSFER_MS;
+        const transferLimit = (route.kind === 'webrtc' || route.kind === 'relay') && Date.now() - helloStartedAt >= WEBRTC_HELLO_MAX_TRANSFER_MS;
         reject(new Error(transferLimit ? 'WebSocket handshake timed out: initial transfer exceeded 120 seconds'
           : 'WebSocket handshake timed out: no initial data progress for 10 seconds'));
       };
       let openTimeout = setTimeout(checkHelloTimeout, WS_HELLO_IDLE_TIMEOUT_MS);
 
       socket.onmessage = (event) => {
-        if (generation !== this.connectGeneration) return;
+        if (generation !== this.connectGeneration || this.socket !== socket) return;
         const raw = typeof event.data === 'string' ? event.data : String(event.data ?? '');
         let msg: RemoteWsServerMessage;
         try {
@@ -719,6 +775,13 @@ export class RemoteConnectionClient {
         }
         if (msg.type === 'hello') {
           if (!settled) {
+            if (msg.environmentId !== env.environmentId || msg.descriptor?.environmentId !== env.environmentId ||
+                (env.sessionId && msg.sessionId !== env.sessionId)) {
+              settled = true;
+              clearTimeout(openTimeout);
+              reject(new Error('Desktop session identity mismatch'));
+              return;
+            }
             settled = true;
             clearTimeout(openTimeout);
             const path = socket.webRtcPath;
@@ -767,7 +830,7 @@ export class RemoteConnectionClient {
           }
           return;
         }
-        if (generation !== this.connectGeneration) return;
+        if (generation !== this.connectGeneration || this.socket !== socket) return;
         this.handleLiveSocketClose(code, closeEvent?.reason);
       };
     });
@@ -820,8 +883,13 @@ export class RemoteConnectionClient {
     env: SavedRemoteEnvironment,
     route: SavedRemoteRoute,
     hello: Extract<RemoteWsServerMessage, { type: 'hello' }>,
+    notifySnapshot = true,
   ): void {
     this.lastPongAt = Date.now();
+    this.lastEventSequence = hello.snapshot.sequence;
+    this.streamBusy = hello.snapshot.status === 'busy';
+    this.lastActivityAt = Date.now();
+    this.activityVersion++;
     const mergedRoutes = mergeLearnedRemoteRoutes(env, hello.descriptor.directEndpoints);
     const updatedEnv: SavedRemoteEnvironment = {
       ...env,
@@ -844,7 +912,7 @@ export class RemoteConnectionClient {
       attempt: 0,
     });
     this.startLiveTimers();
-    this.callbacks.onHello?.(hello);
+    if (notifySnapshot) this.callbacks.onHello?.(hello);
   }
 
   private handleSocketMessage(msg: RemoteWsServerMessage): void {
@@ -872,6 +940,16 @@ export class RemoteConnectionClient {
       return;
     }
     if (msg.type === 'event') {
+      if (msg.channel === 'agent-event') {
+        if (msg.payload.sequence <= this.lastEventSequence) return;
+        this.lastEventSequence = msg.payload.sequence;
+        const event = msg.payload.event;
+        if (event.type === 'status') this.streamBusy = event.status === 'busy';
+        if (event.type === 'reset') this.streamBusy = false;
+        if (event.type === 'assistant-start' || event.type === 'assistant-delta' || event.type === 'assistant-thinking') this.streamBusy = true;
+      }
+      this.activityVersion++;
+      this.lastActivityAt = Date.now();
       if (msg.channel === 'endpoints-changed' && this.env) {
         const merged = mergeLearnedRemoteRoutes(this.env, msg.payload.directEndpoints);
         this.env = { ...this.env, routes: merged };
@@ -882,6 +960,10 @@ export class RemoteConnectionClient {
   }
 
   private handleLiveSocketClose(code: number, reason?: string): void {
+    if (code !== 4401 && this.desired && this.auxiliary?.route.kind === 'relay' && this.auxiliary.canActivate) {
+      void this.recoverViaRelay(code, reason);
+      return;
+    }
     this.clearTimers();
     this.teardownSocket();
     this.rejectAllPending(new Error(`Connection closed (${code})`));
@@ -950,29 +1032,226 @@ export class RemoteConnectionClient {
       }
       if (this.connectionProbe) return;
       const now = Date.now();
-      const progress = this.state.activeRoute?.kind === 'webrtc' ? this.socket.lastReceiveProgressAt : undefined;
+      const progress = this.state.activeRoute?.kind === 'webrtc' || this.state.activeRoute?.kind === 'relay' ? this.socket.lastReceiveProgressAt : undefined;
       const lastActivity = typeof progress === 'number' && Number.isFinite(progress) && progress <= now
         ? Math.max(this.lastPongAt, progress) : this.lastPongAt;
       if (now - lastActivity > this.heartbeatIntervalMs * 2.5) {
-        this.teardownSocket(4000, 'heartbeat timeout');
-        this.handleLiveSocketClose(4000);
+        this.handleLiveSocketClose(4000, 'Heartbeat timeout');
         return;
       }
       try {
         const ping: RemoteWsClientMessage = { type: 'ping', ts: Date.now() };
         this.socket.send(JSON.stringify(ping));
       } catch {
-        this.teardownSocket(4000, 'ping write failed');
-        this.handleLiveSocketClose(4000);
+        this.handleLiveSocketClose(4000, 'Ping write failed');
       }
     }, this.heartbeatIntervalMs);
 
     this.betterRouteTimer = setInterval(() => {
       void this.checkForBetterRoute();
     }, this.betterRouteCheckIntervalMs);
+    this.nextHandoffAt = Date.now() + this.handoffDelayMs;
+    this.handoffTimer = setInterval(() => { void this.maintainHandoff(); }, Math.max(10, Math.min(1_000, this.handoffDelayMs)));
+  }
+
+  private closeHandoff(): void {
+    this.handoffEpoch++;
+    this.auxiliary?.close();
+    this.primaryPeer?.close();
+    this.auxiliary = this.primaryPeer = null;
+    this.auxiliaryReadyAt = 0;
+    this.handoffRunning = false;
+    this.recoveringRelay = false;
+  }
+
+  private createHandoffPeer(route: SavedRemoteRoute, transport: RemoteClientTransport): RemoteStandbyConnection {
+    const env = this.env!;
+    const peer = new RemoteStandbyConnection({
+      route, transport, environmentId: env.environmentId, sessionId: env.sessionId,
+      disposeTransport: transport !== this.transport,
+      onMessage: (message) => {
+        if (this.desired && this.socket === peer.socket) this.handleSocketMessage(message);
+      },
+      onClose: (code, reason) => {
+        if (!this.desired || (this.primaryPeer !== peer && this.auxiliary !== peer)) return;
+        if (code === 4401 || this.socket === peer.socket) {
+          this.handleLiveSocketClose(code, reason);
+        } else if (this.auxiliary === peer) {
+          this.auxiliary = null;
+          this.nextHandoffAt = Date.now() + 60_000;
+        }
+      },
+    });
+    return peer;
+  }
+
+  private handoffIsIdle(): boolean {
+    return this.pendingRpcs.size === 0 && !this.streamBusy &&
+      Date.now() - this.lastActivityAt >= this.handoffStabilityMs;
+  }
+
+  /** Speculative work never mutates the live transport or submits business RPCs. */
+  private async maintainHandoff(): Promise<void> {
+    const env = this.env;
+    const active = this.state.activeRoute;
+    if (!this.desired || !env?.sessionId || !active || this.state.phase !== 'connected' ||
+        this.handoffRunning || this.checkingBetterRoute || this.recoveringRelay || Date.now() < this.nextHandoffAt ||
+        this.state.descriptor?.capabilities?.transportHandoff !== 'standby-v1') return;
+    if (active.kind !== 'relay' && active.kind !== 'webrtc') return;
+    const epoch = this.handoffEpoch;
+    const generation = this.connectGeneration;
+    this.handoffRunning = true;
+    try {
+      let peer = this.auxiliary;
+      if (!peer) {
+        const route = env.routes.find((item) => active.kind === 'relay'
+          ? item.kind === 'webrtc' && item.webRtc?.key && item.webRtc.hostPublicKey
+          : item.kind === 'relay' && item.relay?.key && item.relay.hostPublicKey);
+        if (!route || !this.transport.forRoute) { this.nextHandoffAt = Date.now() + 60_000; return; }
+        peer = this.createHandoffPeer(route, this.transport.forRoute(route));
+        this.auxiliary = peer;
+        const descriptor = await fetchEnvironmentDescriptor(peer.transport, route.httpBaseUrl,
+          route.kind === 'webrtc' ? WEBRTC_CONNECT_TIMEOUT_MS : RELAY_CONNECT_TIMEOUT_MS);
+        if (epoch !== this.handoffEpoch || peer.closed) return;
+        if (descriptor.environmentId !== env.environmentId || descriptor.capabilities?.transportHandoff !== 'standby-v1') {
+          throw new Error('Desktop does not support authenticated handoff');
+        }
+        const ticket = await this.mintWsTicket(peer.transport, route, env.accessToken, true);
+        if (epoch !== this.handoffEpoch || peer.closed) return;
+        const url = new URL('/ws', route.wsBaseUrl);
+        url.searchParams.set('ticket', ticket.ticket);
+        peer.attach(peer.transport.createWebSocket(url.toString()));
+        await peer.waitForStandby();
+        this.auxiliaryRtt = await peer.probe();
+        if (epoch !== this.handoffEpoch || peer.closed) return;
+        this.auxiliaryReadyAt = Date.now();
+        this.nextHandoffAt = Date.now() + this.handoffStabilityMs;
+        return;
+      }
+      if (peer.closed) throw new Error('Standby route closed');
+      if (peer.route.kind === 'relay') {
+        // A backup carries no snapshots/events until activated. Keep its health fresh.
+        await peer.probe();
+        this.nextHandoffAt = Date.now() + this.heartbeatIntervalMs;
+        if (this.socket?.webRtcPath === 'relay' && this.handoffIsIdle()) await this.promotePreparedPeer(peer);
+        return;
+      }
+      if (Date.now() - this.auxiliaryReadyAt > 30_000) throw new Error('No idle handoff window');
+      // ICE may have selected TURN, or statistics may not yet have established a direct path.
+      if (peer.socket?.webRtcPath !== 'direct') throw new Error('No verified P2P path');
+      if (!this.handoffIsIdle()) { this.nextHandoffAt = Date.now() + 1_000; return; }
+      const p2pRtt = await peer.probe();
+      const started = Date.now();
+      const source = this.socket;
+      if (!source || !await this.probeConnection(source, generation)) return;
+      const relayRtt = Date.now() - started;
+      if (Math.max(p2pRtt, this.auxiliaryRtt) > Math.max(100, relayRtt * 1.25)) {
+        throw new Error('P2P latency is worse than the live relay');
+      }
+      if (epoch === this.handoffEpoch && this.handoffIsIdle()) await this.promotePreparedPeer(peer);
+    } catch (error) {
+      if (epoch !== this.handoffEpoch) return;
+      if (error instanceof RemoteAuthRevokedError) { this.handleLiveSocketClose(4401); return; }
+      this.auxiliary?.close();
+      this.auxiliary = null;
+      this.nextHandoffAt = Date.now() + 60_000;
+    } finally {
+      if (epoch === this.handoffEpoch) this.handoffRunning = false;
+    }
+  }
+
+  private async promotePreparedPeer(peer: RemoteStandbyConnection): Promise<void> {
+    const source = this.socket;
+    const sourceRoute = this.state.activeRoute;
+    const sourceTransport = this.routeTransport;
+    const epoch = this.handoffEpoch;
+    const activity = this.activityVersion;
+    if (!source || !sourceRoute || !sourceTransport || !this.handoffIsIdle()) return;
+    const hello = await peer.activate();
+    if (!this.desired || epoch !== this.handoffEpoch || this.auxiliary !== peer) return;
+    // Failure recovery may take ownership of the same in-flight relay activation.
+    // It must receive this snapshot without the abandoned promotion demoting it.
+    if (this.recoveringRelay || this.socket !== source) return;
+    // New work can arrive while the replacement snapshot is being prepared. Keep the
+    // original connection and try later rather than cancelling or replaying that work.
+    if (!this.handoffIsIdle() || activity !== this.activityVersion ||
+        hello.snapshot.sequence !== this.lastEventSequence || hello.snapshot.status === 'busy' ||
+        (peer.route.kind === 'webrtc' && peer.socket?.webRtcPath !== 'direct')) {
+      await peer.standby();
+      this.nextHandoffAt = Date.now() + 1_000;
+      return;
+    }
+    const previous = this.primaryPeer ?? this.createHandoffPeer(sourceRoute, sourceTransport);
+    previous.attach(source, true);
+    this.finishConnectionProbe(false);
+    this.primaryPeer = peer;
+    this.socket = peer.socket;
+    this.routeTransport = peer.transport;
+    this.auxiliary = sourceRoute.kind === 'relay' ? previous : null;
+    if (this.auxiliary) {
+      void previous.standby().catch(() => {
+        previous.close();
+        if (this.auxiliary === previous) this.auxiliary = null;
+      });
+    } else previous.close();
+    // At an identical sequence, the UI already has this state (and may have loaded
+    // older history). Do not replace it with another recent-history hello.
+    this.acceptHandoffHello(peer, hello, false);
+    this.nextHandoffAt = Date.now() + (peer.route.kind === 'relay' ? 60_000 : this.heartbeatIntervalMs);
+  }
+
+  private acceptHandoffHello(peer: RemoteStandbyConnection, hello: RemoteHello, notifySnapshot = true): void {
+    const path = peer.socket?.webRtcPath;
+    const route = path ? { ...peer.route, label: path === 'direct' ? 'WebRTC · P2P' : 'WebRTC · TURN' } : peer.route;
+    this.onHelloReceived(this.env!, route, hello, notifySnapshot);
+    if (!notifySnapshot) this.callbacks.onHandoff?.(hello);
+    peer.commit(hello.snapshot.sequence);
+  }
+
+  private async recoverViaRelay(code: number, reason?: string): Promise<void> {
+    if (this.recoveringRelay) return;
+    const peer = this.auxiliary;
+    if (!peer?.canActivate) return;
+    this.recoveringRelay = true;
+    const epoch = this.handoffEpoch;
+    this.clearTimers();
+    const failed = this.socket;
+    const failedTransport = this.routeTransport;
+    this.socket = null;
+    this.routeTransport = null;
+    this.primaryPeer?.close();
+    this.primaryPeer = null;
+    if (failed) {
+      failed.onmessage = failed.onclose = failed.onerror = failed.onopen = null;
+      try { failed.close(); } catch { /* Network already lost. */ }
+    }
+    if (failedTransport !== this.transport) failedTransport?.dispose?.();
+    // Never resend a command with an unknown outcome after a failed transport.
+    this.rejectAllPending(new Error('Connection lost; command outcome may be unknown. Not retried.'));
+    this.setState({ ...this.state, phase: 'reconnecting', activeRoute: null, error: null });
+    try {
+      const hello = await peer.activate();
+      if (!this.desired || epoch !== this.handoffEpoch || peer.closed) return;
+      this.auxiliary = null;
+      this.primaryPeer = peer;
+      this.socket = peer.socket;
+      this.routeTransport = peer.transport;
+      // The backup is authenticated to the same session. At the live sequence,
+      // preserve loaded history; only a changed sequence needs a new snapshot.
+      this.acceptHandoffHello(peer, hello, hello.snapshot.sequence !== this.lastEventSequence);
+      this.nextHandoffAt = Date.now() + 60_000;
+    } catch {
+      if (!this.desired || epoch !== this.handoffEpoch) return;
+      this.teardownSocket();
+      this.scheduleReconnect(reason || `Connection closed (${code})`);
+    } finally {
+      if (epoch === this.handoffEpoch) this.recoveringRelay = false;
+    }
   }
 
   private async checkForBetterRoute(): Promise<void> {
+    // Hybrid routes are prepared and authenticated separately, without tearing down the live socket.
+    if (this.handoffRunning || this.recoveringRelay) return;
     if (this.checkingBetterRoute) return;
     const env = this.env;
     const active = this.state.activeRoute;
@@ -984,12 +1263,13 @@ export class RemoteConnectionClient {
       const sorted = sortRemoteRoutes(env.routes);
       const activeRank = ROUTE_PRIORITY[active.kind];
       for (const candidate of sorted) {
+        if (candidate.kind === 'webrtc' || candidate.kind === 'relay') continue;
         if (ROUTE_PRIORITY[candidate.kind] >= activeRank) break;
         if (env.pairedOverHttps && !candidate.httpBaseUrl.startsWith('https://')) continue;
         try {
           const transport = this.transport.forRoute?.(candidate) ?? this.transport;
           const descriptor = await fetchEnvironmentDescriptor(
-            transport, candidate.httpBaseUrl, candidate.kind === 'webrtc' ? WEBRTC_CONNECT_TIMEOUT_MS : 2_000,
+            transport, candidate.httpBaseUrl, 2_000,
           ).finally(() => {
             if (transport !== this.transport) transport.dispose?.();
           });

@@ -716,8 +716,9 @@ export function WorkbenchSidePane({
 		setGitActionBusy(true);
 		setGitActionError(null);
 		try {
-			await bridge.syncWorkspaceGit(action);
+			const result = await bridge.syncWorkspaceGit(action);
 			if (!currentGitOperation(token)) return;
+			if (result?.upstreamWarning) setGitActionError(t('chat.pushUpstreamWarning', { message: result.upstreamWarning }));
 			setGitRevision((value) => value + 1);
 		} catch (cause) {
 			if (currentGitOperation(token)) setGitActionError(cause instanceof Error ? cause.message : String(cause));

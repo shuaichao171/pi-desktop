@@ -32,6 +32,7 @@ import { SidebarSubmenu } from './SidebarSubmenu';
 import { ScopedErrorBoundary } from './ScopedErrorBoundary';
 import { SessionTime } from './SessionTime';
 import { SidebarSessionTitle } from './SidebarSessionTitle';
+import { useSidebarProjectLayout } from './useSidebarProjectLayout';
 import { SidebarPriorities, priorityFilterLabels } from './SidebarPriorities';
 import { selectFocusedSessions, type FocusedSessionFilter } from '../focusedSessions';
 import { bindingKeysFor } from '../shortcuts/bindings';
@@ -414,6 +415,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const projectDragOrder = useRef<string[] | null>(null);
 	const dragCapture = useRef<{ element: HTMLElement; pointerId: number } | null>(null);
 	const scrollRef = useRef<HTMLDivElement | null>(null);
+	useSidebarProjectLayout(scrollRef);
 	const scrollFrameRef = useRef<number | null>(null);
 	useLayoutEffect(() => {
 		if (!visible || alternateViewOpen || focusedChats || !sessionPath || !scrollRef.current) return;
@@ -1464,14 +1466,14 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 							<HoverTooltip title={t('sidebar.addProjectToGroup')}><button type="button" className="pd-icon-button pd-group-add" aria-label={t('sidebar.addProjectToGroup')} onClick={event => { event.stopPropagation(); openProjectCreation(group.id); }}><Icon name="plus" width="13" height="13" /></button></HoverTooltip>
 						<HoverTooltip title={t('sidebar.groupMenuLabel', { name: group.name })}><button type="button" className="pd-icon-button pd-group-more" aria-haspopup="menu" aria-expanded={popup?.kind === 'project-group' && popup.groupId === group.id} aria-label={t('sidebar.groupMenuLabel', { name: group.name })} onClick={event => { event.stopPropagation(); const current = popupRef.current; setPopup(current?.kind === 'project-group' && current.groupId === group.id ? null : { kind: 'project-group', groupId: group.id, name: group.name, anchor: event.currentTarget, trigger: event.currentTarget }); }}><Icon name="more" width="13" height="13" /></button></HoverTooltip>
 						</div>
-						{groupExpanded && group.projects.map(path => <div key={path} data-project-path={path} data-project-group={group.id}>{renderProject(path)}</div>)}
+						{groupExpanded && group.projects.map((path, index) => <div key={path} data-project-path={path} data-project-group={group.id} style={{ '--pd-project-column': index % 2 + 1 } as CSSProperties}>{renderProject(path)}</div>)}
 					</div>;
 				})}
 				{projectOrganization.groups.length === 0 && <div className="pd-session-empty pd-group-empty">{t('sidebar.emptyGroup')}</div>}
 			</>, { hint: t('sidebar.sectionGroupsHint'), actions: iconButton(t('sidebar.newGroup'), 'plus', () => setCreatingProjectGroup(value => !value), { disabled: pending }) })}
 			{regionVisible('project-groups') && (regionVisible('ungrouped-projects') ? resizer('project-groups', 'ungrouped-projects') : regionVisible('unassigned-sessions') ? resizer('project-groups', 'unassigned-sessions') : null)}
 			{regionVisible('ungrouped-projects') && region('ungrouped-projects', t('sidebar.ungrouped'), <>
-				{projectOrganization.ungrouped.map(path => <div key={path} data-project-path={path}>{renderProject(path)}</div>)}
+				{projectOrganization.ungrouped.map((path, index) => <div key={path} data-project-path={path} style={{ '--pd-project-column': index % 2 + 1 } as CSSProperties}>{renderProject(path)}</div>)}
 				{!projectOrganization.ungrouped.length && <div className="pd-session-empty pd-group-empty">{t('sidebar.noProjects')}</div>}
 			</>, { hint: t('sidebar.sectionProjectsHint'), actions: iconButton(t('sidebar.newProject'), 'plus', () => openProjectCreation(null), { disabled: !bridge || status === 'starting' || workspaceNavigationPending || navigating }) })}
 			{regionVisible('ungrouped-projects') && regionVisible('unassigned-sessions') && resizer('ungrouped-projects', 'unassigned-sessions')}

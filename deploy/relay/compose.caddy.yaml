@@ -1,0 +1,47 @@
+# Standalone Linux deployment. Do not merge with compose.yaml.
+name: pi-desktop-relay-caddy
+services:
+  relay:
+    build: .
+    network_mode: host
+    environment:
+      BIND_HOST: 127.0.0.1
+      PORT: 8796
+      PIDESKTOP_RELAY_REGISTRATION_TOKEN: ${PIDESKTOP_RELAY_REGISTRATION_TOKEN:-}
+      PIDESKTOP_RELAY_ALLOW_PUBLIC: ${PIDESKTOP_RELAY_ALLOW_PUBLIC:-false}
+      PIDESKTOP_RELAY_ALLOW_INSECURE_HTTP: 'true'
+      PIDESKTOP_RELAY_TRUSTED_PROXY_IPS: 127.0.0.1
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: '3'}
+  ingress:
+    image: caddy:2.11.9-alpine
+    network_mode: host
+    environment:
+      RELAY_HOST: ${RELAY_HOST:?Set RELAY_HOST to your public domain or IPv4 address}
+    volumes:
+      - ./Caddyfile.example:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      relay:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: '3'}
+volumes:
+  caddy_data:
+  caddy_config:

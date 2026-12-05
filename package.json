@@ -1,7 +1,7 @@
 {
   "name": "pi-desktop",
   "private": true,
-  "version": "0.5.29",
+  "version": "0.5.32",
   "description": "Desktop workbench for the Pi coding agent (Electron + React), inspired by ZCode's architecture",
   "license": "MIT",
   "type": "module",
@@ -26,6 +26,7 @@
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.6.0",
+    "ws": "8.23.1",
     "yaml": "2.9.0"
   }
 }

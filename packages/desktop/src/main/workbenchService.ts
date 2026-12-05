@@ -1,6 +1,6 @@
 import type { App } from 'electron';
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type ExecFileException } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdtempSync } from 'node:fs';
 import { lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -9,7 +9,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { detectEditors, launchEditor, type DetectedEditor } from './editorCatalog.ts';
 import { canonicalRealpath, isBeneath, resolveBeneathRoot } from './workspaceBeneath.ts';
-import type { WorkspaceBranches, WorkspaceCommandEvent, WorkspaceEntry, WorkspaceEntryPage, WorkspaceGitCheckoutIssue, WorkspaceGitCheckoutResult, WorkspaceGitGraphCommit, WorkspaceGitLogEntry, WorkspaceGitStatus, WorkspaceOpener, WorkspaceProjectNickname } from '@pidesktop/shared';
+import type { WorkspaceBranches, WorkspaceCommandEvent, WorkspaceEntry, WorkspaceEntryPage, WorkspaceGitCheckoutIssue, WorkspaceGitCheckoutResult, WorkspaceGitGraphCommit, WorkspaceGitLogEntry, WorkspaceGitPushExpectation, WorkspaceGitPushTarget, WorkspaceGitSyncResult, WorkspaceGitStatus, WorkspaceOpener, WorkspaceProjectNickname } from '@pidesktop/shared';
 
 const execFileAsync = promisify(execFile);
 const MAX_PREVIEW_BYTES = 1024 * 1024;
@@ -18,6 +18,7 @@ const MAX_ENTRIES = 400;
 const MAX_GIT_STATUS_BYTES = 2 * 1024 * 1024;
 const DIFF_TRUNCATED_NOTICE = '\n… 仅显示前 1 MB 的差异 / Diff preview limited to the first 1 MB.\n';
 const SAFE_GIT_ENV = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_LITERAL_PATHSPECS: '1' };
+const displayGitUrl = (url: string) => url.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@]+@/gi, '$1').replace(/[?#].*$/, '');
 
 
 /** Resolves Electron's app lazily so this module stays importable under plain Node (tests). */
@@ -571,38 +572,149 @@ export class WorkbenchService {
 	 * Credential prompts cannot block: the terminal prompt is disabled, while
 	 * GUI credential helpers (Git Credential Manager) still work.
 	 */
-	async gitSync(action: 'fetch' | 'pull' | 'push'): Promise<void> {
+	async gitSync(action: 'fetch' | 'pull' | 'push', expected?: WorkspaceGitPushExpectation): Promise<WorkspaceGitSyncResult | void> {
 		if (action !== 'fetch' && action !== 'pull' && action !== 'push') throw new Error('Git 同步操作无效');
 		const generation = this.commandGeneration;
 		const approvedCwd = this.getWorkspace();
-		const root = await this.workspaceRoot();
+		if (expected !== undefined && (!expected || typeof expected !== 'object' || Array.isArray(expected) || action !== 'push'
+			|| typeof expected.cwd !== 'string' || expected.cwd !== approvedCwd
+			|| typeof expected.branch !== 'string' || !expected.branch || expected.branch.length > 1024
+			|| typeof expected.head !== 'string' || !/^[a-f0-9]{7,64}$/i.test(expected.head)
+			|| !expected.target || typeof expected.target !== 'object'
+			|| !['remote', 'url', 'ref', 'fingerprint'].every(key => typeof expected!.target[key as keyof WorkspaceGitPushTarget] === 'string'))) throw new Error('工作区或推送预览已变化，请刷新提交窗口后重试');
+		const singleBranchConfirmed = expected !== undefined;
+		expected = expected ? { ...expected, target: { ...expected.target } } : undefined;
+		const root = await this.workspaceRoot(approvedCwd);
 		const prefix = this.gitPrefix(root);
-		const tracking = await this.gitTracking(prefix);
-		let args: string[];
-		if (action === 'fetch') args = ['fetch', '--prune'];
-		else if (action === 'pull') {
-			if (!tracking.upstream) throw new Error('当前分支没有上游分支，无法拉取');
-			args = ['pull', '--ff-only', '--no-rebase'];
-		} else if (tracking.upstream) args = ['push'];
-		else {
-			const branch = (await execFileAsync('git', [...prefix, 'branch', '--show-current'], { timeout: 8000, env: SAFE_GIT_ENV })).stdout.trim();
+		if (action === 'push' && !expected) {
+			const options = { timeout: 8000, env: SAFE_GIT_ENV };
+			const branch = (await execFileAsync('git', [...prefix, 'branch', '--show-current'], options)).stdout.trim();
 			if (!branch) throw new Error('分离 HEAD 状态无法推送，请先切换到分支');
-			const remotes = (await execFileAsync('git', [...prefix, 'remote'], { timeout: 8000, env: SAFE_GIT_ENV })).stdout.split('\n').map((line) => line.trim()).filter(Boolean);
-			const remote = remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0]! : null;
-			if (!remote) throw new Error(remotes.length ? '有多个远程仓库，请在终端中指定推送目标' : '没有配置远程仓库，无法推送');
-			args = ['push', '--set-upstream', remote, 'HEAD'];
+			const head = (await execFileAsync('git', [...prefix, 'rev-parse', '--verify', 'HEAD'], options)).stdout.trim();
+			expected = { cwd: approvedCwd, branch, head, target: (await this.gitPushDestination(prefix, branch, singleBranchConfirmed)).target };
 		}
+		const approved = expected ? await this.gitApprovedPush(prefix, expected, singleBranchConfirmed) : undefined;
+		const tracking = approved ? undefined : await this.gitTracking(prefix);
+		let args: string[];
+		if (approved) args = approved.args;
+		else if (action === 'fetch') args = ['fetch', '--prune'];
+		else if (action === 'pull') {
+			if (!tracking?.upstream) throw new Error('当前分支没有上游分支，无法拉取');
+			args = ['pull', '--ff-only', '--no-rebase'];
+		} else throw new Error('推送预览无效，请刷新后重试');
 		if (generation !== this.commandGeneration || approvedCwd !== this.getWorkspace()) throw new Error('工作区已切换，请重试');
 		try {
 			await execFileAsync('git', [...prefix, ...args], { timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true, env: { ...SAFE_GIT_ENV, GIT_TERMINAL_PROMPT: '0' } });
 		} catch (error) {
-			const detail = WorkbenchService.execDetail(error);
+			const detail = approved ? WorkbenchService.gitPushDetail(error, approved.url) : WorkbenchService.execDetail(error);
 			const label = action === 'fetch' ? '获取' : action === 'pull' ? '拉取' : '推送';
 			if (/Not possible to fast-forward|diverging branches|not possible because you have unmerged/i.test(detail)) throw new Error(`${label}失败：本地与远程分支已分叉，无法快进合并。请在终端中合并或变基后再试。`);
 			if (/rejected|non-fast-forward|fetch first/i.test(detail)) throw new Error(`${label}失败：远程有本地没有的提交，请先拉取。\n${detail}`);
 			if (/terminal prompts disabled|could not read Username|Authentication failed|Permission denied \(publickey\)/i.test(detail)) throw new Error(`${label}失败：需要身份验证。请先在终端中完成一次 Git 登录或配置凭据管理器。\n${detail}`);
 			throw new Error(`${label}失败：${detail}`);
 		}
+		if (approved && expected) {
+			if (approved.firstPush) {
+				try {
+					// Publication is already complete. A local config error must not
+					// advertise a failed push or invite another network operation.
+					await this.gitSetPushUpstream(prefix, expected.branch, approved.remote, approved.ref);
+				} catch (error) { return { pushed: true, upstreamWarning: WorkbenchService.execDetail(error) }; }
+			}
+			return { pushed: true };
+		}
+	}
+
+	private async gitSetPushUpstream(prefix: string[], branch: string, remote: string, ref: string): Promise<void> {
+		const options = { timeout: 8000, env: SAFE_GIT_ENV };
+		await execFileAsync('git', [...prefix, 'config', `branch.${branch}.remote`, remote], options);
+		await execFileAsync('git', [...prefix, 'config', `branch.${branch}.merge`, ref], options);
+	}
+
+	/** Local-only target preview, including unborn branches that are about to be committed. */
+	async gitPushTarget(cwd: string, branch: string): Promise<WorkspaceGitPushTarget> {
+		if (typeof cwd !== 'string' || cwd !== this.getWorkspace() || typeof branch !== 'string' || !branch || branch.length > 1024) throw new Error('工作区或分支已变化，请刷新提交窗口后重试');
+		const generation = this.commandGeneration;
+		const prefix = this.gitPrefix(await this.workspaceRoot(cwd));
+		const current = (await execFileAsync('git', [...prefix, 'symbolic-ref', '--quiet', '--short', 'HEAD'], { timeout: 8000, env: SAFE_GIT_ENV })).stdout.trim();
+		if (current !== branch) throw new Error('分支已变化，请刷新提交窗口后重试');
+		const { target } = await this.gitPushDestination(prefix, branch, true);
+		if (cwd !== this.getWorkspace() || generation !== this.commandGeneration) throw new Error('工作区已切换，请重试');
+		return target;
+	}
+
+	/** Bind dialog retries to an immutable commit and explicit destination, never HEAD. */
+	private async gitApprovedPush(prefix: string[], expected: WorkspaceGitPushExpectation, singleBranchConfirmed: boolean): Promise<{ args: string[]; remote: string; ref: string; url: string; firstPush: boolean }> {
+		const options = { timeout: 8000, maxBuffer: 64 * 1024, windowsHide: true, env: SAFE_GIT_ENV };
+		const git = async (...args: string[]) => (await execFileAsync('git', [...prefix, ...args], options)).stdout.trim();
+		const [branch, head, approvedHead] = await Promise.all([
+			git('symbolic-ref', '--quiet', '--short', 'HEAD').catch(() => ''),
+			git('rev-parse', '--verify', 'HEAD').catch(() => ''),
+			git('rev-parse', '--verify', '--end-of-options', `${expected.head}^{commit}`).catch(() => ''),
+		]);
+		if (branch !== expected.branch || !/^[a-f0-9]{40,64}$/i.test(approvedHead) || head !== approvedHead) throw new Error('分支或提交已变化，请刷新提交窗口后重试');
+		const { target, url, firstPush } = await this.gitPushDestination(prefix, expected.branch, singleBranchConfirmed);
+		if (target.fingerprint !== expected.target.fingerprint || target.remote !== expected.target.remote || target.ref !== expected.target.ref || target.url !== expected.target.url) throw new Error('推送远程地址或目标分支已变化，请刷新提交窗口并重新确认后再推送');
+		// Clear inherited push URLs before pinning this process to the approved
+		// address. Keeping the remote name lets Git update its tracking refs.
+		const overrides = ['-c', `remote.${target.remote}.pushurl=`, '-c', `remote.${target.remote}.pushurl=${url}`, '-c', `remote.${target.remote}.mirror=false`];
+		// An already expanded address must not pass through a second insteadOf
+		// rule when installed as pushurl. Check the exact execution overrides.
+		let executionUrl: string;
+		try { executionUrl = await git(...overrides, 'remote', 'get-url', '--push', '--all', target.remote); }
+		catch (error) { throw new Error(WorkbenchService.gitPushDetail(error, url)); }
+		if (executionUrl !== url) throw new Error('推送地址存在多重重写，无法锁定已确认的地址，请在终端中检查推送配置');
+		return { args: [...overrides, 'push', '--no-follow-tags', '--', target.remote, `${approvedHead}:${target.ref}`],
+			remote: target.remote, ref: target.ref, url, firstPush };
+	}
+
+	private async gitPushDestination(prefix: string[], branch: string, singleBranchConfirmed: boolean): Promise<{ target: WorkspaceGitPushTarget; url: string; firstPush: boolean }> {
+		const options = { timeout: 8000, maxBuffer: 64 * 1024, windowsHide: true, env: SAFE_GIT_ENV };
+		const git = async (...args: string[]) => (await execFileAsync('git', [...prefix, ...args], options)).stdout.trim();
+		const remotes = (await git('remote')).split('\n').filter(Boolean);
+		const config = (key: string) => git('config', '--get', key).catch((error: unknown) => { if ((error as { code?: number }).code === 1) return ''; throw error; });
+		const [branchRemote, pushDefault, upstreamRemote, upstreamRef, pushMode] = await Promise.all([
+			config(`branch.${branch}.pushRemote`), config('remote.pushDefault'), config(`branch.${branch}.remote`),
+			config(`branch.${branch}.merge`), config('push.default'),
+		]);
+		const remote = branchRemote || pushDefault || upstreamRemote || (remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0]! : '');
+		if (!remote || !remotes.includes(remote)) throw new Error(remotes.length ? '有多个远程仓库或上游无效，请在终端中指定推送目标' : '没有配置远程仓库，无法推送');
+		const unsupported = () => new Error('推送配置无法限定为当前确认的分支，请在终端中检查推送目标后操作');
+		const localRef = `refs/heads/${branch}`;
+		const refspecs = await git('config', '--get-all', `remote.${remote}.push`).catch((error: unknown) => { if ((error as { code?: number }).code === 1) return ''; throw error; });
+		if ((await config(`remote.${remote}.mirror`)).toLowerCase() === 'true') throw unsupported();
+		let ref = localRef;
+		if (refspecs) {
+			// Multiple, wildcard and forced refspecs require a wider approval than
+			// this dialog's single branch. Never silently replace them with upstream.
+			const specs = refspecs.split('\n'), match = /^([^:+*]+):([^:+*]+)$/.exec(specs[0]!);
+			if (specs.length !== 1 || !match || ![localRef, branch, 'HEAD'].includes(match[1]!)) throw unsupported();
+			ref = match[2]!.startsWith('refs/') ? match[2]! : `refs/heads/${match[2]}`;
+		} else {
+			const mode = pushMode || 'simple';
+			// Matching selects all branches present on both ends. Only an explicit
+			// dialog confirmation may narrow that set to one branch or create it.
+			if (mode === 'matching' && !singleBranchConfirmed) throw new Error('工作台直接推送不支持 push.default=matching，请在终端中确认待推送分支后执行 git push');
+			if (mode === 'upstream' || mode === 'tracking') {
+				// Preserve the first-push flow: a new branch has no upstream yet,
+				// so publish its approved SHA under its own name and set tracking.
+				if (upstreamRemote && upstreamRef) {
+					if (remote !== upstreamRemote) throw unsupported();
+					ref = upstreamRef;
+				}
+			} else if (mode === 'simple') {
+				if (upstreamRef && remote === upstreamRemote && upstreamRef !== localRef) throw unsupported();
+			} else if (mode !== 'current' && mode !== 'matching') throw unsupported();
+		}
+		if (!ref.startsWith('refs/heads/')) throw new Error('上游不是远程分支，请刷新推送配置');
+		await git('check-ref-format', ref);
+		const urls = (await git('remote', 'get-url', '--push', '--all', remote)).split(/\r?\n/).filter(Boolean);
+		if (urls.length !== 1) throw new Error('远程仓库配置了多个推送地址，请在终端中确认目标后操作');
+		const url = urls[0]!;
+		// Credentials affect the fingerprint but never appear in the renderer preview.
+		const displayUrl = displayGitUrl(url);
+		const fingerprint = createHash('sha256').update(JSON.stringify([remote, url, ref])).digest('hex');
+		return { target: { remote, url: displayUrl, ref, fingerprint }, url, firstPush: !upstreamRemote || !upstreamRef };
 	}
 
 	/** Parse only complete NUL-delimited entries, including the source record of renames. */
@@ -678,6 +790,13 @@ export class WorkbenchService {
 	private static execDetail(error: unknown): string {
 		const raw = error instanceof Error ? (error as ExecFileException).stderr : undefined;
 		return (typeof raw === 'string' ? raw : undefined)?.trim() || (error instanceof Error ? error.message : String(error));
+	}
+
+	private static gitPushDetail(error: unknown, url: string): string {
+		// execFile's fallback message includes argv on startup failure/timeout.
+		// Also redact shortened URLs that Git may print instead of the full one.
+		return WorkbenchService.execDetail(error).split(url).join(displayGitUrl(url))
+			.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"<>]+/gi, displayGitUrl);
 	}
 
 	/** Stage or unstage specific paths (4.5). */

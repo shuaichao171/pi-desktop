@@ -90,8 +90,9 @@ export function ConversationSummary({
 	const layout = useSummaryLayout();
 	const sessionId = useChatStore((s) => s.sessionId);
 	const scope = JSON.stringify([cwd, sessionId]);
+	const popoverScope = JSON.stringify([scope, Boolean(layout?.workbenchOpen)]);
 	// A previous conversation's open popover must not acknowledge this one's work.
-	const open = !layout?.wide && openScope === scope;
+	const open = !layout?.wide && openScope === popoverScope;
 	const docked = Boolean(layout?.docked && layout.dock);
 	const visible = docked || open;
 	const [seenSubagents, setSeenSubagents] = useState(() => new Map<string, Set<string>>());
@@ -104,7 +105,7 @@ export function ConversationSummary({
 	const requestId = useRef(0);
 	useEffect(() => { setOpenScope(null); setGitStatus(null); setBranchRequest(undefined); setFeatureRequest(undefined); }, [cwd, bridge]);
 
-	useEffect(() => { setOpenScope(null); }, [layout?.wide, cwd, sessionId]);
+	useEffect(() => { setOpenScope(null); }, [layout?.wide, layout?.workbenchOpen, cwd, sessionId]);
 	useEffect(() => {
 		setGitStatus(null); setMcpSnapshot(null);
 		if (!visible) return;
@@ -315,14 +316,14 @@ export function ConversationSummary({
 		<HoverTooltip title={t('chat.summary.label')}>
 			<button ref={triggerRef} type="button" className={`pd-conversation-action-btn pd-conversation-summary-btn${visible ? ' is-active' : ''}${!visible && hasUnseenSubagents ? ' has-unseen-subagents' : ''}`}
 				aria-label={t('chat.summary.label')} aria-haspopup={layout?.wide ? undefined : 'dialog'} aria-expanded={visible}
-				onClick={() => { if (layout?.wide) layout.toggleDock(); else setOpenScope(value => value === scope ? null : scope); }}>
+				onClick={() => { if (layout?.wide) layout.toggleDock(); else setOpenScope(value => value === popoverScope ? null : popoverScope); }}>
 				<Icon name="summary" width="16" height="16" />
 			</button>
 		</HoverTooltip>
 		{docked && layout?.dock && createPortal(<div className="pd-summary-card">{content}</div>, layout.dock)}
-		<ExitPresence show={Boolean(!layout?.wide && open && triggerRef.current)} surface="pd-summary-popover">
+		{!layout?.wide && <ExitPresence key={popoverScope} show={Boolean(open && triggerRef.current)} surface="pd-summary-popover">
 			{!layout?.wide && open && triggerRef.current && <SidebarPopover anchor={triggerRef.current} align="end" dialog className="pd-summary-popover pd-summary-card" label={t('chat.summary.label')} onClose={close}>{content}</SidebarPopover>}
-		</ExitPresence>
+		</ExitPresence>}
 		{branchRequest && <BranchChip openRequest={branchRequest} hideTrigger onRequestClose={() => setBranchRequest(undefined)} />}
 		{featureRequest && <WorkbenchGitFeatures openRequest={featureRequest} hideToolbar onRequestClose={() => setFeatureRequest(undefined)} />}
 	</>;

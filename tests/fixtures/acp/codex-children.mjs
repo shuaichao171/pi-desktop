@@ -70,6 +70,9 @@ for await (const line of createInterface({ input: process.stdin })) {
 		start(root, 'child');
 		start('child', 'grandchild');
 		update(root, { sessionUpdate: 'subagent_update', sessionId: 'done', title: 'editor', capabilities: {} });
+		update('done', { sessionUpdate: 'config_option_update', configOptions: [{ category: 'model', currentValue: 'child-review-model' }, { id: 'reasoning_effort', currentValue: 'high' }] });
+		update('done', { sessionUpdate: 'tool_call', toolCallId: 'view-child-image', kind: 'read', title: 'View child image', status: 'in_progress', rawInput: { path: 'child.png' } });
+		update('done', { sessionUpdate: 'tool_call_update', toolCallId: 'view-child-image', status: 'completed', content: [{ type: 'content', content: { type: 'image', mimeType: 'image/png', data: 'Y2hpbGQ=' } }] });
 		update('done', { sessionUpdate: 'agent_message_chunk', messageId: 'answer', content: { type: 'text', text: 'Verified output.' } });
 		update(root, { sessionUpdate: 'subagent_update', sessionId: 'done', state: { state: 'idle', stopReason: 'end_turn' } });
 		for (const [req, sessionId] of [[501, 'grandchild'], [502, 'outsider']]) {

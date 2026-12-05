@@ -17,8 +17,10 @@
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
-  transition: flex-basis var(--pd-motion-normal, 280ms) var(--pd-ease-enter, cubic-bezier(.19, 1, .22, 1)),
-    opacity var(--pd-motion-fast, 150ms) ease,
+  /* Commit the tab width and responsive summary reservation together. An
+     animated width crosses the summary breakpoint mid-flight and makes the
+     transcript shrink, grow, then shrink again. Overlay motion stays below. */
+  transition: opacity var(--pd-motion-fast, 150ms) ease,
     visibility 0s var(--pd-motion-normal, 280ms);
 }
 .pd-app-shell > .pd-app-body > .pd-workbench.is-open {

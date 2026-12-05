@@ -1,0 +1,9 @@
+{
+  "name": "pi-desktop-relay",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": { "start": "node server.mjs", "test": "node --test server.test.mjs" },
+  "engines": { "node": ">=22.19.0" },
+  "dependencies": { "ws": "8.23.1" }
+}

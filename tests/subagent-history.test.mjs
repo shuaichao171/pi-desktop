@@ -87,6 +87,23 @@ test('message deltas preserve rolling lists, reused IDs, idless messages and upd
 	assert.ok(JSON.stringify(entries).length < 220_000, 'rolling lists retain references instead of copying 80 messages');
 });
 
+test('metadata-only tool and image changes survive deltas and do not mutate branch ancestors', () => {
+	let previous = record([{ id: 'tool:view', role: 'tool', text: 'View image', tool: { name: 'read', title: 'View image', status: 'running', files: ['a.png'] }, images: [{ mimeType: 'image/png', data: 'b2xk' }] }], { model: 'review-model', effort: 'high' });
+	const entries = [entry(previous)], original = JSON.stringify(entries);
+	const next = structuredClone(previous);
+	next.effort = 'ultra'; next.messages[0].tool.status = 'done'; next.messages[0].tool.output = 'Finished';
+	next.messages[0].images = [{ mimeType: 'image/png', data: 'bmV3' }];
+	entries.push(entry(codexSubagentEntry(next, previous)));
+	const restoredReply = readCodexSubagentHistory(entries).records[0];
+	assert.deepEqual(restoredReply.messages, next.messages);
+	assert.equal(restoredReply.effort, 'ultra');
+	assert.equal(JSON.stringify(entries.slice(0, 1)), original);
+	previous = next;
+	const withoutImage = { ...next, messages: next.messages.map(({ images, ...message }) => message) };
+	entries.push(entry(codexSubagentEntry(withoutImage, previous)));
+	assert.deepEqual(readCodexSubagentHistory(entries).records[0].messages, withoutImage.messages, 'budget eviction persists removal of older images too');
+});
+
 test('a later stream with a reused default message ID stays incremental after intervening tools', () => {
 	let previous = record([
 		{ id: 'assistant:', role: 'assistant', text: 'An earlier answer. '.repeat(100) },
