@@ -377,3 +377,20 @@ test('relay pairing secrets stay in secure storage and old WebRTC routes keep th
   await removeSavedEnvironment(env.environmentId);
   assert.equal(globalThis.__relayStorage.secrets.size, 0);
 });
+
+test('missing secure keys never revive plaintext WebRTC or relay keys from metadata', async (t) => {
+  const oldStorage = globalThis.__relayStorage;
+  const webRtc = { signalingUrl: 'wss://signal.example/webrtc', room: '1'.repeat(32), hostPublicKey: 'a'.repeat(64), key: 'plaintext-rtc' };
+  const relay = { url: 'wss://relay.example/relay', room: '2'.repeat(32), hostPublicKey: 'b'.repeat(64), key: 'plaintext-relay' };
+  const meta = { environmentId: 'dual', routes: [{ kind: 'webrtc', webRtc }, { kind: 'relay', relay }] };
+  globalThis.__relayStorage = {
+    files: new Map([['memory:/pidesktop-remote-envs.json', JSON.stringify({ version: 1, environments: [meta] })]]),
+    secrets: new Map([['pidesktop_remote_tok_dual', 'session-secret']]),
+  };
+  t.after(() => { globalThis.__relayStorage = oldStorage; });
+  const [saved] = await loadSavedEnvironments();
+  assert.equal(saved.routes[0].webRtc.key, undefined);
+  assert.equal(saved.routes[1].relay.key, undefined);
+  assert.equal(saved.routes[0].webRtc.hostPublicKey, webRtc.hostPublicKey);
+  assert.equal(saved.routes[1].relay.hostPublicKey, relay.hostPublicKey);
+});

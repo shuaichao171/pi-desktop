@@ -36,7 +36,7 @@ import {
   type WebSocketLike,
 } from '@pidesktop/shared/remoteClient';
 import { loadSavedEnvironments, removeSavedEnvironment, saveEnvironment } from './storage';
-import { createMobileWebRtcTransport, isMobileWebRtcRecovering, recoverMobileWebRtcConnections } from './webRtcTransport';
+import { createMobileWebRtcTransport, recoverMobileWebRtcConnections } from './webRtcTransport';
 import { createMobileRelayTransport } from './relayTransport';
 import { createMobileNetworkChangeDetector } from './remoteNetwork';
 import { loadRemoteNavigationData, RemoteSessionListRequests } from './remoteNavigation';
@@ -286,6 +286,11 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         void refreshNavigationData();
         void refreshWorkspaceSessions(hello.snapshot.cwd, false);
       },
+      onHandoff: (hello) => {
+        // The conversation sequence is unchanged; retain loaded pages and scroll position.
+        // Dialogs are not sequenced agent events, so reconcile them from the new route.
+        setPendingDialogs([...hello.pendingDialogs]);
+      },
       onEvent: (event) => {
         if (event.channel === 'agent-event') {
           void historyPagerRef.current.applyEvent(() => snapshotRef.current, event.payload,
@@ -391,7 +396,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const networkChanged = createMobileNetworkChangeDetector();
     const appSub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active' && !isMobileWebRtcRecovering()) {
+      if (nextState === 'active') {
         void clientRef.current?.probeOrReconnect();
       }
     });
@@ -400,8 +405,12 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         // Keep the same data channel while native ICE moves to the new route.
         // A bounded failure closes the transport and its existing supervisor
         // performs a fresh connection, including with legacy peers.
-        void recoverMobileWebRtcConnections().then(() => clientRef.current?.probeOrReconnect());
-      } else if (!isMobileWebRtcRecovering() && state.isConnected !== false) {
+        const recovery = recoverMobileWebRtcConnections();
+        // The supervisor can activate warm WSS immediately. Legacy WebRTC-only
+        // sessions retain their bounded native ICE recovery before the second probe.
+        void clientRef.current?.probeOrReconnect();
+        void recovery.then(() => clientRef.current?.probeOrReconnect());
+      } else if (state.isConnected !== false) {
         void clientRef.current?.probeOrReconnect();
       }
     });

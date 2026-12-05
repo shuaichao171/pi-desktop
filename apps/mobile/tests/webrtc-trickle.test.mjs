@@ -32,7 +32,7 @@ const candidate = (fragment = 'desktop0') => normalizeWebRtcIceCandidate({
 });
 
 async function harness(t, { trickle = true, autoCandidate = false } = {}) {
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000 });
   const sockets = [], peers = [];
   class Channel extends EventEmitter {
     readyState = 'connecting';
@@ -82,7 +82,8 @@ async function harness(t, { trickle = true, autoCandidate = false } = {}) {
     }
     setConfiguration(config) { this.configurations.push(config); }
     createDataChannel() { this.channelCount++; return this.channel; }
-    async getStats() { return new Map(); }
+    statsCalls = 0;
+    async getStats() { this.statsCalls++; return this.stats ?? new Map(); }
     close() { if (this.connectionState === 'closed') return; this.connectionState = 'closed'; this.emit('connectionstatechange'); }
     emitCandidate(value) { this.emit('icecandidate', { candidate: value === null ? null : { toJSON: () => value } }); }
     completeGathering() { this.iceGatheringState = 'complete'; this.emitCandidate(null); this.emit('icegatheringstatechange'); }
@@ -149,8 +150,113 @@ async function harness(t, { trickle = true, autoCandidate = false } = {}) {
     signal.receive({ type: 'restart-ready', attempt, generation, iceServers: [{ urls: ['turn:turn.example.com'], username: 'fresh', credential: 'test' }] });
     await flush();
   };
-  return { transport, signal, pc, request, peers, route, attempt, key, signed, offers, answer, remoteCandidate, connected, restartReady };
+  return { transport, signal, sockets, pc, request, peers, route, attempt, key, signed, offers, answer, remoteCandidate, connected, restartReady };
 }
+
+function pathStats(kind) {
+  return new Map([
+    ['transport', { type: 'transport', selectedCandidatePairId: 'pair' }],
+    ['pair', { localCandidateId: 'local', remoteCandidateId: 'remote' }],
+    ['local', { candidateType: kind }],
+    ['remote', { candidateType: 'host' }],
+  ]);
+}
+
+test('selected path refreshes without ICE state events and polling stops after disposal', async (t) => {
+  const h = await harness(t);
+  h.pc.stats = pathStats('host');
+  const socket = await h.connected();
+  assert.equal(socket.webRtcPath, 'direct');
+  h.pc.stats = pathStats('relay');
+  t.mock.timers.tick(5_000);
+  await flush();
+  assert.equal(socket.webRtcPath, 'relay');
+  h.pc.stats = new Map();
+  t.mock.timers.tick(5_000);
+  await flush();
+  assert.equal(socket.webRtcPath, undefined);
+  h.pc.stats = pathStats('srflx');
+  t.mock.timers.tick(5_000);
+  await flush();
+  assert.equal(socket.webRtcPath, 'direct');
+  h.transport.dispose();
+  const calls = h.pc.statsCalls;
+  t.mock.timers.tick(15_000);
+  await flush();
+  assert.equal(h.pc.statsCalls, calls);
+  assert.equal(socket.webRtcPath, undefined);
+});
+
+test('a late stats read cannot preserve a direct path across network recovery', async (t) => {
+  const h = await harness(t);
+  h.pc.stats = pathStats('host');
+  const socket = await h.connected();
+  let finishStats;
+  h.pc.getStats = () => new Promise((done) => { finishStats = done; });
+  t.mock.timers.tick(5_000);
+  assert.equal(socket.webRtcPath, 'direct');
+  h.pc.ice('disconnected');
+  assert.equal(socket.webRtcPath, undefined);
+  finishStats(pathStats('host'));
+  await flush();
+  assert.equal(socket.webRtcPath, undefined);
+  h.pc.getStats = async () => pathStats('relay');
+  h.pc.ice('connected');
+  t.mock.timers.tick(1_500);
+  await flush();
+  assert.equal(socket.webRtcPath, 'relay');
+});
+
+test('a hung native stats read expires and the next sample can still identify direct connectivity', async (t) => {
+  const h = await harness(t);
+  const socket = await h.connected();
+  h.pc.getStats = () => new Promise(() => {});
+  t.mock.timers.tick(5_000);
+  t.mock.timers.tick(500);
+  await flush();
+  assert.equal(socket.webRtcPath, undefined);
+  h.pc.getStats = async () => pathStats('host');
+  t.mock.timers.tick(4_500);
+  await flush();
+  assert.equal(socket.webRtcPath, 'direct');
+  assert.equal(socket.readyState, 1);
+});
+
+test('disposing one WebRTC transport leaves another transport and its recovery independent', async (t) => {
+  const h = await harness(t);
+  const first = await h.connected();
+  const secondTransport = createMobileWebRtcTransport(h.route);
+  t.after(() => secondTransport.dispose());
+  const request = secondTransport.fetch('https://desktop.example.com/.well-known/pidesktop/environment');
+  request.catch(() => {});
+  await flush();
+  const signal = h.sockets[1];
+  signal.receive({ type: 'joined', attempt: h.attempt, iceProtocol: WEBRTC_ICE_PROTOCOL, iceServers: [] });
+  await flush();
+  const peer = h.peers[1];
+  const offer = signal.sent.find((item) => item.type === 'offer');
+  const description = sdp('desktop0');
+  signal.receive({ type: 'answer', attempt: h.attempt, generation: 0, sdp: description,
+    proof: h.signed(webRtcNegotiationProofInput('answer', h.route.room, h.attempt, 0, description, offer.proof)) });
+  await flush();
+  peer.ice('connected');
+  peer.connectionState = 'connected';
+  peer.channel.open();
+  await request;
+  const second = secondTransport.createWebSocket('wss://desktop.example.com/ws?ticket=other');
+  await flush();
+  h.transport.dispose();
+  assert.equal(first.readyState, 3);
+  assert.equal(second.readyState, 1);
+  assert.equal(signal.readyState, 1);
+  const recovery = recoverMobileWebRtcConnections();
+  t.mock.timers.tick(300);
+  assert.equal(signal.sent.filter((item) => item.type === 'restart').length, 1);
+  assert.equal(h.signal.sent.filter((item) => item.type === 'restart').length, 0);
+  secondTransport.dispose();
+  await recovery;
+  assert.equal(isMobileWebRtcRecovering(), false);
+});
 
 test('mobile trickles an authenticated offer and ordered candidates without waiting for gathering', async (t) => {
   const h = await harness(t, { autoCandidate: true });

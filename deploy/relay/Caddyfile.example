@@ -1,0 +1,27 @@
+{
+    admin off
+    # Clients connecting to an IP address may omit TLS SNI.
+    default_sni {$RELAY_HOST}
+    servers {
+        protocols h1 h2
+    }
+}
+
+https://{$RELAY_HOST} {
+    tls {
+        issuer acme {
+            dir https://acme-v02.api.letsencrypt.org/directory
+            profile shortlived
+        }
+    }
+    @relay path /relay /healthz
+    handle @relay {
+        reverse_proxy 127.0.0.1:8796 {
+            header_up X-Real-IP {remote_host}
+            flush_interval -1
+        }
+    }
+    handle {
+        respond 404
+    }
+}

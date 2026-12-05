@@ -142,7 +142,10 @@ async function hydrateEnvironments(
       : null;
     const routes = meta.routes.map((route) => ({
       ...route,
-      ...(route.webRtc && key ? { webRtc: { ...route.webRtc, key } } : {}),
+      ...(route.webRtc ? { webRtc: {
+        signalingUrl: route.webRtc.signalingUrl, room: route.webRtc.room, hostPublicKey: route.webRtc.hostPublicKey,
+        ...(key ? { key } : {}),
+      } } : {}),
       ...(route.relay ? { relay: {
         url: route.relay.url, room: route.relay.room, hostPublicKey: route.relay.hostPublicKey,
         ...(savedRelayKey ? { key: savedRelayKey } : {}),

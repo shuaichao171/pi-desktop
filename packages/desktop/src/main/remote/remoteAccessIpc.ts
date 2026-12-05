@@ -481,6 +481,7 @@ export function registerRemoteAccessIpc(options: {
       fileBrowse: true,
       gitDiff: true,
       backgroundTasks: true,
+      transportHandoff: 'standby-v1',
     },
     directEndpoints: computeEndpoints(),
   });
@@ -711,6 +712,8 @@ export function registerRemoteAccessIpc(options: {
           label: config.machineLabel,
           ...(endpoint?.kind === 'webrtc' ? { webRtc: webRtcRegistration?.route } : {}),
           ...(endpoint?.kind === 'relay' ? { relay: relayRegistration?.route } : {}),
+          ...(endpoint?.kind === 'relay' && webRtc.getStatus().status === 'online' && webRtcRegistration
+            ? { webRtcUpgrade: webRtcRegistration.route } : {}),
         }),
       };
     });

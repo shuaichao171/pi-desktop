@@ -116,6 +116,8 @@ interface ConnectedSocketEntry {
   lastActivityAt: number;
   helloSent: boolean;
   pendingEvents: string[];
+  deliveryState: 'standby' | 'activating' | 'active';
+  deliveryGeneration: number;
 }
 
 export async function createRemoteServer(
@@ -227,13 +229,15 @@ export async function createRemoteServer(
       try { body = await readJsonBody(request); }
       catch { sendJson(response, 400, { error: 'Invalid ticket request' }); return; }
       if (!isRecord(body) || (body.attachmentMode !== undefined && body.attachmentMode !== 'on-demand-v1') ||
-          (body.historyMode !== undefined && body.historyMode !== 'recent-v1')) {
+          (body.historyMode !== undefined && body.historyMode !== 'recent-v1') ||
+          (body.deliveryMode !== undefined && body.deliveryMode !== 'standby-v1')) {
         sendJson(response, 400, { error: 'Invalid snapshot mode' });
         return;
       }
       const ticket = deps.authStore.mintWebSocketTicket(session.sessionId, {
         ...(body.attachmentMode === 'on-demand-v1' ? { attachmentMode: body.attachmentMode } : {}),
         ...(body.historyMode === 'recent-v1' ? { historyMode: body.historyMode } : {}),
+        ...(body.deliveryMode === 'standby-v1' ? { deliveryMode: body.deliveryMode } : {}),
       });
       if (!ticket) {
         sendJson(response, 401, { error: 'Session is no longer active' });
@@ -299,14 +303,14 @@ export async function createRemoteServer(
       lastActivityAt: Date.now(),
       helloSent: false,
       pendingEvents: [],
+      deliveryState: 'standby',
+      deliveryGeneration: 0,
     };
     connectedSockets.add(entry);
     deps.authStore.markConnected(session.sessionId, ws.remoteAddress);
 
     const sendServerMessage = (msg: RemoteWsServerMessage) => {
-      if (ws.isOpen()) {
-        ws.sendText(JSON.stringify(msg));
-      }
+      return ws.isOpen() && ws.sendText(JSON.stringify(msg));
     };
 
     const sendRpcError = (
@@ -328,10 +332,69 @@ export async function createRemoteServer(
     });
 
     ws.onClose(() => {
+      entry.deliveryGeneration += 1;
+      entry.pendingEvents = [];
       if (connectedSockets.delete(entry)) {
         deps.authStore.markDisconnected(session.sessionId);
       }
     });
+
+    const sendStandby = (id?: string) => {
+      entry.deliveryGeneration += 1;
+      entry.deliveryState = 'standby';
+      entry.helloSent = false;
+      entry.pendingEvents = [];
+      sendServerMessage({
+        type: 'standby',
+        ...(id === undefined ? {} : { id }),
+        environmentId: deps.authStore.environmentId,
+        sessionId: session.sessionId,
+      });
+    };
+
+    const activate = (handoffId?: string) => {
+      // One activation owns its snapshot and queued events. A standby command
+      // invalidates it, including an asynchronous snapshot that completes later.
+      if (entry.deliveryState !== 'standby') return;
+      const generation = ++entry.deliveryGeneration;
+      entry.deliveryState = 'activating';
+      entry.helloSent = false;
+      entry.pendingEvents = [];
+      const current = () => ws.isOpen() && generation === entry.deliveryGeneration;
+      void (async () => {
+        const snapshot = await deps.getInitialSnapshot();
+        if (!current()) return;
+        if (!deps.authStore.touchSession(session.sessionId)) {
+          ws.close(4401, 'Session expired');
+          return;
+        }
+        const descriptor = deps.getDescriptor();
+        let projected = entry.attachmentMode ? referenceRemoteTimelineAttachments(snapshot) : snapshot;
+        if (entry.historyMode) projected = recentRemoteHistory(projected);
+        if (!sendServerMessage({
+          type: 'hello',
+          ...(handoffId === undefined ? {} : { handoffId }),
+          protocolVersion: REMOTE_PROTOCOL_VERSION,
+          environmentId: descriptor.environmentId,
+          label: descriptor.label,
+          sessionId: session.sessionId,
+          role: session.role,
+          scopes: session.scopeList,
+          descriptor,
+          snapshot: projected,
+          pendingDialogs: deps.getPendingDialogs(),
+        })) return;
+        entry.helloSent = true;
+        entry.deliveryState = 'active';
+        const queued = entry.pendingEvents;
+        entry.pendingEvents = [];
+        for (const frame of queued) {
+          if (!current() || !ws.sendText(frame)) break;
+        }
+      })().catch((error: unknown) => {
+        if (current()) ws.close(1011, error instanceof Error ? error.message.slice(0, 100) : 'Snapshot unavailable');
+      });
+    };
 
     ws.onMessage((raw) => {
       entry.lastActivityAt = Date.now();
@@ -349,6 +412,21 @@ export async function createRemoteServer(
         return;
       }
 
+      if (msg.type === 'delivery') {
+        if (typeof msg.id !== 'string' || msg.id.length === 0 || msg.id.length > 128 ||
+            (msg.mode !== 'active' && msg.mode !== 'standby')) {
+          ws.close(1008, 'Invalid delivery request');
+          return;
+        }
+        if (!deps.authStore.touchSession(session.sessionId)) {
+          ws.close(4401, 'Session expired');
+          return;
+        }
+        if (msg.mode === 'standby') sendStandby(msg.id);
+        else activate(msg.id);
+        return;
+      }
+
       if (msg.type !== 'rpc' || typeof msg.id !== 'string' || typeof msg.method !== 'string') {
         return;
       }
@@ -358,6 +436,11 @@ export async function createRemoteServer(
       if (!deps.authStore.touchSession(session.sessionId)) {
         sendRpcError(msg.id, 'unauthorized', 'Session expired or revoked');
         ws.close(4401, 'Session expired');
+        return;
+      }
+
+      if (entry.deliveryState === 'standby' || (entry.deliveryState === 'activating' && session.deliveryMode === 'standby-v1')) {
+        sendRpcError(msg.id, 'forbidden', 'Standby connection does not accept RPC requests');
         return;
       }
 
@@ -407,39 +490,8 @@ export async function createRemoteServer(
         );
     });
 
-    // Send initial hello with descriptor, live snapshot, and pending dialogs
-    void deps
-      .getInitialSnapshot()
-      .then((snapshot) => {
-        if (!ws.isOpen()) return;
-        const descriptor = deps.getDescriptor();
-        let projected = entry.attachmentMode ? referenceRemoteTimelineAttachments(snapshot) : snapshot;
-        if (entry.historyMode) projected = recentRemoteHistory(projected);
-        sendServerMessage({
-          type: 'hello',
-          protocolVersion: REMOTE_PROTOCOL_VERSION,
-          environmentId: descriptor.environmentId,
-          label: descriptor.label,
-          sessionId: session.sessionId,
-          role: session.role,
-          scopes: session.scopeList,
-          descriptor,
-          snapshot: projected,
-          pendingDialogs: deps.getPendingDialogs(),
-        });
-        entry.helloSent = true;
-        if (entry.pendingEvents.length > 0) {
-          const queued = entry.pendingEvents;
-          entry.pendingEvents = [];
-          for (const frame of queued) {
-            if (!ws.isOpen()) break;
-            ws.sendText(frame);
-          }
-        }
-      })
-      .catch((error: unknown) => {
-        ws.close(1011, error instanceof Error ? error.message.slice(0, 100) : 'Snapshot unavailable');
-      });
+    if (session.deliveryMode === 'standby-v1') sendStandby();
+    else activate();
   };
 
   const server: Server = createServer((request, response) => {
@@ -498,6 +550,7 @@ export async function createRemoteServer(
       const frames = new Map<string, string>();
       for (const entry of connectedSockets) {
         if (!entry.ws.isOpen()) continue;
+        if (entry.deliveryState === 'standby') continue;
         if (!entry.session.scopes.has('chat:read')) continue;
         // The same broadcast can reach old and opted-in clients simultaneously.
         // Cache each representation separately, including events queued before hello.
@@ -510,9 +563,10 @@ export async function createRemoteServer(
           frames.set(key, frame);
         }
         if (!entry.helloSent) {
-          if (entry.pendingEvents.length < MAX_PRE_HELLO_EVENTS) {
-            entry.pendingEvents.push(frame);
-          }
+          // Dropping queued events silently would make the replacement snapshot
+          // incomplete. Fail this candidate so the client keeps its live route.
+          if (entry.pendingEvents.length >= MAX_PRE_HELLO_EVENTS) entry.ws.close(1008, 'Snapshot event queue overflow');
+          else entry.pendingEvents.push(frame);
           continue;
         }
         entry.ws.sendText(frame);

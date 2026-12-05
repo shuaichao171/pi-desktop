@@ -86,6 +86,8 @@ export interface RemoteAdvertisedEndpoint {
 }
 
 export interface RemoteCapabilities {
+  /** Opt-in authenticated standby sockets and make-before-break handoff. */
+  readonly transportHandoff?: 'standby-v1';
   readonly bearer: true;
   readonly wsTickets: true;
   readonly scopes: true;
@@ -195,6 +197,7 @@ export interface RemoteWsTicketResponse {
 export type RemoteAttachmentMode = 'on-demand-v1';
 export type RemoteHistoryMode = 'recent-v1';
 export interface RemoteWsTicketRequest {
+  readonly deliveryMode?: 'standby-v1';
   readonly attachmentMode?: RemoteAttachmentMode;
   readonly historyMode?: RemoteHistoryMode;
 }
@@ -400,6 +403,7 @@ export interface RemoteRpcErrorPayload {
 }
 
 export type RemoteWsClientMessage =
+  | { readonly type: 'delivery'; readonly id: string; readonly mode: 'active' | 'standby' }
   | { readonly type: 'rpc'; readonly id: string; readonly method: RemoteRpcMethod; readonly params?: unknown }
   | { readonly type: 'ping'; readonly ts: number };
 
@@ -412,6 +416,7 @@ export type RemoteWsPushEvent =
 export type RemoteWsServerMessage =
   | {
       readonly type: 'hello';
+      readonly handoffId?: string;
       readonly protocolVersion: number;
       readonly environmentId: string;
       readonly label: string;
@@ -422,6 +427,7 @@ export type RemoteWsServerMessage =
       readonly snapshot: AgentSnapshot;
       readonly pendingDialogs: readonly UiExtensionDialogRequest[];
     }
+  | { readonly type: 'standby'; readonly id?: string; readonly environmentId: string; readonly sessionId: string }
   | { readonly type: 'rpc-result'; readonly id: string; readonly ok: true; readonly result: unknown }
   | { readonly type: 'rpc-result'; readonly id: string; readonly ok: false; readonly error: RemoteRpcErrorPayload }
   | ({ readonly type: 'event' } & RemoteWsPushEvent)
@@ -438,6 +444,64 @@ export interface ParsedRemotePairingUrl {
   readonly label?: string;
   readonly webRtc?: RemoteWebRtcRoute;
   readonly relay?: RemoteRelayRoute;
+  /** QR-pinned optional P2P route; the initial pairing still uses the relay. */
+  readonly webRtcUpgrade?: RemoteWebRtcRoute;
+}
+
+function normalizePairingWebRtcUpgrade(value: unknown): Required<RemoteWebRtcRoute> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid P2P pairing route');
+  const route = value as Record<string, unknown>;
+  if (typeof route.signalingUrl !== 'string' || route.signalingUrl.length > 2_048 || /\s/.test(route.signalingUrl) ||
+      typeof route.room !== 'string' || !WEBRTC_ROOM_PATTERN.test(route.room) ||
+      typeof route.key !== 'string' || !WEBRTC_KEY_PATTERN.test(route.key) ||
+      typeof route.hostPublicKey !== 'string' || !WEBRTC_KEY_PATTERN.test(route.hostPublicKey)) {
+    throw new Error('Invalid P2P pairing route');
+  }
+  return { signalingUrl: normalizeWebRtcSignalingUrl(route.signalingUrl), room: route.room,
+    key: route.key, hostPublicKey: route.hostPublicKey };
+}
+
+function validUpgradeEnvironmentId(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+const PAIRING_BASE64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+/** Fixed 80-byte room/key/public-key tuple, independent of Buffer or browser base64 globals. */
+function encodeUpgradeIdentity(route: Required<RemoteWebRtcRoute>): string {
+  const hex = route.room + route.key + route.hostPublicKey;
+  let encoded = '';
+  let buffer = 0;
+  let bits = 0;
+  for (let i = 0; i < hex.length; i += 2) {
+    buffer = (buffer << 8) | Number.parseInt(hex.slice(i, i + 2), 16);
+    bits += 8;
+    while (bits >= 6) {
+      bits -= 6;
+      encoded += PAIRING_BASE64URL[(buffer >>> bits) & 63];
+    }
+    buffer &= (1 << bits) - 1;
+  }
+  if (bits) encoded += PAIRING_BASE64URL[(buffer << (6 - bits)) & 63];
+  return encoded;
+}
+
+function decodeUpgradeIdentity(encoded: string): { room: string; key: string; hostPublicKey: string } {
+  if (!/^[A-Za-z0-9_-]{107}$/.test(encoded)) throw new Error('Invalid P2P pairing identity');
+  let hex = '';
+  let buffer = 0;
+  let bits = 0;
+  for (const char of encoded) {
+    buffer = (buffer << 6) | PAIRING_BASE64URL.indexOf(char);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      hex += ((buffer >>> bits) & 255).toString(16).padStart(2, '0');
+    }
+    buffer &= (1 << bits) - 1;
+  }
+  if (buffer !== 0) throw new Error('Invalid P2P pairing identity');
+  return { room: hex.slice(0, 32), key: hex.slice(32, 96), hostPublicKey: hex.slice(96) };
 }
 
 export function buildRemotePairingUrl(input: {
@@ -447,8 +511,12 @@ export function buildRemotePairingUrl(input: {
   readonly label?: string;
   readonly webRtc?: RemoteWebRtcRoute;
   readonly relay?: RemoteRelayRoute;
+  readonly webRtcUpgrade?: RemoteWebRtcRoute;
 }): string {
   if (input.webRtc && input.relay) throw new Error('Choose one pairing transport');
+  if (input.webRtcUpgrade !== undefined && (!input.relay || !validUpgradeEnvironmentId(input.environmentId))) {
+    throw new Error('P2P upgrade requires relay pairing and an environment ID');
+  }
   const params = new URLSearchParams();
   params.set('url', input.endpointUrl.replace(/\/+$/, ''));
   params.set('code', input.code);
@@ -463,10 +531,17 @@ export function buildRemotePairingUrl(input: {
     params.set('key', input.relay.key);
     params.set('pub', input.relay.hostPublicKey);
   }
+  if (input.webRtcUpgrade !== undefined) {
+    const route = normalizePairingWebRtcUpgrade(input.webRtcUpgrade);
+    // Older clients ignore this optional parameter and still pair over the relay.
+    params.set('p2p', `1.${encodeUpgradeIdentity(route)}.${route.signalingUrl}`);
+  }
   if (input.label && input.label.trim()) {
     params.set('label', input.label.trim());
   }
-  return `${REMOTE_PAIRING_URL_SCHEME}://pair?${params.toString()}`;
+  const result = `${REMOTE_PAIRING_URL_SCHEME}://pair?${params.toString()}`;
+  if (input.webRtcUpgrade !== undefined && !parseRemotePairingUrl(result)) throw new Error('Invalid hybrid pairing URL');
+  return result;
 }
 
 export function parseRemotePairingUrl(raw: string): ParsedRemotePairingUrl | null {
@@ -484,6 +559,8 @@ export function parseRemotePairingUrl(raw: string): ParsedRemotePairingUrl | nul
     if (!endpointUrl || !code) return null;
     let webRtc: RemoteWebRtcRoute | undefined;
     let relayRoute: RemoteRelayRoute | undefined;
+    let webRtcUpgrade: RemoteWebRtcRoute | undefined;
+    const environmentId = parsed.searchParams.get('env')?.trim() || undefined;
     try {
       const target = new URL(endpointUrl);
       if (target.protocol !== 'http:' && target.protocol !== 'https:') return null;
@@ -506,10 +583,16 @@ export function parseRemotePairingUrl(raw: string): ParsedRemotePairingUrl | nul
         ) return null;
         webRtc = { signalingUrl: normalizeWebRtcSignalingUrl(relay), room, key, hostPublicKey };
       }
+      const upgrade = parsed.searchParams.get('p2p');
+      if (upgrade !== null) {
+        if (!relayRoute || !validUpgradeEnvironmentId(parsed.searchParams.get('env')) || upgrade.length > 4_096 ||
+            parsed.searchParams.getAll('p2p').length !== 1 || parsed.searchParams.getAll('env').length !== 1) return null;
+        if (!upgrade.startsWith('1.') || upgrade[109] !== '.') return null;
+        webRtcUpgrade = normalizePairingWebRtcUpgrade({ ...decodeUpgradeIdentity(upgrade.slice(2, 109)), signalingUrl: upgrade.slice(110) });
+      }
     } catch {
       return null;
     }
-    const environmentId = parsed.searchParams.get('env')?.trim() || undefined;
     const label = parsed.searchParams.get('label')?.trim() || undefined;
     return {
       endpointUrl: endpointUrl.replace(/\/+$/, ''),
@@ -518,11 +601,13 @@ export function parseRemotePairingUrl(raw: string): ParsedRemotePairingUrl | nul
       ...(label ? { label } : {}),
       ...(webRtc ? { webRtc } : {}),
       ...(relayRoute ? { relay: relayRoute } : {}),
+      ...(webRtcUpgrade ? { webRtcUpgrade } : {}),
     };
   }
   // Also accept direct http(s)://host:port/#code=<code>, #pair=<code>, or ?code=<code>
   if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
     const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''));
+    if (parsed.searchParams.has('p2p') || hashParams.has('p2p')) return null;
     const code =
       hashParams.get('code')?.trim() ||
       hashParams.get('pair')?.trim() ||
