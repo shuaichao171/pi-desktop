@@ -33,6 +33,8 @@ export interface AcpConversationOptions {
 	 * result or thinking, which the agent normally follows up on.
 	 */
 	unpromptedQuietMs?: { reply?: number; waiting?: number };
+	/** Start a fresh native session seeded with `historyContext()` (e.g. a forked branch). */
+	seedHistory?: boolean;
 }
 
 /** Quiet time after a reply's text that ends work the agent started on its own. */
@@ -168,6 +170,7 @@ export class AcpConversation {
 	private stoppedUntil = 0;
 	private readonly replyQuietMs: number;
 	private readonly waitingQuietMs: number;
+	private seedHistory: boolean;
 
 	constructor(config: UiAgentConfig, cwd: string, nativeSessionId: string | null, hooks: AcpConversationHooks, options: AcpConversationOptions = {}) {
 		this.config = config;
@@ -178,6 +181,7 @@ export class AcpConversation {
 		this.assembler = new AcpTurnAssembler({ cwd, provider: `acp:${config.id}`, model: config.displayName });
 		this.replyQuietMs = options.unpromptedQuietMs?.reply ?? UNPROMPTED_REPLY_QUIET_MS;
 		this.waitingQuietMs = options.unpromptedQuietMs?.waiting ?? UNPROMPTED_WAITING_QUIET_MS;
+		this.seedHistory = options.seedHistory === true;
 	}
 
 	/** A prompt of ours runs or waits, or the agent works on its own. */
@@ -392,6 +396,7 @@ export class AcpConversation {
 			const result = await this.connection!.request<AcpPromptResult>('session/prompt', { sessionId, prompt: this.promptBlocks(input, prefix) });
 			if (withHistory && this.contextLost) {
 				this.contextLost = false;
+				this.seedHistory = false;
 				this.nativeSessionId = sessionId;
 				this.hooks.onNativeSession(sessionId);
 			}
@@ -557,7 +562,7 @@ export class AcpConversation {
 					session = { ...(session ?? {}), sessionId: this.nativeSessionId } as AcpNewSessionResult;
 				} catch { session = null; } finally { this.replaying = false; }
 			}
-			this.contextLost = this.nativeSessionId !== null && !session;
+			this.contextLost = !session && (this.seedHistory || this.nativeSessionId !== null);
 			if (!session) {
 				this.codexChildren?.clear();
 				session = await connection.request<AcpNewSessionResult>('session/new', { cwd: this.cwd, mcpServers: [] });

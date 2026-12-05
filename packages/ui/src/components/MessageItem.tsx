@@ -240,6 +240,7 @@ const AssistantMessageItem = memo(function AssistantMessageItem({ message, highl
 	const [forking, setForking] = useState(false);
 	const canFork = useChatStore((s) => agentCapabilities(s.agent).session.fork);
 	const canBranch = useChatStore((s) => agentCapabilities(s.agent).session.branch);
+	const canEdit = useChatStore((s) => agentCapabilities(s.agent).session.editUserMessage);
 	const agentName = useChatStore((s) => s.agent?.displayName ?? 'Pi');
 	const agentColor = useChatStore((s) => s.agent?.kind === 'acp' ? s.agent.accentColor ?? null : null);
 	const externalAgent = useChatStore((s) => s.agent?.kind === 'acp');
@@ -320,7 +321,7 @@ const AssistantMessageItem = memo(function AssistantMessageItem({ message, highl
 				{showActions && (
 					<div className="pd-message-actions">
 						<HoverTooltip title={t(copied ? 'message.copied' : 'message.copy')}><button type="button" className="pd-message-action" onClick={() => void copy()} aria-label={t(copied ? 'message.copied' : 'message.copy')}><Icon name={copied ? 'check' : 'copy'} width="14" height="14" /></button></HoverTooltip>
-						{canRegenerate && canBranch && <HoverTooltip title={t('message.regenerate')} description={c('regenerateHint')}><button type="button" className="pd-message-action" onClick={() => void regenerate()} disabled={regenerating || !idle} aria-label={t('message.regenerate')}><Icon name="rotateCcw" width="14" height="14" />{regenerating && <span role="status">{c('regenerating')}</span>}</button></HoverTooltip>}
+						{canRegenerate && canBranch && canEdit && <HoverTooltip title={t('message.regenerate')} description={c('regenerateHint')}><button type="button" className="pd-message-action" onClick={() => void regenerate()} disabled={regenerating || !idle} aria-label={t('message.regenerate')}><Icon name="rotateCcw" width="14" height="14" />{regenerating && <span role="status">{c('regenerating')}</span>}</button></HoverTooltip>}
 						{canFork && <HoverTooltip title={t('message.fork')} description={c('forkHint')}><button type="button" className="pd-message-action" onClick={() => void fork()} disabled={forking || !idle} aria-label={t('message.fork')}><Icon name="gitBranch" width="14" height="14" />{forking && <span role="status">{c('forking')}</span>}</button></HoverTooltip>}
 						{jumpToMessage && <HoverTooltip title={t('message.jumpToStart')}><button type="button" className="pd-message-action" onClick={() => jumpToMessage(message.id)} aria-label={t('message.jumpToStart')}><Icon name="arrowUp" width="14" height="14" /></button></HoverTooltip>}
 						<HoverTooltip title={t('sideQuestion.action')} description={t('sideQuestion.placeholder')}><button type="button" className="pd-message-action" onClick={() => {

@@ -170,3 +170,75 @@ export function hasConversation(entries: readonly EntryLike[]): boolean {
 	return entries.some((entry) => entry.type === 'message' && !!entry.message && typeof entry.message === 'object'
 		&& ['user', 'assistant'].includes(String((entry.message as { role?: unknown }).role)));
 }
+
+export interface BranchNativeSessionResolution {
+	nativeSessionId: string | null;
+	seedHistory: boolean;
+}
+
+type TreeEntryLike = EntryLike & { id: string; parentId: string | null };
+
+function isConversationMessage(entry: EntryLike): boolean {
+	return entry.type === 'message' && !!entry.message && typeof entry.message === 'object'
+		&& ['user', 'assistant'].includes(String((entry.message as { role?: unknown }).role));
+}
+
+/**
+ * Resolve the ACP `nativeSessionId` usable by `branch`. If another sibling leaf
+ * in `entries` has already appended turns onto that same native session beyond
+ * this branch, resuming it directly would include future turns, so start a fresh
+ * native session seeded from `branch`'s own transcript instead.
+ */
+export function resolveBranchNativeSession(
+	entries: readonly TreeEntryLike[],
+	branch: readonly TreeEntryLike[],
+): BranchNativeSessionResolution {
+	const activeNativeId = readAgentBinding(branch)?.nativeSessionId ?? null;
+	const hasPriorConversation = hasConversation(branch);
+	if (!activeNativeId) return { nativeSessionId: null, seedHistory: hasPriorConversation };
+
+	const byId = new Map<string, TreeEntryLike>();
+	const hasChild = new Set<string>();
+	for (const entry of entries) {
+		byId.set(entry.id, entry);
+		if (entry.parentId !== null) hasChild.add(entry.parentId);
+	}
+	const branchIds = new Set(branch.map((entry) => entry.id));
+	const activeLeafId = branch.at(-1)?.id ?? null;
+	const memo = new Map<string, string | null>();
+	const effectiveNativeId = (startId: string): string | null => {
+		if (memo.has(startId)) return memo.get(startId)!;
+		const trail: string[] = [];
+		let found: string | null = null;
+		const seen = new Set<string>();
+		let cursor: string | null = startId;
+		while (cursor !== null && !seen.has(cursor)) {
+			if (memo.has(cursor)) { found = memo.get(cursor)!; break; }
+			seen.add(cursor);
+			trail.push(cursor);
+			const entry = byId.get(cursor);
+			if (!entry) break;
+			if (entry.type === 'custom' && entry.customType === AGENT_BINDING_CUSTOM_TYPE) {
+				const data = entry.data as Partial<AgentBindingRecord> | undefined;
+				found = typeof data?.nativeSessionId === 'string' ? data.nativeSessionId : null;
+				break;
+			}
+			cursor = entry.parentId;
+		}
+		for (const id of trail) memo.set(id, found);
+		return found;
+	};
+
+	for (const leaf of entries) {
+		if (hasChild.has(leaf.id) || leaf.id === activeLeafId) continue;
+		if (effectiveNativeId(leaf.id) !== activeNativeId) continue;
+		const seen = new Set<string>();
+		let cursor: TreeEntryLike | undefined = leaf;
+		while (cursor && !seen.has(cursor.id) && !branchIds.has(cursor.id)) {
+			if (isConversationMessage(cursor)) return { nativeSessionId: null, seedHistory: hasPriorConversation };
+			seen.add(cursor.id);
+			cursor = cursor.parentId !== null ? byId.get(cursor.parentId) : undefined;
+		}
+	}
+	return { nativeSessionId: activeNativeId, seedHistory: false };
+}

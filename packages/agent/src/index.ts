@@ -95,7 +95,7 @@ import type {
 	UiSessionPeek,
 } from '@pidesktop/shared';
 import { createAgentError, normalizeAgentError } from '../../shared/src/agentErrors.ts';
-import { ACP_AGENT_CAPABILITIES, AGENT_APPROVAL_DEFAULT, AGENT_APPROVAL_OPTION, ANTIGRAVITY_ORCHESTRATOR_EXECUTOR_OPTION, ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION, isValidAgentId, PI_AGENT_ID, piAgentDescriptor, type UiAgentApprovalMode, type UiAgentConfig, type UiAgentDescriptor, type UiAgentModel, type UiAgentOption, type UiAgentOrchestratorConfig, type UiAgentQuota, type UiAgentSaveRequest, type UiAgentStatus } from '../../shared/src/agentRuntimes.ts';
+import { ACP_AGENT_CAPABILITIES, AGENT_APPROVAL_DEFAULT, AGENT_APPROVAL_OPTION, ANTIGRAVITY_ORCHESTRATOR_EXECUTOR_OPTION, ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION, isValidAgentId, PI_AGENT_ID, piAgentDescriptor, type UiAgentApprovalMode, type UiAgentCapabilities, type UiAgentConfig, type UiAgentDescriptor, type UiAgentModel, type UiAgentOption, type UiAgentOrchestratorConfig, type UiAgentQuota, type UiAgentSaveRequest, type UiAgentStatus } from '../../shared/src/agentRuntimes.ts';
 import { antigravitySettingsPath, buildAntigravityOrchestratorConfig, isAntigravityOrchestratorModel, orchestratorPresetForPlanner, plannerForOrchestratorPreset, readAntigravityOrchestratorSettings, writeAntigravityOrchestratorSettings } from './acp/antigravityOrchestrator.ts';
 import { AgentRegistry } from './acp/agentRegistry.ts';
 import { AgentQuotaService } from './acp/agentQuota.ts';
@@ -107,7 +107,7 @@ import { CODEX_SUBAGENT_ENTRY, codexSubagentActivity, codexSubagentEntry, readCo
 import type { AcpElicitationResponse, AcpFormRequest } from './acp/elicitation.ts';
 import { planText, toolCommand, type PiImageContent, type PiShapedEvent } from './acp/turnAssembler.ts';
 import type { AcpRequestPermissionOutcome, AcpRequestPermissionParams } from './acp/protocol.ts';
-import { AGENT_BINDING_CUSTOM_TYPE, AGENT_SETTINGS_CUSTOM_TYPE, HANDOFF_CUSTOM_TYPE, HANDOFF_DELIVERED_CUSTOM_TYPE, hasConversation, pendingIncomingHandoff, readAgentBinding, readAgentSettings, renderHandoffContext, type AgentSettingsRecord, type HandoffRecord } from './acp/handoff.ts';
+import { AGENT_BINDING_CUSTOM_TYPE, AGENT_SETTINGS_CUSTOM_TYPE, HANDOFF_CUSTOM_TYPE, HANDOFF_DELIVERED_CUSTOM_TYPE, hasConversation, pendingIncomingHandoff, readAgentBinding, readAgentSettings, renderHandoffContext, resolveBranchNativeSession, type AgentSettingsRecord, type HandoffRecord } from './acp/handoff.ts';
 export { AgentRegistry } from './acp/agentRegistry.ts';
 import { BUILTIN_SLASH_COMMANDS, expandSlashPrompt, validateSlashCommandRequest, validSlashCommandName } from './slashCommands.ts';
 import { CUSTOM_PROVIDER_APIS, assertWritableDocument, commitProviderDocument, connectionReadOnlyReason, getBuiltinProviderIds, getCachedDisabledModels, literalApiKey, loadModelPrefs, loadModelPrefsFile, loadUsageQueryPrefs, mergeProvider, mergeProviderModels, mergeProviderUsageQuery, parseProviderDocumentText, readProviderDocument, restoreProviderBackupFiles, safeProviderUrl, setModelDisabled, setUsageQueryPref, validateDiscoveryRequest, validateProviderId, validateProviderModelsRequest, validateProviderRequest, validateProviderWithSdk, type ProviderBackupFiles, type ProviderDocument, type ProviderModelsChange } from './customProviders.ts';
@@ -578,6 +578,7 @@ class SingleAgentService {
 	/** External agent that owns the loaded conversation; null means Pi. */
 	private agentBinding: { agentId: string; config: UiAgentConfig | null; nativeSessionId: string | null } | null = null;
 	private acp: AcpConversation | null = null;
+	private acpSeedHistory = false;
 	/** Pi session whose binding was read last; a new session re-reads it. */
 	private agentBindingSession: PiRuntime['session'] | null = null;
 	private acpCommands: UiSlashCommand[] = [];
@@ -1726,6 +1727,7 @@ class SingleAgentService {
 		const runtime = this.runtime;
 		if (!runtime) throw new Error('Agent is not initialized');
 		this.requireIdleSession();
+		if (this.agentBinding) throw new Error('当前外部代理不支持编辑对话分支');
 		// History previews may omit heavy attachments. Read the originals before
 		// rewinding so an edit/regenerate never silently loses those attachments.
 		const entry = runtime.session.sessionManager.getEntry(entryId);
@@ -1976,17 +1978,26 @@ class SingleAgentService {
 		return this.agentBinding?.config?.displayName ?? this.agentBinding?.agentId ?? 'Pi';
 	}
 
+	private agentSupportsBranching(): boolean {
+		return this.agentBinding?.agentId === 'antigravity';
+	}
+
 	/** The runtime that owns the loaded conversation, as the renderer sees it. */
 	agentDescriptor(): UiAgentDescriptor {
 		const binding = this.agentBinding;
 		if (!binding) return piAgentDescriptor();
 		const orchestrator = this.antigravityOrchestratorDescriptor();
+		const capabilities: UiAgentCapabilities = {
+			...ACP_AGENT_CAPABILITIES,
+			...((this.acp?.supportsSteering ?? binding.config?.steer) ? { steer: true } : {}),
+			...(this.agentSupportsBranching() ? { session: { ...ACP_AGENT_CAPABILITIES.session, branch: true, fork: true } } : {}),
+		};
 		return {
 			id: binding.agentId,
 			kind: 'acp',
 			displayName: this.agentName(),
 			accentColor: binding.config?.accentColor ?? null,
-			capabilities: (this.acp?.supportsSteering ?? binding.config?.steer) ? { ...ACP_AGENT_CAPABILITIES, steer: true } : ACP_AGENT_CAPABILITIES,
+			capabilities,
 			...(this.acp?.hasCancellableSubagents ? { hasCancellableSubagents: true } : {}),
 			...(this.acpModels.length ? { models: this.acpModels.map((model) => ({ ...model })) } : {}),
 			currentModelId: this.acpModelId,
@@ -2060,9 +2071,12 @@ class SingleAgentService {
 		await this.releaseAgent();
 		this.agentBindingSession = session;
 		const entries = session.sessionManager.getEntries();
-		const binding = readAgentBinding(entries);
+		const branch = session.sessionManager.getBranch();
+		const binding = readAgentBinding(branch) ?? readAgentBinding(entries);
 		if (!binding || binding.agentId === PI_AGENT_ID) return;
-		this.agentBinding = { agentId: binding.agentId, config: this.agents.get(binding.agentId) ?? null, nativeSessionId: binding.nativeSessionId ?? null };
+		const resolved = resolveBranchNativeSession(entries, branch);
+		this.agentBinding = { agentId: binding.agentId, config: this.agents.get(binding.agentId) ?? null, nativeSessionId: resolved.nativeSessionId };
+		this.acpSeedHistory = resolved.seedHistory;
 		this.acpModelId = this.agentSettingsFor(session, binding.agentId).model ?? null;
 		// Only the conversation's own record: the approval setting is never carried over from another one.
 		this.acpApproval = readAgentSettings(entries)?.options[AGENT_APPROVAL_OPTION] === 'agent' ? 'agent' : AGENT_APPROVAL_DEFAULT;
@@ -2085,11 +2099,11 @@ class SingleAgentService {
 	 */
 	private agentSettingsFor(session: PiRuntime['session'], agentId: string): AgentSettingsRecord {
 		const entries = session.sessionManager.getEntries();
-		const own = readAgentSettings(entries);
+		const branch = session.sessionManager.getBranch();
+		const own = readAgentSettings(branch) ?? readAgentSettings(entries);
 		if (own?.model) return own;
 		const provider = `acp:${agentId}`;
 		const agentName = this.agents.get(agentId)?.displayName ?? agentId;
-		const branch = session.sessionManager.getBranch();
 		for (let index = branch.length - 1; index >= 0; index -= 1) {
 			const entry = branch[index]!;
 			if (entry.type !== 'message' || entry.message.role !== 'assistant' || entry.message.provider !== provider) continue;
@@ -2132,6 +2146,7 @@ class SingleAgentService {
 		this.nativeSubagentInspect = null;
 		const conversation = this.acp;
 		this.acp = null;
+		this.acpSeedHistory = false;
 		this.agentBinding = null;
 		this.agentBindingSession = null;
 		this.acpCommands = [];
@@ -2306,6 +2321,7 @@ class SingleAgentService {
 			},
 			onNativeSession: (id) => {
 				if (!owned()) return;
+				this.acpSeedHistory = false;
 				binding.nativeSessionId = id;
 				manager.appendCustomEntry(AGENT_BINDING_CUSTOM_TYPE, { agentId: binding.agentId, nativeSessionId: id });
 			},
@@ -2339,7 +2355,7 @@ class SingleAgentService {
 			},
 			savedSettings: () => owned() ? (readAgentSettings(manager.getEntries()) ? this.agentSettingsFor(session, config.id) : initialSettings) : null,
 			onSettingsReady: (settings) => {
-				if (!owned()) return;
+				if (!owned() || this.acpSeedHistory) return;
 				const previous = readAgentSettings(manager.getEntries());
 				const next = { ...settings, ...previous, options: { ...settings.options, ...previous?.options } };
 				if (previous?.model === next.model && Object.keys(previous?.options ?? {}).length === Object.keys(next.options).length
@@ -2347,7 +2363,7 @@ class SingleAgentService {
 				try { manager.appendCustomEntry(AGENT_SETTINGS_CUSTOM_TYPE, next); } catch { /* settings still apply now */ }
 			},
 			bypassApprovals: () => owned() && this.acpApproval === 'bypass',
-		});
+		}, { seedHistory: this.acpSeedHistory });
 		this.acp = conversation;
 		if (this.nativeSubagentHistory) conversation.restoreSubagentHistory(this.nativeSubagentHistory);
 		return conversation;
@@ -2815,12 +2831,31 @@ class SingleAgentService {
 		});
 	}
 
-	/** External agents cannot follow a Pi-only branch change; enforce their declared session capabilities. */
+	/** External agents without branching support refuse tree navigation; Antigravity syncs its branch-scoped native session. */
 	private runTreeNavigation<T>(runtime: PiRuntime, action: () => Promise<T>): Promise<T> {
 		return this.runExtensionSessionAction(runtime, async () => {
-			if (this.agentBinding) throw new Error('当前外部代理不支持切换或编辑对话分支');
-			return action();
+			if (this.agentBinding && !this.agentSupportsBranching()) throw new Error('当前外部代理不支持切换或编辑对话分支');
+			const result = await action();
+			if (this.agentBinding) await this.syncAgentBranch(runtime.session);
+			return result;
 		});
+	}
+
+	private async syncAgentBranch(session: PiRuntime['session']): Promise<void> {
+		const binding = this.agentBinding;
+		if (!binding) return;
+		const resolved = resolveBranchNativeSession(session.sessionManager.getEntries(), session.sessionManager.getBranch());
+		const sameNative = Boolean(this.acp) && resolved.nativeSessionId !== null && resolved.nativeSessionId === binding.nativeSessionId && !this.acpSeedHistory && !resolved.seedHistory;
+		binding.nativeSessionId = resolved.nativeSessionId;
+		this.acpSeedHistory = resolved.seedHistory;
+		if (sameNative) return;
+		this.clearOrchestratorRestartTimer();
+		const stale = this.acp;
+		this.acp = null;
+		this.acpConfigStale = false;
+		this.acpPlan = null;
+		this.acpToolChanges.clear();
+		await stale?.dispose().catch(() => {});
 	}
 
 	/** SDK command-context actions otherwise default to successful no-ops. Keep

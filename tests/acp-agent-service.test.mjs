@@ -11,6 +11,7 @@ const {
 	ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION,
 	ANTIGRAVITY_ORCHESTRATOR_EXECUTOR_OPTION,
 } = await import('../packages/shared/src/agentRuntimes.ts');
+const { buildConversationTreeIndex } = await import('../packages/shared/src/conversationTree.ts');
 
 async function until(check, message, timeout = 15000) {
 	const started = Date.now();
@@ -953,4 +954,105 @@ test('Antigravity Orchestrator exposes planner/executor models and strengths and
 	await service.switchSession(firstPath);
 	await service.prompt('report boot executor');
 	await until(() => service.getSnapshot().status === 'idle' && service.getSnapshot().messages.some((m) => m.role === 'assistant' && m.text === 'Gemini 4 Hydrogen (XHigh)'), 'the previously warm conversation uses the new executor on its next turn');
+});
+
+test('Antigravity supports in-place message fork and branch backtracking with isolated native sessions', async (t) => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-acp-agy-fork-'));
+	const workspace = join(root, 'workspace');
+	mkdirSync(workspace);
+	const environment = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map((name) => [name, process.env[name]]));
+	process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+	process.env.PI_OFFLINE = '1';
+	let service;
+	let reopened;
+	t.after(async () => {
+		await reopened?.dispose();
+		await service?.dispose();
+		for (const [name, value] of environment) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		try { rmSync(root, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 }); }
+		catch (error) { console.warn('temp cleanup skipped:', error.message); }
+	});
+	const { AgentService } = await import('../packages/agent/src/index.ts');
+	const registerAntigravity = async (target) => {
+		await target.saveAgent({
+			id: 'antigravity',
+			displayName: 'Antigravity',
+			command: process.execPath,
+			args: [FAKE_AGENT],
+			env: { FAKE_ACP_SETTINGS: 'antigravity-orchestrator', FAKE_ACP_LOAD: '1', FAKE_ACP_UNIQUE_SESSIONS: '1' },
+			enabled: true,
+		});
+	};
+	service = new AgentService(undefined, async () => true);
+	await registerAntigravity(service);
+	await service.init({ cwd: workspace, fresh: true });
+	await service.setSessionAgent('antigravity');
+	assert.deepEqual(service.getSnapshot().agent.capabilities.session, { branch: true, fork: true, editUserMessage: false, rewind: false });
+
+	const parseReply = (marker) => service.getSnapshot().messages.find((m) => m.role === 'assistant' && m.text.includes(`text=${marker}`));
+	const sessionOf = (message) => /^session=([^\s]+)/.exec(message.text)?.[1];
+
+	await service.prompt('echo branch: first');
+	await until(() => service.getSnapshot().status === 'idle' && Boolean(parseReply('echo branch: first')), 'turn 1 completes');
+	const u1 = service.getSnapshot().messages.find((m) => m.role === 'user' && m.text === 'echo branch: first');
+	const a1 = parseReply('echo branch: first');
+	const session1 = sessionOf(a1);
+	assert.ok(session1);
+
+	await service.prompt('echo branch: second');
+	await until(() => service.getSnapshot().status === 'idle' && Boolean(parseReply('echo branch: second')), 'turn 2 completes');
+	const a2 = parseReply('echo branch: second');
+	assert.equal(sessionOf(a2), session1);
+	assert.match(a2.text, /\bblocks=1\b/);
+
+	await assert.rejects(() => service.editUserMessage(u1.id, 'edited prompt'), /外部代理不支持.*分支/);
+
+	await service.forkAssistantMessage(a1.id);
+	assert.equal(service.getSnapshot().messages.at(-1)?.id, a1.id);
+	assert.equal(service.getSnapshot().messages.some((m) => m.text.includes('echo branch: second')), false);
+
+	await service.prompt('echo branch: alt-second');
+	await until(() => service.getSnapshot().status === 'idle' && Boolean(parseReply('echo branch: alt-second')), 'forked branch reply completes');
+	const a2Alt = parseReply('echo branch: alt-second');
+	const session2 = sessionOf(a2Alt);
+	assert.ok(session2 && session2 !== session1, 'forked branch starts a separate native session');
+	assert.match(a2Alt.text, /\bblocks=2\b/, 'first prompt on forked branch carries rendered branch history');
+	assert.ok(a2Alt.text.includes('echo branch: first'));
+	assert.equal(a2Alt.text.includes('echo branch: second'), false, 'forked history excludes off-branch turns');
+
+	const treeIndex = buildConversationTreeIndex(service.getSessionTree());
+	assert.equal(treeIndex.forks.length, 1);
+	assert.equal(treeIndex.forks[0].forkId, a1.id);
+
+	// Switching back to Branch 1 resumes S1 natively; switching to Branch 2 resumes S2 natively.
+	await service.switchSessionBranch(a2.id);
+	assert.ok(service.getSnapshot().messages.some((m) => m.id === a2.id));
+	assert.equal(service.getSnapshot().messages.some((m) => m.id === a2Alt.id), false);
+	await service.prompt('echo branch: third-main');
+	await until(() => service.getSnapshot().status === 'idle' && Boolean(parseReply('echo branch: third-main')), 'branch 1 continuation settles');
+	const a3Main = parseReply('echo branch: third-main');
+	assert.equal(sessionOf(a3Main), session1);
+	assert.match(a3Main.text, /\bblocks=1\b/);
+
+	await service.switchSessionBranch(a2Alt.id);
+	await service.prompt('echo branch: third-alt');
+	await until(() => service.getSnapshot().status === 'idle' && Boolean(parseReply('echo branch: third-alt')), 'branch 2 continuation settles');
+	const a3Alt = parseReply('echo branch: third-alt');
+	assert.equal(sessionOf(a3Alt), session2);
+	assert.match(a3Alt.text, /\bblocks=1\b/);
+
+	// Reopening the session and backtracking to Branch 1 tip loads S1 natively instead of tail S2.
+	const sessionPath = service.getSnapshot().sessionPath;
+	reopened = new AgentService(undefined, async () => true);
+	await registerAntigravity(reopened);
+	await reopened.init({ cwd: workspace, sessionPath });
+	await reopened.switchSessionBranch(a3Main.id);
+	await reopened.prompt('echo branch: reopen-main');
+	await until(() => reopened.getSnapshot().status === 'idle' && Boolean(reopened.getSnapshot().messages.find((m) => m.role === 'assistant' && m.text.includes('text=echo branch: reopen-main'))), 'reopened branch 1 continuation settles');
+	const reopenedReply = reopened.getSnapshot().messages.find((m) => m.role === 'assistant' && m.text.includes('text=echo branch: reopen-main'));
+	assert.equal(sessionOf(reopenedReply), session1);
+	assert.match(reopenedReply.text, /\bblocks=1\b/);
 });

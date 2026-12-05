@@ -23,6 +23,8 @@ import { join } from 'node:path';
 const loadSupported = process.env.FAKE_ACP_LOAD === '1';
 const steerSupported = process.env.FAKE_ACP_STEER === '1';
 const antigravityCommands = process.env.FAKE_ACP_AGY_COMMANDS === '1';
+const uniqueSessions = process.env.FAKE_ACP_UNIQUE_SESSIONS === '1';
+let sessionCounter = 0;
 let cwd = process.cwd();
 const codexVersion = process.env.FAKE_ACP_CODEX_VERSION;
 // FAKE_ACP_ACCEPT_EDITS=1: the mode lists also offer an "accept edits" mode.
@@ -155,6 +157,12 @@ async function prompt(id, params) {
 		send({ id, result: { stopReason: 'end_turn' } });
 		return;
 	}
+	if (text.startsWith('echo branch:')) {
+		const prefix = blocks.length > 1 ? blocks.slice(0, -1).map((block) => block.text ?? '').join('\n') : '';
+		update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `session=${sessionId} blocks=${blocks.length} prefix=${prefix} text=${text}` } });
+		send({ id, result: { stopReason: 'end_turn' } });
+		return;
+	}
 	if (text.includes('auth')) { send({ id, error: { code: -32000, message: 'Authentication required' } }); return; }
 	if (text.includes('crash')) { process.exit(3); }
 	if (text.endsWith('question')) {
@@ -248,11 +256,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 				...(codexVersion ? { agentInfo: { name: '@agentclientprotocol/codex-acp', version: codexVersion }, _meta: { steering: { supported: true } } } : {}),
 			} });
 			return;
-		case 'session/new':
+		case 'session/new': {
 			cwd = message.params.cwd;
-			send({ id: message.id, result: { sessionId: 'fake-session', ...sessionSettings() } });
-			update('fake-session', { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'review', description: 'Review changes', input: { hint: 'scope' } }] });
+			const sessionId = uniqueSessions ? `fake-session-${process.pid}-${++sessionCounter}` : 'fake-session';
+			send({ id: message.id, result: { sessionId, ...sessionSettings() } });
+			update(sessionId, { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'review', description: 'Review changes', input: { hint: 'scope' } }] });
 			return;
+		}
 		case 'session/load':
 			update(message.params.sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'replayed' } });
 			update(message.params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'replayed answer' } });

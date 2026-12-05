@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 const mod = await import('../packages/agent/src/acp/antigravityOrchestrator.ts');
+const handoffMod = await import('../packages/agent/src/acp/handoff.ts');
 const FAKE_AGENT = fileURLToPath(new URL('./fixtures/acp/fake-agent.mjs', import.meta.url));
 const uiRequire = createRequire(new URL('../packages/ui/package.json', import.meta.url));
 const desktopRequire = createRequire(new URL('../packages/desktop/package.json', import.meta.url));
@@ -157,12 +158,71 @@ test('AcpConversation captures availableModels variants alongside configOptions 
 	assert.equal(built?.executor.currentValue, 'Gemini 4 Hydrogen (High)');
 });
 
-test('ComposerControls renders Orchestrator summary and shared reasoning controls respect model strengths', async () => {
+test('resolveBranchNativeSession isolates native sessions per branch and seeds history on fork', () => {
+	const msg = (id, parentId, role, text) => ({ id, parentId, type: 'message', message: { role, content: text } });
+	const bind = (id, parentId, nativeSessionId) => ({
+		id,
+		parentId,
+		type: 'custom',
+		customType: handoffMod.AGENT_BINDING_CUSTOM_TYPE,
+		data: { agentId: 'antigravity', nativeSessionId },
+	});
+
+	// 1. Linear conversation before fork: resumes S1 natively without resending history.
+	const b0 = bind('b0', null, 'S1');
+	const u1 = msg('u1', 'b0', 'user', 'first');
+	const a1 = msg('a1', 'u1', 'assistant', 'reply 1');
+	const u2 = msg('u2', 'a1', 'user', 'second');
+	const a2 = msg('a2', 'u2', 'assistant', 'reply 2');
+	const linearEntries = [b0, u1, a1, u2, a2];
+	assert.deepEqual(handoffMod.resolveBranchNativeSession(linearEntries, linearEntries), {
+		nativeSessionId: 'S1',
+		seedHistory: false,
+	});
+
+	// 2. Backtracked to a1 while branch 1 (u2 -> a2) already advanced S1 -> must seed fresh session.
+	assert.deepEqual(handoffMod.resolveBranchNativeSession(linearEntries, [b0, u1, a1]), {
+		nativeSessionId: null,
+		seedHistory: true,
+	});
+
+	// 3. Branch 2 sends a prompt and records S2 -> both branches resume their own native session.
+	const u2Alt = msg('u2_alt', 'a1', 'user', 'alt second');
+	const b2 = bind('b2', 'u2_alt', 'S2');
+	const a2Alt = msg('a2_alt', 'b2', 'assistant', 'alt reply 2');
+	const twoBranches = [...linearEntries, u2Alt, b2, a2Alt];
+	assert.deepEqual(handoffMod.resolveBranchNativeSession(twoBranches, [b0, u1, a1, u2, a2]), {
+		nativeSessionId: 'S1',
+		seedHistory: false,
+	});
+	assert.deepEqual(handoffMod.resolveBranchNativeSession(twoBranches, [b0, u1, a1, u2Alt, b2, a2Alt]), {
+		nativeSessionId: 'S2',
+		seedHistory: false,
+	});
+
+	// 4. Nested fork off Branch 2 after Turn 3 advances S2 -> starts fresh native session with history.
+	const u3Alt = msg('u3_alt', 'a2_alt', 'user', 'alt third');
+	const a3Alt = msg('a3_alt', 'u3_alt', 'assistant', 'alt reply 3');
+	const nested = [...twoBranches, u3Alt, a3Alt];
+	assert.deepEqual(handoffMod.resolveBranchNativeSession(nested, [b0, u1, a1, u2Alt, b2, a2Alt]), {
+		nativeSessionId: null,
+		seedHistory: true,
+	});
+
+	// 5. Leaf before any conversation messages: fresh session with no history seeding needed.
+	assert.deepEqual(handoffMod.resolveBranchNativeSession([bind('b0', null, null)], [bind('b0', null, null)]), {
+		nativeSessionId: null,
+		seedHistory: false,
+	});
+});
+
+test('ComposerControls renders Orchestrator summary in model trigger and ModelControlPanel uses unified top-to-bottom layout', async () => {
 	const react = uiRequire('react');
 	const jsxRuntime = uiRequire('react/jsx-runtime');
 	const { renderToStaticMarkup } = uiRequire('react-dom/server');
 	const typescript = desktopRequire('typescript');
 	const sharedRuntimes = await import('../packages/shared/src/agentRuntimes.ts');
+	const { translate } = await import('../packages/ui/src/i18n.ts');
 	const { selectModelProvider, groupModelsByProvider } = await import('../packages/ui/src/modelPicker.ts');
 	const componentSource = (name) => typescript.transpileModule(
 		readFileSync(new URL(`../packages/ui/src/components/${name}.tsx`, import.meta.url), 'utf8'),
@@ -226,7 +286,7 @@ test('ComposerControls renders Orchestrator summary and shared reasoning control
 			if (specifier === 'react-dom') return { createPortal: (node) => node };
 			if (specifier === '@pidesktop/shared') return { ...sharedRuntimes, PI_AGENT_ID: 'pi' };
 			if (specifier === '../store') return { useChatStore: Object.assign((select) => select(chatState), { getState: () => chatState }) };
-			if (specifier === '../i18n') return { useT: () => ({ t: (k) => k, locale: 'zh-CN' }) };
+			if (specifier === '../i18n') return { useT: () => ({ t: (key, vars) => translate(key, vars, 'zh-CN'), locale: 'zh-CN' }) };
 			if (specifier === '../modelPicker') return { groupModelsByProvider, selectModelProvider };
 			if (['./ModelControlPanel', './ReasoningControl', './ReasoningSlider'].includes(specifier)) return loadComponent(specifier.slice(2));
 			if (specifier === './ExitPresence') return { ExitPresence: ({ children }) => children };
@@ -246,26 +306,51 @@ test('ComposerControls renders Orchestrator summary and shared reasoning control
 		return componentContext.module.exports;
 	}
 	const { ComposerControls } = loadComponent('ComposerControls');
-
 	const html = renderToStaticMarkup(react.createElement(ComposerControls, { onOpenModelManagement: () => {} }));
-	assert.match(html, /pd-composer-agent-orchestrator-trigger/);
+	assert.match(html, /pd-composer-model-trigger/);
+	assert.match(html, /Orchestrator \(Neon\)/);
 	assert.match(html, /Neon \(XHigh\) \/ Hydrogen \(High\)/);
+	assert.doesNotMatch(html, /pd-composer-agent-orchestrator-trigger/);
 	assert.doesNotMatch(html, /pd-composer-agent-effort-trigger/);
 
-	const { ReasoningControl } = loadComponent('ReasoningControl');
-	const strengthControl = (model, value) => renderToStaticMarkup(react.createElement(ReasoningControl, {
-		label: 'Reasoning strength',
-		choices: model.variants.map((variant) => ({ value: variant.value, label: variant.effortName })),
-		value,
-		onChange: () => {},
+	const { ModelControlPanel } = loadComponent('ModelControlPanel');
+	const renderPanel = (orchestrator) => renderToStaticMarkup(react.createElement(ModelControlPanel, {
+		models: chatState.agent.models,
+		model: 'gemini-pro-orchestrator-neon',
+		modelLabel: 'Orchestrator (Neon)',
+		effort: null,
+		speed: null,
+		orchestrator,
+		disabled: false,
+		onChoose: async () => true,
+		onModel: async () => {},
+		onOption: async () => {},
+		onClose: () => {},
 	}));
-	const orchestrator = chatState.agent.orchestrator;
-	const plannerHtml = strengthControl(orchestrator.models[0], orchestrator.planner.currentValue);
-	assert.match(plannerHtml, /role="slider"/);
-	assert.match(plannerHtml, /aria-valuemax="1"/);
-	assert.match(plannerHtml, /aria-valuenow="1"/);
-	assert.match(plannerHtml, /aria-valuetext="Extra"/);
-	const executorHtml = strengthControl(orchestrator.models[1], orchestrator.executor.currentValue);
-	assert.doesNotMatch(executorHtml, /role="slider"/);
-	assert.match(executorHtml, /<strong>High<\/strong>/, 'a fixed-strength model remains a label without an unusable slider');
+
+	const singleExecutorHtml = renderPanel(chatState.agent.orchestrator);
+	const plannerBtnPos = singleExecutorHtml.indexOf('data-model-model');
+	const plannerSliderPos = singleExecutorHtml.indexOf('data-orchestrator-role="planner"');
+	const executorPrevPos = singleExecutorHtml.indexOf('data-orchestrator-executor-prev');
+	const executorNextPos = singleExecutorHtml.indexOf('data-orchestrator-executor-next');
+	const executorEffortPos = singleExecutorHtml.indexOf('data-orchestrator-role="executor"');
+	assert.ok(plannerBtnPos >= 0 && plannerBtnPos < plannerSliderPos, 'planner model appears above planner strength slider');
+	assert.ok(plannerSliderPos < executorPrevPos && executorPrevPos < executorNextPos, 'executor prev/next switcher sits below planner strength slider');
+	assert.ok(executorNextPos < executorEffortPos, 'executor strength section appears at the bottom');
+	assert.equal((singleExecutorHtml.match(/role="slider"/g) ?? []).length, 1, 'only multi-variant planner shows an interactive slider when executor is fixed');
+	assert.match(singleExecutorHtml, /规划模型/);
+	assert.match(singleExecutorHtml, /执行模型/);
+	assert.match(singleExecutorHtml, /aria-valuemax="1"/);
+	assert.match(singleExecutorHtml, /aria-valuenow="1"/);
+	assert.match(singleExecutorHtml, /aria-valuetext="极高"/);
+	assert.match(singleExecutorHtml, /<strong[^>]*>高<\/strong>/, 'fixed-strength executor shows its label without an unusable slider');
+
+	const multiExecutorHtml = renderPanel({
+		...chatState.agent.orchestrator,
+		models: [
+			chatState.agent.orchestrator.models[0],
+			{ name: 'Gemini 4 Hydrogen', variants: [{ value: 'Gemini 4 Hydrogen (Low)', effort: 'low', effortName: 'Low' }, { value: 'Gemini 4 Hydrogen (High)', effort: 'high', effortName: 'High' }] },
+		],
+	});
+	assert.equal((multiExecutorHtml.match(/role="slider"/g) ?? []).length, 2, 'multi-variant planner and executor both render reasoning sliders');
 });

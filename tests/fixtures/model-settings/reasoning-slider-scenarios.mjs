@@ -204,11 +204,11 @@ export default async function reasoningSliderScenarios(review) {
   await review.assert(`!document.querySelector('${slider}') || document.querySelector('${slider}').getAttribute('aria-disabled') === 'true'`, 'An empty effort list cannot manufacture selectable values');
   await review.key('Escape');
 
-  // Planner and executor variants use the same slider while keeping their full variant values.
+  // Planner and executor variants configure inside the unified model panel with sliders and executor prev/next buttons.
   await review.evaluate(`${helper}.installOrchestrator()`);
-  await review.click('.pd-composer-agent-orchestrator-trigger');
-  const planner = '.is-agentOrchestrator [data-orchestrator-role=planner] .pd-reasoning-slider';
-  const executor = '.is-agentOrchestrator [data-orchestrator-role=executor] .pd-reasoning-slider';
+  await review.click('.pd-composer-model-trigger');
+  const planner = '.is-model-controls [data-orchestrator-role=planner] .pd-reasoning-slider';
+  const executor = '.is-model-controls [data-orchestrator-role=executor] .pd-reasoning-slider';
   await review.waitFor(`Boolean(document.querySelector('${planner}')) && Boolean(document.querySelector('${executor}'))`);
   await review.evaluate(`document.querySelector('${planner}').focus()`);
   await review.key('End');
@@ -218,6 +218,9 @@ export default async function reasoningSliderScenarios(review) {
   await review.evaluate(`document.querySelector('${executor}').focus()`);
   await review.key('Home');
   await review.waitFor(`${f}.snapshot.agent.orchestrator.executor.currentValue === 'Executor Beta (Low)'`);
+  await review.click('.is-model-controls [data-orchestrator-executor-next]');
+  await review.waitFor(`${f}.snapshot.agent.orchestrator.executor.currentValue === 'Planner Alpha (Low)'`);
+  await review.assert(`${calls}.at(-1).args[0] === '__antigravity_orchestrator_executor' && Boolean(document.querySelector('${panel}'))`, 'Stepping the executor keeps the unified model panel open');
   await review.screenshot('reasoning-slider-orchestrator');
   await review.key('Escape');
 
