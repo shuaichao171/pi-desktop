@@ -985,6 +985,9 @@ export class RemoteConnectionClient {
     const nextAttempt = this.state.attempt + 1;
     const baseDelay = Math.min(30_000, 1_000 * 2 ** Math.min(nextAttempt, 5));
     const jittered = Math.round(baseDelay * (0.65 + Math.random() * 0.35));
+    // Native timers may overflow an invalid runtime result into an immediate retry.
+    const delay = Number.isSafeInteger(jittered) && jittered >= baseDelay * 0.65 && jittered <= baseDelay
+      ? jittered : baseDelay;
     this.setState({
       ...this.state,
       phase: 'reconnecting',
@@ -996,7 +999,7 @@ export class RemoteConnectionClient {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       void this.runConnectAttempt(generation);
-    }, jittered);
+    }, delay);
   }
 
   private isWebRtcRecovering(): boolean {
