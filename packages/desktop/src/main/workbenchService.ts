@@ -582,6 +582,7 @@ export class WorkbenchService {
 			|| typeof expected.head !== 'string' || !/^[a-f0-9]{7,64}$/i.test(expected.head)
 			|| !expected.target || typeof expected.target !== 'object'
 			|| !['remote', 'url', 'ref', 'fingerprint'].every(key => typeof expected!.target[key as keyof WorkspaceGitPushTarget] === 'string'))) throw new Error('工作区或推送预览已变化，请刷新提交窗口后重试');
+		const singleBranchConfirmed = expected !== undefined;
 		expected = expected ? { ...expected, target: { ...expected.target } } : undefined;
 		const root = await this.workspaceRoot(approvedCwd);
 		const prefix = this.gitPrefix(root);
@@ -590,9 +591,9 @@ export class WorkbenchService {
 			const branch = (await execFileAsync('git', [...prefix, 'branch', '--show-current'], options)).stdout.trim();
 			if (!branch) throw new Error('分离 HEAD 状态无法推送，请先切换到分支');
 			const head = (await execFileAsync('git', [...prefix, 'rev-parse', '--verify', 'HEAD'], options)).stdout.trim();
-			expected = { cwd: approvedCwd, branch, head, target: (await this.gitPushDestination(prefix, branch)).target };
+			expected = { cwd: approvedCwd, branch, head, target: (await this.gitPushDestination(prefix, branch, singleBranchConfirmed)).target };
 		}
-		const approved = expected ? await this.gitApprovedPush(prefix, expected) : undefined;
+		const approved = expected ? await this.gitApprovedPush(prefix, expected, singleBranchConfirmed) : undefined;
 		const tracking = approved ? undefined : await this.gitTracking(prefix);
 		let args: string[];
 		if (approved) args = approved.args;
@@ -637,13 +638,13 @@ export class WorkbenchService {
 		const prefix = this.gitPrefix(await this.workspaceRoot(cwd));
 		const current = (await execFileAsync('git', [...prefix, 'symbolic-ref', '--quiet', '--short', 'HEAD'], { timeout: 8000, env: SAFE_GIT_ENV })).stdout.trim();
 		if (current !== branch) throw new Error('分支已变化，请刷新提交窗口后重试');
-		const { target } = await this.gitPushDestination(prefix, branch);
+		const { target } = await this.gitPushDestination(prefix, branch, true);
 		if (cwd !== this.getWorkspace() || generation !== this.commandGeneration) throw new Error('工作区已切换，请重试');
 		return target;
 	}
 
 	/** Bind dialog retries to an immutable commit and explicit destination, never HEAD. */
-	private async gitApprovedPush(prefix: string[], expected: WorkspaceGitPushExpectation): Promise<{ args: string[]; remote: string; ref: string; url: string; firstPush: boolean }> {
+	private async gitApprovedPush(prefix: string[], expected: WorkspaceGitPushExpectation, singleBranchConfirmed: boolean): Promise<{ args: string[]; remote: string; ref: string; url: string; firstPush: boolean }> {
 		const options = { timeout: 8000, maxBuffer: 64 * 1024, windowsHide: true, env: SAFE_GIT_ENV };
 		const git = async (...args: string[]) => (await execFileAsync('git', [...prefix, ...args], options)).stdout.trim();
 		const [branch, head, approvedHead] = await Promise.all([
@@ -652,7 +653,7 @@ export class WorkbenchService {
 			git('rev-parse', '--verify', '--end-of-options', `${expected.head}^{commit}`).catch(() => ''),
 		]);
 		if (branch !== expected.branch || !/^[a-f0-9]{40,64}$/i.test(approvedHead) || head !== approvedHead) throw new Error('分支或提交已变化，请刷新提交窗口后重试');
-		const { target, url, firstPush } = await this.gitPushDestination(prefix, expected.branch);
+		const { target, url, firstPush } = await this.gitPushDestination(prefix, expected.branch, singleBranchConfirmed);
 		if (target.fingerprint !== expected.target.fingerprint || target.remote !== expected.target.remote || target.ref !== expected.target.ref || target.url !== expected.target.url) throw new Error('推送远程地址或目标分支已变化，请刷新提交窗口并重新确认后再推送');
 		// Clear inherited push URLs before pinning this process to the approved
 		// address. Keeping the remote name lets Git update its tracking refs.
@@ -667,7 +668,7 @@ export class WorkbenchService {
 			remote: target.remote, ref: target.ref, url, firstPush };
 	}
 
-	private async gitPushDestination(prefix: string[], branch: string): Promise<{ target: WorkspaceGitPushTarget; url: string; firstPush: boolean }> {
+	private async gitPushDestination(prefix: string[], branch: string, singleBranchConfirmed: boolean): Promise<{ target: WorkspaceGitPushTarget; url: string; firstPush: boolean }> {
 		const options = { timeout: 8000, maxBuffer: 64 * 1024, windowsHide: true, env: SAFE_GIT_ENV };
 		const git = async (...args: string[]) => (await execFileAsync('git', [...prefix, ...args], options)).stdout.trim();
 		const remotes = (await git('remote')).split('\n').filter(Boolean);
@@ -691,6 +692,9 @@ export class WorkbenchService {
 			ref = match[2]!.startsWith('refs/') ? match[2]! : `refs/heads/${match[2]}`;
 		} else {
 			const mode = pushMode || 'simple';
+			// Matching selects all branches present on both ends. Only an explicit
+			// dialog confirmation may narrow that set to one branch or create it.
+			if (mode === 'matching' && !singleBranchConfirmed) throw new Error('工作台直接推送不支持 push.default=matching，请在终端中确认待推送分支后执行 git push');
 			if (mode === 'upstream' || mode === 'tracking') {
 				// Preserve the first-push flow: a new branch has no upstream yet,
 				// so publish its approved SHA under its own name and set tracking.

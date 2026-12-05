@@ -114,6 +114,50 @@ test('upstream push modes can publish a new branch and establish its tracking ta
   }
 });
 
+test('workbench direct push refuses matching without changing remote refs or tracking', async t => {
+  for (const upstream of ['release', 'main', null]) {
+    await t.test(upstream ? `tracking origin/${upstream}` : 'without an upstream', async t => {
+      const f = await fixture(t);
+      f.git('push', '-q', 'origin', 'HEAD:refs/heads/release', 'HEAD:refs/heads/unrelated');
+      if (upstream === 'main') f.git('push', '-q', 'origin', 'main');
+      if (upstream) f.git('branch', `--set-upstream-to=origin/${upstream}`, 'main');
+      writeFileSync(join(f.work, 'a.txt'), 'ready to push\n'); f.git('commit', '-qam', 'ready to push');
+      f.git('branch', 'unrelated');
+      f.git('config', 'push.default', 'matching');
+      const refs = f.remoteGit('for-each-ref', '--format=%(refname) %(objectname)');
+      const tracking = f.git('for-each-ref', '--format=%(upstream)', 'refs/heads/main');
+      await assert.rejects(f.service.gitSync('push'), /push\.default=matching.*终端/);
+      assert.equal(f.remoteGit('for-each-ref', '--format=%(refname) %(objectname)'), refs, 'neither creates the missing current branch nor partially updates matching branches');
+      assert.equal(f.git('for-each-ref', '--format=%(upstream)', 'refs/heads/main'), tracking);
+      assert.equal(f.git('config', 'push.default'), 'matching');
+    });
+  }
+});
+
+test('workbench direct push rechecks matching mode after resolving its initial destination', async t => {
+  const f = await fixture(t);
+  const destination = f.service.gitPushDestination.bind(f.service);
+  let calls = 0;
+  f.service.gitPushDestination = async (...args) => {
+    const result = await destination(...args);
+    if (++calls === 1) f.git('config', 'push.default', 'matching');
+    return result;
+  };
+  await assert.rejects(f.service.gitSync('push'), /push\.default=matching.*终端/);
+  assert.equal(f.remoteGit('for-each-ref', '--format=%(refname)'), '');
+  assert.throws(() => f.git('config', '--get', 'branch.main.remote'), 'a rejected push does not establish an upstream');
+});
+
+test('an explicit single-branch refspec takes precedence over matching for workbench direct push', async t => {
+  const f = await fixture(t);
+  f.git('config', 'push.default', 'matching');
+  f.git('config', 'remote.origin.push', 'refs/heads/main:refs/heads/published');
+  assert.deepEqual(await f.service.gitSync('push'), { pushed: true });
+  assert.equal(f.remoteGit('for-each-ref', '--format=%(refname)'), 'refs/heads/published');
+  assert.equal(f.remoteGit('rev-parse', 'refs/heads/published'), f.head);
+  assert.equal(f.git('rev-parse', '--abbrev-ref', '@{upstream}'), 'origin/published');
+});
+
 test('matching push mode is narrowed to the approved same-name branch, not its differently named upstream', async t => {
   const f = await fixture(t);
   f.git('push', '-q', 'origin', 'HEAD:refs/heads/main', 'HEAD:refs/heads/release');
