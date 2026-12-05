@@ -2112,7 +2112,7 @@ class SingleAgentService {
 		this.acpSeedHistory = resolved.seedHistory;
 		this.acpModelId = this.agentSettingsFor(session, binding.agentId).model ?? null;
 		// Only the conversation's own record: the approval setting is never carried over from another one.
-		this.acpApproval = readAgentSettings(entries)?.options[AGENT_APPROVAL_OPTION] === 'agent' ? 'agent' : AGENT_APPROVAL_DEFAULT;
+		this.acpApproval = this.storedAgentSettings(session, binding.agentId)?.options[AGENT_APPROVAL_OPTION] === 'agent' ? 'agent' : AGENT_APPROVAL_DEFAULT;
 		if (binding.agentId === 'codex') {
 			this.nativeSubagentHistory = readCodexSubagentHistory(session.sessionManager.getBranch());
 			// restore() normalizes live state and messages. The first changed record
@@ -2124,6 +2124,12 @@ class SingleAgentService {
 		}
 	}
 
+	/** Branching agents must never fall back to a sibling's later settings record. */
+	private storedAgentSettings(session: PiRuntime['session'], agentId: string): AgentSettingsRecord | null {
+		const manager = session.sessionManager;
+		return readAgentSettings(manager.getBranch()) ?? (agentId === 'antigravity' ? null : readAgentSettings(manager.getEntries()));
+	}
+
 	/**
 	 * The settings a conversation starts its agent with: its own record, else the
 	 * agent's last choice from any conversation (so a new conversation keeps the
@@ -2133,7 +2139,7 @@ class SingleAgentService {
 	private agentSettingsFor(session: PiRuntime['session'], agentId: string): AgentSettingsRecord {
 		const entries = session.sessionManager.getEntries();
 		const branch = session.sessionManager.getBranch();
-		const own = readAgentSettings(branch) ?? readAgentSettings(entries);
+		const own = this.storedAgentSettings(session, agentId);
 		if (own?.model) return own;
 		const provider = `acp:${agentId}`;
 		const agentName = this.agents.get(agentId)?.displayName ?? agentId;
@@ -2386,10 +2392,10 @@ class SingleAgentService {
 				}
 				return renderHandoffContext(last >= 0 ? branch.filter((_, index) => index !== last) : branch, config.displayName);
 			},
-			savedSettings: () => owned() ? (readAgentSettings(manager.getEntries()) ? this.agentSettingsFor(session, config.id) : initialSettings) : null,
+			savedSettings: () => owned() ? (this.storedAgentSettings(session, config.id) ? this.agentSettingsFor(session, config.id) : initialSettings) : null,
 			onSettingsReady: (settings) => {
 				if (!owned() || this.acpSeedHistory) return;
-				const previous = readAgentSettings(manager.getEntries());
+				const previous = this.storedAgentSettings(session, config.id);
 				const next = { ...settings, ...previous, options: { ...settings.options, ...previous?.options } };
 				if (previous?.model === next.model && Object.keys(previous?.options ?? {}).length === Object.keys(next.options).length
 					&& Object.entries(next.options).every(([id, value]) => previous?.options[id] === value)) return;
@@ -2511,7 +2517,9 @@ class SingleAgentService {
 		const agentId = this.agentBinding?.agentId;
 		// The conversation may have started from the agent's last choice: keep it in its record.
 		const previous = agentId ? this.agentSettingsFor(session, agentId) : readAgentSettings(manager.getEntries()) ?? { options: {} };
-		const model = change.model ?? this.acpModelId ?? previous.model;
+		// An option-only edit preserves this branch's selection, including an
+		// absent model. A cached/runtime fallback is not an explicit model choice.
+		const model = change.model ?? previous.model;
 		const options = change.option ? { ...previous.options, [change.option[0]]: change.option[1] } : previous.options;
 		try { manager.appendCustomEntry(AGENT_SETTINGS_CUSTOM_TYPE, { ...(model ? { model } : {}), options }); } catch { /* the choice still applies now */ }
 		if (agentId && rememberForAgent) this.agents.preferences.remember(agentId, change);
@@ -2881,11 +2889,22 @@ class SingleAgentService {
 	private async syncAgentBranch(session: PiRuntime['session']): Promise<void> {
 		const binding = this.agentBinding;
 		if (!binding) return;
+		const settings = this.agentSettingsFor(session, binding.agentId);
+		const model = settings.model ?? null;
+		const sameSettings = this.acpModelId === model && this.acpOptions.every(option => settings.options[option.id] === option.currentValue);
 		const resolved = resolveBranchNativeSession(session.sessionManager.getEntries(), session.sessionManager.getBranch());
 		const sameNative = Boolean(this.acp) && resolved.nativeSessionId !== null && resolved.nativeSessionId === binding.nativeSessionId && !this.acpSeedHistory && !resolved.seedHistory;
 		binding.nativeSessionId = resolved.nativeSessionId;
 		this.acpSeedHistory = resolved.seedHistory;
-		if (sameNative) return;
+		this.acpModelId = model;
+		this.acpApproval = this.storedAgentSettings(session, binding.agentId)?.options[AGENT_APPROVAL_OPTION] === 'agent' ? 'agent' : AGENT_APPROVAL_DEFAULT;
+		// Keep the catalog, but only publish choices belonging to this branch.
+		// Unknown choices return when its ACP session reports its own defaults.
+		this.acpOptions = this.acpOptions.flatMap(option => {
+			const value = settings.options[option.id];
+			return value !== undefined && option.values.some(item => item.value === value) ? [{ ...option, currentValue: value }] : [];
+		});
+		if (sameNative && sameSettings) return;
 		this.clearOrchestratorRestartTimer();
 		const stale = this.acp;
 		this.acp = null;

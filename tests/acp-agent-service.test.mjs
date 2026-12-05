@@ -981,7 +981,7 @@ test('Antigravity supports in-place message fork and branch backtracking with is
 			id: 'antigravity',
 			displayName: 'Antigravity',
 			command: process.execPath,
-			args: [FAKE_AGENT],
+			args: [FAKE_AGENT, '--gemini-dir', join(root, 'gemini')],
 			env: { FAKE_ACP_SETTINGS: 'antigravity-orchestrator', FAKE_ACP_LOAD: '1', FAKE_ACP_UNIQUE_SESSIONS: '1' },
 			enabled: true,
 		});
@@ -991,9 +991,15 @@ test('Antigravity supports in-place message fork and branch backtracking with is
 	await service.init({ cwd: workspace, fresh: true });
 	await service.setSessionAgent('antigravity');
 	assert.deepEqual(service.getSnapshot().agent.capabilities.session, { branch: true, fork: true, editUserMessage: false, rewind: false });
+	await until(() => service.getSnapshot().agent.models?.length === 6, 'branch models load');
+	const modelMain = 'gemini-4-carbon', modelAlt = 'gemini-4-hydrogen';
+	await service.setModel('acp:antigravity', modelMain);
+	await service.setAgentOption('mode', 'accept-edits');
 
 	const parseReply = (marker) => service.getSnapshot().messages.find((m) => m.role === 'assistant' && m.text.includes(`text=${marker}`));
 	const sessionOf = (message) => /^session=([^\s]+)/.exec(message.text)?.[1];
+	const persistedReply = (path, marker) => entriesOf(path).find((entry) => entry.type === 'message' && entry.message.role === 'assistant'
+		&& entry.message.content.some((part) => part.type === 'text' && part.text.includes(`text=${marker}`)))?.message;
 
 	await service.prompt('echo branch: first');
 	await until(() => service.getSnapshot().status === 'idle' && Boolean(parseReply('echo branch: first')), 'turn 1 completes');
@@ -1013,6 +1019,8 @@ test('Antigravity supports in-place message fork and branch backtracking with is
 	await service.forkAssistantMessage(a1.id);
 	assert.equal(service.getSnapshot().messages.at(-1)?.id, a1.id);
 	assert.equal(service.getSnapshot().messages.some((m) => m.text.includes('echo branch: second')), false);
+	await service.setModel('acp:antigravity', modelAlt);
+	await service.setAgentOption('mode', 'default');
 
 	await service.prompt('echo branch: alt-second');
 	await until(() => service.getSnapshot().status === 'idle' && Boolean(parseReply('echo branch: alt-second')), 'forked branch reply completes');
@@ -1031,18 +1039,40 @@ test('Antigravity supports in-place message fork and branch backtracking with is
 	await service.switchSessionBranch(a2.id);
 	assert.ok(service.getSnapshot().messages.some((m) => m.id === a2.id));
 	assert.equal(service.getSnapshot().messages.some((m) => m.id === a2Alt.id), false);
+	await t.test('backtracking restores the target branch model before another prompt', () => {
+		assert.equal(service.getSnapshot().model, modelMain);
+		assert.equal(service.getSnapshot().agent.currentModelId, modelMain);
+		assert.equal(service.getSnapshot().agent.options.find(option => option.id === 'mode').currentValue, 'accept-edits');
+	});
+	// A desktop approval change does not boot the target ACP session. It must
+	// persist A's own model even when B was the most recently running process.
+	await service.setAgentOption(AGENT_APPROVAL_OPTION, 'agent');
+	const afterApproval = entriesOf(service.getSnapshot().sessionPath).filter((entry) => entry.type === 'custom' && entry.customType === 'pi-desktop-agent-settings').at(-1);
+	await t.test('an approval-only change keeps the target branch model on disk', () => {
+		assert.equal(afterApproval.data.model, modelMain);
+		assert.equal(afterApproval.data.options[AGENT_APPROVAL_OPTION], 'agent');
+	});
 	await service.prompt('echo branch: third-main');
 	await until(() => service.getSnapshot().status === 'idle' && Boolean(parseReply('echo branch: third-main')), 'branch 1 continuation settles');
 	const a3Main = parseReply('echo branch: third-main');
 	assert.equal(sessionOf(a3Main), session1);
 	assert.match(a3Main.text, /\bblocks=1\b/);
+	await t.test('the next reply uses the target model after changing only approval', () => {
+		assert.equal(persistedReply(service.getSnapshot().sessionPath, 'echo branch: third-main').model, modelMain);
+	});
 
 	await service.switchSessionBranch(a2Alt.id);
+	await t.test('switching back preserves the other branch model', () => {
+		assert.equal(service.getSnapshot().model, modelAlt);
+		assert.equal(service.getSnapshot().agent.options.find(option => option.id === 'mode').currentValue, 'default');
+		assert.equal(service.getSnapshot().agent.options.find(option => option.id === AGENT_APPROVAL_OPTION).currentValue, 'bypass');
+	});
 	await service.prompt('echo branch: third-alt');
 	await until(() => service.getSnapshot().status === 'idle' && Boolean(parseReply('echo branch: third-alt')), 'branch 2 continuation settles');
 	const a3Alt = parseReply('echo branch: third-alt');
 	assert.equal(sessionOf(a3Alt), session2);
 	assert.match(a3Alt.text, /\bblocks=1\b/);
+	assert.equal(persistedReply(service.getSnapshot().sessionPath, 'echo branch: third-alt').model, modelAlt);
 
 	// Reopening the session and backtracking to Branch 1 tip loads S1 natively instead of tail S2.
 	const sessionPath = service.getSnapshot().sessionPath;
@@ -1050,9 +1080,123 @@ test('Antigravity supports in-place message fork and branch backtracking with is
 	await registerAntigravity(reopened);
 	await reopened.init({ cwd: workspace, sessionPath });
 	await reopened.switchSessionBranch(a3Main.id);
+	await t.test('reopening the session restores the selected branch model before prompting', () => {
+		assert.equal(reopened.getSnapshot().model, modelMain);
+	});
 	await reopened.prompt('echo branch: reopen-main');
 	await until(() => reopened.getSnapshot().status === 'idle' && Boolean(reopened.getSnapshot().messages.find((m) => m.role === 'assistant' && m.text.includes('text=echo branch: reopen-main'))), 'reopened branch 1 continuation settles');
 	const reopenedReply = reopened.getSnapshot().messages.find((m) => m.role === 'assistant' && m.text.includes('text=echo branch: reopen-main'));
 	assert.equal(sessionOf(reopenedReply), session1);
 	assert.match(reopenedReply.text, /\bblocks=1\b/);
+	assert.equal(persistedReply(sessionPath, 'echo branch: reopen-main').model, modelMain);
+});
+
+async function createAntigravityBranchFixture(t) {
+	const root = mkdtempSync(join(tmpdir(), 'pi-acp-agy-branch-settings-'));
+	const workspace = join(root, 'workspace');
+	mkdirSync(workspace);
+	const environment = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map((name) => [name, process.env[name]]));
+	process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+	process.env.PI_OFFLINE = '1';
+	const services = [];
+	t.after(async () => {
+		for (const service of services) await service.dispose();
+		for (const [name, value] of environment) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+		rmSync(root, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
+	});
+	const { AgentService } = await import('../packages/agent/src/index.ts');
+	const create = async (sessionPath) => {
+		const service = new AgentService(undefined, async () => true);
+		services.push(service);
+		await service.saveAgent({ id: 'antigravity', displayName: 'Antigravity', command: process.execPath,
+			args: [FAKE_AGENT, '--gemini-dir', join(root, 'gemini')],
+			env: { FAKE_ACP_SETTINGS: 'antigravity-orchestrator', FAKE_ACP_LOAD: '1', FAKE_ACP_UNIQUE_SESSIONS: '1' }, enabled: true });
+		await service.init(sessionPath ? { cwd: workspace, sessionPath } : { cwd: workspace, fresh: true, agentId: 'antigravity' });
+		await until(() => service.getSnapshot().agent.models?.length === 6, 'Antigravity branch fixture loads models');
+		return service;
+	};
+	const prompt = async (service, marker) => {
+		await service.prompt(`echo branch: ${marker}`);
+		await until(() => service.getSnapshot().status === 'idle' && service.getSnapshot().messages.some((message) => message.role === 'assistant' && message.text.includes(`text=echo branch: ${marker}`)), marker);
+		return service.getSnapshot().messages.find((message) => message.role === 'assistant' && message.text.includes(`text=echo branch: ${marker}`));
+	};
+	const settings = (path, leafId) => {
+		const entries = entriesOf(path);
+		if (!leafId) return entries.filter(entry => entry.type === 'custom' && entry.customType === 'pi-desktop-agent-settings').at(-1)?.data;
+		const byId = new Map(entries.filter(entry => entry.id).map(entry => [entry.id, entry]));
+		for (let entry = byId.get(leafId); entry; entry = byId.get(entry.parentId)) {
+			if (entry.type === 'custom' && entry.customType === 'pi-desktop-agent-settings') return entry.data;
+		}
+	};
+	return { create, prompt, settings };
+}
+
+test('Antigravity backtracking restores model changes even when the native session is unchanged', async (t) => {
+	const { create, prompt, settings } = await createAntigravityBranchFixture(t);
+	const service = await create();
+	await service.setModel('acp:antigravity', 'gemini-4-carbon');
+	const first = await prompt(service, 'same-native original');
+	const path = service.getSnapshot().sessionPath;
+	await service.setModel('acp:antigravity', 'gemini-4-hydrogen');
+	// No prompt follows the new model choice, so the native conversation is still
+	// reusable at the earlier message, but its active model is no longer correct.
+	await service.switchSessionBranch(first.id);
+	await t.test('the ready snapshot restores the earlier model', () => assert.equal(service.getSnapshot().model, 'gemini-4-carbon'));
+	const continued = await prompt(service, 'same-native continued');
+	assert.equal(/^session=([^\s]+)/.exec(continued.text)?.[1], /^session=([^\s]+)/.exec(first.text)?.[1]);
+	await t.test('warming up does not merge the later model choice into the restored branch', () => {
+		assert.equal(service.getSnapshot().model, 'gemini-4-carbon');
+		const persisted = entriesOf(path).find(entry => entry.type === 'message' && entry.message.role === 'assistant'
+			&& entry.message.content.some(part => part.type === 'text' && part.text.includes('text=echo branch: same-native continued')));
+		assert.equal(settings(path, persisted.id).model, 'gemini-4-carbon');
+		assert.equal(persisted.message.model, 'gemini-4-carbon');
+	});
+});
+
+test('Antigravity backtracking restores option changes even when the model and native session are unchanged', async (t) => {
+	const { create, prompt, settings } = await createAntigravityBranchFixture(t);
+	const service = await create();
+	await service.setAgentOption('mode', 'accept-edits');
+	const first = await prompt(service, 'same-native option original');
+	await service.setAgentOption('mode', 'default');
+	await service.switchSessionBranch(first.id);
+	const mode = () => service.getSnapshot().agent.options.find(option => option.id === 'mode').currentValue;
+	assert.equal(mode(), 'accept-edits', 'the first snapshot restores the target branch option');
+	const continued = await prompt(service, 'same-native option continued');
+	assert.equal(/^session=([^\s]+)/.exec(continued.text)?.[1], /^session=([^\s]+)/.exec(first.text)?.[1]);
+	assert.equal(mode(), 'accept-edits', 'the reused native session uses the earlier option');
+	assert.equal(settings(service.getSnapshot().sessionPath, continued.id).options.mode, 'accept-edits');
+});
+
+for (const legacy of ['options-only', 'no-settings']) test(`Antigravity ${legacy} branches do not borrow a sibling model when saving approval`, async (t) => {
+	const { create, prompt, settings } = await createAntigravityBranchFixture(t);
+	let service = await create();
+	const first = await prompt(service, 'legacy original');
+	const main = await prompt(service, 'legacy main');
+	await service.forkAssistantMessage(first.id);
+	await service.setModel('acp:antigravity', 'gemini-4-hydrogen');
+	await prompt(service, 'legacy alternate');
+	const path = service.getSnapshot().sessionPath;
+	await service.dispose();
+	// Simulate an older branch whose stored replies have no real model identity.
+	// Keep parent links and the alternate branch's valid settings unchanged.
+	const entries = entriesOf(path);
+	const byId = new Map(entries.filter(entry => entry.id).map(entry => [entry.id, entry]));
+	for (let entry = byId.get(main.id); entry; entry = byId.get(entry.parentId)) {
+		if (entry.type === 'custom' && entry.customType === 'pi-desktop-agent-settings') {
+			if (legacy === 'options-only') delete entry.data.model;
+			else entry.customType = 'test-legacy-settings';
+		}
+		if (entry.type === 'message' && entry.message.role === 'assistant') entry.message.model = 'Antigravity';
+	}
+	writeFileSync(path, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+	service = await create(path);
+	assert.equal(service.getSnapshot().model, 'gemini-4-hydrogen', 'the sibling still has a valid model choice');
+	await service.switchSessionBranch(main.id);
+	await t.test('the earlier branch exposes no cached sibling model', () => assert.equal(service.getSnapshot().model, ''));
+	await service.setAgentOption(AGENT_APPROVAL_OPTION, 'agent');
+	await t.test('approval persistence leaves the missing branch model unspecified', () => {
+		assert.equal(settings(path).model, undefined);
+		assert.equal(settings(path).options[AGENT_APPROVAL_OPTION], 'agent');
+	});
 });
