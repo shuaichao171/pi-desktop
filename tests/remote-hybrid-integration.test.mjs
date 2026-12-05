@@ -26,7 +26,7 @@ async function waitFor(predicate, label) {
 
 // Real desktop HTTP, single-use tickets, sockets, snapshots and event delivery.
 // Only the outer WebRTC/WSS carrier is replaced by two independent loopback sockets.
-test('live desktop handoff keeps WSS quiet, preserves events, falls back with a fresh snapshot and never replays a command', { timeout: 15_000 }, async (t) => {
+async function verifyDesktopHandoff(t, missedEvent) {
   const dir = mkdtempSync(join(tmpdir(), 'pi-hybrid-'));
   const auth = new RemoteAuthStore(join(dir, 'auth.json'));
   let sequence = 0;
@@ -54,6 +54,7 @@ test('live desktop handoff keeps WSS quiet, preserves events, falls back with a 
   const openings = [];
   const stateChanges = [];
   const hellos = [];
+  const handoffs = [];
   const events = [];
   const transport = {
     forRoute(route) {
@@ -74,7 +75,8 @@ test('live desktop handoff keeps WSS quiet, preserves events, falls back with a 
   };
   const client = new RemoteConnectionClient(transport, {
     onStateChange: (state) => stateChanges.push([state.phase, state.activeRoute?.kind]),
-    onHello: (hello) => hellos.push(hello), onEvent: (event) => events.push(event),
+    onHello: (hello) => hellos.push(hello), onHandoff: (hello) => handoffs.push(hello),
+    onEvent: (event) => events.push(event),
   }, { handoffDelayMs: 20, handoffStabilityMs: 20 });
   t.after(async () => {
     client.disconnect();
@@ -99,17 +101,24 @@ test('live desktop handoff keeps WSS quiet, preserves events, falls back with a 
   const pending = client.call('agent.prompt', { text: 'Run once' });
   const rejected = assert.rejects(pending, /outcome may be unknown/);
   await waitFor(() => commands === 1, 'command delivered once');
-  sequence++;
+  if (missedEvent) sequence++;
   sockets.get('webrtc').close(4000, 'network lost');
   await rejected;
   await waitFor(() => client.getState().activeRoute?.kind === 'relay', 'warm WSS fallback');
-  assert.equal(hellos.at(-1).snapshot.sequence, sequence);
+  assert.equal(hellos.length, missedEvent ? 2 : 1);
+  assert.equal(handoffs.length, missedEvent ? 1 : 2);
+  assert.equal((missedEvent ? hellos : handoffs).at(-1).snapshot.sequence, sequence);
   assert.deepEqual(openings, ['relay', 'webrtc'], 'fallback must reuse the authenticated WSS connection');
   assert.equal(commands, 1);
   sequence++;
   server.broadcastEvent({ channel: 'agent-event', payload: { sequence, event: { type: 'status', status: 'idle' } } });
   await waitFor(() => events.length === 2, 'resumed WSS event');
-  assert.deepEqual(events.map((event) => event.payload.sequence), [1, 3]);
+  assert.deepEqual(events.map((event) => event.payload.sequence), [1, missedEvent ? 3 : 2]);
   await auth.revokeSession(paired.session.sessionId);
   await waitFor(() => client.getState().phase === 'auth-error', 'revocation after fallback');
-});
+}
+
+for (const missedEvent of [false, true]) {
+  test(`live desktop handoff ${missedEvent ? 'resyncs missed events' : 'preserves history'} on fallback and never replays a command`,
+    { timeout: 15_000 }, (t) => verifyDesktopHandoff(t, missedEvent));
+}

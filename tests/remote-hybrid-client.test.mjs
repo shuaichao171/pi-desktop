@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { RemoteConnectionClient } from '../packages/shared/src/remoteClient.ts';
+import { applyRemoteAgentEvent, RemoteConnectionClient } from '../packages/shared/src/remoteClient.ts';
 import { RemoteStandbyConnection } from '../packages/shared/src/remoteStandby.ts';
 
 const flush = () => new Promise(setImmediate);
@@ -23,16 +23,17 @@ async function harness(t, options = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000 });
   const descriptor = { environmentId: 'env-hybrid', label: 'Desktop', protocolVersion: 1, directEndpoints: [],
     capabilities: options.legacy ? {} : { transportHandoff: 'standby-v1' } };
-  const snapshot = { sequence: 0, status: options.busy ? 'busy' : 'idle', marker: 'initial' };
+  const snapshot = { sequence: 0, status: options.busy ? 'busy' : 'idle', marker: 'initial', ...options.snapshot };
   const env = { environmentId: descriptor.environmentId, sessionId: 'session-phone', accessToken: 'session-token',
     role: 'full', scopes: ['chat:read', 'chat:operate'], pairedOverHttps: true, routes: [route('webrtc'), route('relay')] };
   const states = [];
   const hellos = [];
   const handoffs = [];
   const events = [];
+  const pendingDialogs = [];
   const instances = [];
   const hello = (id) => ({ type: 'hello', environmentId: env.environmentId, sessionId: env.sessionId,
-    descriptor, snapshot: { ...snapshot }, role: env.role, scopes: env.scopes, pendingDialogs: [],
+    descriptor, snapshot: { ...snapshot }, role: env.role, scopes: env.scopes, pendingDialogs: [...pendingDialogs],
     ...(id ? { handoffId: id } : {}) });
   const transport = {
     fetch() { throw new Error('All requests must use the private route transport'); },
@@ -96,7 +97,9 @@ async function harness(t, options = {}) {
     },
   };
   const client = new RemoteConnectionClient(transport, { onStateChange: (state) => states.push(state),
-    onHello: (message) => hellos.push(message), onHandoff: (message) => handoffs.push(message), onEvent: (event) => events.push(event) },
+    onHello: (message) => { hellos.push(message); options.onHello?.(message); },
+    onHandoff: (message) => { handoffs.push(message); options.onHandoff?.(message); },
+    onEvent: (event) => { events.push(event); options.onEvent?.(event); } },
   { handoffDelayMs: 10, handoffStabilityMs: 10, heartbeatIntervalMs: options.heartbeatIntervalMs ?? 10_000,
     betterRouteCheckIntervalMs: 60_000 });
   t.after(() => client.disconnect());
@@ -104,7 +107,7 @@ async function harness(t, options = {}) {
   await flush();
   assert.equal(client.getState().phase, 'connected', client.getState().error ?? 'initial connection');
   assert.equal(client.getState().activeRoute.kind, 'relay');
-  const h = { client, env, descriptor, snapshot, states, hellos, handoffs, events, instances,
+  const h = { client, env, descriptor, snapshot, states, hellos, handoffs, events, instances, pendingDialogs,
     get relay() { return instances.find((item) => item.route.kind === 'relay'); },
     get rtc() { return instances.find((item) => item.route.kind === 'webrtc'); },
     async tick(ms = 10) { t.mock.timers.tick(ms); await flush(); },
@@ -282,6 +285,72 @@ test('P2P failure activates the warm WSS backup with a fresh snapshot and never 
   assert.equal(h.relay.socket.mode, 'active');
 });
 
+test('same-sequence P2P fallback retains loaded history and reconciles unsequenced dialogs', async (t) => {
+  let visibleSnapshot;
+  let visibleDialogs;
+  const recent = { id: 'recent', order: 80, role: 'assistant', text: 'Recent message', status: 'done' };
+  const older = { id: 'older', order: 60, role: 'assistant', text: 'Earlier loaded message', status: 'done' };
+  const h = await harness(t, {
+    snapshot: { cwd: '/work', sessionId: 'conversation', sessionPath: '/conversation.jsonl',
+      messages: [recent], activities: [], historyOffset: 80, historyTotal: 100 },
+    onHello: (hello) => { visibleSnapshot = hello.snapshot; visibleDialogs = hello.pendingDialogs; },
+    onHandoff: (hello) => { visibleDialogs = hello.pendingDialogs; },
+    onEvent: (event) => { visibleSnapshot = applyRemoteAgentEvent(visibleSnapshot, event.payload); },
+  });
+  await h.promote();
+  h.event(h.rtc.socket, { type: 'status', status: 'idle' }, 7);
+  visibleSnapshot = { ...visibleSnapshot, messages: [older, ...visibleSnapshot.messages], historyOffset: 60 };
+  const loaded = visibleSnapshot;
+  h.pendingDialogs.push({ id: 'new-dialog', type: 'confirm', title: 'Continue?' });
+  h.rtc.socket.fail();
+  await flush();
+  assert.equal(h.client.getState().activeRoute.kind, 'relay');
+  assert.equal(h.hellos.length, 1, 'unchanged recovery must not replace loaded pages with the recent snapshot');
+  assert.equal(h.handoffs.length, 2, 'both promotion and recovery reconcile route metadata');
+  assert.equal(visibleSnapshot, loaded, 'the reading view keeps its snapshot and older cursor');
+  assert.deepEqual(visibleSnapshot.messages.map((message) => message.id), ['older', 'recent']);
+  assert.equal(visibleSnapshot.historyOffset, 60);
+  assert.equal(visibleSnapshot.sequence, 7);
+  assert.deepEqual(visibleDialogs, h.pendingDialogs, 'dialogs may change without advancing the agent sequence');
+});
+
+test('P2P fallback resynchronizes when the backup sequence regresses', async (t) => {
+  const h = await harness(t);
+  await h.promote();
+  h.event(h.rtc.socket, { type: 'status', status: 'idle' }, 5);
+  h.snapshot.sequence = 0;
+  h.snapshot.marker = 'reset-server-snapshot';
+  h.rtc.socket.fail();
+  await flush();
+  assert.equal(h.client.getState().activeRoute.kind, 'relay');
+  assert.equal(h.hellos.length, 2, 'any unequal sequence requires a fresh snapshot');
+  assert.equal(h.hellos.at(-1).snapshot.marker, 'reset-server-snapshot');
+  assert.equal(h.handoffs.length, 1);
+  h.event(h.relay.socket, { type: 'status', status: 'idle' }, 1);
+  assert.deepEqual(h.events.map((event) => event.payload.sequence), [5, 1], 'the new snapshot resets the event watermark');
+});
+
+test('same-sequence fallback commits buffered events once after the handoff callback', async (t) => {
+  const callbacks = [];
+  const h = await harness(t, {
+    onHello: () => callbacks.push('hello'),
+    onHandoff: () => callbacks.push('handoff'),
+    onEvent: (event) => callbacks.push(event.payload.sequence),
+  });
+  await h.promote();
+  h.relay.activationGate = deferred();
+  h.rtc.socket.fail();
+  await flush();
+  for (const sequence of [0, 1, 1, 2]) h.relay.socket.receive({ type: 'event', channel: 'agent-event',
+    payload: { sequence, event: { type: 'status', status: 'idle' } } });
+  assert.deepEqual(callbacks, ['hello', 'handoff'], 'standby buffers events until recovery commits');
+  h.relay.activationGate.resolve();
+  await flush();
+  assert.equal(h.client.getState().activeRoute.kind, 'relay');
+  assert.deepEqual(callbacks, ['hello', 'handoff', 'handoff', 1, 2]);
+  assert.deepEqual(h.events.map((event) => event.payload.sequence), [1, 2]);
+});
+
 test('revocation on the backup is authoritative and closes the live P2P connection', async (t) => {
   const h = await harness(t);
   await h.promote();
@@ -319,6 +388,8 @@ test('P2P heartbeat loss activates the existing WSS backup without rebuilding ei
   assert.equal(h.client.getState().activeRoute.kind, 'relay');
   assert.equal(h.instances.length, 2, 'heartbeat recovery reuses the warm backup');
   assert.equal(h.relay.socket.readyState, 1);
+  assert.equal(h.hellos.length, 1, 'same-sequence heartbeat recovery retains loaded history');
+  assert.equal(h.handoffs.length, 2);
 });
 
 test('P2P loss while WSS is acknowledging standby still recovers through that authenticated socket', async (t) => {
@@ -344,8 +415,8 @@ test('network recovery uses warm WSS immediately instead of waiting for the nati
   await flush();
   assert.equal(h.client.getState().activeRoute.kind, 'relay');
   assert.equal(h.instances.length, 2);
-  assert.equal(h.handoffs.length, 1, 'planned switch has its own metadata/dialog callback');
-  assert.equal(h.hellos.length, 2, 'only initial connect and failure recovery replace the UI snapshot');
+  assert.equal(h.handoffs.length, 2, 'both planned and recovery switches reconcile metadata/dialogs');
+  assert.equal(h.hellos.length, 1, 'same-sequence network recovery retains the current UI snapshot');
 });
 
 test('P2P failure takes over an in-flight relay activation without sending another activation or demoting it', async (t) => {
@@ -364,6 +435,8 @@ test('P2P failure takes over an in-flight relay activation without sending anoth
   assert.equal(h.relay.socket.mode, 'active');
   assert.equal(h.relay.socket.sent.filter((m) => m.type === 'delivery' && m.mode === 'active').length, 1);
   assert.equal(h.instances.length, 2);
+  assert.equal(h.hellos.length, 1, 'taking over an unchanged activation retains the current UI snapshot');
+  assert.equal(h.handoffs.length, 2, 'the abandoned promotion does not duplicate the recovery callback');
 });
 
 test('late callbacks captured from the old WSS socket cannot close or overwrite a promoted P2P connection', async (t) => {

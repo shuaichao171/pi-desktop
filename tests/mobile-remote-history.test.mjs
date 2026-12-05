@@ -328,6 +328,92 @@ test('a failed resync retains visible history and an explicit load retries the s
   assert.deepEqual(entries(current), entries(timeline(60, 40)));
 });
 
+test('same-sequence handoff resumes an interrupted resync without losing the reading range or live events', async () => {
+  let current = snapshot(60);
+  current.messages.push({ id: 'temporary-answer', order: 100, role: 'assistant', text: 'Old ID', status: 'done' });
+  const loading = [], failures = [];
+  const pager = new RemoteHistoryPager((value) => loading.push(value), (value) => failures.push(value));
+  const publish = (next) => { current = next; };
+  const oldPage = deferred(), newPage = deferred();
+  let oldSignal;
+  const refreshing = pager.applyEvent(() => current, ready(snapshot(82, 102), 4), (_params, signal) => {
+    oldSignal = signal;
+    return oldPage.promise;
+  }, publish);
+  await Promise.resolve();
+  await pager.applyEvent(() => current, { sequence: 5, event: { type: 'assistant-start', id: 'next-turn', order: 102 } },
+    async () => assert.fail('Live events do not fetch history'), publish);
+  await pager.applyEvent(() => current, { sequence: 6, event: { type: 'assistant-delta', id: 'next-turn', delta: 'Kept ' } },
+    async () => assert.fail('Live events do not fetch history'), publish);
+  pager.interrupt();
+  assert.equal(oldSignal.aborted, true);
+  assert.equal(loading.at(-1), false);
+  assert.equal(failures.at(-1), true, 'interrupted resync remains retryable');
+  assert.equal(current.historyOffset, 60);
+  const readingAnchor = current.messages.find((item) => item.id === 'message-60');
+  const requests = [];
+  const resumed = pager.resumeRefresh(() => current, async ({ offset, limit }) => {
+    requests.push({ offset, limit });
+    await newPage.promise;
+    return page(offset, limit, 102);
+  }, publish);
+  await Promise.resolve();
+  oldPage.resolve(page(62, 20, 102));
+  assert.equal(await refreshing, false, 'a late page from the failed route cannot publish');
+  assert.equal(loading.at(-1), true, 'the old request cannot clear the resumed spinner');
+  assert.equal(current.messages.find((item) => item.id === 'message-60'), readingAnchor);
+  await pager.applyEvent(() => current, { sequence: 7, event: { type: 'assistant-delta', id: 'next-turn', delta: 'after handoff' } },
+    async () => assert.fail('Live events do not fetch history'), publish);
+  newPage.resolve();
+  assert.equal(await resumed, true);
+  assert.deepEqual(requests, [{ offset: 62, limit: 20 }, { offset: 60, limit: 2 }]);
+  assert.equal(current.historyOffset, 60);
+  assert.equal(current.sequence, 7);
+  assert.equal(current.messages.some((item) => item.id === 'temporary-answer'), false);
+  assert.equal(current.messages.find((item) => item.id === 'next-turn')?.text, 'Kept after handoff');
+  assert.deepEqual(entries(current).filter((item) => item.id !== 'next-turn'), entries(timeline(60, 42)));
+  assert.equal(loading.at(-1), false);
+  assert.equal(failures.at(-1), false);
+});
+
+test('handoff does not restart an interrupted explicit page or fetch an unsolicited older page', async () => {
+  let current = snapshot(60);
+  const pager = new RemoteHistoryPager(() => {});
+  const oldPage = deferred();
+  let oldSignal;
+  const publish = (next) => { current = next; };
+  const loading = pager.load(() => current, (_params, signal) => { oldSignal = signal; return oldPage.promise; }, publish);
+  await Promise.resolve();
+  pager.interrupt();
+  assert.equal(oldSignal.aborted, true);
+  assert.equal(await pager.resumeRefresh(() => current, async () => assert.fail('No pending resync'), publish), false);
+  oldPage.resolve(page(40, 20));
+  assert.equal(await loading, false);
+  assert.equal(current.historyOffset, 60);
+  assert.equal(await pager.load(() => current, async ({ offset, limit }) => page(offset, limit), publish), true);
+  assert.equal(current.historyOffset, 40, 'an explicit retry can still load the older page');
+});
+
+test('full hello or navigation invalidation discards an interrupted resync', async () => {
+  let current = snapshot(60);
+  const failures = [];
+  const pager = new RemoteHistoryPager(() => {}, (value) => failures.push(value));
+  const oldPage = deferred();
+  const publish = (next) => { current = next; };
+  const refreshing = pager.applyEvent(() => current, ready(snapshot(82, 102)), () => oldPage.promise, publish);
+  await Promise.resolve();
+  pager.interrupt();
+  assert.equal(failures.at(-1), true);
+  pager.invalidate();
+  current = { ...snapshot(10, 30), sessionId: 'new-session' };
+  const replacement = current;
+  assert.equal(failures.at(-1), false);
+  assert.equal(await pager.resumeRefresh(() => current, async () => assert.fail('Obsolete resync must not resume'), publish), false);
+  oldPage.resolve(page(62, 20, 102));
+  assert.equal(await refreshing, false);
+  assert.equal(current, replacement);
+});
+
 test('a fully loaded history retains its zero cursor and exposes a failed refresh for retry', async () => {
   let current = snapshot(0, 40);
   const failures = [];

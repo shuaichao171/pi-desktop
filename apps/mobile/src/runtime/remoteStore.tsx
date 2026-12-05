@@ -271,7 +271,8 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   if (!clientRef.current) {
     clientRef.current = new RemoteConnectionClient(nativeTransport, {
       onStateChange: (next) => {
-        if (next.phase !== 'connected') historyPagerRef.current.invalidate();
+        if (next.phase === 'reconnecting') historyPagerRef.current.interrupt();
+        else if (next.phase !== 'connected') historyPagerRef.current.invalidate();
         setConnection(next);
       },
       onHello: (hello) => {
@@ -290,6 +291,9 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         // The conversation sequence is unchanged; retain loaded pages and scroll position.
         // Dialogs are not sequenced agent events, so reconcile them from the new route.
         setPendingDialogs([...hello.pendingDialogs]);
+        void historyPagerRef.current.resumeRefresh(() => snapshotRef.current,
+          (params, signal) => clientRef.current!.callWithOptions('agent.getHistoryPage', params, { timeoutMs: 120_000, signal }),
+          setSnapshotSynced).catch(() => { /* Keep visible history; the history footer offers a retry. */ });
       },
       onEvent: (event) => {
         if (event.channel === 'agent-event') {

@@ -87,12 +87,26 @@ export class RemoteHistoryPager {
   }
 
   invalidate(): void {
+    this.refresh = null;
+    this.interrupt();
+  }
+
+  /** Drop requests on a failed route while retaining any unfinished same-branch resync. */
+  interrupt(): void {
     this.generation++;
     this.pending?.controller.abort();
     this.pending = null;
-    this.refresh = null;
     this.loading(false);
-    this.refreshFailed(false);
+    this.refreshFailed(this.refresh !== null);
+  }
+
+  /** A same-sequence handoff resumes required refresh work, never an extra older page. */
+  resumeRefresh(
+    current: () => AgentSnapshot | null,
+    fetch: FetchHistory,
+    publish: (snapshot: AgentSnapshot) => void,
+  ): Promise<boolean> {
+    return this.refresh ? this.load(current, fetch, publish) : Promise.resolve(false);
   }
 
   applyEvent(

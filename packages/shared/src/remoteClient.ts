@@ -1236,7 +1236,9 @@ export class RemoteConnectionClient {
       this.primaryPeer = peer;
       this.socket = peer.socket;
       this.routeTransport = peer.transport;
-      this.acceptHandoffHello(peer, hello);
+      // The backup is authenticated to the same session. At the live sequence,
+      // preserve loaded history; only a changed sequence needs a new snapshot.
+      this.acceptHandoffHello(peer, hello, hello.snapshot.sequence !== this.lastEventSequence);
       this.nextHandoffAt = Date.now() + 60_000;
     } catch {
       if (!this.desired || epoch !== this.handoffEpoch) return;
