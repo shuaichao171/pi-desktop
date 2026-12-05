@@ -316,6 +316,7 @@ export interface RemoteRpcMethodMap {
   'agent.getSessionStats': { params: void; result: UiSessionStats };
   'agent.getMessageAttachment': { params: { sessionPath: string; messageId: string; index: number }; result: UiAttachment };
   'agent.getToolResultImage': { params: { sessionPath: string; toolCallId: string; index: number }; result: UiAttachment };
+  'agent.getToolResultThumbnail': { params: { sessionPath: string; toolCallId: string; index: number }; result: UiAttachment };
 
   'agent.prompt': { params: { text: string; behavior?: 'steer' | 'followUp'; attachments?: UiAttachment[]; sessionId?: string }; result: { ok: true } };
   'agent.processPdfInput': { params: UiPdfInputRequest; result: UiPdfInputResult };
@@ -366,6 +367,7 @@ export const REMOTE_RPC_REQUIRED_SCOPE: Record<RemoteRpcMethod, RemoteAccessScop
   'agent.getSessionStats': 'chat:read',
   'agent.getMessageAttachment': 'chat:read',
   'agent.getToolResultImage': 'chat:read',
+  'agent.getToolResultThumbnail': 'chat:read',
 
   'agent.prompt': 'chat:operate',
   'agent.processPdfInput': 'chat:operate',

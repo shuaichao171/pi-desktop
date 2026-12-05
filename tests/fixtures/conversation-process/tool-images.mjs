@@ -1,5 +1,6 @@
 // Visual verification: a finished tool exposes a right-side thumbnail without
-// opening its detail; the shared gallery/viewer reuses payload requests.
+// opening its detail; only the viewer requests originals, while virtual rows
+// reuse a bounded session thumbnail cache.
 // Run after build: node tests/fixtures/model-settings/run.mjs --run --scenario=../conversation-process/tool-images.mjs
 // Repeat with --theme=light to verify both palettes.
 export default async function toolResultImageScenarios(review) {
@@ -12,30 +13,38 @@ export default async function toolResultImageScenarios(review) {
     if (await review.evaluate(`document.querySelector('${turn} .pd-turn-summary').getAttribute('aria-expanded') !== 'true'`)) await review.click(`${turn} .pd-turn-summary`);
     await review.waitFor(`document.querySelector('${turn} .pd-turn-summary')?.getAttribute('aria-expanded') === 'true'`);
   };
-  const readyImage = selector => `(() => { const image=document.querySelector(${JSON.stringify(selector)}); return image?.complete && image.naturalWidth === 320; })()`;
+  const readyImage = (selector, width = 256) => `(() => { const image=document.querySelector(${JSON.stringify(selector)}); return image?.complete && image.naturalWidth === ${width}; })()`;
   await review.waitFor('window.__modelReview?.ready === true');
   await review.reducedMotion(true);
   await review.viewport(1440, 1000);
   await review.evaluate(`(() => {
     const fixture = window.__modelReview;
-    const state = window.__toolImageReview = { path: fixture.snapshot.sessionPath, calls: [], attempts: 0, pending: null, failFirst: true };
+    const state = window.__toolImageReview = { path: fixture.snapshot.sessionPath, calls: [], attempts: 0, thumbnailAttempts: 0, pending: null, failFirst: true };
     // Synthetic PNGs make stale-scope and image-navigation assertions observable.
-    state.png = (label, color) => {
-      const canvas=document.createElement('canvas'); canvas.width=320; canvas.height=200;
-      const ctx=canvas.getContext('2d'); ctx.fillStyle=color; ctx.fillRect(0,0,320,200);
-      ctx.fillStyle='#fff'; ctx.font='28px sans-serif'; ctx.fillText(label,24,108);
+    state.png = (label, color, width=1280) => {
+      const canvas=document.createElement('canvas'); canvas.width=width; canvas.height=width*5/8;
+      const ctx=canvas.getContext('2d'); ctx.fillStyle=color; ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.fillStyle='#fff'; ctx.font=(width/14)+'px sans-serif'; ctx.fillText(label,width/16,canvas.height/2);
       return canvas.toDataURL('image/png').split(',')[1];
     };
     state.first=state.png('Screenshot preview','#2455a4');
     state.second=state.png('Second image','#287b56');
-    state.stale=state.png('Old session image','#aa4129');
+    state.firstThumbnail=state.png('Preview','#2455a4',256);
+    state.secondThumbnail=state.png('Second','#287b56',256);
+    state.stale=state.png('Old session','#aa4129',256);
     state.attachment=(data,name='screenshot.png') => ({ kind:'image', name, mimeType:'image/png', data });
-    window.piDesktop.getToolResultImage=async (sessionPath,toolCallId,index) => {
-      state.calls.push({sessionPath,toolCallId,index});
+    window.piDesktop.getToolResultThumbnail=async (sessionPath,toolCallId,index) => {
+      state.calls.push({kind:'thumbnail',sessionPath,toolCallId,index});
       if (toolCallId==='scope-image' && sessionPath===state.path) return new Promise(resolve => { state.pending=() => resolve(state.attachment(state.stale)); });
-      if (toolCallId==='scope-image') return state.attachment(state.second);
+      if (toolCallId==='scope-image') return state.attachment(state.secondThumbnail);
+      if (toolCallId==='failed-first-image' && state.failFirst) throw new Error('fixture first thumbnail unavailable');
+      if (toolCallId==='view-image' && index===1 && ++state.thumbnailAttempts === 1) throw new Error('fixture thumbnail unavailable');
+      return state.attachment(index===1 ? state.secondThumbnail : state.firstThumbnail);
+    };
+    window.piDesktop.getToolResultImage=async (sessionPath,toolCallId,index) => {
+      state.calls.push({kind:'original',sessionPath,toolCallId,index});
       if (toolCallId==='failed-first-image' && state.failFirst) throw new Error('fixture first image unavailable');
-      if (toolCallId==='view-image' && index===1 && ++state.attempts <= 2) throw new Error('fixture image unavailable');
+      if (toolCallId==='view-image' && index===1 && ++state.attempts === 1) throw new Error('fixture image unavailable');
       return state.attachment(index===1 ? state.second : state.first);
     };
     const now=Date.now();
@@ -54,31 +63,38 @@ export default async function toolResultImageScenarios(review) {
   })()`);
   await ensureProcessOpen();
   await review.waitFor(readyImage(`${thumb} img`));
-  await review.assert(`(() => { const calls=window.__toolImageReview.calls; const button=document.querySelector('${thumb}'); return document.querySelector('${head}').getAttribute('aria-expanded') === 'false' && calls.length === 1 && calls[0].index === 0 && button.querySelector('.pd-activity-image-count')?.textContent === '+1' && button.previousElementSibling.matches('.pd-activity-head'); })()`, 'A collapsed tool loads only its first image in a separate right-side preview button');
+  await review.assert(`(() => { const calls=window.__toolImageReview.calls; const button=document.querySelector('${thumb}'); return document.querySelector('${head}').getAttribute('aria-expanded') === 'false' && calls.length === 1 && calls[0].kind === 'thumbnail' && calls[0].index === 0 && button.querySelector('.pd-activity-image-count')?.textContent === '+1' && button.previousElementSibling.matches('.pd-activity-head'); })()`, 'A collapsed tool loads only a bounded thumbnail, without requesting original bytes');
   await review.screenshot('tool-images-collapsed-preview');
 
+  await review.evaluate(`(() => { const f=window.__modelReview; window.__toolImageReview.originalButton=document.querySelector('${thumb}'); f.snapshot.activities=[]; f.emitAgent({...structuredClone(f.snapshot),type:'ready'}); })()`);
+  await review.waitFor(`!document.querySelector('${thumb}')`);
+  await review.evaluate('window.__toolImageReview.publish()');
+  await ensureProcessOpen();
+  await review.waitFor(readyImage(`${thumb} img`));
+  await review.assert(`document.querySelector('${thumb}') !== window.__toolImageReview.originalButton && window.__toolImageReview.calls.length === 1`, 'Recreating an unmounted row in the same session reuses its thumbnail without another request');
+
   await review.click(thumb);
-  await review.waitFor(readyImage('dialog[open] img'));
-  await review.assert(`document.querySelector('${head}').getAttribute('aria-expanded') === 'false' && window.__toolImageReview.calls.length === 1`, 'Clicking the thumbnail opens the viewer without expanding or refetching the tool');
+  await review.waitFor(readyImage('dialog[open] img', 1280));
+  await review.assert(`document.querySelector('${head}').getAttribute('aria-expanded') === 'false' && window.__toolImageReview.calls.length === 2 && window.__toolImageReview.calls[1].kind === 'original' && document.querySelector('${thumb} img').naturalWidth === 256`, 'Clicking the thumbnail requests the original only for the viewer and keeps the list image small');
   await review.screenshot('tool-images-preview-dialog');
   await review.key('Escape');
   await review.waitFor(`!document.querySelector('dialog[open]') && document.activeElement === document.querySelector('${thumb}')`);
 
   await review.click(head);
   await review.waitFor(`document.querySelector('${card} .pd-activity-image-note.is-error') !== null`);
-  await review.assert(`window.__toolImageReview.calls.length === 2 && document.querySelectorAll('${card} .pd-activity-image').length === 2`, 'Expanding fetches the remaining image once and retains its failure note');
+  await review.assert(`window.__toolImageReview.calls.length === 3 && window.__toolImageReview.calls.filter(call=>call.kind==='original').length === 1 && document.querySelectorAll('${card} .pd-activity-image').length === 2`, 'Expanding requests only the remaining thumbnail and retains its failure note');
   await review.screenshot('tool-images-expanded-strip');
   await review.click(head);
   await review.click(thumb);
-  await review.waitFor(readyImage('dialog[open] img'));
+  await review.waitFor(readyImage('dialog[open] img', 1280));
   await review.key('ArrowRight');
   await review.waitFor(`Boolean(document.querySelector('dialog[open] [role="alert"] button'))`);
   await review.click('dialog[open] [role="alert"] button');
   await review.waitFor(`document.querySelector('dialog[open] img')?.src === 'data:image/png;base64,' + window.__toolImageReview.second`);
-  await review.assert(`document.querySelector('dialog[open] header span')?.textContent === '2 / 2' && window.__toolImageReview.attempts === 3`, 'Gallery navigation retries a failed image and shows the second picture');
+  await review.assert(`document.querySelector('dialog[open] header span')?.textContent === '2 / 2' && window.__toolImageReview.attempts === 2`, 'Gallery navigation retries a failed original and shows the second picture');
   await review.key('ArrowLeft');
   await review.waitFor(`document.querySelector('dialog[open] img')?.src === 'data:image/png;base64,' + window.__toolImageReview.first`);
-  await review.assert(`window.__toolImageReview.calls.filter(call => call.index === 0).length === 1`, 'Previous-image navigation reuses the already loaded first picture');
+  await review.assert(`window.__toolImageReview.calls.filter(call => call.index === 0 && call.kind === 'original').length === 3 && window.__toolImageReview.calls.filter(call => call.index === 0 && call.kind === 'thumbnail').length === 1`, 'Previous-image navigation reads its original on demand without refetching the cached thumbnail');
   await review.key('Escape');
   await review.waitFor(`!document.querySelector('dialog[open]') && document.activeElement === document.querySelector('${thumb}')`);
 
@@ -94,10 +110,10 @@ export default async function toolResultImageScenarios(review) {
   await review.waitFor(`Boolean(document.querySelector('dialog[open] [role="alert"] button'))`);
   await review.evaluate('window.__toolImageReview.failFirst=false');
   await review.click('dialog[open] [role="alert"] button');
-  await review.waitFor(readyImage('dialog[open] img'));
+  await review.waitFor(readyImage('dialog[open] img', 1280));
   await review.key('Escape');
   await review.waitFor(readyImage(`${thumb} img`));
-  await review.assert(`!document.querySelector('${thumb}').classList.contains('is-error') && window.__toolImageReview.calls.filter(call=>call.toolCallId==='failed-first-image').length===3`, 'A successful viewer retry also repairs the failed row thumbnail');
+  await review.assert(`!document.querySelector('${thumb}').classList.contains('is-error') && window.__toolImageReview.calls.filter(call=>call.toolCallId==='failed-first-image' && call.kind==='thumbnail').length===2 && window.__toolImageReview.calls.filter(call=>call.toolCallId==='failed-first-image' && call.kind==='original').length===2 && document.querySelector('${thumb} img').src === 'data:image/png;base64,' + window.__toolImageReview.firstThumbnail`, 'A successful viewer retry repairs the failed thumbnail with a separate bounded thumbnail request');
 
   await review.evaluate(`window.__toolImageReview.publish({id:'running-image',status:'running',endedAt:null,images:[{mimeType:'image/png',approxBytes:2048}]})`);
   await ensureProcessOpen();
@@ -105,15 +121,15 @@ export default async function toolResultImageScenarios(review) {
   await review.assert(`document.querySelector('${thumb}')?.disabled && !window.__toolImageReview.calls.some(call => call.toolCallId==='running-image')`, 'Partial tool output does not request image bytes before the tool finishes');
   await review.evaluate(`(() => { const f=window.__modelReview; const activity={...f.snapshot.activities[0],status:'done',endedAt:Date.now()}; f.snapshot.activities=[activity]; f.emitAgent({type:'tool',activity}); })()`);
   await review.waitFor(readyImage(`${thumb} img`));
-  await review.assert(`window.__toolImageReview.calls.filter(call => call.toolCallId==='running-image').length===1 && !document.querySelector('${thumb}').disabled`, 'The settled tool then loads its preview');
+  await review.assert(`window.__toolImageReview.calls.filter(call => call.toolCallId==='running-image').length===1 && window.__toolImageReview.calls.find(call => call.toolCallId==='running-image').kind==='thumbnail' && !document.querySelector('${thumb}').disabled`, 'The settled tool then loads only its thumbnail');
 
   await review.evaluate(`window.__toolImageReview.publish({id:'scope-image',images:[{mimeType:'image/png',approxBytes:2048}]})`);
   await ensureProcessOpen();
   await review.waitFor(`typeof window.__toolImageReview.pending === 'function'`);
   await review.evaluate(`(() => { const s=window.__toolImageReview; s.publish({id:'scope-image',images:[{mimeType:'image/png',approxBytes:2048}]},{sessionId:'replacement-session',sessionPath:s.path+'.replacement'}); })()`);
   await ensureProcessOpen();
-  await review.waitFor(`document.querySelector('${thumb} img')?.src === 'data:image/png;base64,' + window.__toolImageReview.second`);
+  await review.waitFor(`document.querySelector('${thumb} img')?.src === 'data:image/png;base64,' + window.__toolImageReview.secondThumbnail`);
   await review.evaluate('window.__toolImageReview.pending()');
   await review.settle();
-  await review.assert(`document.querySelector('${thumb} img')?.src === 'data:image/png;base64,' + window.__toolImageReview.second`, 'A late result from the previous session cannot overwrite the current preview');
+  await review.assert(`document.querySelector('${thumb} img')?.src === 'data:image/png;base64,' + window.__toolImageReview.secondThumbnail`, 'A late result from the previous session cannot overwrite the current preview');
 }

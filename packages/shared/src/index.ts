@@ -114,6 +114,7 @@ export const IPC_CHANNELS = {
   agentHistoryPage: 'agent:history-page',
   agentMessageAttachment: 'agent:message-attachment',
   agentToolResultImage: 'agent:tool-result-image',
+  agentToolResultThumbnail: 'agent:tool-result-thumbnail',
   agentSessionStats: 'agent:session-stats',
   agentExportSession: 'agent:export-session',
   agentSessionTree: 'agent:session-tree',
@@ -687,7 +688,8 @@ export interface UiToolActivity {
   /** Structured snapshot when the call runs a pi-subagents child agent. */
   subagent?: UiSubagentActivity;
   /** Images the tool produced (read on an image file, MCP image content): metadata only.
-   * The payload is fetched lazily via getToolResultImage so tool events stay IPC-small;
+   * The list fetches bounded getToolResultThumbnail previews; getToolResultImage is
+   * reserved for the viewer, so tool events stay IPC-small;
    * index addresses the persisted toolResult image blocks in order (claude.ai keeps the
    * same split: tool_result images travel as file_uuid references, bytes load on demand). */
   images?: UiToolResultImage[] | null;
@@ -1419,6 +1421,8 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   /** Reads one image a tool produced (read on an image, MCP image content) from the
    *  persisted toolResult on the active branch; capped at 20 MiB encoded payload. */
   getToolResultImage(sessionPath: string, toolCallId: string, index: number): Promise<UiAttachment>;
+  /** Bounded timeline preview; original image bytes are fetched only by the viewer. */
+  getToolResultThumbnail(sessionPath: string, toolCallId: string, index: number): Promise<UiAttachment>;
   /** Aggregate stats for the active session (message counts, tokens, cost). */
   getSessionStats(): Promise<UiSessionStats>;
   /** Writes the active session to a chosen file; the main process shows the save dialog. */

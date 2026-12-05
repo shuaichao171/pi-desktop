@@ -140,6 +140,7 @@ test('End-to-end mobile remote control over live HTTP + WebSocket (pairing, stre
     'agent.getSessionStats': () => ({ sessionId: 'sess-1', userMessages: 1, assistantMessages: 0, toolCalls: 0, toolResults: 0, totalMessages: 1, tokens: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0, total: 10 }, cost: 0 }),
     'agent.getMessageAttachment': () => ({ kind: 'text', name: 'a.txt', mimeType: 'text/plain', text: 'hi' }),
     'agent.getToolResultImage': () => ({ kind: 'image', name: 'img.png', mimeType: 'image/png', data: '' }),
+    'agent.getToolResultThumbnail': () => ({ kind: 'image', name: 'thumb.png', mimeType: 'image/png', data: 'small-thumbnail' }),
     'agent.processPdfInput': (params) => {
       pdfRequests.push(params);
       return { attachment: extractedPdf, pageCount: 1, scannedPages: [], truncated: false };
@@ -333,6 +334,8 @@ test('End-to-end mobile remote control over live HTTP + WebSocket (pairing, stre
 
   const roGit = await roClient.call('workspace.gitStatus');
   assert.equal(roGit.branch, 'feat/mobile-remote');
+  assert.deepEqual(await roClient.call('agent.getToolResultThumbnail', { sessionPath: baseSnapshot.sessionPath, toolCallId: 'image', index: 0 }),
+    { kind: 'image', name: 'thumb.png', mimeType: 'image/png', data: 'small-thumbnail' }, 'thumbnails travel through the read-only remote RPC');
   await assert.rejects(
     () => roClient.call('agent.prompt', { text: 'Should be forbidden' }),
     (err) => err instanceof RemoteRpcCallError && err.code === 'forbidden' && err.requiredScope === 'chat:operate',

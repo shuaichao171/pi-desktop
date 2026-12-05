@@ -1823,6 +1823,12 @@ export function registerIpc(options: {
 			}
 			return agentService.getRemoteToolResultImage(params.sessionPath, params.toolCallId, params.index);
 		},
+		'agent.getToolResultThumbnail': (params) => {
+			if (typeof params?.sessionPath !== 'string' || !params.sessionPath || params.sessionPath.length > 32768 || typeof params.toolCallId !== 'string' || !params.toolCallId || params.toolCallId.length > 256 || !Number.isInteger(params.index) || params.index < 0 || params.index > 99) {
+				throw new Error('工具图片参数无效');
+			}
+			return agentService.getRemoteToolResultThumbnail(params.sessionPath, params.toolCallId, params.index);
+		},
 		'agent.prompt': async (params) => {
 			if (!isRecord(params) || typeof params.text !== 'string') throw new Error('消息内容无效');
 			const text = params.text;
@@ -2443,6 +2449,10 @@ export function registerIpc(options: {
 	handleRendererInvoke(IPC_CHANNELS.agentToolResultImage, (event, sessionPath: unknown, toolCallId: unknown, index: unknown) => {
 		if (typeof sessionPath !== 'string' || !sessionPath || sessionPath.length > 32768 || typeof toolCallId !== 'string' || !toolCallId || toolCallId.length > 256 || typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index > 99) throw new Error('工具图片参数无效');
 		return agentFor(event).getToolResultImage(sessionPath, toolCallId, index);
+	});
+	handleRendererInvoke(IPC_CHANNELS.agentToolResultThumbnail, (event, sessionPath: unknown, toolCallId: unknown, index: unknown) => {
+		if (typeof sessionPath !== 'string' || !sessionPath || sessionPath.length > 32768 || typeof toolCallId !== 'string' || !toolCallId || toolCallId.length > 256 || typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index > 99) throw new Error('工具图片参数无效');
+		return agentFor(event).getToolResultThumbnail(sessionPath, toolCallId, index);
 	});
 	handleRendererInvoke(IPC_CHANNELS.agentExportSession, async (event, format: unknown) => {
 		const kind = format === 'html' ? 'html' : format === 'jsonl' ? 'jsonl' : null;

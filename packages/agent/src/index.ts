@@ -126,6 +126,7 @@ import { ConversationRunTracker, isConversationRunEntry, latestUnassociatedRunId
 import { sessionTiming } from './sessionMetrics.ts';
 import { requestDesktopConfirmation } from './extensionApproval.ts';
 import { ExtensionWidgets } from './extensionWidgets.ts';
+import { toolResultThumbnail } from './toolResultThumbnail.ts';
 export type { DesktopApprovalOptions } from './extensionApproval.ts';
 import { requireInputQueueScope, type UiInputQueue, type UiInputQueueScope, type UiInputQueueMutation, type UiInputReceipt, type UiNextInputRequest, type UiSubmitInput } from '../../shared/src/inputFeatures.ts';
 import type { UiSideQuestionAskRequest, UiSideQuestionAnswer } from '../../shared/src/sideQuestions.ts';
@@ -912,6 +913,20 @@ class SingleAgentService {
 		if (image.data.length > 20 * 1024 * 1024) throw new Error('图片超过单次预览的 20 MiB 限制');
 		if (!/^image\/(?:png|jpeg|webp|gif|avif|bmp)$/i.test(image.mimeType)) throw new Error('不支持的图片类型');
 		return { kind: 'image', name: `${entry.message.toolName}-${index}.${image.mimeType.split('/')[1] ?? 'png'}`, mimeType: image.mimeType, data: image.data };
+	}
+
+	async getToolResultThumbnail(sessionPath: string, toolCallId: string, index: number): Promise<UiAttachment> {
+		const original = this.getToolResultImage(sessionPath, toolCallId, index);
+		const runtime = this.runtime;
+		const thumbnail = await toolResultThumbnail(original);
+		// Decoding runs asynchronously. Do not return an image from a replaced
+		// runtime or a result that is no longer on the visible branch.
+		if (this.closing || this.runtime !== runtime) throw new Error('会话已切换，请重新打开图片');
+		const current = this.getToolResultImage(sessionPath, toolCallId, index);
+		if (current.kind !== 'image' || original.kind !== 'image' || current.data !== original.data || current.mimeType !== original.mimeType) {
+			throw new Error('工具图片已更新，请重新打开图片');
+		}
+		return thumbnail;
 	}
 
 	getSessionStats(): UiSessionStats {
@@ -3848,6 +3863,23 @@ export class AgentService {
 		return this.requireRemoteReadable().getToolResultImage(sessionPath, toolCallId, index);
 	}
 
+	async getToolResultThumbnail(sessionPath: string, toolCallId: string, index: number): Promise<UiAttachment> {
+		if (this.closing) throw new Error('应用正在退出');
+		if (this.transition) throw new Error('会话正在切换，请稍后再试');
+		const active = this.active;
+		if (!active) throw new Error('Agent is not initialized');
+		const thumbnail = await active.getToolResultThumbnail(sessionPath, toolCallId, index);
+		if (this.closing || this.transition || this.active !== active) throw new Error('会话已切换，请重新打开图片');
+		return thumbnail;
+	}
+
+	async getRemoteToolResultThumbnail(sessionPath: string, toolCallId: string, index: number): Promise<UiAttachment> {
+		const remote = this.requireRemoteReadable();
+		const thumbnail = await remote.getToolResultThumbnail(sessionPath, toolCallId, index);
+		if (this.requireRemoteReadable() !== remote) throw new Error('会话已切换，请重新打开图片');
+		return thumbnail;
+	}
+
 	/** Forwards to the active context (3.1). */
 	getSessionStats(): UiSessionStats {
 		if (!this.active) throw new Error('会话尚未初始化');
@@ -5926,7 +5958,8 @@ function isToolResultImageBlock(value: unknown): value is { type: 'image'; data:
 }
 
 /** Metadata for image blocks in a tool result (read on an image file, MCP image content).
- * Payloads never cross IPC with the activity: the renderer lazily calls getToolResultImage,
+ * Payloads never cross IPC with the activity: the list reads bounded thumbnails,
+ * and only the viewer calls getToolResultImage for the original image,
  * mirroring claude.ai where tool_result images travel as file_uuid references only. */
 export function toolResultImages(value: unknown): Pick<UiToolActivity, 'images'> {
 	if (!value || typeof value !== 'object') return { images: null };

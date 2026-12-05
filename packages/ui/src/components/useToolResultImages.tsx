@@ -2,21 +2,31 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { UiAttachment, UiToolActivity } from '@pidesktop/shared';
 import { useT } from '../i18n';
 import { useChatStore } from '../store';
+import { ToolImageCache, ToolImageCacheBusyError } from '../toolImageCache';
 import { ImagePreviewDialog, type PreviewImage } from './ImagePreviewDialog';
 import { Icon } from './Icons';
 
 type ImageAttachment = Extract<UiAttachment, { kind: 'image' }>;
 
-/** A visible tool row loads one thumbnail; expansion loads the remaining images.
- * The header, detail strip and viewer share requests without carrying image bytes
- * in timeline events. A replaced bridge or conversation gets a fresh cache. */
+let thumbnailCache = new ToolImageCache();
+// Store ownership outlives virtual rows. Also release it when navigating to a
+// conversation with no image rows, or when disconnecting the bridge.
+useChatStore.subscribe((state, previous) => {
+	if (state.bridge !== previous.bridge || state.sessionPath !== previous.sessionPath || state.sessionId !== previous.sessionId) {
+		thumbnailCache.dispose();
+		thumbnailCache = new ToolImageCache();
+	}
+});
+
+/** Rows and expanded strips only fetch bounded thumbnails. Original bytes are
+ * loaded by the viewer on demand and released when it closes. */
 export function useToolResultImages(activity: UiToolActivity, expanded: boolean) {
 	const { t } = useT();
 	const bridge = useChatStore(s => s.bridge);
 	const sessionPath = useChatStore(s => s.sessionPath);
 	const sessionId = useChatStore(s => s.sessionId);
 	const images = activity.images ?? [];
-	const scope = useMemo(() => ({ bridge, sessionPath, requests: new Map<number, Promise<ImageAttachment>>() }), [bridge, sessionPath, sessionId, activity.id]);
+	const scope = useMemo(() => ({ bridge, sessionPath, cache: thumbnailCache, active: true, retries: new Map<number, ReturnType<typeof setTimeout>>() }), [bridge, sessionPath, sessionId, activity.id]);
 	const [state, setState] = useState({ scope, loaded: {} as Record<number, ImageAttachment>, failed: {} as Record<number, boolean> });
 	const [preview, setPreview] = useState<{ scope: typeof scope; index: number; trigger: HTMLElement } | null>(null);
 	const [visibleScope, setVisibleScope] = useState<typeof scope | null>(null);
@@ -27,26 +37,30 @@ export function useToolResultImages(activity: UiToolActivity, expanded: boolean)
 	const settled = activity.status !== 'running';
 	const loadError = t('chat.tool.imageLoadFailed');
 
-	const load = useMemo(() => (index: number): Promise<ImageAttachment> => {
-		const cached = scope.requests.get(index);
-		if (cached) return cached;
-		const request = Promise.resolve().then(async () => {
+	const load = useMemo(() => function load(index: number): Promise<ImageAttachment> {
+		clearTimeout(scope.retries.get(index));
+		scope.retries.delete(index);
+		const key = JSON.stringify([activity.id, index]);
+		return scope.cache.load(key, async () => {
 			if (!scope.bridge || !scope.sessionPath) throw new Error(loadError);
-			const attachment = await scope.bridge.getToolResultImage(scope.sessionPath, activity.id, index);
-			if (attachment.kind !== 'image' || !attachment.data) throw new Error(loadError);
-			return attachment;
+			return scope.bridge.getToolResultThumbnail(scope.sessionPath, activity.id, index);
 		}).then(attachment => {
-			// Viewer retries share this loader, so a successful retry also repairs
-			// the row thumbnail. Late results cannot update a replacement scope.
 			setState(value => value.scope === scope ? { ...value, loaded: { ...value.loaded, [index]: attachment }, failed: { ...value.failed, [index]: false } } : value);
 			return attachment;
 		}, error => {
+			// Fast scrolling can briefly fill the bounded queue. Keep a mounted
+			// row loading and retry after capacity is freed, rather than showing
+			// a permanent decode error. Unmounted rows do not schedule more work.
+			if (error instanceof ToolImageCacheBusyError) {
+				if (scope.active && !scope.retries.has(index)) scope.retries.set(index, setTimeout(() => {
+					scope.retries.delete(index);
+					if (scope.active) void load(index).catch(() => {});
+				}, 250));
+				throw error;
+			}
 			setState(value => value.scope === scope ? { ...value, failed: { ...value.failed, [index]: true } } : value);
 			throw error;
 		});
-		scope.requests.set(index, request);
-		void request.catch(() => { if (scope.requests.get(index) === request) scope.requests.delete(index); });
-		return request;
 	}, [scope, activity.id, loadError]);
 
 	useEffect(() => {
@@ -60,8 +74,14 @@ export function useToolResultImages(activity: UiToolActivity, expanded: boolean)
 		return () => observer.disconnect();
 	}, [scope, count]);
 	useEffect(() => {
+		scope.active = true;
 		setPreview(null);
 		setState({ scope, loaded: {}, failed: {} });
+		return () => {
+			scope.active = false;
+			for (const timer of scope.retries.values()) clearTimeout(timer);
+			scope.retries.clear();
+		};
 	}, [scope]);
 	useEffect(() => {
 		if (visibleScope !== scope || !settled || !scope.bridge || !scope.sessionPath) return;
@@ -74,12 +94,19 @@ export function useToolResultImages(activity: UiToolActivity, expanded: boolean)
 	const previews: PreviewImage[] = images.map((_image, index) => ({
 		id: `${sessionId}:${activity.id}:${index}`,
 		name: t('chat.tool.imageName', { tool: activity.tool, index: index + 1 }),
-		...(loaded[index] && !failed[index] ? { attachment: loaded[index] } : { load: () => load(index) }),
+		load: async () => {
+			if (!scope.bridge || !scope.sessionPath) throw new Error(loadError);
+			const original = await scope.bridge.getToolResultImage(scope.sessionPath, activity.id, index);
+			// Retrying the viewer can also repair a transient thumbnail failure,
+			// without ever placing original bytes in the list or its cache.
+			if (failed[index]) void load(index).catch(() => {});
+			return original;
+		},
 	}));
 	const image = (index: number) => {
 		const attachment = loaded[index];
 		return attachment && !failed[index] ? <img src={`data:${attachment.mimeType};base64,${attachment.data}`} alt={previews[index]!.name} loading="lazy" onError={() => {
-			scope.requests.delete(index);
+			scope.cache.delete(JSON.stringify([activity.id, index]));
 			setState(value => value.scope === scope ? { ...value, failed: { ...value.failed, [index]: true } } : value);
 		}} /> : null;
 	};
