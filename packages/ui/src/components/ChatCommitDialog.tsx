@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { WorkspaceGitPushTarget } from '@pidesktop/shared';
 import type { CommitScope, WorkbenchFeaturesBridge, WorkspaceCommitPreview } from '@pidesktop/shared/workbenchFeatures';
 import { useT } from '../i18n';
 import { useChatStore } from '../store';
@@ -14,6 +15,9 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	const cwd = useChatStore(state => state.cwd), bridge = useChatStore(state => state.bridge);
 	const api = bridge as (typeof bridge & WorkbenchFeaturesBridge);
 	const [preview, setPreview] = useState<WorkspaceCommitPreview | null>(null);
+	const [pushTarget, setPushTarget] = useState<WorkspaceGitPushTarget | null>(null);
+	const [pushTargetLoading, setPushTargetLoading] = useState(false);
+	const [pushTargetError, setPushTargetError] = useState<string | null>(null);
 	const [scope, setScope] = useState<CommitScope>('all');
 	const [revision, setRevision] = useState(0);
 	const [branches, setBranches] = useState<string[]>([]);
@@ -26,12 +30,12 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	const [done, setDone] = useState(false);
 	const [committedHash, setCommittedHash] = useState<string | null>(null);
 	const [message, setMessage] = useState('');
-	const [notice, setNotice] = useState<{ tone: 'error' | 'info'; text: string } | null>(null);
+	const [notice, setNotice] = useState<{ tone: 'error' | 'info' | 'warning'; text: string } | null>(null);
 	const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 	const dialogRef = useRef<HTMLElement | null>(null);
-	const busy = working !== null || done;
-	const canCommit = !busy && !loading && !committedHash && Boolean(preview?.files.length);
-	const canPush = !busy && !loading && Boolean(preview?.branch) && typeof api?.syncWorkspaceGit === 'function';
+	const busy = working !== null;
+	const canCommit = !busy && !done && !loading && !committedHash && Boolean(preview?.files.length);
+	const canPush = !busy && !done && !loading && !pushTargetLoading && Boolean(preview?.branch && pushTarget) && typeof api?.syncWorkspaceGit === 'function';
 	const pushHead = committedHash ?? preview?.head;
 	const newFileCount = preview?.files.filter(file => file.status.trim() === 'A').length ?? 0;
 	const binaryFileCount = preview?.files.filter(file => file.binary).length ?? 0;
@@ -50,9 +54,19 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 		if (generatedMessage.current) { setMessage(''); generatedMessage.current = false; }
 		setWorking(null); setDone(false); setCommittedHash(null);
 		if (closeTimer.current) clearTimeout(closeTimer.current);
-		setLoading(true); setPreview(null); setNotice(null);
-		if (api) void api.getWorkspaceCommitPreview({ cwd, scope }).then(snapshot => {
-			if (alive) { setPreview(snapshot); setLoading(false); }
+		setLoading(true); setPreview(null); setNotice(null); setPushTarget(null); setPushTargetError(null); setPushTargetLoading(false);
+		if (api) void api.getWorkspaceCommitPreview({ cwd, scope }).then(async snapshot => {
+			if (!alive) return;
+			setPreview(snapshot); setLoading(false);
+			if (!snapshot.branch) return;
+			if (typeof api.getWorkspaceGitPushTarget !== 'function' || typeof api.syncWorkspaceGit !== 'function') { setPushTargetError(t('chat.pushUnavailable')); return; }
+			setPushTargetLoading(true);
+			try {
+				const target = await api.getWorkspaceGitPushTarget(snapshot.cwd, snapshot.branch);
+				if (alive) setPushTarget(target);
+			} catch (cause) {
+				if (alive) setPushTargetError(errorText(cause));
+			} finally { if (alive) setPushTargetLoading(false); }
 		}).catch((cause: unknown) => {
 			if (alive) { setLoading(false); setNotice({ tone: 'error', text: errorText(cause) }); }
 		});
@@ -87,7 +101,7 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	}
 
 	async function switchBranch(branch: string) {
-		if (!api || busy || actionLock.current || branch === preview?.branch) return;
+		if (!api || busy || done || actionLock.current || branch === preview?.branch) return;
 		const token = generation.current;
 		actionLock.current = true; setWorking('branch'); setNotice(null);
 		try {
@@ -130,7 +144,15 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 			setCommittedHash(hash);
 			if (withPush) {
 				setWorking('push'); setNotice({ tone: 'info', text: t('chat.commitPushing', { hash }) });
-				try { await api.syncWorkspaceGit('push', { cwd: preview.cwd, branch: preview.branch!, head: hash }); }
+				try {
+					const result = await api.syncWorkspaceGit('push', { cwd: preview.cwd, branch: preview.branch!, head: hash, target: pushTarget! });
+					if (!isCurrent(token)) return;
+					if (result?.upstreamWarning) {
+						setDone(true);
+						setNotice({ tone: 'warning', text: t('chat.commitPushUpstreamWarning', { hash, message: result.upstreamWarning }) });
+						return;
+					}
+				}
 				catch (cause) {
 					if (isCurrent(token)) setNotice({ tone: 'error', text: t('chat.commitPushFailedAfter', { hash, message: errorText(cause) }) });
 					return;
@@ -148,14 +170,21 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	}
 
 	async function pushOnly() {
-		if (!api || !canPush || !preview?.branch || !pushHead || actionLock.current) return;
+		if (!api || !canPush || !preview?.branch || !pushHead || !pushTarget || actionLock.current) return;
 		const token = generation.current;
 		actionLock.current = true;
 		setActiveAction('push'); setWorking('push'); setNotice(null);
 		try {
 			// The snapshot remains the retry target even if a terminal changes HEAD.
-			await api.syncWorkspaceGit('push', { cwd: preview.cwd, branch: preview.branch, head: pushHead });
+			const result = await api.syncWorkspaceGit('push', { cwd: preview.cwd, branch: preview.branch, head: pushHead, target: pushTarget });
 			if (!isCurrent(token)) return;
+			if (result?.upstreamWarning) {
+				setDone(true);
+				setNotice({ tone: 'warning', text: committedHash
+					? t('chat.commitPushUpstreamWarning', { hash: committedHash, message: result.upstreamWarning })
+					: t('chat.pushUpstreamWarning', { message: result.upstreamWarning }) });
+				return;
+			}
 			setNotice({ tone: 'info', text: committedHash ? t('chat.commitPushDone', { hash: committedHash }) : t('chat.pushDone') });
 			setDone(true);
 			closeTimer.current = setTimeout(() => { if (isCurrent(token)) onClose(); }, 1400);
@@ -183,16 +212,16 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 				<header className="pd-commit-header">
 					<label className="pd-commit-branch-picker">
 						<Icon name="gitBranch" width="16" height="16" />
-						<select className="pd-commit-branch" aria-label={t('chat.commitBranchLabel')} value={preview?.branch ?? ''} disabled={busy || loading || Boolean(committedHash) || typeof api?.checkoutWorkspaceBranch !== 'function'} onChange={event => { void switchBranch(event.target.value); }}>
+						<select className="pd-commit-branch" aria-label={t('chat.commitBranchLabel')} value={preview?.branch ?? ''} disabled={busy || done || loading || Boolean(committedHash) || typeof api?.checkoutWorkspaceBranch !== 'function'} onChange={event => { void switchBranch(event.target.value); }}>
 							<option value={preview?.branch ?? ''}>{preview?.branch || (loading ? '…' : 'HEAD')}</option>
 							{branches.filter(branch => branch !== preview?.branch).map(branch => <option key={branch} value={branch}>{branch}</option>)}
 						</select>
 					</label>
 				</header>
-				<textarea id="pd-commit-message" ref={textareaRef} value={message} disabled={busy || Boolean(committedHash)} rows={3} maxLength={4000}
+				<textarea id="pd-commit-message" ref={textareaRef} value={message} disabled={busy || done || Boolean(committedHash)} rows={3} maxLength={4000}
 					aria-label={t('chat.commitMessageLabel')} placeholder={t('chat.commitPlaceholder')} onChange={event => { generatedMessage.current = false; setMessage(event.target.value); }} />
 				<div className="pd-commit-scope-row">
-					<label className="pd-commit-include-unstaged"><input type="checkbox" checked={scope === 'all'} disabled={busy || loading || Boolean(committedHash)} onChange={event => { setLoading(true); setPreview(null); setScope(event.target.checked ? 'all' : 'stagedOnly'); }} />{t('chat.commitIncludeUnstaged')}</label>
+					<label className="pd-commit-include-unstaged"><input type="checkbox" checked={scope === 'all'} disabled={busy || done || loading || Boolean(committedHash)} onChange={event => { setLoading(true); setPreview(null); setScope(event.target.checked ? 'all' : 'stagedOnly'); }} />{t('chat.commitIncludeUnstaged')}</label>
 					{preview && <span className="pd-commit-diff" title={t('chat.commitFilesCount', { count: String(preview.files.length) })} aria-label={t('chat.commitDiffStats', { additions: String(preview.additions ?? 0), deletions: String(preview.deletions ?? 0) })}>
 						<span className="pd-commit-diff-additions">+{preview.additions ?? 0}</span><span className="pd-commit-diff-deletions">-{preview.deletions ?? 0}</span>
 					</span>}
@@ -213,12 +242,23 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 						</li>;
 					})}</ul>
 				</details>}
+				{pushTarget && <div className="pd-commit-push-target" aria-label={t('chat.pushTarget')}>
+					<span>{t('chat.pushTarget')} · {pushTarget.remote}</span>
+					<span className="pd-commit-push-target-url">{pushTarget.url}</span>
+					<span className="pd-commit-push-target-ref">{pushTarget.ref}</span>
+				</div>}
+				{pushTargetLoading && <p className="pd-commit-status" role="status">{t('chat.pushTargetLoading')}</p>}
+				{pushTargetError && <div className="pd-commit-status pd-commit-warning" role="alert">
+					<span>{t('chat.pushTargetUnavailable', { message: pushTargetError })}</span>
+					{!done && <button type="button" className="pd-commit-refresh" disabled={busy || loading} onClick={() => { setLoading(true); setPreview(null); setRevision(value => value + 1); }}>{t('chat.commitRefresh')}</button>}
+				</div>}
 				{loading && <p className="pd-commit-status" role="status">{t('chat.commitLoading')}</p>}
 				{working === 'branch' && <p className="pd-commit-status" role="status">{t('composer.branchSwitching')}</p>}
 				{!loading && preview && !preview.files.length && !notice && <p className="pd-commit-status" role="status">{t('chat.commitEmpty')}</p>}
-				{notice && <div className={`pd-commit-status ${notice.tone === 'error' ? 'pd-commit-warning' : 'pd-commit-ok'}`} role={notice.tone === 'error' ? 'alert' : 'status'}>
+				{notice && <div className={`pd-commit-status ${notice.tone === 'warning' ? 'pd-commit-warning pd-commit-pushed-warning' : notice.tone === 'error' ? 'pd-commit-warning' : 'pd-commit-ok'}`} role={notice.tone === 'info' ? 'status' : 'alert'}>
 					<span>{notice.text}</span>
 					{notice.tone === 'error' && <button type="button" className="pd-commit-refresh" disabled={busy || loading} onClick={() => { setLoading(true); setPreview(null); setRevision(value => value + 1); }}>{t('chat.commitRefresh')}</button>}
+					{notice.tone === 'warning' && <button type="button" className="pd-commit-close" onClick={onClose}>{t('chat.commitClose')}</button>}
 				</div>}
 				<footer className="pd-commit-actions">
 					<button type="button" className="pd-commit-action is-primary" data-action="commit" disabled={!canCommit} onClick={() => { void submit(); }}>

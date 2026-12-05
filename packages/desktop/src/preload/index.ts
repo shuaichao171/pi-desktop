@@ -287,6 +287,7 @@ const bridge: AgentBridge = {
 		getWorkspaceGitLog: (limit) => invoke(IPC_CHANNELS.workspaceGitLog, limit),
 		getWorkspaceGitGraph: (limit) => invoke(IPC_CHANNELS.workspaceGitGraph, limit),
 		syncWorkspaceGit: (action, expected) => invoke(IPC_CHANNELS.workspaceGitSync, action, expected),
+		getWorkspaceGitPushTarget: (cwd, branch) => invoke(IPC_CHANNELS.workspaceGitPushTarget, cwd, branch),
 		createWorkspaceGitBranch: (name, checkout) => invoke(IPC_CHANNELS.workspaceGitCreateBranch, name, checkout),
 		openWorkspacePathInEditor: (path, line, column, editorId) => invoke(IPC_CHANNELS.workspaceOpenPathInEditor, path, line, column, editorId),
 		revealWorkspacePath: (path) => invoke(IPC_CHANNELS.workspaceRevealPath, path),

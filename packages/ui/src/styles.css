@@ -1031,7 +1031,10 @@ div.pd-hover-tooltip:has(.pd-update-notes-body) { max-width: min(400px, calc(100
 .pd-commit-status { margin: 0; padding: 0 12px 10px; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); overflow-wrap: anywhere; }
 .pd-commit-warning { color: var(--pd-danger); }
 .pd-commit-ok { color: var(--pd-success); }
-.pd-commit-refresh { margin-left: 8px; padding: 0; border: 0; background: transparent; color: var(--pd-text); text-decoration: underline; cursor: pointer; }
+.pd-commit-pushed-warning { color: var(--pd-warning); }
+.pd-commit-refresh, .pd-commit-close { margin-left: 8px; padding: 0; border: 0; background: transparent; color: var(--pd-text); text-decoration: underline; cursor: pointer; }
+.pd-commit-push-target { display: flex; flex-direction: column; gap: 3px; min-width: 0; margin: 0 12px 12px; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); overflow-wrap: anywhere; }
+.pd-commit-push-target-url, .pd-commit-push-target-ref { color: var(--pd-text); font-family: var(--pd-font-mono); user-select: text; }
 .pd-commit-actions { display: flex; flex-direction: column; gap: 4px; padding: 4px 0; border-top: 1px solid color-mix(in srgb, var(--pd-text) 12%, transparent); }
 .pd-commit-action { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 6px 10px; border: 0; border-radius: 10px; background: transparent; color: var(--pd-text-subtle); font: inherit; line-height: 1.4; text-align: left; cursor: pointer; }
 .pd-commit-action > svg { flex: 0 0 auto; width: 16px; height: 16px; }

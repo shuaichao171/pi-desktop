@@ -136,6 +136,7 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 		if (action !== 'fetch' && action !== 'pull' && action !== 'push') throw new Error('Git 同步操作无效');
 		return service.gitSync(action, expected);
 	});
+	handleRendererInvoke(IPC_CHANNELS.workspaceGitPushTarget, (_event, cwd: string, branch: string) => service.gitPushTarget(cwd, branch));
 	handleRendererInvoke(IPC_CHANNELS.workspaceGitGraph, (_event, limit: unknown) => {
 		const count = typeof limit === 'number' ? limit : 60;
 		return service.gitGraph(count);

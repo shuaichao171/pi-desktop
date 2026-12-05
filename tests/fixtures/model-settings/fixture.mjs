@@ -301,6 +301,7 @@ export function installModelSettingsFixture(options = {}) {
     getWorkspaceGitLog: () => clone(state.gitLog),
     getWorkspaceGitDiff: () => '',
     getWorkspaceCommitContext: () => '',
+    getWorkspaceGitPushTarget: (_cwd, branch) => ({ remote: 'origin', url: 'https://example.invalid/review.git', ref: `refs/heads/${branch}`, fingerprint: `fixture:${branch}` }),
     listTaskWorktrees: () => [],
     getWorkspaceTerminal: () => null,
     getFileCheckpoint: () => null,
