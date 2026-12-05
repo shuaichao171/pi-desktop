@@ -6,6 +6,7 @@ export interface PreviewImage { id: string; name: string; attachment?: Extract<U
 export function ImagePreviewDialog({ images, initialIndex, onClose, returnFocus }: { images: PreviewImage[]; initialIndex: number; onClose(): void; returnFocus: HTMLElement | null }) {
 	const c = useConversationCopy(); const titleId = useId();
 	const dialog = useRef<HTMLDialogElement>(null);
+	const closeButton = useRef<HTMLButtonElement>(null);
 	const [index, setIndex] = useState(Math.min(initialIndex, images.length - 1));
 	const [zoom, setZoom] = useState<number | null>(null);
 	const [retry, setRetry] = useState(0);
@@ -31,7 +32,12 @@ export function ImagePreviewDialog({ images, initialIndex, onClose, returnFocus 
 		if (event.key === '+' || event.key === '=') changeZoom(.25);
 		if (event.key === '-') changeZoom(-.25);
 		if (event.key === '0') setZoom(null); if (event.key === '1') setZoom(1);
-	}}><header><strong id={titleId}>{item?.name}</strong><span>{index + 1} / {images.length}</span><button type="button" onClick={onClose} autoFocus>{c('close')}</button></header><div className="pd-image-preview-toolbar"><button type="button" onClick={() => setZoom(null)} aria-pressed={zoom === null}>{c('fit')}</button><button type="button" onClick={() => setZoom(1)} aria-pressed={zoom === 1}>100%</button><button type="button" onClick={() => changeZoom(-.25)} aria-label={c('zoomOut')}>−</button><output>{zoom ? `${Math.round(zoom * 100)}%` : c('fit')}</output><button type="button" onClick={() => changeZoom(.25)} aria-label={c('zoomIn')}>+</button><button type="button" disabled={images.length < 2} onClick={() => step(-1)}>{c('previous')}</button><button type="button" disabled={images.length < 2} onClick={() => step(1)}>{c('next')}</button></div><div className={`pd-image-preview-body${zoom === null ? ' is-fit' : ''}`}>
-		{error ? <div role="alert"><p>{error}</p><button type="button" onClick={() => setRetry((value) => value + 1)}>{c('retry')}</button></div> : !image ? <p role="status">{c('loading')}</p> : <img key={`${item?.id}:${retry}`} src={`data:${image.mimeType};base64,${image.data}`} alt={item?.name} style={zoom ? { zoom } : undefined} onError={() => setError(c('loadFailed'))} />}
+	}}><header><strong id={titleId}>{item?.name}</strong><span>{index + 1} / {images.length}</span><button ref={closeButton} type="button" onClick={onClose} autoFocus>{c('close')}</button></header><div className="pd-image-preview-toolbar"><button type="button" onClick={() => setZoom(null)} aria-pressed={zoom === null}>{c('fit')}</button><button type="button" onClick={() => setZoom(1)} aria-pressed={zoom === 1}>100%</button><button type="button" onClick={() => changeZoom(-.25)} aria-label={c('zoomOut')}>−</button><output>{zoom ? `${Math.round(zoom * 100)}%` : c('fit')}</output><button type="button" onClick={() => changeZoom(.25)} aria-label={c('zoomIn')}>+</button><button type="button" disabled={images.length < 2} onClick={() => step(-1)}>{c('previous')}</button><button type="button" disabled={images.length < 2} onClick={() => step(1)}>{c('next')}</button></div><div className={`pd-image-preview-body${zoom === null ? ' is-fit' : ''}`}>
+		{error ? <div role="alert"><p>{error}</p><button type="button" onClick={() => {
+			// The retry button disappears while loading. Keep keyboard navigation
+			// inside the viewer instead of leaving focus on the document body.
+			closeButton.current?.focus({ preventScroll: true });
+			setRetry((value) => value + 1);
+		}}>{c('retry')}</button></div> : !image ? <p role="status">{c('loading')}</p> : <img key={`${item?.id}:${retry}`} src={`data:${image.mimeType};base64,${image.data}`} alt={item?.name} style={zoom ? { zoom } : undefined} onError={() => setError(c('loadFailed'))} />}
 	</div></dialog>, document.body);
 }

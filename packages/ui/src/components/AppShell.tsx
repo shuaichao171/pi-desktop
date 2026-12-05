@@ -30,7 +30,7 @@ import { WindowCloseDialog } from './WindowCloseDialog';
 import { installResultFilePressRescue } from '../resultFilePressRescue';
 import { resultFileSessionSnapshot, sameResultFileSession, type ResultFileSessionSnapshot } from '../resultFileContext';
 import { installInputModality } from '../inputModality';
-import { clampWorkbenchWidth, isWorkbenchOverlay } from '../workbenchReading';
+import { clampWorkbenchWidth, defaultImageWorkbenchWidth, isWorkbenchOverlay } from '../workbenchReading';
 import type { WorkbenchOpenRequest, WorkbenchTab, WorkbenchTabRequest } from './WorkbenchSidePane';
 import { operationFeedback, runWithFeedback } from '../operationFeedback';
 import { useChatStore } from '../store';
@@ -178,6 +178,11 @@ export function AppShell() {
 	const [terminalRequest, setTerminalRequest] = useState(0);
 	const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>('launcher');
 	const [workbenchExpanded, setWorkbenchExpanded] = useState(false);
+	const [workbenchImagePreview, setWorkbenchImagePreview] = useState(false);
+	const [workbenchImageWidth, setWorkbenchImageWidth] = useState<number | null>(() => {
+		const value = Number(readStoredPreference('pi-desktop.workbench-image-width'));
+		return Number.isFinite(value) && value >= 320 ? value : null;
+	});
 	const navigationRequest = useRef(0);
 	const [settingsInitialPage, setSettingsInitialPage] = useState<'general' | 'model' | 'updates' | 'agents' | 'mcp'>('general');
 	const [modelManagementTarget, setModelManagementTarget] = useState<ModelManagementTarget>({ kind: 'manage' });
@@ -224,6 +229,7 @@ export function AppShell() {
 		if (!previous && anyExtensionRequestPending && !document.hasFocus()) void playTaskNotificationSound();
 	}, [anyExtensionRequestPending]);
 	useEffect(() => { if (!paiMode) writeStoredPreference('pi-desktop.workbench-width', String(workbenchWidth)); }, [paiMode, workbenchWidth]);
+	useEffect(() => { if (!paiMode && workbenchImageWidth !== null) writeStoredPreference('pi-desktop.workbench-image-width', String(workbenchImageWidth)); }, [paiMode, workbenchImageWidth]);
 	useEffect(() => { if (workbenchOpen && narrow) setSidebarDrawer(null); }, [workbenchOpen, narrow]);
 	// 打开、文件定位或终端请求任一到达即挂载工作台，让 openRequest/terminalRequest
 	// 在未挂载时也照常生效（useLayoutEffect 在绘制前完成挂载，首开不闪、行为不回退）。
@@ -621,10 +627,15 @@ export function AppShell() {
 		</ExtensionDialogHost>
 	);
 
+	const preferredWorkbenchWidth = workbenchImagePreview
+		? workbenchImageWidth ?? defaultImageWorkbenchWidth(viewportWidth, workbenchOccupiedWidth)
+		: workbenchWidth;
+	const maximumWorkbenchWidth = clampWorkbenchWidth(viewportWidth, viewportWidth, workbenchOccupiedWidth, workbenchImagePreview ? viewportWidth : 800);
 	const effectiveWorkbenchWidth = clampWorkbenchWidth(
-		workbenchExpanded ? Math.max(workbenchWidth, Math.min(800, Math.round(viewportWidth * 0.56))) : workbenchWidth,
+		workbenchExpanded ? Math.max(preferredWorkbenchWidth, workbenchImagePreview ? maximumWorkbenchWidth : Math.min(800, Math.round(viewportWidth * 0.56))) : preferredWorkbenchWidth,
 		viewportWidth,
 		workbenchOccupiedWidth,
+		workbenchImagePreview ? viewportWidth : 800,
 	);
 	return (
 		<ExtensionDialogHost chatVisible={mainView === 'chat'} notificationTarget={notificationTarget} globalNotices={MAIN_GLOBAL_NOTICES}>
@@ -684,7 +695,7 @@ export function AppShell() {
 			<button type="button" className={`pd-workbench-scrim${workbenchOverlay && workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-label={t('app.closeWorkbench')} aria-hidden={!workbenchOverlay || !workbenchOpen || mainView !== 'chat'} inert={!workbenchOverlay || !workbenchOpen || mainView !== 'chat'} tabIndex={-1} onClick={closeWorkbench} />
 			{/* Reserve the tab width during the lazy import so releasing the summary
 			    and opening tabs remain one layout change on their first use too. */}
-			<ScopedErrorBoundary scope="workbench" resetKeys={[workbenchRequest?.cwd, workbenchRequest?.requestId]}>{workbenchMounted && <Suspense fallback={<aside className={`pd-workbench${workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-hidden="true" inert />}><WorkbenchSidePane open={workbenchOpen && mainView === 'chat'} modal={workbenchOverlay && !settingsOpen && !searchOpen} suspended={settingsOpen} width={effectiveWorkbenchWidth} expanded={workbenchExpanded} onToggleExpanded={() => setWorkbenchExpanded((value) => !value)} onWidthChange={value => { setWorkbenchExpanded(false); setWorkbenchWidth(clampWorkbenchWidth(value, viewportWidth, workbenchOccupiedWidth)); }} onResizing={setWorkbenchResizing} onClose={closeWorkbench} openRequest={workbenchRequest} terminalRequest={terminalRequest} tabRequest={workbenchTabRequest} onTabChange={setWorkbenchTab} onOpenSideChat={openSideChat} /></Suspense>}</ScopedErrorBoundary>
+			<ScopedErrorBoundary scope="workbench" resetKeys={[workbenchRequest?.cwd, workbenchRequest?.requestId]}>{workbenchMounted && <Suspense fallback={<aside className={`pd-workbench${workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-hidden="true" inert />}><WorkbenchSidePane open={workbenchOpen && mainView === 'chat'} modal={workbenchOverlay && !settingsOpen && !searchOpen} suspended={settingsOpen} width={effectiveWorkbenchWidth} maximumWidth={maximumWorkbenchWidth} expanded={workbenchExpanded} onToggleExpanded={() => setWorkbenchExpanded((value) => !value)} onWidthChange={value => { setWorkbenchExpanded(false); const next = clampWorkbenchWidth(value, viewportWidth, workbenchOccupiedWidth, maximumWorkbenchWidth); if (workbenchImagePreview) setWorkbenchImageWidth(next); else setWorkbenchWidth(next); }} onResizing={setWorkbenchResizing} onClose={closeWorkbench} openRequest={workbenchRequest} terminalRequest={terminalRequest} tabRequest={workbenchTabRequest} onTabChange={setWorkbenchTab} onImagePreviewChange={setWorkbenchImagePreview} onOpenSideChat={openSideChat} /></Suspense>}</ScopedErrorBoundary>
 			</div>
 			{commitOpen && mainView === 'chat' && <Suspense fallback={null}><ChatCommitDialog onClose={() => setCommitOpen(false)} /></Suspense>}
 			<ExitPresence show={settingsOpen} surface="pd-settings-overlay">{settingsOpen && <Suspense fallback={null}><SettingsPanel initialPage={settingsInitialPage} modelManagementTarget={settingsInitialPage === 'model' ? modelManagementTarget : undefined} onClose={() => setSettingsOpen(false)} themePreference={themePreference} onThemePreferenceChange={setThemePreference} colorPreferences={colorPreferences} onColorPreferencesChange={setColorPreferences} colorSaveFailed={colorSaveFailed} /></Suspense>}</ExitPresence>

@@ -52,6 +52,7 @@ import type {
 	UiSubagentFleetSnapshot,
 	UiSubagentInspectReply,
 	UiBackgroundTask,
+	UiExtensionWidget,
 	UiSessionTreeNode,
 } from '@pidesktop/shared';
 
@@ -115,6 +116,8 @@ interface ChatState {
 	subagentInspect: UiSubagentInspectReply | null;
 	/** Tracked background tasks belonging to the loaded conversation. */
 	backgroundTasks: UiBackgroundTask[];
+	/** Read-only extension widgets scoped to the loaded conversation. */
+	extensionWidgets: UiExtensionWidget[];
 	timelineRevision: number;
 	/** Session entry tree of the loaded conversation (branch navigation); null until fetched. */
 	branchTree: UiSessionTreeNode[] | null;
@@ -289,6 +292,8 @@ interface SessionPreparation {
 	draftScope: UiInputScope;
 	failed: boolean;
 	ready: ReadyEvent | null;
+	/** session_start may publish widgets before the prepared draft becomes visible. */
+	widgetEvent: Extract<AgentUiEvent, { type: 'extension-widgets' }> | null;
 	reset: boolean;
 	promise: Promise<void>;
 	/** Model / thinking picked while the runtime is still being prepared; applied before the draft goes live. */
@@ -418,6 +423,7 @@ const store = createStore<ChatState>((set, get) => ({
 		subagentFleet: null,
 		subagentInspect: null,
 		backgroundTasks: [],
+		extensionWidgets: [],
 	error: null,
 	errorInfo: null,
 	appInfo: null,
@@ -507,6 +513,7 @@ const store = createStore<ChatState>((set, get) => ({
 					sessionRuntimes: Object.fromEntries((snapshot.sessionRuntimes ?? []).map((entry) => [sessionRuntimeKey(entry.cwd, entry.path), entry.runtime])),
 					subagentFleet: snapshot.subagentFleet ?? null,
 					backgroundTasks: snapshot.backgroundTasks ?? [],
+					extensionWidgets: snapshot.extensionWidgets ?? [],
 					statusMessage: snapshot.statusMessage,
 					retryAttempt: snapshot.retryAttempt,
 					retryMaxAttempts: snapshot.retryMaxAttempts,
@@ -601,8 +608,13 @@ void get().refreshModelProviders().catch(() => {});
 			&& event.type !== 'session-runtime' && event.type !== 'sessions-changed') {
 			// Workspace initialization emits reset/starting/busy before its real
 			// draft scope exists. Keep those transient states behind the local view.
-			if (event.type === 'reset') { preparing.reset = true; preparing.ready = null; }
-			if (event.type === 'ready') preparing.ready = event;
+			if (event.type === 'reset') { preparing.reset = true; preparing.ready = null; preparing.widgetEvent = null; }
+			if (event.type === 'ready') {
+				preparing.ready = event;
+				if (preparing.widgetEvent && (preparing.widgetEvent.sessionId !== event.sessionId || preparing.widgetEvent.sessionPath !== event.sessionPath)) preparing.widgetEvent = null;
+			}
+			if (event.type === 'extension-widgets' && (!preparing.ready
+				|| event.sessionId === preparing.ready.sessionId && event.sessionPath === preparing.ready.sessionPath)) preparing.widgetEvent = event;
 			return;
 		}
 		switch (event.type) {
@@ -646,6 +658,7 @@ modelProviders: [...get().modelProviders],
 					branchTree: null,
 					branchSwitchPending: false,
 					backgroundTasks: [],
+					extensionWidgets: [],
 					error: null,
 				});
 				return;
@@ -762,7 +775,7 @@ modelProviders: [...get().modelProviders],
 					// Host-side switches (extension navigation) land without an optimistic
 					// switch; a different session's ready must also retire a foreign fleet
 					// and the aside composer anchored on the conversation being left.
-					...(!sameSession ? { subagentFleet: null, subagentInspect: null, backgroundTasks: [], sideQuestionTarget: null } : {}),
+					...(!sameSession ? { subagentFleet: null, subagentInspect: null, backgroundTasks: [], extensionWidgets: [], sideQuestionTarget: null } : {}),
 					error: null,
 				});
 				// agent_settled resyncs re-send only the newest window; restore pages the user already opened.
@@ -940,6 +953,10 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				if (event.sessionPath !== undefined && event.sessionPath !== get().sessionPath) return;
 				if (event.sessionId !== undefined && event.sessionId !== get().sessionId) return;
 				set({ backgroundTasks: event.tasks });
+				return;
+			case 'extension-widgets':
+				if (event.sessionPath !== get().sessionPath || event.sessionId !== get().sessionId) return;
+				set({ extensionWidgets: event.widgets });
 				return;
 			case 'error':
 				set({ error: event.message, errorInfo: event.error ?? null });
@@ -1910,7 +1927,7 @@ function prepareConversation(kind: SessionPreparation['kind'], options?: { cwd?:
 		...(draftAgentId !== (previous.agent?.id ?? PI_AGENT_ID) ? draftModelState(draftAgentId) : {}),
 	} : {};
 	const preparing: SessionPreparation = { bridge, requestId: request, kind, options, draftScope, failed: false,
-		ready: null, reset: false, promise: Promise.resolve(), deferred: inherited, settingsApplied: false, agentRejected: null, receipt: null, handedOff: false };
+		ready: null, widgetEvent: null, reset: false, promise: Promise.resolve(), deferred: inherited, settingsApplied: false, agentRejected: null, receipt: null, handedOff: false };
 	const preserveBackgroundDraft = (receipt: UiInputScope | void): void => {
 		// A handed-off first input owns this draft's fate (see deliverHandedOffInput).
 		if (kind !== 'new' || !receipt || preparing.handedOff || generation !== bridgeGeneration || store.getState().bridge !== bridge) return;
@@ -1927,9 +1944,15 @@ function prepareConversation(kind: SessionPreparation['kind'], options?: { cwd?:
 			sessionOpenMetrics.rpc(request);
 			if (!currentSessionNavigation(bridge, request)) { preserveBackgroundDraft(receipt); return; }
 			if (!preparing.ready) {
+				const widgetsBeforeSnapshot = preparing.widgetEvent;
 				const snapshot = await snapshotWithTimeout(bridge);
 				if (!snapshot.sessionId || snapshot.status === 'error') throw new Error(snapshot.error ?? translate('store.agentNotReady'));
 				preparing.ready = { ...snapshot, type: 'ready', sessionId: snapshot.sessionId };
+				// Preserve a matching update received while the snapshot was in flight.
+				if (preparing.widgetEvent === widgetsBeforeSnapshot || !preparing.widgetEvent
+					|| preparing.widgetEvent.sessionId !== snapshot.sessionId || preparing.widgetEvent.sessionPath !== snapshot.sessionPath) {
+					preparing.widgetEvent = { type: 'extension-widgets', widgets: snapshot.extensionWidgets ?? [], sessionId: snapshot.sessionId, sessionPath: snapshot.sessionPath };
+				}
 			}
 			if (!currentSessionNavigation(bridge, request)) { preserveBackgroundDraft(receipt); return; }
 			// Choices made in the picker while preparing reach the runtime before the
@@ -1940,6 +1963,7 @@ function prepareConversation(kind: SessionPreparation['kind'], options?: { cwd?:
 			sessionPreparation = null;
 			// Transfer input only after the backend has activated its real scope.
 			store.getState().handleEvent(preparing.ready);
+			if (preparing.widgetEvent) store.getState().handleEvent(preparing.widgetEvent);
 			if (settingsFailure) store.setState({ settingsError: settingsFailure });
 			void Promise.all([store.getState().refreshWorkspaces(), store.getState().refreshSessions()]);
 		} catch (error) {
@@ -1954,6 +1978,7 @@ function prepareConversation(kind: SessionPreparation['kind'], options?: { cwd?:
 			if (kind === 'detach' && preparing.ready) {
 				sessionPreparation = null;
 				store.getState().handleEvent(preparing.ready);
+				if (preparing.widgetEvent) store.getState().handleEvent(preparing.widgetEvent);
 				store.setState({ status: 'idle', error: errorMessage(error) });
 			} else if (kind === 'new') {
 				// Keep the new input editable; Retry reuses this exact draft and target.
@@ -1977,7 +2002,7 @@ function prepareConversation(kind: SessionPreparation['kind'], options?: { cwd?:
 		...draftAgentUpdate,
 		status: 'idle', statusMessage: undefined, retryAttempt: undefined, retryMaxAttempts: undefined,
 		messages: [], activities: [], runs: [], fileChanges: [], fileChangeTurns: [], fileChangeActiveRunId: null, contextUsage: null,
-		subagentFleet: null, subagentInspect: null, backgroundTasks: [],
+		subagentFleet: null, subagentInspect: null, backgroundTasks: [], extensionWidgets: [],
 		queuedMessages: [], queuedCount: 0, historyTotal: 0, loadingOlder: false, sessionLoading: false,
 		timelineRevision: state.timelineRevision + 1, historyGeneration: state.historyGeneration + 1 }));
 	return preparing.promise;
@@ -2678,7 +2703,7 @@ function restoreSettledConversation(set: (partial: Partial<ChatState>) => void):
 		fileChangeActiveRunId: settled?.fileChangeActiveRunId ?? null,
 		// Rollback returns to a conversation whose host runtime may be gone; a live-
 		// looking fleet card with dead action buttons would be worse than no card.
-		subagentFleet: null, subagentInspect: null, backgroundTasks: [],
+		subagentFleet: null, subagentInspect: null, backgroundTasks: [], extensionWidgets: [],
 		historyTotal: settled?.historyTotal ?? 0,
 		loadingOlder: false,
 		timelineRevision: state.timelineRevision + 1,
@@ -2717,7 +2742,7 @@ function beginOptimisticSessionSwitch(set: (partial: Partial<ChatState>) => void
 		// never survive a switch — warm-painted or cold. The open aside composer
 		// anchors on the conversation being left too: closing it here keeps a keep-over
 		// view from submitting an ask into a session it no longer shows.
-		...(identityChanged ? { subagentFleet: null, subagentInspect: null, backgroundTasks: [], sideQuestionTarget: null } : {}),
+		...(identityChanged ? { subagentFleet: null, subagentInspect: null, backgroundTasks: [], extensionWidgets: [], sideQuestionTarget: null } : {}),
 		...(preview ? {
 			messages: preview.messages,
 			activities: preview.activities,

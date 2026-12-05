@@ -14,6 +14,7 @@ type SearchEntry = {
 	descriptionKey?: string;
 	selector?: string;
 	windowsOnly?: boolean;
+	mainWindowOnly?: boolean;
 	desktopSettings?: boolean;
 	sidebar?: boolean;
 	loadedSessions?: boolean;
@@ -41,6 +42,7 @@ const SETTINGS_SEARCH_ENTRIES: SearchEntry[] = [
 	{ page: 'general', labelKey: 'settings.closeBehavior', descriptionKey: 'settings.closeBehaviorDescription', selector: '[data-setting="tray"]', windowsOnly: true, desktopSettings: true },
 	{ page: 'general', labelKey: 'settings.stopIdleAgentsOnTrayHide', descriptionKey: 'settings.stopIdleAgentsOnTrayHideDescription', selector: '[data-setting="stop-idle-agents-on-tray-hide"]', windowsOnly: true, desktopSettings: true },
 	{ page: 'general', labelKey: 'settings.keepAwake', descriptionKey: 'settings.keepAwakeDescription', selector: '[data-setting="keep-awake"]', desktopSettings: true },
+	{ page: 'general', labelKey: 'settings.fileClipboardPaths', descriptionKey: 'settings.fileClipboardPathsDescription', selector: '[data-setting="file-clipboard-paths"]', windowsOnly: true, mainWindowOnly: true, desktopSettings: true },
 	{ page: 'appearance', labelKey: 'settings.themeLabel', descriptionKey: 'settings.appearanceDescription', selector: '.pd-appearance-options' },
 	{ page: 'appearance', labelKey: 'settings.uiFontSize', descriptionKey: 'settings.uiFontSizeDescription', selector: '[data-setting="font"]' },
 	{ page: 'appearance', labelKey: 'settings.codeFontSize', selector: '[data-setting="code-font"]' },
@@ -64,7 +66,7 @@ const SETTINGS_SEARCH_ENTRIES: SearchEntry[] = [
 
 export type SettingsSearchResult = { page: SettingsPage; title: string; category: string; selector?: string };
 
-export function searchSettings(query: string, t: Translate, pages: SettingsPage[], options: { paiMode: boolean; windows: boolean; desktopSettings: boolean; loadedSessions?: boolean }): SettingsSearchResult[] {
+export function searchSettings(query: string, t: Translate, pages: SettingsPage[], options: { paiMode: boolean; windows: boolean; desktopSettings: boolean; loadedSessions?: boolean; mainWindow?: boolean }): SettingsSearchResult[] {
 	const normalize = (value: string) => value.normalize('NFKC').toLocaleLowerCase();
 	const terms = normalize(query).trim().split(/\s+/).filter(Boolean);
 	if (!terms.length) return [];
@@ -74,6 +76,7 @@ export function searchSettings(query: string, t: Translate, pages: SettingsPage[
 		const entries: SearchEntry[] = [{ page, labelKey: SETTINGS_PAGE_LABELS[page] }, ...SETTINGS_SEARCH_ENTRIES.filter(entry => entry.page === page)];
 		for (const entry of entries) {
 			if ((entry.windowsOnly && (!options.windows || options.paiMode)) || (entry.desktopSettings && !options.desktopSettings)) continue;
+			if (entry.mainWindowOnly && options.mainWindow === false) continue;
 			if ((entry.sidebar && options.paiMode) || (entry.loadedSessions && !options.loadedSessions)) continue;
 			const title = t(entry.labelKey);
 			const haystack = normalize(`${category} ${title} ${entry.descriptionKey ? t(entry.descriptionKey) : ''}`);

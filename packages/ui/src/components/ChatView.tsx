@@ -16,6 +16,7 @@ import { GoalBeacon } from './GoalBeacon';
 import { SubagentWorkspace } from './FleetCard';
 import { ConversationSummaryDock } from './ConversationSummaryLayout';
 import { BackgroundTasksBar } from './BackgroundTasksBar';
+import { ExtensionWidgets } from './ExtensionWidgets';
 import { ChangesCard } from './ComposerChanges';
 import { ChangesPanel } from './ChangesPanel';
 import { useFileChangeDiffs } from '../fileChangeDiffs';
@@ -867,7 +868,9 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 					<GoalBeacon />
 					<BackgroundTasksBar />
 					<ProjectOfferBar />
+					<ExtensionWidgets placement="aboveEditor" />
 					<Composer header={showProjectBar ? <ComposerContextBar /> : undefined} onOpenModelManagement={onOpenModelManagement} />
+					<ExtensionWidgets placement="belowEditor" />
 				</div>
 			</div>
 			<ConversationSummaryDock reviewOpen={changesReview !== null && reviewItems.length > 0} />

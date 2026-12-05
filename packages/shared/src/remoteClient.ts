@@ -1329,6 +1329,7 @@ export function applyRemoteAgentEvent(snapshot: AgentSnapshot | null, envelope: 
       sequence,
       ...(snapshot?.sessionRuntimes ? { sessionRuntimes: snapshot.sessionRuntimes } : {}),
       subagentFleet: sameSession ? (snapshot?.subagentFleet ?? null) : null,
+      extensionWidgets: sameSession ? (snapshot?.extensionWidgets ?? []) : [],
       backgroundTasks: sameSession ? (snapshot?.backgroundTasks ?? []) : [],
       ...(event.agent ? { agent: event.agent } : {}),
       ...(event.defaultAgentId ? { defaultAgentId: event.defaultAgentId } : snapshot?.defaultAgentId ? { defaultAgentId: snapshot.defaultAgentId } : {}),
@@ -1389,6 +1390,7 @@ export function applyRemoteAgentEvent(snapshot: AgentSnapshot | null, envelope: 
         fileChangeTurns: [],
         fileChangeActiveRunId: null,
         subagentFleet: null,
+        extensionWidgets: [],
         backgroundTasks: [],
         historyTotal: 0,
         historyOffset: 0,
@@ -1576,6 +1578,9 @@ export function applyRemoteAgentEvent(snapshot: AgentSnapshot | null, envelope: 
         return { ...snapshot, sequence };
       }
       return { ...snapshot, sequence, subagentFleet: event.fleet };
+    case 'extension-widgets':
+      if (event.sessionId !== snapshot.sessionId || event.sessionPath !== snapshot.sessionPath) return { ...snapshot, sequence };
+      return { ...snapshot, sequence, extensionWidgets: event.widgets };
     case 'background-tasks':
       if (event.sessionPath !== undefined && event.sessionPath !== snapshot.sessionPath) {
         return { ...snapshot, sequence };

@@ -17,7 +17,7 @@
 .pd-activity-list.is-inline { margin: 0; padding: 0; border: 0; }
 .pd-activity-item { min-width: 0; }
 .pd-activity-head { width: 100%; padding: 4px 2px; }
-/* Head row with the inline interrupt action for a running shell command. */
+/* Separate header actions avoid nesting the preview/interrupt buttons in disclosure. */
 .pd-activity-headrow { display: flex; align-items: center; gap: 4px; width: 100%; }
 .pd-activity-headrow .pd-activity-head { flex: 1; min-width: 0; }
 .pd-activity-interrupt { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-sm); background: transparent; color: var(--pd-text-subtle); font-size: var(--pd-font-xs); white-space: nowrap; }
@@ -61,7 +61,13 @@
 .pd-activity-file:hover { border-color: var(--pd-border); color: var(--pd-text); }
 .pd-activity-file > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pd-activity-file-copied { flex: 0 0 auto; color: var(--pd-success); }
-.pd-activity-image-badge { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; padding: 1px 7px; border-radius: var(--pd-radius-pill); border: 1px solid var(--pd-border-soft); color: var(--pd-text-subtle); font-size: var(--pd-font-sm); font-variant-numeric: tabular-nums; }
+.pd-activity-image-preview { position: relative; display: flex; align-items: center; justify-content: center; flex: 0 0 64px; width: 64px; height: 42px; margin: 3px 0 3px 6px; padding: 0; overflow: hidden; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-sm); background: var(--pd-surface-muted, var(--pd-surface)); color: var(--pd-text-weak); cursor: zoom-in; }
+.pd-activity-image-preview img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.pd-activity-image-preview:hover:not(:disabled) { border-color: var(--pd-brand); }
+.pd-activity-image-preview:focus-visible { outline: 2px solid var(--pd-brand); outline-offset: 2px; }
+.pd-activity-image-preview:disabled { cursor: default; opacity: .6; }
+.pd-activity-image-preview.is-error { color: var(--pd-danger); }
+.pd-activity-image-count { position: absolute; right: 0; bottom: 0; padding: 1px 4px; border-radius: var(--pd-radius-xs) 0 0 0; background: #000b; color: #fff; font-size: 10px; font-variant-numeric: tabular-nums; line-height: 1.4; }
 .pd-activity-images { display: flex; flex-wrap: wrap; gap: 8px; margin: 2px 0 8px; }
 .pd-activity-image { margin: 0; }
 .pd-activity-image > button { display: flex; align-items: center; justify-content: center; max-width: 288px; max-height: 216px; padding: 0; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-md); background: var(--pd-surface-muted, var(--pd-surface)); overflow: hidden; cursor: zoom-in; }

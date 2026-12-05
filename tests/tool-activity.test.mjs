@@ -131,13 +131,18 @@ test('compact activity components preserve accessible details and support a pare
       assert.match(diff, /pd-activity-output-actions/);
     });
 
-    await context.test('tool result images render a badge and lazy thumbnails that wait for the bridge', () => {
+    await context.test('tool result images expose a separate right-side preview button and retain the detail gallery', () => {
       const html = render(ToolActivityItem, { activity: { ...read, images: [{ mimeType: 'image/png', approxBytes: 9 }] } });
-      assert.match(html, /pd-activity-image-badge/, 'head shows the image count badge');
-      assert.match(html, /title="1 张图片"|title="1 images"/, 'badge tooltip is localized');
+      assert.match(html, /pd-activity-headrow/, 'the disclosure and image preview share a row');
+      assert.match(html, /<button[^>]*class="pd-activity-head"[^>]*>[\s\S]*?<\/button><button[^>]*class="pd-activity-image-preview"/, 'preview is a sibling button, not nested inside disclosure');
+      assert.match(html, /pd-activity-image-preview[^>]*disabled=""/, 'preview waits for a usable bridge and session');
+      assert.match(html, /title="1 张图片"|title="1 images"/, 'preview tooltip is localized');
       assert.match(html, /pd-activity-images/, 'detail reserves the thumbnail strip');
       assert.match(html, /pd-activity-image-note[^>]*>image\/png</, 'placeholder names the mime type until the payload loads');
       assert.doesNotMatch(html, /<img /, 'no base64 payload ships with the activity');
+      const multiple = render(ToolActivityItem, { activity: { ...read, images: Array.from({ length: 3 }, () => ({ mimeType: 'image/png', approxBytes: 9 })) } });
+      assert.match(multiple, /pd-activity-image-count[^>]*>\+2</, 'extra images are represented without widening the tool row');
+      assert.doesNotMatch(render(ToolActivityItem, { activity: read }), /pd-activity-image-preview/, 'ordinary text reads do not reserve a preview button');
     });
 
     await context.test('thinking stays collapsed by default with a live preview while retaining the real model content', () => {

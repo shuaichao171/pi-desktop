@@ -21,6 +21,8 @@ export interface DesktopSettings {
 	confirmBusyClose: boolean;
 	/** Hold an Electron powerSaveBlocker while a task or automation run is active (prevents idle sleep only). */
 	keepAwakeWhileRunning: boolean;
+	/** Windows: preserve copied files and add their full paths as clipboard text. */
+	fileClipboardPathsEnabled: boolean;
 	/** Periodic update checks chain straight into download + silent install + restart. */
 	autoInstallUpdates: boolean;
 	/** Parent folder used only for newly created standalone conversations. */
@@ -64,6 +66,7 @@ export function isValidDesktopSettings(value: unknown): value is DesktopSettings
 		&& (candidate.confirmBusyClose === undefined || typeof candidate.confirmBusyClose === 'boolean')
 		&& (candidate.conversationStorageDirectory === undefined || isConversationStorageDirectory(candidate.conversationStorageDirectory))
 		&& (candidate.keepAwakeWhileRunning === undefined || typeof candidate.keepAwakeWhileRunning === 'boolean')
+		&& (candidate.fileClipboardPathsEnabled === undefined || typeof candidate.fileClipboardPathsEnabled === 'boolean')
 		&& (candidate.autoInstallUpdates === undefined || typeof candidate.autoInstallUpdates === 'boolean')
 		&& (candidate.piEngine === undefined || isValidPiEngineSelection(candidate.piEngine))
 		&& (candidate.debugApi === undefined || isValidDesktopDebugApiSettings(candidate.debugApi));
@@ -72,7 +75,7 @@ export function isValidDesktopSettings(value: unknown): value is DesktopSettings
 export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
 	notificationsEnabled: true, closeBehavior: 'tray', stopIdleAgentsOnTrayHide: true, confirmBusyClose: true,
 	conversationStorageDirectory: join(homedir(), 'PiDesktopWorkspace'),
-	keepAwakeWhileRunning: false, autoInstallUpdates: false,
+	keepAwakeWhileRunning: false, autoInstallUpdates: false, fileClipboardPathsEnabled: true,
 	piEngine: { mode: 'builtin' },
 	debugApi: DEFAULT_DEBUG_API_SETTINGS,
 };

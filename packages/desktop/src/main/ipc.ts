@@ -47,6 +47,7 @@ import { createProjectCreator } from './projectCreation';
 import { createConversationWorkspace, createConversationWorkspaceSync, prepareConversationStorageDirectory } from './conversationStorage';
 import { createDesktopNotifier } from './notifications';
 import { createKeepAwakeController, type KeepAwakeController } from './keepAwake';
+import { createFileClipboardController, type FileClipboardController } from './fileClipboard';
 import { drainDesktopSettingsQueue, readDesktopSettings, withDesktopSettings, writeDesktopSettingsAsync, type DesktopSettings } from './desktopSettings';
 import { appearanceStatePath, isValidAppearanceState, readAppearanceState, watchAppearanceState, writeAppearanceStateAsync } from './appearance';
 import { resolveWindowTheme, syncWindowBackgrounds } from './windowTheme';
@@ -111,6 +112,19 @@ let getDialogWindow: () => BrowserWindow | undefined = () => undefined;
 let notifyInputRequest: ((request: UiExtensionDialogRequest) => void) | null = null;
 /** Set by registerIpc: powerSaveBlocker while tasks run and the preference is on. */
 let keepAwake: KeepAwakeController | null = null;
+let fileClipboard: FileClipboardController | null = null;
+
+/** Only the primary instance owns the global listener; isolated --multi profiles do not. */
+export function attachFileClipboardWindow(win: BrowserWindow): void {
+	if (disposingServices) return;
+	fileClipboard?.dispose();
+	fileClipboard = createFileClipboardController({
+		window: win,
+		enabled: readCurrentDesktopSettings().fileClipboardPathsEnabled !== false,
+		// Node's ESM worker loader cannot load a file URL from inside ASAR.
+		workerPath: join(app.getAppPath(), 'out', 'main', 'fileClipboardWorker.mjs').replace(/app\.asar([\\/])/, 'app.asar.unpacked$1'),
+	});
+}
 let workbenchService: WorkbenchService | null = null;
 let workbenchFeatures: ReturnType<typeof registerWorkbenchFeatureIpc> | null = null;
 let cloudSync: ReturnType<typeof registerCloudSyncIpc> | null = null;
@@ -2045,6 +2059,7 @@ export function registerIpc(options: {
 				// Choosing a close behavior in Settings is a fresh decision: ask again on the next busy close.
 				confirmBusyClose: chosenCloseBehavior !== null ? true : current.confirmBusyClose,
 				keepAwakeWhileRunning: typeof patch.keepAwakeWhileRunning === 'boolean' ? patch.keepAwakeWhileRunning : current.keepAwakeWhileRunning,
+				fileClipboardPathsEnabled: typeof patch.fileClipboardPathsEnabled === 'boolean' ? patch.fileClipboardPathsEnabled : current.fileClipboardPathsEnabled,
 				autoInstallUpdates: typeof patch.autoInstallUpdates === 'boolean' ? patch.autoInstallUpdates : current.autoInstallUpdates,
 				conversationStorageDirectory: directory ?? current.conversationStorageDirectory,
 				piEngine: piEngine ?? current.piEngine,
@@ -2054,6 +2069,7 @@ export function registerIpc(options: {
 			};
 			await writeDesktopSettingsAsync(desktopSettingsPath(), next); // 缓存在写入完成后更新，后续读立即拿到 next
 			keepAwake?.settingsChanged();
+			fileClipboard?.setEnabled(next.fileClipboardPathsEnabled !== false);
 			// Enabling auto-install is explicit consent: chain straight into download +
 			// silent install for an already-known version, or start an auto-install check.
 			if (patch.autoInstallUpdates === true) {
@@ -2969,6 +2985,8 @@ export function disposeServices(): Promise<void> {
 	updateService.stop();
 	stopAppearanceWatch?.();
 	keepAwake?.dispose();
+	fileClipboard?.dispose();
+	fileClipboard = null;
 	stopAppearanceWatch = null;
 	destroyAppTray();
 	goalWatchService?.dispose();

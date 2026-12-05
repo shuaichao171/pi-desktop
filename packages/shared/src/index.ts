@@ -719,6 +719,13 @@ export interface UiSubagentActivity {
   durationMs?: number | null;
 }
 
+/** Static Pi extension widget. Terminal component factories are not desktop UI. */
+export interface UiExtensionWidget {
+  key: string;
+  lines: string[];
+  placement: 'aboveEditor' | 'belowEditor';
+}
+
 /**
  * Normalized agent event stream. The @pidesktop/agent service maps pi SDK
  * session events into this renderer-friendly union.
@@ -754,6 +761,8 @@ export type AgentUiEvent =
   /** `sessionPath` names the conversation the fleet belongs to; renderers drop updates for any other. */
   | { type: 'subagent-fleet'; fleet: UiSubagentFleetSnapshot | null; sessionPath?: string | null }
   | { type: 'subagent-inspect'; reply: UiSubagentInspectReply; sessionPath?: string | null }
+  /** Complete widget view for one session, including an empty view after a clear. */
+  | { type: 'extension-widgets'; widgets: UiExtensionWidget[]; sessionId: string | null; sessionPath: string | null }
   /** Live background tasks for the active conversation; scoped by session identity so switches never leak stale tasks. */
   | { type: 'background-tasks'; tasks: UiBackgroundTask[]; sessionId?: string | null; sessionPath?: string | null }
 
@@ -768,6 +777,8 @@ export interface AgentSnapshot {
   sessionRuntimes?: UiSessionRuntimeSummary[];
   /** Live pi-subagents async fleet snapshot (null when the plugin is absent or idle). */
   subagentFleet?: UiSubagentFleetSnapshot | null;
+  /** Static extension widgets belonging to the active conversation. */
+  extensionWidgets?: UiExtensionWidget[];
   /** Tracked background tasks belonging to the active conversation. */
   backgroundTasks?: UiBackgroundTask[];
   /** Runtime that owns the loaded conversation; absent means Pi. */
@@ -1176,6 +1187,8 @@ export interface UiDesktopSettings {
   stopIdleAgentsOnTrayHide: boolean;
   /** Keep the OS awake (powerSaveBlocker) while a task or automation run is active. */
   keepAwakeWhileRunning: boolean;
+  /** Windows: add path text to copied files while retaining their original clipboard formats; defaults to true. */
+  fileClipboardPathsEnabled?: boolean;
   /** Periodic update checks download and install automatically (updates page toggle). */
   autoInstallUpdates: boolean;
   conversationStorageDirectory: string;

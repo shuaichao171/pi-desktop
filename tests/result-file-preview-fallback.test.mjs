@@ -23,9 +23,9 @@ function elements(node) {
   return [node, ...[node.props?.children].flat(Infinity).flatMap(elements)];
 }
 
-function mount({ read, open = async () => {}, reveal = async () => {}, target: initialTarget = { cwd: '/workspace', path: 'report.bin' }, resolvedPath, onResolved, embedded = false }) {
+function mount({ read, open = async () => {}, reveal = async () => {}, target: initialTarget = { cwd: '/workspace', path: 'report.bin' }, resolvedPath, onResolved, embedded = false, active: initialActive = true }) {
   const hooks = [], revealed = [], opened = [], reads = [], listeners = new Set();
-  let cursor = 0, dirty = false, closes = 0, target = initialTarget;
+  let cursor = 0, dirty = false, closes = 0, target = initialTarget, active = initialActive;
   const slot = () => hooks[cursor++] ?? (hooks[cursor - 1] = {});
   const bridge = {
     previewResultFile(value) { reads.push(structuredClone(value)); return Promise.resolve().then(() => read(value)); },
@@ -79,7 +79,7 @@ function mount({ read, open = async () => {}, reveal = async () => {}, target: i
   const render = () => {
     for (let round = 0; round < 30; round++) {
       cursor = 0; dirty = false;
-      const tree = exports.ResultFilePreviewDialog({ target, resolvedPath, onResolved, embedded, onClose() { closes++; } });
+      const tree = exports.ResultFilePreviewDialog({ target, resolvedPath, onResolved, embedded, active, onClose() { closes++; } });
       for (const item of hooks) if (item.pending) {
         item.pending = false; item.cleanup?.(); item.cleanup = item.callback();
       }
@@ -92,6 +92,7 @@ function mount({ read, open = async () => {}, reveal = async () => {}, target: i
     get closes() { return closes; },
     async settle() { let nodes; for (let index = 0; index < 4; index++) { await flush(); nodes = render(); } return nodes; },
     setTarget(next) { target = next; return render(); },
+    setActive(next) { active = next; return render(); },
     switchSession() { state.sessionId = 'session-2'; state.sessionPath = '/sessions/two.jsonl'; for (const notify of listeners) notify(); },
     unmount() { for (const item of hooks) item.cleanup?.(); },
   };
@@ -106,6 +107,64 @@ test('blocked scripts keep their usable text preview without invoking the operat
   assert.deepEqual(app.revealed, []);
   assert.deepEqual(app.opened, []);
   assert.equal(app.closes, 0);
+});
+
+test('embedded images fit width by default while modal previews retain fit-to-window', async t => {
+  for (const embedded of [false, true]) {
+    const app = mount({ embedded, read: () => preview('image', { dataUrl: 'data:image/png;base64,AAAA' }) });
+    t.after(app.unmount);
+    app.render();
+    const nodes = await app.settle();
+    const selected = nodes.find(node => node.type === 'button' && node.props.children === (embedded ? 'filePreview.fitToWidth' : 'filePreview.fitToWindow'));
+    assert.equal(selected.props['aria-pressed'], true);
+    assert.ok(nodes.some(node => node.props?.className === `pd-result-file-preview-image ${embedded ? 'is-width' : 'is-fit'}`));
+    assert.equal(nodes.find(node => node.type === 'img').props.role, embedded ? 'button' : undefined);
+  }
+});
+
+test('image zoom continues from the visible fitted scale and keeps the existing keyboard shortcuts', async t => {
+  const app = mount({ embedded: true, read: () => preview('image', { dataUrl: 'data:image/png;base64,AAAA' }) });
+  t.after(app.unmount);
+  app.render();
+  let nodes = await app.settle();
+  nodes.find(node => node.type === 'img').props.ref.current = { naturalWidth: 1440, getBoundingClientRect: () => ({ width: 600 }) };
+  nodes.find(node => node.props?.['aria-label'] === 'filePreview.zoomIn').props.onClick();
+  nodes = app.render();
+  assert.equal(nodes.find(node => node.type === 'img').props.style.zoom, .67, 'fit-width zoom-in must not jump to 125%');
+  const key = value => nodes.find(node => node.type === 'section').props.onKeyDown({ key: value, nativeEvent: {}, preventDefault() {} });
+  key('0');
+  nodes = app.render();
+  assert.equal(nodes.find(node => node.type === 'button' && node.props.children === 'filePreview.fitToWindow').props['aria-pressed'], true);
+  key('1');
+  nodes = app.render();
+  assert.equal(nodes.find(node => node.type === 'img').props.style.zoom, 1);
+  nodes.find(node => node.type === 'button' && node.props.children === 'filePreview.fitToWidth').props.onClick();
+  nodes = app.render();
+  assert.equal(nodes.find(node => node.type === 'button' && node.props.children === 'filePreview.fitToWidth').props['aria-pressed'], true);
+});
+
+test('embedded image clicks reuse the loaded bytes in the full viewer and inactive tabs close it', async t => {
+  const app = mount({ embedded: true, read: () => preview('image', { name: 'screenshot.png', dataUrl: 'data:image/png;base64,AAAA' }) });
+  t.after(app.unmount);
+  app.render();
+  let nodes = await app.settle();
+  const trigger = {};
+  nodes.find(node => node.type === 'img').props.onClick({ currentTarget: trigger });
+  nodes = app.render();
+  const viewer = nodes.find(node => node.type === 'ImagePreviewDialog');
+  assert.equal(viewer?.props.returnFocus, trigger);
+  assert.equal(viewer?.props.images[0].attachment.data, 'AAAA');
+  assert.equal(viewer?.props.images[0].attachment.mimeType, 'image/png');
+  assert.equal(app.reads.length, 1, 'larger preview shares the loaded image');
+  nodes = app.setActive(false);
+  assert.equal(nodes.some(node => node.type === 'ImagePreviewDialog'), false);
+  nodes = app.setActive(true);
+  assert.equal(nodes.some(node => node.type === 'ImagePreviewDialog'), false, 'reactivating a tab does not reopen a dismissed viewer');
+  nodes.find(node => node.type === 'img').props.onKeyDown({ key: 'Enter', currentTarget: trigger, preventDefault() {}, stopPropagation() {} });
+  nodes = app.render();
+  assert.ok(nodes.some(node => node.type === 'ImagePreviewDialog'));
+  nodes = app.setTarget({ cwd: '/workspace', path: 'other.png' });
+  assert.equal(nodes.some(node => node.type === 'ImagePreviewDialog'), false, 'a replacement image cannot inherit the old viewer');
 });
 
 test('unsupported ordinary files retain the preview fallback UI', async t => {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readingRows, literalMatches, groupGitEntries, isWorkbenchOverlay, clampWorkbenchWidth, appendCommandOutput, commandOutput } from '../packages/ui/src/workbenchReading.ts';
+import { readingRows, literalMatches, groupGitEntries, isWorkbenchOverlay, clampWorkbenchWidth, defaultImageWorkbenchWidth, appendCommandOutput, commandOutput } from '../packages/ui/src/workbenchReading.ts';
 
 test('mixed patch sections, renames and truncation notices preserve correct old/new line numbers', () => {
   const text = '已暂存 / Staged\ndiff --git a/旧名 b/新名\nrename from 旧名\nrename to 新名\n--- a/旧名\n+++ b/新名\n@@ -3,2 +3,2 @@\n 相同\n-旧值\n+新值\n未暂存 / Unstaged\n@@ -7,0 +8,1 @@\n+追加\n… 仅显示前 1 MB 的差异 / Diff preview limited to the first 1 MB.\n';
@@ -73,4 +73,18 @@ test('workbench overlay follows available space on both sides of the viewport br
   }
   assert.equal(isWorkbenchOverlay(1101, 48 + 2), false, 'collapsing the sidebar restores docked mode');
   assert.equal(clampWorkbenchWidth(800, 1101, 48 + 2), 621);
+});
+
+test('image previews open wider than utility tabs and adapt to the available workspace', () => {
+  const chrome = 48 + 2 + 274;
+  assert.ok(defaultImageWorkbenchWidth(1440, chrome) > 600);
+  assert.ok(defaultImageWorkbenchWidth(1920, chrome) > 800, 'large displays are not held to the utility-tab width limit');
+  assert.equal(defaultImageWorkbenchWidth(680, chrome), 656, 'narrow overlay previews use the available width');
+  assert.equal(defaultImageWorkbenchWidth(420, 50), 396);
+  for (const viewport of [1280, 1440, 1920, 2560]) {
+    const width = defaultImageWorkbenchWidth(viewport, chrome);
+    assert.ok(width > 420 && viewport - chrome - width >= 320, 'the conversation remains usable beside the image');
+  }
+  assert.equal(clampWorkbenchWidth(1200, 1920, chrome, 1920), 1200);
+  assert.equal(clampWorkbenchWidth(1200, 1920, chrome), 800, 'other tabs retain their existing bounds');
 });

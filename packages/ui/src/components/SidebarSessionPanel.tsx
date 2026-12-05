@@ -375,10 +375,12 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const { main: loadedMain, panes: loadedPanes } = useLoadedSessions();
 	// Conversations on screen (main view unless an alternate page covers it, plus shown split
 	// panes) and the ones left within the last few seconds stay listed inside folded projects.
+	// A pending switch may briefly restore another conversation in the target workspace.
+	// Only the completed selection counts as viewed; intermediate rows must not gain a grace period.
 	const viewingPaths = useMemo(() => [...new Set([
-		...(!alternateViewOpen && sessionPath ? [sessionPath] : []),
+		...(!workspaceNavigationPending && !alternateViewOpen && sessionPath ? [sessionPath] : []),
 		...loadedPanes.flatMap((pane) => !pane.hidden && pane.sessionPath ? [pane.sessionPath] : []),
-	])], [alternateViewOpen, sessionPath, loadedPanes]);
+	])], [workspaceNavigationPending, alternateViewOpen, sessionPath, loadedPanes]);
 	const recentlyViewed = useRecentlyViewedSessions(viewingPaths);
 	const dragMode = false;
 	const projectDragMode = !archived;

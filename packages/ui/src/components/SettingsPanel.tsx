@@ -164,6 +164,7 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 	const appInfo = useChatStore((s) => s.appInfo);
 	const [paiLaunch] = useState(() => new URLSearchParams(window.location.search).get('mode') === 'pai');
 	const paiMode = appInfo?.windowMode === 'pai' || paiLaunch;
+	const mainWindow = !paiMode && (!appInfo?.windowMode || appInfo.windowMode === 'full');
 	const [page, setPage] = useState<SettingsPage>(paiMode && initialPage === 'updates' ? 'general' : initialPage);
 	const [searchQuery, setSearchQuery] = useState('');
 	const [searchTarget, setSearchTarget] = useState<SettingsSearchResult | null>(null);
@@ -447,7 +448,7 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 
 	const navLabel = (target: SettingsPage): string => t(SETTINGS_PAGE_LABELS[target]);
 	const searching = Boolean(searchQuery.trim());
-	const searchResults = searchSettings(searchQuery, t, SETTINGS_NAV.flatMap(group => group.pages.filter(item => !paiMode || !item.desktopOnly).map(item => item.page)), { paiMode, windows: appInfo?.platform === 'win32', desktopSettings: Boolean(desktopSettings), loadedSessions: Boolean(bridge?.loadSession) });
+	const searchResults = searchSettings(searchQuery, t, SETTINGS_NAV.flatMap(group => group.pages.filter(item => !paiMode || !item.desktopOnly).map(item => item.page)), { paiMode, mainWindow, windows: appInfo?.platform === 'win32', desktopSettings: Boolean(desktopSettings), loadedSessions: Boolean(bridge?.loadSession) });
 
 	return (
 		<div className="pd-settings-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget && !pendingLeave) requestLeave(); }}>
@@ -516,6 +517,9 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 								<SettingsRow title={t('settings.keepAwake')} description={t('settings.keepAwakeDescription')}>
 									<SettingsSwitch setting="keep-awake" label={t('settings.keepAwake')} checked={desktopSettings.keepAwakeWhileRunning} disabled={savingDesktopSettings} onChange={next => { void saveDesktopSettings({ keepAwakeWhileRunning: next }); }} />
 								</SettingsRow>
+								{mainWindow && appInfo?.platform === 'win32' && <SettingsRow title={t('settings.fileClipboardPaths')} description={t('settings.fileClipboardPathsDescription')}>
+									<SettingsSwitch setting="file-clipboard-paths" label={t('settings.fileClipboardPaths')} checked={desktopSettings.fileClipboardPathsEnabled !== false} disabled={savingDesktopSettings} onChange={next => { void saveDesktopSettings({ fileClipboardPathsEnabled: next }); }} />
+								</SettingsRow>}
 							</SettingsGroup>}
 						</>}
 						{page === 'conversation' && <>

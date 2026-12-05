@@ -67,10 +67,18 @@ export function isWorkbenchOverlay(viewport: number, occupiedWidth = 0): boolean
   return viewport <= 1100 || viewport - occupiedWidth < 640;
 }
 
-export function clampWorkbenchWidth(width: number, viewport: number, occupiedWidth = 0): number {
+export function clampWorkbenchWidth(width: number, viewport: number, occupiedWidth = 0, widthLimit = 800): number {
   // Overlay panels do not consume chat width and retain their viewport limit.
   const maximum = isWorkbenchOverlay(viewport, occupiedWidth) ? Math.max(320, viewport - 24) : viewport - Math.max(480, occupiedWidth + 320);
-  return Math.max(Math.min(320, viewport), Math.min(width, 800, maximum));
+  return Math.max(Math.min(320, viewport), Math.min(width, widthLimit, maximum));
+}
+
+/** Images need reading space on first open; small windows use the overlay width. */
+export function defaultImageWorkbenchWidth(viewport: number, occupiedWidth = 0): number {
+  const preferred = isWorkbenchOverlay(viewport, occupiedWidth)
+    ? viewport - 24
+    : Math.max(560, Math.round((viewport - occupiedWidth) * 0.6));
+  return clampWorkbenchWidth(preferred, viewport, occupiedWidth, viewport);
 }
 
 export function appendCommandOutput(previous: WorkspaceCommandEvent[], event: WorkspaceCommandEvent, previousLength = previous.reduce((sum, item) => sum + (item.data?.length ?? 0), 0)): { events: WorkspaceCommandEvent[]; length: number; omitted: boolean } {

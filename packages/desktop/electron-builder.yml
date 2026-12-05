@@ -17,6 +17,10 @@ files:
 
 asar: true
 asarUnpack:
+  # The clipboard ESM worker and its native binding loader run outside ASAR.
+  - out/main/fileClipboardWorker.mjs
+  - '**/koffi/**'
+  - '**/@koromix/**'
   # ConPTY helpers and native output workers must execute outside the archive.
   - '**/node-pty/**'
   # PDF workers import their module by file URL, which Node cannot resolve inside ASAR.

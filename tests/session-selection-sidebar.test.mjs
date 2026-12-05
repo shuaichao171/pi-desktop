@@ -1,0 +1,198 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { test } from 'node:test';
+import vm from 'node:vm';
+import { createChatStore } from '../packages/ui/src/store.ts';
+import * as organization from '../packages/ui/src/sidebarOrganization.ts';
+import * as management from '../packages/ui/src/managementState.ts';
+
+const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
+const typescript = require('typescript');
+const panelSource = readFileSync(new URL('../packages/ui/src/components/SidebarSessionPanel.tsx', import.meta.url), 'utf8');
+const sourceCwd = 'C:/source';
+const targetCwd = 'D:/target';
+const source = `${sourceCwd}/source.jsonl`;
+const target = `${targetCwd}/target.jsonl`;
+const remembered = `${targetCwd}/remembered-codex.jsonl`;
+const panePath = `${targetCwd}/pane.jsonl`;
+const hiddenPanePath = `${targetCwd}/hidden-pane.jsonl`;
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const row = path => ({ path, id: path, firstMessage: path, messageCount: 1, modified: new Date(0).toISOString() });
+const ready = (cwd, path) => ({ type: 'ready', cwd, sessionId: `id:${path}`, sessionPath: path,
+  model: 'test', modelProvider: 'acp:codex', thinkingLevel: 'off', availableThinkingLevels: ['off'],
+  contextUsage: null, messages: [], activities: [], fileChanges: [] });
+function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
+
+/** Execute the real sidebar component, including its recently-viewed hook and
+ * project row rendering. Only unrelated leaf components and desktop APIs are
+ * stubbed; the store, list selectors, effects and five-second timer all run. */
+function mountSidebar({ legacy = false, panes = [] } = {}) {
+  const store = createChatStore();
+  const sessions = { [sourceCwd]: [row(source)], [targetCwd]: [remembered, target, panePath, hiddenPanePath].map(row) };
+  const noop = () => {};
+  const bridge = {
+    listSessions: async cwd => sessions[cwd] ?? [],
+    listWorkspaces: async () => [sourceCwd, targetCwd],
+    listPinnedWorkspaces: async () => [],
+    listSessionGroups: async () => [],
+    getProjectNickname: async () => ({ nickname: null, hasWorkspaceFile: false }),
+    getProjectAppearance: async () => ({ bar: null, anim: null }),
+    switchWorkspace: async () => {}, switchSession: async () => {},
+  };
+  store.setState({ bridge, cwd: sourceCwd, status: 'idle', workspaces: [sourceCwd, targetCwd], sessionsByWorkspace: sessions,
+    workspaceSessionRequests: { [sourceCwd]: { phase: 'idle' }, [targetCwd]: { phase: 'idle' } } });
+  store.getState().handleEvent(ready(sourceCwd, source));
+  const hooks = [], timers = new Map();
+  let cursor = 0, dirty = false, now = 1000, timerId = 0, tree;
+  const slot = () => hooks[cursor] ?? (hooks[cursor] = {});
+  const changed = (previous, next) => !previous || !next || previous.length !== next.length || previous.some((value, index) => !Object.is(value, next[index]));
+  const effect = (callback, dependencies) => {
+    const hook = slot(); cursor++;
+    if (changed(hook.dependencies, dependencies)) { hook.dependencies = dependencies; hook.callback = callback; hook.pending = true; }
+  };
+  const react = {
+    useState(initial) {
+      const hook = slot(); cursor++;
+      if (!('value' in hook)) hook.value = typeof initial === 'function' ? initial() : initial;
+      return [hook.value, update => {
+        const next = typeof update === 'function' ? update(hook.value) : update;
+        if (!Object.is(hook.value, next)) { hook.value = next; dirty = true; }
+      }];
+    },
+    useRef(initial) { const hook = slot(); cursor++; if (!('current' in hook)) hook.current = initial; return hook; },
+    useMemo(factory, dependencies) {
+      const hook = slot(); cursor++;
+      if (changed(hook.dependencies, dependencies)) { hook.dependencies = dependencies; hook.value = factory(); }
+      return hook.value;
+    },
+    useCallback(callback, dependencies) { return react.useMemo(() => callback, dependencies); },
+    useEffect: effect, useLayoutEffect: effect,
+  };
+  const jsx = (type, props) => ({ type, props: props ?? {} });
+  const loaded = { main: [], panes };
+  const useChatStore = Object.assign(select => select(store.getState()), { getState: store.getState });
+  const exports = {};
+  const sourceCode = legacy ? panelSource.replace('!workspaceNavigationPending && !alternateViewOpen && sessionPath', '!alternateViewOpen && sessionPath') : panelSource;
+  if (legacy) assert.notEqual(sourceCode, panelSource, 'the in-memory regression variant removes the pending guard');
+  const compiled = typescript.transpileModule(sourceCode, {
+    compilerOptions: { module: typescript.ModuleKind.CommonJS, jsx: typescript.JsxEmit.ReactJSX, target: typescript.ScriptTarget.ES2022 },
+  }).outputText;
+  vm.runInNewContext(compiled, {
+    exports, URL, URLSearchParams, crypto,
+    Date: class extends Date { static now() { return now; } },
+    setTimeout(callback, delay) { const id = ++timerId; timers.set(id, { callback, at: now + delay }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    window: { addEventListener: noop, removeEventListener: noop },
+    document: { body: { classList: { remove: noop } }, querySelector: () => null, querySelectorAll: () => [] },
+    require(id) {
+      if (id === 'react') return react;
+      if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
+      if (id === '../store') return { useChatStore };
+      if (id === '../i18n') return { useT: () => ({ t: key => key, locale: 'en-US' }) };
+      if (id === '../managementCopy') return { managementCopy: () => ({}) };
+      if (id === '../managementState') return management;
+      if (id === '../sidebarOrganization') return { ...organization,
+        readSidebarPreferences: () => ({ mode: 'project', projectView: 'project', sort: 'newest', filter: 'all', collapsed: [`project:${sourceCwd}`, `project:${targetCwd}`], projectOrder: [sourceCwd, targetCwd] }),
+        readPinnedProjects: () => [], readSidebarProjectGroups: () => [],
+        saveSidebarPreferences: noop, saveSidebarProjectGroups: noop, clearPinnedProjects: noop,
+      };
+      if (id === '../sidebarSections') return {
+        useSidebarSectionLayout: () => react.useState({ collapsed: [], heights: {}, hidden: [] }),
+        isSidebarSectionVisible: () => true,
+      };
+      if (id === '../loadedSessions') return { useLoadedSessions: () => loaded };
+      if (id === '../sidebarAppearance') return { readUserBarPresets: () => [], saveUserBarPresets: noop, projectBarStyle: () => null, PROJECT_BAR_ANIMS: [], PROJECT_BAR_PRESETS: [] };
+      if (id === '../projectCustomEntries') return { readProjectCustomEntries: () => ({}), saveProjectCustomEntries: noop };
+      if (id === './useSidebarProjectLayout') return { useSidebarProjectLayout: noop };
+      if (id === '../shortcuts/bindings') return { bindingKeysFor: () => '' };
+      if (id === '../operationFeedback') return { operationFeedback: { show: noop } };
+      return new Proxy({}, { get: (_target, name) => String(name) });
+    },
+  });
+  const props = { visible: true, onNavigate: noop, onError: message => { throw new Error(message); } };
+  const render = () => {
+    for (let round = 0; round < 40; round++) {
+      dirty = false; cursor = 0;
+      tree = exports.SidebarSessionPanel(props);
+      for (const hook of hooks) if (hook.pending) {
+        hook.pending = false; hook.cleanup?.(); hook.cleanup = hook.callback();
+      }
+      if (!dirty) return;
+    }
+    throw new Error('Sidebar did not settle');
+  };
+  const paths = () => {
+    const result = [];
+    const visit = node => {
+      if (Array.isArray(node)) { node.forEach(visit); return; }
+      if (!node || typeof node !== 'object') return;
+      if (node.props?.['data-session-path']) result.push(node.props['data-session-path']);
+      visit(node.props?.children);
+    };
+    visit(tree);
+    return result;
+  };
+  return {
+    store, bridge, render, paths,
+    async settle() { await tick(); render(); },
+    emit(event) { store.getState().handleEvent(event); render(); },
+    advance(time) {
+      now = time;
+      for (const [id, timer] of [...timers]) if (timer.at <= now) { timers.delete(id); timer.callback(); }
+      render();
+    },
+    unmount() { for (const hook of hooks) hook.cleanup?.(); timers.clear(); },
+  };
+}
+
+async function crossWorkspace(t, options) {
+  const f = mountSidebar(options);
+  t.after(() => f.unmount());
+  f.render(); await f.settle();
+  const restoration = deferred();
+  f.bridge.switchWorkspace = async () => {
+    f.emit({ type: 'reset', cwd: targetCwd });
+    f.emit(ready(targetCwd, remembered));
+    f.emit({ type: 'status', status: 'idle' });
+    await restoration.promise;
+  };
+  f.bridge.switchSession = async path => { f.emit(ready(targetCwd, path)); };
+  const selecting = f.store.getState().selectSession(targetCwd, target);
+  f.render(); await f.settle();
+  const during = f.paths();
+  restoration.resolve(); await selecting; await f.settle();
+  return { f, during, after: f.paths() };
+}
+
+test('the real sidebar ignores restored Codex rows during navigation and displays only the completed target', async t => {
+  const { f, during, after } = await crossWorkspace(t);
+  assert.ok(during.includes(source), 'the conversation just left keeps its normal grace period');
+  assert.ok(!during.includes(remembered), 'the intermediate workspace restore is not a viewed conversation');
+  assert.ok(!during.includes(target), 'pending main-window selection does not bypass the fold');
+  assert.ok(after.includes(target), 'the completed target becomes visible in its folded project');
+  assert.ok(!after.includes(remembered), 'the intermediate conversation never acquires a grace period');
+  f.advance(6001);
+  assert.deepEqual(f.paths(), [target], 'a genuinely viewed old conversation expires after five seconds');
+});
+
+test('shown split panes remain visible during main-window navigation while hidden panes stay folded', async t => {
+  const { f, during, after } = await crossWorkspace(t, { panes: [
+    { sessionPath: panePath, hidden: false }, { sessionPath: hiddenPanePath, hidden: true },
+  ] });
+  for (const paths of [during, after]) {
+    assert.ok(paths.includes(panePath));
+    assert.ok(!paths.includes(hiddenPanePath));
+    assert.ok(!paths.includes(remembered));
+  }
+  f.advance(6001);
+  assert.deepEqual(f.paths(), [target, panePath]);
+});
+
+test('the pre-fix sidebar reproduces the unwanted restored row and its five-second linger', async t => {
+  const { f, during, after } = await crossWorkspace(t, { legacy: true });
+  assert.ok(during.includes(remembered), 'removing the pending guard reproduces the original list expansion');
+  assert.ok(after.includes(remembered), 'the old hook treats the restore as a recent user visit');
+  f.advance(6001);
+  assert.ok(!f.paths().includes(remembered));
+});

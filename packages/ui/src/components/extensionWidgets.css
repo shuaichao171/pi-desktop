@@ -1,0 +1,32 @@
+/* Static extension output follows the composer width and stays bounded on small panes. */
+.pd-extension-widgets {
+	flex: 0 1 auto;
+	width: min(calc(100% - 44px), 780px);
+	min-height: 0;
+	max-height: min(24dvh, 180px);
+	margin: 0 auto 8px;
+	overflow: auto;
+	overscroll-behavior: contain;
+	scrollbar-width: thin;
+	scrollbar-color: var(--pd-scrollbar-thumb) transparent;
+}
+.pd-extension-widget {
+	padding: 9px 12px;
+	border: 1px solid var(--pd-border-soft);
+	border-radius: var(--pd-radius-lg);
+	background: var(--pd-surface);
+	color: var(--pd-text-subtle);
+	font-size: var(--pd-font-sm);
+	line-height: 1.5;
+}
+.pd-extension-widget + .pd-extension-widget { margin-top: 6px; }
+.pd-extension-widget-line {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	user-select: text;
+}
+.pd-extension-widget-line:first-child { color: var(--pd-text); font-weight: var(--pd-weight-medium); }
+.pd-conversation-body.is-empty .pd-extension-widgets { width: min(calc(100% - 32px), 672px); }
+@media (max-width: 600px) {
+	.pd-extension-widgets { width: calc(100% - 28px); }
+}

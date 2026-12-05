@@ -51,8 +51,13 @@ test('tool activity metadata extraction powers structured tool cards', async (t)
     assert.equal(toolResultImages({ content: 'plain' }).images, null);
     // Malformed blocks are skipped; more than eight images are listed up to the cap.
     const mixed = { content: [
+      null,
       { type: 'image', data: '', mimeType: 'image/png' },
       { type: 'image', mimeType: 'image/png' },
+      { type: 'image', data: 'QUJD' },
+      { type: 'image', data: 'QUJD', mimeType: '' },
+      { type: 'image', data: 3, mimeType: 'image/png' },
+      { type: 'image', data: 'QUJD', mimeType: 3 },
       ...Array.from({ length: 10 }, () => ({ type: 'image', data: 'QUJD', mimeType: 'image/jpeg' })),
     ] };
     assert.equal(toolResultImages(mixed).images.length, 8);

@@ -5,6 +5,7 @@ import { useChatStore } from '../store';
 import { useT } from '../i18n';
 import { Icon } from './Icons';
 import { FileDisplayIcon } from './FileDisplayIcon';
+import { resolveFileDisplay } from '../fileDisplay';
 import { preferredEditorId } from '../editorPreference';
 import { requestCodeQuote } from '../codeQuote';
 import { requestAddContext, writeWorkspaceEntryDrag } from '../workspaceContextTransfer';
@@ -103,12 +104,14 @@ export function WorkbenchSidePane({
 	terminalRequest,
 	tabRequest,
 	onTabChange,
+	onImagePreviewChange,
 	onOpenSideChat,
 	expanded = false,
 	onToggleExpanded,
 	modal = false,
 	suspended = false,
 	width = 420,
+	maximumWidth = 800,
 	onWidthChange,
 	onResizing,
 }: {
@@ -118,12 +121,14 @@ export function WorkbenchSidePane({
 	terminalRequest?: number;
 	tabRequest?: WorkbenchTabRequest | null;
 	onTabChange?(tab: WorkbenchTab): void;
+	onImagePreviewChange?(image: boolean): void;
 	onOpenSideChat?(): void;
 	expanded?: boolean;
 	onToggleExpanded?(): void;
 	modal?: boolean;
 	suspended?: boolean;
 	width?: number;
+	maximumWidth?: number;
 	onWidthChange?(width: number): void;
 	onResizing?(resizing: boolean): void;
 }) {
@@ -197,6 +202,8 @@ export function WorkbenchSidePane({
 	}
 	const activeTab = getActiveWorkbenchTab(tabsState);
 	const tab = activeTab.kind;
+	const imagePreview = tab === 'file' && resolveFileDisplay(activeTab.resolvedPath ?? activeTab.target?.path ?? activeTab.path ?? '').kind === 'image';
+	useLayoutEffect(() => { onImagePreviewChange?.(imagePreview); }, [imagePreview, onImagePreviewChange]);
 	// Keep visited editors and web documents alive when another tab is selected.
 	// Restored background tabs stay lazy until the user visits them.
 	const [visitedTabs, setVisitedTabs] = useState<Set<string>>(() => new Set());
@@ -881,11 +888,11 @@ export function WorkbenchSidePane({
 
 	return (
 		<aside ref={pane} className={`pd-workbench${open ? ' is-open' : ''}${expanded ? ' is-expanded' : ''}`} role={modal && open ? 'dialog' : 'complementary'} aria-modal={modal && open || undefined} aria-label={t('workbench.panel')} aria-hidden={!open} inert={!open || suspended} onKeyDown={paneKeyDown} style={{ '--pd-preview-ratio': `${previewRatio}%` } as CSSProperties}>
-			<div className="pd-workbench-resize" role="separator" aria-label={t('workbenchPane.resize')} aria-orientation="vertical" aria-valuemin={320} aria-valuemax={800} aria-valuenow={Math.round(width)} tabIndex={0}
+			<div className="pd-workbench-resize" role="separator" aria-label={t('workbenchPane.resize')} aria-orientation="vertical" aria-valuemin={320} aria-valuemax={Math.round(maximumWidth)} aria-valuenow={Math.round(width)} tabIndex={0}
 				onPointerDown={event => { if (event.button !== 0) return; widthDrag.current = { x: event.clientX, width }; onResizing?.(true); event.currentTarget.setPointerCapture(event.pointerId); event.preventDefault(); }}
 				onPointerMove={event => { const drag = widthDrag.current; if (drag) onWidthChange?.(drag.width + drag.x - event.clientX); }}
 				onPointerUp={event => { widthDrag.current = null; onResizing?.(false); if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId); }} onLostPointerCapture={() => { widthDrag.current = null; onResizing?.(false); }}
-				onKeyDown={event => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) { event.preventDefault(); onWidthChange?.(event.key === 'Home' ? 320 : event.key === 'End' ? 800 : width + (event.key === 'ArrowLeft' ? 16 : -16)); } }} />
+				onKeyDown={event => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) { event.preventDefault(); onWidthChange?.(event.key === 'Home' ? 320 : event.key === 'End' ? maximumWidth : width + (event.key === 'ArrowLeft' ? 16 : -16)); } }} />
 			<div className="pd-workbench-content">
 			<header className="pd-workbench-tabbar" aria-label={t('workbench.tabs')}>
 				<div ref={tabstrip} className="pd-workbench-tabstrip" role="tablist" aria-label={t('workbench.tabs')}>

@@ -27,6 +27,7 @@ test('desktop settings default, persist and survive corruption (4.1/4.2)', async
     assert.equal(DEFAULT_DESKTOP_SETTINGS.closeBehavior, 'tray');
     assert.equal(DEFAULT_DESKTOP_SETTINGS.stopIdleAgentsOnTrayHide, true);
     assert.equal(DEFAULT_DESKTOP_SETTINGS.confirmBusyClose, true);
+    assert.equal(DEFAULT_DESKTOP_SETTINGS.fileClipboardPathsEnabled, true);
   });
 
   await t.test('writes round-trip through reads', async () => {
@@ -41,6 +42,17 @@ test('desktop settings default, persist and survive corruption (4.1/4.2)', async
     assert.equal(readDesktopSettings(path).confirmBusyClose, false, 'the dialog’s remembered choice persists');
     writeDesktopSettings(path, { ...DEFAULT_DESKTOP_SETTINGS, closeBehavior: 'tray', confirmBusyClose: true });
     assert.equal(readDesktopSettings(path).confirmBusyClose, true);
+  });
+
+  await t.test('file clipboard enhancement defaults on for legacy settings and preserves an explicit opt-out', async () => {
+    writeFileSync(path, JSON.stringify({ notificationsEnabled: true, closeBehavior: 'tray' }), 'utf8');
+    clearDesktopSettingsCacheForTest();
+    assert.equal(readDesktopSettings(path).fileClipboardPathsEnabled, true);
+    await writeDesktopSettingsAsync(path, { ...readDesktopSettings(path), fileClipboardPathsEnabled: false });
+    clearDesktopSettingsCacheForTest();
+    assert.equal(readDesktopSettings(path).fileClipboardPathsEnabled, false);
+    const { isValidDesktopSettings } = await import('../packages/desktop/src/main/desktopSettings.ts');
+    assert.equal(isValidDesktopSettings({ ...DEFAULT_DESKTOP_SETTINGS, fileClipboardPathsEnabled: 'yes' }), false);
   });
 
   await t.test('pi engine selection persists and legacy files gain the default', () => {
@@ -74,7 +86,7 @@ test('desktop settings default, persist and survive corruption (4.1/4.2)', async
     clearDesktopSettingsCacheForTest(); // 外部手改的文件需要重新读盘
     assert.deepEqual(readDesktopSettings(path, configuredDefault), {
       notificationsEnabled: false, closeBehavior: 'quit', stopIdleAgentsOnTrayHide: true, confirmBusyClose: true, conversationStorageDirectory: configuredDefault,
-      keepAwakeWhileRunning: false, autoInstallUpdates: false,
+      keepAwakeWhileRunning: false, autoInstallUpdates: false, fileClipboardPathsEnabled: true,
       piEngine: { mode: 'builtin' }, debugApi: DEFAULT_DESKTOP_SETTINGS.debugApi,
     });
     const custom = join(temp, 'custom');

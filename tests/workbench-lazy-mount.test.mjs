@@ -289,3 +289,27 @@ test('启动时恢复“工作台已打开”偏好仍立即挂载', () => {
 	assert.equal(pane.length, 1, '恢复打开偏好在首个提交内完成挂载');
 	assert.equal(pane[0].props.open, true);
 });
+
+test('图片标签默认加宽，并独立记住用户调整的宽度', () => {
+	const storage = memoryStorage({ 'pi-desktop.workbench-open': 'true', 'pi-desktop.workbench-width': '420' });
+	const { types, getTree } = mountShell(storage);
+	const pane = () => findAll(getTree(), types.WORKBENCH)[0].props;
+	assert.equal(pane().width, 420);
+	pane().onImagePreviewChange(true);
+	assert.ok(pane().width > 600);
+	assert.equal(storage.getItem('pi-desktop.workbench-width'), '420');
+	pane().onWidthChange(700);
+	assert.equal(pane().width, 700);
+	assert.equal(storage.getItem('pi-desktop.workbench-image-width'), '700');
+	pane().onImagePreviewChange(false);
+	assert.equal(pane().width, 420, '切回普通文件或终端时保留原有宽度');
+	pane().onImagePreviewChange(true);
+	assert.equal(pane().width, 700);
+	pane().onToggleExpanded();
+	assert.equal(pane().width, pane().maximumWidth);
+	pane().onToggleExpanded();
+	assert.equal(pane().width, 700);
+	const restored = mountShell(storage);
+	findAll(restored.getTree(), restored.types.WORKBENCH)[0].props.onImagePreviewChange(true);
+	assert.equal(findAll(restored.getTree(), restored.types.WORKBENCH)[0].props.width, 700);
+});

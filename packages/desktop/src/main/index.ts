@@ -284,6 +284,7 @@ function createWindow(options: CreateMainWindowOptions): BrowserWindow {
 	// Remember where the user leaves the window so the next launch opens here.
 	trackWindowState(win, windowStatePath(app.getPath('userData')));
 	rendererWindows.add(win);
+	if (launch.windowMode === 'full') ipc?.attachFileClipboardWindow(win);
 	const publishChromeState = (): void => {
 		if (win.webContents.isDestroyed()) return;
 		win.webContents.send(IPC_CHANNELS.windowChromeStateChanged, { isMaximized: win.isMaximized() });

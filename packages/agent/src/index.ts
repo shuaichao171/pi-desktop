@@ -125,6 +125,7 @@ import { DurableInputQueue } from './inputQueue.ts';
 import { ConversationRunTracker, isConversationRunEntry, latestUnassociatedRunId, readConversationRuns, selectConversationRuns } from './conversationRuns.ts';
 import { sessionTiming } from './sessionMetrics.ts';
 import { requestDesktopConfirmation } from './extensionApproval.ts';
+import { ExtensionWidgets } from './extensionWidgets.ts';
 export type { DesktopApprovalOptions } from './extensionApproval.ts';
 import { requireInputQueueScope, type UiInputQueue, type UiInputQueueScope, type UiInputQueueMutation, type UiInputReceipt, type UiNextInputRequest, type UiSubmitInput } from '../../shared/src/inputFeatures.ts';
 import type { UiSideQuestionAskRequest, UiSideQuestionAnswer } from '../../shared/src/sideQuestions.ts';
@@ -573,6 +574,8 @@ class SingleAgentService {
 	private conversationRuns: ConversationRunTracker | null = null;
 	/** Latest pi-subagents fleet snapshot from the subagent-async widget; null when idle/absent. */
 	private subagentFleet: UiSubagentFleetSnapshot | null = null;
+	private readonly extensionWidgets = new ExtensionWidgets();
+	private extensionWidgetGeneration = 0;
 	private nativeSubagentHistory: CodexSubagentHistory | null = null;
 	private nativeSubagentSaved = new Map<string, { state: string; json: string; record?: CodexSubagentRecord }>();
 	private nativeSubagentSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -676,7 +679,9 @@ class SingleAgentService {
 	getRuntimeSummary(waiting?: UiSessionRuntimeState): UiSessionRuntimeSummary | null {
 		if (!this.state.sessionPath) return null;
 		const failure = this.state.error;
-		const runtime: UiSessionRuntimeState = waiting ?? (this.state.status === 'busy' || this.state.status === 'starting'
+		// Loading history is navigation, not an active turn: marking it running
+		// promotes old rows and reveals them through folded sidebar projects.
+		const runtime: UiSessionRuntimeState = waiting ?? (this.state.status === 'busy'
 			? { phase: 'running' } : failure || this.state.status === 'error'
 				? { phase: 'failed', message: failure || this.state.statusMessage } : { phase: 'idle' });
 		return { cwd: this.cwd, path: this.state.sessionPath, runtime: { ...runtime, subagentRunning: this.subagentsRunning() } };
@@ -809,6 +814,13 @@ class SingleAgentService {
 		}
 	}
 
+	private fireExtensionWidgets(): void {
+		const session = this.runtime?.session;
+		if (!session) return;
+		this.fire({ type: 'extension-widgets', widgets: this.extensionWidgets.snapshot(),
+			sessionId: session.sessionId, sessionPath: session.sessionFile ?? null });
+	}
+
 	/** Remember subagent liveness for the loaded session so the sidebar keeps its
 	 * indicator after the user switches away (background runs outlive the switch).
 	 * Skipped while a session switch is in flight: those widget events belong to
@@ -833,6 +845,7 @@ class SingleAgentService {
 			fileChangeTurns: this.state.fileChangeTurns.map((turn) => ({ runId: turn.runId, items: turn.items.map((file) => ({ ...file })) })),
 			fileChangeActiveRunId: this.state.fileChangeActiveRunId,
 			subagentFleet: this.subagentFleet,
+			extensionWidgets: this.extensionWidgets.snapshot(),
 			backgroundTasks: this.backgroundTasks.map((item) => ({ ...item })),
 		};
 	}
@@ -887,15 +900,15 @@ class SingleAgentService {
 	}
 
 	/** Lazily reads one image a tool produced (read on an image file, MCP image content).
-	 * Same pure-read rules as getMessageAttachment; index addresses image blocks in order. */
+	 * Same pure-read rules as getMessageAttachment; indices match the valid metadata blocks. */
 	getToolResultImage(sessionPath: string, toolCallId: string, index: number): UiAttachment {
 		if (this.lifecycleOperation || this.state.sessionPath !== sessionPath) throw new Error('会话已切换，请重新打开图片');
 		if (!Number.isInteger(index) || index < 0 || index > 99) throw new Error('图片索引无效');
 		const entry = this.runtime?.session.sessionManager.getBranch().find((item) => item.type === 'message' && item.message.role === 'toolResult' && item.message.toolCallId === toolCallId);
 		if (!entry || entry.type !== 'message' || entry.message.role !== 'toolResult') throw new Error('当前分支未找到该工具结果');
 		const content = Array.isArray(entry.message.content) ? entry.message.content : [];
-		const image = content.filter((part) => part?.type === 'image')[index];
-		if (!image || image.type !== 'image' || typeof image.data !== 'string' || !image.data) throw new Error('图片不存在');
+		const image = content.filter(isToolResultImageBlock)[index];
+		if (!image) throw new Error('图片不存在');
 		if (image.data.length > 20 * 1024 * 1024) throw new Error('图片超过单次预览的 20 MiB 限制');
 		if (!/^image\/(?:png|jpeg|webp|gif|avif|bmp)$/i.test(image.mimeType)) throw new Error('不支持的图片类型');
 		return { kind: 'image', name: `${entry.message.toolName}-${index}.${image.mimeType.split('/')[1] ?? 'png'}`, mimeType: image.mimeType, data: image.data };
@@ -1124,7 +1137,7 @@ class SingleAgentService {
 				// 避免历史持久化的 none 这类档位透传成非法 effort（与 setThinkingLevel 共用归一化）。
 				applyCanonicalThinkingLevel(session);
 				await session.compact(args || undefined);
-			} else await session.reload();
+			} else await this.reloadSessionExtensions(session);
 			this.fireReady();
 			this.fire({ type: 'sessions-changed', cwd: this.cwd });
 		} finally {
@@ -1344,7 +1357,7 @@ class SingleAgentService {
 			// SDK reload preserves ModelRuntime, including extension registrations.
 			// Remove them first so disabling an extension removes its providers too.
 			for (const provider of registeredProviders) session.modelRuntime.unregisterProvider(provider);
-			await session.reload();
+			await this.reloadSessionExtensions(session);
 			const result = await session.modelRuntime.refresh({ allowNetwork: false });
 			this.pluginReloadError = null;
 			this.pluginModelError = null;
@@ -1363,6 +1376,18 @@ class SingleAgentService {
 			this.pluginReloadError = `插件重载失败，请修复后重新加载：${errorMessage(error)}`;
 			return [this.pluginReloadError];
 		}
+	}
+
+	private async reloadSessionExtensions(session: PiRuntime['session']): Promise<void> {
+		this.extensionWidgetGeneration++;
+		this.extensionWidgets.clear();
+		this.fireExtensionWidgets();
+		await session.reload({ beforeSessionStart: () => {
+			// reload retains the SDK's original host bindings. Replace the runner's
+			// UI on every reload before it emits session_start, without emitting that
+			// event a second time via bindExtensions.
+			session.extensionRunner.setUIContext(this.createExtensionUiContext(), 'rpc');
+		} });
 	}
 
 	async refreshModelProvider(provider: string, rebind = true): Promise<void> {
@@ -2712,6 +2737,10 @@ class SingleAgentService {
 	private async bindSession(): Promise<void> {
 		const runtime = this.runtime;
 		if (!runtime) return;
+		// session_start restores each extension's own state. Invalidate callbacks
+		// retained by the old extension instance, even when reloading the same session.
+		this.extensionWidgetGeneration++;
+		this.extensionWidgets.clear();
 		if (this.conversationRuns?.manager !== runtime.session.sessionManager) {
 			this.conversationRuns?.finish('interrupted');
 			const manager = runtime.session.sessionManager;
@@ -2746,7 +2775,7 @@ class SingleAgentService {
 						return await runtime.switchSession(path, { ...options, cwdOverride: this.cwd });
 					} finally { release(); }
 				}),
-				reload: () => this.runExtensionSessionAction(runtime, () => runtime.session.reload()),
+				reload: () => this.runExtensionSessionAction(runtime, () => this.reloadSessionExtensions(runtime.session)),
 			},
 			onError: ({ extensionPath, event, error }) => {
 				const message = `Pi 扩展 ${extensionPath}：${error}`;
@@ -2911,6 +2940,9 @@ class SingleAgentService {
 
 	private createExtensionUiContext(): ExtensionUIContext {
 		const request = this.requestExtensionDialog;
+		const session = this.runtime?.session;
+		const sessionId = session?.sessionId;
+		const widgetGeneration = this.extensionWidgetGeneration;
 		return {
 			select: async (title, options, opts) => {
 				const value = await request({ id: randomUUID(), kind: 'select', title, options, timeout: opts?.timeout }, opts?.signal);
@@ -2942,9 +2974,17 @@ class SingleAgentService {
 			setWorkingVisible: () => {},
 			setWorkingIndicator: () => {},
 			setHiddenThinkingLabel: () => {},
-			// pi-subagents rpc mode sends bounded JSON snapshots here instead of TUI
-			// components (PI_SUBAGENT_ASYNC_JSON:/PI_SUBAGENT_INSPECT_JSON:); other keys stay no-ops.
-			setWidget: (key, content) => this.consumeSubagentWidget(key, content),
+			setWidget: (key, content, options) => {
+				// pi-subagents uses these keys as a structured protocol, not display text.
+				// Its shutdown clear must still release liveness during reload.
+				if (key === SUBAGENT_ASYNC_WIDGET_KEY || key === SUBAGENT_INSPECT_WIDGET_KEY) {
+					this.consumeSubagentWidget(key, content);
+					return;
+				}
+				if (!session || this.runtime?.session !== session || session.sessionId !== sessionId
+					|| widgetGeneration !== this.extensionWidgetGeneration) return;
+				if (this.extensionWidgets.set(key, content, options?.placement)) this.fireExtensionWidgets();
+			},
 			setFooter: () => {},
 			setHeader: () => {},
 			setTitle: () => {},
@@ -2969,6 +3009,8 @@ class SingleAgentService {
 	}
 
 	private async teardown(): Promise<void> {
+		this.extensionWidgetGeneration++;
+		this.extensionWidgets.clear();
 		// A handoff link waits for this conversation only; another one never fires it.
 		this.firstPersistHook = null;
 		this.detachBackgroundTasks();
@@ -3061,6 +3103,9 @@ class SingleAgentService {
 		this.publishQueue({ steering: session.getSteeringMessages(), followUp: session.getFollowUpMessages() });
 		this.backgroundTasks = backgroundTaskManager.currentRecords(session.sessionId).map(toUiBackgroundTask);
 		this.fireBackgroundTasks();
+		// session_start widgets arrive before ready can establish the renderer's
+		// session identity. Replay afterwards, also covering reload and branch changes.
+		this.fireExtensionWidgets();
 		if (this.agentBinding?.agentId === 'codex') {
 			if (this.acp?.subagentHistory) this.publishNativeSubagents(this.acp.subagentHistory, session);
 			else this.fireSubagentFleet(this.subagentFleet);
@@ -5293,6 +5338,7 @@ export class AgentService {
 		// A warm context keeps its fleet while in the background, but its widget only
 		// re-emits on change: replay it (or its absence) for the conversation now shown.
 		if (snapshot.sessionId) emit({ type: 'subagent-fleet', fleet: snapshot.subagentFleet ?? null, sessionPath: snapshot.sessionPath });
+		if (snapshot.sessionId) emit({ type: 'extension-widgets', widgets: snapshot.extensionWidgets ?? [], sessionId: snapshot.sessionId, sessionPath: snapshot.sessionPath });
 		if (snapshot.sessionId) emit({ type: 'background-tasks', tasks: snapshot.backgroundTasks ?? [], sessionId: snapshot.sessionId, sessionPath: snapshot.sessionPath });
 		if (snapshot.error) emit({ type: 'error', message: snapshot.error, error: snapshot.errorInfo ?? undefined });
 	}
@@ -5852,6 +5898,14 @@ function toolResultText(value: unknown): Pick<UiToolActivity, 'detail' | 'detail
 	} : {};
 }
 
+/** Metadata and lazy reads must skip the same malformed blocks so indices stay aligned. */
+function isToolResultImageBlock(value: unknown): value is { type: 'image'; data: string; mimeType: string } {
+	if (!value || typeof value !== 'object') return false;
+	const part = value as { type?: unknown; data?: unknown; mimeType?: unknown };
+	return part.type === 'image' && typeof part.data === 'string' && part.data.length > 0
+		&& typeof part.mimeType === 'string' && part.mimeType.length > 0;
+}
+
 /** Metadata for image blocks in a tool result (read on an image file, MCP image content).
  * Payloads never cross IPC with the activity: the renderer lazily calls getToolResultImage,
  * mirroring claude.ai where tool_result images travel as file_uuid references only. */
@@ -5861,11 +5915,8 @@ export function toolResultImages(value: unknown): Pick<UiToolActivity, 'images'>
 	if (!Array.isArray(content)) return { images: null };
 	const images: UiToolResultImage[] = [];
 	for (const part of content) {
-		if (!part || typeof part !== 'object' || (part as { type?: unknown }).type !== 'image') continue;
-		const data = (part as { data?: unknown }).data;
-		const mimeType = (part as { mimeType?: unknown }).mimeType;
-		if (typeof data !== 'string' || !data || typeof mimeType !== 'string' || !mimeType) continue;
-		images.push({ mimeType: mimeType.slice(0, 100), approxBytes: Math.ceil(data.length * 3 / 4) });
+		if (!isToolResultImageBlock(part)) continue;
+		images.push({ mimeType: part.mimeType.slice(0, 100), approxBytes: Math.ceil(part.data.length * 3 / 4) });
 		if (images.length >= MAX_TOOL_RESULT_IMAGES) break;
 	}
 	return { images: images.length > 0 ? images : null };

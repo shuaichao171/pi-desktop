@@ -14,6 +14,7 @@ import { HtmlFilePreview } from './HtmlFilePreview';
 import { ConversationMarkdown } from './ConversationMarkdown';
 import { previewWorkspacePath } from '../filePreviewBase';
 import { preferredEditorId } from '../editorPreference';
+import { ImagePreviewDialog } from './ImagePreviewDialog';
 const OfficeFilePreview = lazy(() => import('./OfficeFilePreview'));
 import './workbenchReading.css';
 import './resultFilePreview.css';
@@ -34,6 +35,7 @@ export function ResultFilePreviewDialog({ target, resolvedPath, onResolved, onCl
 	const titleId = useId();
 	const dialog = useRef<HTMLDialogElement>(null);
 	const closeButton = useRef<HTMLButtonElement>(null);
+	const imageElement = useRef<HTMLImageElement>(null);
 	const moreActions = useRef<HTMLDetailsElement>(null);
 	const mounted = useRef(false);
 	const closed = useRef(false);
@@ -51,7 +53,8 @@ export function ResultFilePreviewDialog({ target, resolvedPath, onResolved, onCl
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [busy, setBusy] = useState<'open' | 'reveal' | 'editor' | null>(null);
 	const [topLine, setTopLine] = useState(1);
-	const [zoom, setZoom] = useState<number | null>(null);
+	const [zoom, setZoom] = useState<number | 'width' | null>(() => embedded ? 'width' : null);
+	const [fullImage, setFullImage] = useState<{ key: string; source: string; trigger: HTMLElement } | null>(null);
 	const [mediaError, setMediaError] = useState(false);
 	const [mode, setMode] = useState<'preview' | 'source'>(target.line ? 'source' : 'preview');
 	const [sourceVisitedKey, setSourceVisitedKey] = useState<string | null>(null);
@@ -76,6 +79,7 @@ export function ResultFilePreviewDialog({ target, resolvedPath, onResolved, onCl
 	useEffect(() => { setMode(target.line ? 'source' : 'preview'); }, [readKey]);
 	useEffect(() => { if (target.line) setMode('source'); }, [target.line, target.column, locationKey]);
 	useEffect(() => { if (preview && sourceView) setSourceVisitedKey(readKey); }, [preview?.kind, sourceView, readKey]);
+	useEffect(() => { setFullImage(null); }, [bridge, readKey, active, retry]);
 
 	function sameContext() {
 		const current = resultFileSessionSnapshot(useChatStore.getState());
@@ -125,7 +129,7 @@ export function ResultFilePreviewDialog({ target, resolvedPath, onResolved, onCl
 
 	useEffect(() => {
 		const currentRequest = ++request.current;
-		setResult(null); setLoadError(null); setActionError(null); setZoom(null); setMediaError(false);
+		setResult(null); setLoadError(null); setActionError(null); setZoom(embedded ? 'width' : null); setMediaError(false);
 		actionLock.current = null; setBusy(null);
 		if (!bridge) {
 			setLoadError(t('filePreview.serviceNotReady'));
@@ -182,7 +186,16 @@ export function ResultFilePreviewDialog({ target, resolvedPath, onResolved, onCl
 			if (actionLock.current === token) { actionLock.current = null; if (isCurrentContext()) setBusy(null); }
 		}
 	}
-	const changeZoom = (delta: number) => setZoom(value => Math.min(4, Math.max(.25, (value ?? 1) + delta)));
+	const changeZoom = (delta: number) => setZoom(value => {
+		const image = imageElement.current;
+		const displayed = image?.naturalWidth ? image.getBoundingClientRect().width / image.naturalWidth : 1;
+		// Continue from the displayed fit scale, rather than jumping from a small
+		// fitted screenshot directly to 125% of its native width.
+		return Math.min(4, Math.max(.05, Math.round(((typeof value === 'number' ? value : displayed) + delta) * 100) / 100));
+	});
+	function openFullImage(trigger: HTMLElement) {
+		if (embedded && activeRef.current && imageSource && isCurrentContext()) setFullImage({ key: readKey, source: imageSource, trigger });
+	}
 	const retryPreview = () => setRetry(value => value + 1);
 	const openLabel = preview?.kind === 'directory' ? t('filePreview.openFolder') : t('filePreview.openFile');
 	function unavailableReason(): string {
@@ -240,8 +253,8 @@ export function ResultFilePreviewDialog({ target, resolvedPath, onResolved, onCl
 					<div className="pd-result-file-preview-view is-source" hidden={!sourceView}>{(sourceView || sourceVisitedKey === readKey) && sourceReader}</div>
 				</> : preview?.kind === 'text' || preview?.kind === 'html' && sourceView ?
 				sourceReader : preview?.kind === 'image' ? <>
-					<div className="pd-result-file-preview-zoom"><button type="button" aria-pressed={zoom === null} onClick={() => setZoom(null)}>{t('filePreview.fitToWindow')}</button><button type="button" aria-pressed={zoom === 1} onClick={() => setZoom(1)}>100%</button><button type="button" aria-label={t('filePreview.zoomOut')} disabled={zoom === .25} onClick={() => changeZoom(-.25)}>−</button><output>{zoom === null ? t('filePreview.fit') : `${Math.round(zoom * 100)}%`}</output><button type="button" aria-label={t('filePreview.zoomIn')} disabled={zoom === 4} onClick={() => changeZoom(.25)}>+</button></div>
-					{mediaError || !imageSource ? <div className="pd-result-file-preview-state" role="alert"><p>{t('filePreview.imageFailed')}</p><button type="button" onClick={retryPreview}>{t('filePreview.retry')}</button></div> : <div className={`pd-result-file-preview-image${zoom === null ? ' is-fit' : ''}`}><img key={`${targetKey}:${retry}`} src={imageSource} alt={name} style={zoom === null ? undefined : { zoom }} onError={() => setMediaError(true)} /></div>}
+					<div className="pd-result-file-preview-zoom"><button type="button" aria-pressed={zoom === 'width'} onClick={() => setZoom('width')}>{t('filePreview.fitToWidth')}</button><button type="button" aria-pressed={zoom === null} onClick={() => setZoom(null)}>{t('filePreview.fitToWindow')}</button><button type="button" aria-pressed={zoom === 1} onClick={() => setZoom(1)}>100%</button><button type="button" aria-label={t('filePreview.zoomOut')} disabled={zoom === .05} onClick={() => changeZoom(-.25)}>−</button><output>{zoom === null ? t('filePreview.fit') : zoom === 'width' ? t('filePreview.fitWidth') : `${Math.round(zoom * 100)}%`}</output><button type="button" aria-label={t('filePreview.zoomIn')} disabled={zoom === 4} onClick={() => changeZoom(.25)}>+</button>{embedded && <button type="button" className="pd-result-file-preview-full-image" disabled={!imageSource || mediaError} onClick={event => openFullImage(event.currentTarget)}><Icon name="expandCorners" width="14" height="14" />{t('filePreview.viewImage')}</button>}</div>
+					{mediaError || !imageSource ? <div className="pd-result-file-preview-state" role="alert"><p>{t('filePreview.imageFailed')}</p><button type="button" onClick={retryPreview}>{t('filePreview.retry')}</button></div> : <div className={`pd-result-file-preview-image${zoom === null ? ' is-fit' : zoom === 'width' ? ' is-width' : ''}`}><img ref={imageElement} key={`${targetKey}:${retry}`} src={imageSource} alt={name} style={typeof zoom === 'number' ? { zoom } : undefined} role={embedded ? 'button' : undefined} tabIndex={embedded ? 0 : undefined} title={embedded ? t('filePreview.viewImage') : undefined} aria-label={embedded ? `${t('filePreview.viewImage')}: ${name}` : undefined} onClick={embedded ? event => openFullImage(event.currentTarget) : undefined} onKeyDown={embedded ? event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); openFullImage(event.currentTarget); } } : undefined} onError={() => setMediaError(true)} /></div>}
 				</> : preview?.kind === 'office' && preview.bytesBase64 && preview.officeFormat ?
 				<Suspense fallback={<div className="pd-result-file-preview-state" role="status">{t('filePreview.loading')}</div>}><OfficeFilePreview key={`${targetKey}:${retry}`} bytesBase64={preview.bytesBase64} format={preview.officeFormat} onPreviewError={previewFailed} /></Suspense> : preview?.kind === 'pdf' && pdfSource && !mediaError ?
 				<iframe className="pd-result-file-preview-pdf" title={`${t('filePreview.pdf')}: ${name}`} src={pdfSource} onError={() => setMediaError(true)} /> : preview?.kind === 'html' && typeof preview.text === 'string' ?
@@ -251,6 +264,7 @@ export function ResultFilePreviewDialog({ target, resolvedPath, onResolved, onCl
 				</div> :
 				<div className="pd-result-file-preview-state"><Icon name={preview?.kind === 'directory' ? 'folder' : 'file'} width="36" height="36" /><strong>{preview?.kind === 'directory' ? t('filePreview.folder') : t('filePreview.none')}</strong><p>{preview?.kind === 'pdf' ? t('filePreview.pdfFailed') : unavailableReason()}</p><button type="button" disabled={!bridge || busy !== null} onClick={() => void act('open')}>{openLabel}</button></div>}
 		</div></ScopedErrorBoundary>
+		{embedded && active && imageSource && fullImage?.key === readKey && fullImage.source === imageSource && <ImagePreviewDialog images={[{ id: readKey, name, attachment: { kind: 'image', name, mimeType: imageSource.slice(5, imageSource.indexOf(';')), data: imageSource.slice(imageSource.indexOf(',') + 1) } }]} initialIndex={0} returnFocus={fullImage.trigger} onClose={() => setFullImage(null)} />}
 	</>;
 	if (embedded) return <section className="pd-result-file-preview is-embedded" aria-labelledby={titleId} onKeyDown={handleKeyDown}>{content}</section>;
 	return createPortal(<dialog ref={dialog} className="pd-result-file-preview" role="dialog" aria-modal="true" aria-labelledby={titleId}

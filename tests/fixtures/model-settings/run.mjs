@@ -273,6 +273,34 @@ try {
     },
     screenshot: async (name) => { assert(/^[a-z0-9-]+$/.test(name), 'Invalid screenshot name'); await settle(); await evaluate('Promise.race([Promise.allSettled(document.getAnimations().filter(a => a.effect?.getTiming().iterations !== Infinity).map(a => a.finished)), new Promise(resolve => setTimeout(resolve, 1000))])'); const result = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false }); await writeFile(join(runDirectory, `${name}.png`), Buffer.from(result.data, 'base64')); logs.steps.push({ screenshot: `${name}.png` }); },
     viewport: async (nextWidth, nextHeight) => { await send('Emulation.setDeviceMetricsOverride', { width: nextWidth, height: nextHeight, deviceScaleFactor: 1, mobile: false }); await settle(); },
+    profileResize: async (name, widths, nextHeight = height) => {
+      assert(/^[a-z0-9-]+$/.test(name) && widths.length > 0 && widths.length <= 240 && widths.every(value => Number.isInteger(value) && value >= 400 && value <= 4000), 'Invalid resize profile');
+      await send('Performance.enable');
+      await send('Profiler.enable');
+      await send('Profiler.setSamplingInterval', { interval: 1000 });
+      const before = await send('Performance.getMetrics');
+      await send('Profiler.start');
+      const frameTimes = [];
+      try {
+        for (const nextWidth of widths) {
+          const started = performance.now();
+          await send('Emulation.setDeviceMetricsOverride', { width: nextWidth, height: nextHeight, deviceScaleFactor: 1, mobile: false });
+          await evaluate('new Promise(resolve => requestAnimationFrame(() => resolve(innerWidth)))');
+          frameTimes.push(performance.now() - started);
+        }
+        await settle();
+      } finally {
+        const { profile } = await send('Profiler.stop');
+        await writeFile(join(runDirectory, `${name}.cpuprofile`), JSON.stringify(profile));
+      }
+      const after = await send('Performance.getMetrics');
+      const old = new Map(before.metrics.map(metric => [metric.name, metric.value]));
+      const metrics = Object.fromEntries(after.metrics.filter(metric => /(?:Duration|Count)$/.test(metric.name)).map(metric => [metric.name, metric.value - (old.get(metric.name) ?? 0)]));
+      const sorted = [...frameTimes].sort((a, b) => a - b);
+      const evidence = { frames: widths.length, metrics, frameTimes, medianFrameMs: sorted[Math.floor(sorted.length / 2)], p95FrameMs: sorted[Math.floor(sorted.length * .95)] };
+      logs.steps.push({ name, evidence });
+      return evidence;
+    },
   };
   const { default: scenarios } = await import(pathToFileURL(resolve(here, option('--scenario', 'scenarios.mjs'))).href);
   await scenarios(review);
