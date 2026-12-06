@@ -64,6 +64,7 @@ test('opening and leaving the file browser retains the same mounted chat that ow
     if (specifier === './src/runtime/remoteStore') return { RemoteProvider: 'RemoteProvider', useRemote: () => remote };
     if (specifier === './src/theme') return { useTheme: () => ({}), space: {}, font: {} };
     if (specifier === './src/i18n') return { t: key => key };
+    if (specifier === './src/runtime/appUpdate') return { checkForAppUpdate: () => {}, watchAppUpdateOnResume: () => ({ remove() {} }) };
     if (specifier.startsWith('./src/screens/')) { const name = specifier.split('/').at(-1); return { [name]: name }; }
     return {};
   } });
