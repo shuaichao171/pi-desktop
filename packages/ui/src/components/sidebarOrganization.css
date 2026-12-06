@@ -259,13 +259,10 @@ body.pd-sidebar-dragging * { cursor: grabbing !important; }
 .pd-sidebar-regions::-webkit-scrollbar { width: 5px; }
 .pd-sidebar-regions::-webkit-scrollbar-thumb { border-radius: var(--pd-radius-pill); background: var(--pd-scrollbar-thumb); }
 .pd-sidebar-region { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
-/* Saved heights are flex bases from whatever window size they were dragged in.
-   An expanded region never grows past its own rows (flexbox hands that spare
-   height to the regions that still scroll instead of leaving it blank inside),
-   and never shrinks below its heading plus about three rows, the same 96px floor
-   the resizer uses, so a small region under a tall one keeps rows visible. */
-.pd-sidebar-region[data-region-id]:not(.is-collapsed) { max-height: max-content; }
-.pd-sidebar-region[data-region-id]:not(.is-collapsed):not(:has(> .pd-sidebar-region-content > .pd-session-empty:only-child)) { min-height: 96px; }
+/* Expanded panes share all remaining height, independently of how many rows
+   happen to be loaded. Intrinsic max-content caps leave trailing titles floating
+   and let flexbox redistribute a sash drag into unrelated panes. */
+.pd-sidebar-region[data-region-id]:not(.is-collapsed) { min-height: 96px; }
 .pd-sidebar-region + .pd-sidebar-region { border-top: 1px solid var(--pd-sidebar-surface); }
 .pd-sidebar-region-heading { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: 6px; padding: 0 6px; border: 0; background: transparent; color: var(--pd-text-weak); font-size: var(--pd-font-sm); font-weight: var(--pd-weight-semibold); letter-spacing: .02em; text-align: left; }
 /* Region titles are filled bars, so each collapsible region stays distinct from the rows under it. */
@@ -309,11 +306,10 @@ body.pd-sidebar-dragging * { cursor: grabbing !important; }
 .pd-sidebar-region-content .pd-session-actions { top: 50%; right: 8px; transform: translateY(-50%); }
 .pd-sidebar-region-content .pd-session-action { width: 20px; height: 20px; }
 .pd-sidebar-region.is-collapsed { flex-basis: 24px !important; }
-/* A region holding only its empty hint shrinks to fit that hint, so the height
-   goes to regions with rows instead of framing a blank block. Its saved height
-   applies again as soon as it has content. */
-.pd-sidebar-region:not(.is-collapsed):has(> .pd-sidebar-region-content > .pd-session-empty:only-child) { flex: 0 0 auto !important; }
-.pd-sidebar-region-content:has(> .pd-session-empty:only-child) { flex: 0 0 auto; min-height: 0; padding-bottom: 4px; }
+/* With every sizeable pane collapsed, put spare space before the final sash
+   (not below the last title). No spacer participates while any pane is open. */
+.pd-sidebar-regions:not(:has(> .pd-sidebar-region[data-region-id]:not(.is-collapsed))) > .pd-sidebar-region-resizer:not(:has(~ .pd-sidebar-region-resizer)),
+.pd-sidebar-regions:not(:has(> .pd-sidebar-region[data-region-id]:not(.is-collapsed), > .pd-sidebar-region-resizer)) > [data-region-id='unassigned-sessions'] { margin-top: auto; }
 .pd-sidebar-region-resizer { position: relative; z-index: 1; flex: 0 0 7px; margin: -1px 12px; cursor: ns-resize; touch-action: none; }
 .pd-sidebar-region-resizer::after { position: absolute; top: 3px; right: 0; left: 0; height: 1px; background: transparent; content: ''; }
 .pd-sidebar-region-resizer:hover::after, .pd-sidebar-region-resizer:active::after { background: var(--pd-brand); }
