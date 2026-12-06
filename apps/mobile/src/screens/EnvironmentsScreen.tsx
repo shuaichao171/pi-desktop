@@ -6,6 +6,7 @@ import { font, radius, space, useTheme } from '../theme';
 import { t } from '../i18n';
 import { QrScanner } from '../components/QrScanner';
 import { Button, FadeIn, Header, SectionLabel, StatusDot, TextAction, TextField } from '../components/ui';
+import { UpdatePill } from '../components/UpdatePill';
 
 interface EnvironmentsScreenProps {
   onBack?: () => void;
@@ -221,7 +222,7 @@ export function EnvironmentsScreen({ onBack, onPaired }: EnvironmentsScreenProps
 
   return (
     <View style={[styles.root, { backgroundColor: theme.bg }]}>
-      <Header title={t('hosts.title')} onBack={onBack} large={!onBack} />
+      <Header title={t('hosts.title')} onBack={onBack} large={!onBack} right={<UpdatePill />} />
       <ScrollView style={styles.flex} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
         {welcome ? (
           <View style={styles.hero}>

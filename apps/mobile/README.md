@@ -44,6 +44,23 @@ cd android
 # -> android/app/build/outputs/apk/release/app-release.apk
 ```
 
+### In-app update
+
+Android release builds check `api.github.com/repos/shuaichao171/pi-desktop/releases/latest` quietly at
+startup, and again after six hours when the app returns from the background. When the newest release carries a
+`Pi-Desktop-Remote-<version>-android-arm64.apk` with a higher stable version than the installed one, a
+"New version X.Y.Z" pill appears in the header of the chats and computers pages; there is no dialog. Tapping
+it downloads the APK into the cache (progress on the pill), the next tap hands it to the system installer,
+which verifies the upload-key signature as usual and installs over the current app. Android 8+ asks once to
+allow installs from this app; coming back without installing leaves the pill on "Install update".
+
+- `app.json` declares `android.permission.REQUEST_INSTALL_PACKAGES`; `expo-file-system` provides the
+  `content://` URI (`getContentUriAsync`) and `expo-intent-launcher` starts the installer. All of this needs a
+  native build, so the first release with the feature still has to be installed once from the desktop's QR code.
+- The check only runs on Android release builds with a stable X.Y.Z version. Expo Go, development builds and
+  iOS never show the pill; offline, rate-limited or failed checks stay silent.
+- APKs in the cache are deleted at the next check once they are no longer the newest release.
+
 ### Version and signing
 
 - The app version is the desktop version from the repository's root `package.json` (`app.config.js`); the

@@ -31,6 +31,7 @@ import { useRemote } from '../runtime/remoteStore';
 import { font, radius, space, useTheme, type MobileTheme } from '../theme';
 import { relativeTime, t } from '../i18n';
 import { Banner, Button, EmptyState, Header, Separator, StatusDot, TextField } from '../components/ui';
+import { UpdatePill } from '../components/UpdatePill';
 import { ProjectDrawer, type ProjectDrawerItem } from '../components/ProjectDrawer';
 import {
   clampDrawerTranslateX,
@@ -559,7 +560,7 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onNewChat, on
     const target = activeEnvironment ?? environments[0] ?? null;
     return (
       <View style={[styles.container, { backgroundColor: theme.bg }]}>
-        <Header title={t('home.title')} large right={hostPill} />
+        <Header title={t('home.title')} large right={<><UpdatePill />{hostPill}</>} />
         {!connecting ? (
           <EmptyState
             title={phase === 'auth-error' ? t('conn.authError') : t('conn.disconnected')}
@@ -612,7 +613,7 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onNewChat, on
 
   return (
     <View style={[styles.container, { backgroundColor: theme.bg }]} {...panResponder.panHandlers}>
-      <Header title={headerTitle} large left={menuButton} right={hostPill} />
+      <Header title={headerTitle} large left={menuButton} right={<><UpdatePill />{hostPill}</>} />
 
       {pendingDialogs.length > 0 ? (
         <Banner text={t('home.pending', { n: pendingDialogs.length })} actionLabel="›" onPress={() => void handleOpenPendingDialog()} />

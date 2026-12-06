@@ -244,6 +244,14 @@ const MESSAGES = {
   'hosts.pairConfirm': { zh: '配对', en: 'Pair' },
   'hosts.pairFailed': { zh: '配对失败', en: 'Pairing failed' },
 
+  // App update (Android release builds; GitHub Releases)
+  'update.available': { zh: '新版本 {version}', en: 'New version {version}' },
+  'update.downloading': { zh: '下载中…', en: 'Downloading…' },
+  'update.downloadingPercent': { zh: '下载中 {percent}%', en: 'Downloading {percent}%' },
+  'update.install': { zh: '安装更新', en: 'Install update' },
+  'update.failed': { zh: '更新失败，点此重试', en: 'Update failed, tap to retry' },
+  'update.hint': { zh: '下载新版本并交给系统安装', en: 'Download the new version, then let the system install it' },
+
   // QR scanner
   'qr.title': { zh: '扫描配对二维码', en: 'Scan pairing QR code' },
   'qr.permission': { zh: '需要相机权限才能扫描电脑上的配对二维码。', en: 'Camera access is needed to scan the pairing QR code.' },

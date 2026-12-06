@@ -12,6 +12,7 @@ import { EnvironmentsScreen } from './src/screens/EnvironmentsScreen';
 import { SessionsScreen } from './src/screens/SessionsScreen';
 import { ChatScreen, type NewConversationDraft } from './src/screens/ChatScreen';
 import { WorkspaceScreen } from './src/screens/WorkspaceScreen';
+import { checkForAppUpdate, watchAppUpdateOnResume } from './src/runtime/appUpdate';
 
 /** Pages pushed on top of the root: the conversation list, or the computers page before anything is paired. */
 type Route = 'chat' | 'files' | 'hosts';
@@ -135,6 +136,13 @@ function MobileShell() {
 }
 
 export default function App() {
+  // Android release builds check GitHub Releases quietly; the header pill is the only notice.
+  useEffect(() => {
+    void checkForAppUpdate();
+    const subscription = watchAppUpdateOnResume();
+    return () => subscription.remove();
+  }, []);
+
   return (
     <SafeAreaProvider>
       <RemoteProvider>
