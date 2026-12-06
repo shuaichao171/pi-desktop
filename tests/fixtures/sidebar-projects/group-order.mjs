@@ -136,6 +136,43 @@ export default async function sidebarGroupOrderScenarios(review) {
   await review.waitFor(`document.querySelectorAll('.pd-sidebar-project-subgroup').length === 3`);
   await review.assert(`JSON.stringify(${order}) === '["group-a","group-c","group-b"]'`, 'Renderer reload preserves the manually dragged project-group order');
 
+  // Renaming uses the same menu from either the group heading or its more button.
+  const savedGroups = `JSON.parse(localStorage.getItem(${q(groupsKey)}))`;
+  async function openRename(id) {
+    await review.click(`${heading(id)} .pd-group-more`);
+    await review.clickText('[role="menuitem"]', '重命名分组');
+    await review.waitFor(`document.activeElement?.id === 'pd-project-group-name'`);
+  }
+  const beforeRename = await review.evaluate(`${savedGroups}`);
+  await openRename('group-a');
+  await review.assert(`document.querySelector('#pd-project-group-name').value === '前端项目' && document.activeElement.selectionStart === 0 && document.activeElement.selectionEnd === 4`, 'Rename pre-fills and selects the current project-group name');
+  await review.fill('#pd-project-group-name', '   ');
+  await review.assert(`document.querySelector('#pd-project-group-name').form.querySelector('[type="submit"]').disabled`, 'Blank project-group names cannot be saved');
+  await review.fill('#pd-project-group-name', '不保存的名称');
+  await review.clickText('.pd-sidebar-form-actions button', '取消');
+  await review.assert(`JSON.stringify(${savedGroups}) === ${q(JSON.stringify(beforeRename))}`, 'Cancelling rename leaves all project groups unchanged');
+
+  await openRename('group-a');
+  await review.fill('#pd-project-group-name', '  前端与工具 🛠  ');
+  await review.key('Enter');
+  await review.waitFor(`!document.querySelector('#pd-project-group-name') && document.querySelector(${q(toggle('group-a'))}).textContent.includes('前端与工具 🛠')`);
+  const expectedRename = beforeRename.map(group => group.id === 'group-a' ? { ...group, name: '前端与工具 🛠' } : group);
+  await review.assert(`JSON.stringify(${savedGroups}) === ${q(JSON.stringify(expectedRename))}`, 'Rename trims the name and preserves group IDs, member projects and group order');
+
+  await openRename('group-c');
+  await review.fill('#pd-project-group-name', '空组改名');
+  await review.clickText('.pd-sidebar-form-actions button', '保存');
+  await review.assert(`${savedGroups}.find(group => group.id === 'group-c').name === '空组改名' && ${savedGroups}.find(group => group.id === 'group-c').projects.length === 0`, 'Empty project groups can also be renamed');
+  await openRename('group-a');
+  await review.fill('#pd-project-group-name', 'Escape 不保存');
+  await review.key('Escape');
+  await review.waitFor(`!document.querySelector('#pd-project-group-name')`);
+  await review.assert(`${savedGroups}.find(group => group.id === 'group-a').name === '前端与工具 🛠'`, 'Escape cancels rename without changing the saved name');
+
+  await review.reloadWithFixture(`(${installSidebarGroupOrderFixture.toString()})(null);`);
+  await review.waitFor(`document.querySelectorAll('.pd-sidebar-project-subgroup').length === 3`);
+  await review.assert(`document.querySelector(${q(toggle('group-a'))}).textContent.includes('前端与工具 🛠') && document.querySelector(${q(toggle('group-c'))}).textContent.includes('空组改名')`, 'Renamed project groups survive renderer reload');
+
   // Single group does not advertise drag affordance or start a drag.
   await review.reloadWithFixture(`(${installSidebarGroupOrderFixture.toString()})(${q([seed[0]])});`);
   await review.waitFor(`document.querySelectorAll('.pd-sidebar-project-subgroup').length === 1`);

@@ -24,6 +24,7 @@ import { ProjectCreationDialog } from './ProjectCreationDialog';
 import { ProjectRemovalDialog, type ProjectRemovalSummary } from './ProjectRemovalDialog';
 import { advanceRecentlyViewed, assignProjectToGroup, buildSidebarGroups, buildSidebarProjectGroups, clearPinnedProjects, collectSidebarSessions, groupSidebarProjects, groupSessionsByDate, mergeSidebarProjectOrder, moveProjectToGroupPosition, moveSidebarProjectGroup, orderSidebarProjects, readPinnedProjects, readSidebarPreferences, readSidebarProjectGroups, reorderSidebarProjectPositions, saveSidebarPreferences, saveSidebarProjectGroups, selectProjectSessionRows, selectSidebarSessions, sidebarProjectPaths, sidebarWorkspaceKey, splitSidebarProjects, type SidebarPreferences, type SidebarSession } from '../sidebarOrganization';
 import { isSidebarSectionVisible, toggleSidebarSectionVisible, useSidebarSectionLayout, type SidebarSectionId } from '../sidebarSections';
+import { resizeSidebarRegions } from '../sidebarRegionResize';
 import { HoverTooltip } from './HoverTooltip';
 import { SESSION_PREVIEW_OPEN_DELAY_MS, SessionHoverPreview } from './SessionHoverPreview';
 import { Icon, type IconName } from './Icons';
@@ -48,6 +49,7 @@ type Popup = { anchor: HTMLElement; trigger?: HTMLElement; point?: ContextMenuPo
 	| { kind: 'loaded-session'; workspace: string; path: string | null }
 	| { kind: 'rename-loaded-session'; path: string }
 	| { kind: 'project-group'; groupId: string; name: string }
+	| { kind: 'rename-project-group'; groupId: string }
 	| { kind: 'project'; workspace: string }
 	| { kind: 'edit-group'; group?: UiSessionGroup }
 	| { kind: 'rename-project'; workspace: string }
@@ -150,9 +152,11 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const [groups, setGroups] = useState<UiSessionGroup[]>([]);
 	const [projectGroupItems, setProjectGroupItems] = useState(() => readSidebarProjectGroups());
 	const [sectionLayout, setSectionLayout] = useSidebarSectionLayout();
+	const resizeCleanup = useRef<(() => void) | null>(null);
 	const [groupsLoading, setGroupsLoading] = useState(true);
 	const [groupsError, setGroupsError] = useState(false);
 	const [archived, setArchived] = useState(false);
+	useEffect(() => () => resizeCleanup.current?.(), [visible, archived, focusedChats]);
 	const [priorityFilter, setPriorityFilter] = useState<FocusedSessionFilter>('all');
 	const platform = useChatStore(s => s.appInfo?.platform);
 	const focusKeys = bindingKeysFor('focusChats');
@@ -993,18 +997,43 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		setPopup(current => current?.kind === 'region' && current.regionId === key ? null : current);
 		setSectionLayout(current => ({ ...current, collapsed: current.collapsed.includes(key) ? current.collapsed.filter(id => id !== key) : [...current.collapsed, key] }));
 	}
-	function resizeRegionPair(upper: string, lower: string, startY: number, event: ReactPointerEvent) {
-		const start = { y: startY, upper: sectionLayout.heights[upper] ?? 200, lower: sectionLayout.heights[lower] ?? 200 };
+	function resizeRegionPair(upper: string, lower: string, event: ReactPointerEvent<HTMLDivElement>) {
+		if (event.button !== 0 || !event.isPrimary) return;
+		resizeCleanup.current?.();
+		const target = event.currentTarget, pointerId = event.pointerId, startY = event.clientY;
+		const regions = Array.from(target.parentElement?.querySelectorAll<HTMLElement>(':scope > .pd-sidebar-region[data-region-id]') ?? []).map(node => ({
+			id: node.dataset.regionId!, height: node.getBoundingClientRect().height,
+			minHeight: parseFloat(getComputedStyle(node).minHeight) || 0, collapsed: node.classList.contains('is-collapsed'),
+		}));
+		if (!resizeSidebarRegions(regions, upper, lower, 0)) return;
+		event.preventDefault();
+		const originalHeights = sectionLayout.heights;
 		const move = (pointer: PointerEvent) => {
-			const delta = pointer.clientY - start.y;
-			const nextUpper = Math.max(96, Math.min(700, start.upper + delta));
-			const nextLower = Math.max(96, Math.min(700, start.lower - delta));
-			setSectionLayout(current => ({ ...current, heights: { ...current.heights, [upper]: nextUpper, [lower]: nextLower } }));
+			if (pointer.pointerId !== pointerId) return;
+			const heights = resizeSidebarRegions(regions, upper, lower, pointer.clientY - startY);
+			if (heights) setSectionLayout(current => ({ ...current, heights: { ...current.heights, ...heights } }));
 		};
-		const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
+		const cleanup = () => {
+			window.removeEventListener('pointermove', move);
+			window.removeEventListener('pointerup', up);
+			window.removeEventListener('pointercancel', cancel);
+			window.removeEventListener('blur', cancel);
+			window.removeEventListener('keydown', key);
+			target.removeEventListener('lostpointercapture', cancel);
+			if (target.hasPointerCapture(pointerId)) target.releasePointerCapture(pointerId);
+			resizeCleanup.current = null;
+		};
+		const cancel = () => { cleanup(); setSectionLayout(current => ({ ...current, heights: originalHeights })); };
+		const up = (pointer: PointerEvent) => { if (pointer.pointerId === pointerId) cleanup(); };
+		const key = (keyboard: KeyboardEvent) => { if (keyboard.key === 'Escape') { keyboard.preventDefault(); cancel(); } };
 		window.addEventListener('pointermove', move);
-		window.addEventListener('pointerup', up, { once: true });
-		event.currentTarget.setPointerCapture?.(event.pointerId);
+		window.addEventListener('pointerup', up);
+		window.addEventListener('pointercancel', cancel);
+		window.addEventListener('blur', cancel);
+		window.addEventListener('keydown', key);
+		target.addEventListener('lostpointercapture', cancel);
+		target.setPointerCapture(pointerId);
+		resizeCleanup.current = cleanup;
 	}
 	const limitOf = (key: string) => sectionLimits[key] ?? SECTION_PAGE_SIZE;
 	function showMoreSessions(key: string) {
@@ -1382,7 +1411,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 			event.stopPropagation();
 			openRegionMenu(event.currentTarget);
 		}}><Icon name="chevronRight" width="13" height="13" className={!isCollapsed ? 'is-expanded' : ''} /><span>{title}</span></button>;
-		return <section className={`pd-sidebar-region${isCollapsed ? ' is-collapsed' : ''}`} key={id} data-region-id={id} data-project-group-target={id === 'ungrouped-projects' ? '' : undefined} style={{ flex: isCollapsed ? '0 0 24px' : `1 1 ${height}px` }}
+		return <section className={`pd-sidebar-region${isCollapsed ? ' is-collapsed' : ''}`} key={id} data-region-id={id} data-project-group-target={id === 'ungrouped-projects' ? '' : undefined} style={{ flex: isCollapsed ? '0 0 24px' : `${height} 1 ${height}px` }}
 			onContextMenu={(event) => {
 				if (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"], .pd-session-item, .pd-sidebar-group-heading')) return;
 				event.preventDefault();
@@ -1399,7 +1428,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		</section>;
 	}
 	function resizer(upper: string, lower: string) {
-		return <div className="pd-sidebar-region-resizer" role="separator" aria-orientation="horizontal" aria-label={`${t('sidebar.resizeSection')}: ${upper}, ${lower}`} onPointerDown={event => resizeRegionPair(upper, lower, event.clientY, event)} />;
+		return <div className="pd-sidebar-region-resizer" role="separator" aria-orientation="horizontal" aria-label={`${t('sidebar.resizeSection')}: ${upper}, ${lower}`} onPointerDown={event => resizeRegionPair(upper, lower, event)} />;
 	}
 	const loadedTitle = (path: string | null) => {
 		const session = path ? sessionByPath.get(path) : undefined;
@@ -1523,7 +1552,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		{drag && (ghostSession || ghostGroup || ghostProject || ghostProjectGroup) && <div className="pd-sidebar-drag-ghost" style={{ left: drag.ghost.x, top: drag.ghost.y, width: drag.ghost.width }} aria-hidden>
 			{ghostProject ? <><Icon name={pinnedWorkspaceSet.has(ghostProject) ? 'pin' : 'folder'} width="14" height="14" /><span>{projectDisplayName(ghostProject)}</span></> : ghostProjectGroup ? <><Icon name="layers" width="14" height="14" /><span>{ghostProjectGroup.name}</span></> : ghostGroup ? <><Icon name="hash" width="14" height="14" /><span>{ghostGroup.name}</span></> : <span>{titleOf(ghostSession!)}</span>}
 		</div>}
-		<ExitPresence show={Boolean(popup)} surface="pd-sidebar-popover">{popup && <SidebarPopover key={popup.kind} anchor={popup.anchor} trigger={popup.trigger} point={popup.point} label={t(popup.kind === 'region' ? 'sidebar.regionActions' : popup.kind === 'rename-loaded-session' ? 'sidebar.rename' : popup.kind === 'filter' ? 'sidebar.viewOptions' : popup.kind === 'rename-project' ? 'sidebar.projectNicknameEdit' : popup.kind === 'add-custom-command' ? 'sidebar.customCommandAdd' : popup.kind === 'add-custom-open' ? 'sidebar.customOpenAdd' : popup.kind === 'rename-custom-entry' ? 'sidebar.customRename' : popup.kind === 'edit-group' ? popup.group ? 'sidebar.renameGroup' : 'sidebar.newGroup' : popup.kind === 'project-group' ? 'sidebar.groupActions' : popup.kind === 'project' ? 'sidebar.projectActions' : 'sidebar.menuTitle')} dialog={popup.kind === 'rename-loaded-session' || popup.kind === 'edit-group' || popup.kind === 'rename-project' || popup.kind === 'add-custom-command' || popup.kind === 'add-custom-open' || popup.kind === 'rename-custom-entry'} className={popup.kind === 'region' || popup.kind === 'loaded-session' || popup.kind === 'session' || popup.kind === 'project' || popup.kind === 'project-group' ? 'pd-context-menu' : undefined} onClose={() => setPopup(null)}>
+		<ExitPresence show={Boolean(popup)} surface="pd-sidebar-popover">{popup && <SidebarPopover key={popup.kind} anchor={popup.anchor} trigger={popup.trigger} point={popup.point} label={t(popup.kind === 'region' ? 'sidebar.regionActions' : popup.kind === 'rename-project-group' ? 'sidebar.renameGroup' : popup.kind === 'rename-loaded-session' ? 'sidebar.rename' : popup.kind === 'filter' ? 'sidebar.viewOptions' : popup.kind === 'rename-project' ? 'sidebar.projectNicknameEdit' : popup.kind === 'add-custom-command' ? 'sidebar.customCommandAdd' : popup.kind === 'add-custom-open' ? 'sidebar.customOpenAdd' : popup.kind === 'rename-custom-entry' ? 'sidebar.customRename' : popup.kind === 'edit-group' ? popup.group ? 'sidebar.renameGroup' : 'sidebar.newGroup' : popup.kind === 'project-group' ? 'sidebar.groupActions' : popup.kind === 'project' ? 'sidebar.projectActions' : 'sidebar.menuTitle')} dialog={popup.kind === 'rename-project-group' || popup.kind === 'rename-loaded-session' || popup.kind === 'edit-group' || popup.kind === 'rename-project' || popup.kind === 'add-custom-command' || popup.kind === 'add-custom-open' || popup.kind === 'rename-custom-entry'} className={popup.kind === 'region' || popup.kind === 'loaded-session' || popup.kind === 'session' || popup.kind === 'project' || popup.kind === 'project-group' ? 'pd-context-menu' : undefined} onClose={() => setPopup(null)}>
 			{popup.kind === 'region' && <>
 				{menuItem({ icon: 'eye', label: t('sidebar.views'), submenu: 'views', action: 'section-views' })}
 			</>}
@@ -1648,7 +1677,20 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 				<input id="pd-custom-rename" autoFocus value={customRenameDraft} maxLength={80} onChange={(event) => setCustomRenameDraft(event.target.value)} />
 				<div className="pd-sidebar-form-actions"><button type="button" onClick={() => { setPopup(null); popup.anchor.focus(); }}>{t('sidebar.cancel')}</button><button type="submit">{t('sidebar.save')}</button></div>
 			</form>}
+			{popup.kind === 'rename-project-group' && <form onSubmit={event => {
+				event.preventDefault();
+				const name = groupDraft.trim();
+				if (!name || pending) return;
+				const groupId = popup.groupId;
+				setProjectGroupItems(current => current.map(group => group.id === groupId ? { ...group, name } : group));
+				setPopup(null);
+			}}>
+				<label htmlFor="pd-project-group-name">{t('sidebar.renameGroup')}</label>
+				<input id="pd-project-group-name" autoFocus maxLength={80} value={groupDraft} disabled={pending} placeholder={t('sidebar.groupName')} onChange={event => setGroupDraft(event.target.value)} onFocus={event => event.currentTarget.select()} onKeyDown={event => { if (event.key === 'Enter' && event.nativeEvent.isComposing) event.preventDefault(); }} />
+				<div className="pd-sidebar-form-actions"><button type="button" onClick={() => setPopup(null)}>{t('sidebar.cancel')}</button><button type="submit" disabled={!groupDraft.trim() || pending}>{t('sidebar.save')}</button></div>
+			</form>}
 			{popup.kind === 'project-group' && <>
+				{menuItem({ icon: 'pencil', label: t('sidebar.renameGroup'), shortcut: 'R', disabled: pending, onSelect: () => { setGroupDraft(projectGroupItems.find(group => group.id === popup.groupId)?.name ?? popup.name); setPopup({ kind: 'rename-project-group', groupId: popup.groupId, anchor: popup.trigger ?? popup.anchor }); } })}
 				{menuItem({ icon: 'trash', label: t('sidebar.dissolveGroup'), shortcut: 'D', disabled: pending, onSelect: () => { const groupId = popup.groupId; setPopup(null); setProjectGroupItems(current => current.filter(group => group.id !== groupId)); } })}
 				<p className="pd-sidebar-menu-note">{t('sidebar.dissolveProjectGroupHint')}</p>
 				<hr />

@@ -68,9 +68,9 @@ const measure = `(() => {
 // (groups 646 / ungrouped 148 / unassigned 114) shown in a 1089x724 window.
 const SAVED_LAYOUT = { heights: { 'project-groups': 646.4, 'ungrouped-projects': 148, 'unassigned-sessions': 113.6 }, groupProjects: ['Alpha', 'Bravo'] };
 const CASES = [
-  { name: '1440x900', width: 1440, height: 900, layout: null, roomy: true },
+  { name: '1440x900', width: 1440, height: 900, layout: null },
   { name: '1089x724-saved', width: 1089, height: 724, layout: SAVED_LAYOUT },
-  { name: '1440x640', width: 1440, height: 640, layout: null, roomy: true },
+  { name: '1440x640', width: 1440, height: 640, layout: null },
   { name: '900x560', width: 900, height: 560, layout: null },
   // MAIN_WINDOW_MIN_HEIGHT is 520; below 880px wide the sidebar becomes a drawer.
   { name: '900x520-saved', width: 900, height: 520, layout: SAVED_LAYOUT },
@@ -80,7 +80,7 @@ export default async function sidebarDensityScenarios(review) {
   await review.waitFor('window.__modelReview?.ready === true && Boolean(document.querySelector(".pd-activity-bar"))');
   await review.reducedMotion(true);
   const theme = await review.evaluate('document.documentElement.dataset.theme === "light" ? "light" : "dark"');
-  for (const { name, width, height, layout, roomy } of CASES) {
+  for (const { name, width, height, layout } of CASES) {
     await review.viewport(width, height);
     await review.reloadWithFixture(`(${installSidebarDensityFixture.toString()})(${JSON.stringify(layout)});`);
     await review.waitFor(`document.querySelectorAll('.pd-session-item[data-session-path*="loose-"]').length > 0 && document.querySelectorAll('.pd-session-more').length >= 3`);
@@ -89,9 +89,9 @@ export default async function sidebarDensityScenarios(review) {
     await review.assert(`(() => { const m = ${metrics}; return m.rowHeight === 22 && m.moreOuter === m.rowHeight; })()`, `${name}: "show more" takes exactly one 22px conversation row`);
     await review.assert(`(() => { const loose = ${metrics}.regions.find(region => region.id === 'unassigned-sessions'); return loose.height >= 96 && loose.visibleRows >= 2; })()`, `${name}: the bottom unassigned region keeps its heading and at least two rows`);
     await review.assert(`${metrics}.looseMoreVisible`, `${name}: the unassigned "show more" row is visible and clickable without scrolling`);
-    // Nothing scrolls into view underneath the pinned "show more" row.
-    await review.assert(`(() => { const content = document.querySelector('[data-region-id="unassigned-sessions"] > .pd-sidebar-region-content'), more = content.querySelector(':scope > .pd-session-more'), outer = content.getBoundingClientRect(), inner = more.getBoundingClientRect(); return outer.bottom - inner.bottom < 1; })()`, `${name}: the pinned "show more" row sits flush with the region bottom`);
-    if (roomy) await review.assert(`(() => { const content = document.querySelector('[data-region-id="unassigned-sessions"] > .pd-sidebar-region-content'); return content.scrollHeight <= content.clientHeight + 1 && content.querySelector(':scope > .pd-session-more').getBoundingClientRect().bottom >= content.getBoundingClientRect().bottom - 1; })()`, `${name}: a roomy unassigned region shrinks to its rows instead of leaving blank space`);
+    // Pin pagination only while content overflows; otherwise it follows the rows.
+    await review.assert(`(() => { const content = document.querySelector('[data-region-id="unassigned-sessions"] > .pd-sidebar-region-content'), more = content.querySelector(':scope > .pd-session-more'), outer = content.getBoundingClientRect(), inner = more.getBoundingClientRect(); return content.scrollHeight <= content.clientHeight + 1 || Math.abs(outer.bottom - inner.bottom) < 1; })()`, `${name}: an overflowing region pins "show more" flush with the bottom`);
+    await review.assert(`(() => { const column = document.querySelector('.pd-sidebar-regions').getBoundingClientRect(), region = document.querySelector('[data-region-id="unassigned-sessions"]').getBoundingClientRect(); return Math.abs(column.bottom - region.bottom) < 1; })()`, `${name}: the bottom region fills the sidebar instead of leaving space below its rows`);
     // The fade above the pinned row appears only while rows scroll beneath it.
     await review.assert(`(() => { const content = document.querySelector('[data-region-id="unassigned-sessions"] > .pd-sidebar-region-content'), more = content.querySelector(':scope > .pd-session-more'); const overflowing = content.scrollHeight > content.clientHeight + 1; return getComputedStyle(more.querySelector(':scope > span'), '::after').opacity === (overflowing ? '1' : '0'); })()`, `${name}: the fade above "show more" tracks whether rows scroll beneath it`);
     await review.screenshot(`density-${theme}-${name}`);
