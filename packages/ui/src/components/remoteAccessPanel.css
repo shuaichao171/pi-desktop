@@ -56,17 +56,9 @@
 .pd-remote-unreachable { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; background: color-mix(in srgb, var(--pd-warning, #f59e0b) 8%, transparent); }
 .pd-remote-unreachable p { flex: 1 1 260px; margin: 0; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); line-height: 1.5; }
 
-/* 手机远控 page: "install the app" beside "pairing" when there is room, stacked otherwise. */
+/* 手机远控 page: pairing occupies the main column; installation lives in the sidebar. */
 .pd-remote-panel.is-page { container-type: inline-size; gap: 24px; }
 .pd-remote-connect { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; }
-.pd-remote-connect.has-paired-devices { grid-template-columns: minmax(0, 1fr); }
-.pd-remote-app-download > summary { padding: 10px 0; cursor: pointer; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); }
-.pd-remote-app-download > .pd-settings-group { margin-top: 10px; }
-.is-page .pd-remote-app-download .pd-remote-app-card { flex-direction: row; text-align: left; align-items: flex-start; }
-.is-page .pd-remote-app-download .pd-remote-app-copy { align-items: flex-start; }
-@container (min-width: 820px) {
-	.pd-remote-connect { grid-template-columns: minmax(0, 340px) minmax(0, 1fr); gap: 24px; align-items: start; }
-}
 .pd-remote-app-card { display: flex; align-items: flex-start; gap: 14px; padding: 14px; }
 .pd-remote-qr-frame.is-compact { padding: 8px; }
 .pd-remote-qr-frame.is-compact svg { width: 144px; height: 144px; }
@@ -103,15 +95,6 @@
 .is-page .pd-settings-group-head h3 { color: var(--pd-text); font-size: calc(var(--pd-font-base) + 2px); }
 .is-page .pd-settings-group-head p { font-size: var(--pd-font-caption); }
 .is-page .pd-settings-group-body { border-radius: 16px; }
-.pd-remote-connect > .pd-settings-group > .pd-settings-group-head h3 { display: flex; align-items: center; gap: 9px; }
-.pd-remote-connect > .pd-settings-group > .pd-settings-group-head h3::before { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; background: color-mix(in srgb, var(--pd-brand) 12%, transparent); color: var(--pd-brand); font-size: var(--pd-font-xs); content: '01'; }
-.pd-remote-connect > .pd-settings-group:last-child > .pd-settings-group-head h3::before { content: '02'; }
-.pd-remote-connect.has-paired-devices > .pd-settings-group > .pd-settings-group-head h3::before { content: none; }
-.is-page .pd-remote-app-card { flex-direction: column; align-items: center; gap: 20px; padding: 24px; text-align: center; }
-.is-page .pd-remote-app-copy { align-items: center; gap: 7px; }
-.is-page .pd-remote-app-copy strong { font-size: calc(var(--pd-font-base) + 2px); }
-.is-page .pd-remote-app-copy p { font-size: var(--pd-font-caption); line-height: 1.7; }
-.is-page .pd-remote-app-copy .pd-remote-qr-actions { justify-content: center; }
 .is-page .pd-remote-pairing-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: 16px 12px; }
 .is-page .pd-remote-pairing-fields .is-device { grid-column: 1 / -1; }
 .is-page .pd-remote-pairing-fields > button { grid-column: 1 / -1; justify-self: start; }
@@ -147,7 +130,6 @@
 .pd-remote-advanced > .pd-remote-feedback { margin: 0 0 18px; }
 .is-page > .pd-remote-feedback { margin: 0; padding: 12px 16px; border-radius: 10px; border: 1px solid var(--pd-danger-border); background: var(--pd-danger-surface); overflow-wrap: anywhere; }
 @container (max-width: 600px) {
-  .is-page .pd-remote-app-download .pd-remote-app-card { flex-direction: column; }
   .is-page .pd-remote-status-card { flex-wrap: wrap; padding: 20px; }
   .is-page .pd-remote-service-actions { flex: 1 1 100%; flex-direction: row; justify-content: space-between; align-items: center; }
   .pd-remote-metrics { grid-template-columns: 1fr 1fr; padding: 18px 20px; row-gap: 18px; }

@@ -46,8 +46,14 @@ import { WebRtcHost } from './webRtcHost.ts';
 import { RelayHost, type RelayHostConfig } from './relayHost.ts';
 import { normalizeRelayUrl, relayRemoteOrigin, RELAY_PROTOCOL, type RemoteRelayRoute } from '@pidesktop/shared/remoteRelay';
 import { relayJoinToken } from '@pidesktop/shared/remoteRelayCrypto';
+import { normalizeDirectoryRoute } from '@pidesktop/shared/remoteDirectory';
+import { DirectoryPublisher, directoryRoute, createDirectoryIdentityProof } from './directoryPublisher.ts';
 
 interface PersistedRemoteAccessConfig {
+  readonly remoteMode?: 'directory' | 'legacy';
+  readonly directoryUrl?: string;
+  readonly directoryRegistrationToken?: string;
+  readonly directorySigningKey?: string;
   readonly version: 1;
   readonly enabled: boolean;
   readonly port: number;
@@ -70,6 +76,13 @@ interface PersistedRemoteAccessConfig {
 
 const DEFAULT_WEBRTC_SIGNALING_URL = process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL ?? '';
 const DEFAULT_RELAY_URL = process.env.PI_DESKTOP_DEFAULT_RELAY_URL ?? '';
+const DEFAULT_DIRECTORY_URL = process.env.PI_DESKTOP_DEFAULT_DIRECTORY_URL ?? '';
+const effectiveDirectoryUrl = (config: PersistedRemoteAccessConfig) => config.directoryUrl ?? DEFAULT_DIRECTORY_URL;
+const isDirectoryMode = (config: PersistedRemoteAccessConfig) => config.remoteMode !== 'legacy';
+function withDirectoryIdentity(config: PersistedRemoteAccessConfig): PersistedRemoteAccessConfig {
+  if (!isDirectoryMode(config) || config.directorySigningKey) return config;
+  return { ...config, directorySigningKey: generateKeyPairSync('ed25519').privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64') };
+}
 const effectiveRelayUrl = (config: PersistedRemoteAccessConfig) => config.relayUrl ?? DEFAULT_RELAY_URL;
 
 function withRelayIdentity(config: PersistedRemoteAccessConfig): PersistedRemoteAccessConfig {
@@ -139,6 +152,7 @@ function buildWebRtcRegistration(config: PersistedRemoteAccessConfig): {
 
 const DEFAULT_CONFIG = (): PersistedRemoteAccessConfig => ({
   version: 1,
+  remoteMode: 'directory',
   enabled: false,
   port: DEFAULT_REMOTE_ACCESS_PORT,
   exposureMode: 'lan',
@@ -155,6 +169,10 @@ function isPersistedConfig(value: unknown): value is PersistedRemoteAccessConfig
   const c = value as Partial<PersistedRemoteAccessConfig>;
   return (
     c.version === 1 &&
+    (c.remoteMode === undefined || c.remoteMode === 'directory' || c.remoteMode === 'legacy') &&
+    (c.directoryUrl === undefined || typeof c.directoryUrl === 'string') &&
+    (c.directoryRegistrationToken === undefined || typeof c.directoryRegistrationToken === 'string') &&
+    (c.directorySigningKey === undefined || typeof c.directorySigningKey === 'string') &&
     typeof c.enabled === 'boolean' &&
     typeof c.port === 'number' &&
     Number.isInteger(c.port) &&
@@ -181,6 +199,8 @@ function toStoredConfig(config: PersistedRemoteAccessConfig): PersistedRemoteAcc
   return {
     ...config,
     cloudflareTunnelToken: encryptSecret(config.cloudflareTunnelToken),
+    ...(config.directorySigningKey ? { directorySigningKey: encryptSecret(config.directorySigningKey) } : {}),
+    ...(config.directoryRegistrationToken ? { directoryRegistrationToken: encryptSecret(config.directoryRegistrationToken) } : {}),
     ...(config.webRtcSigningKey ? { webRtcSigningKey: encryptSecret(config.webRtcSigningKey) } : {}),
     ...(config.webRtcRegistrationToken ? { webRtcRegistrationToken: encryptSecret(config.webRtcRegistrationToken) } : {}),
     ...(config.relaySigningKey ? { relaySigningKey: encryptSecret(config.relaySigningKey) } : {}),
@@ -258,6 +278,14 @@ function normalizeConfigPatch(
     throw new Error('远程访问配置参数无效 / Invalid remote access configuration');
   }
   const input = patch as Partial<UiRemoteAccessConfig>;
+  const remoteMode = input.remoteMode ?? current.remoteMode ?? 'directory';
+  if (remoteMode !== 'directory' && remoteMode !== 'legacy') throw new Error('Invalid remote mode');
+  const directoryUrl = typeof input.directoryUrl === 'string'
+    ? input.directoryUrl.trim() && normalizeDirectoryRoute({ url: input.directoryUrl.trim(), publicKey: '0'.repeat(64), readToken: '0'.repeat(64) }).url
+    : current.directoryUrl;
+  const directoryTokenInput = typeof input.directoryRegistrationToken === 'string' ? input.directoryRegistrationToken.trim() : undefined;
+  if (directoryTokenInput && !/^[A-Za-z0-9_.-]{32,256}$/.test(directoryTokenInput)) throw new Error('地址同步注册密钥需要 32–256 个字母、数字、下划线、点或连字符');
+  const directoryRegistrationToken = directoryTokenInput ?? ((directoryUrl ?? DEFAULT_DIRECTORY_URL) === effectiveDirectoryUrl(current) ? current.directoryRegistrationToken : undefined);
   const port = input.port === undefined ? current.port : Number(input.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('端口无效（1-65535）/ Invalid port (1-65535)');
@@ -297,7 +325,7 @@ function normalizeConfigPatch(
   }
   const savedToken = effectiveUrl === effectiveWebRtcUrl(current) ? current.webRtcRegistrationToken : undefined;
   const webRtcRegistrationToken = tokenInput || savedToken;
-  if (effectiveUrl && effectiveUrl !== DEFAULT_WEBRTC_SIGNALING_URL && !webRtcRegistrationToken) {
+  if (remoteMode === 'legacy' && effectiveUrl && effectiveUrl !== DEFAULT_WEBRTC_SIGNALING_URL && !webRtcRegistrationToken) {
     throw new Error('请填写 VPS 的 WebRTC 注册密钥');
   }
   const relayUrl = typeof input.relayUrl === 'string'
@@ -306,8 +334,12 @@ function normalizeConfigPatch(
   const relayTokenInput = typeof input.relayRegistrationToken === 'string' ? input.relayRegistrationToken.trim() : '';
   if (relayTokenInput && !/^[A-Za-z0-9_.-]{32,256}$/.test(relayTokenInput)) throw new Error('中继注册密钥需要 32–256 个字母、数字、下划线、点或连字符');
   const relayRegistrationToken = relayTokenInput || (effectiveRelay === effectiveRelayUrl(current) ? current.relayRegistrationToken : undefined);
-  return withRelayIdentity(withWebRtcIdentity({
+  return withDirectoryIdentity(withRelayIdentity(withWebRtcIdentity({
     version: 1,
+    remoteMode,
+    ...(directoryUrl !== undefined ? { directoryUrl } : {}),
+    ...(directoryRegistrationToken ? { directoryRegistrationToken } : {}),
+    ...(current.directorySigningKey ? { directorySigningKey: current.directorySigningKey } : {}),
     enabled: typeof input.enabled === 'boolean' ? input.enabled : current.enabled,
     port,
     exposureMode,
@@ -327,7 +359,7 @@ function normalizeConfigPatch(
     ...(relayUrl !== undefined ? { relayUrl } : {}),
     ...(relayRegistrationToken ? { relayRegistrationToken } : {}),
     ...(current.relaySigningKey ? { relaySigningKey: current.relaySigningKey } : {}),
-  }));
+  })));
 }
 
 export interface RemoteAccessController {
@@ -363,6 +395,8 @@ export function registerRemoteAccessIpc(options: {
     config = {
       ...stored,
       cloudflareTunnelToken: legacyPlainToken ? stored.cloudflareTunnelToken : decryptSecret(stored.cloudflareTunnelToken),
+      ...(stored.directoryRegistrationToken ? { directoryRegistrationToken: decryptSecret(stored.directoryRegistrationToken) } : {}),
+      ...(stored.directorySigningKey ? { directorySigningKey: decryptSecret(stored.directorySigningKey) } : {}),
       ...(stored.webRtcRegistrationToken ? { webRtcRegistrationToken: decryptSecret(stored.webRtcRegistrationToken) } : {}),
       ...(stored.webRtcSigningKey ? { webRtcSigningKey: decryptSecret(stored.webRtcSigningKey) } : {}),
       ...(stored.relayRegistrationToken ? { relayRegistrationToken: decryptSecret(stored.relayRegistrationToken) } : {}),
@@ -371,7 +405,7 @@ export function registerRemoteAccessIpc(options: {
   } catch {
     config = DEFAULT_CONFIG();
   }
-  if (config.enabled) config = withRelayIdentity(withWebRtcIdentity(config));
+  if (config.enabled) config = withDirectoryIdentity(withRelayIdentity(withWebRtcIdentity(config)));
 
   const authStore = new RemoteAuthStore(authPath);
   let server: RemoteServerHandle | null = null;
@@ -419,10 +453,23 @@ export function registerRemoteAccessIpc(options: {
   };
 
   const cloudflared = new CloudflaredManager(managedBinDir, () => {
+    syncDirectory();
     emitState();
   });
   const webRtc = new WebRtcHost(emitState);
   const relay = new RelayHost(emitState);
+  const directory = new DirectoryPublisher(emitState);
+  const syncDirectory = () => {
+    const url = effectiveDirectoryUrl(config);
+    if (disposed || !config.enabled || !server || !isDirectoryMode(config) || !url || !config.directorySigningKey) {
+      void directory.stop();
+      return;
+    }
+    const cf = cloudflared.getStatus();
+    directory.setConfig({ url, signingKey: config.directorySigningKey, environmentId: authStore.environmentId,
+      registrationToken: config.directoryRegistrationToken,
+      origin: cf.status === 'running' && cf.url?.startsWith('https://') ? cf.url : null });
+  };
 
   const unsubscribeAuth = authStore.onChanged(() => {
     emitState();
@@ -441,6 +488,10 @@ export function registerRemoteAccessIpc(options: {
 
   const pairingEndpoints = (): RemoteAdvertisedEndpoint[] => {
     let endpoints = computeEndpoints();
+    if (isDirectoryMode(config)) {
+      const preferred = endpoints.find((endpoint) => endpoint.kind === 'cloudflare') ?? endpoints.find((endpoint) => endpoint.isDefault);
+      return endpoints.map((endpoint) => ({ ...endpoint, isDefault: endpoint === preferred }));
+    }
     const route = webRtcRegistration?.route;
     if (server && route && webRtc.getStatus().status === 'online') {
       const origin = webRtcRemoteOrigin(route.room);
@@ -487,6 +538,10 @@ export function registerRemoteAccessIpc(options: {
   });
 
   const redactedConfig = (): UiRemoteAccessConfig => ({
+    remoteMode: config.remoteMode ?? 'directory',
+    directoryUrl: effectiveDirectoryUrl(config),
+    defaultDirectoryUrl: DEFAULT_DIRECTORY_URL,
+    hasDirectoryRegistrationToken: Boolean(config.directoryRegistrationToken),
     enabled: config.enabled,
     port: config.port,
     exposureMode: config.exposureMode,
@@ -515,6 +570,7 @@ export function registerRemoteAccessIpc(options: {
     cloudflare: cloudflared.getStatus(),
     webRtc: webRtc.getStatus(),
     relay: relay.getStatus(),
+    directory: directory.getStatus(),
     pairingGrants: authStore.listPairingGrants(),
     sessions: authStore.listSessions(),
     error: lastError,
@@ -538,6 +594,7 @@ export function registerRemoteAccessIpc(options: {
       server.bindHost !== bindHost;
 
     if (needServerRestart && server) {
+      await directory.stop();
       webRtc.stop();
       relay.stop();
       const stopping = server;
@@ -547,6 +604,7 @@ export function registerRemoteAccessIpc(options: {
     }
 
     if (!next.enabled) {
+      await directory.stop();
       webRtcRegistration = undefined;
       relayRegistration = undefined;
       webRtc.stop();
@@ -571,6 +629,11 @@ export function registerRemoteAccessIpc(options: {
             getInitialSnapshot: options.getInitialSnapshot,
             getPendingDialogs: options.getPendingDialogs,
             handlers: options.handlers,
+            getIdentityProof: (origin, nonce) => {
+              if (!isDirectoryMode(config) || !config.directorySigningKey ||
+                  !computeEndpoints().some((endpoint) => endpoint.httpBaseUrl === origin)) return null;
+              return createDirectoryIdentityProof({ signingKey: config.directorySigningKey, environmentId: authStore.environmentId }, origin, nonce);
+            },
           },
         );
         serverStartedNow = true;
@@ -587,12 +650,11 @@ export function registerRemoteAccessIpc(options: {
     }
 
     if (disposed) return buildState();
-    // Keep existing WebRTC pairings reachable while users validate the relay.
-    // Each transport is disabled only through its own configuration.
-    relayRegistration = buildRelayRegistration(next);
+    // Directory mode never opens either billable carrier, even for old saved settings.
+    relayRegistration = isDirectoryMode(next) ? undefined : buildRelayRegistration(next);
     if (relayRegistration) relay.setConfig({ ...relayRegistration.host, localPort: server.port });
     else relay.stop();
-    webRtcRegistration = buildWebRtcRegistration(next);
+    webRtcRegistration = isDirectoryMode(next) ? undefined : buildWebRtcRegistration(next);
     if (webRtcRegistration) {
       webRtc.setConfig({ ...webRtcRegistration.host, localPort: server.port });
     } else {
@@ -648,6 +710,7 @@ export function registerRemoteAccessIpc(options: {
       });
     }
 
+    syncDirectory();
     emitState();
     return buildState();
   }
@@ -696,6 +759,12 @@ export function registerRemoteAccessIpc(options: {
       if (!chosenEndpoint) {
         throw new Error('没有可用的访问地址 / No reachable endpoint is available');
       }
+      if (isDirectoryMode(config) && endpoint?.kind === 'cloudflare' && !effectiveDirectoryUrl(config)) {
+        throw new Error('请先配置地址同步服务器 / Configure the address directory before pairing over Cloudflare');
+      }
+      if (isDirectoryMode(config) && effectiveDirectoryUrl(config) && !chosenEndpoint.startsWith('https://')) {
+        throw new Error('请先启用 Cloudflare，或选择 HTTPS 地址配对 / Enable Cloudflare or select an HTTPS pairing address');
+      }
       const { grant, code } = await authStore.createPairingGrant({
         label: typeof req.label === 'string' ? req.label : undefined,
         role,
@@ -710,6 +779,8 @@ export function registerRemoteAccessIpc(options: {
           code,
           environmentId: authStore.environmentId,
           label: config.machineLabel,
+          ...(isDirectoryMode(config) && effectiveDirectoryUrl(config) && config.directorySigningKey
+            ? { directory: directoryRoute(effectiveDirectoryUrl(config), config.directorySigningKey) } : {}),
           ...(endpoint?.kind === 'webrtc' ? { webRtc: webRtcRegistration?.route } : {}),
           ...(endpoint?.kind === 'relay' ? { relay: relayRegistration?.route } : {}),
           ...(endpoint?.kind === 'relay' && webRtc.getStatus().status === 'online' && webRtcRegistration
@@ -790,6 +861,7 @@ export function registerRemoteAccessIpc(options: {
       unsubscribeAuth();
       webRtc.stop();
       relay.stop();
+      await directory.stop();
       cloudflared.abortInstall();
       await serialize(async () => {
         await cloudflared.stop();

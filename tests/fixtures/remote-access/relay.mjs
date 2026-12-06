@@ -12,7 +12,7 @@ async function installRelayFixture() {
     wsBaseUrl: `wss://${room}.webrtc.invalid`, isHttps: true, isDefault: true };
   const state = {
     ...base,
-    config: { ...base.config, enabled: true, exposureMode: 'local-only', relayUrl: '',
+    config: { ...base.config, enabled: true, remoteMode: 'legacy', exposureMode: 'local-only', relayUrl: '',
       webRtcSignalingUrl: 'wss://legacy.example.invalid/webrtc', hasWebRtcRegistrationToken: true },
     running: true, bindHost: '127.0.0.1', port: 47910, endpoints: [legacy, loopback],
     relay: { status: 'off', error: null }, webRtc: { status: 'online', error: null },

@@ -1,11 +1,11 @@
 .pd-main.pd-remote-page { flex-direction: row; min-width: 0; min-height: 0; background: var(--pd-sidebar); }
-.pd-remote-sidebar { display: flex; flex: 0 0 var(--pd-sidebar-width, 274px); flex-direction: column; min-width: 0; padding: 18px 12px 12px; overflow: hidden; border-right: 1px solid var(--pd-sidebar-surface); background: var(--pd-sidebar); }
+.pd-remote-sidebar { display: flex; flex: 0 0 var(--pd-sidebar-width, 274px); flex-direction: column; min-width: 0; min-height: 0; padding: 18px 12px 12px; overflow-y: auto; overflow-x: hidden; border-right: 1px solid var(--pd-sidebar-surface); background: var(--pd-sidebar); }
 .pd-remote-sidebar[hidden] { display: none; }
 .pd-remote-sidebar.is-narrow { position: absolute; top: 0; bottom: 0; left: 0; z-index: var(--pd-z-drawer); width: min(var(--pd-sidebar-width, 274px), 90vw); max-width: calc(100% - 16px); box-shadow: var(--pd-shadow-dialog); }
 .pd-remote-sidebar-heading { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; padding: 0 8px 14px; }
 .pd-remote-sidebar-heading h2 { flex: 1; min-width: 0; margin: 0; font-size: var(--pd-font-xl); font-weight: var(--pd-weight-semibold); }
 .pd-remote-sidebar-heading > span { color: var(--pd-text-weak); font-size: var(--pd-font-sm); }
-.pd-remote-sidebar-body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.pd-remote-sidebar-body { flex: 1 0 auto; min-height: 0; }
 .pd-remote-sidebar-devices { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .pd-remote-sidebar-device { display: flex; align-items: flex-start; gap: 10px; min-width: 0; padding: 10px 8px; }
 .pd-remote-sidebar-device-icon { display: flex; flex: 0 0 auto; padding-top: 2px; color: var(--pd-text-subtle); }
@@ -29,3 +29,12 @@
 	.pd-remote-page-intro { align-items: flex-start; }
 	.pd-remote-page-intro h1 { font-size: calc(var(--pd-font-xl) + 6px); }
 }
+
+/* Keep installation below the devices, including when the whole sidebar is portalled for peek. */
+.pd-remote-sidebar-app { flex: 0 0 auto; margin-top: auto; padding: 20px 4px 0; }
+.pd-remote-sidebar-app .pd-settings-group { margin-top: 0; }
+.pd-remote-sidebar-app .pd-settings-group-head h3 { color: var(--pd-text); font-size: var(--pd-font-base); }
+.pd-remote-sidebar-app .pd-remote-app-card { flex-direction: column; align-items: center; gap: 12px; padding: 12px; text-align: center; }
+.pd-remote-sidebar-app .pd-remote-app-copy { flex: 0 0 auto; align-items: center; width: 100%; overflow-wrap: anywhere; }
+.pd-remote-sidebar-app .pd-remote-qr-actions { flex-direction: column; align-self: stretch; }
+.pd-remote-sidebar-app .pd-remote-qr-actions .pd-btn { justify-content: center; width: 100%; }

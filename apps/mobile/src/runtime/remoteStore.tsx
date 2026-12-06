@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, Platform } from 'react-native';
+import { getRandomBytes } from 'expo-crypto';
 import NetInfo from '@react-native-community/netinfo';
 import type {
   AgentSnapshot,
@@ -30,6 +31,7 @@ import {
   removeRemotePendingDialog,
   sortRemoteRoutes,
   type RemoteClientTransport,
+  type RemoteFetchRequestInit,
   type RemoteConnectionState,
   type SavedRemoteEnvironment,
   type SavedRemoteRoute,
@@ -42,6 +44,7 @@ import { createMobileNetworkChangeDetector } from './remoteNetwork';
 import { loadRemoteNavigationData, RemoteSessionListRequests } from './remoteNavigation';
 import { loadRemoteMessageAttachment, RemoteAttachmentScopeError } from './remoteAttachments';
 import { normalizeRemoteHistory, RemoteHistoryChangedError, RemoteHistoryPager } from './remoteHistory';
+import { safeRemoteFetch } from './safeRemoteFetch';
 import { t } from '../i18n';
 
 export interface NewConversationSettings {
@@ -153,8 +156,9 @@ function clearSessionUnreadInCache(
 }
 
 const nativeTransport: RemoteClientTransport = {
-  fetch: (input: string, init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal }) =>
-    globalThis.fetch(input, init),
+  randomBytes: getRandomBytes,
+  fetch: (input: string, init?: RemoteFetchRequestInit) => init?.redirect === 'error'
+    ? safeRemoteFetch(input, init) : globalThis.fetch(input, init),
   createWebSocket: (url: string) => new globalThis.WebSocket(url) as unknown as WebSocketLike,
   forRoute: (route: SavedRemoteRoute) => route.kind === 'relay' ? createMobileRelayTransport(route.relay)
     : route.kind === 'webrtc' ? createMobileWebRtcTransport(route.webRtc) : nativeTransport,

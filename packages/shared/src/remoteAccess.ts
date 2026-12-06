@@ -28,6 +28,7 @@ import type {
   WorkspaceEntry,
   WorkspaceGitStatus,
 } from './index.ts';
+import { normalizeDirectoryRoute, type RemoteDirectoryRoute } from './remoteDirectoryRoute.ts';
 import type { UiAgentDescriptor, UiAgentStatus } from './agentRuntimes.ts';
 import type { UiInputQueue, UiInputQueueScope, UiPdfInputRequest, UiPdfInputResult } from './inputFeatures.ts';
 import { normalizeWebRtcSignalingUrl, WEBRTC_KEY_PATTERN, WEBRTC_ROOM_PATTERN, webRtcRemoteOrigin, type RemoteWebRtcRoute } from './remoteWebRtc.ts';
@@ -210,6 +211,12 @@ export type RemoteExposureMode = 'local-only' | 'lan';
 export type RemoteCloudflareMode = 'off' | 'quick' | 'named';
 
 export interface UiRemoteAccessConfig {
+  /** Directory is the default. Legacy carriers remain available only by explicit configuration. */
+  readonly remoteMode?: 'directory' | 'legacy';
+  readonly directoryUrl?: string;
+  readonly defaultDirectoryUrl?: string;
+  readonly directoryRegistrationToken?: string;
+  readonly hasDirectoryRegistrationToken?: boolean;
   readonly enabled: boolean;
   readonly port: number;
   readonly exposureMode: RemoteExposureMode;
@@ -256,6 +263,11 @@ export interface UiRemoteCloudflareStatus {
 }
 
 export interface UiRemoteAccessState {
+  readonly directory?: {
+    readonly status: 'off' | 'publishing' | 'online' | 'error';
+    readonly error: string | null;
+    readonly expiresAt: number | null;
+  };
   readonly config: UiRemoteAccessConfig;
   readonly environmentId: string;
   readonly running: boolean;
@@ -448,6 +460,8 @@ export interface ParsedRemotePairingUrl {
   readonly relay?: RemoteRelayRoute;
   /** QR-pinned optional P2P route; the initial pairing still uses the relay. */
   readonly webRtcUpgrade?: RemoteWebRtcRoute;
+  /** Identity and lookup secret pinned by the desktop QR, never learned from the directory. */
+  readonly directory?: RemoteDirectoryRoute;
 }
 
 function normalizePairingWebRtcUpgrade(value: unknown): Required<RemoteWebRtcRoute> {
@@ -514,8 +528,12 @@ export function buildRemotePairingUrl(input: {
   readonly webRtc?: RemoteWebRtcRoute;
   readonly relay?: RemoteRelayRoute;
   readonly webRtcUpgrade?: RemoteWebRtcRoute;
+  readonly directory?: RemoteDirectoryRoute;
 }): string {
   if (input.webRtc && input.relay) throw new Error('Choose one pairing transport');
+  if (input.directory && (input.webRtc || input.relay || input.webRtcUpgrade || !validUpgradeEnvironmentId(input.environmentId))) {
+    throw new Error('Directory pairing requires a direct endpoint and an environment ID');
+  }
   if (input.webRtcUpgrade !== undefined && (!input.relay || !validUpgradeEnvironmentId(input.environmentId))) {
     throw new Error('P2P upgrade requires relay pairing and an environment ID');
   }
@@ -523,6 +541,7 @@ export function buildRemotePairingUrl(input: {
   params.set('url', input.endpointUrl.replace(/\/+$/, ''));
   params.set('code', input.code);
   params.set('env', input.environmentId);
+  if (input.directory) params.set('dir', JSON.stringify(normalizeDirectoryRoute(input.directory)));
   if (input.webRtc?.key) {
     params.set('rtc', input.webRtc.signalingUrl);
     params.set('key', input.webRtc.key);
@@ -542,7 +561,7 @@ export function buildRemotePairingUrl(input: {
     params.set('label', input.label.trim());
   }
   const result = `${REMOTE_PAIRING_URL_SCHEME}://pair?${params.toString()}`;
-  if (input.webRtcUpgrade !== undefined && !parseRemotePairingUrl(result)) throw new Error('Invalid hybrid pairing URL');
+  if ((input.webRtcUpgrade !== undefined || input.directory !== undefined) && !parseRemotePairingUrl(result)) throw new Error('Invalid remote pairing URL');
   return result;
 }
 
@@ -562,10 +581,20 @@ export function parseRemotePairingUrl(raw: string): ParsedRemotePairingUrl | nul
     let webRtc: RemoteWebRtcRoute | undefined;
     let relayRoute: RemoteRelayRoute | undefined;
     let webRtcUpgrade: RemoteWebRtcRoute | undefined;
+    let directory: RemoteDirectoryRoute | undefined;
     const environmentId = parsed.searchParams.get('env')?.trim() || undefined;
     try {
       const target = new URL(endpointUrl);
       if (target.protocol !== 'http:' && target.protocol !== 'https:') return null;
+      const discovery = parsed.searchParams.get('dir');
+      if (discovery !== null) {
+        if (discovery.length > 4_096 || !validUpgradeEnvironmentId(environmentId) ||
+            ['dir', 'env', 'url', 'code'].some(name => parsed.searchParams.getAll(name).length !== 1) ||
+            ['rtc', 'relay', 'key', 'pub', 'p2p'].some(name => parsed.searchParams.has(name)) ||
+            target.protocol !== 'https:' || target.username || target.password || target.search || target.hash ||
+            target.pathname !== '/' || target.hostname.endsWith('.invalid')) return null;
+        directory = normalizeDirectoryRoute(JSON.parse(discovery));
+      }
       const relay = parsed.searchParams.get('rtc');
       const key = parsed.searchParams.get('key');
       const hostPublicKey = parsed.searchParams.get('pub');
@@ -604,12 +633,13 @@ export function parseRemotePairingUrl(raw: string): ParsedRemotePairingUrl | nul
       ...(webRtc ? { webRtc } : {}),
       ...(relayRoute ? { relay: relayRoute } : {}),
       ...(webRtcUpgrade ? { webRtcUpgrade } : {}),
+      ...(directory ? { directory } : {}),
     };
   }
   // Also accept direct http(s)://host:port/#code=<code>, #pair=<code>, or ?code=<code>
   if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
     const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''));
-    if (parsed.searchParams.has('p2p') || hashParams.has('p2p')) return null;
+    if (['p2p', 'dir'].some(name => parsed.searchParams.has(name) || hashParams.has(name))) return null;
     const code =
       hashParams.get('code')?.trim() ||
       hashParams.get('pair')?.trim() ||

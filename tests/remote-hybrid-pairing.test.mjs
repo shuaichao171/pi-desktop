@@ -131,7 +131,7 @@ test('desktop WSS QR includes only an online P2P upgrade and keeps route secrets
   const frame = {};
   const event = { sender: { isDestroyed: () => false, mainFrame: frame }, senderFrame: frame };
   const handlers = globalThis.__hybridPairingElectron.handlers;
-  await handlers.get(REMOTE_ACCESS_CHANNELS.setConfig)(event, { enabled: true, port, exposureMode: 'local-only',
+  await handlers.get(REMOTE_ACCESS_CHANNELS.setConfig)(event, { remoteMode: 'legacy', enabled: true, port, exposureMode: 'local-only',
     machineLabel: '研发工作站双线路配对超长中文名称'.repeat(4), webRtcSignalingUrl: webRtc.signalingUrl,
     webRtcRegistrationToken: 'test-registration-token-'.repeat(3), relayUrl: relay.url });
   const pair = (patch = {}) => handlers.get(REMOTE_ACCESS_CHANNELS.createPairing)(event, patch);

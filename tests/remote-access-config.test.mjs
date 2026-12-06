@@ -107,6 +107,57 @@ test('relay settings validate WSS, encrypt identity/admission keys, and never ex
   assert.equal(disabled.relay.status, 'off');
 });
 
+test('directory mode disables saved relay/TURN carriers and protects its identity across restart', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-directory-config-'));
+  const configPath = join(dir, 'remote-access.json');
+  writeFileSync(configPath, JSON.stringify({ ...legacyConfig(''), enabled: false, cloudflareMode: 'off',
+    relayUrl: 'wss://relay.example.com/relay', webRtcSignalingUrl: 'wss://signal.example.com/webrtc' }));
+  const { RelayHost } = await import('../packages/desktop/src/main/remote/relayHost.ts');
+  const { WebRtcHost } = await import('../packages/desktop/src/main/remote/webRtcHost.ts');
+  const { DirectoryPublisher } = await import('../packages/desktop/src/main/remote/directoryPublisher.ts');
+  t.mock.method(RelayHost.prototype, 'setConfig', () => { throw new Error('Relay must remain disabled'); });
+  t.mock.method(WebRtcHost.prototype, 'setConfig', () => { throw new Error('TURN must remain disabled'); });
+  let published;
+  t.mock.method(DirectoryPublisher.prototype, 'setConfig', config => { published = config; });
+  const { registerRemoteAccessIpc } = await import('../packages/desktop/src/main/remote/remoteAccessIpc.ts');
+  const { REMOTE_ACCESS_CHANNELS, parseRemotePairingUrl } = await import('../packages/shared/src/remoteAccess.ts');
+  const options = { userDataDir: dir, appVersion: () => 'test', getInitialSnapshot: async () => ({}),
+    getPendingDialogs: () => [], handlers: {}, requireTrustedSender() {} };
+  let controller = registerRemoteAccessIpc(options);
+  t.after(async () => { await controller.dispose(); rmSync(dir, { recursive: true, force: true }); });
+  const frame = {};
+  const event = { sender: { isDestroyed: () => false, mainFrame: frame }, senderFrame: frame };
+  const save = patch => globalThis.__remoteConfigElectron.handlers.get(REMOTE_ACCESS_CHANNELS.setConfig)(event, patch);
+  const token = 'directory-admission-'.repeat(3);
+  await assert.rejects(save({ directoryUrl: 'http://directory.example.com' }));
+  const state = await save({ enabled: true, port: 47399, exposureMode: 'local-only',
+    directoryUrl: 'https://directory.example.com', directoryRegistrationToken: token });
+  assert.equal(state.config.remoteMode, 'directory');
+  assert.equal(state.relay.status, 'off');
+  assert.equal(state.webRtc.status, 'off');
+  assert.ok(!state.endpoints.some(route => ['relay', 'webrtc'].includes(route.kind)));
+  assert.equal(published.origin, null, 'disabled Cloudflare advertises offline, not an old URL');
+  assert.equal(JSON.stringify(state).includes(token), false);
+  assert.equal(state.config.directoryRegistrationToken, undefined);
+  const stored = JSON.parse(readFileSync(configPath, 'utf8'));
+  assert.match(stored.directorySigningKey, /^enc:/);
+  assert.match(stored.directoryRegistrationToken, /^enc:/);
+  const { CloudflaredManager } = await import('../packages/desktop/src/main/remote/cloudflaredService.ts');
+  t.mock.method(CloudflaredManager.prototype, 'getStatus', () => ({ mode: 'off', status: 'running',
+    url: 'https://fresh.trycloudflare.com', error: null }));
+  const pair = async () => parseRemotePairingUrl((await globalThis.__remoteConfigElectron.handlers.get(REMOTE_ACCESS_CHANNELS.createPairing)(event, { role: 'full' })).pairingUrl);
+  const first = await pair();
+  assert.ok(first.directory);
+  assert.equal(JSON.stringify(state).includes(first.directory.readToken), false);
+  assert.ok(!first.relay && !first.webRtc);
+  await controller.dispose();
+  controller = registerRemoteAccessIpc(options);
+  await save({ machineLabel: 'Restarted desktop' });
+  assert.deepEqual((await pair()).directory, first.directory, 'restarts retain the pinned identity and lookup capability');
+  const switched = await save({ directoryUrl: 'https://other-directory.example.com' });
+  assert.equal(switched.config.hasDirectoryRegistrationToken, false, 'admission secrets do not follow a different server');
+});
+
 test('a failed remote configuration write preserves the active configuration and later patch base', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-remote-config-write-failure-'));
   await import('electron');
@@ -272,7 +323,7 @@ test('a built-in WebRTC service becomes the pairing default after mobile access 
   const dir = mkdtempSync(join(tmpdir(), 'pi-remote-built-in-'));
   const configPath = join(dir, 'remote-access.json');
   writeFileSync(configPath, JSON.stringify({
-    ...legacyConfig(''), cloudflareMode: 'off', webRtcKey: 'plain:' + Buffer.from('1'.repeat(64)).toString('base64'),
+    ...legacyConfig(''), remoteMode: 'legacy', cloudflareMode: 'off', webRtcKey: 'plain:' + Buffer.from('1'.repeat(64)).toString('base64'),
   }));
   const endpoint = 'wss://relay.example.com/webrtc';
   const previous = process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL;
@@ -362,7 +413,7 @@ for (const builtIn of [false, true]) {
     const relayUrl = 'wss://relay.example.com/relay';
     const signingKey = generateKeyPairSync('ed25519').privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
     writeFileSync(configPath, JSON.stringify({
-      ...legacyConfig(''), enabled: true, exposureMode: 'local-only', port: builtIn ? 47396 : 47397,
+      ...legacyConfig(''), remoteMode: 'legacy', enabled: true, exposureMode: 'local-only', port: builtIn ? 47396 : 47397,
       cloudflareMode: 'off', webRtcSigningKey: 'plain:' + Buffer.from(signingKey).toString('base64'),
       ...(!builtIn ? { webRtcSignalingUrl: signalingUrl, webRtcRegistrationToken: 'plain:' + Buffer.from('legacy-registration-'.repeat(3)).toString('base64') } : {}),
     }));

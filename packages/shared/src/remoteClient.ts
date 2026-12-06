@@ -42,6 +42,12 @@ import type {
 import { WEBRTC_CONNECT_TIMEOUT_MS, webRtcRemoteOrigin, type RemoteWebRtcRoute } from './remoteWebRtc.ts';
 import { RELAY_CONNECT_TIMEOUT_MS, type RemoteRelayRoute } from './remoteRelay.ts';
 import { RemoteStandbyConnection, type RemoteHello } from './remoteStandby.ts';
+import {
+  directoryDeviceId, directoryReadTokenHash, normalizeDirectoryRoute,
+  DIRECTORY_QUERY_TIMEOUT_MS,
+  verifyDirectoryIdentity, verifyDirectoryRecord,
+  type RemoteDirectoryRoute, type SignedDirectoryRecord,
+} from './remoteDirectory.ts';
 
 export interface SavedRemoteRoute {
   readonly id: string;
@@ -66,6 +72,9 @@ export interface SavedRemoteEnvironment {
   readonly routes: readonly SavedRemoteRoute[];
   readonly addedAt: string;
   readonly lastConnectedAt: string | null;
+  readonly directory?: RemoteDirectoryRoute;
+  /** Last verified lease also retains the highest revision after its expiry. */
+  readonly directoryRecord?: SignedDirectoryRecord;
 }
 
 export type RemoteConnectionPhase =
@@ -107,6 +116,9 @@ export interface RemoteFetchRequestInit {
   readonly headers?: Record<string, string>;
   readonly body?: string;
   readonly signal?: AbortSignal;
+  readonly redirect?: 'error';
+  /** Native secure HTTP enforces this limit while reading, before JSON allocation. */
+  readonly maxResponseBytes?: number;
 }
 
 export interface RemoteFetchResponse {
@@ -123,6 +135,8 @@ export interface RemoteClientTransport {
   readonly createWebSocket: WebSocketFactory;
   forRoute?(route: SavedRemoteRoute): RemoteClientTransport;
   dispose?(): void;
+  /** Mobile supplies native cryptographic randomness; no Math.random fallback. */
+  randomBytes?(length: number): Uint8Array;
 }
 
 export class RemoteRpcCallError extends Error {
@@ -239,24 +253,171 @@ async function fetchWithTimeout<T>(
 ): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const cancel = () => controller.abort();
+  init?.signal?.addEventListener('abort', cancel, { once: true });
+  if (init?.signal?.aborted) controller.abort();
+  let rejectAbort: (() => void) | undefined;
   try {
     // Fetch resolves at the response headers; the body must share the deadline.
-    return await consume(await fetchImpl(url, { ...init, signal: controller.signal }));
+    return await Promise.race([
+      new Promise<never>((_, reject) => {
+        rejectAbort = () => reject(new Error('Remote request cancelled or timed out'));
+        controller.signal.addEventListener('abort', rejectAbort, { once: true });
+        if (controller.signal.aborted) rejectAbort();
+      }),
+      Promise.resolve().then(async () => {
+        if (controller.signal.aborted) throw new Error('Remote request cancelled or timed out');
+        return consume(await fetchImpl(url, { ...init, signal: controller.signal }));
+      }),
+    ]);
   } finally {
     clearTimeout(timer);
+    init?.signal?.removeEventListener('abort', cancel);
+    if (rejectAbort) controller.signal.removeEventListener('abort', rejectAbort);
   }
+}
+
+function verifiedDirectoryCache(env: SavedRemoteEnvironment): SignedDirectoryRecord | undefined {
+  if (!env.directory || !env.directoryRecord) return undefined;
+  try {
+    const record = verifyDirectoryRecord(env.directoryRecord, {
+      publicKey: env.directory.publicKey, environmentId: env.environmentId,
+    });
+    return record.readTokenHash === directoryReadTokenHash(env.directory.readToken) ? record : undefined;
+  } catch { return undefined; }
+}
+
+const DIRECTORY_QUERY_INTERVAL_MS = 10_000;
+const DIRECTORY_QUERY_CACHE_SIZE = 128;
+type DirectoryLookupResult = { value: unknown; error?: never } | { error: Error; value?: never };
+// Survives connect/disconnect and client replacement. Contains no plaintext lookup secrets.
+const directoryLookups = new Map<string, { at: number; promise: Promise<DirectoryLookupResult> }>();
+
+async function lookupRemoteDirectory(
+  transport: Pick<RemoteClientTransport, 'fetch'>, directory: RemoteDirectoryRoute, signal?: AbortSignal,
+): Promise<unknown> {
+  if (signal?.aborted) throw new Error('Directory lookup cancelled');
+  const id = directoryDeviceId(directory.publicKey);
+  const key = `${directory.url}/${id}/${directoryReadTokenHash(directory.readToken)}`;
+  let lookup = directoryLookups.get(key);
+  const now = Date.now();
+  if (!lookup || now < lookup.at || now - lookup.at >= DIRECTORY_QUERY_INTERVAL_MS) {
+    // A caller cancelling must not cancel another caller's shared lookup. The
+    // request has its own short deadline; each waiter has an independent abort.
+    const promise = fetchWithTimeout(transport.fetch, `${directory.url}/v1/devices/${id}`,
+      { method: 'GET', headers: { accept: 'application/json', authorization: `Bearer ${directory.readToken}` }, redirect: 'error', maxResponseBytes: 8_192 },
+      DIRECTORY_QUERY_TIMEOUT_MS, async response => {
+        if (response.status === 401 || response.status === 403) throw new RemoteAuthRevokedError('Directory access expired or revoked. Pair this device again.');
+        if (!response.ok) throw new Error('Directory is unavailable');
+        const value = await response.json();
+        if (JSON.stringify(value).length > 8_192) throw new Error('Directory response is too large');
+        return value;
+      }).then(value => ({ value }), error => ({ error: error instanceof Error ? error : new Error('Directory is unavailable') }));
+    lookup = { at: now, promise };
+    directoryLookups.delete(key);
+    directoryLookups.set(key, lookup);
+    if (directoryLookups.size > DIRECTORY_QUERY_CACHE_SIZE) directoryLookups.delete(directoryLookups.keys().next().value!);
+  }
+  let cancelled: (() => void) | undefined;
+  try {
+    const result = await Promise.race([lookup.promise, new Promise<never>((_, reject) => {
+      cancelled = () => reject(new Error('Directory lookup cancelled'));
+      signal?.addEventListener('abort', cancelled, { once: true });
+      if (signal?.aborted) cancelled();
+    })]);
+    if (result.error) throw result.error;
+    return result.value;
+  } finally {
+    if (cancelled) signal?.removeEventListener('abort', cancelled);
+  }
+}
+
+/** Discovery never adds a relay fallback or sends credentials to an unsigned public address. */
+export function directoryRemoteRoutes(env: SavedRemoteEnvironment): SavedRemoteRoute[] {
+  const origins = new Map<string, SavedRemoteRoute>();
+  for (const route of env.routes) {
+    try {
+      const url = new URL(route.httpBaseUrl);
+      const kind = classifyEndpointKind(url.origin);
+      if (url.protocol === 'https:' && !url.username && !url.password &&
+          (kind === 'lan' || kind === 'tailscale') && route.kind !== 'relay' && route.kind !== 'webrtc') {
+        origins.set(url.origin, { ...route, kind, httpBaseUrl: url.origin, wsBaseUrl: httpToWsUrl(url.origin) });
+      }
+    } catch { /* Discard corrupt saved routes. */ }
+  }
+  const local = sortRemoteRoutes([...origins.values()]);
+  const record = verifiedDirectoryCache(env);
+  const origin = record?.origin;
+  if (origin && !local.some(route => route.httpBaseUrl === origin)) local.push({
+    id: `directory:${record.deviceId}`, kind: 'cloudflare', label: 'Cloudflare Tunnel',
+    httpBaseUrl: origin, wsBaseUrl: httpToWsUrl(origin), learned: true,
+  });
+  return local;
+}
+
+/** One bounded lookup per connection attempt, with only a still-valid signed lease as fallback. */
+export async function refreshRemoteDirectory(
+  transport: Pick<RemoteClientTransport, 'fetch'>,
+  env: SavedRemoteEnvironment,
+  signal?: AbortSignal,
+): Promise<SavedRemoteEnvironment> {
+  if (!env.directory) return env;
+  const directory = normalizeDirectoryRoute(env.directory);
+  let record: SignedDirectoryRecord | undefined;
+  try {
+    const payload = await lookupRemoteDirectory(transport, directory, signal);
+    record = verifyDirectoryRecord(payload, { publicKey: directory.publicKey,
+      environmentId: env.environmentId, minRevision: env.directoryRecord?.revision });
+    if (record.readTokenHash !== directoryReadTokenHash(directory.readToken)) throw new Error('Directory lookup identity mismatch');
+    const previous = env.directoryRecord;
+    if (previous?.revision === record.revision && (previous.origin !== record.origin || previous.issuedAt !== record.issuedAt ||
+        previous.expiresAt !== record.expiresAt || previous.readTokenHash !== record.readTokenHash)) {
+      throw new Error('Directory revision was reused');
+    }
+  } catch (error) {
+    if (signal?.aborted || error instanceof RemoteAuthRevokedError) throw error;
+    record = verifiedDirectoryCache(env);
+  }
+  if (signal?.aborted) throw new Error('Directory lookup cancelled');
+  const next = { ...env, directory, ...(record ? { directoryRecord: record } : {}) };
+  return { ...next, routes: directoryRemoteRoutes(next) };
+}
+
+export async function verifyRemoteDirectoryHost(
+  transport: Pick<RemoteClientTransport, 'fetch' | 'randomBytes'>,
+  directory: RemoteDirectoryRoute,
+  environmentId: string,
+  origin: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const random = transport.randomBytes?.(32) ?? globalThis.crypto?.getRandomValues(new Uint8Array(32));
+  if (!random || random.length !== 32) throw new Error('Secure device identity randomness is unavailable');
+  const nonce = Array.from(random, byte => byte.toString(16).padStart(2, '0')).join('');
+  const proof = await fetchWithTimeout(transport.fetch,
+    `${origin}/.well-known/pidesktop/identity?${new URLSearchParams({ nonce, origin })}`,
+    { method: 'GET', headers: { accept: 'application/json' }, redirect: 'error', maxResponseBytes: 4_096, signal },
+    ['lan', 'tailscale'].includes(classifyEndpointKind(origin)) ? 800 : 3_000,
+    async response => {
+      if (!response.ok) throw new Error('Desktop identity is unavailable');
+      const value = await response.json();
+      if (JSON.stringify(value).length > 4_096) throw new Error('Desktop identity response is too large');
+      return value;
+    });
+  if (signal?.aborted) throw new Error('Desktop identity check cancelled');
+  verifyDirectoryIdentity(proof, { publicKey: directory.publicKey, environmentId, origin, nonce });
 }
 
 export async function fetchEnvironmentDescriptor(
   transport: Pick<RemoteClientTransport, 'fetch'>,
   httpBaseUrl: string,
   timeoutMs = 3_000,
+  strict = false,
 ): Promise<RemotePublicEnvironmentDescriptor> {
   const origin = normalizeOrigin(httpBaseUrl);
   const payload = await fetchWithTimeout(
     transport.fetch,
     `${origin}/.well-known/pidesktop/environment`,
-    { method: 'GET', headers: { accept: 'application/json' } },
+    { method: 'GET', headers: { accept: 'application/json' }, ...(strict ? { redirect: 'error' as const, maxResponseBytes: 8_192 } : {}) },
     timeoutMs,
     async (response) => {
       if (!response.ok) throw new Error(`Environment probe failed (${response.status})`);
@@ -270,7 +431,7 @@ export async function fetchEnvironmentDescriptor(
 }
 
 export async function pairWithDesktop(input: {
-  readonly transport: Pick<RemoteClientTransport, 'fetch' | 'forRoute'>;
+  readonly transport: Pick<RemoteClientTransport, 'fetch' | 'forRoute' | 'randomBytes'>;
   readonly pairingUrlOrAddress: string;
   readonly code?: string;
   readonly clientLabel: string;
@@ -288,9 +449,9 @@ export async function pairWithDesktop(input: {
     throw new Error('Invalid pairing URL or code');
   }
   const normalizedUrl = /^https?:\/\//i.test(endpointUrl) ? endpointUrl : `http://${endpointUrl}`;
-  const origin = normalizeOrigin(normalizedUrl);
+  let origin = normalizeOrigin(normalizedUrl);
   const kind = parsed?.relay ? 'relay' : parsed?.webRtc ? 'webrtc' : classifyEndpointKind(origin);
-  const primaryRoute: SavedRemoteRoute = {
+  let primaryRoute: SavedRemoteRoute = {
     id: `manual:${kind}:${origin}`,
     kind,
     label: kind === 'relay' ? 'WSS Relay' : kind === 'webrtc' ? 'WebRTC' : kind === 'lan' ? 'LAN' : kind === 'tailscale' ? 'Tailscale HTTPS' : kind === 'cloudflare' ? 'Cloudflare Tunnel' : new URL(origin).host,
@@ -300,13 +461,28 @@ export async function pairWithDesktop(input: {
     ...(parsed?.webRtc ? { webRtc: parsed.webRtc } : {}),
     ...(parsed?.relay ? { relay: parsed.relay } : {}),
   };
+  let directoryRecord: SignedDirectoryRecord | undefined;
+  if (parsed?.directory) {
+    const discovered = await refreshRemoteDirectory(input.transport, {
+      environmentId: parsed.environmentId!, label: '', accessToken: '', sessionId: '', role: 'full', scopes: [],
+      pairedOverHttps: true, expiresAt: '', routes: [primaryRoute], addedAt: '', lastConnectedAt: null,
+      directory: parsed.directory,
+    });
+    const route = discovered.routes[0];
+    if (!route) throw new Error('No verified desktop address is currently available');
+    primaryRoute = route;
+    origin = route.httpBaseUrl;
+    directoryRecord = discovered.directoryRecord;
+  }
   if (parsed?.webRtc && !input.transport.forRoute) throw new Error('This client does not support WebRTC pairing');
   if (parsed?.relay && !input.transport.forRoute) throw new Error('This client does not support relay pairing');
   const selectedTransport = input.transport.forRoute?.(primaryRoute);
   const transport = selectedTransport ?? input.transport;
   try {
+    if (parsed?.directory) await verifyRemoteDirectoryHost({ fetch: (url, init) => transport.fetch(url, init),
+      randomBytes: input.transport.randomBytes }, parsed.directory, parsed.environmentId!, origin);
     // Verify the host answers as Pi Desktop and matches any environment ID encoded in the QR.
-    const descriptor = await fetchEnvironmentDescriptor(transport, origin, parsed?.relay ? RELAY_CONNECT_TIMEOUT_MS : parsed?.webRtc ? WEBRTC_CONNECT_TIMEOUT_MS : 8_000);
+    const descriptor = await fetchEnvironmentDescriptor(transport, origin, parsed?.relay ? RELAY_CONNECT_TIMEOUT_MS : parsed?.webRtc ? WEBRTC_CONNECT_TIMEOUT_MS : 8_000, Boolean(parsed?.directory));
     if (parsed?.environmentId && descriptor.environmentId !== parsed.environmentId) {
       throw new Error('Environment ID mismatch — the server at this address does not match the pairing code');
     }
@@ -320,6 +496,7 @@ export async function pairWithDesktop(input: {
       {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
+        ...(parsed?.directory ? { redirect: 'error' as const, maxResponseBytes: 65_536 } : {}),
         body: JSON.stringify({
           code,
           clientLabel: input.clientLabel,
@@ -357,11 +534,13 @@ export async function pairWithDesktop(input: {
       }] : [])],
       addedAt: new Date().toISOString(),
       lastConnectedAt: new Date().toISOString(),
+      ...(parsed?.directory ? { directory: parsed.directory, directoryRecord } : {}),
     };
-    return {
+    const saved = {
       ...baseEnv,
       routes: mergeLearnedRemoteRoutes(baseEnv, exchanged.descriptor.directEndpoints),
     };
+    return parsed?.directory ? { ...saved, routes: directoryRemoteRoutes(saved) } : saved;
   } finally {
     if (selectedTransport !== input.transport) selectedTransport?.dispose?.();
   }
@@ -405,6 +584,7 @@ export class RemoteConnectionClient {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private betterRouteTimer: ReturnType<typeof setInterval> | null = null;
   private connectGeneration = 0;
+  private connectAbort: AbortController | null = null;
   private checkingBetterRoute = false;
   private rpcSeq = 0;
   private readonly pendingRpcs = new Map<string, {
@@ -488,6 +668,8 @@ export class RemoteConnectionClient {
   disconnect(): void {
     this.desired = false;
     this.connectGeneration += 1;
+    this.connectAbort?.abort();
+    this.connectAbort = null;
     this.clearTimers();
     this.teardownSocket(1000, 'client disconnect');
     this.rejectAllPending(new Error('Disconnected'));
@@ -707,6 +889,7 @@ export class RemoteConnectionClient {
           ...(hasPreferences ? { 'content-type': 'application/json' } : {}),
         },
         ...(hasPreferences ? { body: JSON.stringify(preferences) } : {}),
+        ...(this.env?.directory ? { redirect: 'error' as const, maxResponseBytes: 4_096, signal: this.connectAbort?.signal } : {}),
       },
       8_000,
       async (response) => {
@@ -726,7 +909,10 @@ export class RemoteConnectionClient {
     this.routeTransport = transport;
     const timeoutMs = route.kind === 'relay' ? RELAY_CONNECT_TIMEOUT_MS : route.kind === 'webrtc' ? WEBRTC_CONNECT_TIMEOUT_MS
       : route.kind === 'lan' || route.kind === 'loopback' ? 2_500 : 8_000;
-    const descriptor = await fetchEnvironmentDescriptor(transport, route.httpBaseUrl, timeoutMs);
+    if (env.directory) await verifyRemoteDirectoryHost({ fetch: (url, init) => transport.fetch(url, init),
+      randomBytes: this.transport.randomBytes }, env.directory, env.environmentId, route.httpBaseUrl, this.connectAbort?.signal);
+    if (!this.desired || generation !== this.connectGeneration) return;
+    const descriptor = await fetchEnvironmentDescriptor(transport, route.httpBaseUrl, timeoutMs, Boolean(env.directory));
     if (!this.desired || generation !== this.connectGeneration) return;
     if (descriptor.environmentId !== env.environmentId) {
       throw new Error(`Different desktop answered at ${route.httpBaseUrl}`);
@@ -837,15 +1023,24 @@ export class RemoteConnectionClient {
   }
 
   private async runConnectAttempt(generation: number): Promise<void> {
-    const env = this.env;
-    if (!this.desired || !env || generation !== this.connectGeneration) return;
-
-    const routes = sortRemoteRoutes(env.routes).filter(
-      (route) => !env.pairedOverHttps || route.httpBaseUrl.startsWith('https://'),
-    );
+    const initial = this.env;
+    if (!this.desired || !initial || generation !== this.connectGeneration) return;
+    let env: SavedRemoteEnvironment = initial;
+    this.connectAbort?.abort();
+    const abort = new AbortController();
+    this.connectAbort = abort;
     let lastError: Error | null = null;
 
     try {
+      if (env.directory) {
+        env = await refreshRemoteDirectory(this.transport, env, abort.signal);
+        if (!this.desired || generation !== this.connectGeneration) return;
+        this.env = env;
+        this.callbacks.onEnvironmentUpdated?.(env);
+      }
+      const routes = (env.directory ? directoryRemoteRoutes(env) : sortRemoteRoutes(env.routes)).filter(
+        (route) => !env.pairedOverHttps || route.httpBaseUrl.startsWith('https://'),
+      );
       for (const route of routes) {
         if (!this.desired || generation !== this.connectGeneration) return;
         try {
@@ -890,7 +1085,8 @@ export class RemoteConnectionClient {
     this.streamBusy = hello.snapshot.status === 'busy';
     this.lastActivityAt = Date.now();
     this.activityVersion++;
-    const mergedRoutes = mergeLearnedRemoteRoutes(env, hello.descriptor.directEndpoints);
+    const learnedRoutes = mergeLearnedRemoteRoutes(env, hello.descriptor.directEndpoints);
+    const mergedRoutes = env.directory ? directoryRemoteRoutes({ ...env, routes: learnedRoutes }) : learnedRoutes;
     const updatedEnv: SavedRemoteEnvironment = {
       ...env,
       label: hello.label || env.label,
@@ -952,7 +1148,7 @@ export class RemoteConnectionClient {
       this.lastActivityAt = Date.now();
       if (msg.channel === 'endpoints-changed' && this.env) {
         const merged = mergeLearnedRemoteRoutes(this.env, msg.payload.directEndpoints);
-        this.env = { ...this.env, routes: merged };
+        this.env = { ...this.env, routes: this.env.directory ? directoryRemoteRoutes({ ...this.env, routes: merged }) : merged };
         this.callbacks.onEnvironmentUpdated?.(this.env);
       }
       this.callbacks.onEvent?.(msg);
@@ -1054,7 +1250,9 @@ export class RemoteConnectionClient {
       void this.checkForBetterRoute();
     }, this.betterRouteCheckIntervalMs);
     this.nextHandoffAt = Date.now() + this.handoffDelayMs;
-    this.handoffTimer = setInterval(() => { void this.maintainHandoff(); }, Math.max(10, Math.min(1_000, this.handoffDelayMs)));
+    if (!this.env?.directory) {
+      this.handoffTimer = setInterval(() => { void this.maintainHandoff(); }, Math.max(10, Math.min(1_000, this.handoffDelayMs)));
+    }
   }
 
   private closeHandoff(): void {
@@ -1096,6 +1294,7 @@ export class RemoteConnectionClient {
   /** Speculative work never mutates the live transport or submits business RPCs. */
   private async maintainHandoff(): Promise<void> {
     const env = this.env;
+    if (env?.directory) return;
     const active = this.state.activeRoute;
     if (!this.desired || !env?.sessionId || !active || this.state.phase !== 'connected' ||
         this.handoffRunning || this.checkingBetterRoute || this.recoveringRelay || Date.now() < this.nextHandoffAt ||
@@ -1263,7 +1462,7 @@ export class RemoteConnectionClient {
     if (this.isWebRtcRecovering()) return;
     this.checkingBetterRoute = true;
     try {
-      const sorted = sortRemoteRoutes(env.routes);
+      const sorted = env.directory ? directoryRemoteRoutes(env) : sortRemoteRoutes(env.routes);
       const activeRank = ROUTE_PRIORITY[active.kind];
       for (const candidate of sorted) {
         if (candidate.kind === 'webrtc' || candidate.kind === 'relay') continue;
@@ -1271,9 +1470,11 @@ export class RemoteConnectionClient {
         if (env.pairedOverHttps && !candidate.httpBaseUrl.startsWith('https://')) continue;
         try {
           const transport = this.transport.forRoute?.(candidate) ?? this.transport;
-          const descriptor = await fetchEnvironmentDescriptor(
-            transport, candidate.httpBaseUrl, 2_000,
-          ).finally(() => {
+          const descriptor = await (async () => {
+            if (env.directory) await verifyRemoteDirectoryHost({ fetch: (url, init) => transport.fetch(url, init),
+              randomBytes: this.transport.randomBytes }, env.directory, env.environmentId, candidate.httpBaseUrl);
+            return fetchEnvironmentDescriptor(transport, candidate.httpBaseUrl, 2_000, Boolean(env.directory));
+          })().finally(() => {
             if (transport !== this.transport) transport.dispose?.();
           });
           if (

@@ -1,0 +1,19 @@
+# Linux Docker Engine only: the HTTP listener remains on host loopback.
+name: pi-desktop-directory
+services:
+  directory:
+    build: .
+    network_mode: host
+    env_file: .env
+    environment:
+      BIND_HOST: 127.0.0.1
+      PORT: 8797
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 32
+    mem_limit: 128m
+    logging:
+      driver: json-file
+      options: {max-size: 5m, max-file: '2'}

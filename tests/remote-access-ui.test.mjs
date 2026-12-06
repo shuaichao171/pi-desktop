@@ -26,8 +26,11 @@ test('RemoteAccessPanel renders cleanly and is indexed by Settings search (zh-CN
     const html = renderToStaticMarkup(createElement(RemoteAccessPanel));
     assert.ok(html.includes('data-setting="remote-access"'));
     assert.ok(html.includes(translate('settings.remote.title')));
-    assert.ok(html.includes('data-setting="remote-relay"'));
-    assert.ok(html.includes(translate('settings.remote.relayTitle')));
+    assert.ok(html.includes('data-setting="remote-directory"'));
+    assert.ok(html.includes(translate('settings.remote.directoryTitle')));
+    assert.ok(html.includes(translate('settings.remote.directoryTrafficHint')));
+    assert.equal(html.includes('data-setting="remote-relay"'), false, 'WSS controls are hidden in the default directory mode');
+    assert.equal(html.includes('data-setting="remote-webrtc"'), false, 'WebRTC controls require an explicit legacy config');
     assert.ok(html.includes(translate('settings.remote.tailscaleTitle')));
     assert.ok(html.includes(translate('settings.remote.cloudflareTitle')));
     assert.ok(html.includes(translate('settings.remote.generateQr')));
@@ -45,6 +48,16 @@ test('RemoteAccessPanel renders cleanly and is indexed by Settings search (zh-CN
       desktopSettings: true,
     });
     assert.equal(enHits.some((r) => r.page === 'remote'), true);
+    for (const locale of ['zh-CN', 'en-US']) {
+      for (const key of ['directoryTitle', 'directoryDescription', 'directoryUrl', 'directoryToken', 'directoryTokenSaved',
+        'directoryClearToken', 'directoryTrafficHint', 'directoryTunnelHint', 'directoryStatus.off',
+        'directoryStatus.publishing', 'directoryStatus.online', 'directoryStatus.error']) {
+        assert.notEqual(translate(`settings.remote.${key}`, undefined, locale), `settings.remote.${key}`);
+      }
+      const hits = searchSettings(translate('settings.remote.directoryTitle', undefined, locale),
+        (key) => translate(key, undefined, locale), ['general', 'remote', 'debug'], { paiMode: false, windows: true, desktopSettings: true });
+      assert.ok(hits.some((hit) => hit.selector === '[data-setting="remote-directory"]'));
+    }
   } finally {
     await server.close();
   }
@@ -113,7 +126,12 @@ test('Activity bar 手机远控 entry and the remote-control page layout (SSR)',
     assert.ok(page.includes('pd-remote-metrics'), 'the overview exposes connection and device metrics');
     assert.match(page, /<details class="pd-remote-advanced"[^>]*>/, 'advanced network settings are available in a disclosure');
     assert.doesNotMatch(page, /<details class="pd-remote-advanced"[^>]*\sopen(?:=|[ >])/, 'advanced settings begin collapsed');
-    assert.match(page, /<div class="pd-remote-connect"><section class="pd-settings-group" aria-label="安装手机 App">/, 'installing the app sits beside pairing');
+    const sidebar = page.match(/<aside\b[\s\S]*?<\/aside>/)?.[0] ?? '';
+    assert.match(sidebar, /pd-remote-sidebar-app[\s\S]*data-testid="remote-app-download"/, 'installation is in the device sidebar');
+    assert.equal((page.match(/data-testid="remote-app-download"/g) ?? []).length, 1, 'the sidebar owns the only download card');
+    assert.equal((collapsedPage.match(/data-testid="remote-app-download"/g) ?? []).length, 1, 'collapsing the sidebar preserves its download card');
+    assert.match(page, /<div class="pd-remote-connect"><section class="pd-settings-group" aria-label="手机配对">/, 'the main connection section contains pairing only');
+    assert.doesNotMatch(page.slice(page.indexOf('pd-remote-page-scroll')), /data-testid="remote-app-download"/, 'the main pane no longer renders a second installation card');
     const settingsHtml = renderToStaticMarkup(createElement(RemoteAccessPanel));
     assert.deepEqual(groups(settingsHtml), ['settings.remote.groupService', 'settings.remote.groupTunnels', 'settings.remote.groupPairing', 'settings.remote.groupDevices'].map((key) => translate(key)), 'Settings keeps its original order');
     assert.equal(settingsHtml.includes('remote-app-download'), false, 'the download card is only on the 手机远控 page');

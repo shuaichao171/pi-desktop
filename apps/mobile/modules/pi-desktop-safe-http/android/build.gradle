@@ -1,0 +1,20 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'expo.modules.pidesktopsafehttp'
+version = '1.0.0'
+
+android {
+  namespace 'expo.modules.pidesktopsafehttp'
+  defaultConfig {
+    versionCode 1
+    versionName '1.0.0'
+  }
+}
+
+dependencies {
+  // React Native already supplies the project's pinned OkHttp dependency.
+  implementation 'com.facebook.react:react-android'
+}

@@ -52,6 +52,8 @@ export type RemoteRpcHandlers = {
 };
 
 export interface RemoteServerDeps {
+  /** Signs a fresh challenge only for the desktop's currently advertised origins. */
+  readonly getIdentityProof?: (origin: string, nonce: string) => unknown | null;
   readonly authStore: RemoteAuthStore;
   readonly getDescriptor: () => RemoteEnvironmentDescriptor;
   readonly getInitialSnapshot: () => Promise<AgentSnapshot>;
@@ -125,6 +127,7 @@ export async function createRemoteServer(
   deps: RemoteServerDeps,
 ): Promise<RemoteServerHandle> {
   const connectedSockets = new Set<ConnectedSocketEntry>();
+  const identityRequests = new Map<string, { since: number; count: number }>();
 
   const unsubscribeRevoke = deps.authStore.onSessionRevoked((sessionId) => {
     for (const entry of [...connectedSockets]) {
@@ -154,6 +157,34 @@ export async function createRemoteServer(
     if (method === 'GET' && url.pathname === '/.well-known/pidesktop/environment') {
       // Unauthenticated (possibly via a public tunnel): never leak label, version or LAN addresses here.
       sendJson(response, 200, toPublicEnvironmentDescriptor(deps.getDescriptor()));
+      return;
+    }
+
+    if (method === 'GET' && url.pathname === '/.well-known/pidesktop/identity') {
+      const now = Date.now();
+      for (const [ip, window] of identityRequests) if (now - window.since >= 60_000) identityRequests.delete(ip);
+      // Trust the socket address only. A tunnel shares this small signing budget.
+      const ip = request.socket.remoteAddress ?? 'unknown';
+      let window = identityRequests.get(ip);
+      if (!window && identityRequests.size < 1024) {
+        window = { since: now, count: 0 };
+        identityRequests.set(ip, window);
+      }
+      if (!window || ++window.count > 120) {
+        sendJson(response, 429, { error: 'Identity request limit exceeded' }, { 'retry-after': '60' });
+        return;
+      }
+      const nonce = url.searchParams.get('nonce') ?? '';
+      const origin = url.searchParams.get('origin') ?? '';
+      if (!/^[a-f0-9]{64}$/.test(nonce) || origin.length > 512 ||
+          url.searchParams.getAll('nonce').length !== 1 || url.searchParams.getAll('origin').length !== 1) {
+        sendJson(response, 400, { error: 'Invalid identity challenge' });
+        return;
+      }
+      try {
+        const proof = deps.getIdentityProof?.(origin, nonce);
+        sendJson(response, proof ? 200 : 404, proof ?? { error: 'Address is not active' });
+      } catch { sendJson(response, 400, { error: 'Invalid identity challenge' }); }
       return;
     }
 

@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import type { UiRemoteAccessState } from '@pidesktop/shared';
 import { useT } from '../i18n';
 import { Icon } from './Icons';
-import { RemoteAccessPanel } from './RemoteAccessPanel';
+import { RemoteAccessPanel, RemoteAppDownload } from './RemoteAccessPanel';
 import type { SidebarPeekSurfaceProps } from './useSidebarPeek';
 import './remoteControlPage.css';
 
@@ -41,6 +41,7 @@ export function RemoteControlPage({ navigationOpen = true, narrow = false, peek 
 						</li>;
 					})}</ul>}
 		</div>
+		<div className="pd-remote-sidebar-app"><RemoteAppDownload /></div>
 	</aside>;
 	return (
 		<main className="pd-main pd-remote-page" data-view="remote">

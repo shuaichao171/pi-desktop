@@ -43,11 +43,72 @@ function QrCodeSvg({ qr, label, compact = false }: { qr: { size: number; path: s
 	);
 }
 
+/** Installation stays in the remote sidebar, independent of service/pairing state. */
+export function RemoteAppDownload() {
+	const { t } = useT();
+	const appInfo = useChatStore((s) => s.appInfo);
+	const appDownload = mobileAppDownload(appInfo?.appVersion, appInfo?.androidApkAvailable);
+	const downloadUrl = appDownload.downloadUrl;
+	const appDownloadQr = useMemo(() => (downloadUrl ? encodeQr(downloadUrl) : null), [downloadUrl]);
+	const [copied, setCopied] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+	useEffect(() => {
+		if (!copied) return;
+		const timer = setTimeout(() => setCopied(false), 1800);
+		return () => clearTimeout(timer);
+	}, [copied]);
+	const copyDownloadUrl = async () => {
+		if (!downloadUrl) return;
+		try {
+			await navigator.clipboard.writeText(downloadUrl);
+			setError(null);
+			setCopied(true);
+		} catch {
+			setError(t('remote.page.copyFailed'));
+		}
+	};
+	return (
+		<SettingsGroup title={t('remote.page.groupApp')} description={t('remote.page.groupAppDesc')}>
+			<div className="pd-remote-app-card" data-testid="remote-app-download">
+				{appDownloadQr && <QrCodeSvg qr={appDownloadQr} label={t('remote.page.appQrAlt')} compact />}
+				<div className="pd-remote-app-copy">
+					<strong>Pi Desktop Remote</strong>
+					<span className="pd-remote-app-meta">
+						{appDownload.version
+							? t('remote.page.appVersion', { version: appDownload.version })
+							: t('remote.page.appLatest')}
+					</span>
+					<p>{t(downloadUrl ? 'remote.page.appScanHint' : 'remote.page.appUnavailable')}</p>
+					<div className="pd-remote-qr-actions">
+						{downloadUrl && <button
+							type="button"
+							className="pd-btn"
+							data-action="copy-app-download"
+							onClick={() => void copyDownloadUrl()}
+						>
+							{copied ? t('settings.remote.copied') : t('remote.page.appCopyLink')}
+						</button>}
+						<button
+							type="button"
+							className="pd-btn"
+							data-action="open-app-download"
+							onClick={() => window.open(appDownload.pageUrl, '_blank', 'noopener')}
+						>
+							{t('remote.page.appOpenPage')}
+						</button>
+					</div>
+				</div>
+			</div>
+			{error && <p className="pd-remote-feedback is-error" role="alert">{error}</p>}
+		</SettingsGroup>
+	);
+}
+
 /**
  * Remote-access controls. `settings` (default) is the Settings → 远程访问 page;
  * `page` is the activity-bar 手机远控 view, which leads with the service status,
- * then installing the phone app next to pairing, then devices, and keeps
- * network/tunnel settings below them.
+ * then pairing and devices, with network/tunnel settings below them.
+ * App installation is rendered separately in the page sidebar.
  */
 export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 	variant?: 'settings' | 'page';
@@ -56,7 +117,6 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 } = {}) {
 	const { t, locale } = useT();
 	const bridge = useChatStore((s) => s.bridge);
-	const appInfo = useChatStore((s) => s.appInfo);
 	const isPage = variant === 'page';
 	const [state, setState] = useState<UiRemoteAccessState | null>(null);
 	const [busy, setBusy] = useState(false);
@@ -73,10 +133,14 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 	const [rtcTokenDraft, setRtcTokenDraft] = useState('');
 	const [relayUrlDraft, setRelayUrlDraft] = useState('');
 	const [relayTokenDraft, setRelayTokenDraft] = useState('');
+	const [directoryUrlDraft, setDirectoryUrlDraft] = useState('');
+	const [directoryTokenDraft, setDirectoryTokenDraft] = useState('');
+	const defaultDirectoryUrl = state?.config.defaultDirectoryUrl;
+	const legacyMode = state?.config.remoteMode === 'legacy';
 	const defaultRelayUrl = state?.config.defaultRelayUrl;
 	const defaultRtcUrl = state?.config.defaultWebRtcSignalingUrl;
 	const usesDefaultRtc = Boolean(defaultRtcUrl && rtcUrlDraft.trim() === defaultRtcUrl);
-	const syncedDraftRef = useRef<{ label: string; port: string; tailscalePort: string; cfHostname: string; rtcUrl: string; relayUrl: string } | null>(null);
+	const syncedDraftRef = useRef<{ label: string; port: string; tailscalePort: string; cfHostname: string; rtcUrl: string; relayUrl: string; directoryUrl: string } | null>(null);
 
 	// Pairing state (ephemeral: raw code stays only in memory while panel is open)
 	const [pairRole, setPairRole] = useState<RemoteAccessRole>('full');
@@ -123,6 +187,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 			cfHostname: state.config.cloudflarePublicHostname,
 			rtcUrl: state.config.webRtcSignalingUrl ?? '',
 			relayUrl: state.config.relayUrl ?? '',
+			directoryUrl: state.config.directoryUrl ?? '',
 		};
 		const prev = syncedDraftRef.current;
 		syncedDraftRef.current = next;
@@ -132,6 +197,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 		setCfHostnameDraft((current) => (!prev || current === prev.cfHostname ? next.cfHostname : current));
 		setRtcUrlDraft((current) => (!prev || current === prev.rtcUrl ? next.rtcUrl : current));
 		setRelayUrlDraft((current) => (!prev || current === prev.relayUrl ? next.relayUrl : current));
+		setDirectoryUrlDraft((current) => (!prev || current === prev.directoryUrl ? next.directoryUrl : current));
 	}, [state]);
 
 	// A stopped service cannot honor a QR shown earlier: drop it instead of leaving a stale code on screen.
@@ -157,11 +223,6 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 	}, [createdPairing, state?.pairingGrants]);
 
 	const createdQr = useMemo(() => (createdPairing ? encodeQr(createdPairing.pairingUrl) : null), [createdPairing]);
-
-	// The phone app built from the same release as this desktop (the latest release for dev builds).
-	const appDownload = mobileAppDownload(appInfo?.appVersion, appInfo?.androidApkAvailable);
-	const downloadUrl = appDownload.downloadUrl;
-	const appDownloadQr = useMemo(() => (isPage && downloadUrl ? encodeQr(downloadUrl) : null), [isPage, downloadUrl]);
 
 	useEffect(() => {
 		if (createdPairing && createdPairing.endpointUrl !== pairEndpoint) setCreatedPairing(null);
@@ -205,6 +266,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 				if (patch.cloudflareTunnelToken !== undefined) setCfTokenDraft('');
 				if (patch.webRtcRegistrationToken !== undefined) setRtcTokenDraft('');
 				if (patch.relayRegistrationToken !== undefined) setRelayTokenDraft('');
+				if (patch.directoryRegistrationToken !== undefined) setDirectoryTokenDraft('');
 			});
 		},
 		[bridge, runAction],
@@ -301,7 +363,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 	const reachable = state?.endpoints.some((ep) => ep.kind !== 'loopback');
 	const connectionStatus = !state ? (error ? 'error' : 'loading') : state.error ? 'error' : !state.running
 		? (state.config.enabled ? 'starting' : 'off') : !reachable ? 'unreachable' : onlineCount ? 'connected' : 'ready';
-	const networkError = state?.relay?.error || state?.webRtc?.error || cf?.error || ts?.error;
+	const networkError = (legacyMode ? state?.relay?.error || state?.webRtc?.error : state?.directory?.error) || cf?.error || ts?.error;
 	const connectionKinds = [...new Set(state?.running ? state.endpoints.filter((ep) => ep.kind !== 'loopback').map((ep) => ep.kind) : [])];
 
 	const statusCard = (
@@ -375,40 +437,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 			)}
 		</div>
 	) : null;
-	const appGroup = (
-		<SettingsGroup title={t('remote.page.groupApp')} description={t('remote.page.groupAppDesc')}>
-			<div className="pd-remote-app-card" data-testid="remote-app-download">
-				{appDownloadQr && <QrCodeSvg qr={appDownloadQr} label={t('remote.page.appQrAlt')} compact />}
-				<div className="pd-remote-app-copy">
-					<strong>Pi Desktop Remote</strong>
-					<span className="pd-remote-app-meta">
-						{appDownload.version
-							? t('remote.page.appVersion', { version: appDownload.version })
-							: t('remote.page.appLatest')}
-					</span>
-					<p>{t(downloadUrl ? 'remote.page.appScanHint' : 'remote.page.appUnavailable')}</p>
-					<div className="pd-remote-qr-actions">
-						{downloadUrl && <button
-							type="button"
-							className="pd-btn"
-							data-action="copy-app-download"
-							onClick={() => void copyText('app-download', downloadUrl)}
-						>
-							{copiedKey === 'app-download' ? t('settings.remote.copied') : t('remote.page.appCopyLink')}
-						</button>}
-						<button
-							type="button"
-							className="pd-btn"
-							data-action="open-app-download"
-							onClick={() => window.open(appDownload.pageUrl, '_blank', 'noopener')}
-						>
-							{t('remote.page.appOpenPage')}
-						</button>
-					</div>
-				</div>
-			</div>
-		</SettingsGroup>
-	);
+
 	const networkRows = (
 		<>
 			<SettingsRow
@@ -505,6 +534,37 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 	);
 	const tunnelsGroup = (
 		<SettingsGroup title={t('settings.remote.groupTunnels')} description={t('settings.remote.groupTunnelsDesc')}>
+			<SettingsRow title={t('settings.remote.directoryTitle')} description={t('settings.remote.directoryDescription')} stacked>
+				<div className="pd-remote-directory">
+				<div className="pd-remote-inline-inputs" data-setting="remote-directory">
+					<input type="url" className="pd-remote-input is-wide" aria-label={t('settings.remote.directoryUrl')}
+						placeholder="https://directory.example.com" value={directoryUrlDraft} disabled={busy}
+						onChange={(event) => setDirectoryUrlDraft(event.target.value)} />
+					<input type="password" autoComplete="new-password" className="pd-remote-input is-wide"
+						aria-label={t('settings.remote.directoryToken')}
+						placeholder={t(state?.config.hasDirectoryRegistrationToken ? 'settings.remote.directoryTokenSaved' : 'settings.remote.directoryToken')}
+						value={directoryTokenDraft} disabled={busy} onChange={(event) => setDirectoryTokenDraft(event.target.value)} />
+					<button type="button" className="pd-btn is-primary" disabled={busy || !state}
+						onClick={() => void saveConfig({ remoteMode: 'directory', directoryUrl: directoryUrlDraft,
+							...(directoryTokenDraft.trim() ? { directoryRegistrationToken: directoryTokenDraft.trim() } : {}) })}>
+						{t('settings.remote.apply')}
+					</button>
+					{defaultDirectoryUrl && directoryUrlDraft.trim() !== defaultDirectoryUrl && <button type="button" className="pd-btn" disabled={busy}
+						onClick={() => { setDirectoryUrlDraft(defaultDirectoryUrl); void saveConfig({ remoteMode: 'directory', directoryUrl: defaultDirectoryUrl }); }}>
+						{t('settings.remote.webRtcUseDefault')}
+					</button>}
+					{state?.config.hasDirectoryRegistrationToken && <button type="button" className="pd-btn" disabled={busy}
+						onClick={() => void saveConfig({ directoryRegistrationToken: '' })}>
+						{t('settings.remote.directoryClearToken')}
+					</button>}
+				</div>
+				<p className="pd-remote-hint" role="status" data-role="directory-status">{t(`settings.remote.directoryStatus.${state?.directory?.status ?? 'off'}`)}</p>
+				{state?.directory?.error && <p className="pd-remote-hint" role="alert">{state.directory.error}</p>}
+				{!legacyMode && <p className="pd-remote-hint">{t('settings.remote.directoryTrafficHint')}</p>}
+				<p className="pd-remote-hint">{t('settings.remote.directoryTunnelHint')}</p>
+				</div>
+			</SettingsRow>
+			{legacyMode && <>
 			<SettingsRow title={t('settings.remote.relayTitle')} description={t('settings.remote.relayDescription')} stacked>
 				<div className="pd-remote-inline-inputs" data-setting="remote-relay">
 					<input type="url" className="pd-remote-input is-wide" aria-label={t('settings.remote.relayUrl')}
@@ -575,6 +635,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 				{state?.webRtc?.error && <p className="pd-remote-hint" role="alert">{state.webRtc.error}</p>}
 			</SettingsRow>
 			</details>}
+			</>}
 			<SettingsRow
 				title={t('settings.remote.tailscaleTitle')}
 				description={
@@ -923,12 +984,10 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 					{overview}
 					{unreachableNote}
 					{feedback}
-					<div className={`pd-remote-connect${state?.sessions.length ? ' has-paired-devices' : ''}`}>
-						{!state?.sessions.length && appGroup}
+					<div className="pd-remote-connect">
 						{pairingGroup}
 					</div>
 					{devicesGroup}
-					{Boolean(state?.sessions.length) && <details className="pd-remote-app-download"><summary>{t('remote.page.groupApp')}</summary>{appGroup}</details>}
 					<details className="pd-remote-advanced">
 						<summary><Icon name="settings" width="20" height="20" /><span><strong>{t('remote.page.advancedTitle')}</strong><small>{t('remote.page.advancedHint')}</small></span>{networkError && <span className="pd-remote-network-warning"><Icon name="alert" width="14" height="14" />{t('remote.page.networkWarning')}</span>}<Icon name="chevronDown" width="16" height="16" /></summary>
 						{networkError && <p className="pd-remote-feedback is-error" role="alert">{networkError}</p>}

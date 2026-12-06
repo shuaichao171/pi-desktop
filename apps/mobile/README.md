@@ -1,12 +1,14 @@
 # Pi Desktop Remote (Expo / React Native)
 
-Companion mobile app for controlling Pi Desktop over an encrypted WebSocket relay, WebRTC, LAN, Tailscale HTTPS, or Cloudflare Tunnel. With a new dual-route pairing, it connects through WSS first, checks P2P in the background, and switches during an idle window while keeping WSS on standby. Existing single-route pairings remain supported.
+Companion mobile app for controlling Pi Desktop. New directory pairings use eligible HTTPS LAN or Tailscale routes first, then the desktop's signed Cloudflare Tunnel address. The directory only registers and returns short address leases; chat, files, and session data travel directly to the desktop address. Directory mode never starts WSS relay or WebRTC/TURN fallbacks, including routes saved by older clients. Legacy transport code remains available for explicit legacy mode; the desktop disables these carriers by default.
 
 ## Architecture
 
 - Shares wire protocol types and the multi-route connection runtime directly from `../../packages/shared/src/remoteAccess.ts` and `../../packages/shared/src/remoteClient.ts`.
 - Learns eligible LAN & Tailscale routes advertised by the desktop host. HTTPS-paired credentials are never downgraded to plain HTTP LAN routes.
 - Stores per-environment session tokens in OS secure storage (`expo-secure-store`) and exchanges them for 60-second single-use WebSocket tickets before opening `/ws`.
+- Directory pairings pin the desktop's Ed25519 key and keep the independent lookup token in secure storage. A fresh signed nonce proof precedes any pairing code or business token. The desktop renews its address every 45 seconds with a maximum 120-second lease; the phone queries only while pairing/reconnecting, at most once per device per 10 seconds, and does not poll the directory while connected.
+- The local `modules/pi-desktop-safe-http` Expo module disables redirects in native networking before requests are sent, bounds response bytes and time, and supports cancellation. It is required for directory pairing. Build a new native APK/IPA after adding this module; Expo Go and an old native binary cannot obtain it through JavaScript updates. Missing-module requests fail closed, with no fallback to global fetch.
 - Relay connections verify the desktop identity saved by the pairing QR and encrypt each transport chunk end to end before sending it over WSS. Relay pairing keys stay in secure storage; the server receives only a derived join capability and ciphertext.
 - Dual-route QR codes bind both transports to the paired desktop. WebRTC and relay keys are stored separately in secure storage, not in the environment metadata file or public descriptor.
 
@@ -19,7 +21,7 @@ cd apps/mobile
 npm install
 ```
 
-Build the native Android or iOS app to test voice input and attachment pickers:
+Build the native Android or iOS app to include directory networking, voice input and attachment pickers:
 
 ```bash
 npx expo run:android
@@ -80,17 +82,23 @@ Notes:
 
 ## Pairing
 
-1. Open Pi Desktop → **Settings → Remote access**, enable the server (and optionally Tailscale HTTPS or Cloudflare Tunnel).
+1. Open Pi Desktop → **Settings → Remote access**, use the default address-directory mode, configure its HTTPS URL and registration token, and enable the server and Cloudflare Tunnel. Eligible HTTPS LAN or Tailscale routes are preferred when available.
 2. Click **Generate QR** to mint a one-time pairing code (`Full control` or `Read-only`).
 3. In this app, tap **Scan QR** (or paste the `pidesktop://pair?...` link).
 
-Use the Android APK from the same release as the desktop. Select the encrypted relay on the desktop and scan its QR. Both desktop and phone connect outward to the WSS service; WSS can operate on its own without WebRTC, ICE or TURN.
+Use the Android APK from the same release as the desktop. Wait for the Cloudflare address and directory registration to become available, then scan a new directory QR. This pins the desktop identity and saves the lookup capability. Existing WSS/WebRTC QR codes do not acquire directory discovery from a desktop update alone. See the [directory deployment guide](../../deploy/directory/README.md).
+
+### Explicit legacy pairing
+
+The following steps apply only when legacy mode is deliberately enabled. Select the encrypted relay on the desktop and scan its QR. Both desktop and phone connect outward to the WSS service; WSS can operate on its own without WebRTC, ICE or TURN.
 
 For background P2P, update both apps, enable the desktop's WSS relay and WebRTC signaling connections, and wait until both are online before generating the WSS QR. Scan it once to save both routes. Older WSS clients ignore the optional `p2p` QR parameter and continue pairing over WSS. Existing saved pairings do not gain the additional route from a desktop OTA alone.
 
 Existing WebRTC routes keep their saved service address and remain available while that service is running. Compatible signaling, STUN and TURN services can stay on the existing server while WSS runs on another server; see the [WebRTC deployment guide](../../deploy/webrtc/README.md) and [WSS deployment guide](../../deploy/relay/README.md). Desktop OTA and Android APK distribution continue through GitHub Releases, not the relay.
 
-## WSS startup and P2P handoff
+## Legacy WSS startup and P2P handoff
+
+This section applies only to an explicitly configured legacy pairing. Directory mode does not run these transports.
 
 - Initial connection uses WSS without waiting for background hole punching. A failed P2P attempt leaves WSS in use.
 - A candidate must authenticate the desktop and session, report a selected direct ICE path, and pass stability and RTT checks. A TURN path, an unknown path, or a measured RTT materially worse than the current WSS connection does not trigger promotion.
@@ -98,4 +106,4 @@ Existing WebRTC routes keep their saved service address and remain available whi
 - After promotion, WSS remains on standby with heartbeat and control traffic, without ongoing business events. If P2P fails, the client tries to activate WSS and restores state from a new snapshot. RPCs with unknown outcomes are not automatically replayed.
 - Failed attempts use a cooldown to avoid switching repeatedly on unstable networks. WSS probing and recovery do not wait for a background WebRTC ICE restart.
 
-Automated coverage lives in the root `tests/` directory and `apps/mobile/tests/`. Before a release, verify initial WSS connection, real P2P promotion, no promotion while busy, and fallback across Wi-Fi/cellular changes on devices. These instructions do not constitute production or device validation.
+Automated coverage lives in the root `tests/` directory and `apps/mobile/tests/`. Before a release, verify directory pairing, temporary-hostname rotation, forged/expired records, native redirect refusal, cancellation, and reconnection across Wi-Fi/cellular changes on devices. For explicit legacy releases also verify initial WSS connection, real P2P promotion, no promotion while busy, and fallback. These instructions do not constitute production or device validation.

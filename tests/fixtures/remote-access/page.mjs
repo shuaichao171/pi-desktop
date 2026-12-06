@@ -1,5 +1,5 @@
 // Activity bar 手机远控: Home leads the rail; the phone button sits between Home and Automations,
-// opens the remote-control page (overview → pairing → devices → optional installation/network settings) and
+// opens the remote-control page (sidebar installation; overview → pairing → devices → network settings) and
 // keeps its page on a second click; Home returns to the preserved chat.
 // node tests/fixtures/model-settings/run.mjs --run --theme=dark --scenario=../remote-access/page.mjs
 // node tests/fixtures/model-settings/run.mjs --run --theme=light --scenario=../remote-access/page.mjs
@@ -90,9 +90,9 @@ export default async function remoteControlPageScenarios(review) {
   await review.waitFor(`${sidebarDevices}.length === 2`);
   await review.assert(`[...${sidebarDevices}].map(node => node.dataset.remoteDeviceId).join(',') === 'phone-1,phone-2' && ${remoteSidebar}.querySelector('[data-remote-device-id="phone-1"]').dataset.connected === 'true' && ${remoteSidebar}.querySelector('[data-remote-device-id="phone-2"]').dataset.connected === 'false'`, 'The sidebar lists all paired phones with online phones first');
   await review.assert(`${remoteSidebar}.textContent.includes('Pixel 9') && ${remoteSidebar}.textContent.includes('备用手机') && ${remoteSidebar}.textContent.includes('离线') && !${remoteSidebar}.textContent.includes('192.168.')`, 'The device sidebar presents names and presence without network addresses');
-  await review.assert("[...document.querySelectorAll('.pd-remote-page .pd-settings-group > .pd-settings-group-head h3')].map((h) => h.textContent).join(',') === '手机配对,已配对设备,安装手机 App,网络设置,私网与公网穿透'", 'Paired users see pairing and devices first, with app installation and network controls available on demand');
+  await review.assert("[...document.querySelectorAll('.pd-remote-page .pd-settings-group > .pd-settings-group-head h3')].map((h) => h.textContent).join(',') === '安装手机 App,手机配对,已配对设备,网络设置,私网与公网穿透'", 'Installation lives in the sidebar while pairing and devices lead the main pane');
   await review.assert("document.querySelector('.pd-remote-overview')?.getAttribute('data-remote-status') === 'connected' && Boolean(document.querySelector('.pd-remote-metrics'))", 'The overview identifies an active phone connection and shows its metrics');
-  await review.assert("!document.querySelector('.pd-remote-advanced').open && !document.querySelector('.pd-remote-app-download').open && !document.querySelector('.pd-remote-pairing-empty')", 'Network and installation details start collapsed without a redundant pairing empty state');
+  await review.assert("!document.querySelector('.pd-remote-advanced').open && !document.querySelector('.pd-remote-app-download') && !document.querySelector('.pd-remote-pairing-empty')", 'Only advanced network settings remain collapsed; installation is available in the sidebar');
   await review.assert("[...document.querySelectorAll('.pd-remote-page [data-session-id]')].map(node => node.dataset.sessionId).join(',') === 'phone-1,phone-2' && document.querySelector('[data-session-id=phone-2]').textContent.includes('离线')", 'The device list explicitly distinguishes online and offline phones');
   await review.assert("document.querySelector('.pd-sidebar')?.getBoundingClientRect().width <= 1", 'The remote overview does not compete with the conversation sidebar');
   await review.assert("!document.querySelector('.pd-remote-page [data-role=pairing-needs-server]')", 'No “turn on the service” hint while the service runs');
@@ -102,6 +102,15 @@ export default async function remoteControlPageScenarios(review) {
   await review.assert("document.querySelector('.pd-remote-connect').children.length === 1", 'Paired users keep the pairing controls in a single focused column');
   await review.assert("document.querySelector('.pd-remote-pairing-fields .is-device input').getBoundingClientRect().height <= 44", 'The device note remains a single-line input on a wide page');
   await review.screenshot('remote-page-top');
+  await review.assert("document.querySelectorAll('[data-testid=remote-app-download]').length === 1 && Boolean(document.querySelector('.pd-remote-sidebar-app [data-testid=remote-app-download]')) && !document.querySelector('.pd-remote-page-content [data-testid=remote-app-download]')", 'The single installation card belongs to the sidebar, not the main pane');
+  await review.viewport(1440, 600);
+  await review.settle();
+  await review.evaluate("document.querySelector('.pd-remote-sidebar [data-action=open-app-download]').scrollIntoView({ block: 'nearest' })");
+  await review.assert("(() => { const sidebar=document.querySelector('.pd-remote-sidebar'), button=sidebar.querySelector('[data-action=open-app-download]'), s=sidebar.getBoundingClientRect(), b=button.getBoundingClientRect(); return b.top>=s.top && b.bottom<=s.bottom+1 && sidebar.scrollWidth<=sidebar.clientWidth+1; })()", 'A short window can scroll to the installation buttons without clipping or horizontal overflow');
+  await review.screenshot('remote-page-short-sidebar');
+  await review.viewport(1440, 1000);
+  await review.settle();
+  await review.evaluate("document.querySelector('.pd-remote-sidebar').scrollTop=0");
 
   // Presence, service stops and revocation reuse the panel's live state.
   await review.evaluate("(() => { const r=window.__remoteReview; r.originalSessions=structuredClone(r.state.sessions); r.state.sessions=r.state.sessions.map(s=>({...s,connected:s.sessionId==='phone-2'})); r.publish(); })()");
@@ -131,7 +140,7 @@ export default async function remoteControlPageScenarios(review) {
   await review.viewport(680, 900);
   await review.settle();
   await review.evaluate("document.querySelector('.pd-remote-page-scroll').scrollTop = 0");
-  await review.assert("!document.querySelector('.pd-remote-app-download').open", 'A narrow page also keeps installation instructions collapsed');
+  await review.assert("document.querySelectorAll('.pd-remote-sidebar [data-testid=remote-app-download]').length === 1 && !document.querySelector('.pd-remote-page-content [data-testid=remote-app-download]')", 'A narrow page keeps one installation card in its device drawer');
   await review.assert("document.querySelector('.pd-remote-pairing-fields .is-device input').getBoundingClientRect().height <= 44", 'The device note does not inherit a tall flex basis in a narrow layout');
   await review.assert("document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('.pd-remote-page-content, .pd-remote-overview, .pd-remote-connect')].every(node => node.scrollWidth <= node.clientWidth + 1)", 'The overview and connection cards fit a narrow window without horizontal overflow');
   await review.screenshot('remote-page-narrow');
@@ -148,10 +157,11 @@ export default async function remoteControlPageScenarios(review) {
   await review.waitFor(`!${remoteSidebar}.hidden`);
   await review.key('Escape');
   await review.waitFor(`${remoteSidebar}.hidden`);
-  await review.click('.pd-remote-app-download > summary');
-  await review.evaluate("document.querySelector('.pd-remote-page [data-testid=remote-app-download]').closest('.pd-settings-group').scrollIntoView({ block: 'start' })");
+  await review.click('.pd-activity-sessions');
+  await review.waitFor(`!${remoteSidebar}.hidden`);
+  await review.evaluate("document.querySelector('.pd-remote-sidebar [data-action=open-app-download]').scrollIntoView({ block: 'nearest' })");
   await review.screenshot('remote-page-narrow-connect');
-  await review.click('.pd-remote-app-download > summary');
+  await review.key('Escape');
   await review.viewport(1440, 1000);
   await review.settle();
   await review.assert(`!${remoteSidebar}.hidden`, 'Closing a temporary drawer preserves the open desktop device sidebar');

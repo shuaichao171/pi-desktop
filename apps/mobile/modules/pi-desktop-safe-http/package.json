@@ -1,0 +1,7 @@
+{
+  "name": "pi-desktop-safe-http",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bounded HTTPS requests that never follow redirects",
+  "license": "MIT"
+}

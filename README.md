@@ -95,7 +95,7 @@ Windows 双击 `build.cmd`，即可安装依赖、校验 SDK、运行类型检�
 | 文件与搜索 | [变更审查](docs/specs/CONVERSATION_FILE_CHANGES.md) · [会话内查找](docs/specs/FIND_IN_TRANSCRIPT.md) · [文件预览](docs/workbench-reading-and-office.md) |
 | 模型与扩展 | [模型管理](docs/specs/MODEL_MANAGEMENT.md) · [MCP](docs/specs/MCP_MANAGEMENT.md) · [插件](docs/PLUGINS.md) · [自动化](docs/AUTOMATIONS.md) |
 | 数据与维护 | [数据恢复与搜索](docs/specs/DATA_RECOVERY_SEARCH.md) · [Pi 上游同步](docs/PI_SYNC.md) · [发布与更新](docs/RELEASE.md) |
-| 手机远控 | [移动端开发](apps/mobile/README.md) · [WSS 中继部署](deploy/relay/README.md) · [旧版 WebRTC 部署](deploy/webrtc/README.md) |
+| 手机远控 | [移动端开发](apps/mobile/README.md) · [地址同步服务部署](deploy/directory/README.md) · [保留的 WSS 中继](deploy/relay/README.md) · [旧版 WebRTC 部署](deploy/webrtc/README.md) |
 
 ## 许可证
 

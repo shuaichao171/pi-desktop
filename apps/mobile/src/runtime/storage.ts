@@ -10,15 +10,19 @@
 import * as FileSystem from 'expo-file-system';
 import * as SecureStore from 'expo-secure-store';
 import type { SavedRemoteEnvironment } from '@pidesktop/shared/remoteClient';
+import type { RemoteDirectoryRoute } from '@pidesktop/shared/remoteDirectory';
 
 const ENV_INDEX_KEY = 'pidesktop_remote_env_index_v1';
 const META_FILE_NAME = 'pidesktop-remote-envs.json';
 const tokenKey = (envId: string) => `pidesktop_remote_tok_${envId.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 const webRtcKey = (envId: string) => `pidesktop_remote_rtc_${envId.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 const relayKey = (envId: string) => `pidesktop_remote_relay_${envId.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+const directoryKey = (envId: string) => `pidesktop_remote_directory_${envId.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 const metaKey = (envId: string) => `pidesktop_remote_meta_${envId.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 
-type StoredEnvironmentMeta = Omit<SavedRemoteEnvironment, 'accessToken'>;
+type StoredEnvironmentMeta = Omit<SavedRemoteEnvironment, 'accessToken' | 'directory'> & {
+  readonly directory?: Omit<RemoteDirectoryRoute, 'readToken'>;
+};
 
 interface StoredEnvironmentsFile {
   version: 1;
@@ -140,6 +144,9 @@ async function hydrateEnvironments(
     const savedRelayKey = meta.routes.some((route) => route.relay)
       ? await SecureStore.getItemAsync(relayKey(meta.environmentId))
       : null;
+    const directoryToken = meta.directory ? await SecureStore.getItemAsync(directoryKey(meta.environmentId)) : null;
+    // Never silently turn a directory pairing into a legacy, unsigned connection.
+    if (meta.directory && !directoryToken) continue;
     const routes = meta.routes.map((route) => ({
       ...route,
       ...(route.webRtc ? { webRtc: {
@@ -151,7 +158,9 @@ async function hydrateEnvironments(
         ...(savedRelayKey ? { key: savedRelayKey } : {}),
       } } : {}),
     }));
-    results.push({ ...meta, routes, accessToken });
+    const { directory, ...metadata } = meta;
+    results.push({ ...metadata, routes, accessToken,
+      ...(directory && directoryToken ? { directory: { ...directory, readToken: directoryToken } } : {}) });
   }
   return results;
 }
@@ -166,11 +175,12 @@ export function loadSavedEnvironments(): Promise<SavedRemoteEnvironment[]> {
 export function saveEnvironment(env: SavedRemoteEnvironment): Promise<SavedRemoteEnvironment[]> {
   return enqueueStorageOp(async () => {
     const existingMeta = await readMetadataList();
-    const { accessToken, routes, ...metadata } = env;
+    const { accessToken, routes, directory, ...metadata } = env;
     const key = routes.find((route) => route.webRtc?.key)?.webRtc?.key;
     const newRelayKey = routes.find((route) => route.relay?.key)?.relay?.key;
     const meta: StoredEnvironmentMeta = {
       ...metadata,
+      ...(directory ? { directory: { url: directory.url, publicKey: directory.publicKey } } : {}),
       routes: routes.map((route) => {
         const { webRtc, relay, ...rest } = route;
         return {
@@ -184,9 +194,11 @@ export function saveEnvironment(env: SavedRemoteEnvironment): Promise<SavedRemot
     await SecureStore.setItemAsync(tokenKey(env.environmentId), accessToken);
     if (key) await SecureStore.setItemAsync(webRtcKey(env.environmentId), key);
     if (newRelayKey) await SecureStore.setItemAsync(relayKey(env.environmentId), newRelayKey);
+    if (directory) await SecureStore.setItemAsync(directoryKey(env.environmentId), directory.readToken);
     await writeMetadataList(nextMeta);
     if (!meta.routes.some((route) => route.webRtc)) await safeDeleteSecureItem(webRtcKey(env.environmentId));
     if (!meta.routes.some((route) => route.relay)) await safeDeleteSecureItem(relayKey(env.environmentId));
+    if (!directory) await safeDeleteSecureItem(directoryKey(env.environmentId));
     return hydrateEnvironments(nextMeta, new Map([[env.environmentId, accessToken]]));
   });
 }
@@ -201,6 +213,7 @@ export function removeSavedEnvironment(environmentId: string): Promise<SavedRemo
       safeDeleteSecureItem(metaKey(environmentId)),
       safeDeleteSecureItem(webRtcKey(environmentId)),
       safeDeleteSecureItem(relayKey(environmentId)),
+      safeDeleteSecureItem(directoryKey(environmentId)),
     ]);
     return hydrateEnvironments(nextMeta);
   });

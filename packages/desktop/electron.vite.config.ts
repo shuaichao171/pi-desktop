@@ -4,9 +4,13 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { normalizeWebRtcSignalingUrl } from '../shared/src/remoteWebRtc.ts';
 import { normalizeRelayUrl } from '../shared/src/remoteRelay.ts';
+import { parseDirectoryOriginUrl } from '../shared/src/remoteDirectoryRoute.ts';
 
 const defaultWebRtcUrl = process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL?.trim();
 const defaultRelayUrl = process.env.PI_DESKTOP_DEFAULT_RELAY_URL?.trim();
+const defaultDirectoryUrl = process.env.PI_DESKTOP_DEFAULT_DIRECTORY_URL?.trim();
+const directoryOrigin = defaultDirectoryUrl ? parseDirectoryOriginUrl(defaultDirectoryUrl) : null;
+if (directoryOrigin && directoryOrigin.protocol !== 'https:') throw new Error('Default directory URL must use HTTPS');
 
 // React Refresh injects an inline bootstrap script only while Vite serves the UI.
 // Keep the packaged HTML's stricter CSP unchanged.
@@ -41,6 +45,7 @@ export default defineConfig({
 			'process.env.PI_DESKTOP_RELEASE_ANDROID': JSON.stringify(process.env.PI_DESKTOP_RELEASE_ANDROID ?? ''),
 			'process.env.PI_DESKTOP_DEFAULT_WEBRTC_URL': JSON.stringify(defaultWebRtcUrl ? normalizeWebRtcSignalingUrl(defaultWebRtcUrl) : ''),
 			'process.env.PI_DESKTOP_DEFAULT_RELAY_URL': JSON.stringify(defaultRelayUrl ? normalizeRelayUrl(defaultRelayUrl) : ''),
+			'process.env.PI_DESKTOP_DEFAULT_DIRECTORY_URL': JSON.stringify(directoryOrigin?.origin ?? ''),
 		},
 		plugins: [
 			externalizeDepsPlugin({ exclude: ['@pidesktop/agent', '@pidesktop/shared'] }),
