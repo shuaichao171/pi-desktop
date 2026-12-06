@@ -5,11 +5,11 @@ import { fetchEnvironmentDescriptor, pairWithDesktop, RemoteConnectionClient } f
 const descriptor = { environmentId: 'desktop', protocolVersion: 1, directEndpoints: [] };
 const response = (body) => ({ ok: true, status: 200, json: async () => body });
 
-function stalledBody(signal) {
+function stalledBody(signal, onAbort) {
   return {
     ok: true, status: 200,
     json: () => new Promise((resolve, reject) => {
-      signal.addEventListener('abort', () => reject(new Error('Body aborted')), { once: true });
+      signal.addEventListener('abort', () => { onAbort?.(); reject(new Error('Body aborted')); }, { once: true });
     }),
   };
 }
@@ -17,32 +17,37 @@ function stalledBody(signal) {
 test('the environment probe deadline includes a stalled response body', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let signal;
+  let bodyAborted = false;
   const probe = fetchEnvironmentDescriptor({ fetch: async (_, init) => {
     signal = init.signal;
-    return stalledBody(signal);
+    return stalledBody(signal, () => { bodyAborted = true; });
   } }, 'https://desktop.test', 100);
-  const rejected = assert.rejects(probe, /Body aborted/);
+  // The deadline rejects the caller itself; the fetch implementation only has to see the abort.
+  const rejected = assert.rejects(probe, /cancelled or timed out/);
   await new Promise(setImmediate);
   t.mock.timers.tick(100);
   assert.equal(signal.aborted, true);
+  assert.equal(bodyAborted, true, 'the deadline must abort the stalled body, not just the caller');
   await rejected;
 });
 
 test('pairing cannot hang after receiving only response headers', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let signal;
+  let bodyAborted = false;
   const pairing = pairWithDesktop({
     transport: { fetch: async (url, init) => {
       if (!url.endsWith('/api/auth/pair')) return response(descriptor);
       signal = init.signal;
-      return stalledBody(signal);
+      return stalledBody(signal, () => { bodyAborted = true; });
     } },
     pairingUrlOrAddress: 'https://desktop.test', code: '123456', clientLabel: 'test', deviceType: 'phone', os: 'android',
   });
-  const rejected = assert.rejects(pairing, /Body aborted/);
+  const rejected = assert.rejects(pairing, /cancelled or timed out/);
   await new Promise(setImmediate);
   t.mock.timers.tick(10_000);
   assert.equal(signal.aborted, true);
+  assert.equal(bodyAborted, true, 'the deadline must abort the stalled body, not just the caller');
   await rejected;
 });
 
