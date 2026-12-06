@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { UiAttachment, UiToolActivity } from '@pidesktop/shared';
 import { useT } from '../i18n';
 import { useChatStore } from '../store';
-import { ToolImageCache, ToolImageCacheBusyError } from '../toolImageCache';
+import { ToolImageCache, ToolImageCacheBusyError, ToolImageCacheCancelledError } from '../toolImageCache';
 import { ImagePreviewDialog, type PreviewImage } from './ImagePreviewDialog';
 import { Icon } from './Icons';
 
@@ -26,7 +26,7 @@ export function useToolResultImages(activity: UiToolActivity, expanded: boolean)
 	const sessionPath = useChatStore(s => s.sessionPath);
 	const sessionId = useChatStore(s => s.sessionId);
 	const images = activity.images ?? [];
-	const scope = useMemo(() => ({ bridge, sessionPath, cache: thumbnailCache, active: true, retries: new Map<number, ReturnType<typeof setTimeout>>() }), [bridge, sessionPath, sessionId, activity.id]);
+	const scope = useMemo(() => ({ bridge, sessionPath, cache: thumbnailCache, active: true, requested: new Set<string>(), retries: new Map<number, ReturnType<typeof setTimeout>>() }), [bridge, sessionPath, sessionId, activity.id]);
 	const [state, setState] = useState({ scope, loaded: {} as Record<number, ImageAttachment>, failed: {} as Record<number, boolean> });
 	const [preview, setPreview] = useState<{ scope: typeof scope; index: number; trigger: HTMLElement } | null>(null);
 	const [visibleScope, setVisibleScope] = useState<typeof scope | null>(null);
@@ -41,6 +41,7 @@ export function useToolResultImages(activity: UiToolActivity, expanded: boolean)
 		clearTimeout(scope.retries.get(index));
 		scope.retries.delete(index);
 		const key = JSON.stringify([activity.id, index]);
+		scope.requested.add(key);
 		return scope.cache.load(key, async () => {
 			if (!scope.bridge || !scope.sessionPath) throw new Error(loadError);
 			return scope.bridge.getToolResultThumbnail(scope.sessionPath, activity.id, index);
@@ -48,6 +49,8 @@ export function useToolResultImages(activity: UiToolActivity, expanded: boolean)
 			setState(value => value.scope === scope ? { ...value, loaded: { ...value.loaded, [index]: attachment }, failed: { ...value.failed, [index]: false } } : value);
 			return attachment;
 		}, error => {
+			// The row left the screen before this read got a slot; nothing to show or retry.
+			if (error instanceof ToolImageCacheCancelledError) throw error;
 			// Fast scrolling can briefly fill the bounded queue. Keep a mounted
 			// row loading and retry after capacity is freed, rather than showing
 			// a permanent decode error. Unmounted rows do not schedule more work.
@@ -81,6 +84,12 @@ export function useToolResultImages(activity: UiToolActivity, expanded: boolean)
 			scope.active = false;
 			for (const timer of scope.retries.values()) clearTimeout(timer);
 			scope.retries.clear();
+			// Virtual rows unmount once they scroll out of the list. Drop their
+			// thumbnails from the bounded queue so on-screen rows never wait behind
+			// work nobody is looking at; reads already in flight still land in the
+			// cache for when the row comes back.
+			for (const key of scope.requested) scope.cache.cancel(key);
+			scope.requested.clear();
 		};
 	}, [scope]);
 	useEffect(() => {
