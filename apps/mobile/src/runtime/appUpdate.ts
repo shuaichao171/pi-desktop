@@ -15,7 +15,7 @@ import * as IntentLauncher from 'expo-intent-launcher';
 import {
   androidReleaseFromGitHub,
   githubLatestReleaseApiUrl,
-  isNewerVersion,
+  compareVersions,
   parseStableVersion,
   type AndroidRelease,
   type StableVersion,
@@ -72,15 +72,24 @@ function installedVersion(): StableVersion | null {
   return parseStableVersion(Constants.expoConfig?.version);
 }
 
-/** True when the APK of the current release is on disk and has the published size. */
-async function downloadedApk(): Promise<boolean> {
-  if (!release || !fileUri) return false;
+/** True when the APK of `target` is on disk at `uri` and has the published size (any size when it is unknown). */
+async function apkIsComplete(target: AndroidRelease, uri: string): Promise<boolean> {
   try {
-    const info = await getInfoAsync(fileUri);
-    return info.exists && (release.asset.size === 0 || info.size === release.asset.size);
+    const info = await getInfoAsync(uri);
+    return info.exists && (target.asset.size === 0 || info.size === target.asset.size);
   } catch {
     return false;
   }
+}
+
+/** True when the APK of the announced release is complete on disk. */
+async function downloadedApk(): Promise<boolean> {
+  return release && fileUri ? apkIsComplete(release, fileUri) : false;
+}
+
+/** A download is running or its APK is waiting for the installer: the announced release must not change now. */
+function updateInFlight(): boolean {
+  return downloader !== null || state.phase === 'downloading' || state.phase === 'ready';
 }
 
 function removeFile(uri: string): Promise<void> {
@@ -124,7 +133,7 @@ async function fetchLatestRelease(): Promise<unknown> {
  */
 export async function checkForAppUpdate(now = Date.now()): Promise<void> {
   if (Platform.OS !== 'android' || __DEV__) return;
-  if (state.phase === 'downloading' || state.phase === 'ready' || !cacheDirectory) return;
+  if (updateInFlight() || !cacheDirectory) return;
   const current = installedVersion();
   if (!current) return;
   lastCheckedAt = now;
@@ -137,11 +146,18 @@ export async function checkForAppUpdate(now = Date.now()): Promise<void> {
     return;
   }
   const found = androidReleaseFromGitHub(payload);
-  if (!found || !isNewerVersion(found.version, current)) return;
+  if (!found) return;
+  const next = parseStableVersion(found.version);
+  if (!next || compareVersions(next, current) <= 0) return;
+  // A download or an install prompt that started while the check was waiting for GitHub keeps its release:
+  // its file is not deleted, and its completion is judged against its own version, path and size.
+  if (updateInFlight()) return;
   release = found;
   fileUri = `${cacheDirectory}${UPDATE_DIR}${found.asset.name}`;
   await removeSupersededDownloads(found.asset.name);
-  setState((await downloadedApk()) ? { phase: 'ready', version: found.version } : { phase: 'available', version: found.version });
+  const complete = await downloadedApk();
+  // A tap on the earlier announcement may have started a download meanwhile; it reports its own progress.
+  if (!updateInFlight()) setState(complete ? { phase: 'ready', version: found.version } : { phase: 'available', version: found.version });
 }
 
 /** Re-checks when the app comes back after a long stay in the background. */
@@ -186,7 +202,7 @@ export async function downloadAppUpdate(): Promise<void> {
     await removeFile(destination);
     const result = await task.downloadAsync();
     if (!result || result.status !== 200) throw new Error(`HTTP ${result?.status ?? 'no response'}`);
-    if (!(await downloadedApk())) throw new Error('The download is incomplete.');
+    if (!(await apkIsComplete(target, destination))) throw new Error('The download is incomplete.');
     setState({ phase: 'ready', version: target.version });
   } catch (err) {
     await removeFile(destination);
