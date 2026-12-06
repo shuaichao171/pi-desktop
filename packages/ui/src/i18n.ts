@@ -2592,7 +2592,7 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'settings.remote.directoryTitle': { 'zh-CN': '连接地址自动同步', 'en-US': 'Connection address sync' },
   'settings.remote.directoryDescription': { 'zh-CN': '手机连接时获取最新公网地址，地址同步服务器不转发聊天或附件。', 'en-US': 'Get the latest public address when your phone connects. The directory server does not forward chats or attachments.' },
   'settings.remote.directoryUrl': { 'zh-CN': '地址同步服务器', 'en-US': 'Directory server URL' },
-  'settings.remote.directoryToken': { 'zh-CN': '地址同步注册密钥', 'en-US': 'Directory registration key' },
+  'settings.remote.directoryToken': { 'zh-CN': '地址同步注册密钥（公开服务可留空）', 'en-US': 'Directory registration key (optional for public servers)' },
   'settings.remote.directoryTokenSaved': { 'zh-CN': '已保存注册密钥，留空保持不变', 'en-US': 'Registration key saved; leave blank to keep it' },
   'settings.remote.directoryClearToken': { 'zh-CN': '清除注册密钥', 'en-US': 'Clear registration key' },
   'settings.remote.directoryStatus.off': { 'zh-CN': '地址同步未启用。', 'en-US': 'Address sync is off.' },

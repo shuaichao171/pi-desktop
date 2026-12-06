@@ -538,7 +538,7 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 				<div className="pd-remote-directory">
 				<div className="pd-remote-inline-inputs" data-setting="remote-directory">
 					<input type="url" className="pd-remote-input is-wide" aria-label={t('settings.remote.directoryUrl')}
-						placeholder="https://directory.example.com" value={directoryUrlDraft} disabled={busy}
+						placeholder={defaultDirectoryUrl || 'https://directory.example.com'} value={directoryUrlDraft} disabled={busy}
 						onChange={(event) => setDirectoryUrlDraft(event.target.value)} />
 					<input type="password" autoComplete="new-password" className="pd-remote-input is-wide"
 						aria-label={t('settings.remote.directoryToken')}
