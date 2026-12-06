@@ -2601,6 +2601,8 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'settings.remote.directoryStatus.error': { 'zh-CN': '地址同步失败，请检查服务地址与注册密钥。', 'en-US': 'Address sync failed. Check the server URL and registration key.' },
   'settings.remote.directoryTrafficHint': { 'zh-CN': '云服务器仅同步地址，WSS 流量中继未启用。', 'en-US': 'The cloud server only syncs addresses. WSS traffic relay is disabled.' },
   'settings.remote.directoryTunnelHint': { 'zh-CN': '外网访问需要有效的 HTTPS 地址。可在下方启用 Cloudflare 隧道，再同步连接地址。', 'en-US': 'Access from other networks requires a working HTTPS address. Enable a Cloudflare tunnel below, then sync its address.' },
+  'settings.remote.useLegacyMode': { 'zh-CN': '改用旧版 WSS / WebRTC 线路', 'en-US': 'Use legacy WSS / WebRTC routes' },
+  'settings.remote.legacySwitchHint': { 'zh-CN': '当前保留升级前的 WSS / WebRTC 线路，已配对的手机可照常连接。应用地址同步会切换到目录模式并关闭这两条线路，需用新版手机 App 重新扫码。', 'en-US': 'Pre-upgrade WSS / WebRTC routes are kept so paired phones still connect. Applying address sync switches to directory mode and closes them; pair again with the updated phone app.' },
   'settings.remote.tailscaleTitle': { 'zh-CN': 'Tailscale HTTPS', 'en-US': 'Tailscale HTTPS' },
   'settings.remote.webRtcTitle': { 'zh-CN': 'WebRTC（自有 VPS）', 'en-US': 'WebRTC (self-hosted VPS)' },
   'settings.remote.relayTitle': { 'zh-CN': 'WSS 中继', 'en-US': 'WSS relay' },

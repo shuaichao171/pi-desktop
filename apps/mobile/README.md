@@ -1,6 +1,6 @@
 # Pi Desktop Remote (Expo / React Native)
 
-Companion mobile app for controlling Pi Desktop. New directory pairings use eligible HTTPS LAN or Tailscale routes first, then the desktop's signed Cloudflare Tunnel address. The directory only registers and returns short address leases; chat, files, and session data travel directly to the desktop address. Directory mode never starts WSS relay or WebRTC/TURN fallbacks, including routes saved by older clients. Legacy transport code remains available for explicit legacy mode; the desktop disables these carriers by default.
+Companion mobile app for controlling Pi Desktop. New directory pairings use eligible HTTPS LAN or Tailscale routes first, then the desktop's signed Cloudflare Tunnel address; pairing proves each candidate in turn and submits the code only to the first address that answers for the pinned identity. The directory only registers and returns short address leases; chat, files, and session data travel directly to the desktop address. Directory mode never starts WSS relay or WebRTC/TURN fallbacks, including routes saved by older clients. Legacy transport code remains available for explicit legacy mode: fresh installs default to directory mode, while a desktop upgraded from an earlier release keeps the WSS/WebRTC carriers it was already running until the user switches in settings (and can switch back there).
 
 ## Architecture
 

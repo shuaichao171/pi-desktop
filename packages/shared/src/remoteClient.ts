@@ -407,6 +407,11 @@ export async function verifyRemoteDirectoryHost(
   verifyDirectoryIdentity(proof, { publicKey: directory.publicKey, environmentId, origin, nonce });
 }
 
+/** Timeouts, cancellations and socket failures describe the network; any other answer describes the desktop. */
+function isUnreachable(error: Error): boolean {
+  return error.name === 'TypeError' || /timed out|cancelled/i.test(error.message);
+}
+
 export async function fetchEnvironmentDescriptor(
   transport: Pick<RemoteClientTransport, 'fetch'>,
   httpBaseUrl: string,
@@ -429,6 +434,9 @@ export async function fetchEnvironmentDescriptor(
   }
   return payload;
 }
+
+/** Pairing only fetches; a route-specific transport (if any) is released after the exchange. */
+type PairingTransport = Pick<RemoteClientTransport, 'fetch'> & { dispose?(): void };
 
 export async function pairWithDesktop(input: {
   readonly transport: Pick<RemoteClientTransport, 'fetch' | 'forRoute' | 'randomBytes'>;
@@ -462,34 +470,61 @@ export async function pairWithDesktop(input: {
     ...(parsed?.relay ? { relay: parsed.relay } : {}),
   };
   let directoryRecord: SignedDirectoryRecord | undefined;
+  // Directory pairing proves every candidate in turn; direct pairing knows only its one address.
+  let candidates: readonly SavedRemoteRoute[] = [primaryRoute];
   if (parsed?.directory) {
     const discovered = await refreshRemoteDirectory(input.transport, {
       environmentId: parsed.environmentId!, label: '', accessToken: '', sessionId: '', role: 'full', scopes: [],
       pairedOverHttps: true, expiresAt: '', routes: [primaryRoute], addedAt: '', lastConnectedAt: null,
       directory: parsed.directory,
     });
-    const route = discovered.routes[0];
-    if (!route) throw new Error('No verified desktop address is currently available');
-    primaryRoute = route;
-    origin = route.httpBaseUrl;
     directoryRecord = discovered.directoryRecord;
+    if (discovered.routes.length === 0) throw new Error('No verified desktop address is currently available');
+    candidates = discovered.routes;
   }
   if (parsed?.webRtc && !input.transport.forRoute) throw new Error('This client does not support WebRTC pairing');
   if (parsed?.relay && !input.transport.forRoute) throw new Error('This client does not support relay pairing');
-  const selectedTransport = input.transport.forRoute?.(primaryRoute);
-  const transport = selectedTransport ?? input.transport;
-  try {
+  const probeTimeoutMs = parsed?.relay ? RELAY_CONNECT_TIMEOUT_MS : parsed?.webRtc ? WEBRTC_CONNECT_TIMEOUT_MS : 8_000;
+  // Verify the host answers as Pi Desktop and matches any environment ID encoded in the QR.
+  const probe = async (route: SavedRemoteRoute, transport: PairingTransport): Promise<RemotePublicEnvironmentDescriptor> => {
     if (parsed?.directory) await verifyRemoteDirectoryHost({ fetch: (url, init) => transport.fetch(url, init),
-      randomBytes: input.transport.randomBytes }, parsed.directory, parsed.environmentId!, origin);
-    // Verify the host answers as Pi Desktop and matches any environment ID encoded in the QR.
-    const descriptor = await fetchEnvironmentDescriptor(transport, origin, parsed?.relay ? RELAY_CONNECT_TIMEOUT_MS : parsed?.webRtc ? WEBRTC_CONNECT_TIMEOUT_MS : 8_000, Boolean(parsed?.directory));
+      randomBytes: input.transport.randomBytes }, parsed.directory, parsed.environmentId!, route.httpBaseUrl);
+    const descriptor = await fetchEnvironmentDescriptor(transport, route.httpBaseUrl, probeTimeoutMs, Boolean(parsed?.directory));
     if (parsed?.environmentId && descriptor.environmentId !== parsed.environmentId) {
       throw new Error('Environment ID mismatch — the server at this address does not match the pairing code');
     }
     if (descriptor.protocolVersion > REMOTE_PROTOCOL_VERSION) {
       throw new Error(`Unsupported desktop protocol version ${descriptor.protocolVersion}`);
     }
-
+    return descriptor;
+  };
+  let selectedTransport: PairingTransport | undefined;
+  let descriptor: RemotePublicEnvironmentDescriptor | undefined;
+  const failures: Error[] = [];
+  for (const candidate of candidates) {
+    const candidateTransport: PairingTransport = input.transport.forRoute?.(candidate) ?? input.transport;
+    try {
+      descriptor = await probe(candidate, candidateTransport);
+    } catch (error) {
+      if (candidateTransport !== input.transport) candidateTransport.dispose?.();
+      if (!parsed?.directory) throw error;
+      failures.push(error instanceof Error ? error : new Error(String(error)));
+      continue;
+    }
+    // The QR address is only the desktop's first choice: a phone outside that network still
+    // pairs through any other signed address. The single-use code goes to the first candidate
+    // that proved the pinned identity, never to an address that has not answered for it.
+    primaryRoute = candidate;
+    origin = candidate.httpBaseUrl;
+    selectedTransport = candidateTransport;
+    break;
+  }
+  if (!descriptor) {
+    // A definitive answer (wrong identity, HTTP error) explains the failure better than the last timeout.
+    throw failures.find((error) => !isUnreachable(error)) ?? failures.at(-1) ?? new Error('No verified desktop address is currently available');
+  }
+  const transport: PairingTransport = selectedTransport ?? input.transport;
+  try {
     const exchanged = await fetchWithTimeout(
       transport.fetch,
       `${origin}/api/auth/pair`,

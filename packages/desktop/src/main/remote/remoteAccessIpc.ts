@@ -164,6 +164,20 @@ const DEFAULT_CONFIG = (): PersistedRemoteAccessConfig => ({
   cloudflarePublicHostname: '',
 });
 
+/**
+ * A file written before directory mode existed names no mode. Keep whichever paid carriers it was
+ * already running so existing WSS/WebRTC pairings survive the upgrade; the settings page offers
+ * the switch once the updated phone app has paired again through the directory.
+ */
+function inferRemoteMode(config: PersistedRemoteAccessConfig): 'directory' | 'legacy' {
+  const ready = withRelayIdentity(withWebRtcIdentity(config));
+  try {
+    return buildRelayRegistration(ready) || buildWebRtcRegistration(ready) ? 'legacy' : 'directory';
+  } catch {
+    return 'directory';
+  }
+}
+
 function isPersistedConfig(value: unknown): value is PersistedRemoteAccessConfig {
   if (typeof value !== 'object' || value === null) return false;
   const c = value as Partial<PersistedRemoteAccessConfig>;
@@ -388,6 +402,7 @@ export function registerRemoteAccessIpc(options: {
 
   let config: PersistedRemoteAccessConfig;
   let legacyPlainToken = false;
+  let unnamedRemoteMode = false;
   try {
     const { webRtcKey: _legacyWebRtcKey, ...stored } = readStateFile(configPath, DEFAULT_CONFIG, isPersistedConfig);
     // Files written before encryption hold the raw token; read it once, then rewrite it encrypted.
@@ -404,6 +419,10 @@ export function registerRemoteAccessIpc(options: {
     };
   } catch {
     config = DEFAULT_CONFIG();
+  }
+  if (config.remoteMode === undefined) {
+    config = { ...config, remoteMode: inferRemoteMode(config) };
+    unnamedRemoteMode = true;
   }
   if (config.enabled) config = withDirectoryIdentity(withRelayIdentity(withWebRtcIdentity(config)));
 
@@ -430,10 +449,10 @@ export function registerRemoteAccessIpc(options: {
     opQueue = next;
     return next;
   };
-  if (legacyPlainToken) {
+  if (legacyPlainToken || unnamedRemoteMode) {
     // Queued with config writes so a later settings change can never be overwritten by the migration.
     void serialize(() => writeStateFileAsync(configPath, toStoredConfig(config))).catch((error: unknown) => {
-      console.error('远程访问配置加密迁移失败 / failed to encrypt the stored tunnel token:', error);
+      console.error('远程访问配置迁移失败 / failed to migrate the stored remote access configuration:', error);
     });
   }
 

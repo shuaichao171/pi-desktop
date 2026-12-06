@@ -107,7 +107,7 @@ test('relay settings validate WSS, encrypt identity/admission keys, and never ex
   assert.equal(disabled.relay.status, 'off');
 });
 
-test('directory mode disables saved relay/TURN carriers and protects its identity across restart', async (t) => {
+test('switching to directory mode disables saved relay/TURN carriers and protects its identity across restart', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-directory-config-'));
   const configPath = join(dir, 'remote-access.json');
   writeFileSync(configPath, JSON.stringify({ ...legacyConfig(''), enabled: false, cloudflareMode: 'off',
@@ -130,7 +130,8 @@ test('directory mode disables saved relay/TURN carriers and protects its identit
   const save = patch => globalThis.__remoteConfigElectron.handlers.get(REMOTE_ACCESS_CHANNELS.setConfig)(event, patch);
   const token = 'directory-admission-'.repeat(3);
   await assert.rejects(save({ directoryUrl: 'http://directory.example.com' }));
-  const state = await save({ enabled: true, port: 47399, exposureMode: 'local-only',
+  // The settings page's Apply button always names the mode it switches to.
+  const state = await save({ enabled: true, port: 47399, exposureMode: 'local-only', remoteMode: 'directory',
     directoryUrl: 'https://directory.example.com', directoryRegistrationToken: token });
   assert.equal(state.config.remoteMode, 'directory');
   assert.equal(state.relay.status, 'off');
@@ -157,6 +158,73 @@ test('directory mode disables saved relay/TURN carriers and protects its identit
   const switched = await save({ directoryUrl: 'https://other-directory.example.com' });
   assert.equal(switched.config.hasDirectoryRegistrationToken, false, 'admission secrets do not follow a different server');
 });
+
+for (const [index, scenario] of ['manual', 'built-in', 'none'].entries()) {
+  test(`upgrading a pre-directory configuration (${scenario} carriers) keeps the lines its phones use until the user switches`, { timeout: 10_000 }, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), `pi-remote-upgrade-${scenario}-`));
+    const configPath = join(dir, 'remote-access.json');
+    const relayUrl = 'wss://relay.example.com/relay';
+    // A file written by the previous release: no remoteMode, WebRTC admitted by its own token.
+    writeFileSync(configPath, JSON.stringify({
+      ...legacyConfig(''), enabled: true, exposureMode: 'local-only', port: 47390 + index, cloudflareMode: 'off',
+      ...(scenario === 'manual' ? { relayUrl, webRtcSignalingUrl: 'wss://relay.example.com/webrtc',
+        webRtcRegistrationToken: 'plain:' + Buffer.from('legacy-registration-'.repeat(3)).toString('base64') } : {}),
+    }));
+    const previousRelay = process.env.PI_DESKTOP_DEFAULT_RELAY_URL;
+    process.env.PI_DESKTOP_DEFAULT_RELAY_URL = scenario === 'built-in' ? relayUrl : '';
+    t.after(() => {
+      if (previousRelay === undefined) delete process.env.PI_DESKTOP_DEFAULT_RELAY_URL;
+      else process.env.PI_DESKTOP_DEFAULT_RELAY_URL = previousRelay;
+    });
+    // Drive both carriers without public services or a renderer.
+    const { RelayHost } = await import('../packages/desktop/src/main/remote/relayHost.ts');
+    const { WebRtcHost } = await import('../packages/desktop/src/main/remote/webRtcHost.ts');
+    const { DirectoryPublisher } = await import('../packages/desktop/src/main/remote/directoryPublisher.ts');
+    const carriers = { relay: { config: undefined, status: { status: 'off', error: null } },
+      webRtc: { config: undefined, status: { status: 'off', error: null } } };
+    for (const [Host, name] of [[RelayHost, 'relay'], [WebRtcHost, 'webRtc']]) {
+      t.mock.method(Host.prototype, 'setConfig', (next) => { carriers[name].config = next; carriers[name].status = { status: 'online', error: null }; });
+      t.mock.method(Host.prototype, 'stop', () => { carriers[name].config = undefined; carriers[name].status = { status: 'off', error: null }; });
+      t.mock.method(Host.prototype, 'getStatus', () => carriers[name].status);
+    }
+    let published;
+    t.mock.method(DirectoryPublisher.prototype, 'setConfig', (config) => { published = config; });
+    const { registerRemoteAccessIpc } = await import(`../packages/desktop/src/main/remote/remoteAccessIpc.ts?upgrade-${scenario}`);
+    const { REMOTE_ACCESS_CHANNELS, parseRemotePairingUrl } = await import('../packages/shared/src/remoteAccess.ts');
+    const controller = registerRemoteAccessIpc({ userDataDir: dir, appVersion: () => 'test', getInitialSnapshot: async () => ({}),
+      getPendingDialogs: () => [], handlers: {}, requireTrustedSender() {} });
+    t.after(async () => { await controller.dispose(); rmSync(dir, { recursive: true, force: true }); });
+    const frame = {};
+    const event = { sender: { isDestroyed: () => false, mainFrame: frame }, senderFrame: frame };
+    const save = (patch) => globalThis.__remoteConfigElectron.handlers.get(REMOTE_ACCESS_CHANNELS.setConfig)(event, patch);
+    const pair = (input = {}) => globalThis.__remoteConfigElectron.handlers.get(REMOTE_ACCESS_CHANNELS.createPairing)(event, input);
+    await save({ machineLabel: 'Upgraded desktop' }); // Wait for the serialized boot operation.
+    const legacy = scenario !== 'none';
+    assert.equal(controller.getState().config.remoteMode, legacy ? 'legacy' : 'directory');
+    assert.equal(carriers.relay.config !== undefined, legacy, 'a relay the old release ran stays open');
+    assert.equal(carriers.webRtc.config !== undefined, scenario === 'manual', 'a signaling service the old release ran stays open');
+    assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).remoteMode, legacy ? 'legacy' : 'directory', 'the upgrade decision is persisted');
+    if (legacy) {
+      const parsed = parseRemotePairingUrl((await pair()).pairingUrl);
+      assert.ok(parsed.relay || parsed.webRtc, 'existing phones keep pairing through their carrier');
+      assert.equal(parsed.directory, undefined);
+    }
+    // Only an explicit switch closes the carriers, and switching back reopens the same lines.
+    const switched = await save({ remoteMode: 'directory', directoryUrl: 'https://directory.example.com' });
+    assert.equal(switched.config.remoteMode, 'directory');
+    assert.equal(switched.relay.status, 'off');
+    assert.equal(switched.webRtc.status, 'off');
+    assert.ok(!switched.endpoints.some((route) => ['relay', 'webrtc'].includes(route.kind)));
+    assert.equal(published?.url, 'https://directory.example.com');
+    if (legacy) {
+      const restored = await save({ remoteMode: 'legacy' });
+      assert.equal(restored.config.remoteMode, 'legacy');
+      assert.equal(restored.relay.status, 'online');
+      assert.equal(restored.webRtc.status, scenario === 'manual' ? 'online' : 'off');
+      assert.ok(parseRemotePairingUrl((await pair()).pairingUrl).relay);
+    }
+  });
+}
 
 test('a failed remote configuration write preserves the active configuration and later patch base', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-remote-config-write-failure-'));

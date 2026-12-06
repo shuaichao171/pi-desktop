@@ -154,14 +154,17 @@ function hostTransport(f, options = {}) {
     randomBytes: size => new Uint8Array(randomBytes(size)),
     async fetch(url, init) {
       requests.push({ url, init });
-      const path = new URL(url).pathname;
+      const target = new URL(url);
+      if (options.downHost === target.hostname) throw new TypeError('Network request failed');
+      const path = target.pathname;
       if (path.startsWith('/v1/devices/')) return options.directoryGate ? options.directoryGate.promise : response(f.signedRecord());
       if (path.endsWith('/identity')) {
+        if (options.identityOfflineAt === target.origin) return response({ error: 'Address is not active' }, 404);
         const proof = f.identity(url); proofDelivered = true;
         if (options.badProof) proof.signature = '0'.repeat(128);
         return response(proof);
       }
-      if (path.endsWith('/environment')) return response(descriptor);
+      if (path.endsWith('/environment')) return response(options.foreignEnvironmentAt?.has(target.origin) ? { ...descriptor, environmentId: 'another-desktop' } : descriptor);
       assert.ok(proofDelivered, 'business credentials follow the pinned identity challenge');
       assert.equal(init.redirect, 'error');
       if (path === '/api/auth/pair') return response({ ...f.env, descriptor });
@@ -212,6 +215,40 @@ test('a forged identity receives neither pairing code nor business bearer', asyn
   assert.equal(client.getState().phase, 'reconnecting');
   assert.equal(h.requests.some(item => new URL(item.url).pathname.startsWith('/api/auth/')), false);
   assert.equal(h.sockets.length, 0);
+});
+
+test('pairing moves past an unreachable QR address to the next signed address before the code is sent', async () => {
+  const f = fixture(); const h = hostTransport(f, { downHost: 'desktop.ts.net' });
+  // The desktop's first choice is its Tailscale address; this phone is not on that network.
+  const qr = buildRemotePairingUrl({ endpointUrl: 'https://desktop.ts.net', code: 'pairing-secret',
+    environmentId: f.env.environmentId, directory: f.directory });
+  const saved = await pairWithDesktop({ transport: h.transport, pairingUrlOrAddress: qr,
+    clientLabel: 'Phone', deviceType: 'phone', os: 'android' });
+  assert.equal(saved.routes[0].httpBaseUrl, 'https://new.trycloudflare.com');
+  const tailscale = h.requests.filter(item => new URL(item.url).hostname === 'desktop.ts.net');
+  assert.deepEqual(tailscale.map(item => new URL(item.url).pathname), ['/.well-known/pidesktop/identity'], 'the QR address only receives the identity challenge');
+  assert.deepEqual(h.requests.filter(item => new URL(item.url).hostname === 'new.trycloudflare.com').map(item => new URL(item.url).pathname),
+    ['/.well-known/pidesktop/identity', '/.well-known/pidesktop/environment', '/api/auth/pair']);
+  assert.equal(h.requests.filter(item => item.url.endsWith('/api/auth/pair')).length, 1, 'the single-use code is submitted once, to the proven address');
+});
+
+test('pairing skips an address where another desktop answers and prefers a definite failure over an earlier timeout', async () => {
+  const f = fixture();
+  const pair = (transport, endpointUrl) => pairWithDesktop({ transport, pairingUrlOrAddress: buildRemotePairingUrl({
+    endpointUrl, code: 'pairing-secret', environmentId: f.env.environmentId, directory: f.directory }),
+    clientLabel: 'Phone', deviceType: 'phone', os: 'android' });
+  // The first address times out and the signed public address answers that it is not active:
+  // the latter explains the failure; neither receives the pairing code.
+  const h = hostTransport(f, { downHost: 'desktop.ts.net', identityOfflineAt: 'https://new.trycloudflare.com' });
+  await assert.rejects(pair(h.transport, 'https://desktop.ts.net'), /Desktop identity is unavailable/);
+  assert.equal(h.requests.some(item => new URL(item.url).pathname.startsWith('/api/auth/')), false);
+  // A reachable address hosting a different desktop is skipped; the signed public address pairs.
+  const g = hostTransport(f, { foreignEnvironmentAt: new Set(['https://192.168.1.5']) });
+  const paired = await pair(g.transport, 'https://192.168.1.5');
+  assert.equal(paired.routes[0].httpBaseUrl, 'https://new.trycloudflare.com');
+  assert.deepEqual(g.requests.filter(item => new URL(item.url).origin === 'https://192.168.1.5').map(item => new URL(item.url).pathname),
+    ['/.well-known/pidesktop/identity', '/.well-known/pidesktop/environment'], 'the LAN address is probed but never trusted with the code');
+  assert.equal(g.requests.filter(item => item.url.endsWith('/api/auth/pair')).length, 1);
 });
 
 test('directory connections retain legacy routes without opening them, avoid live polling and throttle reconnect', async t => {

@@ -31,6 +31,9 @@ test('RemoteAccessPanel renders cleanly and is indexed by Settings search (zh-CN
     assert.ok(html.includes(translate('settings.remote.directoryTrafficHint')));
     assert.equal(html.includes('data-setting="remote-relay"'), false, 'WSS controls are hidden in the default directory mode');
     assert.equal(html.includes('data-setting="remote-webrtc"'), false, 'WebRTC controls require an explicit legacy config');
+    // Directory mode still offers the way back to the legacy carriers; the legacy hint only appears once switched.
+    assert.ok(html.includes('data-action="remote-use-legacy"') && html.includes(translate('settings.remote.useLegacyMode')), 'directory mode exposes the switch back to legacy routes');
+    assert.equal(html.includes('data-role="legacy-switch-hint"'), false, 'the legacy-mode hint is not shown in directory mode');
     assert.ok(html.includes(translate('settings.remote.tailscaleTitle')));
     assert.ok(html.includes(translate('settings.remote.cloudflareTitle')));
     assert.ok(html.includes(translate('settings.remote.generateQr')));
@@ -51,12 +54,15 @@ test('RemoteAccessPanel renders cleanly and is indexed by Settings search (zh-CN
     for (const locale of ['zh-CN', 'en-US']) {
       for (const key of ['directoryTitle', 'directoryDescription', 'directoryUrl', 'directoryToken', 'directoryTokenSaved',
         'directoryClearToken', 'directoryTrafficHint', 'directoryTunnelHint', 'directoryStatus.off',
-        'directoryStatus.publishing', 'directoryStatus.online', 'directoryStatus.error']) {
+        'directoryStatus.publishing', 'directoryStatus.online', 'directoryStatus.error', 'useLegacyMode', 'legacySwitchHint']) {
         assert.notEqual(translate(`settings.remote.${key}`, undefined, locale), `settings.remote.${key}`);
       }
       const hits = searchSettings(translate('settings.remote.directoryTitle', undefined, locale),
         (key) => translate(key, undefined, locale), ['general', 'remote', 'debug'], { paiMode: false, windows: true, desktopSettings: true });
       assert.ok(hits.some((hit) => hit.selector === '[data-setting="remote-directory"]'));
+      const legacyHits = searchSettings(translate('settings.remote.useLegacyMode', undefined, locale),
+        (key) => translate(key, undefined, locale), ['general', 'remote', 'debug'], { paiMode: false, windows: true, desktopSettings: true });
+      assert.ok(legacyHits.some((hit) => hit.selector === '[data-setting="remote-directory"]'), 'searching for the legacy routes finds the directory row that holds the switch');
     }
   } finally {
     await server.close();

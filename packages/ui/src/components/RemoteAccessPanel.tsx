@@ -560,7 +560,19 @@ export function RemoteAccessPanel({ variant = 'settings', onStateChange }: {
 				</div>
 				<p className="pd-remote-hint" role="status" data-role="directory-status">{t(`settings.remote.directoryStatus.${state?.directory?.status ?? 'off'}`)}</p>
 				{state?.directory?.error && <p className="pd-remote-hint" role="alert">{state.directory.error}</p>}
-				{!legacyMode && <p className="pd-remote-hint">{t('settings.remote.directoryTrafficHint')}</p>}
+				{legacyMode && <p className="pd-remote-hint" data-role="legacy-switch-hint">{t('settings.remote.legacySwitchHint')}</p>}
+				{!legacyMode && <div className="pd-remote-hint pd-remote-mode-switch" data-role="directory-mode-switch">
+					<span>{t('settings.remote.directoryTrafficHint')}</span>
+					<button
+						type="button"
+						className="pd-btn"
+						data-action="remote-use-legacy"
+						disabled={busy || !state}
+						onClick={() => void saveConfig({ remoteMode: 'legacy' })}
+					>
+						{t('settings.remote.useLegacyMode')}
+					</button>
+				</div>}
 				<p className="pd-remote-hint">{t('settings.remote.directoryTunnelHint')}</p>
 				</div>
 			</SettingsRow>

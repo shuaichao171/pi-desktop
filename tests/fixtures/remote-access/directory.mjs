@@ -62,7 +62,16 @@ export default async function directoryScenarios(review) {
   await review.evaluate("document.querySelector('[data-setting=remote-directory]').scrollIntoView({block:'center'})");
   await review.assert("document.documentElement.scrollWidth <= innerWidth && document.querySelector('[data-setting=remote-directory]').scrollWidth <= document.querySelector('[data-setting=remote-directory]').clientWidth + 1", 'Directory fields fit the narrow layout without horizontal overflow');
   await review.screenshot(`directory-error-narrow-${locale}`);
-  await review.evaluate("window.__directoryReview.state.config.remoteMode='legacy';window.__directoryReview.publish()");
+  // Directory mode keeps a visible way back to the legacy carriers; it only names the mode.
+  await review.viewport(1440, 1000);
+  await review.evaluate("document.querySelector('[data-setting=remote-directory]').scrollIntoView({block:'center'})");
+  await review.assert("Boolean(document.querySelector('[data-role=directory-mode-switch] [data-action=remote-use-legacy]')) && !document.querySelector('[data-role=legacy-switch-hint]')", 'Directory mode exposes the switch back to legacy routes');
+  await review.click('[data-role=directory-mode-switch] [data-action=remote-use-legacy]');
+  await review.waitFor('window.__directoryReview.calls.length === 4');
+  await review.assert("JSON.stringify(window.__directoryReview.calls[3]) === '{\"remoteMode\":\"legacy\"}'", 'The switch only names the mode; saved carrier settings stay untouched');
   await review.waitFor("Boolean(document.querySelector('[data-setting=remote-relay]')) && Boolean(document.querySelector('[data-setting=remote-webrtc]'))");
+  await review.assert("!document.querySelector('[data-action=remote-use-legacy]') && Boolean(document.querySelector('[data-role=legacy-switch-hint]'))", 'Legacy mode hides the switch and explains what applying address sync will do');
+  await review.evaluate("document.querySelector('[data-setting=remote-directory]').scrollIntoView({block:'center'})");
+  await review.screenshot(`directory-legacy-${locale}`);
   await review.assert("!document.querySelector('[data-setting=remote-directory]').closest('.pd-settings-row').textContent.includes('WSS 流量中继未启用') && !document.querySelector('[data-setting=remote-directory]').closest('.pd-settings-row').textContent.includes('WSS traffic relay is disabled')", 'Legacy mode keeps its controls without claiming relaying is disabled');
 }

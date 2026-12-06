@@ -55,6 +55,7 @@ const SETTINGS_SEARCH_ENTRIES: SearchEntry[] = [
 	{ page: 'backup', labelKey: 'settings.cloudBackup', descriptionKey: 'settings.cloudBackupDescription' },
 	{ page: 'remote', labelKey: 'settings.remote.title', descriptionKey: 'settings.remote.description', selector: '[data-setting="remote-access"]' },
 	{ page: 'remote', labelKey: 'settings.remote.directoryTitle', descriptionKey: 'settings.remote.directoryDescription', selector: '[data-setting="remote-directory"]' },
+	{ page: 'remote', labelKey: 'settings.remote.useLegacyMode', descriptionKey: 'settings.remote.legacySwitchHint', selector: '[data-setting="remote-directory"]' },
 	{ page: 'debug', labelKey: 'settings.debugApi', descriptionKey: 'settings.debugApiDescription' },
 	{ page: 'engine', labelKey: 'settings.engineMode', descriptionKey: 'settings.engineModeDescription', selector: '[data-setting="engine-mode"]' },
 	{ page: 'engine', labelKey: 'settings.enginePath', descriptionKey: 'settings.enginePathDescription' },
