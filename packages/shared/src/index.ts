@@ -15,6 +15,8 @@ export * from './resultFiles.ts';
 export * from './pluginUpdates.ts';
 export * from './mcpFeatures.ts';
 export * from './goalFeatures.ts';
+export * from './todoWidget.ts';
+import type { UiTodoWidget } from './todoWidget';
 import type { GoalFeaturesBridge } from './goalFeatures';
 export * from './subagentFeatures.ts';
 import type { UiSubagentFleetSnapshot, UiSubagentInspectReply } from './subagentFeatures';
@@ -726,6 +728,8 @@ export interface UiExtensionWidget {
   key: string;
   lines: string[];
   placement: 'aboveEditor' | 'belowEditor';
+  /** Structured task plan when `lines` follow the pi-todo RPC layout; `lines` stay authoritative. */
+  todo?: UiTodoWidget;
 }
 
 /**

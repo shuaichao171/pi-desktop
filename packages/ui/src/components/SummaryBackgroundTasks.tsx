@@ -16,7 +16,7 @@ import { useT, type Translate } from '../i18n';
 import { operationNoticeTimeoutMs, useOperationNoticeTimeoutSeconds } from '../operationNoticeTimeout';
 import { useChatStore } from '../store';
 import { Icon } from './Icons';
-import './backgroundTasksBar.css';
+import './summaryBackgroundTasks.css';
 
 interface ScopedVisibility extends Pick<BackgroundTaskVisibilityState, 'trackedIds' | 'dismissedIds'> {
 	scope: string;
@@ -25,7 +25,7 @@ interface ScopedVisibility extends Pick<BackgroundTaskVisibilityState, 'trackedI
 function StatusGlyph({ status }: { status: UiBackgroundTaskStatus }) {
 	const icon = status === 'running' ? 'loader' : status === 'failed' ? 'close' : 'check';
 	return (
-		<span className="pd-bg-task-glyph" data-bg-state={status} aria-hidden="true">
+		<span className="pd-summary-task-glyph" data-bg-state={status} aria-hidden="true">
 			<Icon name={icon} width="13" height="13" />
 		</span>
 	);
@@ -49,12 +49,27 @@ function formatTaskStatus(task: UiBackgroundTask, t: Translate): string {
 	}
 }
 
+function formatSummaryText(summary: ReturnType<typeof summarizeBackgroundTasks>, t: Translate): string {
+	if (summary.running > 0) {
+		const finished = summary.completed + summary.failed;
+		return finished > 0
+			? t('bgTasks.summaryMixed', { running: String(summary.running), finished: String(finished) })
+			: t('bgTasks.summaryRunning', { count: String(summary.running) });
+	}
+	if (summary.failed > 0 && summary.completed > 0) {
+		return t('bgTasks.summaryCompletedFailed', { completed: String(summary.completed), failed: String(summary.failed) });
+	}
+	if (summary.failed > 0) return t('bgTasks.summaryFailed', { count: String(summary.failed) });
+	return t('bgTasks.summaryCompleted', { count: String(summary.completed) });
+}
+
 /**
- * Surfaces this conversation's still-running background tasks right above the
- * composer (especially after a reply ends) and updates their status in place
- * when each task finishes.
+ * Background tasks section of the conversation summary. Lists this session's
+ * running tasks (and the tasks observed while they ran) with live status,
+ * elapsed time and stop actions, updates in place when each task settles, and
+ * clears settled tasks after the user's notice timeout.
  */
-export function BackgroundTasksBar() {
+export function SummaryBackgroundTasks() {
 	const { t } = useT();
 	const bridge = useChatStore((s) => s.bridge);
 	const cwd = useChatStore((s) => s.cwd);
@@ -65,13 +80,13 @@ export function BackgroundTasksBar() {
 	const stopBackgroundTask = useChatStore((s) => s.stopBackgroundTask);
 
 	const scope = `${cwd}\0${sessionPath ?? ''}\0${sessionId ?? ''}`;
-	const panelId = useId();
+	const detailIdPrefix = useId();
 	const [visibility, setVisibility] = useState<ScopedVisibility>(() => ({
 		scope,
 		trackedIds: EMPTY_BACKGROUND_TASK_VISIBILITY.trackedIds,
 		dismissedIds: EMPTY_BACKGROUND_TASK_VISIBILITY.dismissedIds,
 	}));
-	const [expandedChoice, setExpandedChoice] = useState<{ scope: string; mode: 'single' | 'multi'; value: boolean } | null>(null);
+	const [openIds, setOpenIds] = useState<ReadonlySet<string>>(() => new Set());
 	const [stoppingIds, setStoppingIds] = useState<ReadonlySet<string>>(() => new Set());
 	const [hovered, setHovered] = useState(false);
 	const [focused, setFocused] = useState(false);
@@ -115,6 +130,15 @@ export function BackgroundTasksBar() {
 		});
 	}, [scope, backgroundTasks]);
 
+	// Fold open detail rows for tasks that are no longer listed.
+	useEffect(() => {
+		setOpenIds((current) => {
+			if (current.size === 0) return current;
+			const next = new Set([...current].filter((id) => visible.some((task) => task.taskId === id)));
+			return next.size === current.size ? current : next;
+		});
+	}, [scope, visible]);
+
 	// Live elapsed-time ticker while at least one visible task is still running.
 	useEffect(() => {
 		if (summary.running === 0) return;
@@ -131,22 +155,7 @@ export function BackgroundTasksBar() {
 		});
 	}, [scope, backgroundTasks]);
 
-	const listMode: 'single' | 'multi' = visible.length > 1 ? 'multi' : 'single';
-	useEffect(() => {
-		if (visible.length === 0) {
-			setExpandedChoice(null);
-			setHovered(false);
-			setFocused(false);
-		}
-	}, [visible.length]);
-	useEffect(() => {
-		setHovered(false);
-		setFocused(false);
-	}, [scope]);
-	const userExpanded = expandedChoice?.scope === scope && expandedChoice.mode === listMode ? expandedChoice.value : null;
-	// Multiple tasks expand by default so every task name and status is visible immediately.
-	const expanded = userExpanded ?? visible.length > 1;
-	const manualDetailOpen = visible.length === 1 && expanded;
+	const manualDetailOpen = openIds.size > 0;
 	const holdCountdown = hovered || focused || manualDetailOpen;
 
 	// Once every visible task has settled and been delivered, clear the completion
@@ -205,146 +214,111 @@ export function BackgroundTasksBar() {
 		}
 	};
 
-	const single = visible.length === 1 ? visible[0]! : null;
-	const showAutoResumeHint = agentStatus === 'idle' && summary.running > 0;
-	const collapsedNames = (summary.running > 0 ? visible.filter((task) => task.status === 'running') : visible)
-		.map(backgroundTaskDisplayName)
-		.join('、');
+	const toggleOpen = (taskId: string) => setOpenIds((current) => {
+		const next = new Set(current);
+		if (!next.delete(taskId)) next.add(taskId);
+		return next;
+	});
 
-	const multiSummaryText = summary.running > 0
-		? summary.completed + summary.failed > 0
-			? t('bgTasks.summaryMixed', { running: String(summary.running), finished: String(summary.completed + summary.failed) })
-			: t('bgTasks.summaryRunning', { count: String(summary.running) })
-		: summary.failed > 0 && summary.completed > 0
-			? t('bgTasks.summaryCompletedFailed', { completed: String(summary.completed), failed: String(summary.failed) })
-			: summary.failed > 0
-				? t('bgTasks.summaryFailed', { count: String(summary.failed) })
-				: t('bgTasks.summaryCompleted', { count: String(summary.completed) });
+	const showAutoResumeHint = agentStatus === 'idle' && summary.running > 0;
 
 	return (
-		<section
-			className={`pd-bg-tasks${expanded ? ' is-expanded' : ''}`}
-			data-bg-state={summary.overallStatus}
-			data-bg-count={visible.length}
-			role="status"
-			aria-live="polite"
-			aria-label={t('bgTasks.label')}
-			onMouseEnter={() => setHovered(true)}
-			onMouseLeave={() => setHovered(false)}
-			onFocusCapture={() => setFocused(true)}
-			onBlurCapture={(event) => {
-				if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
-			}}
-		>
-			<div className="pd-bg-tasks-head">
-				<button
-					type="button"
-					className="pd-bg-tasks-strip"
-					aria-expanded={expanded}
-					aria-controls={panelId}
-					aria-label={t(expanded ? 'bgTasks.collapse' : 'bgTasks.expand')}
-					onClick={() => setExpandedChoice({ scope, mode: listMode, value: !expanded })}
-				>
-					<StatusGlyph status={summary.overallStatus} />
-					<span className="pd-bg-tasks-title">{t('bgTasks.title')}</span>
-					{single ? (
-						<>
-							<span className="pd-bg-tasks-name" title={single.note ? `${single.note}\n${single.command}` : single.command}>
-								{backgroundTaskDisplayName(single)}
-							</span>
-							{showAutoResumeHint && <span className="pd-bg-tasks-hint">{t('bgTasks.autoResumeHint')}</span>}
-							{single.status !== 'running' && !single.delivered && (
-								<span className="pd-bg-task-pending-tag">{t('bgTasks.pendingDelivery')}</span>
-							)}
-							<span className="pd-bg-task-pill" data-bg-state={single.status}>{formatTaskStatus(single, t)}</span>
-							<time className="pd-bg-task-duration">
-								{formatBackgroundTaskDuration(single.startedAt, single.endedAt, now)}
-							</time>
-						</>
-					) : (
-						<>
-							<span className="pd-bg-tasks-name is-muted" title={!expanded ? collapsedNames : undefined}>
-								{!expanded ? collapsedNames : ''}
-							</span>
-							{showAutoResumeHint && <span className="pd-bg-tasks-hint">{t('bgTasks.autoResumeHint')}</span>}
-							<span className="pd-bg-task-pill" data-bg-state={summary.overallStatus}>{multiSummaryText}</span>
-						</>
-					)}
-					<Icon name={expanded ? 'chevronDown' : 'chevronUp'} width="13" height="13" className="pd-bg-tasks-chevron" />
-				</button>
-				<div className="pd-bg-tasks-head-actions">
-					{single && single.status === 'running' && canStop && (
-						<button
-							type="button"
-							className="pd-bg-task-stop"
-							disabled={stoppingIds.has(single.taskId)}
-							onClick={() => void handleStop(single.taskId)}
-						>
-							<Icon name="square" width="10" height="10" />
-							<span>{t(stoppingIds.has(single.taskId) ? 'bgTasks.stopping' : 'bgTasks.stop')}</span>
-						</button>
-					)}
-					{summary.running === 0 && (
-						<button
-							type="button"
-							className="pd-bg-tasks-dismiss"
-							aria-label={t('bgTasks.dismiss')}
-							title={t('bgTasks.dismiss')}
-							onClick={dismissSettled}
-						>
-							<Icon name="close" width="14" height="14" />
-						</button>
-					)}
+		<>
+			<hr className="pd-summary-divider" />
+			<section
+				className="pd-summary-section pd-summary-tasks"
+				data-bg-state={summary.overallStatus}
+				aria-label={t('bgTasks.label')}
+				onMouseEnter={() => setHovered(true)}
+				onMouseLeave={() => setHovered(false)}
+				onFocusCapture={() => setFocused(true)}
+				onBlurCapture={(event) => {
+					if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
+				}}
+			>
+				<div className="pd-summary-heading">
+					<span className="pd-summary-tasks-title">
+						<StatusGlyph status={summary.overallStatus} />
+						<span>{t('bgTasks.title')}</span>
+					</span>
+					<span className="pd-summary-tasks-head-actions">
+						<span className="pd-summary-badge" aria-live="polite">{formatSummaryText(summary, t)}</span>
+						{summary.running === 0 && (
+							<button
+								type="button"
+								className="pd-summary-icon-btn pd-summary-tasks-dismiss"
+								aria-label={t('bgTasks.dismiss')}
+								title={t('bgTasks.dismiss')}
+								onClick={dismissSettled}
+							>
+								<Icon name="close" width="14" height="14" />
+							</button>
+						)}
+					</span>
 				</div>
-			</div>
-
-			{expanded && single && (
-				<div id={panelId} className="pd-bg-task-detail">
-					<pre className="pd-bg-task-detail-cmd">{single.command}</pre>
-					<div className="pd-bg-task-detail-meta">
-						<span>{t('bgTasks.taskId')} <code>{single.taskId}</code></span>
-						{single.status === 'running' && single.pid > 0 && <span>PID <code>{single.pid}</code></span>}
-						{single.logFile && <span>{t('bgTasks.logFile')} <code>{single.logFile}</code></span>}
-					</div>
-				</div>
-			)}
-
-			{expanded && !single && (
-				<ul id={panelId} className="pd-bg-tasks-list">
-					{visible.map((task) => {
+				{showAutoResumeHint && <div className="pd-summary-tasks-hint">{t('bgTasks.autoResumeHint')}</div>}
+				<ul className="pd-summary-tasks-list">
+					{visible.map((task, index) => {
 						const name = backgroundTaskDisplayName(task);
 						const cmdPreview = backgroundTaskCommandPreview(task);
 						const stopping = stoppingIds.has(task.taskId);
+						const open = openIds.has(task.taskId);
+						const detailId = `${detailIdPrefix}-${index}`;
 						return (
-							<li key={task.taskId} className="pd-bg-task-row" data-bg-state={task.status} data-task-id={task.taskId}>
-								<StatusGlyph status={task.status} />
-								<span className="pd-bg-task-copy" title={task.note ? `${task.note}\n${task.command}` : task.command}>
-									<span className="pd-bg-task-row-name">{name}</span>
-									{cmdPreview && <code className="pd-bg-task-row-cmd">{cmdPreview}</code>}
-								</span>
-								{task.status !== 'running' && !task.delivered && (
-									<span className="pd-bg-task-pending-tag">{t('bgTasks.pendingDelivery')}</span>
-								)}
-								<span className="pd-bg-task-pill" data-bg-state={task.status}>{formatTaskStatus(task, t)}</span>
-								<time className="pd-bg-task-duration">
-									{formatBackgroundTaskDuration(task.startedAt, task.endedAt, now)}
-								</time>
-								{task.status === 'running' && canStop && (
+							<li key={task.taskId} className="pd-summary-task" data-bg-state={task.status} data-task-id={task.taskId}>
+								<div className="pd-summary-task-row">
 									<button
 										type="button"
-										className="pd-bg-task-stop"
-										disabled={stopping}
-										onClick={() => void handleStop(task.taskId)}
+										className="pd-summary-task-toggle"
+										aria-expanded={open}
+										aria-controls={open ? detailId : undefined}
+										title={task.note ? `${task.note}\n${task.command}` : task.command}
+										onClick={() => toggleOpen(task.taskId)}
 									>
-										<Icon name="square" width="10" height="10" />
-										<span>{t(stopping ? 'bgTasks.stopping' : 'bgTasks.stop')}</span>
+										<StatusGlyph status={task.status} />
+										<span className="pd-summary-task-copy">
+											<span className="pd-summary-task-name">{name}</span>
+											{cmdPreview && <code className="pd-summary-task-cmd">{cmdPreview}</code>}
+										</span>
 									</button>
+									<span className="pd-summary-task-side">
+										<span className="pd-summary-task-pill" data-bg-state={task.status}>{formatTaskStatus(task, t)}</span>
+										<span className="pd-summary-task-meta">
+											<time className="pd-summary-task-duration">
+												{formatBackgroundTaskDuration(task.startedAt, task.endedAt, now)}
+											</time>
+											{task.status === 'running' && canStop && (
+												<button
+													type="button"
+													className="pd-summary-task-stop"
+													disabled={stopping}
+													onClick={() => void handleStop(task.taskId)}
+												>
+													<Icon name="square" width="10" height="10" />
+													<span>{t(stopping ? 'bgTasks.stopping' : 'bgTasks.stop')}</span>
+												</button>
+											)}
+										</span>
+									</span>
+								</div>
+								{task.status !== 'running' && !task.delivered && (
+									<div className="pd-summary-task-pending">{t('bgTasks.pendingDelivery')}</div>
+								)}
+								{open && (
+									<div id={detailId} className="pd-summary-task-detail">
+										<pre className="pd-summary-task-detail-cmd">{task.command}</pre>
+										<div className="pd-summary-task-detail-meta">
+											<span>{t('bgTasks.taskId')} <code>{task.taskId}</code></span>
+											{task.status === 'running' && task.pid > 0 && <span>PID <code>{task.pid}</code></span>}
+											{task.logFile && <span>{t('bgTasks.logFile')} <code>{task.logFile}</code></span>}
+										</div>
+									</div>
 								)}
 							</li>
 						);
 					})}
 				</ul>
-			)}
-		</section>
+			</section>
+		</>
 	);
 }

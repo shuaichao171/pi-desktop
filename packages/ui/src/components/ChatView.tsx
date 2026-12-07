@@ -15,7 +15,6 @@ import { Composer } from './Composer';
 import { GoalBeacon } from './GoalBeacon';
 import { SubagentWorkspace } from './FleetCard';
 import { ConversationSummaryDock } from './ConversationSummaryLayout';
-import { BackgroundTasksBar } from './BackgroundTasksBar';
 import { ExtensionWidgets } from './ExtensionWidgets';
 import { ChangesCard } from './ComposerChanges';
 import { ChangesPanel } from './ChangesPanel';
@@ -866,7 +865,6 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 				{!isEmpty && !sessionLoading && <ConversationRail messages={messages} getScrollElement={getScrollElement} markedIds={railMarkedIds ?? undefined} onJumpToMessage={jumpToMessage} />}
 				<div className="pd-conversation-footer">
 					<GoalBeacon />
-					<BackgroundTasksBar />
 					<ProjectOfferBar />
 					<ExtensionWidgets placement="aboveEditor" />
 					<Composer header={showProjectBar ? <ComposerContextBar /> : undefined} onOpenModelManagement={onOpenModelManagement} />

@@ -30,3 +30,66 @@
 @media (max-width: 600px) {
 	.pd-extension-widgets { width: calc(100% - 28px); }
 }
+
+/* pi-todo plan: one disclosure strip over a list of glyph-led tasks.
+   Monochrome like the transcript; the progress bar is the only status colour. */
+.pd-todo { padding: 4px 6px; }
+.pd-todo-head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	width: 100%;
+	min-height: 30px;
+	padding: 0 6px;
+	border: 0;
+	border-radius: var(--pd-radius-sm);
+	background: none;
+	color: var(--pd-text-subtle);
+	font: inherit;
+	font-size: var(--pd-font-sm);
+	text-align: start;
+	cursor: pointer;
+	transition: background var(--pd-motion-fast);
+}
+.pd-todo-head:hover { background: var(--pd-surface-hover); }
+.pd-todo-head:focus-visible { outline: 2px solid var(--pd-focus-border); outline-offset: -2px; }
+.pd-todo-icon { flex: 0 0 auto; color: var(--pd-text-weak); }
+.pd-todo-title { flex: 0 0 auto; color: var(--pd-text); font-weight: var(--pd-weight-medium); }
+.pd-todo-count { flex: 0 0 auto; color: var(--pd-text-subtle); font-variant-numeric: tabular-nums; }
+.pd-todo-current { flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--pd-text-subtle); text-overflow: ellipsis; white-space: nowrap; }
+.pd-todo-bar {
+	flex: 1 1 56px;
+	min-width: 56px;
+	height: 4px;
+	overflow: hidden;
+	border-radius: var(--pd-radius-pill);
+	background: color-mix(in srgb, var(--pd-text) 10%, transparent);
+}
+.pd-todo-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--pd-text-subtle); transition: width var(--pd-motion-normal) var(--pd-ease-enter); }
+.pd-todo[data-todo-state='complete'] .pd-todo-bar > span { background: var(--pd-success); }
+.pd-todo-more { flex: 0 0 auto; color: var(--pd-text-weak); font-size: var(--pd-font-xs); white-space: nowrap; }
+.pd-todo-head .pd-chevron { flex: 0 0 auto; margin-inline-start: auto; color: var(--pd-text-weak); }
+.pd-todo-list { margin: 0; padding: 1px 6px 4px; list-style: none; }
+.pd-todo-item {
+	display: flex;
+	align-items: flex-start;
+	gap: 8px;
+	padding: 3px 0;
+	color: var(--pd-text-subtle);
+	line-height: 1.45;
+	user-select: text;
+}
+.pd-todo-glyph { flex: 0 0 auto; margin-top: 1px; color: var(--pd-text-weak); }
+.pd-todo-check { fill: none; stroke: var(--pd-surface); stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.pd-todo-dot { fill: var(--pd-surface); }
+.pd-todo-ring { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-dasharray: 2.4 2.6; }
+.pd-todo-subject { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.pd-todo-ref { flex: 0 0 auto; color: var(--pd-text-weak); font-family: var(--pd-font-mono); font-size: var(--pd-font-xs); line-height: inherit; }
+.pd-todo-item.is-completed { color: var(--pd-text-weak); }
+.pd-todo-item.is-in_progress { color: var(--pd-text); }
+.pd-todo-item.is-in_progress .pd-todo-subject { font-weight: var(--pd-weight-medium); }
+.pd-todo-item.is-in_progress .pd-todo-glyph { color: var(--pd-text); }
+.pd-todo-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) {
+	.pd-todo-bar > span { transition: none; }
+}

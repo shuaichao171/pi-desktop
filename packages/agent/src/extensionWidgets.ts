@@ -1,5 +1,5 @@
 import { stripVTControlCharacters } from 'node:util';
-import type { UiExtensionWidget } from '@pidesktop/shared';
+import { cloneTodoWidget, parseTodoWidget, type UiExtensionWidget } from '@pidesktop/shared';
 
 const MAX_WIDGETS = 32;
 const MAX_LINES = 100;
@@ -12,7 +12,7 @@ export class ExtensionWidgets {
 	clear(): void { this.widgets.clear(); }
 
 	snapshot(): UiExtensionWidget[] {
-		return [...this.widgets.values()].map(widget => ({ ...widget, lines: [...widget.lines] }));
+		return [...this.widgets.values()].map(widget => ({ ...widget, lines: [...widget.lines], ...(widget.todo ? { todo: cloneTodoWidget(widget.todo) } : {}) }));
 	}
 
 	set(key: string, content: unknown, placement?: string): boolean {
@@ -35,7 +35,8 @@ export class ExtensionWidgets {
 			remaining -= Math.min(line.length, remaining);
 		}
 		if (truncated) lines.push('…');
-		const widget: UiExtensionWidget = { key, lines, placement: placement === 'belowEditor' ? 'belowEditor' : 'aboveEditor' };
+		const todo = truncated ? undefined : parseTodoWidget(lines);
+		const widget: UiExtensionWidget = { key, lines, placement: placement === 'belowEditor' ? 'belowEditor' : 'aboveEditor', ...(todo ? { todo } : {}) };
 		if (JSON.stringify(this.widgets.get(key)) === JSON.stringify(widget)) return false;
 		this.widgets.set(key, widget);
 		return true;

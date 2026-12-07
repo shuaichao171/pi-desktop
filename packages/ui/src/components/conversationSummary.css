@@ -41,7 +41,8 @@
 	outline-offset: -2px;
 }
 
-.pd-conversation-summary-btn.has-unseen-subagents::after {
+.pd-conversation-summary-btn.has-unseen-subagents::after,
+.pd-conversation-summary-btn.has-running-tasks::after {
 	content: '';
 	position: absolute;
 	top: 5px;
@@ -50,6 +51,15 @@
 	height: 6px;
 	border: 1.5px solid var(--pd-header);
 	border-radius: 50%;
+}
+
+/* A background task keeps running after the reply ends; the dot points at its list while the summary is closed. */
+.pd-conversation-summary-btn.has-running-tasks::after {
+	background: var(--pd-brand);
+}
+
+/* Unread agents win the shared dot; the task dot returns once the summary has been read. */
+.pd-conversation-summary-btn.has-unseen-subagents::after {
 	background: var(--pd-status-subagent);
 }
 

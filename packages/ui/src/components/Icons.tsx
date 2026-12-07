@@ -77,7 +77,8 @@ export type IconName =
 	| 'diffSquare'
 	| 'fileText'
 	| 'expandCorners'
-	| 'externalLink';
+	| 'externalLink'
+	| 'listTodo';
 
 const paths: Record<IconName, ReactNode> = {
 	image: <><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8" cy="8" r="1.5" /><path d="m21 15-5-5L5 21" /></>,
@@ -157,6 +158,8 @@ const paths: Record<IconName, ReactNode> = {
 	fileText: <><path d="M6 3h8l4 4v14H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z" /><path d="M14 3v4h4M8 12h8M8 16h6" /></>,
 	expandCorners: <><path d="M9 4H4v5M15 20h5v-5" /></>,
 	externalLink: <><path d="M14 4h6v6M10 14 20 4M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" /></>,
+	// Three rows in the three task states: done, active, pending.
+	listTodo: <><path d="M10 6h11M10 12h11M10 18h11" /><path d="m3 6 1.5 1.5L7 5" /><circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none" /><circle cx="5" cy="18" r="1.6" /></>,
 };
 
 export function Icon({ name, ...props }: SVGProps<SVGSVGElement> & { name: IconName }) {

@@ -216,7 +216,7 @@ test('chat store hydrates, scopes, clears and stops background tasks safely', as
 	assert.deepEqual(useChatStore.getState().backgroundTasks, []);
 });
 
-test('BackgroundTasksBar SSR renders single running task, multi-task list, and hides historical tasks', async () => {
+test('SummaryBackgroundTasks SSR renders running rows with status, hint and stop action, and hides historical tasks', async () => {
 	const { createServer } = await import(pathToFileURL(desktopRequire.resolve('vite')).href);
 	const { createElement } = await import(pathToFileURL(uiRequire.resolve('react')).href);
 	const { renderToStaticMarkup } = await import(pathToFileURL(uiRequire.resolve('react-dom/server')).href);
@@ -227,13 +227,13 @@ test('BackgroundTasksBar SSR renders single running task, multi-task list, and h
 	});
 	try {
 		const { createChatStore, ChatStoreProvider } = await server.ssrLoadModule('/src/store.ts');
-		const { BackgroundTasksBar } = await server.ssrLoadModule('/src/components/BackgroundTasksBar.tsx');
+		const { SummaryBackgroundTasks } = await server.ssrLoadModule('/src/components/SummaryBackgroundTasks.tsx');
 		const { translate } = await server.ssrLoadModule('/src/i18n.ts');
 		const renderWithState = (patch) => {
 			const store = createChatStore();
 			store.setState(patch);
 			const ssrStore = { ...store, getInitialState: () => store.getState() };
-			return renderToStaticMarkup(createElement(ChatStoreProvider, { value: ssrStore }, createElement(BackgroundTasksBar)));
+			return renderToStaticMarkup(createElement(ChatStoreProvider, { value: ssrStore }, createElement(SummaryBackgroundTasks)));
 		};
 
 		// 1. Historical delivered task only -> hidden.
@@ -243,7 +243,8 @@ test('BackgroundTasksBar SSR renders single running task, multi-task list, and h
 			backgroundTasks: [makeTask({ taskId: 'bg-old', status: 'completed', exitCode: 0, endedAt: 4000, delivered: true })],
 		}), '');
 
-		// 2. Reply ended (idle) with one running task -> shows task name, running pill, auto-resume hint, stop action.
+		// 2. Reply ended (idle) with one running task -> one row with task name, running pill, auto-resume hint, stop action.
+		//    The section lives inside the summary card, so it brings its own divider.
 		const singleHtml = renderWithState({
 			bridge: { stopBackgroundTask: async () => true },
 			cwd: 'C:\\ws', sessionId: 's1', sessionPath: 'C:\\ws\\s1.jsonl', status: 'idle',
@@ -254,8 +255,14 @@ test('BackgroundTasksBar SSR renders single running task, multi-task list, and h
 		assert.ok(singleHtml.includes(translate('bgTasks.autoResumeHint')));
 		assert.ok(singleHtml.includes(translate('bgTasks.stop')));
 		assert.match(singleHtml, /data-bg-state="running"/);
+		assert.match(singleHtml, /^<hr class="pd-summary-divider"\/?><section class="pd-summary-section pd-summary-tasks" data-bg-state="running"/);
+		assert.equal((singleHtml.match(/class="pd-summary-task-row"/g) ?? []).length, 1);
+		assert.equal((singleHtml.match(/class="pd-summary-task-stop"/g) ?? []).length, 1, 'a running row offers exactly one stop action');
+		assert.ok(!singleHtml.includes('pd-summary-tasks-dismiss'), 'no dismiss action while a task still runs');
+		assert.ok(singleHtml.includes(translate('bgTasks.title')), 'the heading names the section');
+		assert.ok(singleHtml.includes(translate('bgTasks.summaryRunning', { count: '1' })), 'the heading counts running tasks');
 
-		// 3. Two tasks (one running, one failed undelivered) -> expanded list shows both names & statuses.
+		// 3. Two tasks (one running, one failed undelivered) -> one row per task with its own status and actions.
 		const multiHtml = renderWithState({
 			bridge: { stopBackgroundTask: async () => true },
 			cwd: 'C:\\ws', sessionId: 's1', sessionPath: 'C:\\ws\\s1.jsonl', status: 'idle',
@@ -268,7 +275,24 @@ test('BackgroundTasksBar SSR renders single running task, multi-task list, and h
 		assert.ok(multiHtml.includes('运行单元测试'));
 		assert.ok(multiHtml.includes(translate('bgTasks.status.failedExitCode', { code: '1' })));
 		assert.ok(multiHtml.includes(translate('bgTasks.pendingDelivery')));
-		assert.match(multiHtml, /class="pd-bg-tasks-list"/);
+		assert.match(multiHtml, /class="pd-summary-tasks-list"/);
+		assert.equal((multiHtml.match(/class="pd-summary-task-row"/g) ?? []).length, 2);
+		assert.equal((multiHtml.match(/class="pd-summary-task-stop"/g) ?? []).length, 1, 'only the running row offers a stop action');
+		assert.match(multiHtml, /class="pd-summary-task" data-bg-state="failed" data-task-id="bg-2"/);
+		assert.ok(multiHtml.includes(translate('bgTasks.summaryMixed', { running: '1', finished: '1' })), 'the heading summarises the mixed states');
+		assert.ok(!multiHtml.includes('pd-summary-tasks-dismiss'), 'the failed row still awaits delivery, so nothing offers dismissal yet');
+
+		// 4. Every task settled and delivered (failed with exit code) -> the dismiss action replaces the stop buttons.
+		const settledHtml = renderWithState({
+			bridge: { stopBackgroundTask: async () => true },
+			cwd: 'C:\\ws', sessionId: 's1', sessionPath: 'C:\\ws\\s1.jsonl', status: 'busy',
+			backgroundTasks: [makeTask({ taskId: 'bg-3', note: '运行单元测试', command: 'pnpm test', status: 'failed', exitCode: 2, endedAt: 8000, delivered: false })],
+		});
+		assert.ok(settledHtml.includes(translate('bgTasks.status.failedExitCode', { code: '2' })));
+		assert.ok(settledHtml.includes(translate('bgTasks.summaryFailed', { count: '1' })));
+		assert.ok(settledHtml.includes('pd-summary-tasks-dismiss'), 'a settled undelivered failure can be dismissed');
+		assert.ok(!settledHtml.includes('pd-summary-task-stop'), 'no stop action once nothing runs');
+		assert.ok(!settledHtml.includes(translate('bgTasks.autoResumeHint')), 'a busy assistant does not advertise auto-resume');
 	} finally {
 		await server.close();
 	}

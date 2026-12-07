@@ -355,7 +355,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .pd-conversation-body.is-empty .pd-composer-dock { position: relative; padding: 12px 16px 0; background: transparent; }
 .pd-conversation-body.is-empty .pd-composer-wrap { width: min(100%, 672px); }
 /* Goal/subagent cards align with the conversation column (composer box width). */
-.pd-conversation-body.is-empty .pd-goal-beacon, .pd-conversation-body.is-empty .pd-fleet-card, .pd-conversation-body.is-empty .pd-bg-tasks { width: min(calc(100% - 32px), 672px); }
+.pd-conversation-body.is-empty .pd-goal-beacon, .pd-conversation-body.is-empty .pd-fleet-card { width: min(calc(100% - 32px), 672px); }
 
 /* --- Draft composer context chips (project + branch pickers) --- */
 /* Chips + editor share one card (zcode): the header row pads itself inside the shell. */

@@ -15,6 +15,7 @@ import { ExitPresence } from './ExitPresence';
 import { HoverTooltip } from './HoverTooltip';
 import { Icon } from './Icons';
 import { SidebarPopover } from './SidebarPopover';
+import { SummaryBackgroundTasks } from './SummaryBackgroundTasks';
 import { SummaryRepositoryMenu, type SummaryRepositoryAction } from './SummaryRepositoryMenu';
 import { BranchChip, type BranchOpenRequest } from './ComposerContextBar';
 import { WorkbenchGitFeatures, type WorkbenchGitFeatureOpenRequest } from './WorkbenchGitFeatures';
@@ -62,8 +63,8 @@ function projectNameFromCwd(cwd: string | null): string {
 
 /**
  * Responsive conversation summary: an embedded rail on wide panes and an
- * anchored popover on narrow panes. Changes, Subagent panel entry, and MCP
- * Sources with direct links to MCP settings and Plugins.
+ * anchored popover on narrow panes. Changes, Subagent panel entry, background
+ * tasks, and MCP Sources with direct links to MCP settings and Plugins.
  */
 export function ConversationSummary({
 	cwd,
@@ -85,6 +86,7 @@ export function ConversationSummary({
 	const subagentFleet = useChatStore((s) => s.subagentFleet);
 	const activities = useChatStore((s) => s.activities);
 	const fileChanges = useChatStore((s) => s.fileChanges);
+	const backgroundTasks = useChatStore((s) => s.backgroundTasks);
 	const [openScope, setOpenScope] = useState<string | null>(null);
 	const [subagentsExpanded, setSubagentsExpanded] = useState(true);
 	const layout = useSummaryLayout();
@@ -95,6 +97,9 @@ export function ConversationSummary({
 	const open = !layout?.wide && openScope === popoverScope;
 	const docked = Boolean(layout?.docked && layout.dock);
 	const visible = docked || open;
+	// Running background tasks are only listed inside the summary, so the trigger
+	// keeps a dot while the summary is closed (narrow popover or dismissed rail).
+	const runningBackgroundTasks = backgroundTasks.reduce((count, task) => task.status === 'running' ? count + 1 : count, 0);
 	const [seenSubagents, setSeenSubagents] = useState(() => new Map<string, Set<string>>());
 	const [gitStatus, setGitStatus] = useState<WorkspaceGitStatus | null>(null);
 	const [mcpSnapshot, setMcpSnapshot] = useState<UiMcpSnapshot | null>(null);
@@ -265,6 +270,8 @@ export function ConversationSummary({
 			</button>}
 		</section></>}
 
+							<SummaryBackgroundTasks />
+
 							{(visibleSources.length > 0 || sourcesLoading || onOpenMcpSettings) && <hr className="pd-summary-divider" />}
 
 							{visibleSources.length > 0 || sourcesLoading ? <section className="pd-summary-section" aria-label={t('chat.summary.sources')}>
@@ -314,7 +321,7 @@ export function ConversationSummary({
 						</div>);
 	return <>
 		<HoverTooltip title={t('chat.summary.label')}>
-			<button ref={triggerRef} type="button" className={`pd-conversation-action-btn pd-conversation-summary-btn${visible ? ' is-active' : ''}${!visible && hasUnseenSubagents ? ' has-unseen-subagents' : ''}`}
+			<button ref={triggerRef} type="button" className={`pd-conversation-action-btn pd-conversation-summary-btn${visible ? ' is-active' : ''}${!visible && hasUnseenSubagents ? ' has-unseen-subagents' : ''}${!visible && runningBackgroundTasks > 0 ? ' has-running-tasks' : ''}`}
 				aria-label={t('chat.summary.label')} aria-haspopup={layout?.wide ? undefined : 'dialog'} aria-expanded={visible}
 				onClick={() => { if (layout?.wide) layout.toggleDock(); else setOpenScope(value => value === popoverScope ? null : popoverScope); }}>
 				<Icon name="summary" width="16" height="16" />

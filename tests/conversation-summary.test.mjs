@@ -18,7 +18,10 @@ const textOf = node => node == null || node === false ? '' : typeof node !== 'ob
 
 function mount({ width = 1000, fleet = null, bridge = null, workbenchOpen = false } = {}) {
   const hooks = new Map(), pending = [], observers = new Set(), panelCalls = [];
-  const state = { bridge, subagentFleet: fleet, activities: [], fileChanges: [], sessionId: 'session-one', cwd: '/workspace/project', workbenchOpen };
+  const state = { bridge, subagentFleet: fleet, activities: [], fileChanges: [], backgroundTasks: [], sessionId: 'session-one', cwd: '/workspace/project', workbenchOpen };
+  // The real section lists running or undelivered tasks; the summary itself only
+  // needs to know whether a running task is out of view, so the stub mirrors that.
+  const tasksSection = () => state.backgroundTasks.some(task => task.status === 'running') ? { type: 'SummaryBackgroundTasks', props: {} } : null;
   let activeHooks, cursor, dirty = true, layout, dock, tree, currentWidth = width;
   const dockElement = { parentElement: { getBoundingClientRect: () => ({ width: currentWidth }) } };
   const triggerElement = { id: 'summary-trigger' };
@@ -63,6 +66,7 @@ function mount({ width = 1000, fleet = null, bridge = null, workbenchOpen = fals
         if (specifier === '../i18n') return { useT: () => ({ t }) };
         if (specifier === '@pidesktop/shared') return { isSubagentFleetNodeActive };
         if (specifier === './FleetCard') return { requestOpenSubagentPanel: (...args) => panelCalls.push(args) };
+        if (specifier === './SummaryBackgroundTasks') return { SummaryBackgroundTasks: tasksSection };
         return new Proxy({}, { get: (_target, property) => String(property) });
       },
     });
@@ -94,7 +98,7 @@ function mount({ width = 1000, fleet = null, bridge = null, workbenchOpen = fals
   const find = className => render().find(node => node.props?.className?.split(' ').includes(className));
   render();
   return {
-    state, panelCalls, render, find, minWidth: layout.SUMMARY_DOCK_MIN_WIDTH,
+    state, panelCalls, render, find, tasksSection, minWidth: layout.SUMMARY_DOCK_MIN_WIDTH,
     trigger: () => find('pd-conversation-summary-btn'),
     get dock() { render(); return dock; },
     resize(next) { currentWidth = next; for (const observer of [...observers]) observer.callback(); render(); },
@@ -260,6 +264,7 @@ test('source reads from a previous conversation cannot replace the new summary',
 
 const runningAgent = (id, extra = {}) => ({ id, kind: 'subagent', label: id, state: 'running', ...extra });
 const hasSummaryDot = app => app.trigger().props.className.split(' ').includes('has-unseen-subagents');
+const hasRunningTasksDot = app => app.trigger().props.className.split(' ').includes('has-running-tasks');
 
 test('opening the summary acknowledges active agents without changing their running count', t => {
   const app = mount({ fleet: { runs: [runningAgent('first')] } });
@@ -326,6 +331,29 @@ test('an open summary cannot acknowledge another conversation and acknowledgemen
   assert.equal(hasSummaryDot(app), false, 'returning to a read conversation preserves its acknowledgement');
   app.state.cwd = '/workspace/other-project';
   assert.equal(hasSummaryDot(app), true, 'workspace identity also scopes acknowledgements');
+});
+
+const runningTask = (id, extra = {}) => ({ taskId: id, command: 'pnpm build', note: `构建 ${id}`, pid: 1, startedAt: 1, status: 'running', ...extra });
+const listsTasks = app => app.render().some(node => node.type === app.tasksSection);
+
+test('running background tasks mark the summary trigger only while their list is out of view', t => {
+  const wide = mount({ width: 1400 }); t.after(() => wide.dispose());
+  wide.state.backgroundTasks = [runningTask('bg-1')];
+  assert.ok(listsTasks(wide), 'the docked summary lists the running task');
+  assert.equal(hasRunningTasksDot(wide), false, 'a visible rail needs no dot');
+  wide.click('pd-conversation-summary-btn');
+  assert.equal(listsTasks(wide), false, 'dismissing the rail unmounts the list');
+  assert.equal(hasRunningTasksDot(wide), true, 'a dismissed rail keeps pointing at the running task');
+  wide.state.backgroundTasks = [{ ...runningTask('bg-1'), status: 'completed', delivered: true }];
+  assert.equal(hasRunningTasksDot(wide), false, 'settled tasks do not keep the dot');
+
+  const narrow = mount(); t.after(() => narrow.dispose());
+  narrow.state.backgroundTasks = [runningTask('bg-2')];
+  assert.equal(hasRunningTasksDot(narrow), true, 'a closed popover marks running tasks on the trigger');
+  narrow.click('pd-conversation-summary-btn');
+  assert.ok(narrow.popover(), 'the narrow layout opens its popover');
+  assert.ok(listsTasks(narrow), 'the popover lists the running task');
+  assert.equal(hasRunningTasksDot(narrow), false, 'viewing the list clears the dot');
 });
 
 test('legacy activity-only agents follow the same summary acknowledgement behavior', t => {

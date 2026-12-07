@@ -20,9 +20,11 @@
 
 ## 文本 widget 与 pi-todo
 
-桌面聊天支持 Pi RPC 模式的 `ctx.ui.setWidget(key, string[], options)`，在输入框上方或下方显示只读文本。`@99percentpeople/pi-todo` 的 RPC 任务列表由此可直接显示：完成比例、当前任务和依赖编号随插件更新；清空计划、停用插件或切换会话时同步清除。重载、重新打开及切回已加载会话时，恢复该会话自己的列表。
+桌面聊天支持 Pi RPC 模式的 `ctx.ui.setWidget(key, string[], options)`，在输入框上方或下方显示只读文本。`@99percentpeople/pi-todo` 的 RPC 任务列表由此可直接显示：清空计划、停用插件或切换会话时同步清除；重载、重新打开及切回已加载会话时，恢复该会话自己的列表。
 
-在插件页安装 `npm:@99percentpeople/pi-todo` 后重新加载即可使用。应使用提供 RPC 文本 widget 的插件版本（已用上游 1.2.9 源码在隔离会话中验证）；任务创建、状态校验、依赖关系、持久化和完成项清理由插件负责。显示条数沿用插件已有配置，默认三项；上游 `/99settings` 菜单仅支持 TUI，需在 Pi CLI 中调整。RPC 列表仅包含插件发出的可见项，不提供终端 `Ctrl+O` 展开交互。
+pi-todo 在 RPC 模式下只能发纯文本（`Todo 1/4 completed · rev 2 · 1 more` 与 `✓/◐/○` 开头的任务行）。桌面端在 Agent 进程清理文本后按这一固定布局解析为结构化计划（`packages/shared/src/todoWidget.ts`），渲染为任务卡片：已完成、进行中、待办三种状态图标，`已完成 x/y` 进度条，`#n` / `← #n` 依赖编号作为淡色角标；标题中的 `rev` 版本号收进悬停提示，“还有 N 项”表示插件折叠窗口外的任务数。未完成的计划默认展开；全部完成后默认折叠成一条“任务 6/6 · 全部完成”的细条，点击标题可重新展开或收起。界面文案随中英文切换。不符合该布局的 widget（其他插件、带 HTML 的文本、被截断的内容）仍按原文逐行显示，不做任何解释。
+
+在插件页安装 `npm:@99percentpeople/pi-todo` 后重新加载即可使用。应使用提供 RPC 文本 widget 的插件版本（布局按上游 1.2.x 的 `index.min.js` 核对）；任务创建、状态校验、依赖关系、持久化和完成项清理由插件负责。显示条数沿用插件已有配置，默认三项；上游 `/99settings` 菜单仅支持 TUI，需在 Pi CLI 中调整。RPC 列表仅包含插件发出的可见项，所以桌面端无法展开被折叠的任务，也不提供终端 `Ctrl+O` 展开交互。
 
 该支持适用于静态文本 widget，不执行 TUI 组件工厂或渲染 HTML。终端颜色控制码会移除，显示内容有数量及体积上限。`pi-subagents` 的专用 JSON widget 继续使用子代理面板，不作为文本显示。实现参考：[pi-todo 源码与文档](https://github.com/99percentpeople/pi-extensions/tree/master/extensions/todo)。
 

@@ -4,10 +4,12 @@ import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { seedTestModel } from './helpers/testModel.mjs';
+import { parseTodoWidget } from '../packages/shared/src/todoWidget.ts';
 
 const TODO_KEY = 'pi-todo-widget';
 const PLAN = ['Todo 1/3 completed · rev 2', '✓ Inspect #1', '◐ Implement #2 ← #1', '○ Verify #3 ← #2'];
-const widget = (lines = PLAN, key = TODO_KEY, placement = 'aboveEditor') => ({ key, lines, placement });
+// The agent attaches the parsed plan whenever the text follows the pi-todo layout.
+const widget = (lines = PLAN, key = TODO_KEY, placement = 'aboveEditor') => ({ key, lines, placement, ...(parseTodoWidget(lines) ? { todo: parseTodoWidget(lines) } : {}) });
 
 // The public pi-todo RPC seam: plain text setWidget calls, branch-owned state,
 // and session_start/session_shutdown restoration. No model or network needed.
@@ -84,6 +86,14 @@ test('Pi RPC widgets update, clear and remain separate from subagent protocol pa
   await f.run({ lines: ['Todo 3/3 completed · rev 3', '✓ Verify'] });
   assert.equal(f.widgets().length, 2, 'updating a key replaces only that widget');
   assert.equal(f.widgets()[0].lines[0], 'Todo 3/3 completed · rev 3');
+  // pi-todo RPC text becomes a structured plan for the desktop renderer.
+  assert.deepEqual(f.widgets()[0].todo, { done: 3, total: 3, revision: 3, hidden: 2, items: [{ subject: 'Verify', status: 'completed' }] });
+  await f.run({ lines: ['Todo 1/3 completed', '✓ Verify', 'plain text the layout does not know'] });
+  assert.equal(f.widgets()[0].todo, undefined, 'unknown lines keep the plain text renderer');
+  assert.deepEqual(f.widgets()[0].lines, ['Todo 1/3 completed', '✓ Verify', 'plain text the layout does not know']);
+  await f.run({ lines: ['Todo 3/3 completed · rev 3', '✓ Verify'] });
+  assert.equal(f.widgets().length, 2, 'the footer note is untouched');
+  assert.deepEqual(f.widgets()[0], widget(['Todo 3/3 completed · rev 3', '✓ Verify']));
 
   // A renderer reconnect receives detached arrays, not aliases into extension state.
   const snapshot = f.service.getSnapshot();
