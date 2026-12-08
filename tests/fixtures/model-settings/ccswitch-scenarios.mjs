@@ -1,4 +1,4 @@
-// Dedicated headless renderer fixture: external dummy links only, no desktop CUA or live browser.
+// Dedicated headless renderer fixture: external dummy links only, no desktop automation or live browser.
 export default async function ccSwitchScenarios(review) {
   const link = (extra = {}) => 'ccswitch://v1/import?' + new URLSearchParams({ resource: 'provider', app: 'codex', name: 'Review Relay', endpoint: 'https://relay.example.invalid', apiKey: 'dummy-review-key', model: 'review-model', ...extra });
   const config = Buffer.from(JSON.stringify({ config: 'model_provider="sub2api"\n[model_providers.sub2api]\nwire_api="responses"\nhttp_headers={"x-openai-actor-authorization"="local-image-extension"}' })).toString('base64');

@@ -10,8 +10,9 @@ allowBuilds:
   '@tailwindcss/oxide': true
   '@google/genai': true
   protobufjs: true
-  # computer-use FFI: the prebuilt binary ships in @koromix/koffi-<platform>
-  # optional packages, so the cnoke source-build fallback must not run.
+  # FFI for the file clipboard and preview drag: the prebuilt binary ships in
+  # @koromix/koffi-<platform> optional packages, so the cnoke source-build
+  # fallback must not run.
   koffi: false
 
 minimumReleaseAgeExclude:

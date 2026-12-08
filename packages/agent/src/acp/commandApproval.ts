@@ -1,5 +1,6 @@
-import { realpathSync } from 'node:fs';
-import { isAbsolute, relative, sep } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import type { UiAgentConfig } from '@pidesktop/shared';
 import type { AcpToolCall } from './protocol.ts';
 
@@ -25,4 +26,50 @@ export function antigravityCommandApproval(config: UiAgentConfig, workspace: str
 		const key = JSON.stringify([config.id, config.command, config.args, env, root, cwd, command, safeToAutoRun]);
 		return { command, cwd, key };
 	} catch { return; }
+}
+
+function readDecision(path: string): boolean | null {
+	let raw: string;
+	try { raw = readFileSync(path, 'utf8'); }
+	catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+	let record: unknown;
+	try { record = JSON.parse(raw); } catch { throw new Error('授权记录损坏'); }
+	if (!record || typeof record !== 'object' || !('version' in record) || record.version !== 1 || !('allowed' in record) || typeof record.allowed !== 'boolean') {
+		throw new Error('授权记录无效');
+	}
+	return record.allowed;
+}
+
+function writeDecision(root: string, path: string, allowed: boolean): void {
+	mkdirSync(root, { recursive: true });
+	const temporary = `${path}.${randomUUID()}.tmp`;
+	try {
+		const fd = openSync(temporary, 'wx', 0o600);
+		try { writeFileSync(fd, JSON.stringify({ version: 1, allowed })); fsyncSync(fd); }
+		finally { closeSync(fd); }
+		renameSync(temporary, path);
+	} finally { rmSync(temporary, { force: true }); }
+}
+
+/** Remembered grants are separate from conversation content, so forks/imports
+ * cannot carry them. Scope keys never come from conversation text (file names
+ * are hashes); each record file is written atomically. */
+export class LocalScopeStore {
+	private readonly root: string;
+	constructor(root: string) {
+		this.root = root;
+	}
+
+	private path(key: string): string {
+		return join(this.root, `${createHash('sha256').update(key).digest('hex')}.json`);
+	}
+
+	isAllowed(key: string): boolean { return readDecision(this.path(key)) === true; }
+	allow(key: string): void { writeDecision(this.root, this.path(key), true); }
+	clear(): void {
+		let files: string[];
+		try { files = readdirSync(this.root); }
+		catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+		for (const file of files) if (/^[a-f0-9]{64}\.json$/.test(file)) rmSync(join(this.root, file), { force: true });
+	}
 }

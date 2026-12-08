@@ -139,9 +139,7 @@ import { ProjectDefaultsService } from './projectDefaults.ts';
 import { McpManager } from './mcpManager.ts';
 import { InitPhaseTimer, initTimingContext, markInitPhase, type UiInitTiming } from './initTiming.ts';
 export type { UiInitTiming } from './initTiming.ts';
-import { CuaSessionState, cuaExtension } from './cua/index.ts';
-import { CuaPermissionStore, CuaScopeStore, LocalScopeStore } from './cua/permissions.ts';
-import { antigravityCommandApproval, ANTIGRAVITY_COMMAND_APPROVALS } from './acp/commandApproval.ts';
+import { antigravityCommandApproval, ANTIGRAVITY_COMMAND_APPROVALS, LocalScopeStore } from './acp/commandApproval.ts';
 import { createInterruptibleShellTools, shellRunRegistry } from './shellInterrupt.ts';
 import { backgroundTaskManager, createBackgroundTaskTool, toUiBackgroundTask, type BackgroundTaskRecord } from './backgroundTasks.ts';
 import type { UiMcpSaveRequest, UiMcpTarget } from '../../shared/src/mcpFeatures.ts';
@@ -471,21 +469,12 @@ function createRuntimeFactory(
 		const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
 		markInitPhase('trust');
 		const fileChanges = new SessionFileChanges(cwd, sessionManager, (changes) => publishFileChanges(sessionManager.getSessionId(), changes));
-		const cuaState = new CuaSessionState();
-		const cuaPermissions = new CuaPermissionStore(join(agentDir, 'desktop-cua-permissions'), {
-			cwd, sessionId: sessionManager.getSessionId(), sessionFile: sessionManager.getSessionFile(),
-		});
 		const services = await createAgentSessionServices({
 			cwd,
 			agentDir,
 			settingsManager,
 			resourceLoaderOptions: { extensionFactories: [
 				{ name: 'desktop-mcp', hidden: true, factory: mcp.extension(cwd, sessionManager.getSessionId()) },
-				{ name: 'desktop-cua', hidden: true, factory: cuaExtension({
-					state: cuaState,
-					permissions: cuaPermissions,
-					scopes: new CuaScopeStore(join(agentDir, 'desktop-cua-app-permissions')),
-				}) },
 				{ name: 'desktop-file-changes', hidden: true, factory: fileChanges.extension },
 			] },
 			resourceLoaderReloadOptions: shouldPrompt && nativeNeedsTrust ? {

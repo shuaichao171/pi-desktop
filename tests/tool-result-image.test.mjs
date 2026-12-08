@@ -4,7 +4,45 @@ import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { randomBytes } from 'node:crypto';
+import { deflateSync } from 'node:zlib';
 import { seedTestModel } from './helpers/testModel.mjs';
+
+// Minimal 8-bit RGBA PNG encoder (filter 0 per row, zlib deflate). Random
+// pixels stay incompressible, so the image exceeds the thumbnail limits.
+const CRC_TABLE = Int32Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c;
+});
+const crc32 = buffer => {
+  let crc = -1;
+  for (const byte of buffer) crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  return (crc ^ -1) >>> 0;
+};
+const pngChunk = (type, data) => {
+  const chunk = Buffer.alloc(12 + data.length);
+  chunk.writeUInt32BE(data.length, 0);
+  chunk.write(type, 4, 'ascii');
+  data.copy(chunk, 8);
+  chunk.writeUInt32BE(crc32(chunk.subarray(4, 8 + data.length)), 8 + data.length);
+  return chunk;
+};
+const noisyPng = (width, height) => {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // color type RGBA
+  const rowBytes = width * 4 + 1;
+  const raw = randomBytes(height * rowBytes);
+  for (let row = 0; row < height; row++) raw[row * rowBytes] = 0; // filter: None
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(raw, { level: 6 })),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+};
 
 test('tool thumbnails and lazy reads use the same image indices after malformed result blocks', async t => {
   const temp = realpathSync.native(tmpdir());
@@ -66,9 +104,8 @@ test('tool thumbnails and lazy reads use the same image indices after malformed 
   await assert.rejects(service.getToolResultThumbnail(sessionPath, 'unsupported', 0), /不支持的图片类型/);
 
   // A real noisy screenshot exceeds both thumbnail limits before decoding.
-  const { encodeImage } = await import('../packages/agent/src/cua/imageEncode.ts');
   const { resizeImage } = await import('@earendil-works/pi-coding-agent');
-  const source = encodeImage(randomBytes(1024 * 512 * 4), 1024, 512, { maxWidth: 1024 });
+  const source = { data: noisyPng(1024, 512).toString('base64'), mimeType: 'image/png' };
   assert.ok(source.data.length > 128 * 1024);
   const beforeImage = session.sessionManager.getLeafId();
   session.sessionManager.appendMessage({ role: 'toolResult', toolCallId: 'large-image', toolName: 'read',
