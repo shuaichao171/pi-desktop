@@ -8,12 +8,17 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
 	backgroundTaskCommandPreview,
 	backgroundTaskDisplayName,
+	backgroundTaskScope,
+	backgroundTaskVisibilityFor,
 	classifyBackgroundTaskStatus,
+	dismissScopedBackgroundTasks,
 	dismissSettledBackgroundTasks,
 	EMPTY_BACKGROUND_TASK_VISIBILITY,
+	EMPTY_SCOPED_BACKGROUND_TASK_VISIBILITY,
 	formatBackgroundTaskDuration,
 	reconcileVisibleBackgroundTasks,
 	summarizeBackgroundTasks,
+	trackBackgroundTasks,
 } from '../packages/ui/src/backgroundTasksState.ts';
 import { useChatStore } from '../packages/ui/src/store.ts';
 
@@ -97,6 +102,33 @@ test('visibility reconciliation: hides historical delivered tasks, keeps observe
 	const parked = makeTask({ taskId: 'bg-parked', status: 'completed', exitCode: 0, endedAt: 8000, delivered: false });
 	const onOpen = reconcileVisibleBackgroundTasks(EMPTY_BACKGROUND_TASK_VISIBILITY, [historical, parked]);
 	assert.deepEqual(onOpen.visible.map((t) => t.taskId), ['bg-parked']);
+});
+
+test('scoped task bookkeeping survives the summary closing, keeps dismissals and never crosses conversations', () => {
+	const scope = backgroundTaskScope('C:\\ws', 'C:\\ws\\s1.jsonl', 's1');
+	assert.equal(scope, 'C:\\ws\0C:\\ws\\s1.jsonl\0s1');
+	assert.equal(backgroundTaskScope(null, null, null), '\0\0');
+	const running = makeTask({ taskId: 'bg-1', status: 'running' });
+	const tracked = trackBackgroundTasks(EMPTY_SCOPED_BACKGROUND_TASK_VISIBILITY, scope, [running]);
+	assert.equal(tracked.scope, scope);
+	assert.deepEqual([...tracked.trackedIds], ['bg-1']);
+	assert.equal(trackBackgroundTasks(tracked, scope, [running]), tracked, 'an unchanged list keeps the same record so the store does not churn');
+
+	// The summary closes here; the task settles and its result is delivered with nothing mounted.
+	const failed = makeTask({ taskId: 'bg-1', status: 'failed', exitCode: 1, endedAt: 6000, delivered: true });
+	const settled = trackBackgroundTasks(tracked, scope, [failed]);
+	assert.deepEqual([...settled.trackedIds], ['bg-1'], 'a task observed running stays tracked after it settles');
+	assert.deepEqual(reconcileVisibleBackgroundTasks(backgroundTaskVisibilityFor(settled, scope), [failed]).visible.map((t) => t.taskId), ['bg-1']);
+
+	const dismissed = dismissScopedBackgroundTasks(settled, scope, [failed]);
+	assert.deepEqual([...dismissed.dismissedIds], ['bg-1']);
+	assert.equal(trackBackgroundTasks(dismissed, scope, [failed]), dismissed, 'replaying the list does not revive a dismissed task');
+	assert.equal(reconcileVisibleBackgroundTasks(backgroundTaskVisibilityFor(dismissed, scope), [failed]).visible.length, 0);
+
+	// Another conversation starts fresh: it neither inherits tracking nor dismissals.
+	const other = backgroundTaskScope('C:\\ws', 'C:\\ws\\s2.jsonl', 's2');
+	assert.equal(backgroundTaskVisibilityFor(dismissed, other), EMPTY_BACKGROUND_TASK_VISIBILITY);
+	assert.deepEqual(trackBackgroundTasks(dismissed, other, [running]), { scope: other, trackedIds: new Set(['bg-1']), dismissedIds: new Set() });
 });
 
 test('AgentService.activate replays session background tasks after ready', async () => {
@@ -216,7 +248,8 @@ test('chat store hydrates, scopes, clears and stops background tasks safely', as
 	assert.deepEqual(useChatStore.getState().backgroundTasks, []);
 });
 
-test('SummaryBackgroundTasks SSR renders running rows with status, hint and stop action, and hides historical tasks', async () => {
+/** SSR-renders SummaryBackgroundTasks against a real chat store instance (no component ever mounts, so effects never run). */
+async function withRenderer(run) {
 	const { createServer } = await import(pathToFileURL(desktopRequire.resolve('vite')).href);
 	const { createElement } = await import(pathToFileURL(uiRequire.resolve('react')).href);
 	const { renderToStaticMarkup } = await import(pathToFileURL(uiRequire.resolve('react-dom/server')).href);
@@ -229,12 +262,16 @@ test('SummaryBackgroundTasks SSR renders running rows with status, hint and stop
 		const { createChatStore, ChatStoreProvider } = await server.ssrLoadModule('/src/store.ts');
 		const { SummaryBackgroundTasks } = await server.ssrLoadModule('/src/components/SummaryBackgroundTasks.tsx');
 		const { translate } = await server.ssrLoadModule('/src/i18n.ts');
-		const renderWithState = (patch) => {
-			const store = createChatStore();
-			store.setState(patch);
-			const ssrStore = { ...store, getInitialState: () => store.getState() };
-			return renderToStaticMarkup(createElement(ChatStoreProvider, { value: ssrStore }, createElement(SummaryBackgroundTasks)));
-		};
+		const render = (store) => renderToStaticMarkup(createElement(ChatStoreProvider, { value: { ...store, getInitialState: () => store.getState() } }, createElement(SummaryBackgroundTasks)));
+		const renderWithState = (patch) => { const store = createChatStore(); store.setState(patch); return render(store); };
+		await run({ render, renderWithState, translate, createChatStore });
+	} finally {
+		await server.close();
+	}
+}
+
+test('SummaryBackgroundTasks SSR renders running rows with status, hint and stop action, and hides historical tasks', async () => {
+	await withRenderer(async ({ renderWithState, translate }) => {
 
 		// 1. Historical delivered task only -> hidden.
 		assert.equal(renderWithState({
@@ -293,7 +330,66 @@ test('SummaryBackgroundTasks SSR renders running rows with status, hint and stop
 		assert.ok(settledHtml.includes('pd-summary-tasks-dismiss'), 'a settled undelivered failure can be dismissed');
 		assert.ok(!settledHtml.includes('pd-summary-task-stop'), 'no stop action once nothing runs');
 		assert.ok(!settledHtml.includes(translate('bgTasks.autoResumeHint')), 'a busy assistant does not advertise auto-resume');
-	} finally {
-		await server.close();
-	}
+	});
+});
+
+test('a task that settles and is delivered while the summary is closed is still listed when the summary opens', async () => {
+	await withRenderer(async ({ render, translate, createChatStore }) => {
+		const store = createChatStore();
+		const session = { cwd: 'C:\\ws', sessionId: 's1', sessionPath: 'C:\\ws\\s1.jsonl', status: 'idle', bridge: { stopBackgroundTask: async () => true } };
+		store.setState(session);
+		const emit = (task) => store.getState().handleEvent({ type: 'background-tasks', tasks: [task], sessionId: 's1', sessionPath: 'C:\\ws\\s1.jsonl' });
+		const running = makeTask({ taskId: 'bg-late', note: '构建桌面端', command: 'pnpm build', logFile: 'C:\\logs\\bg-late.log', status: 'running' });
+
+		// The summary is open and lists the running task.
+		emit(running);
+		assert.ok(render(store).includes('构建桌面端'));
+
+		// The user closes the summary: nothing is mounted while the task fails and the host delivers its result.
+		const failed = { ...running, status: 'failed', exitCode: 1, endedAt: 6000, delivered: false };
+		emit(failed);
+		emit({ ...failed, delivered: true });
+
+		// Opening the summary lists the outcome with its command instead of filtering the task out as history.
+		const reopened = render(store);
+		assert.match(reopened, /class="pd-summary-task" data-bg-state="failed" data-task-id="bg-late"/);
+		assert.ok(reopened.includes(translate('bgTasks.status.failedExitCode', { code: '1' })));
+		assert.ok(reopened.includes('pnpm build'), 'the row keeps the command the log detail expands from');
+		assert.equal(store.getState().backgroundTasks[0].logFile, 'C:\\logs\\bg-late.log', 'the settled record still carries its log path for the expanded row');
+		assert.ok(reopened.includes('pd-summary-tasks-dismiss'), 'the settled notice offers dismissal');
+		assert.ok(!reopened.includes(translate('bgTasks.pendingDelivery')), 'a delivered result is not pending');
+
+		// Dismissing hides it for good; the host replaying the same list does not bring it back.
+		store.getState().dismissBackgroundTasks();
+		assert.equal(render(store), '');
+		emit({ ...failed, delivered: true });
+		assert.equal(render(store), '');
+	});
+});
+
+test('task bookkeeping follows its conversation: switching sessions never borrows another session\'s tracking', async () => {
+	await withRenderer(async ({ render, createChatStore }) => {
+		const store = createChatStore();
+		const first = { cwd: 'C:\\ws', sessionId: 's1', sessionPath: 'C:\\ws\\s1.jsonl' };
+		store.setState({ ...first, status: 'idle', bridge: null });
+		const emit = (task, session) => store.getState().handleEvent({ type: 'background-tasks', tasks: [task], ...session });
+		const emitFirst = (task) => emit(task, first);
+		emitFirst(makeTask({ taskId: 'bg-a', status: 'running' }));
+		assert.match(render(store), /data-task-id="bg-a"/);
+
+		// The user switches to another conversation; its own history is not this conversation's tracked task.
+		const second = { sessionId: 's2', sessionPath: 'C:\\ws\\s2.jsonl' };
+		store.setState({ ...second, backgroundTasks: [] });
+		const settled = makeTask({ taskId: 'bg-a', status: 'failed', exitCode: 1, endedAt: 5000, delivered: true });
+		emit(settled, second);
+		assert.equal(render(store), '', 'a settled, delivered task never seen running is history in the other conversation');
+
+		// Coming back is a new visit: the task settled while away is history here too,
+		// while a task still running (or awaiting delivery) re-enters the list.
+		store.setState({ sessionId: first.sessionId, sessionPath: first.sessionPath, backgroundTasks: [] });
+		emitFirst(settled);
+		assert.equal(render(store), '');
+		emitFirst(makeTask({ taskId: 'bg-b', status: 'running' }));
+		assert.match(render(store), /data-task-id="bg-b"/);
+	});
 });

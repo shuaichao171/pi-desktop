@@ -1,26 +1,20 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { UiBackgroundTask, UiBackgroundTaskStatus } from '@pidesktop/shared';
 import {
 	backgroundTaskCommandPreview,
 	backgroundTaskDisplayName,
+	backgroundTaskScope,
+	backgroundTaskVisibilityFor,
 	classifyBackgroundTaskStatus,
-	dismissSettledBackgroundTasks,
-	EMPTY_BACKGROUND_TASK_VISIBILITY,
 	formatBackgroundTaskDuration,
 	reconcileVisibleBackgroundTasks,
-	sameStringSet,
 	summarizeBackgroundTasks,
-	type BackgroundTaskVisibilityState,
 } from '../backgroundTasksState';
 import { useT, type Translate } from '../i18n';
 import { operationNoticeTimeoutMs, useOperationNoticeTimeoutSeconds } from '../operationNoticeTimeout';
 import { useChatStore } from '../store';
 import { Icon } from './Icons';
 import './summaryBackgroundTasks.css';
-
-interface ScopedVisibility extends Pick<BackgroundTaskVisibilityState, 'trackedIds' | 'dismissedIds'> {
-	scope: string;
-}
 
 function StatusGlyph({ status }: { status: UiBackgroundTaskStatus }) {
 	const icon = status === 'running' ? 'loader' : status === 'failed' ? 'close' : 'check';
@@ -77,15 +71,14 @@ export function SummaryBackgroundTasks() {
 	const sessionPath = useChatStore((s) => s.sessionPath);
 	const agentStatus = useChatStore((s) => s.status);
 	const backgroundTasks = useChatStore((s) => s.backgroundTasks);
+	// The bookkeeping lives in the store so it survives this section unmounting
+	// whenever the summary closes; a task that settles meanwhile stays listed.
+	const visibility = useChatStore((s) => s.backgroundTaskVisibility);
+	const dismissBackgroundTasks = useChatStore((s) => s.dismissBackgroundTasks);
 	const stopBackgroundTask = useChatStore((s) => s.stopBackgroundTask);
 
-	const scope = `${cwd}\0${sessionPath ?? ''}\0${sessionId ?? ''}`;
+	const scope = backgroundTaskScope(cwd, sessionPath, sessionId);
 	const detailIdPrefix = useId();
-	const [visibility, setVisibility] = useState<ScopedVisibility>(() => ({
-		scope,
-		trackedIds: EMPTY_BACKGROUND_TASK_VISIBILITY.trackedIds,
-		dismissedIds: EMPTY_BACKGROUND_TASK_VISIBILITY.dismissedIds,
-	}));
 	const [openIds, setOpenIds] = useState<ReadonlySet<string>>(() => new Set());
 	const [stoppingIds, setStoppingIds] = useState<ReadonlySet<string>>(() => new Set());
 	const [hovered, setHovered] = useState(false);
@@ -95,30 +88,11 @@ export function SummaryBackgroundTasks() {
 	const remainingRef = useRef<number | null>(null);
 	const countdownKeyRef = useRef<string>('');
 
-	const effectivePrev = visibility.scope === scope ? visibility : EMPTY_BACKGROUND_TASK_VISIBILITY;
-	const reconciled = useMemo(
-		() => reconcileVisibleBackgroundTasks(effectivePrev, backgroundTasks),
-		[effectivePrev, backgroundTasks],
+	const visible = useMemo(
+		() => reconcileVisibleBackgroundTasks(backgroundTaskVisibilityFor(visibility, scope), backgroundTasks).visible,
+		[visibility, scope, backgroundTasks],
 	);
-	const visible = reconciled.visible;
 	const summary = useMemo(() => summarizeBackgroundTasks(visible), [visible]);
-
-	// Persist newly observed running/undelivered task IDs for this session visit so
-	// settled tasks remain visible after delivery until dismissed or auto-cleared.
-	useEffect(() => {
-		setVisibility((current) => {
-			const base = current.scope === scope ? current : EMPTY_BACKGROUND_TASK_VISIBILITY;
-			const next = reconcileVisibleBackgroundTasks(base, backgroundTasks);
-			if (
-				current.scope === scope
-				&& sameStringSet(current.trackedIds, next.trackedIds)
-				&& sameStringSet(current.dismissedIds, next.dismissedIds)
-			) {
-				return current;
-			}
-			return { scope, trackedIds: next.trackedIds, dismissedIds: next.dismissedIds };
-		});
-	}, [scope, backgroundTasks]);
 
 	// Clear per-task stopping flags once tasks leave the running state or scope changes.
 	useEffect(() => {
@@ -147,19 +121,13 @@ export function SummaryBackgroundTasks() {
 		return () => window.clearInterval(timer);
 	}, [summary.running]);
 
-	const dismissSettled = useCallback(() => {
-		setVisibility((current) => {
-			const base = current.scope === scope ? current : EMPTY_BACKGROUND_TASK_VISIBILITY;
-			const next = dismissSettledBackgroundTasks(base, backgroundTasks);
-			return { scope, trackedIds: next.trackedIds, dismissedIds: next.dismissedIds };
-		});
-	}, [scope, backgroundTasks]);
-
 	const manualDetailOpen = openIds.size > 0;
 	const holdCountdown = hovered || focused || manualDetailOpen;
 
 	// Once every visible task has settled and been delivered, clear the completion
 	// notice automatically following the user's notice timeout (pauses on hover/focus).
+	// The countdown starts when the settled notice is first shown, so a task that
+	// settled while the summary was closed still gets its full notice timeout.
 	const autoDismissMs = summary.allSettledAndDelivered
 		? operationNoticeTimeoutMs(summary.failed > 0 ? 'error' : 'success', timeoutSeconds)
 		: null;
@@ -182,13 +150,13 @@ export function SummaryBackgroundTasks() {
 		const started = performance.now();
 		const timer = window.setTimeout(() => {
 			remainingRef.current = 0;
-			dismissSettled();
+			dismissBackgroundTasks();
 		}, delay);
 		return () => {
 			window.clearTimeout(timer);
 			remainingRef.current = Math.max(0, delay - (performance.now() - started));
 		};
-	}, [countdownKey, autoDismissMs, holdCountdown, dismissSettled]);
+	}, [countdownKey, autoDismissMs, holdCountdown, dismissBackgroundTasks]);
 
 	if (visible.length === 0) return null;
 
@@ -249,7 +217,7 @@ export function SummaryBackgroundTasks() {
 								className="pd-summary-icon-btn pd-summary-tasks-dismiss"
 								aria-label={t('bgTasks.dismiss')}
 								title={t('bgTasks.dismiss')}
-								onClick={dismissSettled}
+								onClick={dismissBackgroundTasks}
 							>
 								<Icon name="close" width="14" height="14" />
 							</button>

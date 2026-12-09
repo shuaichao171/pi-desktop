@@ -1,7 +1,8 @@
 // Background tasks in the conversation summary (docked rail on wide panes,
 // popover on narrow ones): running tasks are listed with live status, rows
 // expand to command details, completion/failure update in place, multiple tasks
-// each get a row with a stop action, settled tasks dismiss, and old history
+// each get a row with a stop action, settled tasks dismiss, a task that settles
+// while the summary is closed is still listed when it reopens, and old history
 // stays hidden. The composer footer no longer renders a task strip.
 // node tests/fixtures/model-settings/run.mjs --run --theme=dark --scenario=../background-tasks/scenarios.mjs
 // node tests/fixtures/model-settings/run.mjs --run --theme=light --scenario=../background-tasks/scenarios.mjs
@@ -172,6 +173,27 @@ export default async function backgroundTasksScenarios(review) {
 	await review.assert(`document.querySelectorAll('.pd-summary-popover ${section} .pd-summary-task').length === 2`, 'The popover lists both running tasks');
 	await review.screenshot(`bgtasks-07-narrow-popover-${theme}`);
 
+	// 6b. Close the popover; a task settles and its result is delivered while nothing
+	// is mounted. Nothing runs, so there is no dot, but reopening the summary must list
+	// the outcome (with its log path) instead of dropping the task as old history.
+	await review.click(trigger);
+	await review.waitFor('!document.querySelector(".pd-summary-popover")');
+	await review.evaluate(emitTasks((now) => [
+		{ taskId: 'bg-t1', command: 'pnpm --filter @pidesktop/ui build', note: '构建界面包', pid: 30001, logFile: 'C:\\logs\\bg-t1.log', startedAt: now - 45000, endedAt: now - 5000, exitCode: 0, status: 'completed', delivered: true },
+		{ taskId: 'bg-t2', command: 'node scripts/run-tests.mjs tests/background-tasks.test.mjs', pid: 30002, logFile: 'C:\\logs\\bg-t2.log', startedAt: now - 15000, endedAt: now - 1000, exitCode: 1, status: 'failed', delivered: true },
+	], 'idle'));
+	await review.assert(`!${hasDot}`, 'A settled task is not running, so the closed summary carries no dot');
+	await review.click(trigger);
+	await review.waitFor(`document.querySelector('.pd-summary-popover ${section}')?.dataset.bgState === "failed"`);
+	await hoverSection();
+	const reopenedText = await review.evaluate(sectionText);
+	assert.ok(reopenedText.includes('失败 (退出码 1)'), 'reopening the summary lists the failure that happened while it was closed');
+	assert.ok(reopenedText.includes('1 个已完成 · 1 个失败'), 'both settled tasks are listed');
+	await review.click(`${section} .pd-summary-task[data-task-id="bg-t2"] .pd-summary-task-toggle`);
+	await review.waitFor(`document.querySelector('${section} .pd-summary-task-detail')?.textContent.includes('bg-t2.log')`);
+	await review.assert(`Boolean(document.querySelector('${section} .pd-summary-tasks-dismiss'))`, 'the reopened notice offers dismissal');
+	await review.screenshot(`bgtasks-08-narrow-reopened-${theme}`);
+
 	// 7. Back on the wide rail, a session with only historical completed+delivered tasks shows no section.
 	await review.viewport(1800, 1000);
 	await review.waitFor('Boolean(document.querySelector(".pd-summary-dock:not([hidden]) .pd-summary-card")) && !document.querySelector(".pd-summary-popover")');
@@ -189,4 +211,20 @@ export default async function backgroundTasksScenarios(review) {
 	})()`);
 	await review.waitFor(`!document.querySelector('${section}')`);
 	await review.assert(`!${hasDot}`, 'Historical tasks never mark the summary trigger');
+
+	// 8. Wide rail dismissed while a task runs: the task settles meanwhile, and the
+	// rail restored from the trigger lists the outcome instead of filtering it out.
+	await review.evaluate(emitTasks((now) => [{ taskId: 'bg-fresh', command: 'pnpm test', note: '运行测试', pid: 30003, logFile: 'C:\\logs\\bg-fresh.log', startedAt: now - 1000, status: 'running' }], 'idle'));
+	await review.waitFor(`document.querySelector('${section}')?.dataset.bgState === "running"`);
+	await review.click(trigger);
+	await review.waitFor('document.querySelector(".pd-summary-dock").hidden');
+	await review.evaluate(emitTasks((now) => [{ taskId: 'bg-fresh', command: 'pnpm test', note: '运行测试', pid: 30003, logFile: 'C:\\logs\\bg-fresh.log', startedAt: now - 30000, endedAt: now - 1000, exitCode: 2, status: 'failed', delivered: true }], 'idle'));
+	await review.assert(`!${hasDot}`, 'Nothing runs any more, so the dismissed rail gets no dot');
+	await review.click(trigger);
+	await review.waitFor(`document.querySelector('${section}')?.dataset.bgState === "failed"`);
+	await hoverSection();
+	const restoredText = await review.evaluate(sectionText);
+	assert.ok(restoredText.includes('运行测试'), 'the restored rail lists the task that settled while it was dismissed');
+	assert.ok(restoredText.includes('失败 (退出码 2)'), 'with the failure that happened while it was dismissed');
+	await review.screenshot(`bgtasks-09-rail-restored-${theme}`);
 }

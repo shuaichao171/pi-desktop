@@ -55,6 +55,13 @@ import type {
 	UiExtensionWidget,
 	UiSessionTreeNode,
 } from '@pidesktop/shared';
+import {
+	backgroundTaskScope,
+	dismissScopedBackgroundTasks,
+	EMPTY_SCOPED_BACKGROUND_TASK_VISIBILITY,
+	trackBackgroundTasks,
+	type ScopedBackgroundTaskVisibility,
+} from './backgroundTasksState.ts';
 
 /** A detected project directory for the open conversation; `registered` = already an opened project. */
 export interface ProjectOffer {
@@ -67,6 +74,22 @@ export interface ProjectOffer {
 
 /** Identity of the content on screen, independent of the selected or live session. */
 type TranscriptOwner = Pick<ChatState, 'cwd' | 'sessionPath' | 'sessionId'>;
+
+/**
+ * A freshly received background task list together with the summary bookkeeping
+ * derived from it. Every place the store receives tasks goes through here, so
+ * tasks observed while the summary is closed stay tracked once they settle.
+ */
+function backgroundTasksSlice(
+	previous: ScopedBackgroundTaskVisibility,
+	identity: Pick<ChatState, 'cwd' | 'sessionPath' | 'sessionId'>,
+	tasks: UiBackgroundTask[],
+): Pick<ChatState, 'backgroundTasks' | 'backgroundTaskVisibility'> {
+	return {
+		backgroundTasks: tasks,
+		backgroundTaskVisibility: trackBackgroundTasks(previous, backgroundTaskScope(identity.cwd, identity.sessionPath, identity.sessionId), tasks),
+	};
+}
 
 interface ChatState {
 	bridge: AgentBridge | null;
@@ -116,6 +139,14 @@ interface ChatState {
 	subagentInspect: UiSubagentInspectReply | null;
 	/** Tracked background tasks belonging to the loaded conversation. */
 	backgroundTasks: UiBackgroundTask[];
+	/**
+	 * Which background tasks the summary lists beyond the running ones (observed
+	 * earlier in this conversation) and which the user dismissed, keyed by the
+	 * conversation's scope. Kept here rather than in the summary section, which
+	 * unmounts whenever the summary closes: a task settling in the meantime
+	 * must still be listed with its outcome and log path when the summary opens.
+	 */
+	backgroundTaskVisibility: ScopedBackgroundTaskVisibility;
 	/** Read-only extension widgets scoped to the loaded conversation. */
 	extensionWidgets: UiExtensionWidget[];
 	timelineRevision: number;
@@ -229,6 +260,8 @@ interface ChatState {
 	interruptShellTools(toolCallId?: string): Promise<number>;
 	/** Terminate one running background task belonging to the active conversation. */
 	stopBackgroundTask(taskId: string): Promise<boolean>;
+	/** Hide every settled background task of the loaded conversation; running ones stay listed. */
+	dismissBackgroundTasks(): void;
 	abort(): Promise<void>;
 	newSession(options?: { cwd?: string }): Promise<void>;
 	detachProject(): Promise<void>;
@@ -423,6 +456,7 @@ const store = createStore<ChatState>((set, get) => ({
 		subagentFleet: null,
 		subagentInspect: null,
 		backgroundTasks: [],
+		backgroundTaskVisibility: EMPTY_SCOPED_BACKGROUND_TASK_VISIBILITY,
 		extensionWidgets: [],
 	error: null,
 	errorInfo: null,
@@ -512,7 +546,7 @@ const store = createStore<ChatState>((set, get) => ({
 					status: snapshot.status,
 					sessionRuntimes: Object.fromEntries((snapshot.sessionRuntimes ?? []).map((entry) => [sessionRuntimeKey(entry.cwd, entry.path), entry.runtime])),
 					subagentFleet: snapshot.subagentFleet ?? null,
-					backgroundTasks: snapshot.backgroundTasks ?? [],
+					...backgroundTasksSlice(get().backgroundTaskVisibility, snapshot, snapshot.backgroundTasks ?? []),
 					extensionWidgets: snapshot.extensionWidgets ?? [],
 					statusMessage: snapshot.statusMessage,
 					retryAttempt: snapshot.retryAttempt,
@@ -952,7 +986,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 			case 'background-tasks':
 				if (event.sessionPath !== undefined && event.sessionPath !== get().sessionPath) return;
 				if (event.sessionId !== undefined && event.sessionId !== get().sessionId) return;
-				set({ backgroundTasks: event.tasks });
+				set(backgroundTasksSlice(get().backgroundTaskVisibility, get(), event.tasks));
 				return;
 			case 'extension-widgets':
 				if (event.sessionPath !== get().sessionPath || event.sessionId !== get().sessionId) return;
@@ -1851,6 +1885,11 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 			if (get().bridge === bridge && get().cwd === cwd && get().sessionId === sessionId) set({ error: errorMessage(error) });
 			return false;
 		}
+	},
+
+	dismissBackgroundTasks() {
+		const { backgroundTasks, backgroundTaskVisibility, cwd, sessionPath, sessionId } = get();
+		set({ backgroundTaskVisibility: dismissScopedBackgroundTasks(backgroundTaskVisibility, backgroundTaskScope(cwd, sessionPath, sessionId), backgroundTasks) });
 	},
 
 	async abort() {

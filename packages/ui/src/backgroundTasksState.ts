@@ -117,6 +117,67 @@ export function dismissSettledBackgroundTasks(
 	return reconcileVisibleBackgroundTasks({ trackedIds: previous.trackedIds, dismissedIds: nextDismissed }, tasks);
 }
 
+/**
+ * The summary's background task bookkeeping, keyed by the conversation it belongs
+ * to. It lives in the chat store rather than in `SummaryBackgroundTasks`: that
+ * section unmounts whenever the summary is closed, so a task settling in the
+ * meantime would come back as invisible history with its local state.
+ */
+export interface ScopedBackgroundTaskVisibility extends Pick<BackgroundTaskVisibilityState, 'trackedIds' | 'dismissedIds'> {
+	/** `${cwd}\0${sessionPath}\0${sessionId}` of the conversation the IDs belong to; empty until the first task list arrives. */
+	readonly scope: string;
+}
+
+export const EMPTY_SCOPED_BACKGROUND_TASK_VISIBILITY: ScopedBackgroundTaskVisibility = {
+	scope: '',
+	trackedIds: EMPTY_BACKGROUND_TASK_VISIBILITY.trackedIds,
+	dismissedIds: EMPTY_BACKGROUND_TASK_VISIBILITY.dismissedIds,
+};
+
+export function backgroundTaskScope(cwd: string | null | undefined, sessionPath: string | null | undefined, sessionId: string | null | undefined): string {
+	return `${cwd ?? ''}\0${sessionPath ?? ''}\0${sessionId ?? ''}`;
+}
+
+/** Bookkeeping from another conversation never applies to this one. */
+export function backgroundTaskVisibilityFor(
+	visibility: ScopedBackgroundTaskVisibility,
+	scope: string,
+): Pick<BackgroundTaskVisibilityState, 'trackedIds' | 'dismissedIds'> {
+	return visibility.scope === scope ? visibility : EMPTY_BACKGROUND_TASK_VISIBILITY;
+}
+
+function sameVisibility(left: ScopedBackgroundTaskVisibility, scope: string, right: Pick<BackgroundTaskVisibilityState, 'trackedIds' | 'dismissedIds'>): boolean {
+	return left.scope === scope && sameStringSet(left.trackedIds, right.trackedIds) && sameStringSet(left.dismissedIds, right.dismissedIds);
+}
+
+/**
+ * Track a freshly received task list of `scope`. Called wherever the store
+ * receives tasks, whether or not the summary is mounted: running and undelivered
+ * tasks enter the bookkeeping and tasks observed earlier stay tracked after they
+ * settle, so a task that finishes while the summary is closed still shows its
+ * outcome (and log path) when the summary opens.
+ */
+export function trackBackgroundTasks(
+	visibility: ScopedBackgroundTaskVisibility,
+	scope: string,
+	tasks: readonly UiBackgroundTask[],
+): ScopedBackgroundTaskVisibility {
+	const next = reconcileVisibleBackgroundTasks(backgroundTaskVisibilityFor(visibility, scope), tasks);
+	if (sameVisibility(visibility, scope, next)) return visibility;
+	return { scope, trackedIds: next.trackedIds, dismissedIds: next.dismissedIds };
+}
+
+/** Dismiss every settled task of `scope`; running tasks stay listed. */
+export function dismissScopedBackgroundTasks(
+	visibility: ScopedBackgroundTaskVisibility,
+	scope: string,
+	tasks: readonly UiBackgroundTask[],
+): ScopedBackgroundTaskVisibility {
+	const next = dismissSettledBackgroundTasks(backgroundTaskVisibilityFor(visibility, scope), tasks);
+	if (sameVisibility(visibility, scope, next)) return visibility;
+	return { scope, trackedIds: next.trackedIds, dismissedIds: next.dismissedIds };
+}
+
 export interface BackgroundTasksSummary {
 	running: number;
 	completed: number;
