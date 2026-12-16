@@ -24,6 +24,7 @@ function install(size) {
     return { bar: null, anim: null };
   };
   localStorage.removeItem('pi-desktop.recent-projects.v1');
+  localStorage.removeItem('pi-desktop.recent-projects.v2');
   localStorage.setItem('pi-desktop.focused-chats', 'false');
   const ready = cwd => {
     const session = row(cwd, 0);

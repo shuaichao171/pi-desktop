@@ -26,10 +26,15 @@ const ready = (cwd, path) => ({ type: 'ready', cwd, sessionId: `id:${path}`, ses
   contextUsage: null, messages: [], activities: [], fileChanges: [] });
 function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
 
+function recentStorage() {
+  const items = new Map();
+  return { getItem: key => items.get(key) ?? null, setItem: (key, value) => items.set(key, value) };
+}
+
 /** Execute the real sidebar component, including its recently-viewed hook and
  * project row rendering. Only unrelated leaf components and desktop APIs are
  * stubbed; the store, list selectors, effects and five-second timer all run. */
-function mountSidebar({ legacy = false, panes = [], savedVisits = [] } = {}) {
+function mountSidebar({ legacy = false, panes = [], storage = recentStorage() } = {}) {
   const store = createChatStore();
   const writes = [];
   const sessions = { [sourceCwd]: [row(source)], [targetCwd]: [remembered, target, panePath, hiddenPanePath].map(row) };
@@ -97,8 +102,11 @@ function mountSidebar({ legacy = false, panes = [], savedVisits = [] } = {}) {
       if (id === '../managementCopy') return { managementCopy: () => ({}) };
       if (id === '../managementState') return management;
       if (id === '../projectMetadata') return projectMetadata;
-      if (id === '../recentProjects') return { ...recentProjects, readRecentProjects: () => savedVisits,
-        saveRecentProjects: visits => writes.push(visits.map(visit => visit.workspace)) };
+      if (id === '../recentProjects') return { ...recentProjects, readRecentProjects: () => recentProjects.readRecentProjects(storage),
+        saveRecentProjects: state => {
+          recentProjects.saveRecentProjects(state, storage);
+          writes.push(state.visits.map(visit => visit.workspace));
+        } };
       if (id === '../sidebarOrganization') return { ...organization,
         readSidebarPreferences: () => ({ mode: 'project', projectView: 'project', sort: 'newest', filter: 'all', collapsed: [`project:${sourceCwd}`, `project:${targetCwd}`], projectOrder: [sourceCwd, targetCwd] }),
         readPinnedProjects: () => [], readSidebarProjectGroups: () => [],
@@ -207,8 +215,62 @@ test('recent projects appear while one root is slow, then freeze without making 
   assert.equal(f.writes.length, 3, 'refreshing an unchanged registry needs no write');
 });
 
+test('recent projects rank a failed workspace on successful retry without opening it', async t => {
+  const f = mountSidebar();
+  t.after(() => f.unmount());
+  const third = 'D:/third';
+  f.store.setState({ workspaces: [sourceCwd, targetCwd, third], sessionsByWorkspace: { [third]: [row(third + '/a.jsonl')] },
+    workspaceSessionRequests: { [sourceCwd]: { phase: 'idle' }, [third]: { phase: 'idle' } } });
+  f.bridge.listSessions = async () => { throw new Error('unavailable'); };
+  f.render(); await f.settle();
+  assert.equal(f.store.getState().workspaceSessionRequests[targetCwd].phase, 'error');
+  assert.equal(f.store.getState().error, null, 'a background listing error stays out of the active conversation');
+  assert.deepEqual(f.recent(), [sourceCwd, third]);
+
+  f.bridge.listSessions = async () => [{ ...row(target), modified: new Date(1000).toISOString() }];
+  await f.store.getState().refreshWorkspaceSessions(targetCwd);
+  f.render();
+  assert.deepEqual(f.recent(), [sourceCwd, targetCwd, third]);
+  assert.deepEqual(f.writes, [[sourceCwd], f.recent()], 'only the complete history is saved after the visit');
+});
+
+test('recent projects resume unfinished history after restart even with a saved visit', async t => {
+  const storage = recentStorage();
+  const first = mountSidebar({ storage });
+  first.store.setState({ sessionsByWorkspace: {}, workspaceSessionRequests: {
+    [sourceCwd]: { phase: 'idle' }, [targetCwd]: { phase: 'error' },
+  } });
+  first.render(); await first.settle();
+  assert.deepEqual(first.writes, [[sourceCwd]]);
+  first.unmount();
+
+  const next = mountSidebar({ storage });
+  t.after(() => next.unmount());
+  next.store.setState({ cwd: '', sessionId: null });
+  next.render(); await next.settle();
+  assert.deepEqual(next.recent(), [sourceCwd, targetCwd]);
+});
+
+test('completion is saved even with no visits or sessions to add', async t => {
+  const storage = recentStorage();
+  const first = mountSidebar({ storage });
+  first.store.setState({ cwd: '', sessionId: null, sessionsByWorkspace: {} });
+  first.render(); await first.settle();
+  assert.deepEqual(recentProjects.readRecentProjects(storage), { visits: [], seeded: true });
+  first.unmount();
+
+  const next = mountSidebar({ storage });
+  t.after(() => next.unmount());
+  next.store.setState({ cwd: '', sessionId: null });
+  next.render(); await next.settle();
+  assert.deepEqual(next.recent(), [], 'later background activity cannot seed an already completed list');
+  assert.deepEqual(next.writes, []);
+});
+
 test('an existing recent list skips activity seeding and no-op writes', async t => {
-  const f = mountSidebar({ savedVisits: [{ workspace: targetCwd, openedAt: new Date(0).toISOString() }] });
+  const storage = recentStorage();
+  recentProjects.saveRecentProjects({ visits: [{ workspace: targetCwd, openedAt: new Date(0).toISOString() }], seeded: true }, storage);
+  const f = mountSidebar({ storage });
   t.after(() => f.unmount());
   f.store.setState({ cwd: '', sessionId: null });
   f.render(); await f.settle();

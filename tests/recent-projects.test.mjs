@@ -27,17 +27,27 @@ test('initial history uses one latest unarchived session per registered project 
   assert.deepEqual(recentProjectList(['/f'], [], sessions), []);
 });
 
+test('legacy visits keep their order and can still be filled once after upgrading', () => {
+  const visits = [visit('/b', 1), visit('/a', 3)];
+  const items = new Map([['pi-desktop.recent-projects.v1', JSON.stringify(visits)]]);
+  const storage = { getItem: key => items.get(key) ?? null, setItem: (key, value) => items.set(key, value) };
+  assert.deepEqual(readRecentProjects(storage), { visits, seeded: false });
+  saveRecentProjects({ visits: [], seeded: true }, storage);
+  assert.deepEqual(readRecentProjects(storage), { visits: [], seeded: true });
+});
+
 test('recent project storage is bounded and tolerates invalid or blocked data', () => {
   let data;
   const storage = { getItem: () => data, setItem: (_key, value) => { data = value; } };
   const visits = Array.from({ length: 7 }, (_, i) => visit('/p' + i, 12 - i));
-  saveRecentProjects(visits, storage);
-  assert.deepEqual(JSON.parse(data), visits.slice(0, 5));
-  data = JSON.stringify([null, {}, visit(123, 3), visit('', 4), { workspace: '/a', openedAt: 'bad' }, visits[2]]);
-  assert.deepEqual(readRecentProjects(storage), [visits[2]]);
+  saveRecentProjects({ visits, seeded: true }, storage);
+  assert.deepEqual(readRecentProjects(storage), { visits: visits.slice(0, 5), seeded: true });
+  assert.equal(JSON.parse(data).visits.length, 5);
+  data = JSON.stringify({ visits: [null, {}, visit(123, 3), visit('', 4), { workspace: '/a', openedAt: 'bad' }, visits[2]], seeded: 'true' });
+  assert.deepEqual(readRecentProjects(storage), { visits: [visits[2]], seeded: false });
   data = '{';
-  assert.deepEqual(readRecentProjects(storage), []);
+  assert.deepEqual(readRecentProjects(storage), { visits: [], seeded: false });
   const blocked = { getItem() { throw new Error('unavailable'); }, setItem() { throw new Error('full'); } };
-  assert.deepEqual(readRecentProjects(blocked), []);
-  assert.doesNotThrow(() => saveRecentProjects(visits, blocked));
+  assert.deepEqual(readRecentProjects(blocked), { visits: [], seeded: false });
+  assert.doesNotThrow(() => saveRecentProjects({ visits, seeded: false }, blocked));
 });

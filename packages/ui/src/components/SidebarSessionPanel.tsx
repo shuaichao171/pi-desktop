@@ -106,13 +106,13 @@ const EDGE_SCROLL_MARGIN = 28;
 const EDGE_SCROLL_STEP = 9;
 
 function useRecentProjects(projects: string[] | null, opened: string | undefined, sessions: SidebarSession[], requests: Record<string, WorkspaceSessionRequest>) {
-	const [visits, setVisits] = useState(readRecentProjects);
-	const [seeding, setSeeding] = useState(visits.length === 0);
-	const saved = useRef(visits);
+	const [history, setHistory] = useState(readRecentProjects);
+	const { visits, seeded } = history;
+	const saved = useRef(history);
 	const previous = useRef<string | undefined>(undefined);
-	const complete = useMemo(() => seeding && projects?.length && projects.every(path =>
-		requests[path]?.phase === 'idle' || requests[path]?.phase === 'error'), [seeding, projects, requests]);
-	const finalSeed = complete ? sessions : undefined;
+	// A failed workspace can still contribute history after a retry or restart.
+	const finalSeed = useMemo(() => !seeded && projects?.length && projects.every(path =>
+		requests[path]?.phase === 'idle') ? sessions : undefined, [seeded, projects, requests, sessions]);
 
 	useLayoutEffect(() => {
 		// Wait for the registry before pruning removed projects. A refresh of
@@ -120,25 +120,25 @@ function useRecentProjects(projects: string[] | null, opened: string | undefined
 		if (!projects) return;
 		const visit = opened && previous.current !== opened ? { workspace: opened, openedAt: new Date().toISOString() } : null;
 		previous.current = opened;
-		setVisits(current => {
-			const next = recentProjectList(projects, visit ? [visit, ...current] : current, finalSeed);
-			return next.length === current.length && next.every((item, index) =>
-				item.workspace === current[index]?.workspace && item.openedAt === current[index]?.openedAt) ? current : next;
+		setHistory(current => {
+			const next = recentProjectList(projects, visit ? [visit, ...current.visits] : current.visits, finalSeed);
+			if (!finalSeed && next.length === current.visits.length && next.every((item, index) =>
+				item.workspace === current.visits[index]?.workspace && item.openedAt === current.visits[index]?.openedAt)) return current;
+			return { visits: next, seeded: current.seeded || finalSeed !== undefined };
 		});
-		if (finalSeed) setSeeding(false);
 	}, [projects, opened, finalSeed]);
 	useEffect(() => {
-		if (saved.current === visits) return;
-		saved.current = visits;
-		saveRecentProjects(visits);
-	}, [visits]);
+		if (saved.current === history) return;
+		saved.current = history;
+		saveRecentProjects(history);
+	}, [history]);
 
 	// Show available history as it arrives. Until pagination finishes only
 	// real visits are persisted, so late results can still outrank early ones.
 	return useMemo(() => {
 		if (!projects?.length) return [];
-		return seeding && !finalSeed ? recentProjectList(projects, visits, sessions) : visits;
-	}, [projects, visits, seeding, finalSeed, sessions]);
+		return !seeded && !finalSeed ? recentProjectList(projects, visits, sessions) : visits;
+	}, [projects, visits, seeded, finalSeed, sessions]);
 }
 
 /** Paths being viewed plus those left within RECENTLY_VIEWED_GRACE_MS; re-renders when a grace period ends. */

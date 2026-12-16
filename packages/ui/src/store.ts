@@ -1131,7 +1131,9 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 		}
 	},
 
-	refreshWorkspaceSessions: (cwd) => refreshSessionCache(cwd),
+	// Background projects have their own retryable sidebar error. Don't leave
+	// their failures in the active conversation after a successful retry.
+	refreshWorkspaceSessions: (cwd) => refreshSessionCache(cwd, cwd === get().cwd),
 
 	async switchWorkspace(cwd, options) {
 		const bridge = get().bridge;

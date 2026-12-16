@@ -106,7 +106,7 @@ export function SearchDialog({ anchor, commands, onClose, onSelectProject, onSel
 	const projects = useMemo(() => sidebarProjectPaths(workspaces, null, conversationWorkspaces), [workspaces, conversationWorkspaces]);
 	const metadata = projectMetadataFor(bridge);
 	const { names } = useSyncExternalStore(metadata.subscribe, metadata.getSnapshot);
-	const [recent] = useState(readRecentProjects);
+	const [recent] = useState(() => readRecentProjects().visits);
 	const workspaceLabel = (path: string) => isConversationWorkspace(path, conversationWorkspaces) ? '' : names[path]?.nickname || pathLeaf(path);
 	const dataBridge = bridge as (typeof bridge & Partial<DataFeaturesBridge>);
 	const advanced = typeof dataBridge?.searchSessionsPage === 'function';

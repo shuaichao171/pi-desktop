@@ -16,7 +16,14 @@ function installRecentProjects(active) {
   sessions[home] = [row(home, 'loose', '整理今日计划', 2)];
   bridge.getDefaultWorkspace = async () => home;
   bridge.listWorkspaces = async () => [...paths, home];
-  bridge.listSessions = async cwd => structuredClone(sessions[cwd] ?? []);
+  let failOnce = active === 0;
+  bridge.listSessions = async cwd => {
+    if (cwd === paths[1] && failOnce) {
+      failOnce = false;
+      throw new Error('暂时无法读取历史会话');
+    }
+    return structuredClone(sessions[cwd] ?? []);
+  };
   bridge.listPinnedWorkspaces = async () => state.pinned;
   bridge.setPinnedWorkspaces = async paths => state.pinned = paths;
   bridge.getProjectNickname = async cwd => ({ nickname: cwd === paths[0] ? '创作工作室' : null, hasWorkspaceFile: false });
@@ -45,8 +52,11 @@ export default async function recentProjectScenarios(review) {
   await load(0);
   const paths = await review.evaluate(`${state}.paths`);
   const button = i => `button[data-recent-project=${q(paths[i])}]`;
+  await review.waitFor(`document.querySelector('.pd-workspace-list-error button') && ${order} === '0,3,2,4'`);
+  await review.click('.pd-workspace-list-error button');
   await review.waitFor(`${projects}.length === 6 && ${shortcuts}.length === 5 && ${shortcuts}[0].textContent.includes('创作工作室')`);
-  await review.assert(`${order} === '0,1,3,2,4'`, 'The active project leads, followed by recent conversations regardless of pins, archives and unassigned work');
+  await review.assert(`!document.body.textContent.includes('暂时无法读取历史会话')`, 'The recovered workspace leaves no stale error in the sidebar or active conversation');
+  await review.assert(`${order} === '0,1,3,2,4' && ${state}.switches.length === 0`, 'Retry ranks recovered history after the active project without opening it, ignoring pins, archives and unassigned work');
   await review.assert(`${shortcuts}[1].textContent.includes('官网') && ${shortcuts}[3].textContent.includes('后台')`, 'Matching project names display their respective parent directories');
   const before = await review.evaluate(projects);
   await review.screenshot('recent-projects');

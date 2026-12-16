@@ -1,11 +1,17 @@
 import { sidebarWorkspaceKey, type SidebarSession } from './sidebarOrganization.ts';
 
-const STORAGE_KEY = 'pi-desktop.recent-projects.v1';
+const STORAGE_KEY = 'pi-desktop.recent-projects.v2';
+const LEGACY_STORAGE_KEY = 'pi-desktop.recent-projects.v1';
 const LIMIT = 5;
 
 export interface RecentProject {
 	workspace: string;
 	openedAt: string;
+}
+
+export interface RecentProjectState {
+	visits: RecentProject[];
+	seeded: boolean;
 }
 
 /** Keep visit order, but always use the registered spelling for workspace IPC. */
@@ -42,15 +48,23 @@ export function recentProjectList(
 	return result;
 }
 
-export function readRecentProjects(storage?: Pick<Storage, 'getItem'>): RecentProject[] {
+export function readRecentProjects(storage?: Pick<Storage, 'getItem'>): RecentProjectState {
 	try {
-		const value = JSON.parse((storage ?? globalThis.localStorage)?.getItem(STORAGE_KEY) ?? '[]');
-		return Array.isArray(value) ? value.filter(entry => typeof entry?.workspace === 'string' && entry.workspace
-			&& typeof entry.openedAt === 'string' && Number.isFinite(Date.parse(entry.openedAt))).slice(0, LIMIT) : [];
-	} catch { return []; }
+		const source = storage ?? globalThis.localStorage;
+		// v1 mixed visits with history and could stop early. Keep its order and
+		// let a successful load fill any remaining slots once.
+		const value = JSON.parse(source?.getItem(STORAGE_KEY) ?? source?.getItem(LEGACY_STORAGE_KEY) ?? '[]');
+		const visits = Array.isArray(value) ? value : value?.visits;
+		if (Array.isArray(visits)) return {
+			visits: visits.filter(entry => typeof entry?.workspace === 'string' && entry.workspace
+				&& typeof entry.openedAt === 'string' && Number.isFinite(Date.parse(entry.openedAt))).slice(0, LIMIT),
+			seeded: value.seeded === true,
+		};
+	} catch { /* Start with an empty history when storage is unavailable or invalid. */ }
+	return { visits: [], seeded: false };
 }
 
-export function saveRecentProjects(visits: readonly RecentProject[], storage?: Pick<Storage, 'setItem'>): void {
-	try { (storage ?? globalThis.localStorage)?.setItem(STORAGE_KEY, JSON.stringify(visits.slice(0, LIMIT))); }
+export function saveRecentProjects({ visits, seeded }: RecentProjectState, storage?: Pick<Storage, 'setItem'>): void {
+	try { (storage ?? globalThis.localStorage)?.setItem(STORAGE_KEY, JSON.stringify({ visits: visits.slice(0, LIMIT), seeded })); }
 	catch { /* Keep navigation and the in-memory list working without storage. */ }
 }

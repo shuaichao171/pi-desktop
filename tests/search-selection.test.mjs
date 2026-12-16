@@ -65,7 +65,7 @@ function mountSearch(bridge) {
       if (specifier === '../sidebarOrganization') return sidebarOrganization;
       if (specifier === '../projectMetadata') return projectMetadata;
       if (specifier === '../projectSearch') return projectSearch;
-      if (specifier === '../recentProjects') return { ...recentProjects, readRecentProjects: () => [] };
+      if (specifier === '../recentProjects') return { ...recentProjects, readRecentProjects: () => ({ visits: [], seeded: true }) };
       if (specifier === '../i18n') return { useT: () => ({ t: (key) => key, locale: 'en-US' }) };
       if (specifier === './Icons') return { Icon: 'Icon' };
       if (specifier === './FileDisplayIcon') return { FileDisplayIcon: 'FileDisplayIcon' };
