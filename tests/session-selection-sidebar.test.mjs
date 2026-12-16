@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import { createChatStore } from '../packages/ui/src/store.ts';
 import * as organization from '../packages/ui/src/sidebarOrganization.ts';
 import * as recentProjects from '../packages/ui/src/recentProjects.ts';
+import * as projectMetadata from '../packages/ui/src/projectMetadata.ts';
 import * as management from '../packages/ui/src/managementState.ts';
 
 const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
@@ -28,8 +29,9 @@ function deferred() { let resolve; const promise = new Promise(done => { resolve
 /** Execute the real sidebar component, including its recently-viewed hook and
  * project row rendering. Only unrelated leaf components and desktop APIs are
  * stubbed; the store, list selectors, effects and five-second timer all run. */
-function mountSidebar({ legacy = false, panes = [] } = {}) {
+function mountSidebar({ legacy = false, panes = [], savedVisits = [] } = {}) {
   const store = createChatStore();
+  const writes = [];
   const sessions = { [sourceCwd]: [row(source)], [targetCwd]: [remembered, target, panePath, hiddenPanePath].map(row) };
   const noop = () => {};
   const bridge = {
@@ -53,6 +55,7 @@ function mountSidebar({ legacy = false, panes = [] } = {}) {
     if (changed(hook.dependencies, dependencies)) { hook.dependencies = dependencies; hook.callback = callback; hook.pending = true; }
   };
   const react = {
+    useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
     useState(initial) {
       const hook = slot(); cursor++;
       if (!('value' in hook)) hook.value = typeof initial === 'function' ? initial() : initial;
@@ -93,7 +96,9 @@ function mountSidebar({ legacy = false, panes = [] } = {}) {
       if (id === '../i18n') return { useT: () => ({ t: key => key, locale: 'en-US' }) };
       if (id === '../managementCopy') return { managementCopy: () => ({}) };
       if (id === '../managementState') return management;
-      if (id === '../recentProjects') return { ...recentProjects, readRecentProjects: () => [], saveRecentProjects: noop };
+      if (id === '../projectMetadata') return projectMetadata;
+      if (id === '../recentProjects') return { ...recentProjects, readRecentProjects: () => savedVisits,
+        saveRecentProjects: visits => writes.push(visits.map(visit => visit.workspace)) };
       if (id === '../sidebarOrganization') return { ...organization,
         readSidebarPreferences: () => ({ mode: 'project', projectView: 'project', sort: 'newest', filter: 'all', collapsed: [`project:${sourceCwd}`, `project:${targetCwd}`], projectOrder: [sourceCwd, targetCwd] }),
         readPinnedProjects: () => [], readSidebarProjectGroups: () => [],
@@ -136,7 +141,7 @@ function mountSidebar({ legacy = false, panes = [] } = {}) {
     return result;
   };
   return {
-    store, bridge, render, paths, recent: () => paths('data-recent-project'),
+    store, bridge, render, paths, writes, recent: () => paths('data-recent-project'),
     async settle() { await tick(); render(); },
     emit(event) { store.getState().handleEvent(event); render(); },
     advance(time) {
@@ -169,7 +174,49 @@ async function crossWorkspace(t, options) {
   return { f, during, after: f.paths() };
 }
 
-test('recent projects wait for pagination, ignore background activity and drop unregistered projects', async t => {
+test('recent projects appear while one root is slow, then freeze without making partial results visits', async t => {
+  const f = mountSidebar();
+  t.after(() => f.unmount());
+  const slow = 'D:/slow', third = 'D:/third';
+  const projects = [sourceCwd, targetCwd, third, slow];
+  const session = (workspace, day) => ({ ...row(workspace + '/a.jsonl'), modified: new Date(day * 86400000).toISOString() });
+  const sessions = { [targetCwd]: [session(targetCwd, 2)], [third]: [session(third, 4)] };
+  const requests = { ...f.store.getState().workspaceSessionRequests, [third]: { phase: 'idle' }, [slow]: { phase: 'loading' } };
+  f.store.setState({ workspaces: projects, sessionsByWorkspace: sessions, workspaceSessionRequests: requests });
+  f.render(); await f.settle();
+  assert.deepEqual(f.recent(), [sourceCwd, third, targetCwd], 'available results are sorted by activity after the active project');
+  assert.deepEqual(f.writes, [[sourceCwd]], 'only a real visit is saved before the last page');
+
+  f.store.setState({ workspaceSessionRequests: { ...requests, [slow]: { phase: 'refreshing' } },
+    sessionsByWorkspace: { ...sessions, [slow]: [session(slow, 3)] } });
+  f.render();
+  assert.deepEqual(f.recent(), [sourceCwd, third, slow, targetCwd]);
+  assert.equal(f.writes.length, 1);
+  f.emit(ready(targetCwd, target));
+  assert.deepEqual(f.recent(), [targetCwd, sourceCwd, third, slow], 'opening a provisional result promotes it');
+  assert.deepEqual(f.writes.at(-1), [targetCwd, sourceCwd]);
+
+  f.store.setState({ workspaceSessionRequests: { ...requests, [slow]: { phase: 'idle' } },
+    sessionsByWorkspace: { ...sessions, [slow]: [session(slow, 6)] } });
+  f.render();
+  assert.deepEqual(f.recent(), [targetCwd, sourceCwd, slow, third], 'a later page is ranked before seeding finishes');
+  assert.deepEqual(f.writes.at(-1), f.recent());
+  f.store.setState({ workspaces: [...projects], sessionsByWorkspace: { ...sessions, [third]: [session(third, 8)] } });
+  f.render();
+  assert.deepEqual(f.recent(), [targetCwd, sourceCwd, slow, third], 'background activity cannot reorder the finished list');
+  assert.equal(f.writes.length, 3, 'refreshing an unchanged registry needs no write');
+});
+
+test('an existing recent list skips activity seeding and no-op writes', async t => {
+  const f = mountSidebar({ savedVisits: [{ workspace: targetCwd, openedAt: new Date(0).toISOString() }] });
+  t.after(() => f.unmount());
+  f.store.setState({ cwd: '', sessionId: null });
+  f.render(); await f.settle();
+  assert.deepEqual(f.recent(), [targetCwd]);
+  assert.deepEqual(f.writes, []);
+});
+
+test('recent projects keep seeding through pagination, ignore background activity and drop unregistered projects', async t => {
   const f = mountSidebar();
   t.after(() => f.unmount());
   const requests = f.store.getState().workspaceSessionRequests;

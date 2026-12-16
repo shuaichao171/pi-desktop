@@ -268,6 +268,12 @@ interface ChatState {
 	pickWorkspace(options?: { fresh?: boolean }): Promise<void>;
 }
 
+/** Registry refreshes also follow ordinary navigation. Preserve unchanged
+ * references so sidebar groupings and metadata stay warm across switches. */
+function stablePaths(previous: string[], next: string[]): string[] {
+	return previous.length === next.length && previous.every((path, index) => next[index] === path) ? previous : next;
+}
+
 /**
  * Factory: one isolated chat-store instance (state, actions, bridge wiring and
  * the preparation helpers below all close over their own mutable plumbing).
@@ -1113,8 +1119,13 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 			]);
 			const conversationWorkspaces = automaticDirectories ?? (defaultWorkspace ? [defaultWorkspace] : []);
 			if (get().bridge !== bridge || request !== workspacesRequest) return;
-			const current = get().cwd;
-			set({ workspaces: current && !workspaces.includes(current) ? [current, ...workspaces] : workspaces, conversationWorkspaces, defaultWorkspace });
+			const current = get();
+			const paths = current.cwd && !workspaces.includes(current.cwd) ? [current.cwd, ...workspaces] : workspaces;
+			set({
+				workspaces: stablePaths(current.workspaces, paths),
+				conversationWorkspaces: stablePaths(current.conversationWorkspaces, conversationWorkspaces),
+				defaultWorkspace,
+			});
 		} catch (error) {
 			if (request === workspacesRequest && currentSessionNavigation(bridge, navigationRequest)) set({ error: errorMessage(error) });
 		}

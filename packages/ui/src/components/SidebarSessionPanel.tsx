@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { ExitPresence } from './ExitPresence';
 import { SPLIT_PANE_OPENED_EVENT } from './splitPaneRegions';
 import { LoadedSessionsRegion } from './LoadedSessionsRegion';
 import { loadSessionIntoMain, unloadSessionFromMain } from '../loadedSessionActions';
 import { getSessionDrag, sessionDropTargetAt, setSessionDrag, useLoadedSessions } from '../loadedSessions';
-import { isValidProjectBarValue, normalizeProjectBarValue, projectBarLeavesMachine, type UiSessionGroup, type UiSidebarGroupChange, type WorkspaceOpener, type WorkspaceProjectNickname } from '@pidesktop/shared';
+import { isValidProjectBarValue, normalizeProjectBarValue, projectBarLeavesMachine, type UiSessionGroup, type UiSidebarGroupChange, type WorkspaceOpener } from '@pidesktop/shared';
+import { projectMetadataFor } from '../projectMetadata';
 import { PROJECT_BAR_ANIMS, PROJECT_BAR_PRESETS, readUserBarPresets, saveUserBarPresets, suggestBarLight, USER_BAR_PRESET_LIMIT, projectBarStyle, type UserBarPreset } from '../sidebarAppearance';
 import { projectCustomEntryDisplayName, readProjectCustomEntries, saveProjectCustomEntries, PROJECT_CUSTOM_ENTRY_LIMIT, type ProjectCustomEntry } from '../projectCustomEntries';
 import type { WorkbenchFeaturesBridge } from '@pidesktop/shared/workbenchFeatures';
@@ -106,24 +107,38 @@ const EDGE_SCROLL_STEP = 9;
 
 function useRecentProjects(projects: string[] | null, opened: string | undefined, sessions: SidebarSession[], requests: Record<string, WorkspaceSessionRequest>) {
 	const [visits, setVisits] = useState(readRecentProjects);
-	const needsSeed = useRef(visits.length === 0);
+	const [seeding, setSeeding] = useState(visits.length === 0);
+	const saved = useRef(visits);
 	const previous = useRef<string | undefined>(undefined);
+	const complete = useMemo(() => seeding && projects?.length && projects.every(path =>
+		requests[path]?.phase === 'idle' || requests[path]?.phase === 'error'), [seeding, projects, requests]);
+	const finalSeed = complete ? sessions : undefined;
 
-	useEffect(() => {
+	useLayoutEffect(() => {
 		// Wait for the registry before pruning removed projects. A refresh of
 		// the registry alone must not change when the current project was opened.
 		if (!projects) return;
 		const visit = opened && previous.current !== opened ? { workspace: opened, openedAt: new Date().toISOString() } : null;
 		previous.current = opened;
-		setVisits(current => recentProjectList(projects, visit ? [visit, ...current] : current));
-	}, [projects, opened]);
+		setVisits(current => {
+			const next = recentProjectList(projects, visit ? [visit, ...current] : current, finalSeed);
+			return next.length === current.length && next.every((item, index) =>
+				item.workspace === current[index]?.workspace && item.openedAt === current[index]?.openedAt) ? current : next;
+		});
+		if (finalSeed) setSeeding(false);
+	}, [projects, opened, finalSeed]);
 	useEffect(() => {
-		if (!needsSeed.current || !projects?.length || !projects.every(path => requests[path]?.phase === 'idle' || requests[path]?.phase === 'error')) return;
-		needsSeed.current = false;
-		setVisits(current => recentProjectList(projects, current, sessions));
-	}, [projects, requests, sessions]);
-	useEffect(() => { saveRecentProjects(visits); }, [visits]);
-	return projects ? visits : [];
+		if (saved.current === visits) return;
+		saved.current = visits;
+		saveRecentProjects(visits);
+	}, [visits]);
+
+	// Show available history as it arrives. Until pagination finishes only
+	// real visits are persisted, so late results can still outrank early ones.
+	return useMemo(() => {
+		if (!projects?.length) return [];
+		return seeding && !finalSeed ? recentProjectList(projects, visits, sessions) : visits;
+	}, [projects, visits, seeding, finalSeed, sessions]);
 }
 
 /** Paths being viewed plus those left within RECENTLY_VIEWED_GRACE_MS; re-renders when a grace period ends. */
@@ -231,61 +246,23 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const [pinSaving, setPinSaving] = useState(false);
 	const pinWritePending = useRef(false);
 	const pinRequest = useRef(0);
-	const [projectNicknames, setProjectNicknames] = useState<Record<string, WorkspaceProjectNickname>>({});
-	const nicknameRequest = useRef(0);
+	const projectMetadata = projectMetadataFor(bridge);
+	const { names: projectNicknames, bars: projectBars, anims: projectAnims } = useSyncExternalStore(projectMetadata.subscribe, projectMetadata.getSnapshot);
 	const [nicknameDraft, setNicknameDraft] = useState('');
 	const workspacePaths = useMemo(() => {
 		const paths = cwd && !workspaces.includes(cwd) ? [cwd, ...workspaces] : workspaces;
 		return defaultWorkspace && !paths.some(path => sidebarWorkspaceKey(path) === sidebarWorkspaceKey(defaultWorkspace)) ? [...paths, defaultWorkspace] : paths;
 	}, [cwd, workspaces, defaultWorkspace]);
 	const projectPaths = useMemo(() => sidebarProjectPaths(workspaces, null, conversationWorkspaces), [workspaces, conversationWorkspaces]);
-	// Project remarks live in each root's sole .code-workspace file (wpmanager.wpnickname);
-	// projects without one simply report no remark and never gain a generated file.
-	// Only explicit projects display nicknames/bars — skipping historical conversation
-	// directories avoids hundreds of redundant IPC/fs reads at cold start.
-	useEffect(() => {
-		if (!bridge || projectPaths.length === 0) { setProjectNicknames({}); return; }
-		const request = ++nicknameRequest.current;
-		void Promise.all(projectPaths.map(async (workspace) => {
-			try { return [workspace, await bridge.getProjectNickname(workspace)] as const; }
-			catch { return [workspace, { nickname: null, hasWorkspaceFile: false }] as const; }
-		})).then((entries) => { if (nicknameRequest.current === request) setProjectNicknames(Object.fromEntries(entries)); });
-	}, [bridge, projectPaths]);
+	const currentProject = useMemo(() => {
+		const key = sidebarWorkspaceKey(cwd);
+		return projectPaths.find(path => sidebarWorkspaceKey(path) === key);
+	}, [projectPaths, cwd]);
+	useEffect(() => { projectMetadata.sync(projectPaths, currentProject ?? ''); }, [projectMetadata, projectPaths, currentProject]);
 	const projectDisplayName = (workspace: string) => projectNicknames[workspace]?.nickname || workspaceName(workspace);
-	const [projectBars, setProjectBars] = useState<Record<string, string | null>>({});
 	const [barCssDraft, setBarCssDraft] = useState<string | null>(null);
 	const [aiPromptCopied, setAiPromptCopied] = useState(false);
 	const [barConfirm, setBarConfirm] = useState<string | null>(null);
-	const barRequest = useRef(0);
-	// Serialized per-workspace appearance writes. The batch re-read awaits the
-	// queue and compares sequence numbers, so a read dispatched before an apply
-	// can never overwrite the fresher local value (the "flash then vanish" race).
-	const appearanceWrites = useRef(new Map<string, { seq: number; done: Promise<void> }>());
-	useEffect(() => {
-		if (!bridge || projectPaths.length === 0) return;
-		const request = ++barRequest.current;
-		void Promise.all(projectPaths.map(async (workspace) => {
-			const pending = appearanceWrites.current.get(workspace);
-			if (pending) await pending.done.catch(() => {});
-			const seq = appearanceWrites.current.get(workspace)?.seq ?? 0;
-			try { const appearance = await bridge.getProjectAppearance(workspace); return [workspace, appearance.bar, appearance.anim, seq] as const; }
-			catch { return [workspace, null, null, seq] as const; }
-		})).then((entries) => {
-			if (barRequest.current !== request) return;
-			setProjectBars((current) => {
-				const next = { ...current };
-				const anims: Record<string, string | null> = {};
-				for (const [workspace, bar, anim, seq] of entries) {
-					if ((appearanceWrites.current.get(workspace)?.seq ?? 0) > seq) continue; // A newer local apply owns this row.
-					next[workspace] = bar;
-					anims[workspace] = anim;
-				}
-				setProjectAnims((current) => ({ ...current, ...anims }));
-				return next;
-			});
-		});
-	}, [bridge, projectPaths]);
-	const [projectAnims, setProjectAnims] = useState<Record<string, string | null>>({});
 	const [userBarPresets, setUserBarPresets] = useState<UserBarPreset[]>(() => readUserBarPresets());
 	function addUserBarPreset(workspace: string, draft: string | null) {
 		const value = (draft ?? customBarCss(workspace)).trim();
@@ -343,33 +320,10 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const applyProjectBar = (workspace: string, bar: string | null) => {
 		const normalized = bar === null ? null : normalizeProjectBarValue(bar);
 		if (bar !== null && normalized === null) return; // Unrenderable CSS: nothing to preview or store.
-		const previous = appearanceWrites.current.get(workspace);
-		const entry = { seq: (previous?.seq ?? 0) + 1, done: Promise.resolve() };
-		appearanceWrites.current.set(workspace, entry);
-		entry.done = (async () => {
-			setProjectBars((current) => ({ ...current, [workspace]: normalized }));
-			if (!bridge?.setProjectAppearance) return;
-			try { await bridge.setProjectAppearance(workspace, { bar: normalized }); }
-			catch {
-				const truth = await bridge.getProjectAppearance(workspace).then((appearance) => appearance.bar).catch(() => null);
-				setProjectBars((current) => ({ ...current, [workspace]: truth }));
-			}
-		})();
+		void projectMetadata.applyAppearance(workspace, { bar: normalized });
 	};
-	/** Applies an animation tier through the same per-workspace queue as the bar itself. */
 	const applyProjectAnim = (workspace: string, anim: string | null) => {
-		const previous = appearanceWrites.current.get(workspace);
-		const entry = { seq: (previous?.seq ?? 0) + 1, done: Promise.resolve() };
-		appearanceWrites.current.set(workspace, entry);
-		entry.done = (async () => {
-			setProjectAnims((current) => ({ ...current, [workspace]: anim }));
-			if (!bridge?.setProjectAppearance) return;
-			try { await bridge.setProjectAppearance(workspace, { anim }); }
-			catch {
-				const truth = await bridge.getProjectAppearance(workspace).then((appearance) => appearance.anim).catch(() => null);
-				setProjectAnims((current) => ({ ...current, [workspace]: truth }));
-			}
-		})();
+		void projectMetadata.applyAppearance(workspace, { anim });
 	};
 	/** The current bar when it is user-pasted CSS (neither a preset id nor a hex color). */
 	const customBarCss = (workspace: string) => {
@@ -381,6 +335,17 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const orderedWorkspaces = useMemo(() => orderSidebarProjects(projectPaths, preferences.projectOrder, pinnedWorkspaceSet), [projectPaths, preferences.projectOrder, pinnedWorkspaceSet]);
 	const projectOrganization = useMemo(() => groupSidebarProjects(orderedWorkspaces, projectGroupItems), [orderedWorkspaces, projectGroupItems]);
 	const allSessions = useMemo(() => collectSidebarSessions(workspacePaths, sessionsByWorkspace), [workspacePaths, sessionsByWorkspace]);
+	// Count once per list update, independently of filters and project order.
+	const projectActivity = useMemo(() => {
+		const byWorkspace = new Map<string, SidebarSession[]>();
+		for (const session of allSessions) {
+			if (session.archived) continue;
+			const bucket = byWorkspace.get(session.workspace);
+			if (bucket) bucket.push(session);
+			else byWorkspace.set(session.workspace, [session]);
+		}
+		return new Map([...byWorkspace].map(([path, items]) => [path, summarizeSessionStates(items)]));
+	}, [allSessions]);
 	const priorities = useMemo(() => focusedChats ? selectFocusedSessions(allSessions, { runtimes: sessionRuntimes, currentPath: sessionPath, filter: priorityFilter }) : [], [focusedChats, allSessions, sessionRuntimes, sessionPath, priorityFilter]);
 	const sessions = useMemo(() => selectSidebarSessions(allSessions, { archived, filter: preferences.filter, sort: preferences.sort }), [allSessions, archived, preferences.filter, preferences.sort]);
 	const selectedArchiveSessions = archived ? sessions.filter(session => archiveSelection.has(session.path)) : [];
@@ -426,7 +391,6 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	// A brand-new conversation stays out of the sidebar until its first user
 	// message lands; only then does the row (saved or still-saving) appear.
 	const showUnsaved = !archived && preferences.filter === 'all' && hasUserMessage && Boolean(cwd && sessionId && !allSessions.some((s) => s.path === sessionPath));
-	const currentProject = projectPaths.find(path => sidebarWorkspaceKey(path) === sidebarWorkspaceKey(cwd));
 	const openedProject = !workspaceNavigationPending && sessionId && (status === 'idle' || status === 'busy') ? currentProject : undefined;
 	const recentProjects = useRecentProjects(workspaces.length ? projectPaths : null, openedProject, allSessions, workspaceRequests);
 	const recentListRef = useRef<HTMLDivElement>(null);
@@ -1265,7 +1229,8 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		</>, { icon: 'box', workspace, keepContentVisible: rows.length > 0 || showDraft });
 	}
 	function section(key: string, name: string, content: ReactNode, options: { icon?: 'hash' | 'folder' | 'pin' | 'clock' | 'box' | 'layers'; group?: UiSessionGroup; workspace?: string; keepContentVisible?: boolean } = {}) {
-		const aggregate = summarizeSessionStates(options.workspace ? allSessions.filter((session) => session.workspace === options.workspace && !session.archived) : options.group ? allSessions.filter((session) => options.group!.sessionPaths.includes(session.path) && !session.archived) : []);
+		const aggregate = (options.workspace && projectActivity.get(options.workspace))
+			|| summarizeSessionStates(options.group ? allSessions.filter(session => options.group!.sessionPaths.includes(session.path) && !session.archived) : []);
 		const aggregateLabel = (Object.entries(aggregate) as [keyof typeof aggregate, number][]).filter(([, value]) => value > 0).map(([kind, value]) => `${copy[kind]} ${value}`).join(' · ');
 		const dragItem = drag?.item;
 		const draggingGroup = dragItem?.kind === 'group';
@@ -1709,8 +1674,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 				setPending(true);
 				void (async () => {
 					try {
-						await bridge.setProjectNickname(target.workspace, nickname);
-									setProjectNicknames((current) => ({ ...current, [target.workspace]: { nickname: nickname || null, hasWorkspaceFile: current[target.workspace]?.hasWorkspaceFile ?? false } }));
+						await projectMetadata.rename(target.workspace, nickname);
 						if (popupRef.current === target) setPopup(null);
 					} catch (error) {
 						const message = error instanceof Error ? error.message : String(error);
