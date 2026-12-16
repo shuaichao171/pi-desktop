@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import type { WorkspaceEntry } from '@pidesktop/shared';
+import type { AgentBridge, WorkspaceEntry } from '@pidesktop/shared';
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
 import { normalizeWebUrlInput, normalizeWorkspaceRelativePath, webTabTitle, type WorkbenchTabItem } from '../workbenchTabs';
@@ -246,6 +246,14 @@ export function WorkbenchLauncherView({
 	);
 }
 
+type PendingOverwrite = { path: string; revision?: string | null; conflict: boolean };
+
+async function readPage(bridge: AgentBridge, path: string) {
+	return bridge.readWorkspaceFileSnapshot
+		? bridge.readWorkspaceFileSnapshot(path)
+		: { content: await bridge.readWorkspaceFile(path), revision: undefined };
+}
+
 /** Editable Markdown draft / new-file tab with live preview, overwrite protection, and disk hydration. */
 export function WorkbenchPageView({
 	cwd,
@@ -257,14 +265,15 @@ export function WorkbenchPageView({
 	cwd: string;
 	tab: WorkbenchTabItem;
 	storageWarning?: boolean;
-	onUpdate(patch: Partial<Pick<WorkbenchTabItem, 'title' | 'path' | 'pathSaved' | 'content' | 'dirty' | 'truncated'>>): void;
+	onUpdate(patch: Partial<Pick<WorkbenchTabItem, 'title' | 'path' | 'pathSaved' | 'diskRevision' | 'content' | 'dirty' | 'truncated'>>): void;
 	onSaved?(path: string): void;
 }) {
 	const { t } = useT();
 	const bridge = useChatStore((s) => s.bridge);
 	const [mode, setMode] = useState<'edit' | 'preview'>('edit');
 	const [saving, setSaving] = useState(false);
-	const [confirmOverwritePath, setConfirmOverwritePath] = useState<string | null>(null);
+	const [confirmation, setConfirmation] = useState<PendingOverwrite | null>(null);
+	const titleRef = useRef<HTMLInputElement>(null);
 	const [status, setStatus] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
 	const [loadingDisk, setLoadingDisk] = useState(Boolean(tab.path && tab.content === undefined));
 	const [loadError, setLoadError] = useState<string | null>(null);
@@ -283,17 +292,17 @@ export function WorkbenchPageView({
 			setLoadingDisk(false);
 			return;
 		}
-		if (!cwd || typeof bridge?.readWorkspaceFile !== 'function') {
+		if (!cwd || (!bridge?.readWorkspaceFileSnapshot && !bridge?.readWorkspaceFile)) {
 			setLoadingDisk(false);
 			return;
 		}
 		let cancelled = false;
 		setLoadingDisk(true);
 		setLoadError(null);
-		void bridge.readWorkspaceFile(tab.path).then(
+		void readPage(bridge, tab.path).then(
 			(loaded) => {
 				if (cancelled) return;
-				onUpdateRef.current({ content: loaded, dirty: false, truncated: false });
+				onUpdateRef.current({ content: loaded.content, diskRevision: loaded.revision, dirty: false, truncated: false });
 				setLoadingDisk(false);
 			},
 			(error) => {
@@ -306,14 +315,14 @@ export function WorkbenchPageView({
 	}, [bridge, cwd, needsDiskLoad, tab.path]);
 
 	async function reloadFromDisk() {
-		if (!tab.path || !cwd || typeof bridge?.readWorkspaceFile !== 'function' || loadingDisk) return;
+		if (!tab.path || !cwd || (!bridge?.readWorkspaceFileSnapshot && !bridge?.readWorkspaceFile) || loadingDisk) return;
 		setLoadingDisk(true);
 		setLoadError(null);
 		setStatus(null);
-		setConfirmOverwritePath(null);
+		setConfirmation(null);
 		try {
-			const loaded = await bridge.readWorkspaceFile(tab.path);
-			onUpdate({ content: loaded, dirty: false, truncated: false });
+			const loaded = await readPage(bridge, tab.path);
+			onUpdate({ content: loaded.content, diskRevision: loaded.revision, dirty: false, truncated: false });
 		} catch (error) {
 			setLoadError(error instanceof Error ? error.message : String(error));
 		} finally {
@@ -321,35 +330,34 @@ export function WorkbenchPageView({
 		}
 	}
 
-	async function saveToWorkspace(overwritePath: string | null = null) {
+	async function saveToWorkspace(confirmed?: PendingOverwrite) {
 		if (!canWrite || saving || loadingDisk || needsDiskLoad) return;
 		const current = tabRef.current;
-		const currentTarget = normalizeWorkspaceRelativePath(current.title);
-		// Confirmation only authorizes the path shown in the prompt, never a later title.
-		if (overwritePath !== null && overwritePath !== currentTarget) {
-			setConfirmOverwritePath(null);
+		const target = normalizeWorkspaceRelativePath(current.title);
+		// Confirmation authorizes only the path and revision shown in this prompt.
+		if (confirmed && confirmed.path !== target) {
+			setConfirmation(null);
 			return;
 		}
-		const target = overwritePath ?? currentTarget;
 		if (!target) return;
 		const titleAtSave = current.title;
 		const contentAtSave = current.content ?? '';
-		// Only a path recorded by a successful write may be overwritten silently. Drafts restored from older
-		// builds carry a `path` that merely mirrors their title, so a first save, a different path, or a
-		// truncated draft must never silently clobber an existing file on disk.
+		// Legacy drafts without a base revision and truncated drafts must still prompt on collision.
 		const ownsTarget = Boolean(current.pathSaved && current.path && normalizeWorkspaceRelativePath(current.path) === target);
-		const allowOverwrite = overwritePath !== null || (ownsTarget && !current.truncated);
+		const expectedRevision = confirmed ? confirmed.revision : ownsTarget && !current.truncated ? current.diskRevision : undefined;
+		const overwrite = Boolean(confirmed) || expectedRevision !== undefined;
 		setSaving(true);
 		setStatus(null);
-		setConfirmOverwritePath(null);
+		setConfirmation(null);
 		try {
-			const result = await bridge!.writeWorkspaceFile!(target, contentAtSave, { overwrite: allowOverwrite });
-			if (result && result.saved === false && result.reason === 'exists') {
+			const result = await bridge!.writeWorkspaceFile!(target, contentAtSave, { overwrite, expectedRevision });
+			if (result && !result.saved) {
 				// A rename while the write was pending invalidates that target's collision.
-				if (normalizeWorkspaceRelativePath(tabRef.current.title) === target) setConfirmOverwritePath(target);
+				if (normalizeWorkspaceRelativePath(tabRef.current.title) === target) {
+					setConfirmation({ path: target, revision: result.revision, conflict: result.reason === 'conflict' });
+				}
 				return;
 			}
-			setConfirmOverwritePath(null);
 			// Acknowledge only the version that was written: edits or renames made during the write stay in
 			// the tab and keep it dirty instead of being replaced by the stale snapshot.
 			const latest = tabRef.current;
@@ -358,6 +366,7 @@ export function WorkbenchPageView({
 			onUpdate({
 				path: target,
 				pathSaved: true,
+				diskRevision: result?.revision,
 				...(titleUnchanged ? { title: target } : {}),
 				...(contentUnchanged ? { content: contentAtSave } : {}),
 				dirty: !(titleUnchanged && contentUnchanged),
@@ -376,6 +385,7 @@ export function WorkbenchPageView({
 		<div className="pd-workbench-page">
 			<div className="pd-workbench-page-bar">
 				<input
+					ref={titleRef}
 					className="pd-workbench-page-title"
 					value={tab.title}
 					aria-label={t('workbenchTabs.pageTitleLabel')}
@@ -384,7 +394,7 @@ export function WorkbenchPageView({
 					onChange={(event) => {
 						const next = event.target.value;
 						onUpdate({ title: next, dirty: true });
-						setConfirmOverwritePath(null);
+						setConfirmation(null);
 						setStatus(null);
 					}}
 					onKeyDown={(event) => {
@@ -425,8 +435,9 @@ export function WorkbenchPageView({
 								setLoadError(null);
 								const existingContent = tab.content ?? '';
 								onUpdate({
-								path: undefined,
-								pathSaved: undefined,
+									path: undefined,
+									pathSaved: undefined,
+									diskRevision: undefined,
 									content: existingContent,
 									dirty: Boolean(existingContent),
 									truncated: Boolean(tab.truncated),
@@ -438,23 +449,28 @@ export function WorkbenchPageView({
 					</span>
 				</div>
 			)}
-			{confirmOverwritePath && (
-				<div className="pd-workbench-page-status is-warning" role="alert">
-					<span>{t('workbenchTabs.pageExistsConfirm', { path: confirmOverwritePath })}</span>
+			{confirmation && (
+				<div className="pd-workbench-page-status is-warning" role="alert" data-save-conflict={confirmation.conflict || undefined}>
+					<span>{t(!confirmation.conflict ? 'workbenchTabs.pageExistsConfirm' : confirmation.revision === null ? 'workbenchTabs.pageMissing' : 'workbenchTabs.pageConflict', { path: confirmation.path })}</span>
 					<span className="pd-workbench-page-status-actions">
+						<button type="button" className="pd-workbench-page-status-btn" data-action="save-as" onClick={() => {
+							setConfirmation(null);
+							titleRef.current?.focus();
+							titleRef.current?.select();
+						}}>{t('workbenchTabs.pageSaveAs')}</button>
 						<button
 							type="button"
 							className="pd-workbench-page-status-btn is-danger"
 							disabled={saving}
-							onClick={() => void saveToWorkspace(confirmOverwritePath)}
+							onClick={() => void saveToWorkspace(confirmation)}
 						>
-							{t('workbenchTabs.pageConfirmOverwrite')}
+							{t(confirmation.revision === null ? 'workbenchTabs.pageRecreate' : 'workbenchTabs.pageConfirmOverwrite')}
 						</button>
 						<button
 							type="button"
 							className="pd-workbench-page-status-btn"
 							disabled={saving}
-							onClick={() => setConfirmOverwritePath(null)}
+							onClick={() => setConfirmation(null)}
 						>
 							{t('workbenchTabs.pageCancelOverwrite')}
 						</button>
@@ -478,7 +494,7 @@ export function WorkbenchPageView({
 					<span>{t('workbenchTabs.pageCacheLimitWarning')}</span>
 				</div>
 			)}
-			{status && !confirmOverwritePath && (
+			{status && !confirmation && (
 				<div className={`pd-workbench-page-status${status.kind === 'error' ? ' is-error' : ''}`} role={status.kind === 'error' ? 'alert' : 'status'}>
 					<span>{status.text}</span>
 				</div>
@@ -491,7 +507,7 @@ export function WorkbenchPageView({
 					placeholder={t('workbenchTabs.pagePlaceholder')}
 					onChange={(event) => {
 						onUpdate({ content: event.target.value, dirty: true });
-						if (confirmOverwritePath) setConfirmOverwritePath(null);
+						if (confirmation) setConfirmation(null);
 						if (status?.kind === 'ok') setStatus(null);
 					}}
 					onKeyDown={(event) => {

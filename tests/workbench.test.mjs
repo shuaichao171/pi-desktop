@@ -706,6 +706,36 @@ test('checkout failures caused by local edits name the files and the way forward
   assert.equal(describeCheckoutFailure('fatal: invalid reference: x'), '切换分支失败：fatal: invalid reference: x');
 });
 
+test('a stale page revision cannot overwrite later disk edits, including a second edit during confirmation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-page-revision-'));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => root, () => {});
+  const path = join(root, 'notes.md');
+  try {
+    writeFileSync(path, 'Base');
+    const { createHash } = await import('node:crypto');
+    const original = createHash('sha256').update('Base').digest('hex');
+    const save = expectedRevision => service.writeWorkspaceFile('notes.md', 'Draft', { overwrite: true, expectedRevision });
+    writeFileSync(path, 'Edit');
+    const collision = await save(original);
+    assert.equal(collision.reason, 'conflict');
+    assert.equal(readFileSync(path, 'utf8'), 'Edit');
+    writeFileSync(path, 'More');
+    const changedAgain = await save(collision.revision);
+    assert.equal(changedAgain.reason, 'conflict');
+    assert.equal(readFileSync(path, 'utf8'), 'More');
+    const saved = await save(changedAgain.revision);
+    assert.equal(saved.saved, true);
+    assert.deepEqual(await service.readFileSnapshot('notes.md'), { content: 'Draft', revision: saved.revision });
+    unlinkSync(path);
+    assert.deepEqual(await save(saved.revision), { saved: false, reason: 'conflict', revision: null });
+    assert.equal(existsSync(path), false);
+    writeFileSync(path, 'Another file');
+    assert.equal((await save(null)).reason, 'conflict');
+    assert.equal(readFileSync(path, 'utf8'), 'Another file');
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
 test('writeWorkspaceFile saves UTF-8 notes inside the workspace, honors overwrite guard, and rejects escapes or directories', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'pi-desktop-write-file-'));
   const workspace = join(tempRoot, 'workspace');
@@ -713,15 +743,19 @@ test('writeWorkspaceFile saves UTF-8 notes inside the workspace, honors overwrit
   const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
   const service = new WorkbenchService(() => workspace, () => {});
   try {
-    assert.deepEqual(await service.writeWorkspaceFile('notes.md', '# Hello\n\nSaved note.', { overwrite: false }), { saved: true });
+    const created = await service.writeWorkspaceFile('notes.md', '# Hello\n\nSaved note.', { overwrite: false });
+    assert.equal(created.saved, true);
+    assert.match(created.revision, /^[a-f0-9]{64}$/);
     assert.equal(await service.readFile('notes.md'), '# Hello\n\nSaved note.');
     // Exclusive create refuses to clobber an existing file while keeping original contents untouched.
-    assert.deepEqual(await service.writeWorkspaceFile('notes.md', 'Overwritten?', { overwrite: false }), { saved: false, reason: 'exists' });
+    assert.deepEqual(await service.writeWorkspaceFile('notes.md', 'Overwritten?', { overwrite: false }), { saved: false, reason: 'exists', revision: created.revision });
     assert.equal(await service.readFile('notes.md'), '# Hello\n\nSaved note.');
     // Explicit overwrite updates the file.
-    assert.deepEqual(await service.writeWorkspaceFile('notes.md', 'Confirmed update', { overwrite: true }), { saved: true });
+    const updated = await service.writeWorkspaceFile('notes.md', 'Confirmed update', { overwrite: true });
+    assert.equal(updated.saved, true);
+    assert.notEqual(updated.revision, created.revision);
     assert.equal(await service.readFile('notes.md'), 'Confirmed update');
-    assert.deepEqual(await service.writeWorkspaceFile('docs/plan.md', 'Updated plan'), { saved: true });
+    assert.equal((await service.writeWorkspaceFile('docs/plan.md', 'Updated plan')).saved, true);
     assert.equal(await service.readFile('docs/plan.md'), 'Updated plan');
     await assert.rejects(service.writeWorkspaceFile('../escape.md', 'nope'), /无效|工作区/);
     await assert.rejects(service.writeWorkspaceFile('docs', 'nope'), /不是可写文件/);

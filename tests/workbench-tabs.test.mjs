@@ -414,13 +414,58 @@ function mountPageView(initialTab, bridge) {
 	return { render, findButtons, findByType, findAllText, getTab: () => tab };
 }
 
+test('WorkbenchPageView preserves the pending draft and requires confirmation of the current disk revision', async () => {
+	const base = 'a'.repeat(64), external = 'b'.repeat(64), saved = 'c'.repeat(64);
+	let disk = 'Original', revision = base;
+	const writes = [];
+	const bridge = {
+		async readWorkspaceFile() { return disk; },
+		async readWorkspaceFileSnapshot() { return { content: disk, revision }; },
+		async writeWorkspaceFile(path, content, options) {
+			writes.push({ path, content, ...options });
+			if (options.expectedRevision !== undefined && options.expectedRevision !== revision) return { saved: false, reason: 'conflict', revision };
+			disk = content;
+			revision = saved;
+			return { saved: true, revision };
+		},
+	};
+	const page = mountPageView({ id: 'draft', kind: 'page', title: 'notes.md', path: 'notes.md', pathSaved: true, dirty: false }, bridge);
+	page.render();
+	await new Promise(setImmediate);
+	page.findByType('textarea', page.render())[0].props.onChange({ target: { value: 'My draft' } });
+	disk = 'External edit';
+	revision = external;
+	const save = view => view.findButtons(view.render()).find(b => b.props.className === 'pd-workbench-page-save').props.onClick();
+	save(page);
+	await new Promise(setImmediate);
+	assert.equal(disk, 'External edit');
+	assert.equal(page.getTab().content, 'My draft');
+	assert.equal(page.getTab().dirty, true);
+	assert.equal(writes[0].expectedRevision, base);
+	assert.ok(page.findAllText(page.render()).some(text => text.includes('workbenchTabs.pageConflict')));
+
+	const store = new WorkbenchTabsStore();
+	store.write('/work', { activeId: 'draft', tabs: [page.getTab()] });
+	const restored = mountPageView(new WorkbenchTabsStore(store.serialize()).read('/work', 'New').tabs[0], bridge);
+	save(restored);
+	await new Promise(setImmediate);
+	assert.equal(disk, 'External edit');
+	assert.equal(writes[1].expectedRevision, base, 'reopening a dirty draft must preserve its original revision');
+	restored.findButtons(restored.render()).find(b => b.props.className?.includes('is-danger')).props.onClick();
+	await new Promise(setImmediate);
+	assert.equal(writes[2].expectedRevision, external);
+	assert.equal(disk, 'My draft');
+	assert.equal(restored.getTab().diskRevision, saved);
+	assert.equal(restored.getTab().dirty, false);
+});
+
 test('WorkbenchPageView requires explicit overwrite confirmation on first save collision and keeps unsaved path unbound', async () => {
 	const writes = [];
 	const bridge = {
 		async writeWorkspaceFile(path, content, options) {
-			writes.push({ path, content, options: options ? { overwrite: options.overwrite } : undefined });
-			if (options?.overwrite === false) return { saved: false, reason: 'exists' };
-			return { saved: true };
+			writes.push({ path, content, options: { ...options } });
+			if (options?.overwrite === false) return { saved: false, reason: 'exists', revision: 'a'.repeat(64) };
+			return { saved: true, revision: 'b'.repeat(64) };
 		},
 	};
 	const flush = async () => { for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve)); };
@@ -431,7 +476,7 @@ test('WorkbenchPageView requires explicit overwrite confirmation on first save c
 	await flush();
 	tree = view.render();
 
-	assert.deepEqual(writes, [{ path: 'README.md', content: 'Draft', options: { overwrite: false } }]);
+	assert.deepEqual(writes, [{ path: 'README.md', content: 'Draft', options: { overwrite: false, expectedRevision: undefined } }]);
 	assert.equal(view.getTab().path, undefined, 'refused save must not claim ownership of existing file');
 	assert.equal(view.getTab().dirty, true);
 	assert.ok(view.findAllText(tree).some((text) => text.includes('workbenchTabs.pageExistsConfirm')));
@@ -440,14 +485,14 @@ test('WorkbenchPageView requires explicit overwrite confirmation on first save c
 	confirmBtn.props.onClick();
 	await flush();
 	tree = view.render();
-	assert.deepEqual(writes[1], { path: 'README.md', content: 'Draft', options: { overwrite: true } });
+	assert.deepEqual(writes[1], { path: 'README.md', content: 'Draft', options: { overwrite: true, expectedRevision: 'a'.repeat(64) } });
 	assert.equal(view.getTab().path, 'README.md');
 	assert.equal(view.getTab().dirty, false);
 
 	// Subsequent save to the same already-owned saved path overwrites normally without prompting.
 	view.findButtons(tree).find((b) => b.props.className === 'pd-workbench-page-save').props.onClick();
 	await flush();
-	assert.deepEqual(writes[2], { path: 'README.md', content: 'Draft', options: { overwrite: true } });
+	assert.deepEqual(writes[2], { path: 'README.md', content: 'Draft', options: { overwrite: true, expectedRevision: 'b'.repeat(64) } });
 });
 
 test('WorkbenchPageView hydrates saved clean pages from disk and guards truncated drafts against silent overwrite', async () => {
@@ -601,7 +646,7 @@ test('WorkbenchPageView keeps edits typed while a save is in flight instead of w
 	let resolveWrite;
 	const bridge = {
 		writeWorkspaceFile(path, content, options) {
-			writes.push({ path, content, options: options ? { overwrite: options.overwrite } : undefined });
+			writes.push({ path, content, options: { ...options } });
 			return new Promise((resolve) => { resolveWrite = resolve; });
 		},
 	};
@@ -610,7 +655,7 @@ test('WorkbenchPageView keeps edits typed while a save is in flight instead of w
 	let tree = view.render();
 	view.findButtons(tree).find((b) => b.props.className === 'pd-workbench-page-save').props.onClick();
 	await flush();
-	assert.deepEqual(writes, [{ path: 'notes.md', content: 'v1', options: { overwrite: false } }]);
+	assert.deepEqual(writes, [{ path: 'notes.md', content: 'v1', options: { overwrite: false, expectedRevision: undefined } }]);
 
 	// The editor stays editable during the write; the keystrokes must survive the completed save.
 	tree = view.render();
@@ -618,7 +663,7 @@ test('WorkbenchPageView keeps edits typed while a save is in flight instead of w
 	assert.equal(editor.props.disabled, false, 'editor must not be locked while saving');
 	editor.props.onChange({ target: { value: 'v1 + typed while saving' } });
 	tree = view.render();
-	resolveWrite({ saved: true });
+	resolveWrite({ saved: true, revision: 'a'.repeat(64) });
 	await flush();
 	tree = view.render();
 	assert.equal(writes[0].content, 'v1', 'only the snapshot at save time reached disk');
@@ -631,10 +676,10 @@ test('WorkbenchPageView keeps edits typed while a save is in flight instead of w
 	// Saving again without typing acknowledges the current content and clears the dirty flag.
 	view.findButtons(tree).find((b) => b.props.className === 'pd-workbench-page-save').props.onClick();
 	await flush();
-	resolveWrite({ saved: true });
+	resolveWrite({ saved: true, revision: 'b'.repeat(64) });
 	await flush();
 	tree = view.render();
-	assert.deepEqual(writes[1], { path: 'notes.md', content: 'v1 + typed while saving', options: { overwrite: true } });
+	assert.deepEqual(writes[1], { path: 'notes.md', content: 'v1 + typed while saving', options: { overwrite: true, expectedRevision: 'a'.repeat(64) } });
 	assert.equal(view.getTab().dirty, false);
 	assert.ok(view.findAllText(tree).some((text) => text.includes('workbenchTabs.pageSaved')));
 
@@ -652,7 +697,7 @@ test('WorkbenchPageView keeps edits typed while a save is in flight instead of w
 	assert.equal(view.getTab().dirty, true);
 });
 
-test('legacy drafts restored with a title-bound path confirm before overwriting; only a path recorded by a write is trusted', async () => {
+test('legacy drafts without revisions confirm before overwriting even with a previously saved path', async () => {
 	// Older builds persisted `path` on every title keystroke, even for drafts that were never saved.
 	const legacy = new WorkbenchTabsStore(JSON.stringify([
 		['/work/legacy-draft', {
@@ -703,12 +748,17 @@ test('legacy drafts restored with a title-bound path confirm before overwriting;
 	assert.deepEqual(writes[1], { path: 'README.md', content: 'never saved', options: { overwrite: true } });
 	assert.equal(legacyView.getTab().pathSaved, true, 'the confirmed write binds the path');
 
-	// A draft whose path was recorded by a write keeps overwriting its own file without prompting.
+	// A previous write identifies the target, but does not prove the file is unchanged.
 	const savedView = mountPageView(saved, bridge);
 	tree = savedView.render();
 	save(savedView, tree).props.onClick();
 	await flush();
-	assert.deepEqual(writes[2], { path: 'docs/notes.md', content: 'saved then edited', options: { overwrite: true } });
+	assert.deepEqual(writes[2], { path: 'docs/notes.md', content: 'saved then edited', options: { overwrite: false } });
+	assert.equal(savedView.getTab().dirty, true);
+	tree = savedView.render();
+	savedView.findButtons(tree).find((b) => String(b.props.className).includes('is-danger')).props.onClick();
+	await flush();
+	assert.deepEqual(writes[3], { path: 'docs/notes.md', content: 'saved then edited', options: { overwrite: true } });
 	assert.equal(savedView.getTab().dirty, false);
 
 	// The written flag round-trips through storage so the next session still trusts the path.
@@ -723,5 +773,5 @@ test('legacy drafts restored with a title-bound path confirm before overwriting;
 	tree = untrustedView.render();
 	save(untrustedView, tree).props.onClick();
 	await flush();
-	assert.deepEqual(writes[3], { path: 'README.md', content: 'x', options: { overwrite: false } });
+	assert.deepEqual(writes[4], { path: 'README.md', content: 'x', options: { overwrite: false } });
 });

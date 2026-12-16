@@ -9,10 +9,11 @@ import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { detectEditors, launchEditor, type DetectedEditor } from './editorCatalog.ts';
 import { canonicalRealpath, isBeneath, resolveBeneathRoot } from './workspaceBeneath.ts';
-import type { WorkspaceBranches, WorkspaceCommandEvent, WorkspaceEntry, WorkspaceEntryPage, WorkspaceGitCheckoutIssue, WorkspaceGitCheckoutResult, WorkspaceGitGraphCommit, WorkspaceGitLogEntry, WorkspaceGitPushExpectation, WorkspaceGitPushTarget, WorkspaceGitSyncResult, WorkspaceGitStatus, WorkspaceOpener, WorkspaceProjectNickname } from '@pidesktop/shared';
+import type { WorkspaceBranches, WorkspaceCommandEvent, WorkspaceEntry, WorkspaceEntryPage, WorkspaceFileSnapshot, WorkspaceFileWriteOptions, WorkspaceFileWriteResult, WorkspaceGitCheckoutIssue, WorkspaceGitCheckoutResult, WorkspaceGitGraphCommit, WorkspaceGitLogEntry, WorkspaceGitPushExpectation, WorkspaceGitPushTarget, WorkspaceGitSyncResult, WorkspaceGitStatus, WorkspaceOpener, WorkspaceProjectNickname } from '@pidesktop/shared';
 
 const execFileAsync = promisify(execFile);
 const MAX_PREVIEW_BYTES = 1024 * 1024;
+const fileRevision = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
 const MAX_COMMAND_OUTPUT_BYTES = 1024 * 1024;
 const MAX_ENTRIES = 400;
 const MAX_GIT_STATUS_BYTES = 2 * 1024 * 1024;
@@ -113,6 +114,7 @@ export function describeCheckoutFailure(stderr: string): string {
 
 
 export class WorkbenchService {
+	private pageWrites = Promise.resolve();
 	private commandGeneration = 0;
 	private readonly commands = new Map<string, ChildProcessWithoutNullStreams>();
 	private readonly stoppingCommands = new Map<string, Promise<void>>();
@@ -395,13 +397,17 @@ export class WorkbenchService {
 	}
 
 	async readFile(relativePath: string, cwd?: string): Promise<string> {
+		return (await this.readFileSnapshot(relativePath, cwd)).content;
+	}
+
+	async readFileSnapshot(relativePath: string, cwd?: string): Promise<WorkspaceFileSnapshot> {
 		const { path } = await this.resolveEntry(relativePath, cwd === undefined ? undefined : await this.workspaceRoot(cwd));
 		const details = await stat(path);
 		if (!details.isFile()) throw new Error('不是文件');
 		if (details.size > MAX_PREVIEW_BYTES) throw new Error('文件超过预览大小限制（1 MB）');
 		const bytes = await readFile(path);
 		if (bytes.includes(0)) throw new Error('无法预览二进制文件');
-		try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+		try { return { content: new TextDecoder('utf-8', { fatal: true }).decode(bytes), revision: fileRevision(bytes) }; }
 		catch { throw new Error('文件不是有效的 UTF-8 文本'); }
 	}
 
@@ -423,8 +429,12 @@ export class WorkbenchService {
 		return name;
 	}
 
-	private async mutateGuard(generation: number, approvedCwd: string, root: string): Promise<void> {
+	private assertCurrentWorkspace(generation: number, approvedCwd: string): void {
 		if (this.commandGeneration !== generation || this.getWorkspace() !== approvedCwd) throw new Error('工作区已切换，请重试');
+	}
+
+	private async mutateGuard(generation: number, approvedCwd: string, root: string): Promise<void> {
+		this.assertCurrentWorkspace(generation, approvedCwd);
 		if (resolve(await this.workspaceRoot()) !== resolve(root)) throw new Error('工作区已切换，请重试');
 	}
 
@@ -454,8 +464,8 @@ export class WorkbenchService {
 	async writeWorkspaceFile(
 		relativePath: string,
 		content: string,
-		options?: { overwrite?: boolean },
-	): Promise<{ saved: true } | { saved: false; reason: 'exists' }> {
+		options: WorkspaceFileWriteOptions = {},
+	): Promise<WorkspaceFileWriteResult> {
 		if (typeof relativePath !== 'string' || !relativePath.trim()) throw new Error('文件路径不能为空');
 		if (typeof content !== 'string') throw new Error('文件内容无效');
 		if (Buffer.byteLength(content, 'utf8') > MAX_PREVIEW_BYTES) throw new Error('文件内容超过保存限制（1 MB）');
@@ -471,30 +481,44 @@ export class WorkbenchService {
 		if (!(await stat(parent)).isDirectory()) throw new Error('目标目录不是文件夹');
 		const target = resolve(parent, fileName);
 		if (!isBeneath(root, target)) throw new Error('目标不属于当前工作区');
-		const existing = await lstat(target).catch((error: unknown) => {
+		// Two open page tabs can save the same path concurrently. Serialize the
+		// check and write so the second save observes the first one's revision.
+		const write = this.pageWrites.then(async () => {
+			await this.mutateGuard(generation, approvedCwd, root);
+			return this.savePage(target, content, options, () => this.assertCurrentWorkspace(generation, approvedCwd));
+		});
+		this.pageWrites = write.then(() => {}, () => {});
+		return write;
+	}
+
+	private async savePage(target: string, content: string, { overwrite, expectedRevision }: WorkspaceFileWriteOptions, guard: () => void): Promise<WorkspaceFileWriteResult> {
+		let existing = await lstat(target).catch((error: unknown) => {
 			if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
 			throw error;
 		});
-		if (existing && (existing.isSymbolicLink() || !existing.isFile())) throw new Error('目标不是可写文件');
-		await this.mutateGuard(generation, approvedCwd, root);
-		if (options?.overwrite === false) {
-			if (existing) return { saved: false, reason: 'exists' };
-			let handle;
+		if (!existing) {
+			if (typeof expectedRevision === 'string') return { saved: false, reason: 'conflict', revision: null };
+			guard();
 			try {
-				handle = await open(target, 'wx');
+				await writeFile(target, content, { encoding: 'utf8', flag: 'wx' });
+				return { saved: true, revision: fileRevision(content) };
 			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === 'EEXIST') return { saved: false, reason: 'exists' };
-				throw error;
+				if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+				// A concurrent creator won. Bind any confirmation to its new contents.
+				existing = await lstat(target);
+				overwrite = false;
 			}
-			try {
-				await handle.writeFile(content, 'utf8');
-			} finally {
-				await handle.close();
-			}
-			return { saved: true };
 		}
+		if (existing.isSymbolicLink() || !existing.isFile()) throw new Error('目标不是可写文件');
+		if (overwrite === false || expectedRevision !== undefined) {
+			if (existing.size > MAX_PREVIEW_BYTES) throw new Error('目标文件超过 1 MB，无法核对版本，请更换文件名另存。');
+			const revision = fileRevision(await readFile(target));
+			if (overwrite === false) return { saved: false, reason: 'exists', revision };
+			if (revision !== expectedRevision) return { saved: false, reason: 'conflict', revision };
+		}
+		guard();
 		await writeFile(target, content, 'utf8');
-		return { saved: true };
+		return { saved: true, revision: fileRevision(content) };
 	}
 
 	/** Renames a file or folder inside its directory (4.6). */

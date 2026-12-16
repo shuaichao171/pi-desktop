@@ -20,10 +20,11 @@ export interface WorkbenchTabItem {
 	locationKey?: number;
 	/**
 	 * `page` tabs: `path` was recorded by a successful write or by reopening a clean page, never by a
-	 * title keystroke. Older builds bound `path` on every title change, so only a saved path may be
-	 * overwritten without confirmation.
+	 * title keystroke. Older builds bound `path` on every title change.
 	 */
 	pathSaved?: boolean;
+	/** Last read or saved revision of `path`. Dirty drafts retain this across restarts. */
+	diskRevision?: string;
 	/** Normalized http(s) URL for `web` tabs. */
 	url?: string;
 	/** Draft text body for `page` tabs; `undefined` on a clean saved page signals disk hydration on reopen. */
@@ -334,7 +335,7 @@ export function openNewLauncherWorkbenchTab(state: WorkbenchTabsState, launcherT
 export function updateWorkbenchTab(
 	state: WorkbenchTabsState,
 	id: string,
-	patch: Partial<Pick<WorkbenchTabItem, 'title' | 'path' | 'pathSaved' | 'url' | 'content' | 'dirty' | 'truncated'>>,
+	patch: Partial<Pick<WorkbenchTabItem, 'title' | 'path' | 'pathSaved' | 'diskRevision' | 'url' | 'content' | 'dirty' | 'truncated'>>,
 ): WorkbenchTabsState {
 	let changed = false;
 	const tabs = state.tabs.map((item) => {
@@ -418,6 +419,8 @@ function sanitizeTab(raw: unknown): WorkbenchTabItem | null {
 			kind,
 			title,
 			...(path ? { path, pathSaved: true } : {}),
+			...(path && typeof item.diskRevision === 'string' && /^[a-f0-9]{64}$/.test(item.diskRevision)
+				? { diskRevision: item.diskRevision } : {}),
 			content,
 			dirty,
 			...(truncated ? { truncated: true } : {}),
@@ -446,7 +449,7 @@ function prepareTabForStorage(tab: WorkbenchTabItem, maxDraftChars: number): { t
 				id: tab.id,
 				kind: 'page',
 				title: tab.title,
-				...(tab.path ? { path: tab.path, pathSaved: true } : {}),
+				...(tab.path && tab.pathSaved ? { path: tab.path, pathSaved: true, diskRevision: tab.diskRevision } : {}),
 				content: content.slice(0, maxDraftChars),
 				dirty: Boolean(tab.dirty),
 				truncated: true,
@@ -459,7 +462,7 @@ function prepareTabForStorage(tab: WorkbenchTabItem, maxDraftChars: number): { t
 			id: tab.id,
 			kind: 'page',
 			title: tab.title,
-			...(tab.path ? { path: tab.path, pathSaved: true } : {}),
+			...(tab.path && tab.pathSaved ? { path: tab.path, pathSaved: true, diskRevision: tab.diskRevision } : {}),
 			content,
 			dirty: Boolean(tab.dirty),
 			...(tab.truncated ? { truncated: true } : {}),

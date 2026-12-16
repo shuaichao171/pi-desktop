@@ -1,0 +1,74 @@
+// node tests/fixtures/model-settings/run.mjs --run --scenario=../workbench-tabs/page-conflict.mjs
+// The renderer edits a restored Markdown tab against an entirely in-memory disk.
+function installPageFixture() {
+  const { snapshot } = window.__modelReview;
+  const path = '迭代计划.md';
+  const tab = { id: 'plan', kind: 'page', title: path, path, pathSaved: true, dirty: false };
+  localStorage.setItem('pi-desktop.workbench-tabs.v1', JSON.stringify([[snapshot.cwd, { activeId: tab.id, tabs: [tab] }]]));
+  localStorage.setItem('pi-desktop.workbench-width', '420');
+
+  const state = window.__pageReview = { files: {}, writes: [] };
+  state.externalEdit = (content, version) => { state.files[path] = { content, revision: version.repeat(64) }; };
+  state.externalEdit('# 迭代计划\n\n周一整理反馈。', 'a');
+  window.piDesktop.readWorkspaceFileSnapshot = async name => structuredClone(state.files[name]);
+  window.piDesktop.readWorkspaceFile = async name => state.files[name].content;
+  window.piDesktop.writeWorkspaceFile = async (name, content, options = {}) => {
+    state.writes.push({ name, ...options });
+    const current = state.files[name]?.revision ?? null;
+    if (current && options.overwrite === false) return { saved: false, reason: 'exists', revision: current };
+    if (options.expectedRevision !== undefined && options.expectedRevision !== current) {
+      return { saved: false, reason: 'conflict', revision: current };
+    }
+    const revision = state.writes.length.toString(16).padStart(64, '0');
+    state.files[name] = { content, revision };
+    return { saved: true, revision };
+  };
+}
+
+export default async function pageConflictScenario(review) {
+  const state = 'window.__pageReview', disk = `${state}.files['迭代计划.md']`, writes = `${state}.writes`;
+  const editor = '.pd-workbench-page-editor', title = '.pd-workbench-page-title';
+  const save = '.pd-workbench-page-save', conflict = '.pd-workbench-page-status[data-save-conflict]';
+  const overwrite = `${conflict} .pd-workbench-page-status-btn.is-danger`;
+  const dirty = 'Boolean(document.querySelector(".pd-workbench-tab.is-active .pd-workbench-tab-dirty"))';
+  const value = `document.querySelector('${editor}')?.value`;
+  const draft = '# 迭代计划\n\n- 周一整理反馈\n- 周三评审原型\n- 周五发布更新';
+  const waitForConflict = () => review.waitFor(`document.querySelector('${conflict}')?.textContent.includes('已在外部修改')`);
+
+  await review.viewport(1360, 880);
+  await review.reducedMotion(true);
+  await review.reloadWithFixture(`(${installPageFixture.toString()})()`);
+  await review.click('.pd-conversation-tabs-btn');
+  await review.waitFor(`${value} === ${disk}.content && !${dirty}`);
+  await review.fill(editor, draft);
+  await review.evaluate(`${state}.externalEdit('同事的修改', 'b')`);
+  await review.key('s', { ctrl: true });
+  await waitForConflict();
+  await review.assert(`${writes}.length === 1 && ${writes}[0].expectedRevision === 'a'.repeat(64) && ${disk}.content === '同事的修改'`, 'Ctrl+S checks the revision read on open and preserves the external edit');
+  await review.assert(`${dirty} && ${value} === ${JSON.stringify(draft)}`, 'A conflict leaves the full draft in the editor and the tab marked unsaved');
+  await review.screenshot('page-save-conflict');
+
+  // A newer edit invalidates even an explicit confirmation of the preceding revision.
+  await review.evaluate(`${state}.externalEdit('同事的第二次修改', 'c')`);
+  await review.click(overwrite);
+  await waitForConflict();
+  await review.assert(`${writes}[1].expectedRevision === 'b'.repeat(64) && ${disk}.content === '同事的第二次修改' && ${dirty}`, 'The first confirmation cannot overwrite an unseen revision');
+  await review.click(overwrite);
+  await review.waitFor(`!${dirty} && !document.querySelector('${conflict}')`);
+  await review.assert(`${writes}[2].expectedRevision === 'c'.repeat(64) && ${disk}.content === ${JSON.stringify(draft)}`, 'Confirming the latest conflict saves the original draft');
+
+  const savedRevision = await review.evaluate(`${disk}.revision`);
+  const copy = draft + '\n- 下周跟进反馈';
+  await review.fill(editor, copy);
+  await review.evaluate(`${state}.externalEdit('外部排期已更新', 'd')`);
+  await review.click(save);
+  await waitForConflict();
+  await review.assert(`${writes}[3].expectedRevision === ${JSON.stringify(savedRevision)}`, 'Later edits are checked against the revision returned by the successful write');
+  await review.click(`${conflict} [data-action="save-as"]`);
+  await review.waitFor(`document.activeElement.matches('${title}')`);
+  await review.fill(title, '迭代计划-草稿.md');
+  await review.click(save);
+  await review.waitFor(`!${dirty} && !document.querySelector('${conflict}')`);
+  await review.assert(`${writes}.length === 5 && ${writes}[4].overwrite === false && ${disk}.content === '外部排期已更新' && ${state}.files['迭代计划-草稿.md']?.content === ${JSON.stringify(copy)}`, 'Save As creates a separate copy and preserves the external version');
+  await review.screenshot('page-save-conflict-copy');
+}

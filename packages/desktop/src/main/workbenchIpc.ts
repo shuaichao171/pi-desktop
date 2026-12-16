@@ -93,7 +93,8 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 		if ((relativePath !== undefined && typeof relativePath !== 'string') || typeof offset !== 'number') throw new Error('列表参数无效');
 		return service.listEntriesPage(relativePath, hostedSenderWorkspace(event), offset);
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceReadFile, (_event, relativePath: string) => service.readFile(relativePath));
+	handleRendererInvoke(IPC_CHANNELS.workspaceReadFile, (_event, relativePath: string, snapshot?: boolean) =>
+		snapshot === true ? service.readFileSnapshot(relativePath) : service.readFile(relativePath));
 	handleRendererInvoke(IPC_CHANNELS.workspaceCreateEntry, (_event, parentPath: unknown, name: unknown, kind: unknown) => {
 		if (typeof parentPath !== 'string' || typeof name !== 'string' || (kind !== 'file' && kind !== 'directory')) throw new Error('新建参数无效');
 		return service.createEntry(parentPath, name, kind);
@@ -103,9 +104,11 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 		if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
 			throw new Error('写入参数无效');
 		}
-		const overwrite = (options as { overwrite?: unknown } | undefined)?.overwrite;
+		const { overwrite, expectedRevision } = (options ?? {}) as { overwrite?: unknown; expectedRevision?: unknown };
 		if (overwrite !== undefined && typeof overwrite !== 'boolean') throw new Error('写入参数无效');
-		return service.writeWorkspaceFile(relativePath, content, overwrite === undefined ? undefined : { overwrite });
+		if (expectedRevision !== undefined && expectedRevision !== null
+			&& (typeof expectedRevision !== 'string' || !/^[a-f0-9]{64}$/.test(expectedRevision))) throw new Error('文件版本无效');
+		return service.writeWorkspaceFile(relativePath, content, { overwrite, expectedRevision });
 	});
 	handleRendererInvoke(IPC_CHANNELS.workspaceRenameEntry, (_event, path: unknown, newName: unknown) => {
 		if (typeof path !== 'string' || typeof newName !== 'string') throw new Error('重命名参数无效');

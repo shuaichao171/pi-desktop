@@ -957,6 +957,23 @@ export interface WorkspaceEntry {
   size?: number;
 }
 
+export interface WorkspaceFileSnapshot {
+  content: string;
+  /** SHA-256 of the file bytes at read time. */
+  revision: string;
+}
+
+export interface WorkspaceFileWriteOptions {
+  overwrite?: boolean;
+  /** Replace only the revision seen by the editor. null requires the file to still be absent. */
+  expectedRevision?: string | null;
+}
+
+export type WorkspaceFileWriteResult =
+  | { saved: true; revision: string }
+  | { saved: false; reason: 'exists'; revision: string }
+  | { saved: false; reason: 'conflict'; revision: string | null };
+
 /** One page of a directory listing: folders first, then files, by name. */
 export interface WorkspaceEntryPage {
   entries: WorkspaceEntry[];
@@ -1337,14 +1354,15 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   listWorkspaceEntriesPage?(relativePath: string, offset: number): Promise<WorkspaceEntryPage>;
   searchWorkspaceFiles(query: string, options?: { includeDirectories?: boolean }): Promise<{ files: WorkspaceEntry[]; truncated: boolean; skipped?: number; ignoredDirectories?: string[] }>;
   readWorkspaceFile(relativePath: string): Promise<string>;
+  readWorkspaceFileSnapshot?(relativePath: string): Promise<WorkspaceFileSnapshot>;
   /** Creates an empty file or folder inside a workspace directory (4.6). */
   createWorkspaceEntry(parentPath: string, name: string, kind: 'file' | 'directory'): Promise<void>;
   /** Writes UTF-8 text content into a file inside the active workspace. Pass `{ overwrite: false }` to refuse replacing an existing file atomically. */
   writeWorkspaceFile?(
     relativePath: string,
     content: string,
-    options?: { overwrite?: boolean },
-  ): Promise<{ saved: true } | { saved: false; reason: 'exists' } | void>;
+    options?: WorkspaceFileWriteOptions,
+  ): Promise<WorkspaceFileWriteResult | void>;
   /** Renames a file or folder within its directory (4.6). */
   renameWorkspaceEntry(path: string, newName: string): Promise<void>;
   /** Moves a file or folder to the OS trash (4.6). */

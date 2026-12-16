@@ -31,6 +31,30 @@ const { registerWorkbenchIpc } = await import('../packages/desktop/src/main/work
 const { ResultFileService } = await import('../packages/desktop/src/main/resultFileService.ts');
 const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
 
+test('workspace page IPC checks the read revision and serializes overlapping saves', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'pi-desktop-workbench-ipc-'));
+  const service = registerWorkbenchIpc(() => root);
+  t.after(async () => { await service.dispose(); await rm(root, { recursive: true, force: true }); });
+  const mainFrame = {};
+  const webContents = { mainFrame, isDestroyed: () => false };
+  globalThis.__testWindow = { webContents, isDestroyed: () => false };
+  const event = { sender: webContents, senderFrame: mainFrame };
+  const read = globalThis.__testHandlers.get(IPC_CHANNELS.workspaceReadFile);
+  const write = globalThis.__testHandlers.get(IPC_CHANNELS.workspaceWriteFile);
+  const file = 'notes.md';
+  await writeFile(join(root, file), '基础版本');
+  const snapshot = await read(event, file, true);
+  assert.equal(snapshot.content, '基础版本');
+  assert.match(snapshot.revision, /^[a-f0-9]{64}$/);
+  await assert.rejects(async () => write(event, file, 'invalid', { expectedRevision: 42 }), /文件版本无效/);
+  const contents = ['first draft', 'second draft'];
+  const saves = await Promise.all(contents.map(content => write(event, file, content, { overwrite: true, expectedRevision: snapshot.revision })));
+  const winner = saves.findIndex(result => result.saved);
+  assert.notEqual(winner, -1);
+  assert.deepEqual(saves[1 - winner], { saved: false, reason: 'conflict', revision: saves[winner].revision });
+  assert.equal(await read(event, file), contents[winner], 'normal previews still receive plain text');
+});
+
 test('workbench command requires main-frame native confirmation and checks the workspace again', async () => {
   let cwd = 'C:\\trusted-workspace';
   const mainFrame = {};
