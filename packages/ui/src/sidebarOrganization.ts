@@ -109,7 +109,7 @@ export function saveSidebarProjectGroups(groups: SidebarProjectGroup[], storage?
 }
 
 export const SIDEBAR_SECTION_LAYOUT_KEY = 'pi-desktop.sidebar-sections.v1';
-export const SIDEBAR_SECTION_IDS = ['loaded-sessions', 'project-groups', 'ungrouped-projects', 'unassigned-sessions'] as const;
+export const SIDEBAR_SECTION_IDS = ['loaded-sessions', 'recent-projects', 'project-groups', 'ungrouped-projects', 'unassigned-sessions'] as const;
 export type SidebarSectionId = (typeof SIDEBAR_SECTION_IDS)[number];
 
 export function normalizeSidebarSectionLayout(value: unknown): SidebarSectionLayout {

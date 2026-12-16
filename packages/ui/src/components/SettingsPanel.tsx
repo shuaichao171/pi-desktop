@@ -40,6 +40,7 @@ const PROJECT_REPOSITORY_URL = 'https://github.com/shuaichao171/pi-desktop';
 
 const SIDEBAR_SECTION_SETTINGS: Array<{ id: SidebarSectionId; label: string; description: string }> = [
 	{ id: 'loaded-sessions', label: 'loaded.title', description: 'settings.sidebarLoadedSessionsDescription' },
+	{ id: 'recent-projects', label: 'sidebar.recentProjects', description: 'settings.sidebarRecentProjectsDescription' },
 	{ id: 'project-groups', label: 'sidebar.groups', description: 'settings.sidebarGroupsDescription' },
 	{ id: 'ungrouped-projects', label: 'sidebar.ungrouped', description: 'settings.sidebarUngroupedDescription' },
 	{ id: 'unassigned-sessions', label: 'sidebar.unassigned', description: 'settings.sidebarUnassignedDescription' },

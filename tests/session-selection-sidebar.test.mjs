@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 import { createChatStore } from '../packages/ui/src/store.ts';
 import * as organization from '../packages/ui/src/sidebarOrganization.ts';
+import * as recentProjects from '../packages/ui/src/recentProjects.ts';
 import * as management from '../packages/ui/src/managementState.ts';
 
 const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
@@ -92,6 +93,7 @@ function mountSidebar({ legacy = false, panes = [] } = {}) {
       if (id === '../i18n') return { useT: () => ({ t: key => key, locale: 'en-US' }) };
       if (id === '../managementCopy') return { managementCopy: () => ({}) };
       if (id === '../managementState') return management;
+      if (id === '../recentProjects') return { ...recentProjects, readRecentProjects: () => [], saveRecentProjects: noop };
       if (id === '../sidebarOrganization') return { ...organization,
         readSidebarPreferences: () => ({ mode: 'project', projectView: 'project', sort: 'newest', filter: 'all', collapsed: [`project:${sourceCwd}`, `project:${targetCwd}`], projectOrder: [sourceCwd, targetCwd] }),
         readPinnedProjects: () => [], readSidebarProjectGroups: () => [],
@@ -122,19 +124,19 @@ function mountSidebar({ legacy = false, panes = [] } = {}) {
     }
     throw new Error('Sidebar did not settle');
   };
-  const paths = () => {
+  const paths = (attribute = 'data-session-path') => {
     const result = [];
     const visit = node => {
       if (Array.isArray(node)) { node.forEach(visit); return; }
       if (!node || typeof node !== 'object') return;
-      if (node.props?.['data-session-path']) result.push(node.props['data-session-path']);
+      if (node.props?.[attribute]) result.push(node.props[attribute]);
       visit(node.props?.children);
     };
     visit(tree);
     return result;
   };
   return {
-    store, bridge, render, paths,
+    store, bridge, render, paths, recent: () => paths('data-recent-project'),
     async settle() { await tick(); render(); },
     emit(event) { store.getState().handleEvent(event); render(); },
     advance(time) {
@@ -161,9 +163,31 @@ async function crossWorkspace(t, options) {
   const selecting = f.store.getState().selectSession(targetCwd, target);
   f.render(); await f.settle();
   const during = f.paths();
+  assert.deepEqual(f.recent(), [sourceCwd, targetCwd], 'an intermediate restore does not promote the pending workspace');
   restoration.resolve(); await selecting; await f.settle();
+  assert.deepEqual(f.recent(), [targetCwd, sourceCwd], 'the completed navigation promotes the selected workspace');
   return { f, during, after: f.paths() };
 }
+
+test('recent projects wait for pagination, ignore background activity and drop unregistered projects', async t => {
+  const f = mountSidebar();
+  t.after(() => f.unmount());
+  const requests = f.store.getState().workspaceSessionRequests;
+  f.store.setState({ workspaceSessionRequests: { ...requests, [targetCwd]: { phase: 'refreshing' } },
+    sessionsByWorkspace: { [targetCwd]: [{ ...row(target), archived: true }] } });
+  f.render(); await f.settle();
+  assert.deepEqual(f.recent(), [sourceCwd]);
+  f.store.setState({ workspaceSessionRequests: requests, sessionsByWorkspace: { [targetCwd]: [row(target)] } });
+  f.render();
+  assert.deepEqual(f.recent(), [sourceCwd, targetCwd]);
+  f.store.setState({ sessionsByWorkspace: { [targetCwd]: [{ ...row(target), modified: new Date().toISOString() }] },
+    cwd: targetCwd, status: 'error', sessionId: null });
+  f.render();
+  assert.deepEqual(f.recent(), [sourceCwd, targetCwd], 'a failed draft cannot promote its target');
+  f.store.setState({ workspaces: [sourceCwd] });
+  f.render();
+  assert.deepEqual(f.recent(), [sourceCwd]);
+});
 
 test('the real sidebar ignores restored Codex rows during navigation and displays only the completed target', async t => {
   const { f, during, after } = await crossWorkspace(t);

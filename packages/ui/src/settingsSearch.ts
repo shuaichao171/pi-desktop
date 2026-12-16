@@ -25,6 +25,7 @@ const SETTINGS_SEARCH_ENTRIES: SearchEntry[] = [
 	{ page: 'general', labelKey: 'settings.language', descriptionKey: 'settings.languageDescription', selector: '[data-setting="language"]' },
 	{ page: 'general', labelKey: 'settings.conversationStorage', descriptionKey: 'settings.conversationStorageDescription', selector: '[data-setting="conversation-storage"]' },
 	{ page: 'general', labelKey: 'loaded.title', descriptionKey: 'settings.sidebarLoadedSessionsDescription', selector: '[data-setting="sidebar-loaded-sessions"]', sidebar: true, loadedSessions: true },
+	{ page: 'general', labelKey: 'sidebar.recentProjects', descriptionKey: 'settings.sidebarRecentProjectsDescription', selector: '[data-setting="sidebar-recent-projects"]', sidebar: true },
 	{ page: 'general', labelKey: 'sidebar.groups', descriptionKey: 'settings.sidebarGroupsDescription', selector: '[data-setting="sidebar-project-groups"]', sidebar: true },
 	{ page: 'general', labelKey: 'sidebar.ungrouped', descriptionKey: 'settings.sidebarUngroupedDescription', selector: '[data-setting="sidebar-ungrouped-projects"]', sidebar: true },
 	{ page: 'general', labelKey: 'sidebar.unassigned', descriptionKey: 'settings.sidebarUnassignedDescription', selector: '[data-setting="sidebar-unassigned-sessions"]', sidebar: true },

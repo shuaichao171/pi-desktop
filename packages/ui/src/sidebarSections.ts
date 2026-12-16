@@ -10,9 +10,8 @@ import {
 } from './sidebarOrganization.ts';
 
 /**
- * Shared reactive store for the left sidebar's collapsible / hideable sections:
- * "Loaded sessions", "Groups", "Ungrouped", and "Unassigned sessions".
- * All four are visible by default; unassigned conversations always remain
+ * Shared reactive store for the left sidebar's collapsible / hideable sections.
+ * All are visible by default; unassigned conversations always remain
  * available. Preferences stay in sync across the sidebar, Settings dialog,
  * and split-pane renderers via localStorage.
  */

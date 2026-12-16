@@ -18,8 +18,8 @@ function installSidebarSectionsFixture(reset = false) {
   bridge.getDefaultWorkspace = async () => home;
   bridge.listConversationWorkspaces = async () => [home];
   bridge.listWorkspaces = async () => [project];
-  bridge.listSessions = async cwd => cwd === home ? [structuredClone(session)] : [];
-  bridge.listSessionsPage = async cwd => ({ sessions: await bridge.listSessions(cwd), total: cwd === home ? 1 : 0, hasMore: false, revision: 1 });
+  bridge.listSessions = async cwd => cwd === home ? [structuredClone(session)] : [{ ...session, id: 'project-session', path: project + '/project-session.jsonl' }];
+  bridge.listSessionsPage = async cwd => ({ sessions: await bridge.listSessions(cwd), total: 1, hasMore: false, revision: 1 });
   bridge.listSessionGroups = async () => [];
   bridge.listPinnedWorkspaces = async () => [];
   bridge.loadSession = async (_cwd, path) => { state.loads.push(path); };
@@ -30,10 +30,10 @@ function installSidebarSectionsFixture(reset = false) {
 
 export default async function sidebarSectionsScenarios(review) {
   const q = JSON.stringify;
-  const ids = ['loaded-sessions', 'project-groups', 'ungrouped-projects', 'unassigned-sessions'];
-  const labels = ['已加载会话', '分组', '未分组', '无归属会话'];
-  const configurable = ids.slice(0, 3);
-  const region = id => id === 'loaded-sessions' ? '.pd-loaded-sessions' : `.pd-sidebar-region[data-region-id="${id}"]`;
+  const ids = ['loaded-sessions', 'recent-projects', 'project-groups', 'ungrouped-projects', 'unassigned-sessions'];
+  const labels = ['已加载会话', '最近项目', '分组', '未分组', '无归属会话'];
+  const configurable = ids.slice(0, -1);
+  const region = id => id === 'loaded-sessions' || id === 'recent-projects' ? `.pd-${id}` : `.pd-sidebar-region[data-region-id="${id}"]`;
   const setting = id => `[data-setting="sidebar-${id}"]`;
   const exists = selector => `Boolean(document.querySelector(${q(selector)}))`;
   const stored = "JSON.parse(localStorage.getItem('pi-desktop.sidebar-sections.v1'))";
@@ -81,7 +81,7 @@ export default async function sidebarSectionsScenarios(review) {
 
   await rightHeading('loaded-sessions');
   await review.click(views);
-  await review.waitFor(`document.querySelectorAll(${q(choices)}).length === 4`);
+  await review.waitFor(`document.querySelectorAll(${q(choices)}).length === ${ids.length}`);
   for (const label of labels) await review.assert(`${checked(label)}.getAttribute('aria-checked') === 'true'`, `${label} is checked in the View submenu`);
   await review.assert(`${checked('无归属会话')}.disabled === true`, 'The persistent unassigned section cannot be hidden from the View submenu');
   await review.screenshot('sidebar-section-views-submenu');
