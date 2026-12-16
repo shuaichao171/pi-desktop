@@ -193,6 +193,58 @@ test('a warm switch-back whose ready matches the painted preview repaints nothin
   assert.equal(settled.navigationPending, false);
 });
 
+async function returnToLiveSession(before, after) {
+  const host = createHost({ snapshot: { ...baseSnapshot, ...before, status: 'busy' } });
+  useChatStore.getState().setBridge(host.bridge);
+  await settle();
+  const other = 'C:\\sessions\\other.jsonl';
+  const away = useChatStore.getState().switchSession(other);
+  await settle();
+  host.emit(2, ready(baseSnapshot.cwd, other, []));
+  host.replies.get(other)();
+  await away;
+
+  const back = useChatStore.getState().switchSession(baseSnapshot.sessionPath);
+  await settle();
+  assert.equal(useChatStore.getState().conversationPreviewPath, baseSnapshot.sessionPath);
+  host.emit(3, { type: 'reset', cwd: baseSnapshot.cwd });
+  host.emit(4, { ...ready(baseSnapshot.cwd, baseSnapshot.sessionPath, [], baseSnapshot.sessionId), ...after });
+  host.replies.get(baseSnapshot.sessionPath)();
+  await back;
+  return host;
+}
+
+test('switching back to a streaming reply recovers text and thinking generated in the background before the next delta', async () => {
+  const reply = { id: 'reply', role: 'assistant', order: 1, status: 'streaming', thinkingStatus: 'streaming' };
+  const host = await returnToLiveSession(
+    { messages: [{ ...reply, text: 'A', thinking: 'one' }] },
+    { messages: [{ ...reply, text: 'AB', thinking: 'one two' }] },
+  );
+  host.emit(5, { type: 'assistant-delta', id: reply.id, delta: 'C' });
+  const [message] = useChatStore.getState().messages;
+  assert.equal(message.text, 'ABC');
+  assert.equal(message.thinking, 'one two');
+});
+
+test('a running tool can change its output behind an unchanged last activity', async () => {
+  const tool = { id: 'first', order: 1, tool: 'bash', title: 'Build', status: 'running' };
+  const last = { ...tool, id: 'second', order: 2, status: 'done' };
+  await returnToLiveSession(
+    { activities: [{ ...tool, detail: 'started' }, last] },
+    { activities: [{ ...tool, detail: 'running tests' }, last] },
+  );
+  assert.equal(useChatStore.getState().activities[0].detail, 'running tests');
+});
+
+test('same-size edits to settled rows also invalidate the cached preview', async () => {
+  const reply = { id: 'reply', role: 'assistant', order: 1, status: 'done', text: 'answer', thinkingStatus: 'done' };
+  await returnToLiveSession(
+    { messages: [{ ...reply, thinking: 'old' }] },
+    { messages: [{ ...reply, thinking: 'new' }] },
+  );
+  assert.equal(useChatStore.getState().messages[0].thinking, 'new');
+});
+
 test('a warm switch-back never keeps the left conversation fleet and shows the replayed target fleet', async () => {
   const host = createHost({ snapshot: { ...baseSnapshot, messages: [userMessage('1', 'question')] } });
   useChatStore.getState().setBridge(host.bridge);

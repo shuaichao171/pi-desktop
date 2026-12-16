@@ -104,6 +104,9 @@ test('live growth keeps historyTotal in step with the timeline', async () => {
   host.emit({ type: 'assistant-start', id: 'm101', order: 101 });
   assert.equal(state().historyTotal, TOTAL + 2);
   assert.equal(state().messages.length, TOTAL + 2);
+  host.emit({ type: 'system-message', id: 'm102', order: 102, text: 'finished', systemKind: 'subagent-notify' });
+  assert.equal(state().historyTotal, TOTAL + 3);
+  assert.equal(state().messages.length, TOTAL + 3);
 });
 
 function deferred() {
@@ -112,6 +115,144 @@ function deferred() {
   const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
   return { promise, resolve, reject };
 }
+
+// Desktop sends the newest 400 entries and caps each older page at 500,
+// counting messages and tool activities together.
+async function openLongHistory() {
+  const host = createHost();
+  const rows = Array.from({ length: 1200 }, (_, order) => order % 4 === 0
+    ? { id: `tool-${order}`, order, tool: 'read', status: 'done', runId: order < 800 ? 'old-run' : 'new-run' }
+    : { id: `m${order}`, order, text: `message ${order}`, role: 'user', status: 'done' });
+  const page = (offset, limit) => {
+    const slice = rows.slice(offset, offset + limit);
+    return {
+      offset, limit, total: rows.length,
+      messages: slice.filter(row => row.role), activities: slice.filter(row => row.tool),
+      runs: [...new Set(slice.filter(row => row.runId).map(row => row.runId))].map(id => ({ id, status: 'done' })),
+    };
+  };
+  const resync = () => {
+    const { messages, activities, runs } = page(rows.length - 400, 400);
+    host.emit({ ...readyEvent(messages, rows.length), activities, runs, resync: true });
+  };
+  host.bridge.getHistoryPage = async (offset, limit) => {
+    host.pageCalls.push({ offset, limit });
+    return page(offset, limit);
+  };
+  state().setBridge(host.bridge);
+  await settle();
+  host.emit({ ...readyEvent([], rows.length), ...page(800, 400) });
+  return { ...host, page, rows, resync };
+}
+
+const loadedRows = () => [...state().messages, ...state().activities].sort((a, b) => a.order - b.order);
+
+test('a settled turn keeps more than 500 opened entries and replaces the live tail in place', async () => {
+  const host = await openLongHistory();
+  for (let i = 0; i < 4; i++) await state().loadOlderMessages();
+  const generation = state().historyGeneration;
+  host.emit({ type: 'assistant-start', id: 'temporary', order: 1200 });
+  host.rows.push({ id: 'persisted', order: 1200, text: 'final', role: 'assistant', status: 'done' });
+  host.resync();
+  await settle();
+  assert.equal(loadedRows().length, host.rows.length);
+  assert.deepEqual(loadedRows(), host.rows);
+  assert.deepEqual(state().runs.map(run => run.id).sort(), ['new-run', 'old-run']);
+  assert.equal(state().historyGeneration, generation);
+  assert.equal(host.pageCalls.length, 4, 'the matching prefix stays mounted without re-fetching older pages');
+});
+
+test('a resync between two older pages cannot leave a gap or keep requesting the same page', async () => {
+  const host = await openLongHistory();
+  await state().loadOlderMessages();
+  const pending = deferred();
+  const getPage = host.bridge.getHistoryPage;
+  host.bridge.getHistoryPage = () => pending.promise;
+  const loading = state().loadOlderMessages();
+  host.bridge.getHistoryPage = getPage;
+  host.resync();
+  pending.resolve(host.page(400, 200));
+  assert.equal(await loading, true);
+  assert.equal(loadedRows().length, 800);
+  assert.deepEqual(loadedRows(), host.rows.slice(400));
+  assert.equal(await state().loadOlderMessages(), true);
+  assert.deepEqual(host.pageCalls.at(-1), { offset: 200, limit: 200 });
+  assert.deepEqual(loadedRows(), host.rows.slice(200));
+});
+
+test('a changed window boundary refetches all previously opened pages in host-sized batches', async () => {
+  const host = await openLongHistory();
+  for (let i = 0; i < 4; i++) await state().loadOlderMessages();
+  // A long live turn can put temporary entry IDs even at the window boundary.
+  host.rows[800] = { ...host.rows[800], id: 'persisted-boundary' };
+  host.rows[799] = { ...host.rows[799], id: 'persisted-before-boundary' };
+  host.resync();
+  await settle();
+  assert.deepEqual(host.pageCalls.slice(4), [{ offset: 300, limit: 500 }, { offset: 0, limit: 300 }]);
+  assert.deepEqual(loadedRows(), host.rows);
+  assert.equal(state().loadingOlder, false);
+});
+
+test('a changed boundary during paging restores the missing window before completing the scroll', async () => {
+  const host = await openLongHistory();
+  await state().loadOlderMessages();
+  const pending = deferred();
+  const getPage = host.bridge.getHistoryPage;
+  host.bridge.getHistoryPage = () => pending.promise;
+  const loading = state().loadOlderMessages();
+  host.bridge.getHistoryPage = getPage;
+  const stale = host.page(400, 200);
+  host.rows[800] = { ...host.rows[800], id: 'persisted-boundary' };
+  host.rows[401] = { ...host.rows[401], id: 'persisted-page' };
+  host.resync();
+  pending.resolve(stale);
+  assert.equal(await loading, true);
+  assert.deepEqual(loadedRows(), host.rows.slice(400));
+  assert.equal(state().loadingOlder, false);
+});
+
+test('a late page from before a dropped live placeholder cannot inflate historyTotal', async () => {
+  const host = await openLongHistory();
+  await state().loadOlderMessages();
+  host.emit({ type: 'assistant-start', id: 'temporary', order: 1200 });
+  const pending = deferred();
+  host.bridge.getHistoryPage = () => pending.promise;
+  const loading = state().loadOlderMessages();
+  host.resync();
+  pending.resolve({ ...host.page(400, 200), total: 1201 });
+  assert.equal(await loading, true);
+  assert.equal(state().historyTotal, 1200);
+  assert.deepEqual(loadedRows(), host.rows.slice(400));
+});
+
+test('a same-id warm preview cannot supply a prefix for a newly loaded branch', async () => {
+  const host = await openLongHistory();
+  await state().loadOlderMessages();
+  useChatStore.setState({ navigationPending: true, conversationPreviewPath: state().sessionPath });
+  host.resync();
+  assert.deepEqual(loadedRows(), host.rows.slice(800));
+  assert.equal(host.pageCalls.length, 1);
+});
+
+test('a restore stops when a page makes no progress and leaves manual paging available', async () => {
+  const host = await openLongHistory();
+  for (let i = 0; i < 4; i++) await state().loadOlderMessages();
+  host.rows[800] = { ...host.rows[800], id: 'persisted-boundary' };
+  const getPage = host.bridge.getHistoryPage;
+  let calls = 0;
+  host.bridge.getHistoryPage = async (offset, limit) => {
+    if (++calls > 2) throw new Error('unexpected retry');
+    return calls === 1 ? getPage(offset, limit) : host.page(300, 300);
+  };
+  host.resync();
+  await settle();
+  assert.equal(calls, 2);
+  assert.equal(state().loadingOlder, false);
+  assert.deepEqual(loadedRows(), host.rows.slice(300));
+  host.bridge.getHistoryPage = getPage;
+  assert.equal(await state().loadOlderMessages(300), true);
+  assert.deepEqual(loadedRows(), host.rows);
+});
 
 test('an old history response never enters another session with the same timeline size', async () => {
   const host = createHost();

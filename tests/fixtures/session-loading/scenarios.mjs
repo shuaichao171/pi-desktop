@@ -182,7 +182,9 @@ export default async function sessionLoadingScenarios(review) {
 
   // A medium-length session is windowed on its first cold paint, not just
   // after loading several more pages. Its offscreen reading anchor still restores.
-  await review.viewport(1440, 1000);
+  // The docked summary reserves 300px. Leave the transcript its 52px left
+  // gutter so the conversation rail is present for the offscreen jump.
+  await review.viewport(1680, 1000);
   const endOfLong = `document.querySelector('[data-message-id="long-assistant-31"]')`;
   await review.click(row('long'));
   await review.waitFor(`${state}.phase === 'before-reset'`);

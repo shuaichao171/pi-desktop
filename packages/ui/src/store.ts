@@ -317,6 +317,29 @@ const MAX_BOOTSTRAP_RESYNCS = 3;
 const SNAPSHOT_TIMEOUT_MS = 15_000;
 
 type ReadyEvent = Extract<AgentUiEvent, { type: 'ready' }>;
+const HISTORY_PAGE_MAX = 500;
+
+/** Desktop history is one contiguous suffix of messages and activities. */
+function historyStart(state: ChatState): number {
+	return Math.max(0, state.historyTotal - state.messages.length - state.activities.length);
+}
+
+/** Retain paged rows only if the new window starts at the same entry on this branch. */
+function historyPrefix(previous: ChatState, event: ReadyEvent, count: number) {
+	const firstMessage = event.messages[0], firstActivity = event.activities[0];
+	const cutoff = Math.min(firstMessage?.order ?? Infinity, firstActivity?.order ?? Infinity);
+	const matches = firstMessage?.order === cutoff
+		? previous.messages.some(row => row.order === cutoff && row.id === firstMessage.id)
+		: previous.activities.some(row => row.order === cutoff && row.id === firstActivity?.id);
+	if (!matches) return null;
+	const messages = previous.messages.filter(row => row.order < cutoff);
+	const activities = previous.activities.filter(row => row.order < cutoff);
+	if (messages.length + activities.length !== count) return null;
+	const runIds = new Set([...messages, ...activities].map(row => row.runId));
+	const runs = previous.runs.filter(run => runIds.has(run.id));
+	return { messages, activities, runs };
+}
+
 interface SessionPreparation {
 	bridge: AgentBridge;
 	requestId: number;
@@ -767,9 +790,16 @@ modelProviders: [...get().modelProviders],
 				// A fresh session context clears the view; a same-session resync keeps older pages coming.
 				const sameSession = previous.cwd === event.cwd && previous.sessionId === event.sessionId && previous.sessionPath === event.sessionPath;
 				if (!sameSession) historyLoadRequest += 1;
-				const olderLoaded = sameSession
-					? previous.messages.length + previous.activities.length - (event.messages.length + event.activities.length)
-					: 0;
+				// Optimistic navigation can pair a target session ID with a cached branch.
+				const sameHistory = sameSession && !previous.navigationPending && !previous.sessionLoading && !previous.conversationPreviewPath;
+				const windowSize = event.messages.length + event.activities.length;
+				const historyTotal = event.historyTotal ?? windowSize;
+				// Settling a turn can replace transient IDs and drop tool-only placeholders.
+				// Preserve the oldest loaded offset, even when the tail changes length.
+				const olderLoaded = !sameHistory ? 0 : event.resync
+					? historyTotal - windowSize - historyStart(previous)
+					: Math.min(previous.messages.length + previous.activities.length - windowSize, HISTORY_PAGE_MAX);
+				const prefix = event.resync && olderLoaded > 0 ? historyPrefix(previous, event, olderLoaded) : null;
 				set({
 					...(completedPreparation ? { sessionPreparation: null, navigationPending: false,
 						draftTransfer: { requestId: completedPreparation.requestId, from: completedPreparation.draftScope,
@@ -790,16 +820,16 @@ modelProviders: [...get().modelProviders],
 					// session is again the identity sessionPath itself.
 					conversationPreviewPath: null,
 					transcriptOwner: { cwd: event.cwd, sessionPath: event.sessionPath, sessionId: event.sessionId },
-					messages,
-					activities: event.activities,
-					runs: event.runs ?? [],
-					historyTotal: (event.historyTotal ?? event.messages.length + event.activities.length) + (messages.length - event.messages.length),
+					messages: prefix ? [...prefix.messages, ...messages] : messages,
+					activities: prefix ? [...prefix.activities, ...event.activities] : event.activities,
+					runs: prefix ? mergeConversationRuns(prefix.runs, event.runs ?? []) : event.runs ?? [],
+					historyTotal: historyTotal + (messages.length - event.messages.length),
 					timelineRevision: get().timelineRevision + 1,
 					// A settled turn / idle notice re-publishes the same branch (resync):
 					// that is a content commit, not navigation. Keeping the generation lets the
 					// renderer hold the reading position instead of re-running restore and
 					// yanking a scrolled-up reader to the bottom (zcode: following ? pin : hold).
-					historyGeneration: event.resync && sameSession ? previous.historyGeneration : previous.historyGeneration + 1,
+					historyGeneration: event.resync && sameHistory ? previous.historyGeneration : previous.historyGeneration + 1,
 					loadingOlder: sameSession && previous.loadingOlder,
 					queuedCount: 0,
 					queuedMessages: [],
@@ -812,8 +842,9 @@ modelProviders: [...get().modelProviders],
 					...(!sameSession ? { subagentFleet: null, subagentInspect: null, backgroundTasks: [], extensionWidgets: [], sideQuestionTarget: null } : {}),
 					error: null,
 				});
-				// agent_settled resyncs re-send only the newest window; restore pages the user already opened.
-				if (olderLoaded > 0) void get().loadOlderMessages(Math.min(olderLoaded, 500));
+				// If the boundary changed, fetch authoritative rows. A pending request
+				// already knows how far back to go and will recheck the new window.
+				if (!prefix && olderLoaded > 0 && !previous.loadingOlder) void get().loadOlderMessages(olderLoaded);
 				// Branch bookkeeping: restore the remembered branch once per load and keep
 				// the record current as the visible leaf moves (turns, edits, switches).
 				requestBranchViewSync(event.sessionPath);
@@ -854,6 +885,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				// Live system rows (subagent completion notices) append in transcript order.
 				set(s => ({
 					messages: [...s.messages, { id: event.id, order: event.order, runId: event.runId, role: 'system', systemKind: event.systemKind, text: event.text, status: 'done' }],
+					historyTotal: s.historyTotal + 1,
 					timelineRevision: s.timelineRevision + 1,
 				}));
 				return;
@@ -1016,35 +1048,48 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 			return request === historyLoadRequest && current.bridge === bridge && current.cwd === cwd &&
 				current.sessionId === sessionId && current.sessionPath === sessionPath && current.navigationRequestId === navigationRequestId;
 		};
+		let target = Math.max(0, historyStart(get()) - pageSize);
+		let retries = 0;
+		let loaded = false;
 		set({ loadingOlder: true });
 		try {
-			for (let attempt = 0; attempt < 2; attempt += 1) {
+			while (isCurrentSession()) {
 				const before = get();
-				const remaining = before.historyTotal - before.messages.length - before.activities.length;
-				if (remaining <= 0) return false;
-				const limit = Math.min(pageSize, remaining, 500);
-				const offset = Math.max(0, remaining - limit);
+				const remaining = historyStart(before);
+				if (remaining <= target) return loaded;
+				const limit = Math.min(remaining - target, HISTORY_PAGE_MAX);
+				const offset = remaining - limit;
 				const page = await bridge.getHistoryPage(offset, limit);
 				if (!isCurrentSession()) return false;
 				const current = get();
-				// Branch replacement invalidates the offset. Retry it once against
-				// the fresh window; live appends do not invalidate older entries.
-				if (current.historyGeneration !== before.historyGeneration) continue;
+				// Never prepend a detached page. A new branch resets the target;
+				// a same-branch resync preserves it, including the requested page.
+				const branchChanged = current.historyGeneration !== before.historyGeneration;
+				if (branchChanged || historyStart(current) !== remaining) {
+					if (++retries > 1) {
+						set({ error: translate('store.historyChanged') });
+						return false;
+					}
+					if (branchChanged) target = Math.max(0, historyStart(current) - pageSize);
+					continue;
+				}
 				const messages = new Set(current.messages.map((message) => message.id));
 				const activities = new Set(current.activities.map((activity) => activity.id));
 				const olderMessages = page.messages.filter((message) => !messages.has(message.id));
 				const olderActivities = page.activities.filter((activity) => !activities.has(activity.id));
+				if (!olderMessages.length && !olderActivities.length) return loaded;
 				set({
 					messages: [...olderMessages, ...current.messages],
 					activities: [...olderActivities, ...current.activities],
 					runs: mergeConversationRuns(current.runs, page.runs ?? []),
-					historyTotal: Math.max(current.historyTotal, page.total),
+					// A resync may have dropped live placeholders since this page was requested.
+					historyTotal: current.historyTotal === before.historyTotal ? Math.max(current.historyTotal, page.total) : current.historyTotal,
 					timelineRevision: current.timelineRevision + 1,
 				});
-				return olderMessages.length + olderActivities.length > 0;
+				loaded = true;
+				if (historyStart(get()) >= remaining) break;
 			}
-			set({ error: translate('store.historyChanged') });
-			return false;
+			return loaded;
 		} catch (error) {
 			if (isCurrentSession()) set({ error: errorMessage(error) });
 			return false;
@@ -2700,22 +2745,25 @@ function captureSettledConversation(): void {
 }
 
 /**
- * Fingerprint equality between the painted keep-warm preview and the ready
- * payload: identical window sizes, tail ids/statuses and run counts mean the
- * session did not move while it was cached, so the ready is a no-op for the
- * visible transcript. Any drift (a background turn settled, a branch swap)
- * fails the check and the wholesale replacement below stays authoritative.
+ * Only reuse a settled preview. A background reply, thinking block or parallel
+ * tool can advance without changing the window size, row ids or statuses.
+ * Its ready snapshot supplies the missing content before new deltas arrive.
  */
 function readyMatchesPaintedPreview(previous: ChatState, event: ReadyEvent): boolean {
 	const messages = event.messages, activities = event.activities;
 	if (previous.messages.length !== messages.length || previous.activities.length !== activities.length) return false;
 	if (previous.historyTotal !== (event.historyTotal ?? messages.length + activities.length)) return false;
-	const lastPrevious = previous.messages[previous.messages.length - 1];
-	const lastNext = messages[messages.length - 1];
-	if ((lastPrevious?.id ?? null) !== (lastNext?.id ?? null) || (lastPrevious?.status ?? null) !== (lastNext?.status ?? null)) return false;
-	const activityPrevious = previous.activities[previous.activities.length - 1];
-	const activityNext = activities[activities.length - 1];
-	if ((activityPrevious?.id ?? null) !== (activityNext?.id ?? null) || (activityPrevious?.status ?? null) !== (activityNext?.status ?? null)) return false;
+	for (let index = 0; index < messages.length; index += 1) {
+		const painted = previous.messages[index]!, next = messages[index]!;
+		if (painted.id !== next.id || painted.status !== next.status || next.status === 'streaming'
+			|| painted.thinkingStatus !== next.thinkingStatus || next.thinkingStatus === 'streaming'
+			|| painted.text !== next.text || painted.thinking !== next.thinking || painted.thinkingTruncated !== next.thinkingTruncated) return false;
+	}
+	for (let index = 0; index < activities.length; index += 1) {
+		const painted = previous.activities[index]!, next = activities[index]!;
+		if (painted.id !== next.id || painted.status !== next.status || next.status === 'running'
+			|| painted.detail !== next.detail || painted.diff !== next.diff) return false;
+	}
 	const runs = event.runs ?? [];
 	if (previous.runs.length !== runs.length) return false;
 	for (let index = 0; index < runs.length; index += 1) {
