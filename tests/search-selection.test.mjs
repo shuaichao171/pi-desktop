@@ -4,6 +4,9 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import * as sidebarOrganization from '../packages/ui/src/sidebarOrganization.ts';
+import * as projectMetadata from '../packages/ui/src/projectMetadata.ts';
+import * as projectSearch from '../packages/ui/src/projectSearch.ts';
+import * as recentProjects from '../packages/ui/src/recentProjects.ts';
 import * as searchHistory from '../packages/ui/src/searchHistory.ts';
 import * as dateFormat from '../packages/ui/src/dateFormat.ts';
 
@@ -41,6 +44,7 @@ function mountSearch(bridge) {
     clearTimeout: (callback) => timers.delete(callback),
     require: (specifier) => {
       if (specifier === 'react') return {
+        useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
         useState: (initial) => {
           const index = cursor++;
           if (!(index in hooks)) hooks[index] = typeof initial === 'function' ? initial() : initial;
@@ -59,6 +63,9 @@ function mountSearch(bridge) {
       if (specifier === 'react-dom') return { createPortal: (node) => node };
       if (specifier === '../store') return { useChatStore: (select) => select({ bridge, cwd: 'C:/project', workspaces: ['C:/project'], conversationWorkspaces: [] }) };
       if (specifier === '../sidebarOrganization') return sidebarOrganization;
+      if (specifier === '../projectMetadata') return projectMetadata;
+      if (specifier === '../projectSearch') return projectSearch;
+      if (specifier === '../recentProjects') return { ...recentProjects, readRecentProjects: () => [] };
       if (specifier === '../i18n') return { useT: () => ({ t: (key) => key, locale: 'en-US' }) };
       if (specifier === './Icons') return { Icon: 'Icon' };
       if (specifier === './FileDisplayIcon') return { FileDisplayIcon: 'FileDisplayIcon' };
@@ -72,7 +79,8 @@ function mountSearch(bridge) {
   const render = () => {
     cursor = 0;
     nodes.length = 0;
-    context.exports.SearchDialog({ commands: [], onClose() {}, onSelectSession: async (session) => opened.push(['session', session.path]), onSelectFile: (file) => opened.push(['file', file.path]) });
+    context.exports.SearchDialog({ commands: [], onClose() {}, onSelectProject: async path => opened.push(['project', path]),
+      onSelectSession: async (session) => opened.push(['session', session.path]), onSelectFile: (file) => opened.push(['file', file.path]) });
     for (const effect of effects.splice(0)) effect();
   };
   render();
@@ -85,6 +93,30 @@ function mountSearch(bridge) {
     key(key) { input.focus(); nodes.find((node) => node.props.role === 'dialog').props.onKeyDown({ key, nativeEvent: {}, stopPropagation() {}, preventDefault() {} }); },
   };
 }
+
+test('project-only search accepts either colon, opens the selected workspace and performs no remote search', () => {
+  for (const prefix of [':', '：']) {
+    const search = mountSearch({});
+    search.query(prefix + ' PROJECT');
+    search.runTimers();
+    assert.equal(search.options().length, 1);
+    assert.equal(search.options()[0].props['data-search-project'], 'C:/project');
+    search.key('Enter');
+    assert.deepEqual(search.opened, [['project', 'C:/project']]);
+  }
+});
+
+test('project search favors exact names, then prefixes, and breaks ties by recent visits', () => {
+  const paths = ['C:\\work\\alpha-kit', 'D:/alpha/tests', 'E:/lab/alpha', 'C:/first/alpha', '/src/alphA2'];
+  const recent = [{ workspace: 'c:\\FIRST\\alpha' }, { workspace: '/src/alphA2' }];
+  const names = { 'E:/lab/alpha': { nickname: '设计系统' } };
+  const find = query => projectSearch.searchProjects(paths, names, recent, query).map(item => item.workspace);
+  assert.deepEqual(find('ALPHA'), [paths[3], paths[2], paths[4], paths[0], paths[1]]);
+  assert.deepEqual(find('c:/Work/alpha'), [paths[0]]);
+  assert.deepEqual(find('设计 lab'), [paths[2]]);
+  assert.deepEqual(find('').slice(0, 2), [paths[3], paths[4]]);
+  assert.deepEqual(find('unknown project'), []);
+});
 
 test('search keeps the selected file when delayed session matches are inserted above it', async () => {
   const sessions = deferred();

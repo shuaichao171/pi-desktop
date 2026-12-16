@@ -83,9 +83,9 @@ export default async function commandCenterScenarios(review) {
 	await review.assert(`document.activeElement===document.querySelector('.pd-composer-shell textarea')`, 'Clicking outside closes search and focuses the composer in the same click');
 	await review.click(button);
 	await review.waitFor(`Boolean(document.querySelector('${dialog}'))`);
-	await review.click('.pd-top-bar-workspace-button');
+	await review.click('.pd-conversation-tabs-btn');
 	await review.waitFor(`!document.querySelector('${dialog}') && Boolean(document.querySelector('.pd-workbench.is-open'))`);
-	await review.click('.pd-top-bar-workspace-button');
+	await review.click('.pd-workbench-close');
 	await review.waitFor(`!document.querySelector('.pd-workbench.is-open')`);
 
 	await review.reloadWithFixture(`localStorage.setItem('pi-desktop.theme','light'); (${installCommandCenterFixture.toString()})()`);

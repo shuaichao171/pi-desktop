@@ -470,6 +470,17 @@ export function AppShell() {
 		return () => { window.removeEventListener('keydown', onTerminalKeyDown, true); window.removeEventListener('keydown', onKeyDown); };
 	}, [paiMode, paneMode, workbenchOpen, workbenchTab, mainView, narrow]);
 
+	async function selectSearchProject(workspace: string) {
+		const state = useChatStore.getState();
+		const switching = state.switchWorkspace(workspace);
+		const request = useChatStore.getState().navigationRequestId;
+		await switching;
+		const current = useChatStore.getState();
+		if (current.bridge !== state.bridge || current.navigationRequestId !== request) return;
+		setSearchMessageTarget(null);
+		openActivityView('chat');
+	}
+
 	async function selectSearchSession(result: UiSessionSearchResult) {
 		if (!await useChatStore.getState().selectSession(result.cwd, result.path)) return;
 		if ('otherBranch' in result && result.otherBranch && 'branchLeafId' in result && typeof result.branchLeafId === 'string') await useChatStore.getState().switchConversationBranch(result.branchLeafId);
@@ -690,7 +701,7 @@ export function AppShell() {
 			</div>
 			{commitOpen && mainView === 'chat' && <Suspense fallback={null}><ChatCommitDialog onClose={() => setCommitOpen(false)} /></Suspense>}
 			<ExitPresence show={settingsOpen} surface="pd-settings-overlay">{settingsOpen && <Suspense fallback={null}><SettingsPanel initialPage={settingsInitialPage} modelManagementTarget={settingsInitialPage === 'model' ? modelManagementTarget : undefined} onClose={() => setSettingsOpen(false)} themePreference={themePreference} onThemePreferenceChange={setThemePreference} colorPreferences={colorPreferences} onColorPreferencesChange={setColorPreferences} colorSaveFailed={colorSaveFailed} /></Suspense>}</ExitPresence>
-			<ExitPresence show={searchOpen} surface="pd-search-widget">{searchOpen && <div className="pd-search-error-host"><ScopedErrorBoundary scope="search" onReset={() => setSearchOpen(false)}><Suspense fallback={null}><SearchDialog anchor={searchButtonRef.current} commands={searchCommands} onClose={() => setSearchOpen(false)} onSelectSession={selectSearchSession} onSelectFile={selectSearchFile} /></Suspense></ScopedErrorBoundary></div>}</ExitPresence>
+			<ExitPresence show={searchOpen} surface="pd-search-widget">{searchOpen && <div className="pd-search-error-host"><ScopedErrorBoundary scope="search" onReset={() => setSearchOpen(false)}><Suspense fallback={null}><SearchDialog anchor={searchButtonRef.current} commands={searchCommands} onClose={() => setSearchOpen(false)} onSelectProject={selectSearchProject} onSelectSession={selectSearchSession} onSelectFile={selectSearchFile} /></Suspense></ScopedErrorBoundary></div>}</ExitPresence>
 			<FolderProjectDropZone onAdded={revealAddedProjects} />
 			<ResultFilePreviewDialogRoot onOpenHtml={openHtmlResult} onOpenFile={openFileResult} />
 			{windowClosePrompt && <WindowCloseDialog key={windowClosePrompt.id} prompt={windowClosePrompt} onRespond={respondWindowClose} />}

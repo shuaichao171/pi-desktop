@@ -1,10 +1,13 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { UiSessionSearchResult, WorkspaceEntry } from '@pidesktop/shared';
 import type { DataFeaturesBridge, IndexedSessionResult, ProjectSearchMatch, ProjectSearchRequest, SessionSearchRequest } from '../../../shared/src/dataFeatures';
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
-import { isConversationWorkspace, sidebarProjectPaths } from '../sidebarOrganization';
+import { isConversationWorkspace, sidebarProjectPaths, sidebarWorkspaceKey } from '../sidebarOrganization';
+import { projectMetadataFor } from '../projectMetadata';
+import { readRecentProjects } from '../recentProjects';
+import { searchProjects, type ProjectMatch } from '../projectSearch';
 import { Icon } from './Icons';
 import { FileDisplayIcon } from './FileDisplayIcon';
 import { preferredEditorId } from '../editorPreference';
@@ -26,29 +29,31 @@ interface SearchDialogProps {
 	anchor?: HTMLElement | null;
 	commands: SearchCommand[];
 	onClose(): void;
+	onSelectProject(workspace: string): Promise<void>;
 	onSelectSession(result: UiSessionSearchResult): Promise<void>;
 	onSelectFile(entry: WorkspaceEntry): void;
 }
 
-type Scope = 'all' | 'commands' | 'sessions' | 'files';
+type Scope = 'all' | 'commands' | 'projects' | 'sessions' | 'files';
 type ResultScope = Exclude<Scope, 'all'>;
 type SearchSession = UiSessionSearchResult & Partial<IndexedSessionResult>;
 type SearchFile = WorkspaceEntry & Partial<ProjectSearchMatch>;
 type SearchState<T> = { key: string; items: T[]; loading: boolean; truncated: boolean; cursor?: string; total?: number; skipped?: number; ignoredDirectories?: string[]; skipReasons?: { binary: number; large: number; unreadable: number; ignored: number }; error: string | null };
 type SearchRow =
 	| { id: string; kind: 'command'; command: SearchCommand }
+	| { id: string; kind: 'project'; project: ProjectMatch }
 	| { id: string; kind: 'session'; session: SearchSession }
 	| { id: string; kind: 'file'; file: SearchFile }
 	| { id: string; kind: 'retry'; scope: 'sessions' | 'files'; error: string; loading: boolean }
 	| { id: string; kind: 'more'; scope: ResultScope };
 type ResultGroup = { scope: ResultScope; rows: SearchRow[] };
 
-const SCOPES: Scope[] = ['all', 'commands', 'sessions', 'files'];
-const PREFIXES: Record<ResultScope, string> = { commands: '>', sessions: '#', files: '@' };
+const SCOPES: Scope[] = ['all', 'commands', 'projects', 'sessions', 'files'];
+const PREFIXES: Record<ResultScope, string> = { commands: '>', projects: ':', sessions: '#', files: '@' };
 const SECTION_LIMIT = 3;
 
 function parseQuery(raw: string, selectedScope: Scope): { query: string; scope: Scope } {
-	const trimmed = raw.trimStart();
+	const trimmed = raw.trimStart().replace(/^：/, ':');
 	const scope = (Object.keys(PREFIXES) as ResultScope[]).find((value) => PREFIXES[value] === trimmed[0]);
 	return scope ? { query: trimmed.slice(1).trim(), scope } : { query: raw.trim(), scope: selectedScope };
 }
@@ -92,20 +97,25 @@ function Highlight({ text, query }: { text: string; query: string }) {
 	return <>{parts}</>;
 }
 
-export function SearchDialog({ anchor, commands, onClose, onSelectSession, onSelectFile }: SearchDialogProps) {
+export function SearchDialog({ anchor, commands, onClose, onSelectProject, onSelectSession, onSelectFile }: SearchDialogProps) {
 	const { t, locale } = useT();
 	const bridge = useChatStore((state) => state.bridge);
 	const cwd = useChatStore((state) => state.cwd);
 	const workspaces = useChatStore((state) => state.workspaces);
 	const conversationWorkspaces = useChatStore((state) => state.conversationWorkspaces);
-	const projects = sidebarProjectPaths(workspaces, null, conversationWorkspaces);
-	const workspaceLabel = (path: string) => isConversationWorkspace(path, conversationWorkspaces) ? '' : pathLeaf(path);
+	const projects = useMemo(() => sidebarProjectPaths(workspaces, null, conversationWorkspaces), [workspaces, conversationWorkspaces]);
+	const metadata = projectMetadataFor(bridge);
+	const { names } = useSyncExternalStore(metadata.subscribe, metadata.getSnapshot);
+	const [recent] = useState(readRecentProjects);
+	const workspaceLabel = (path: string) => isConversationWorkspace(path, conversationWorkspaces) ? '' : names[path]?.nickname || pathLeaf(path);
 	const dataBridge = bridge as (typeof bridge & Partial<DataFeaturesBridge>);
 	const advanced = typeof dataBridge?.searchSessionsPage === 'function';
 	const [rawQuery, setRawQuery] = useState('');
 	const [searchHistory, setSearchHistory] = useState(() => readSearchHistory());
 	const [selectedScope, setSelectedScope] = useState<Scope>('all');
 	const { query, scope } = parseQuery(rawQuery, selectedScope);
+	const projectMatches = useMemo(() => scope === 'projects' || (scope === 'all' && query)
+		? searchProjects(projects, names, recent, query) : [], [projects, names, recent, query, scope]);
 	const [workspaceFilter, setWorkspaceFilter] = useState('');
 	const [archived, setArchived] = useState<'all' | 'exclude' | 'only'>('all');
 	const [after, setAfter] = useState('');
@@ -247,6 +257,7 @@ export function SearchDialog({ anchor, commands, onClose, onSelectSession, onSel
 		if (scope === 'all' && (rows.length > SECTION_LIMIT || truncated)) visible.push({ id: `more:${groupScope}`, kind: 'more', scope: groupScope });
 		groups.push({ scope: groupScope, rows: visible });
 	};
+	addGroup('projects', projectMatches.map(project => ({ id: `project:${project.workspace}`, kind: 'project', project })));
 	addGroup('commands', filteredCommands.map((command) => ({ id: `command:${command.id}`, kind: 'command', command })));
 	addGroup('sessions', currentSessions.map((session) => ({ id: `session:${session.resultId ?? session.path}`, kind: 'session', session })), sessionTruncated);
 	addGroup('files', currentFiles.map((file) => ({ id: `file:${file.resultId ?? file.path}`, kind: 'file', file })), fileTruncated);
@@ -310,6 +321,7 @@ export function SearchDialog({ anchor, commands, onClose, onSelectSession, onSel
 		setActionError(null);
 		try {
 			if (row.kind === 'command') await row.command.run();
+			else if (row.kind === 'project') await onSelectProject(row.project.workspace);
 			else if (row.kind === 'session') await onSelectSession(row.session);
 			else if (row.file.line) await bridge?.openWorkspacePathInEditor(row.file.path, row.file.line, row.file.column, preferredEditorId());
 			else onSelectFile(row.file);
@@ -342,7 +354,7 @@ export function SearchDialog({ anchor, commands, onClose, onSelectSession, onSel
 			void activate(rows[selectedIndex]);
 		}
 	};
-	const resultLabel = (groupScope: ResultScope) => !query && groupScope !== 'files' ? t(`search.recent.${groupScope}`) : t(`search.scope.${groupScope}`);
+	const resultLabel = (groupScope: ResultScope) => !query && (groupScope === 'commands' || groupScope === 'sessions') ? t(`search.recent.${groupScope}`) : t(`search.scope.${groupScope}`);
 	const formatRowDate = (value: string) => formatDate(value, locale);
 	const renderRow = (row: SearchRow) => {
 		const selected = activeId === row.id;
@@ -351,12 +363,24 @@ export function SearchDialog({ anchor, commands, onClose, onSelectSession, onSel
 		else if (row.kind === 'more') body = <><Icon name="more" /><span className="pd-search-result-copy">{t('search.showAll', { scope: t(`search.scope.${row.scope}`) })}</span><Icon name="chevronRight" /></>;
 		else if (row.kind === 'command') body = <><Icon name={row.command.icon ?? 'spark'} /><span className="pd-search-result-copy"><span className="pd-search-result-title"><Highlight text={row.command.label} query={query} /></span></span>{row.command.shortcut && <kbd>{row.command.shortcut}</kbd>}</>;
 		else if (row.kind === 'file') body = <><FileDisplayIcon name={row.file.name} /><span className="pd-search-result-copy"><span className="pd-search-result-title"><Highlight text={row.file.name} query={query} /></span>{row.file.snippet && <span className="pd-search-result-snippet"><Highlight text={row.file.snippet} query={query} /></span>}<span className="pd-search-result-meta"><span><Highlight text={row.file.path} query={query} />{row.file.line ? `:${row.file.line}:${row.file.column}` : ''}</span></span></span></>;
-		else {
+		else if (row.kind === 'project') {
+			const { name, workspace } = row.project;
+			const active = sidebarWorkspaceKey(workspace) === sidebarWorkspaceKey(cwd);
+			const pathQuery = workspace.includes('\\') ? query.replaceAll('/', '\\') : query.replaceAll('\\', '/');
+			body = <>
+				<Icon name="box" />
+				<span className="pd-search-result-copy">
+					<span className="pd-search-result-title"><Highlight text={name} query={query} /></span>
+					<span className="pd-search-result-meta"><span title={workspace}><Highlight text={workspace} query={pathQuery} /></span></span>
+				</span>
+				{active && <span className="pd-search-project-current">{t('sidebar.current')}</span>}
+			</>;
+		} else {
 			const session = row.session;
 			const title = session.name?.trim() || session.firstMessage.trim().split(/\r?\n/)[0] || t('sidebar.unnamed');
 			body = <><Icon name="message" /><span className="pd-search-result-copy"><span className="pd-search-result-title"><Highlight text={title} query={query} /></span>{session.snippet && <span className="pd-search-result-snippet"><Highlight text={session.snippet} query={query} /></span>}<span className="pd-search-result-meta"><span>{workspaceLabel(session.cwd)}</span>{session.otherBranch && <span>{t('search.otherBranch')} · {session.branchLeafId?.slice(0, 8)}</span>}{session.archived && <span className="pd-search-archive-label">{t('sidebar.archived')}</span>}<time dateTime={session.modified}>{formatRowDate(session.modified)}</time></span></span></>;
 		}
-		return <div key={row.id} id={rowDomId(row.id)} role="option" aria-selected={selected} aria-disabled={pending || row.kind === 'retry' && row.loading || undefined} className={`pd-search-result${selected ? ' is-selected' : ''}${row.kind === 'more' ? ' is-more' : ''}`} onPointerMove={() => { if (!pending) setSelection({ key: requestKey, id: row.id }); }} onPointerDown={(event) => event.preventDefault()} onClick={() => { void activate(row); }}>{body}</div>;
+		return <div key={row.id} id={rowDomId(row.id)} role="option" data-search-project={row.kind === 'project' ? row.project.workspace : undefined} aria-selected={selected} aria-disabled={pending || row.kind === 'retry' && row.loading || undefined} className={`pd-search-result${selected ? ' is-selected' : ''}${row.kind === 'more' ? ' is-more' : ''}`} onPointerMove={() => { if (!pending) setSelection({ key: requestKey, id: row.id }); }} onPointerDown={(event) => event.preventDefault()} onClick={() => { void activate(row); }}>{body}</div>;
 	};
 
 	return createPortal(
@@ -382,15 +406,15 @@ export function SearchDialog({ anchor, commands, onClose, onSelectSession, onSel
 				</div>}
 				<div className="pd-search-body">
 					<div ref={listRef} id={`${id}-list`} className="pd-search-results" role="listbox" aria-label={t('search.results')} aria-busy={loading || pending}>
-						{!query && searchHistory.length > 0 && <div className="pd-search-group" role="group" aria-labelledby={`${id}-history-title`}>
+						{!query && scope !== 'projects' && searchHistory.length > 0 && <div className="pd-search-group" role="group" aria-labelledby={`${id}-history-title`}>
 							<div className="pd-search-group-title" id={`${id}-history-title`} role="presentation">{t('search.recentSearches')}<button type="button" className="pd-search-history-clear" onClick={() => { clearSearchHistory(); setSearchHistory([]); }}>{t('search.clearHistory')}</button></div>
 							{searchHistory.map((term) => <div key={term} className="pd-search-result is-history" role="option" aria-selected={false} onClick={() => { setRawQuery(term); inputRef.current?.focus(); }}><Icon name="clock" width="15" height="15" /><span className="pd-search-result-copy"><span className="pd-search-result-title">{term}</span></span><button type="button" className="pd-search-history-remove" aria-label={t('search.removeTerm', { term })} onClick={(event) => { event.stopPropagation(); setSearchHistory(removeSearchTerm(term)); }}><Icon name="close" width="13" height="13" /></button></div>)}
 						</div>}
 						{groups.map((group) => <div key={group.scope} role="group" aria-labelledby={`${id}-group-${group.scope}`}><div className="pd-search-group-title" id={`${id}-group-${group.scope}`} role="presentation">{resultLabel(group.scope)}{group.scope === 'files' && <span>{workspaceLabel(cwd)}</span>}</div>{group.rows.map(renderRow)}</div>)}
 					</div>
 					{loading && <div className="pd-search-status" role="status">{t('search.loading')}</div>}
-					{!loading && !rows.length && !sessionError && !fileError && <div className="pd-search-empty"><Icon name="search" /><p>{scope === 'files' && !cwd ? t('search.noWorkspace') : scope === 'files' && !query ? t('search.filePrompt') : query ? t('search.noResults') : t('search.noRecent')}</p>{query && <span>{t('search.tryAnother')}</span>}</div>}
-					<div className="pd-search-sr-only" role="status">{loading ? t('search.loading') : `${t('search.results')}: ${currentSessions.length + currentFiles.length}. ${sessionError || fileError ? t('search.retry') : ''}`}</div>
+					{!loading && !rows.length && !sessionError && !fileError && <div className="pd-search-empty"><Icon name="search" /><p>{scope === 'projects' && !projects.length ? t('sidebar.noProjects') : scope === 'files' && !cwd ? t('search.noWorkspace') : scope === 'files' && !query ? t('search.filePrompt') : query ? t('search.noResults') : t('search.noRecent')}</p>{query && <span>{t('search.tryAnother')}</span>}</div>}
+					<div className="pd-search-sr-only" role="status">{loading ? t('search.loading') : `${t('search.results')}: ${projectMatches.length + currentSessions.length + currentFiles.length}. ${sessionError || fileError ? t('search.retry') : ''}`}</div>
 					{actionError && <div className="pd-search-error" role="alert">{t('search.actionError')} {actionError}</div>}
 					{!loading && (skipped > 0 || Boolean(ignoredDirectories?.length) || wantFiles && files.key === requestKey && files.skipReasons && files.skipReasons.binary + files.skipReasons.large + files.skipReasons.unreadable > 0) && <details className="pd-search-coverage">
 						<summary>{t('search.coverageDetails')}</summary>
