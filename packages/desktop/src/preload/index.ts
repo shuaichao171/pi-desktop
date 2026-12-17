@@ -273,6 +273,7 @@ const bridge: AgentBridge = {
 	readWorkspaceFileSnapshot: (relativePath) => invoke(IPC_CHANNELS.workspaceReadFile, relativePath, true),
 	createWorkspaceEntry: (parentPath, name, kind) => invoke(IPC_CHANNELS.workspaceCreateEntry, parentPath, name, kind),
 	writeWorkspaceFile: (relativePath, content, options) => invoke(IPC_CHANNELS.workspaceWriteFile, relativePath, content, options),
+	exportWorkspacePage: (title, content) => invoke(IPC_CHANNELS.workspaceExportPage, title, content),
 	renameWorkspaceEntry: (path, newName) => invoke(IPC_CHANNELS.workspaceRenameEntry, path, newName),
 	deleteWorkspaceEntry: (path) => invoke(IPC_CHANNELS.workspaceDeleteEntry, path),
 	openResultFile: (target) => invoke(IPC_CHANNELS.resultFileOpen, target),

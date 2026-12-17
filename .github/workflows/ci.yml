@@ -156,7 +156,7 @@ jobs:
           node-version: '22.19.0'
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: node --test tests/workbench.test.mjs
+      - run: node --test tests/workbench.test.mjs tests/workbench-page-create.test.mjs
       - run: pnpm build
       - name: Package unsigned macOS test builds
         env:
@@ -201,7 +201,7 @@ jobs:
           node-version: '22.19.0'
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: node --test tests/workbench.test.mjs
+      - run: node --test tests/workbench.test.mjs tests/workbench-page-create.test.mjs
       - run: pnpm dist:linux
       - name: Verify packaged Pi runtime
         shell: bash

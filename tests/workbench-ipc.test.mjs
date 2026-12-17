@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +11,10 @@ const electronStub = `
     fromWebContents: () => globalThis.__testWindow,
     getAllWindows: () => [],
   };
-  export const dialog = { showMessageBox: async (_window, options) => globalThis.__testDialog(options) };
+  export const dialog = {
+    showMessageBox: async (_window, options) => globalThis.__testDialog(options),
+    showSaveDialog: async (window, options) => globalThis.__testSaveDialog(window, options),
+  };
   export const shell = { openPath: async path => globalThis.__testOpenPath(path), showItemInFolder: path => globalThis.__testRevealPath(path) };
   export const ipcMain = { handle: (channel, handler) => globalThis.__testHandlers.set(channel, handler) };
 `;
@@ -58,6 +61,49 @@ test('workspace page IPC checks the read revision and serializes overlapping sav
   assert.notEqual(winner, -1);
   assert.deepEqual(saves[1 - winner], { saved: false, reason: 'conflict', revision: saves[winner].revision });
   assert.equal(await read(event, file), contents[winner], 'normal previews still receive plain text');
+});
+
+test('page export creates a copy only at the native dialog destination and never overwrites', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'pi-desktop-page-export-'));
+  const workspace = join(root, 'project'), output = join(root, 'outside.md');
+  await mkdir(workspace);
+  let cwd = workspace;
+  const service = registerWorkbenchIpc(() => cwd);
+  t.after(async () => {
+    delete globalThis.__testSaveDialog;
+    await service.dispose();
+    await rm(root, { recursive: true });
+  });
+  const mainFrame = {};
+  const webContents = { mainFrame, isDestroyed: () => false };
+  const win = globalThis.__testWindow = { webContents, isDestroyed: () => false };
+  const event = { sender: webContents, senderFrame: mainFrame };
+  const handler = globalThis.__testHandlers.get(IPC_CHANNELS.workspaceExportPage);
+  const title = '../foo\\草稿.md';
+  const draft = '# 笔记\n\n未保存的改动 🌱';
+  let dialogs = 0;
+  globalThis.__testSaveDialog = async (parent, options) => {
+    dialogs++;
+    assert.equal(parent, win);
+    assert.equal(options.defaultPath, '草稿.md');
+    return { canceled: false, filePath: output };
+  };
+  await assert.rejects(async () => handler({ sender: webContents, senderFrame: {} }, title, draft), /renderer sender/);
+  await assert.rejects(async () => handler(event, title, 'x'.repeat(1024 * 1024 + 1)), /1 MB/);
+  assert.equal(dialogs, 0);
+  assert.deepEqual(await handler(event, title, draft), { exported: true, path: output });
+  assert.deepEqual(await handler(event, title, 'second draft'), { exported: false, reason: 'exists' });
+  assert.equal(await readFile(output, 'utf8'), draft);
+  assert.deepEqual(await readdir(workspace), []);
+
+  const other = join(root, 'untouched.md');
+  globalThis.__testSaveDialog = async () => ({ canceled: true, filePath: other });
+  assert.deepEqual(await handler(event, title, draft), { exported: false, reason: 'cancelled' });
+  globalThis.__testSaveDialog = async () => { cwd = root; return { canceled: false, filePath: other }; };
+  await assert.rejects(handler(event, title, draft), /工作区已切换/);
+  globalThis.__testSaveDialog = async () => { globalThis.__testWindow = null; return { canceled: false, filePath: other }; };
+  await assert.rejects(handler(event, title, draft), /requesting window/);
+  assert.deepEqual((await readdir(root)).sort(), ['outside.md', 'project']);
 });
 
 test('workbench command requires main-frame native confirmation and checks the workspace again', async () => {

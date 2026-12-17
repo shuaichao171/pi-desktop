@@ -505,6 +505,7 @@
 .pd-workbench-page-status {
 	display: flex;
 	flex-wrap: wrap;
+	overflow-wrap: anywhere;
 	align-items: center;
 	justify-content: space-between;
 	gap: 8px;
@@ -523,6 +524,7 @@
 	color: var(--pd-warning);
 }
 
+.pd-workbench-page-actions,
 .pd-workbench-page-status-actions {
 	display: inline-flex;
 	flex: 0 0 auto;

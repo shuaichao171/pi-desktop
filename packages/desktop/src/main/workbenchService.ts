@@ -461,6 +461,11 @@ export class WorkbenchService {
 		}
 	}
 
+	static validatePageContent(content: unknown): asserts content is string {
+		if (typeof content !== 'string') throw new Error('文件内容无效');
+		if (Buffer.byteLength(content, 'utf8') > MAX_PREVIEW_BYTES) throw new Error('文件内容超过保存限制（1 MB）');
+	}
+
 	/** Writes UTF-8 text content to a workspace file (new or existing), guarding workspace boundaries. */
 	async writeWorkspaceFile(
 		relativePath: string,
@@ -468,8 +473,7 @@ export class WorkbenchService {
 		options: WorkspaceFileWriteOptions = {},
 	): Promise<WorkspaceFileWriteResult> {
 		if (typeof relativePath !== 'string' || !relativePath.trim()) throw new Error('文件路径不能为空');
-		if (typeof content !== 'string') throw new Error('文件内容无效');
-		if (Buffer.byteLength(content, 'utf8') > MAX_PREVIEW_BYTES) throw new Error('文件内容超过保存限制（1 MB）');
+		WorkbenchService.validatePageContent(content);
 		const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
 		const segments = normalized.split('/');
 		if (segments.length === 0) throw new Error('文件路径无效');

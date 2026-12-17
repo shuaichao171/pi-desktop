@@ -332,7 +332,7 @@ const pageViewsSource = typescript.transpileModule(
 	{ compilerOptions: { module: typescript.ModuleKind.CommonJS, jsx: typescript.JsxEmit.ReactJSX, target: typescript.ScriptTarget.ES2022 } },
 ).outputText;
 
-function mountPageView(initialTab, bridge) {
+function mountPageView(initialTab, bridge, onSaved) {
 	const hooks = [];
 	let cursor = 0;
 	let dirty = false;
@@ -376,6 +376,7 @@ function mountPageView(initialTab, bridge) {
 			const tree = mod.exports.WorkbenchPageView({
 				cwd: '/work',
 				tab,
+				onSaved,
 				onUpdate: (patch) => { tab = { ...tab, ...patch }; dirty = true; },
 			});
 			for (const s of hooks) {
@@ -486,6 +487,63 @@ test('WorkbenchPageView keeps a blocked draft attached to its original revision 
 	await save();
 	assert.deepEqual(writes[1], { path: 'copy.md', content: 'Draft', overwrite: false, expectedRevision: undefined });
 	assert.deepEqual(view.getTab(), { ...draft, title: 'copy.md', path: 'copy.md', diskRevision: saved, dirty: false, truncated: false });
+});
+
+test('exporting a page copies the current snapshot without saving or rebinding the working draft', async () => {
+	const draft = { id: 'copy', kind: 'page', title: 'docs/plan.md', path: 'docs/plan.md', pathSaved: true, diskRevision: 'a'.repeat(64), content: '草稿', dirty: true };
+	const copies = [], saved = [];
+	let finish;
+	const view = mountPageView(draft, {
+		exportWorkspacePage(title, content) {
+			copies.push({ title, content });
+			return new Promise(resolve => { finish = resolve; });
+		},
+		async writeWorkspaceFile() { saved.push('unexpected workspace write'); },
+	}, path => saved.push(path));
+	const copy = () => view.findButtons(view.render()).find(b => b.props['data-action'] === 'export-page-copy');
+	assert.equal(copy().props['aria-label'], 'workbenchTabs.pageExportCopy');
+	copy().props.onClick();
+	assert.equal(copy().props.disabled, true);
+	assert.equal(view.findButtons(view.render()).find(b => b.props.className === 'pd-workbench-page-save').props.disabled, true);
+	const editor = view.findByType('textarea', view.render())[0];
+	editor.props.onKeyDown({ key: 's', ctrlKey: true, preventDefault() {}, stopPropagation() {} });
+	editor.props.onChange({ target: { value: '草稿 v2' } });
+	view.render();
+	finish({ exported: true, path: '/outside/copy.md' });
+	await new Promise(setImmediate);
+	assert.deepEqual(copies, [{ title: draft.title, content: draft.content }]);
+	assert.deepEqual(saved, []);
+	assert.deepEqual(view.getTab(), { ...draft, content: '草稿 v2' });
+	assert.equal(copy().props.disabled, false);
+	assert.ok(view.findAllText(view.render()).some(text => text.includes('/outside/copy.md')));
+});
+
+test('cancelling or failing to export keeps the workspace conflict and draft intact', async () => {
+	const draft = { id: 'export-conflict', kind: 'page', title: 'plan.md', content: 'draft', dirty: true };
+	const view = mountPageView(draft, {
+		async writeWorkspaceFile() { return { saved: false, reason: 'save-as' }; },
+		async exportWorkspacePage() { return results.shift()(); },
+	});
+	const results = [
+		() => ({ exported: false, reason: 'cancelled' }),
+		() => ({ exported: false, reason: 'exists' }),
+		() => { throw new Error('disk full'); },
+		() => ({ exported: true, path: '/outside/plan.md' }),
+	];
+	const buttons = () => view.findButtons(view.render());
+	buttons().find(b => b.props.className === 'pd-workbench-page-save').props.onClick();
+	assert.equal(buttons().find(b => b.props['data-action'] === 'export-page-copy').props.disabled, true);
+	await new Promise(setImmediate);
+	const original = view.findAllText(view.render());
+	for (const message of [null, 'workbenchTabs.pageExportExists', 'disk full', '/outside/plan.md']) {
+		buttons().find(b => b.props['data-action'] === 'export-page-copy').props.onClick();
+		await new Promise(setImmediate);
+		const text = view.findAllText(view.render());
+		if (message) assert.ok(text.some(item => item.includes(message)), message);
+		else assert.deepEqual(text, original);
+		assert.ok(text.includes('workbenchTabs.pageSaveAs'));
+		assert.deepEqual(view.getTab(), draft);
+	}
 });
 
 test('WorkbenchPageView never offers a blind overwrite when a legacy bridge omits the collision revision', async () => {

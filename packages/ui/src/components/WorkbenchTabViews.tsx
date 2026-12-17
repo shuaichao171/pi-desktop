@@ -277,7 +277,7 @@ export function WorkbenchPageView({
 	const { t } = useT();
 	const bridge = useChatStore((s) => s.bridge);
 	const [mode, setMode] = useState<'edit' | 'preview'>('edit');
-	const [saving, setSaving] = useState(false);
+	const [pending, setPending] = useState<'save' | 'export' | null>(null);
 	const [confirmation, setConfirmation] = useState<PageSavePrompt | null>(null);
 	const titleRef = useRef<HTMLInputElement>(null);
 	const [status, setStatus] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
@@ -291,6 +291,8 @@ export function WorkbenchPageView({
 	tabRef.current = tab;
 	const needsDiskLoad = Boolean(tab.path && tab.content === undefined);
 	const canWrite = Boolean(cwd && typeof bridge?.writeWorkspaceFile === 'function');
+	const busy = pending !== null || loadingDisk || needsDiskLoad;
+	const exportLabel = t(pending === 'export' ? 'workbenchTabs.pageExporting' : 'workbenchTabs.pageExportCopy');
 	const content = tab.content ?? '';
 
 	useEffect(() => {
@@ -321,7 +323,7 @@ export function WorkbenchPageView({
 	}, [bridge, cwd, needsDiskLoad, tab.path]);
 
 	async function reloadFromDisk() {
-		if (!tab.path || !cwd || (!bridge?.readWorkspaceFileSnapshot && !bridge?.readWorkspaceFile) || loadingDisk) return;
+		if (!tab.path || !cwd || (!bridge?.readWorkspaceFileSnapshot && !bridge?.readWorkspaceFile) || loadingDisk || pending) return;
 		setLoadingDisk(true);
 		setLoadError(null);
 		setStatus(null);
@@ -336,8 +338,29 @@ export function WorkbenchPageView({
 		}
 	}
 
+	async function exportCopy() {
+		if (busy || !bridge?.exportWorkspacePage) return;
+		// Export only the snapshot. The workspace binding, unsaved edits and
+		// any pending conflict still belong to the original page.
+		const current = tabRef.current;
+		setPending('export');
+		try {
+			const result = await bridge.exportWorkspacePage(current.title, current.content ?? '');
+			if (result.exported) {
+				const changed = current.content !== tabRef.current.content;
+				setStatus({ kind: 'ok', text: t(changed ? 'workbenchTabs.pageExportedPendingEdits' : 'workbenchTabs.pageExported', { path: result.path }) });
+			} else if (result.reason === 'exists') {
+				setStatus({ kind: 'error', text: t('workbenchTabs.pageExportExists') });
+			}
+		} catch (error) {
+			setStatus({ kind: 'error', text: t('workbenchTabs.pageExportFailed', { error: error instanceof Error ? error.message : String(error) }) });
+		} finally {
+			setPending(null);
+		}
+	}
+
 	async function saveToWorkspace(confirmed?: { path: string; revision: string | null }) {
-		if (!canWrite || saving || loadingDisk || needsDiskLoad) return;
+		if (!canWrite || busy) return;
 		const current = tabRef.current;
 		const target = normalizeWorkspaceRelativePath(current.title);
 		// Confirmation authorizes only the path and revision shown in this prompt.
@@ -353,7 +376,7 @@ export function WorkbenchPageView({
 		const expectedRevision = confirmed ? confirmed.revision : ownsTarget && !current.truncated ? current.diskRevision : undefined;
 		// Recreating a missing file is also a create-only operation.
 		const overwrite = typeof expectedRevision === 'string';
-		setSaving(true);
+		setPending('save');
 		setStatus(null);
 		setConfirmation(null);
 		try {
@@ -387,7 +410,7 @@ export function WorkbenchPageView({
 		} catch (error) {
 			setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) });
 		} finally {
-			setSaving(false);
+			setPending(null);
 		}
 	}
 
@@ -419,14 +442,22 @@ export function WorkbenchPageView({
 					<button type="button" className={mode === 'edit' ? 'is-active' : ''} aria-pressed={mode === 'edit'} onClick={() => setMode('edit')}>{t('workbenchTabs.pageEdit')}</button>
 					<button type="button" className={mode === 'preview' ? 'is-active' : ''} aria-pressed={mode === 'preview'} onClick={() => setMode('preview')}>{t('workbenchTabs.pagePreview')}</button>
 				</div>
-				<button
-					type="button"
-					className="pd-workbench-page-save"
-					disabled={!canWrite || saving || loadingDisk || needsDiskLoad || !tab.title.trim()}
-					onClick={() => void saveToWorkspace()}
-				>
-					{t(saving ? 'workbenchTabs.pageSaving' : 'workbenchTabs.pageSave')}
-				</button>
+				<div className="pd-workbench-page-actions">
+					{bridge?.exportWorkspacePage && (
+						<button type="button" className="pd-icon-button" data-action="export-page-copy"
+							title={exportLabel} aria-label={exportLabel} disabled={busy} onClick={() => void exportCopy()}>
+							<Icon name={pending === 'export' ? 'loader' : 'update'} width="15" height="15" />
+						</button>
+					)}
+					<button
+						type="button"
+						className="pd-workbench-page-save"
+						disabled={!canWrite || busy || !tab.title.trim()}
+						onClick={() => void saveToWorkspace()}
+					>
+						{t(pending === 'save' ? 'workbenchTabs.pageSaving' : 'workbenchTabs.pageSave')}
+					</button>
+				</div>
 			</div>
 			{loadingDisk && (
 				<div className="pd-workbench-page-status is-warning" role="status">
@@ -463,7 +494,7 @@ export function WorkbenchPageView({
 				<div className="pd-workbench-page-status is-warning" role="alert" data-save-conflict={confirmation.reason !== 'exists' || undefined}>
 					<span>{t(pageSaveMessage(confirmation), { path: confirmation.path })}</span>
 					<span className="pd-workbench-page-status-actions">
-						<button type="button" className="pd-workbench-page-status-btn" data-action="save-as" onClick={() => {
+						<button type="button" className="pd-workbench-page-status-btn" data-action="save-as" disabled={busy} onClick={() => {
 							setConfirmation(null);
 							titleRef.current?.focus();
 							titleRef.current?.select();
@@ -472,7 +503,7 @@ export function WorkbenchPageView({
 							<button
 								type="button"
 								className="pd-workbench-page-status-btn is-danger"
-								disabled={saving}
+								disabled={busy}
 								onClick={() => void saveToWorkspace(confirmation)}
 							>
 								{t(confirmation.revision === null ? 'workbenchTabs.pageRecreate' : 'workbenchTabs.pageConfirmOverwrite')}
@@ -481,7 +512,7 @@ export function WorkbenchPageView({
 						<button
 							type="button"
 							className="pd-workbench-page-status-btn"
-							disabled={saving}
+							disabled={busy}
 							onClick={() => setConfirmation(null)}
 						>
 							{t('workbenchTabs.pageCancelOverwrite')}
@@ -494,7 +525,7 @@ export function WorkbenchPageView({
 					<span>{t('workbenchTabs.pageTruncatedWarning')}</span>
 					{tab.path && (
 						<span className="pd-workbench-page-status-actions">
-							<button type="button" className="pd-workbench-page-status-btn" disabled={loadingDisk} onClick={() => void reloadFromDisk()}>
+							<button type="button" className="pd-workbench-page-status-btn" disabled={loadingDisk || pending !== null} onClick={() => void reloadFromDisk()}>
 								{t('workbenchTabs.pageReloadDisk')}
 							</button>
 						</span>
@@ -506,7 +537,7 @@ export function WorkbenchPageView({
 					<span>{t('workbenchTabs.pageCacheLimitWarning')}</span>
 				</div>
 			)}
-			{status && !confirmation && (
+			{status && (
 				<div className={`pd-workbench-page-status${status.kind === 'error' ? ' is-error' : ''}`} role={status.kind === 'error' ? 'alert' : 'status'}>
 					<span>{status.text}</span>
 				</div>

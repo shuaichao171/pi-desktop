@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { link, open, unlink } from 'node:fs/promises';
+import { link, open, unlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, parse, toNamespacedPath } from 'node:path';
 import { promisify } from 'node:util';
@@ -34,7 +34,7 @@ function getWindowsApi() {
 	catch { return null; }
 }
 
-/** Publish only complete bytes. Both MoveFileW and link refuse an occupied name. */
+/** Prefer publishing complete bytes. No path may replace an existing file. */
 export async function createPageFile(path: string, content: string, guard: () => void): Promise<boolean> {
 	const staged = join(dirname(path), `.pi-page-${randomUUID()}.tmp`);
 	const handle = await open(staged, 'wx');
@@ -49,16 +49,29 @@ export async function createPageFile(path: string, content: string, guard: () =>
 			moved = Boolean(await api.move(toNamespacedPath(staged), toNamespacedPath(path)));
 			return moved;
 		}
-		try { await link(staged, path); }
-		catch (error) {
+		try {
+			await link(staged, path);
+			return true;
+		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === 'EEXIST') return false;
-			if (code === 'ENOTSUP' || code === 'EPERM') throw new Error('无法在此目录安全创建文件，请选择其他目录另存。');
-			throw error;
+			if (code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'EPERM' && code !== 'ENOSYS') throw error;
 		}
-		return true;
 	} finally {
 		if (!moved) await unlink(staged);
+	}
+
+	// Some volumes (e.g. exFAT) cannot link. Release the staging space first,
+	// then let the OS claim the new name exclusively. Unlike a link, this can
+	// expose a partial write. Never unlink the final name on failure: another
+	// editor could already have replaced it.
+	guard();
+	try {
+		await writeFile(path, content, { flag: 'wx', encoding: 'utf8' });
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+		throw error;
 	}
 }
 

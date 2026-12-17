@@ -1,12 +1,13 @@
-import { dialog, shell, type IpcMainInvokeEvent } from 'electron';
-import { IPC_CHANNELS, type WorkspaceGitPushExpectation } from '@pidesktop/shared';
+import { app, dialog, shell, type IpcMainInvokeEvent } from 'electron';
+import { IPC_CHANNELS, type WorkspaceGitPushExpectation, type WorkspacePageExportResult } from '@pidesktop/shared';
+import { lstat } from 'node:fs/promises';
+import { basename, isAbsolute, join } from 'node:path';
 import { getAppLocale } from './appLocale';
+import { createPageFile } from './exclusivePageFile.ts';
 import { WorkbenchService, type ProjectNicknameStore } from './workbenchService';
 import { ResultFileService } from './resultFileService';
 import { createWorkspaceWatcher } from './workspaceWatcher.ts';
 import { broadcastToRenderers, handleRendererInvoke, hostedSenderWorkspace, requireRendererSender } from './rendererIpc';
-import { isAbsolute, join } from 'node:path';
-import { app } from 'electron';
 
 export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?: ProjectNicknameStore): WorkbenchService {
 	const resultFiles = new ResultFileService(getWorkspace);
@@ -109,6 +110,39 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 		if (expectedRevision !== undefined && expectedRevision !== null
 			&& (typeof expectedRevision !== 'string' || !/^[a-f0-9]{64}$/.test(expectedRevision))) throw new Error('文件版本无效');
 		return service.writeWorkspaceFile(relativePath, content, { overwrite, expectedRevision });
+	});
+	handleRendererInvoke(IPC_CHANNELS.workspaceExportPage, async (event, title: unknown, content: unknown): Promise<WorkspacePageExportResult> => {
+		if (typeof title !== 'string') throw new Error('页面标题无效');
+		WorkbenchService.validatePageContent(content);
+		const win = requireRendererSender(event);
+		const cwd = getWorkspace();
+		const english = getAppLocale() === 'en-US';
+		// The renderer suggests a leaf name only. Never use a renderer-supplied
+		// path for a write outside the workspace.
+		const name = basename(title.replace(/\\/g, '/')).trim().replace(/\.md$/i, '')
+			.replace(/[\x00-\x1f<>:"|?*]/g, '_').replace(/^\.+/, '').slice(0, 100) || 'draft';
+		const choice = await dialog.showSaveDialog(win, {
+			title: english ? 'Export a copy' : '导出副本',
+			defaultPath: name + '.md',
+			filters: [{ name: 'Markdown', extensions: ['md'] }],
+		});
+		if (choice.canceled || !choice.filePath) return { exported: false, reason: 'cancelled' };
+		const path = choice.filePath;
+		if (!isAbsolute(path)) throw new Error('导出路径无效');
+		WorkbenchService.validateEntryName(basename(path));
+		const guard = () => {
+			requireRendererSender(event);
+			if (getWorkspace() !== cwd) throw new Error(english ? 'Workspace changed. Export again.' : '工作区已切换，请重新导出。');
+		};
+		guard();
+		if (!await createPageFile(path, content, guard)) {
+			// MoveFileW can fail for reasons other than a collision.
+			await lstat(path).catch(() => {
+				throw new Error(english ? 'Could not create the copy. Choose a writable folder.' : '无法创建副本，请选择可写的文件夹。');
+			});
+			return { exported: false, reason: 'exists' };
+		}
+		return { exported: true, path };
 	});
 	handleRendererInvoke(IPC_CHANNELS.workspaceRenameEntry, (_event, path: unknown, newName: unknown) => {
 		if (typeof path !== 'string' || typeof newName !== 'string') throw new Error('重命名参数无效');

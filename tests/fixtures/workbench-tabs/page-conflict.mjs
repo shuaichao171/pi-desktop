@@ -7,11 +7,16 @@ function installPageFixture() {
   localStorage.setItem('pi-desktop.workbench-tabs.v1', JSON.stringify([[snapshot.cwd, { activeId: tab.id, tabs: [tab] }]]));
   localStorage.setItem('pi-desktop.workbench-width', '420');
 
-  const state = window.__pageReview = { files: {}, writes: [], busy: false };
+  const state = window.__pageReview = { files: {}, writes: [], busy: false, copies: [] };
   state.externalEdit = (content, version) => { state.files[path] = { content, revision: version.repeat(64) }; };
   state.externalEdit('# 迭代计划\n\n周一整理反馈。', 'a');
   window.piDesktop.readWorkspaceFileSnapshot = async name => structuredClone(state.files[name]);
   window.piDesktop.readWorkspaceFile = async name => state.files[name].content;
+  window.piDesktop.exportWorkspacePage = async (title, content) => {
+    state.copies.push({ title, content });
+    if (state.copies.length === 1) return { exported: false, reason: 'exists' };
+    return { exported: true, path: '/exports/计划副本.md' };
+  };
   window.piDesktop.writeWorkspaceFile = async (name, content, options = {}) => {
     state.writes.push({ name, ...options });
     const current = state.files[name]?.revision ?? null;
@@ -70,6 +75,13 @@ export default async function pageConflictScenario(review) {
   await review.waitFor(`document.querySelector('${conflict}')?.textContent.includes('无法安全覆盖')`);
   await review.assert(`!document.querySelector('${overwrite}') && ${dirty} && ${value} === ${JSON.stringify(copy)} && ${disk}.content === '外部排期已更新'`, 'A busy file refuses even confirmed overwrites and keeps the draft intact');
   await review.screenshot('page-save-as-required');
+  const exportCopy = 'button[data-action="export-page-copy"]';
+  await review.click(exportCopy);
+  await review.waitFor(`document.querySelector('.pd-workbench-page-status.is-error')?.textContent.includes('同名文件已存在')`);
+  await review.click(exportCopy);
+  await review.waitFor(`document.querySelector('.pd-workbench-page-status[role="status"]')?.textContent.includes('/exports/计划副本.md')`);
+  await review.assert(`${state}.copies.length === 2 && ${state}.copies.every(c => c.title === '迭代计划.md' && c.content === ${JSON.stringify(copy)}) && ${dirty} && ${writes}.length === 5 && document.querySelector('${conflict}') !== null`, 'Exporting the draft preserves its workspace path, dirty state and pending conflict');
+  await review.screenshot('page-export-copy');
   await review.click(`${conflict} [data-action="save-as"]`);
   await review.waitFor(`document.activeElement.matches('${title}')`);
   await review.fill(title, '迭代计划-草稿.md');

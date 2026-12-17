@@ -189,6 +189,7 @@ export const IPC_CHANNELS = {
   workspaceReadFile: 'workspace:read-file',
   workspaceCreateEntry: 'workspace:create-entry',
   workspaceWriteFile: 'workspace:write-file',
+  workspaceExportPage: 'workspace:export-page',
   workspaceRenameEntry: 'workspace:rename-entry',
   workspaceDeleteEntry: 'workspace:delete-entry',
   resultFileOpen: 'result-file:open',
@@ -976,6 +977,10 @@ export type WorkspaceFileWriteResult =
   | { saved: false; reason: 'exists'; revision: string }
   | { saved: false; reason: 'conflict'; revision: string | null };
 
+export type WorkspacePageExportResult =
+  | { exported: true; path: string }
+  | { exported: false; reason: 'exists' | 'cancelled' };
+
 /** One page of a directory listing: folders first, then files, by name. */
 export interface WorkspaceEntryPage {
   entries: WorkspaceEntry[];
@@ -1365,6 +1370,8 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
     content: string,
     options?: WorkspaceFileWriteOptions,
   ): Promise<WorkspaceFileWriteResult | void>;
+  /** Export a separate copy. Only the native save dialog can choose its destination. */
+  exportWorkspacePage?(title: string, content: string): Promise<WorkspacePageExportResult>;
   /** Renames a file or folder within its directory (4.6). */
   renameWorkspaceEntry(path: string, newName: string): Promise<void>;
   /** Moves a file or folder to the OS trash (4.6). */
