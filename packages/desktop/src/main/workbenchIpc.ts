@@ -3,11 +3,19 @@ import { IPC_CHANNELS, type WorkspaceGitPushExpectation, type WorkspacePageExpor
 import { lstat } from 'node:fs/promises';
 import { basename, isAbsolute, join } from 'node:path';
 import { getAppLocale } from './appLocale';
-import { createPageFile } from './exclusivePageFile.ts';
+import { createPageFile, IncompletePageWriteError } from './exclusivePageFile.ts';
 import { WorkbenchService, type ProjectNicknameStore } from './workbenchService';
 import { ResultFileService } from './resultFileService';
 import { createWorkspaceWatcher } from './workspaceWatcher.ts';
 import { broadcastToRenderers, handleRendererInvoke, hostedSenderWorkspace, requireRendererSender } from './rendererIpc';
+
+// The preload receives the error message, not the original Error subclass.
+function rethrowPageWriteError(error: unknown): never {
+	if (error instanceof IncompletePageWriteError && getAppLocale() === 'en-US') {
+		throw new Error(error.englishMessage, { cause: error });
+	}
+	throw error;
+}
 
 export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?: ProjectNicknameStore): WorkbenchService {
 	const resultFiles = new ResultFileService(getWorkspace);
@@ -109,7 +117,7 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 		if (overwrite !== undefined && typeof overwrite !== 'boolean') throw new Error('写入参数无效');
 		if (expectedRevision !== undefined && expectedRevision !== null
 			&& (typeof expectedRevision !== 'string' || !/^[a-f0-9]{64}$/.test(expectedRevision))) throw new Error('文件版本无效');
-		return service.writeWorkspaceFile(relativePath, content, { overwrite, expectedRevision });
+		return service.writeWorkspaceFile(relativePath, content, { overwrite, expectedRevision }).catch(rethrowPageWriteError);
 	});
 	handleRendererInvoke(IPC_CHANNELS.workspaceExportPage, async (event, title: unknown, content: unknown): Promise<WorkspacePageExportResult> => {
 		if (typeof title !== 'string') throw new Error('页面标题无效');
@@ -135,7 +143,7 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 			if (getWorkspace() !== cwd) throw new Error(english ? 'Workspace changed. Export again.' : '工作区已切换，请重新导出。');
 		};
 		guard();
-		if (!await createPageFile(path, content, guard)) {
+		if (!await createPageFile(path, content, guard).catch(rethrowPageWriteError)) {
 			// MoveFileW can fail for reasons other than a collision.
 			await lstat(path).catch(() => {
 				throw new Error(english ? 'Could not create the copy. Choose a writable folder.' : '无法创建副本，请选择可写的文件夹。');

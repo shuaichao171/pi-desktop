@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { link, open, unlink, writeFile } from 'node:fs/promises';
+import { link, open, unlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, parse, toNamespacedPath } from 'node:path';
 import { promisify } from 'node:util';
@@ -34,6 +34,21 @@ function getWindowsApi() {
 	catch { return null; }
 }
 
+/** Only raised after an exclusive create has succeeded at the final path. */
+export class IncompletePageWriteError extends Error {
+	readonly code?: string;
+	readonly englishMessage: string;
+
+	constructor(path: string, cause: unknown) {
+		const code = (cause as NodeJS.ErrnoException | null)?.code;
+		const message = cause instanceof Error ? cause.message : String(cause);
+		const detail = code && !message.includes(code) ? `${code} (${message})` : message;
+		super(`「${path}」可能为空或不完整，请勿用作备份。草稿已保留在编辑器中，请换个位置或文件名重试。（${detail}）`, { cause });
+		this.code = code;
+		this.englishMessage = `"${path}" may be empty or incomplete. Do not use it as a backup. Your draft is still in the editor. Try a different location or filename. (${detail})`;
+	}
+}
+
 /** Prefer publishing complete bytes. No path may replace an existing file. */
 export async function createPageFile(path: string, content: string, guard: () => void): Promise<boolean> {
 	const staged = join(dirname(path), `.pi-page-${randomUUID()}.tmp`);
@@ -66,13 +81,19 @@ export async function createPageFile(path: string, content: string, guard: () =>
 	// expose a partial write. Never unlink the final name on failure: another
 	// editor could already have replaced it.
 	guard();
-	try {
-		await writeFile(path, content, { flag: 'wx', encoding: 'utf8' });
-		return true;
-	} catch (error) {
+	let target;
+	try { target = await open(path, 'wx'); }
+	catch (error) {
 		if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
 		throw error;
 	}
+	try {
+		try { await target.writeFile(content, 'utf8'); }
+		finally { await target.close(); }
+	} catch (error) {
+		throw new IncompletePageWriteError(path, error);
+	}
+	return true;
 }
 
 /**

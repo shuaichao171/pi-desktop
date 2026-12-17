@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { WorkbenchService } from '../packages/desktop/src/main/workbenchService.ts';
 
-// Exercise the portable publication path on Windows CI too. Only the hard
-// link is simulated; the directory, exclusive creates and collisions are real.
+// Exercise the portable publication path on Windows CI too. Use real
+// directories and exclusive creates, injecting only the requested failures.
 async function fixture(t, onLink) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'pi-desktop-page-volume-'));
   const service = new WorkbenchService(() => root, () => {});
@@ -57,6 +57,49 @@ test('a creator arriving while the hard link fails keeps its own file', async t 
   assert.deepEqual(result, { saved: false, reason: 'save-as' });
   assert.equal(await readFile(join(root, 'copy.md'), 'utf8'), 'External copy');
   assert.deepEqual(await readdir(root), ['copy.md']);
+});
+
+test('a failed fallback write warns about the incomplete copy and lets the draft be saved elsewhere', async t => {
+  const { root, service } = await fixture(t, async () => { throw failure('ENOTSUP'); });
+  const open = fs.open;
+  const draft = '第一段\n第二段\n';
+  const diskFull = failure('ENOSPC');
+  const mock = t.mock.method(fs, 'open', async (path, ...args) => {
+    if (path === join(root, 'denied.md')) throw failure('EACCES');
+    const handle = await open(path, ...args);
+    if (path === join(root, 'partial.md')) {
+      assert.equal(args[0], 'wx');
+      const write = handle.writeFile.bind(handle);
+      handle.writeFile = async content => {
+        await write(content.slice(0, content.length / 2));
+        throw diskFull;
+      };
+    } else if (path === join(root, 'empty.md')) {
+      handle.writeFile = async () => { throw failure('EIO'); };
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+
+  const save = file => service.writeWorkspaceFile(file, draft, { overwrite: false });
+  await assert.rejects(save('partial.md'), error => {
+    assert.match(error.message, /partial\.md/);
+    assert.match(error.message, /可能为空或不完整/);
+    assert.match(error.message, /请勿.*备份/);
+    assert.match(error.message, /草稿已保留/);
+    assert.match(error.message, /ENOSPC/);
+    assert.equal(error.code, 'ENOSPC');
+    assert.equal(error.cause, diskFull);
+    return true;
+  });
+  assert.equal(await readFile(join(root, 'partial.md'), 'utf8'), '第一段\n');
+  await assert.rejects(save('empty.md'), /empty\.md.*请勿用作备份.*EIO/);
+  assert.equal(await readFile(join(root, 'empty.md'), 'utf8'), '');
+  assert.deepEqual((await readdir(root)).sort(), ['empty.md', 'partial.md']);
+  assert.equal((await save('retry.md')).saved, true);
+  assert.equal(await readFile(join(root, 'retry.md'), 'utf8'), draft);
+  await assert.rejects(save('denied.md'), { code: 'EACCES', message: 'EACCES' });
 });
 
 test('a failed link cannot bypass a workspace switch or mask an I/O failure', async t => {

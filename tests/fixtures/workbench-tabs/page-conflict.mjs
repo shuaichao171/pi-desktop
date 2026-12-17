@@ -1,5 +1,7 @@
 // node tests/fixtures/model-settings/run.mjs --run --scenario=../workbench-tabs/page-conflict.mjs
 // The renderer edits a restored Markdown tab against an entirely in-memory disk.
+import { IncompletePageWriteError } from '../../../packages/desktop/src/main/exclusivePageFile.ts';
+
 function installPageFixture() {
   const { snapshot } = window.__modelReview;
   const path = '迭代计划.md';
@@ -89,4 +91,19 @@ export default async function pageConflictScenario(review) {
   await review.waitFor(`!${dirty} && !document.querySelector('${conflict}')`);
   await review.assert(`${writes}.length === 6 && ${writes}[5].overwrite === false && ${disk}.content === '外部排期已更新' && ${state}.files['迭代计划-草稿.md']?.content === ${JSON.stringify(copy)}`, 'Save As creates a separate copy and preserves the external version');
   await review.screenshot('page-save-conflict-copy');
+
+  // Only the error message survives IPC. Check both ways of creating a copy.
+  await review.fill(title, '新计划.md');
+  for (const [method, action, path] of [
+    ['writeWorkspaceFile', save, '/project/新计划.md'],
+    ['exportWorkspacePage', exportCopy, '/exports/新计划.md'],
+  ]) {
+    const message = new IncompletePageWriteError(path, new Error('ENOSPC')).message;
+    await review.evaluate(`window.piDesktop.${method} = async () => { throw new Error(${JSON.stringify(message)}); }; true`);
+    await review.click(action);
+    const alert = `document.querySelector('.pd-workbench-page-status.is-error')?.textContent`;
+    await review.waitFor(`${alert}?.includes(${JSON.stringify(path)})`);
+    await review.assert(`${alert}.includes('请勿用作备份') && ${dirty} && ${value} === ${JSON.stringify(copy)}`, 'A partial write warns against using the copy as a backup and keeps the draft unsaved');
+  }
+  await review.screenshot('page-incomplete-copy');
 }
