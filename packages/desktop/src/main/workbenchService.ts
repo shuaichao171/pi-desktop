@@ -3,11 +3,12 @@ import { execFile, spawn, type ChildProcessWithoutNullStreams, type ExecFileExce
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdtempSync } from 'node:fs';
-import { lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { detectEditors, launchEditor, type DetectedEditor } from './editorCatalog.ts';
+import { createPageFile, withExclusivePageFile } from './exclusivePageFile.ts';
 import { canonicalRealpath, isBeneath, resolveBeneathRoot } from './workspaceBeneath.ts';
 import type { WorkspaceBranches, WorkspaceCommandEvent, WorkspaceEntry, WorkspaceEntryPage, WorkspaceFileSnapshot, WorkspaceFileWriteOptions, WorkspaceFileWriteResult, WorkspaceGitCheckoutIssue, WorkspaceGitCheckoutResult, WorkspaceGitGraphCommit, WorkspaceGitLogEntry, WorkspaceGitPushExpectation, WorkspaceGitPushTarget, WorkspaceGitSyncResult, WorkspaceGitStatus, WorkspaceOpener, WorkspaceProjectNickname } from '@pidesktop/shared';
 
@@ -481,8 +482,7 @@ export class WorkbenchService {
 		if (!(await stat(parent)).isDirectory()) throw new Error('目标目录不是文件夹');
 		const target = resolve(parent, fileName);
 		if (!isBeneath(root, target)) throw new Error('目标不属于当前工作区');
-		// Two open page tabs can save the same path concurrently. Serialize the
-		// check and write so the second save observes the first one's revision.
+		// Queue Pi saves so a second tab sees the new revision instead of a busy handle.
 		const write = this.pageWrites.then(async () => {
 			await this.mutateGuard(generation, approvedCwd, root);
 			return this.savePage(target, content, options, () => this.assertCurrentWorkspace(generation, approvedCwd));
@@ -492,33 +492,27 @@ export class WorkbenchService {
 	}
 
 	private async savePage(target: string, content: string, { overwrite, expectedRevision }: WorkspaceFileWriteOptions, guard: () => void): Promise<WorkspaceFileWriteResult> {
-		let existing = await lstat(target).catch((error: unknown) => {
+		const existing = await lstat(target).catch((error: unknown) => {
 			if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
 			throw error;
 		});
 		if (!existing) {
 			if (typeof expectedRevision === 'string') return { saved: false, reason: 'conflict', revision: null };
-			guard();
-			try {
-				await writeFile(target, content, { encoding: 'utf8', flag: 'wx' });
-				return { saved: true, revision: fileRevision(content) };
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-				// A concurrent creator won. Bind any confirmation to its new contents.
-				existing = await lstat(target);
-				overwrite = false;
-			}
+			return await createPageFile(target, content, guard)
+				? { saved: true, revision: fileRevision(content) }
+				: { saved: false, reason: 'save-as' };
 		}
 		if (existing.isSymbolicLink() || !existing.isFile()) throw new Error('目标不是可写文件');
-		if (overwrite === false || expectedRevision !== undefined) {
-			if (existing.size > MAX_PREVIEW_BYTES) throw new Error('目标文件超过 1 MB，无法核对版本，请更换文件名另存。');
-			const revision = fileRevision(await readFile(target));
-			if (overwrite === false) return { saved: false, reason: 'exists', revision };
+		const result = await withExclusivePageFile<WorkspaceFileWriteResult>(target, MAX_PREVIEW_BYTES, async (original, replace) => {
+			const revision = fileRevision(original);
+			if (expectedRevision === null) return { saved: false, reason: 'conflict', revision };
+			if (overwrite === false || expectedRevision === undefined) return { saved: false, reason: 'exists', revision };
 			if (revision !== expectedRevision) return { saved: false, reason: 'conflict', revision };
-		}
-		guard();
-		await writeFile(target, content, 'utf8');
-		return { saved: true, revision: fileRevision(content) };
+			guard();
+			await replace(Buffer.from(content, 'utf8'));
+			return { saved: true, revision: fileRevision(content) };
+		});
+		return result ?? { saved: false, reason: 'save-as' };
 	}
 
 	/** Renames a file or folder inside its directory (4.6). */

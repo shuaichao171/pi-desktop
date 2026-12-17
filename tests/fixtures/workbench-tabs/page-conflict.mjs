@@ -7,7 +7,7 @@ function installPageFixture() {
   localStorage.setItem('pi-desktop.workbench-tabs.v1', JSON.stringify([[snapshot.cwd, { activeId: tab.id, tabs: [tab] }]]));
   localStorage.setItem('pi-desktop.workbench-width', '420');
 
-  const state = window.__pageReview = { files: {}, writes: [] };
+  const state = window.__pageReview = { files: {}, writes: [], busy: false };
   state.externalEdit = (content, version) => { state.files[path] = { content, revision: version.repeat(64) }; };
   state.externalEdit('# 迭代计划\n\n周一整理反馈。', 'a');
   window.piDesktop.readWorkspaceFileSnapshot = async name => structuredClone(state.files[name]);
@@ -15,6 +15,7 @@ function installPageFixture() {
   window.piDesktop.writeWorkspaceFile = async (name, content, options = {}) => {
     state.writes.push({ name, ...options });
     const current = state.files[name]?.revision ?? null;
+    if (current && state.busy) return { saved: false, reason: 'save-as' };
     if (current && options.overwrite === false) return { saved: false, reason: 'exists', revision: current };
     if (options.expectedRevision !== undefined && options.expectedRevision !== current) {
       return { saved: false, reason: 'conflict', revision: current };
@@ -64,11 +65,16 @@ export default async function pageConflictScenario(review) {
   await review.click(save);
   await waitForConflict();
   await review.assert(`${writes}[3].expectedRevision === ${JSON.stringify(savedRevision)}`, 'Later edits are checked against the revision returned by the successful write');
+  await review.evaluate(`${state}.busy = true`);
+  await review.click(overwrite);
+  await review.waitFor(`document.querySelector('${conflict}')?.textContent.includes('无法安全覆盖')`);
+  await review.assert(`!document.querySelector('${overwrite}') && ${dirty} && ${value} === ${JSON.stringify(copy)} && ${disk}.content === '外部排期已更新'`, 'A busy file refuses even confirmed overwrites and keeps the draft intact');
+  await review.screenshot('page-save-as-required');
   await review.click(`${conflict} [data-action="save-as"]`);
   await review.waitFor(`document.activeElement.matches('${title}')`);
   await review.fill(title, '迭代计划-草稿.md');
   await review.click(save);
   await review.waitFor(`!${dirty} && !document.querySelector('${conflict}')`);
-  await review.assert(`${writes}.length === 5 && ${writes}[4].overwrite === false && ${disk}.content === '外部排期已更新' && ${state}.files['迭代计划-草稿.md']?.content === ${JSON.stringify(copy)}`, 'Save As creates a separate copy and preserves the external version');
+  await review.assert(`${writes}.length === 6 && ${writes}[5].overwrite === false && ${disk}.content === '外部排期已更新' && ${state}.files['迭代计划-草稿.md']?.content === ${JSON.stringify(copy)}`, 'Save As creates a separate copy and preserves the external version');
   await review.screenshot('page-save-conflict-copy');
 }

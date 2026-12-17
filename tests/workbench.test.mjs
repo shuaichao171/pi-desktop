@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { test } from 'node:test';
@@ -706,6 +706,94 @@ test('checkout failures caused by local edits name the files and the way forward
   assert.equal(describeCheckoutFailure('fatal: invalid reference: x'), '切换分支失败：fatal: invalid reference: x');
 });
 
+test('a page save cannot race an external write or replacement after revision validation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-page-race-'));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => root, () => {});
+  const path = join(root, 'notes.md'), replacement = join(root, 'external.md');
+  try {
+    writeFileSync(path, 'Original');
+    writeFileSync(replacement, 'External replacement');
+    const { revision } = await service.readFileSnapshot('notes.md');
+    const savePage = service.savePage.bind(service);
+    let attempted = false;
+    // Run a second writer at the last workspace guard, after the hash matched.
+    service.savePage = (target, content, options, guard) => savePage(target, content, options, () => {
+      guard();
+      attempted = true;
+      assert.throws(() => writeFileSync(path, 'External edit'), { code: 'EBUSY' });
+      assert.throws(() => renameSync(replacement, path), { code: /^(EBUSY|EPERM|EACCES)$/ });
+    });
+    const result = await service.writeWorkspaceFile('notes.md', '草稿', { overwrite: true, expectedRevision: revision });
+    if (process.platform === 'win32') {
+      assert.equal(attempted, true);
+      assert.equal(result.saved, true);
+      assert.deepEqual(await service.readFileSnapshot('notes.md'), { content: '草稿', revision: result.revision });
+    } else {
+      assert.deepEqual(result, { saved: false, reason: 'save-as' });
+      assert.equal(readFileSync(path, 'utf8'), 'Original');
+    }
+    assert.equal(readFileSync(replacement, 'utf8'), 'External replacement');
+    writeFileSync(path, 'The lock was released');
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
+test('a competing editor with an open write handle forces Save As even for a matching revision', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-page-busy-'));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => root, () => {});
+  const path = join(root, 'notes.md');
+  try {
+    writeFileSync(path, 'Original');
+    const { revision } = await service.readFileSnapshot('notes.md');
+    const editor = openSync(path, 'r+');
+    try {
+      const result = await service.writeWorkspaceFile('notes.md', 'Draft', { overwrite: true, expectedRevision: revision });
+      assert.deepEqual(result, { saved: false, reason: 'save-as' });
+      assert.equal(readFileSync(path, 'utf8'), 'Original');
+      assert.equal((await service.writeWorkspaceFile('copy.md', 'Draft', { overwrite: false })).saved, true);
+      assert.equal(readFileSync(join(root, 'copy.md'), 'utf8'), 'Draft');
+    } finally { closeSync(editor); }
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
+test('exclusive page writes use byte lengths and can grow or truncate to empty', { skip: process.platform !== 'win32' }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-page-size-'));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => root, () => {});
+  const file = '计划.md';
+  try {
+    const created = await service.writeWorkspaceFile(file, '');
+    let expectedRevision = created.revision;
+    for (const content of ['🌱'.repeat(256 * 1024), '更新', '']) {
+      const result = await service.writeWorkspaceFile(file, content, { overwrite: true, expectedRevision });
+      assert.equal(result.saved, true);
+      const snapshot = await service.readFileSnapshot(file);
+      assert.equal(snapshot.revision, result.revision);
+      assert.equal(snapshot.content, content);
+      expectedRevision = result.revision;
+    }
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
+test('a concurrent creator wins even when the editor was authorized to recreate a missing page', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-page-create-'));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => root, () => {});
+  const path = join(root, 'notes.md');
+  try {
+    const savePage = service.savePage.bind(service);
+    service.savePage = (target, content, options, guard) => savePage(target, content, options, () => {
+      guard();
+      writeFileSync(path, 'External creation', { flag: 'wx' });
+    });
+    const result = await service.writeWorkspaceFile('notes.md', 'Draft', { overwrite: false, expectedRevision: null });
+    assert.deepEqual(result, { saved: false, reason: 'save-as' });
+    assert.equal(readFileSync(path, 'utf8'), 'External creation');
+    assert.deepEqual(readdirSync(root), ['notes.md']);
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
 test('a stale page revision cannot overwrite later disk edits, including a second edit during confirmation', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-desktop-page-revision-'));
   const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
@@ -718,6 +806,15 @@ test('a stale page revision cannot overwrite later disk edits, including a secon
     const save = expectedRevision => service.writeWorkspaceFile('notes.md', 'Draft', { overwrite: true, expectedRevision });
     writeFileSync(path, 'Edit');
     const collision = await save(original);
+    if (process.platform !== 'win32') {
+      assert.deepEqual(collision, { saved: false, reason: 'save-as' });
+      assert.equal(readFileSync(path, 'utf8'), 'Edit');
+      unlinkSync(path);
+      assert.deepEqual(await save(original), { saved: false, reason: 'conflict', revision: null });
+      assert.equal((await save(null)).saved, true);
+      assert.equal(readFileSync(path, 'utf8'), 'Draft');
+      return;
+    }
     assert.equal(collision.reason, 'conflict');
     assert.equal(readFileSync(path, 'utf8'), 'Edit');
     writeFileSync(path, 'More');
@@ -747,14 +844,21 @@ test('writeWorkspaceFile saves UTF-8 notes inside the workspace, honors overwrit
     assert.equal(created.saved, true);
     assert.match(created.revision, /^[a-f0-9]{64}$/);
     assert.equal(await service.readFile('notes.md'), '# Hello\n\nSaved note.');
-    // Exclusive create refuses to clobber an existing file while keeping original contents untouched.
-    assert.deepEqual(await service.writeWorkspaceFile('notes.md', 'Overwritten?', { overwrite: false }), { saved: false, reason: 'exists', revision: created.revision });
+    // No combination of legacy flags may replace a file without a revision.
+    for (const options of [undefined, { overwrite: true }, { overwrite: false }, { overwrite: false, expectedRevision: created.revision }]) {
+      assert.deepEqual(await service.writeWorkspaceFile('notes.md', 'Overwritten?', options), process.platform === 'win32'
+        ? { saved: false, reason: 'exists', revision: created.revision } : { saved: false, reason: 'save-as' });
+    }
     assert.equal(await service.readFile('notes.md'), '# Hello\n\nSaved note.');
-    // Explicit overwrite updates the file.
-    const updated = await service.writeWorkspaceFile('notes.md', 'Confirmed update', { overwrite: true });
-    assert.equal(updated.saved, true);
-    assert.notEqual(updated.revision, created.revision);
-    assert.equal(await service.readFile('notes.md'), 'Confirmed update');
+    const updated = await service.writeWorkspaceFile('notes.md', 'Confirmed update', { overwrite: true, expectedRevision: created.revision });
+    if (process.platform === 'win32') {
+      assert.equal(updated.saved, true);
+      assert.notEqual(updated.revision, created.revision);
+      assert.equal(await service.readFile('notes.md'), 'Confirmed update');
+    } else {
+      assert.deepEqual(updated, { saved: false, reason: 'save-as' });
+      assert.equal(await service.readFile('notes.md'), '# Hello\n\nSaved note.');
+    }
     assert.equal((await service.writeWorkspaceFile('docs/plan.md', 'Updated plan')).saved, true);
     assert.equal(await service.readFile('docs/plan.md'), 'Updated plan');
     await assert.rejects(service.writeWorkspaceFile('../escape.md', 'nope'), /无效|工作区/);

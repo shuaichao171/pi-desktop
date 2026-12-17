@@ -49,6 +49,11 @@ test('workspace page IPC checks the read revision and serializes overlapping sav
   await assert.rejects(async () => write(event, file, 'invalid', { expectedRevision: 42 }), /文件版本无效/);
   const contents = ['first draft', 'second draft'];
   const saves = await Promise.all(contents.map(content => write(event, file, content, { overwrite: true, expectedRevision: snapshot.revision })));
+  if (process.platform !== 'win32') {
+    assert.deepEqual(saves, contents.map(() => ({ saved: false, reason: 'save-as' })));
+    assert.equal(await read(event, file), snapshot.content);
+    return;
+  }
   const winner = saves.findIndex(result => result.saved);
   assert.notEqual(winner, -1);
   assert.deepEqual(saves[1 - winner], { saved: false, reason: 'conflict', revision: saves[winner].revision });

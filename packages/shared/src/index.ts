@@ -964,13 +964,15 @@ export interface WorkspaceFileSnapshot {
 }
 
 export interface WorkspaceFileWriteOptions {
+  /** false always requests a new file. Overwriting also requires a matching revision and exclusive access. */
   overwrite?: boolean;
-  /** Replace only the revision seen by the editor. null requires the file to still be absent. */
+  /** The revision seen by the editor. null requires the file to still be absent. */
   expectedRevision?: string | null;
 }
 
 export type WorkspaceFileWriteResult =
   | { saved: true; revision: string }
+  | { saved: false; reason: 'save-as'; revision?: never }
   | { saved: false; reason: 'exists'; revision: string }
   | { saved: false; reason: 'conflict'; revision: string | null };
 
@@ -1357,7 +1359,7 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   readWorkspaceFileSnapshot?(relativePath: string): Promise<WorkspaceFileSnapshot>;
   /** Creates an empty file or folder inside a workspace directory (4.6). */
   createWorkspaceEntry(parentPath: string, name: string, kind: 'file' | 'directory'): Promise<void>;
-  /** Writes UTF-8 text content into a file inside the active workspace. Pass `{ overwrite: false }` to refuse replacing an existing file atomically. */
+  /** Saves a UTF-8 page. Keep the draft and choose a new path if the host returns 'save-as'. */
   writeWorkspaceFile?(
     relativePath: string,
     content: string,

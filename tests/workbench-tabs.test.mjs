@@ -459,6 +459,66 @@ test('WorkbenchPageView preserves the pending draft and requires confirmation of
 	assert.equal(restored.getTab().dirty, false);
 });
 
+test('WorkbenchPageView keeps a blocked draft attached to its original revision until a separate copy is saved', async () => {
+	const base = 'a'.repeat(64), saved = 'b'.repeat(64);
+	const writes = [];
+	const draft = { id: 'blocked', kind: 'page', title: 'notes.md', path: 'notes.md', pathSaved: true, diskRevision: base, content: 'Draft', dirty: true };
+	const view = mountPageView(draft, {
+		async writeWorkspaceFile(path, content, options) {
+			writes.push({ path, content, ...options });
+			return path === 'notes.md' ? { saved: false, reason: 'save-as' } : { saved: true, revision: saved };
+		},
+	});
+	const save = async () => {
+		view.findButtons(view.render()).find(b => b.props.className === 'pd-workbench-page-save').props.onClick();
+		await new Promise(setImmediate);
+		return view.render();
+	};
+	const blocked = await save();
+	assert.deepEqual(view.getTab(), draft);
+	assert.ok(view.findAllText(blocked).includes('workbenchTabs.pageSaveAsRequired:{"path":"notes.md"}'));
+	const actions = view.findButtons(blocked).filter(b => b.props.className?.includes('pd-workbench-page-status-btn'));
+	assert.deepEqual(actions.map(b => b.props.children), ['workbenchTabs.pageSaveAs', 'workbenchTabs.pageCancelOverwrite']);
+	actions[0].props.onClick();
+	assert.equal(writes.length, 1);
+	view.findByType('input', view.render())[0].props.onChange({ target: { value: 'copy.md' } });
+	assert.deepEqual(view.getTab(), { ...draft, title: 'copy.md' });
+	await save();
+	assert.deepEqual(writes[1], { path: 'copy.md', content: 'Draft', overwrite: false, expectedRevision: undefined });
+	assert.deepEqual(view.getTab(), { ...draft, title: 'copy.md', path: 'copy.md', diskRevision: saved, dirty: false, truncated: false });
+});
+
+test('WorkbenchPageView never offers a blind overwrite when a legacy bridge omits the collision revision', async () => {
+	const view = mountPageView({ id: 'legacy', kind: 'page', title: 'notes.md', content: 'Draft', dirty: true }, {
+		async writeWorkspaceFile() { return { saved: false, reason: 'exists' }; },
+	});
+	view.findButtons(view.render()).find(b => b.props.className === 'pd-workbench-page-save').props.onClick();
+	await new Promise(setImmediate);
+	const buttons = view.findButtons(view.render());
+	assert.ok(buttons.some(b => b.props['data-action'] === 'save-as'));
+	assert.equal(buttons.some(b => b.props.className?.includes('is-danger')), false);
+	assert.equal(view.getTab().path, undefined);
+	assert.equal(view.getTab().dirty, true);
+});
+
+test('WorkbenchPageView recreates a missing file only if the path is still free', async () => {
+	const writes = [];
+	const draft = { id: 'missing', kind: 'page', title: 'notes.md', path: 'notes.md', pathSaved: true, diskRevision: 'a'.repeat(64), content: 'Draft', dirty: true };
+	const view = mountPageView(draft, {
+		async writeWorkspaceFile(path, content, options) {
+			writes.push({ ...options });
+			return writes.length === 1 ? { saved: false, reason: 'conflict', revision: null } : { saved: false, reason: 'save-as' };
+		},
+	});
+	view.findButtons(view.render()).find(b => b.props.className === 'pd-workbench-page-save').props.onClick();
+	await new Promise(setImmediate);
+	view.findButtons(view.render()).find(b => b.props.children === 'workbenchTabs.pageRecreate').props.onClick();
+	await new Promise(setImmediate);
+	assert.deepEqual(writes[1], { overwrite: false, expectedRevision: null });
+	assert.deepEqual(view.getTab(), draft);
+	assert.ok(view.findAllText(view.render()).some(text => text.includes('workbenchTabs.pageSaveAsRequired')));
+});
+
 test('WorkbenchPageView requires explicit overwrite confirmation on first save collision and keeps unsaved path unbound', async () => {
 	const writes = [];
 	const bridge = {
@@ -507,7 +567,7 @@ test('WorkbenchPageView hydrates saved clean pages from disk and guards truncate
 		},
 		async writeWorkspaceFile(path, content, options) {
 			writes.push({ path, content, options: options ? { overwrite: options.overwrite } : undefined });
-			return options?.overwrite === false ? { saved: false, reason: 'exists' } : { saved: true };
+			return options?.overwrite === false ? { saved: false, reason: 'exists', revision: 'a'.repeat(64) } : { saved: true };
 		},
 	};
 
@@ -559,7 +619,7 @@ test('WorkbenchPageView discards a delayed save collision after the target is re
 	tree = view.render();
 	view.findByType('input', tree)[0].props.onChange({ target: { value: 'B.md' } });
 	view.render();
-	resolveWrite({ saved: false, reason: 'exists' });
+	resolveWrite({ saved: false, reason: 'exists', revision: 'a'.repeat(64) });
 	await new Promise((resolve) => setImmediate(resolve));
 	tree = view.render();
 	assert.equal(confirm(tree), undefined, 'A.md collision must not authorize overwriting B.md');
@@ -572,7 +632,7 @@ test('WorkbenchPageView discards a delayed save collision after the target is re
 		{ path: 'A.md', content: 'Draft', overwrite: false },
 		{ path: 'B.md', content: 'Draft', overwrite: false },
 	]);
-	resolveWrite({ saved: false, reason: 'exists' });
+	resolveWrite({ saved: false, reason: 'exists', revision: 'b'.repeat(64) });
 	await new Promise((resolve) => setImmediate(resolve));
 	tree = view.render();
 	assert.ok(view.findAllText(tree).includes('workbenchTabs.pageExistsConfirm:{"path":"B.md"}'));
@@ -590,7 +650,7 @@ test('WorkbenchPageView refuses an old overwrite action after the target changes
 	const bridge = {
 		async writeWorkspaceFile(path, content, options) {
 			writes.push({ path, content, overwrite: options.overwrite });
-			return { saved: false, reason: 'exists' };
+			return { saved: false, reason: 'exists', revision: 'a'.repeat(64) };
 		},
 	};
 	const view = mountPageView({ id: 'p-stale-confirm', kind: 'page', title: 'A.md', content: 'Draft', dirty: true }, bridge);
@@ -625,7 +685,7 @@ test('WorkbenchPageView binds confirmation to the normalized path and saves the 
 	view.findByType('input', tree)[0].props.onChange({ target: { value: 'docs/A.md' } });
 	view.findByType('textarea', tree)[0].props.onChange({ target: { value: 'v2' } });
 	view.render();
-	resolveWrite({ saved: false, reason: 'exists' });
+	resolveWrite({ saved: false, reason: 'exists', revision: 'a'.repeat(64) });
 	await new Promise((resolve) => setImmediate(resolve));
 	tree = view.render();
 	assert.ok(view.findAllText(tree).includes('workbenchTabs.pageExistsConfirm:{"path":"docs/A.md"}'));
@@ -728,7 +788,7 @@ test('legacy drafts without revisions confirm before overwriting even with a pre
 	const bridge = {
 		async writeWorkspaceFile(path, content, options) {
 			writes.push({ path, content, options: options ? { overwrite: options.overwrite } : undefined });
-			return options?.overwrite === false ? { saved: false, reason: 'exists' } : { saved: true };
+			return options?.overwrite === false ? { saved: false, reason: 'exists', revision: 'a'.repeat(64) } : { saved: true };
 		},
 	};
 	const flush = async () => { for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve)); };

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import type { AgentBridge, WorkspaceEntry } from '@pidesktop/shared';
+import type { AgentBridge, WorkspaceEntry, WorkspaceFileWriteResult } from '@pidesktop/shared';
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
 import { normalizeWebUrlInput, normalizeWorkspaceRelativePath, webTabTitle, type WorkbenchTabItem } from '../workbenchTabs';
@@ -246,7 +246,13 @@ export function WorkbenchLauncherView({
 	);
 }
 
-type PendingOverwrite = { path: string; revision?: string | null; conflict: boolean };
+type PageSavePrompt = { path: string } & Extract<WorkspaceFileWriteResult, { saved: false }>;
+
+function pageSaveMessage(prompt: PageSavePrompt) {
+	if (prompt.reason === 'save-as') return 'workbenchTabs.pageSaveAsRequired';
+	if (prompt.reason === 'exists') return 'workbenchTabs.pageExistsConfirm';
+	return prompt.revision === null ? 'workbenchTabs.pageMissing' : 'workbenchTabs.pageConflict';
+}
 
 async function readPage(bridge: AgentBridge, path: string) {
 	return bridge.readWorkspaceFileSnapshot
@@ -272,7 +278,7 @@ export function WorkbenchPageView({
 	const bridge = useChatStore((s) => s.bridge);
 	const [mode, setMode] = useState<'edit' | 'preview'>('edit');
 	const [saving, setSaving] = useState(false);
-	const [confirmation, setConfirmation] = useState<PendingOverwrite | null>(null);
+	const [confirmation, setConfirmation] = useState<PageSavePrompt | null>(null);
 	const titleRef = useRef<HTMLInputElement>(null);
 	const [status, setStatus] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
 	const [loadingDisk, setLoadingDisk] = useState(Boolean(tab.path && tab.content === undefined));
@@ -330,7 +336,7 @@ export function WorkbenchPageView({
 		}
 	}
 
-	async function saveToWorkspace(confirmed?: PendingOverwrite) {
+	async function saveToWorkspace(confirmed?: { path: string; revision: string | null }) {
 		if (!canWrite || saving || loadingDisk || needsDiskLoad) return;
 		const current = tabRef.current;
 		const target = normalizeWorkspaceRelativePath(current.title);
@@ -345,7 +351,8 @@ export function WorkbenchPageView({
 		// Legacy drafts without a base revision and truncated drafts must still prompt on collision.
 		const ownsTarget = Boolean(current.pathSaved && current.path && normalizeWorkspaceRelativePath(current.path) === target);
 		const expectedRevision = confirmed ? confirmed.revision : ownsTarget && !current.truncated ? current.diskRevision : undefined;
-		const overwrite = Boolean(confirmed) || expectedRevision !== undefined;
+		// Recreating a missing file is also a create-only operation.
+		const overwrite = typeof expectedRevision === 'string';
 		setSaving(true);
 		setStatus(null);
 		setConfirmation(null);
@@ -354,7 +361,10 @@ export function WorkbenchPageView({
 			if (result && !result.saved) {
 				// A rename while the write was pending invalidates that target's collision.
 				if (normalizeWorkspaceRelativePath(tabRef.current.title) === target) {
-					setConfirmation({ path: target, revision: result.revision, conflict: result.reason === 'conflict' });
+					// A legacy bridge may report a collision without a revision to confirm.
+					setConfirmation(result.reason === 'save-as' || result.revision === undefined
+						? { path: target, saved: false, reason: 'save-as' }
+						: { ...result, path: target });
 				}
 				return;
 			}
@@ -450,22 +460,24 @@ export function WorkbenchPageView({
 				</div>
 			)}
 			{confirmation && (
-				<div className="pd-workbench-page-status is-warning" role="alert" data-save-conflict={confirmation.conflict || undefined}>
-					<span>{t(!confirmation.conflict ? 'workbenchTabs.pageExistsConfirm' : confirmation.revision === null ? 'workbenchTabs.pageMissing' : 'workbenchTabs.pageConflict', { path: confirmation.path })}</span>
+				<div className="pd-workbench-page-status is-warning" role="alert" data-save-conflict={confirmation.reason !== 'exists' || undefined}>
+					<span>{t(pageSaveMessage(confirmation), { path: confirmation.path })}</span>
 					<span className="pd-workbench-page-status-actions">
 						<button type="button" className="pd-workbench-page-status-btn" data-action="save-as" onClick={() => {
 							setConfirmation(null);
 							titleRef.current?.focus();
 							titleRef.current?.select();
 						}}>{t('workbenchTabs.pageSaveAs')}</button>
-						<button
-							type="button"
-							className="pd-workbench-page-status-btn is-danger"
-							disabled={saving}
-							onClick={() => void saveToWorkspace(confirmation)}
-						>
-							{t(confirmation.revision === null ? 'workbenchTabs.pageRecreate' : 'workbenchTabs.pageConfirmOverwrite')}
-						</button>
+						{confirmation.reason !== 'save-as' && (
+							<button
+								type="button"
+								className="pd-workbench-page-status-btn is-danger"
+								disabled={saving}
+								onClick={() => void saveToWorkspace(confirmation)}
+							>
+								{t(confirmation.revision === null ? 'workbenchTabs.pageRecreate' : 'workbenchTabs.pageConfirmOverwrite')}
+							</button>
+						)}
 						<button
 							type="button"
 							className="pd-workbench-page-status-btn"
