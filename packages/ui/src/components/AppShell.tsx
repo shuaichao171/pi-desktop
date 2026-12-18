@@ -8,7 +8,8 @@ import { ConversationSummaryProvider } from './ConversationSummaryLayout';
 import { WorkbenchSubagentsProvider } from './WorkbenchSubagentsContext';
 import { WorkbenchLayout, WorkbenchLayoutContent } from './WorkbenchLayout';
 import { SubagentPanelButton } from './FleetCard';
-import { SPLIT_PANE_OPENED_EVENT, useSplitPaneRegions } from './splitPaneRegions';
+import { useSplitPaneRegions } from './splitPaneRegions';
+import { useSideChats } from './useSideChats';
 import { ScopedErrorBoundary } from './ScopedErrorBoundary';
 import { ActivityBar } from './ActivityBar';
 import { TopBar } from './TopBar';
@@ -33,7 +34,6 @@ import { resultFileSessionSnapshot, sameResultFileSession, type ResultFileSessio
 import { installInputModality } from '../inputModality';
 import { clampWorkbenchWidth, isWorkbenchOverlay } from '../workbenchReading';
 import type { WorkbenchOpenRequest, WorkbenchTab, WorkbenchTabRequest } from './WorkbenchSidePane';
-import { operationFeedback, runWithFeedback } from '../operationFeedback';
 import { useChatStore } from '../store';
 import { bindingKeysFor, matchesShortcut } from '../shortcuts/bindings';
 import { useT } from '../i18n';
@@ -551,22 +551,10 @@ export function AppShell() {
 		setWorkbenchOpen(true);
 		setWorkbenchRequest({ cwd: target.cwd, path: target.path, fileTarget: target, origin, requestId: ++navigationRequest.current });
 	}
-	function openSideChat(): void {
-		const state = useChatStore.getState();
-		const targetCwd = state.cwd;
-		if (!targetCwd || typeof state.bridge?.openSplitPane !== 'function') {
-			operationFeedback.show({ id: 'side-chat:unsupported', kind: 'warning', title: t('workbenchTabs.sideChat'), detail: t('workbenchTabs.sideChatUnsupported') });
-			return;
-		}
-		void runWithFeedback({
-			id: `side-chat:${targetCwd}`,
-			title: t('workbenchTabs.sideChat'),
-			run: async () => {
-				const paneId = await state.bridge!.openSplitPane!(targetCwd);
-				window.dispatchEvent(new CustomEvent(SPLIT_PANE_OPENED_EVENT, { detail: paneId }));
-			},
-		});
-	}
+	const { sideChats, sideChatRequest, openSideChat } = useSideChats(!paneMode && !paiMode, () => {
+		setMainView('chat');
+		setWorkbenchOpen(true);
+	});
 	function openModelManagement(target: ModelManagementTarget): void {
 		setModelManagementTarget(target);
 		setSettingsInitialPage(target.kind === 'agents' ? 'agents' : 'model');
@@ -602,7 +590,8 @@ export function AppShell() {
 	const [notificationTarget, setNotificationTarget] = useState<HTMLDivElement | null>(null);
 	if (paneMode) return (
 		<ExtensionDialogHost chatVisible notificationTarget={notificationTarget} globalNotices={PAI_GLOBAL_NOTICES}>
-			<div className="pd-app-shell is-pane">
+			<div className={`pd-app-shell is-pane${appInfo?.sideChat ? ' is-side-chat' : ''}`}>
+				{!appInfo?.sideChat && <>
 				<LoadedSessionSwitcher paneMode enabled={loadedSessionsVisible} onNavigate={() => {}} />
 				<ConversationHeader cwd={conversationCwd} title={currentTitle} sessionPath={conversationPath} branches={branchCount} paneMode closeLabel={t('pane.hide')} onClose={() => {
 					// Closing a pane only hides it; it is closed for real from "Loaded sessions".
@@ -610,6 +599,7 @@ export function AppShell() {
 					if (bridge?.setSplitPaneHidden) void bridge.setSplitPaneHidden(true).catch(() => {});
 					else void bridge?.closeSplitPane?.().catch(() => { /* Confirm canceled. */ });
 				}} />
+				</>}
 				<div className="pd-main-view">
 				<div className="pd-chat-view-host"><ChatView compact navigationError={navigation.error} onOpenModelManagement={openModelManagement} /></div>
 				<div className="pd-notification-center"><div ref={setNotificationTarget} className="pd-extension-notification-slot" /></div>
@@ -676,7 +666,7 @@ export function AppShell() {
 				setSidebarWidth((value) => Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, value + (event.key === 'ArrowRight' ? 16 : -16))));
 			}} />}
 			<div className="pd-main-view">
-			<div className="pd-chat-view-host" hidden={mainView !== 'chat'} inert={mainView !== 'chat'}><ConversationSummaryProvider workbenchOpen={workbenchOpen} workbenchOverlay={workbenchOverlay}><ConversationHeader cwd={conversationCwd} title={currentTitle} sessionPath={conversationPath} branches={branchCount} onOpenCommit={() => setCommitOpen(true)} workbenchOpen={workbenchOpen} onToggleWorkbench={() => setWorkbenchOpen((value) => !value)} workbenchToggleRef={workbenchToggleRef} onOpenChanges={() => openWorkbenchTab('git')} onOpenSideChat={openSideChat} onOpenTerminal={() => openWorkbenchTab('terminal')} onOpenMcpSettings={() => { setSidebarDrawer(null); setSettingsInitialPage('mcp'); setSettingsOpen(true); }} onOpenPlugins={() => openActivityView('plugins')} /><ScopedErrorBoundary scope="conversation" resetKeys={[conversationCwd, conversationId, conversationPath]}><ChatView onOpenModelManagement={openModelManagement} searchTarget={searchMessageTarget} navigationError={navigation.error} /></ScopedErrorBoundary><SplitDropZone /></ConversationSummaryProvider></div>
+			<div className="pd-chat-view-host" hidden={mainView !== 'chat'} inert={mainView !== 'chat'}><ConversationSummaryProvider workbenchOpen={workbenchOpen} workbenchOverlay={workbenchOverlay}><ConversationHeader cwd={conversationCwd} title={currentTitle} sessionPath={conversationPath} branches={branchCount} onOpenCommit={() => setCommitOpen(true)} workbenchOpen={workbenchOpen} onToggleWorkbench={() => setWorkbenchOpen((value) => !value)} workbenchToggleRef={workbenchToggleRef} onOpenChanges={() => openWorkbenchTab('git')} sideChats={sideChats} onOpenSideChat={openSideChat} onOpenTerminal={() => openWorkbenchTab('terminal')} onOpenMcpSettings={() => { setSidebarDrawer(null); setSettingsInitialPage('mcp'); setSettingsOpen(true); }} onOpenPlugins={() => openActivityView('plugins')} /><ScopedErrorBoundary scope="conversation" resetKeys={[conversationCwd, conversationId, conversationPath]}><ChatView onOpenModelManagement={openModelManagement} searchTarget={searchMessageTarget} navigationError={navigation.error} /></ScopedErrorBoundary><SplitDropZone /></ConversationSummaryProvider></div>
 			<SessionDragGhost />
 			{/* Split pane placeholders: the chat and every pane share the row evenly;
 			   each native pane view is glued to its region by useSplitPaneRegions. */}
@@ -696,7 +686,7 @@ export function AppShell() {
 			<button type="button" className={`pd-workbench-scrim${layout.overlay && workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-label={t('app.closeWorkbench')} aria-hidden={!layout.overlay || !workbenchOpen || mainView !== 'chat'} inert={!layout.overlay || !workbenchOpen || mainView !== 'chat'} tabIndex={-1} onClick={closeWorkbench} />
 			{/* Reserve the tab width during the lazy import so releasing the summary
 			    and opening tabs remain one layout change on their first use too. */}
-			<ScopedErrorBoundary scope="workbench" resetKeys={[workbenchRequest?.cwd, workbenchRequest?.requestId]}>{workbenchMounted && <Suspense fallback={<aside className={`pd-workbench${workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-hidden="true" inert />}><WorkbenchSidePane open={workbenchOpen && mainView === 'chat'} modal={layout.overlay && !settingsOpen && !searchOpen} suspended={settingsOpen} width={layout.width} maximumWidth={layout.maximumWidth} expanded={workbenchExpanded} onToggleExpanded={() => setWorkbenchExpanded((value) => !value)} onWidthChange={value => { setWorkbenchExpanded(false); const next = clampWorkbenchWidth(value, layout.viewportWidth, layout.occupiedWidth, layout.maximumWidth); if (workbenchImagePreview) setWorkbenchImageWidth(next); else setWorkbenchWidth(next); }} onResizing={setWorkbenchResizing} onClose={closeWorkbench} openRequest={workbenchRequest} terminalRequest={terminalRequest} tabRequest={workbenchTabRequest} onTabChange={setWorkbenchTab} onImagePreviewChange={setWorkbenchImagePreview} onOpenSideChat={openSideChat} /></Suspense>}</ScopedErrorBoundary>
+			<ScopedErrorBoundary scope="workbench" resetKeys={[workbenchRequest?.cwd, workbenchRequest?.requestId]}>{workbenchMounted && <Suspense fallback={<aside className={`pd-workbench${workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-hidden="true" inert />}><WorkbenchSidePane open={workbenchOpen && mainView === 'chat'} modal={layout.overlay && !settingsOpen && !searchOpen} suspended={settingsOpen || searchOpen || commitOpen || Boolean(windowClosePrompt) || (narrow && sidebarOpen)} width={layout.width} maximumWidth={layout.maximumWidth} expanded={workbenchExpanded} onToggleExpanded={() => setWorkbenchExpanded((value) => !value)} onWidthChange={value => { setWorkbenchExpanded(false); const next = clampWorkbenchWidth(value, layout.viewportWidth, layout.occupiedWidth, layout.maximumWidth); if (workbenchImagePreview) setWorkbenchImageWidth(next); else setWorkbenchWidth(next); }} onResizing={setWorkbenchResizing} onClose={closeWorkbench} openRequest={workbenchRequest} terminalRequest={terminalRequest} tabRequest={workbenchTabRequest} onTabChange={setWorkbenchTab} onImagePreviewChange={setWorkbenchImagePreview} sideChatRequest={sideChatRequest} sideChats={sideChats} onOpenSideChat={openSideChat} /></Suspense>}</ScopedErrorBoundary>
 			</>}</WorkbenchLayoutContent>
 			</div>
 			{commitOpen && mainView === 'chat' && <Suspense fallback={null}><ChatCommitDialog onClose={() => setCommitOpen(false)} /></Suspense>}

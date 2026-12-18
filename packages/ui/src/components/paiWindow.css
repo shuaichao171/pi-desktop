@@ -2,6 +2,14 @@
 
 /* Split pane (embedded WebContentsView) chrome. */
 .pd-app-shell.is-pane { display: flex; flex-direction: column; }
+.pd-side-chat-host { display: flex; flex: 1; min-height: 0; }
+.pd-side-chat-host > div, .pd-side-chat-empty {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  color: var(--pd-text-subtle); text-align: center; font-size: var(--pd-font-sm);
+}
+.pd-side-chat-empty { min-height: 100%; padding: 16px; }
+.pd-side-chat-empty h1 { margin: 14px 0 6px; color: var(--pd-text); font-size: 17px; font-weight: var(--pd-weight-medium); }
+.pd-side-chat-empty p { margin: 0; line-height: 1.6; text-wrap: balance; }
 
 /* Main-window side: reserved region + divider between the two panes. */
 /* The host only groups the regions in the DOM: the chat and each region are

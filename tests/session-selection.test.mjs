@@ -42,6 +42,7 @@ function mountSearch() {
       if (specifier === '../store') return { useChatStore: Object.assign((select) => select(useChatStore.getState()), { getState: useChatStore.getState }) };
       if (specifier === '../i18n') return { useT: () => ({ t: (value) => value }) };
       if (specifier === './splitPaneRegions') return { useSplitPaneRegions: () => ({ paneIds: [], hostRef: { current: null } }), SPLIT_PANE_OPENED_EVENT: 'pi-split-pane-opened' };
+      if (specifier === './useSideChats') return { useSideChats: () => ({ sideChats: [], sideChatRequest: null, openSideChat() {} }) };
       if (specifier === '../useInterruptedRunResume') return { useInterruptedRunResume: () => {} };
       if (specifier === '../sidebarSections') return { useSidebarSectionVisible: () => true };
       if (specifier === './useSidebarPeek') return { useSidebarPeek: () => ({

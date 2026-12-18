@@ -50,6 +50,8 @@ export const AGENT_HOST_METHODS = [
 	'peekSession',
 	'renameSession',
 	'forkSession',
+	'listSideChats',
+	'createSideChat',
 	'relocateSession',
 	'prepareSessionDeletion',
 	'releaseSessionDeletion',

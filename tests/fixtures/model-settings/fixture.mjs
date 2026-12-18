@@ -310,11 +310,23 @@ export function installModelSettingsFixture(options = {}) {
     // Main-window startup reads: split panes (none open), interrupted runs (none).
     listSplitPanes: () => [],
     describeSplitPanes: () => [],
+    listSideChats: parent => clone((state.sideChats ?? []).filter(chat => chat.owner === parent.sessionId)),
+    openSideChat: (parent, id) => {
+      const chats = state.sideChats ??= [];
+      const paneId = 123 + chats.length;
+      if (id === undefined) chats.push({ id: String(paneId), paneId, owner: parent.sessionId, title: '侧边聊天 ' + (chats.length + 1), createdAt: Date.now(), sessionPath: parent.cwd + '/side-' + paneId + '.jsonl' });
+      const chat = chats.find(chat => chat.id === (id ?? String(paneId)) && chat.owner === parent.sessionId);
+      if (!chat) throw new Error('Side chat missing');
+      return { chat: clone(chat), paneId: chat.paneId };
+    },
+    releaseSideChat: () => undefined,
+    setSplitPaneBounds: (id, bounds) => { (state.paneBounds ??= {})[id] = bounds; },
     takeInterruptedRuns: () => [],
     respondWindowClosePrompt: () => undefined,
   };
   const subscriptions = ['onAgentEvent', 'onUpdateStateChanged', 'onAppCommand', 'onWindowChromeStateChanged', 'onExtensionDialog', 'onExtensionDialogClosed', 'onWorkspaceCommandEvent', 'onAutomationChanged', 'onWorkspaceChanged', 'onGoalChanged', 'onCloudSyncChanged', 'onRemoteAccessChanged', 'onWorkspaceTerminalEvent', 'onSplitPaneChanged', 'onSplitPaneClosed', 'onSideQuestionsChanged', 'onAgentInstallEvent', 'onWindowClosePrompt'];
-  subscriptions.push('onCcSwitchImportPending');
+  subscriptions.push('onCcSwitchImportPending', 'onSideChatChanged');
+  state.emitSideChatChanged = () => listeners.get('onSideChatChanged')?.forEach(listener => listener({ cwd: state.snapshot.cwd, sessionId: state.snapshot.sessionId }));
   state.emitCcSwitchImport = value => { state.ccSwitchImport = value; listeners.get('onCcSwitchImportPending')?.forEach(listener => listener()); };
   const bridge = {};
   for (const name of subscriptions) bridge[name] = (listener) => {

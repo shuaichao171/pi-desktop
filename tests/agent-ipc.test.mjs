@@ -9,6 +9,7 @@ import { test } from 'node:test';
 
 const stubs = {
   electron: `
+    import { EventEmitter } from 'node:events';
     export const app = { getPath: () => globalThis.__ipcUserData, getAppPath: () => globalThis.__ipcUserData, getVersion: () => '0.1.7-test' };
     export const nativeTheme = { shouldUseDarkColors: false };
     export const shell = { showItemInFolder: () => {} };
@@ -27,7 +28,9 @@ const stubs = {
       globalThis.__ipcHandlers.set(channel, handler);
     } };
     export const contextBridge = { exposeInMainWorld: (name, bridge) => { globalThis.__ipcPreloadBridge = bridge; } };
-    export const ipcRenderer = { invoke: (channel, ...args) => globalThis.__ipcHandlers.get(channel)(globalThis.__ipcRendererEvent, ...args) };
+    export const ipcRenderer = Object.assign(new EventEmitter(), {
+      invoke: (channel, ...args) => globalThis.__ipcHandlers.get(channel)(globalThis.__ipcRendererEvent, ...args),
+    });
     export const webUtils = {};
     export const powerSaveBlocker = { start: () => 1, stop: () => {}, isStarted: () => false };
   `,
@@ -432,14 +435,28 @@ test('split panes route to their own agent, stay out of main-window features, an
   assert.deepEqual(call(mainSender, channels.splitPaneList), []);
 });
 
-test('opening a split pane uses the configured custom Pi engine and retains it for recovery', async (t) => {
-  const root = await mkdtemp(join(await realpath(tmpdir()), 'pi-pane-engine-'));
+function createPaneHostWindow() {
   const main = createIpcWindow();
+  main.webContents = Object.assign(new EventEmitter(), main.webContents);
   main.contentView = {
     children: [], getBounds: () => ({ width: 1200, height: 800 }),
     addChildView(view) { this.children.push(view); },
     removeChildView(view) { this.children = this.children.filter(child => child !== view); },
   };
+  globalThis.__ipcCreatePaneView = () => {
+    const webContents = Object.assign(new EventEmitter(), {
+      mainFrame: {}, destroyed: false, isDestroyed() { return this.destroyed; }, isFocused() { return false; },
+      send() {}, setWindowOpenHandler() {}, async loadFile() {}, async loadURL() {},
+      close() { this.destroyed = true; this.emit('destroyed'); },
+    });
+    return { webContents, setBackgroundColor() {}, setBounds(rect) { this.bounds = rect; }, setVisible(value) { this.visible = value; } };
+  };
+  return main;
+}
+
+test('opening a split pane uses the configured custom Pi engine and retains it for recovery', async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'pi-pane-engine-'));
+  const main = createPaneHostWindow();
   globalThis.__ipcUserData = root;
   globalThis.__ipcWindows = [main];
   globalThis.__ipcHandlers = new Map();
@@ -452,14 +469,6 @@ test('opening a split pane uses the configured custom Pi engine and retains it f
   globalThis.__ipcAgent = {
     onEvent() {}, onBackgroundActivity() {}, async dispose() {},
     async init() { starts.push(globalThis.__ipcAgentEngine?.resolveEngineDir()); },
-  };
-  globalThis.__ipcCreatePaneView = () => {
-    const webContents = Object.assign(new EventEmitter(), {
-      destroyed: false, isDestroyed() { return this.destroyed; },
-      send() {}, setWindowOpenHandler() {}, async loadFile() {},
-      close() { this.destroyed = true; this.emit('destroyed'); },
-    });
-    return { webContents, setBackgroundColor() {}, setBounds() {} };
   };
   const ipc = await import('../packages/desktop/src/main/ipc.ts?split-pane-engine');
   const { closeSplitPane } = await import('../packages/desktop/src/main/splitPanes.ts');
@@ -477,6 +486,142 @@ test('opening a split pane uses the configured custom Pi engine and retains it f
   globalThis.__ipcAgentUi.onHostCrash();
   await new Promise(resolve => setTimeout(resolve, 300));
   assert.deepEqual(starts, [enginePath, enginePath]);
+});
+
+test('side chat IPC scopes creation, reuse, busy state and host recovery to the parent conversation', async (t) => {
+  const temp = await realpath(tmpdir());
+  const root = await mkdtemp(join(temp, 'pi-side-chat-ipc-'));
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+  t.after(() => { if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previousAgentDir; });
+  const main = createPaneHostWindow();
+  const parent = { cwd: root, sessionId: 'parent-one' };
+  const childPath = join(root, 'new-chat.jsonl');
+  await writeFile(childPath, '');
+  const chats = [{ id: 'earlier', title: 'Earlier', sessionPath: join(root, 'earlier.jsonl'), createdAt: 1 }];
+  const sender = webContents => ({ sender: webContents, senderFrame: webContents.mainFrame });
+  globalThis.__ipcUserData = root;
+  globalThis.__ipcWindows = [main];
+  globalThis.__ipcRendererEvent = sender(main.webContents);
+  globalThis.__ipcHandlers = new Map();
+  globalThis.__ipcAgent = {
+    onEvent() {}, onBackgroundActivity() {}, async dispose() {},
+    async getSnapshot() { return parent; },
+    async listSideChats(owner) {
+      if (owner.sessionId !== parent.sessionId || owner.cwd !== parent.cwd) throw new Error('Not the active parent');
+      return chats;
+    },
+    async createSideChat(owner, title) {
+      assert.deepEqual(owner, parent);
+      const chat = { id: 'created', title, sessionPath: childPath, createdAt: 2 };
+      chats.push(chat);
+      return chat;
+    },
+  };
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?side-chat');
+  const { ipcRenderer } = await import('electron');
+  const { closeSplitPane } = await import('../packages/desktop/src/main/splitPanes.ts');
+  const { paneSlots } = await import('../packages/desktop/src/main/paneRegistry.ts');
+  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  const changes = [];
+  let unsubscribe;
+  t.after(async () => {
+    unsubscribe?.();
+    for (const pane of paneSlots().filter(item => item.parentWin === main)) await closeSplitPane(pane, { skipConfirm: true });
+    await ipc.disposeServices();
+    delete globalThis.__ipcCreatePaneView;
+    delete globalThis.__ipcWindows;
+    delete globalThis.__ipcRendererEvent;
+    delete globalThis.__ipcPreloadBridge;
+    assert.equal(dirname(root), temp);
+    await rm(root, { recursive: true });
+  });
+  main.webContents.send = (channel, ...args) => ipcRenderer.emit(channel, {}, ...args);
+  ipc.registerIpc({ getDialogWindow: () => main });
+  await import('../packages/desktop/src/preload/index.ts?side-chat');
+  const bridge = globalThis.__ipcPreloadBridge;
+  unsubscribe = bridge.onSideChatChanged(owner => changes.push(owner));
+
+  // The main agent is already bound. Only newly created panes get this isolated agent.
+  const starts = [];
+  let emitChild;
+  globalThis.__ipcAgent = {
+    onEvent(listener) { emitChild = event => listener({ event }); },
+    onBackgroundActivity() {}, async dispose() {},
+    async init(options) { starts.push(options); },
+    async getSnapshot() { return { cwd: root, sessionPath: childPath }; },
+  };
+  await assert.rejects(bridge.listSideChats({ ...parent, sessionId: '../foreign' }), /来源无效/);
+  await assert.rejects(bridge.openSideChat({ ...parent, sessionId: 'another' }), /Not the active parent/);
+  for (const id of ['', 3, { sessionPath: childPath }, 'x'.repeat(257)]) {
+    await assert.rejects(bridge.openSideChat(parent, id), /编号无效/);
+  }
+  await assert.rejects(bridge.openSideChat(parent, childPath), /不可用/);
+  assert.equal(chats.length, 1);
+  assert.equal(starts.length, 0);
+
+  const { chat, paneId } = await bridge.openSideChat(parent);
+  assert.equal(chat.id, 'created');
+  assert.match(chat.title, /^(侧边聊天|Side chat) 2$/);
+  const init = { cwd: root, sessionPath: childPath, sideChatParentId: parent.sessionId, persistAgentPreference: false };
+  assert.deepEqual(starts, [init]);
+  assert.deepEqual(changes, [parent]);
+  const [view] = main.contentView.children;
+  assert.equal(view.visible, false, 'the child stays hidden until the selected tab reports bounds');
+  await bridge.setSplitPaneBounds(paneId, { x: 780, y: 80, width: 420, height: 720 });
+  assert.equal(view.visible, true);
+  main.webContents.emit('render-process-gone');
+  assert.equal(view.visible, false);
+  await bridge.openSideChat(parent, chat.id);
+  await bridge.setSplitPaneBounds(paneId, { x: 780, y: 80, width: 420, height: 720 });
+  assert.equal(view.visible, true);
+  await bridge.setSplitPaneBounds(paneId, { x: 0, y: 0, width: 0, height: 0 });
+  assert.equal(view.visible, false);
+  assert.deepEqual(await bridge.openSideChat(parent, chat.id), { chat, paneId });
+  assert.equal(main.contentView.children.length, 1);
+  assert.equal(starts.length, 1);
+  assert.equal(chats.length, 2);
+  assert.deepEqual(await bridge.listSplitPanes(), []);
+  assert.deepEqual(await bridge.describeSplitPanes(), []);
+  await assert.rejects(bridge.openSplitPane(root, childPath), /侧边聊天/);
+  assert.equal(await bridge.focusHostedSession(childPath), false);
+  await assert.rejects(bridge.setSplitPaneHidden(true, paneId), /标签栏/);
+
+  globalThis.__ipcRendererEvent = sender(view.webContents);
+  assert.equal((await bridge.getAppInfo()).sideChat, true);
+  assert.deepEqual(await bridge.getAgentSnapshot(), { cwd: root, sessionPath: childPath });
+  const childScope = { cwd: root, sessionPath: childPath };
+  await bridge.saveInputDraft({ ...childScope, text: 'Child draft', attachmentIds: [], expectedVersion: 0 });
+  assert.equal((await bridge.getInputDraft(childScope)).text, 'Child draft');
+  await assert.rejects(bridge.getInputDraft({ cwd: root, sessionPath: null }), /会话已变化/);
+  await assert.rejects(bridge.listSideChats(parent), /主窗口/);
+  await assert.rejects(bridge.openSideChat(parent), /主窗口/);
+  await assert.rejects(bridge.newSession(), /摘要/);
+  await assert.rejects(bridge.handoffToAgent('pi'), /主对话/);
+  globalThis.__ipcRendererEvent = sender(main.webContents);
+  assert.deepEqual(await bridge.getAgentSnapshot(), parent);
+  await assert.rejects(bridge.getInputDraft(childScope), /会话已变化/);
+  emitChild({ type: 'status', status: 'busy' });
+  await bridge.releaseSideChat(paneId);
+  assert.equal(view.webContents.isDestroyed(), false);
+  assert.deepEqual(changes, [parent, parent]);
+  assert.deepEqual((await bridge.listSideChats(parent)).map(item => item.busy), [false, true]);
+  unsubscribe();
+  emitChild({ type: 'status', status: 'idle' });
+  assert.equal(changes.length, 2);
+  assert.deepEqual((await bridge.listSideChats(parent)).map(item => item.busy), [false, false]);
+
+  globalThis.__ipcAgentUi.onHostCrash();
+  await t.waitFor(() => assert.equal(starts.length, 2));
+  assert.deepEqual(starts[1], init, 'recovery must not start a new conversation or restore the parent');
+  await bridge.closeSplitPane(paneId);
+  assert.equal(view.webContents.isDestroyed(), true);
+  const reopened = await bridge.openSideChat(parent, chat.id);
+  assert.notEqual(reopened.paneId, paneId);
+  assert.deepEqual(reopened.chat, chat);
+  assert.deepEqual(starts[2], init);
+  assert.equal(chats.length, 2);
+  assert.equal(ipcRenderer.listenerCount(IPC_CHANNELS.sideChatChanged), 0);
 });
 
 test('composer workspace selection creates a fresh session, including the first detach to home, while normal selection restores history', async (t) => {

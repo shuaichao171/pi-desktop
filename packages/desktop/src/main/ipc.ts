@@ -18,10 +18,11 @@ import { mkdir, rm, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { IPC_CHANNELS, PROJECT_BAR_ANIM_IDS, isValidProjectBarValue, normalizeProjectBarValue, type AgentEventEnvelope, type AppLocale, type UiAppCommand, type UiAttachment, type UiExtensionDialogRequest, type UiNewSessionReceipt, type UiSessionMetaPatch, type UiSessionSummary, type UiSidebarGroupChange, type UiSlashCommandRequest, type UiThinkingLevel, type UiWindowClosePrompt, type UiWindowClosePromptResponse } from '@pidesktop/shared';
 import { createIsolatedAgentService } from './agentClient';
+import type { UiSideChatParent } from '@pidesktop/shared';
 import { guardExternalNavigation } from './externalLinks';
 import { InterruptedRunTracker, isRunningRuntime } from './interruptedRuns';
 import { hostedHeldSessionPaths, isPaiSender, isPaiWindow, isPaneSender, paiHeldSessionPaths, paiSlotForSender, paiWindowSlots, paneHeldSessionPaths, paneSlotForSender, paneSlots, registerPaiWindowSlot, unregisterPaiWindowSlot } from './paiWindows';
-import { initSplitPanes, openSplitPane, closeSplitPane, setPaneBounds, setPaneHidden, describePanes, notifyPaneRendererReady, disposeAllPanes, panePendingDialogRequests, paneById, paneIdsFor, resolvePanePendingDialog } from './splitPanes';
+import { initSplitPanes, openSplitPane, releaseSideChatPane, closeSplitPane, setPaneBounds, setPaneHidden, describePanes, notifyPaneRendererReady, disposeAllPanes, panePendingDialogRequests, paneById, paneIdsFor, resolvePanePendingDialog } from './splitPanes';
 import { getAppLocale, setAppLocale } from './appLocale';
 import { appIconPath, destroyAppTray, invalidateAppTrayData, updateAppTrayMenu } from './tray';
 import { updateService } from './updateService';
@@ -1544,6 +1545,7 @@ function requireTrustedSender(event: IpcMainInvokeEvent): BrowserWindow {
 const mainOnlyChannels = new Set<string>([
 	IPC_CHANNELS.agentInit, IPC_CHANNELS.agentResidentSnapshot, IPC_CHANNELS.agentActivateResident,
 	IPC_CHANNELS.interruptedRunsTake,
+	IPC_CHANNELS.sideChatList, IPC_CHANNELS.sideChatOpen, IPC_CHANNELS.sideChatRelease,
 	IPC_CHANNELS.agentListWorkspaces, IPC_CHANNELS.workspaceListConversations, IPC_CHANNELS.conversationStoragePick,
 	IPC_CHANNELS.agentListSessions, IPC_CHANNELS.agentListSessionsPage, IPC_CHANNELS.agentSearchSessions, IPC_CHANNELS.agentSwitchSession, IPC_CHANNELS.agentPeekSession,
 	IPC_CHANNELS.sessionRevealFile, IPC_CHANNELS.sessionFork, IPC_CHANNELS.sessionOpenWindow, IPC_CHANNELS.sessionDelete, IPC_CHANNELS.sessionMoveToWorkspace,
@@ -1660,6 +1662,7 @@ export function registerIpc(options: {
 	handleRendererInvoke(AGENT_RUNTIME_CHANNELS.listAgentInstalls, () => installs.list());
 	handleRendererInvoke(AGENT_RUNTIME_CHANNELS.openAgentLogin, (_event, id: unknown) => installs.openLogin(requireAgentId(id)));
 	handleRendererInvoke(AGENT_RUNTIME_CHANNELS.handoffToAgent, async (event, agentId: unknown) => {
+		if (paneSlotForSender(event.sender)?.sideChatParent) throw new Error('请在主对话中移交任务');
 		if (!isValidAgentId(agentId)) throw new Error('Agent 参数无效');
 		const hosted = (paneSlotForSender(event.sender) as { sessionPath?: string } | undefined) ?? (paiSlotForSender(event.sender) as { sessionPath?: string } | undefined);
 		const run = async () => {
@@ -2288,6 +2291,7 @@ export function registerIpc(options: {
 		electronVersion: process.versions.electron ?? 'unknown',
 		platform: process.platform,
 		windowMode: isPaneSender(event) ? 'pane' as const : isPaiSender(event) ? 'pai' as const : windowMode,
+		...(paneSlotForSender(event.sender)?.sideChatParent ? { sideChat: true } : {}),
 	}));
 	handleRendererInvoke(IPC_CHANNELS.appSetLocale, async (_event, locale: AppLocale) => {
 		await setAppLocale(locale);
@@ -2565,6 +2569,45 @@ export function registerIpc(options: {
 		});
 		return { path: moved, cwd: project };
 	}));
+	function requireSideChatParent(value: unknown): UiSideChatParent {
+		const { cwd, sessionId } = (value ?? {}) as Partial<UiSideChatParent>;
+		if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.length > 32768 || typeof sessionId !== 'string'
+			|| !sessionId || sessionId.length > 256 || /[\\/\u0000-\u001f]/.test(sessionId)) throw new Error('侧边聊天来源无效');
+		return { cwd, sessionId };
+	}
+	handleRendererInvoke(IPC_CHANNELS.sideChatList, async (event, value: unknown) => {
+		const win = requireRendererSender(event);
+		const parent = requireSideChatParent(value);
+		const chats = await agentService.listSideChats(parent);
+		const running = new Set(paneSlots().filter(pane => pane.parentWin === win && pane.sideChatParent?.sessionId === parent.sessionId && pane.busy)
+			.map(pane => pane.sessionPath));
+		return chats.map(chat => ({ ...chat, busy: running.has(chat.sessionPath) }));
+	});
+	handleRendererInvoke(IPC_CHANNELS.sideChatOpen, (event, value: unknown, id?: unknown) => {
+		const win = requireRendererSender(event);
+		const parent = requireSideChatParent(value);
+		if (id !== undefined && (typeof id !== 'string' || !id || id.length > 256)) throw new Error('侧边聊天编号无效');
+		return queueWorkspaceActivation(async () => {
+			// Resolve IDs against the active parent in the agent. Never open a renderer-supplied file.
+			const siblings = await agentService.listSideChats(parent);
+			const title = getAppLocale() === 'en-US' ? 'Side chat' : '侧边聊天';
+			const chat = id === undefined
+				? await agentService.createSideChat(parent, `${title} ${siblings.length + 1}`)
+				: siblings.find(item => item.id === id);
+			if (!chat || win.isDestroyed() || win.webContents.isDestroyed()) throw new Error('侧边聊天已不可用');
+			const paneId = openSplitPane(win, {
+				cwd: parent.cwd, sessionPath: chat.sessionPath, sideChatParent: parent,
+				background: resolveWindowTheme(readAppearanceState(appearancePath), nativeTheme.shouldUseDarkColors).background,
+			});
+			return { chat, paneId };
+		});
+	});
+	handleRendererInvoke(IPC_CHANNELS.sideChatRelease, (event, id: unknown) => {
+		const win = requireRendererSender(event);
+		if (typeof id !== 'number') throw new Error('窗格 id 无效');
+		const pane = paneById(win, id);
+		if (pane?.sideChatParent) releaseSideChatPane(pane);
+	});
 	handleRendererInvoke(IPC_CHANNELS.splitPaneOpen, (event, cwd: unknown, sessionPath?: unknown) => {
 		const parentWin = requireRendererSender(event);
 		return openSplitPane(parentWin, {
@@ -2581,6 +2624,7 @@ export function registerIpc(options: {
 		const paneSlot = paneSlotForSender(event.sender);
 		const pane = paneSlot ?? (typeof paneId === 'number' ? paneById(requireRendererSender(event), paneId) : undefined);
 		if (!pane) throw new Error('没有可操作的窗格');
+		if (pane.sideChatParent) throw new Error('请通过右侧标签栏控制侧边聊天');
 		setPaneHidden(pane, hidden);
 	});
 	// A pane hands the whole chooser gesture to its host, including a fast Ctrl
@@ -2616,6 +2660,7 @@ export function registerIpc(options: {
 	handleRendererInvoke(IPC_CHANNELS.focusHostedSession, (_event, path: unknown) => {
 		if (typeof path !== 'string' || !path) return false;
 		for (const pane of paneSlots()) {
+			if (pane.sideChatParent) continue;
 			if (pane.sessionPath === path || pane.liveSessionPath === path) {
 				if (pane.parentWin.isDestroyed() || pane.webContents.isDestroyed()) return false;
 				if (pane.hidden) setPaneHidden(pane, false);
@@ -2969,6 +3014,7 @@ export function registerIpc(options: {
 	handleRendererInvoke(IPC_CHANNELS.agentAbort, (event) => agentFor(event).abort());
 
 	handleRendererInvoke(IPC_CHANNELS.agentNewSession, (event, options?: unknown) => {
+		if (paneSlotForSender(event.sender)?.sideChatParent) throw new Error('请在摘要中新建侧边聊天');
 		const slot = (paiSlotForSender(event.sender) as PaiWindowEntry | undefined) ?? paneSlotForSender(event.sender);
 		return slot ? newPaiConversation(slot, options) : newConversation(options);
 	});

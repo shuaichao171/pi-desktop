@@ -1,4 +1,6 @@
 import { join } from 'node:path';
+import type { IpcMainInvokeEvent } from 'electron';
+import { paneSlotForSender } from './paneRegistry.ts';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import type { UiAttachment } from '@pidesktop/shared';
 import { INPUT_FEATURE_CHANNELS, type UiInputScope, type UiSaveInputDraft, type UiPdfInputRequest, type UiPdfInputResult } from '@pidesktop/shared';
@@ -21,11 +23,22 @@ export function registerInputAttachmentIpc(getScopes: () => UiInputScope[]): {
 	// renderer has left its local draft, so authorize any of those scopes plus
 	// scopes explicitly remembered for the deferred draft handoff.
 	const rememberScope = (scope: UiInputScope) => { knownScopes.add(JSON.stringify([scope.cwd, scope.sessionPath])); };
-	const check = (scope: UiInputScope) => { const key = JSON.stringify([scope?.cwd, scope?.sessionPath]); if (getScopes().some((active) => scope?.cwd === active.cwd && scope?.sessionPath === active.sessionPath)) knownScopes.add(key); else if (!knownScopes.has(key)) throw new Error('草稿所属工作区或会话已变化'); };
-	handleRendererInvoke(INPUT_FEATURE_CHANNELS.putInputAttachment, (_event, scope: UiInputScope, attachment: UiAttachment) => { check(scope); return storage.put(scope, attachment); });
-	handleRendererInvoke(INPUT_FEATURE_CHANNELS.readInputAttachment, (_event, scope: UiInputScope, id: string) => { check(scope); return storage.read(scope, id); });
-	handleRendererInvoke(INPUT_FEATURE_CHANNELS.getInputDraft, (_event, scope: UiInputScope) => { check(scope); return storage.getDraft(scope); });
-	handleRendererInvoke(INPUT_FEATURE_CHANNELS.saveInputDraft, (_event, request: UiSaveInputDraft) => { check(request); return storage.saveDraft(request); });
+	const check = (event: IpcMainInvokeEvent, scope: UiInputScope) => {
+		const pane = paneSlotForSender(event?.sender);
+		// A side chat always has a dedicated file, even before the first turn.
+		// Its draft must never share the main conversation's remembered scopes.
+		if (pane?.sideChatParent) {
+			if (scope?.cwd !== pane.cwd || scope.sessionPath !== pane.sessionPath) throw new Error('草稿所属工作区或会话已变化');
+			return;
+		}
+		const key = JSON.stringify([scope?.cwd, scope?.sessionPath]);
+		if (getScopes().some(active => scope?.cwd === active.cwd && scope?.sessionPath === active.sessionPath)) knownScopes.add(key);
+		else if (!knownScopes.has(key)) throw new Error('草稿所属工作区或会话已变化');
+	};
+	handleRendererInvoke(INPUT_FEATURE_CHANNELS.putInputAttachment, (event, scope: UiInputScope, attachment: UiAttachment) => { check(event, scope); return storage.put(scope, attachment); });
+	handleRendererInvoke(INPUT_FEATURE_CHANNELS.readInputAttachment, (event, scope: UiInputScope, id: string) => { check(event, scope); return storage.read(scope, id); });
+	handleRendererInvoke(INPUT_FEATURE_CHANNELS.getInputDraft, (event, scope: UiInputScope) => { check(event, scope); return storage.getDraft(scope); });
+	handleRendererInvoke(INPUT_FEATURE_CHANNELS.saveInputDraft, (event, request: UiSaveInputDraft) => { check(event, request); return storage.saveDraft(request); });
 	handleRendererInvoke(INPUT_FEATURE_CHANNELS.processPdfInput, (_event, request: UiPdfInputRequest) => processPdf(request));
 	handleRendererInvoke(INPUT_FEATURE_CHANNELS.cancelPdfInput, (_event, id: string) => { if (typeof id !== 'string') throw new Error('PDF请求ID无效'); pdf.cancel(id); });
 	return { storage, rememberScope, processPdf, dispose: () => pdf.dispose() };

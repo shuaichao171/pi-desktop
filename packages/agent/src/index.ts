@@ -73,6 +73,8 @@ import type {
 	UiProviderAuthStatus,
 	UiHistoryPage,
 	UiSessionStats,
+	UiSideChat,
+	UiSideChatParent,
 	UiSessionTreeNode,
 	UiQueuedAttachment,
 	UiSessionSummary,
@@ -119,6 +121,7 @@ export { configureAgentSystemProxy } from './acp/agentProxy.ts';
 import { applyPluginMutation, readPluginCatalog, readPluginResourcePreview } from './plugins.ts';
 import { cloneQueuedMessage, reconcileQueuedMessages, type QueuedMessageRecord, type SdkQueueSnapshot } from './queuedMessages.ts';
 import { SessionFileChanges } from './fileChanges.ts';
+import { repeatToolGuardExtension } from './repeatToolGuard.ts';
 import { createPersonalizationService } from './personalization.ts';
 import { AttachmentStore } from './attachmentStore.ts';
 import { DurableInputQueue } from './inputQueue.ts';
@@ -147,10 +150,13 @@ import type { PluginUpdateCheck } from '../../shared/src/pluginUpdates.ts';
 import { checkPluginUpdate } from './pluginUpdates.ts';
 import { buildNextInputContext, cleanNextInputSuggestion, NEXT_INPUT_SYSTEM_PROMPT, NEXT_INPUT_TIMEOUT_MS } from './nextInputSuggestion.ts';
 import { buildSideQuestionPrompt, sideQuestionAnswerFrom, SIDE_QUESTION_SYSTEM_PROMPT, SIDE_QUESTION_TIMEOUT_MS } from './sideQuestion.ts';
+import { createSideChatFile, isSideChatEntry, listSideChatFiles, readSideChatContext, requireSideChatFile } from './sideChats.ts';
 
 export interface AgentInitOptions {
 	cwd: string;
 	sessionPath?: string;
+	/** Only an isolated side pane may open a child file belonging to this parent. */
+	sideChatParentId?: string;
 	fresh?: boolean;
 	/** Sessions currently owned by another worker must not be restored. */
 	excludeSessionPaths?: string[];
@@ -475,6 +481,7 @@ function createRuntimeFactory(
 			settingsManager,
 			resourceLoaderOptions: { extensionFactories: [
 				{ name: 'desktop-mcp', hidden: true, factory: mcp.extension(cwd, sessionManager.getSessionId()) },
+				{ name: 'desktop-repeat-tool-guard', hidden: true, factory: repeatToolGuardExtension },
 				{ name: 'desktop-file-changes', hidden: true, factory: fileChanges.extension },
 			] },
 			resourceLoaderReloadOptions: shouldPrompt && nativeNeedsTrust ? {
@@ -600,6 +607,7 @@ class SingleAgentService {
 	private acpConfigStale = false;
 	/** False for unattended runs (automations) so they never overwrite the user's last used agent. */
 	private persistAgentPreference = true;
+	private isSideChat = false;
 	/** Pending restart after an Orchestrator change so `agy acp` reloads its settings.json. */
 	private acpOrchestratorRestartTimer: ReturnType<typeof setTimeout> | null = null;
 	private readonly agents: AgentRegistry;
@@ -918,6 +926,28 @@ class SingleAgentService {
 		return thumbnail;
 	}
 
+	requireSideChatParent(parent: UiSideChatParent): PiRuntime['session'] {
+		const session = this.runtime?.session;
+		if (this.closing || this.lifecycleOperation || !session || !parent?.cwd || sessionPathKey(this.cwd) !== sessionPathKey(parent.cwd)
+			|| !parent.sessionId || session.sessionId !== parent.sessionId) throw new Error('主会话已切换，请重新打开侧边聊天');
+		return session;
+	}
+
+	createSideChat(parent: UiSideChatParent, title: string, checkOwner: () => void): Promise<UiSideChat> {
+		const session = this.requireSideChatParent(parent);
+		const id = this.agentBinding?.agentId;
+		const settings = id ? this.agentSettingsFor(session, id) : null;
+		return createSideChatFile(parent, title, {
+			manager: session.sessionManager,
+			model: session.model,
+			thinkingLevel: session.thinkingLevel,
+			agent: id && settings ? {
+				id, settings: this.acpModelId ? { ...settings, model: this.acpModelId } : settings,
+				options: this.acpOptions, requireApproval: this.acpApproval === 'agent',
+			} : null,
+		}, userText, checkOwner);
+	}
+
 	getSessionStats(): UiSessionStats {
 		const session = this.runtime?.session;
 		if (!session) throw new Error('会话尚未初始化');
@@ -995,7 +1025,7 @@ class SingleAgentService {
 		};
 		const mapNode = (node: SessionTreeNode): UiSessionTreeNode[] => {
 			const children = node.children.flatMap(mapNode);
-			if (isConversationRunEntry(node.entry)) return children;
+			if (isConversationRunEntry(node.entry) || isSideChatEntry(node.entry)) return children;
 			const { kind, label } = describe(node.entry);
 			return [{
 				id: node.entry.id,
@@ -1044,6 +1074,11 @@ class SingleAgentService {
 	}
 
 	listSlashCommands(): UiSlashCommand[] {
+		const commands = this.sessionCommands();
+		return this.isSideChat ? commands.filter(command => command.name !== 'new') : commands;
+	}
+
+	private sessionCommands(): UiSlashCommand[] {
 		const session = this.runtime?.session;
 		if (!session) return [];
 		if (this.agentBinding) {
@@ -1425,7 +1460,7 @@ class SingleAgentService {
 		if (!model) throw new Error(`模型不可用：${provider}/${id}`);
 		this.activeConfigurationCalls += 1;
 		try {
-			await session.setModel(model, { persist });
+			await session.setModel(model, { persist: persist && !this.isSideChat });
 			this.pluginModelError = null;
 			this.fire({ type: 'model', ...this.selection(session) });
 		} finally {
@@ -1460,7 +1495,7 @@ class SingleAgentService {
 		// 保证 persist 写入设置文件的只能是规范集。
 		const normalized = normalizeThinkingLevel(level);
 		if (!normalized) throw new Error('思考级别无效');
-		session.setThinkingLevel(normalized, { persist });
+		session.setThinkingLevel(normalized, { persist: persist && !this.isSideChat });
 		if (this.state.thinkingLevel !== session.thinkingLevel) {
 			this.fire({ type: 'thinking-level', level: session.thinkingLevel });
 		}
@@ -1538,9 +1573,10 @@ class SingleAgentService {
 	}
 
 	/** Create (or re-create) the agent session bound to a working directory. */
-	async init({ cwd, sessionPath, fresh, agentId, handoff, persistAgentPreference }: AgentInitOptions): Promise<void> {
+	async init({ cwd, sessionPath, fresh, agentId, handoff, persistAgentPreference, sideChatParentId }: AgentInitOptions): Promise<void> {
 		await this.runLifecycle(() => {
 			this.persistAgentPreference = persistAgentPreference ?? true;
+			this.isSideChat = sideChatParentId !== undefined;
 			const timer = new InitPhaseTimer(sessionPath || !fresh ? 'restore' : 'fresh');
 			return initTimingContext.run(timer, () => this.initSession(cwd, sessionPath, fresh, { agentId, handoff })).then(
 				() => { this.reportInitTiming(timer.finish('success')); },
@@ -1678,6 +1714,7 @@ class SingleAgentService {
 
 	/** Acknowledge after pi accepts the prompt, while the run continues through events. */
 	async prompt(text: string, behavior?: 'steer' | 'followUp', attachments: UiAttachment[] = [], expandPromptTemplates = true): Promise<void> {
+		if (/^\s*\/new(?:\s|$)/.test(text)) this.assertSessionReplaceable();
 		// Real user input resets the background-task auto-wake chain guard; synthetic wakes call sendPrompt directly.
 		backgroundTaskManager.noteUserActivity(this.runtime?.session?.sessionId ?? '');
 		const usedAgentId = this.agentBinding?.agentId ?? PI_AGENT_ID;
@@ -1946,6 +1983,7 @@ class SingleAgentService {
 	}
 
 	private async startNewSession(): Promise<void> {
+		this.assertSessionReplaceable();
 		const runtime = this.runtime;
 		if (!runtime) throw new Error('Agent is not initialized');
 		if (this.activePromptCalls > 0 || this.activeConfigurationCalls > 0 || !runtime.session.isIdle || this.acp?.busy === true) throw new Error('当前会话仍在运行，请先停止后再新建会话');
@@ -1978,6 +2016,7 @@ class SingleAgentService {
 	}
 
 	private async openSession(path: string): Promise<void> {
+		this.assertSessionReplaceable();
 		const runtime = this.runtime;
 		if (!runtime) throw new Error('Agent is not initialized');
 		if (this.activePromptCalls > 0 || this.activeConfigurationCalls > 0 || !runtime.session.isIdle || this.acp?.busy === true) throw new Error('当前会话仍在运行，请先停止后再切换会话');
@@ -2113,7 +2152,7 @@ class SingleAgentService {
 		if (!binding || binding.agentId === PI_AGENT_ID) return;
 		const resolved = resolveBranchNativeSession(entries, branch);
 		this.agentBinding = { agentId: binding.agentId, config: this.agents.get(binding.agentId) ?? null, nativeSessionId: resolved.nativeSessionId };
-		this.acpSeedHistory = resolved.seedHistory;
+		this.acpSeedHistory = resolved.seedHistory || (!resolved.nativeSessionId && !!readSideChatContext(branch));
 		this.acpModelId = this.agentSettingsFor(session, binding.agentId).model ?? null;
 		// Only the conversation's own record: the approval setting is never carried over from another one.
 		this.acpApproval = this.storedAgentSettings(session, binding.agentId)?.options[AGENT_APPROVAL_OPTION] === 'agent' ? 'agent' : AGENT_APPROVAL_DEFAULT;
@@ -2394,7 +2433,10 @@ class SingleAgentService {
 					const entry = branch[index]!;
 					if (entry.type === 'message' && entry.message.role === 'user') { last = index; break; }
 				}
-				return renderHandoffContext(last >= 0 ? branch.filter((_, index) => index !== last) : branch, config.displayName);
+				const history = last >= 0 ? branch.filter((_, index) => index !== last) : branch;
+				const context = readSideChatContext(history);
+				if (!context) return renderHandoffContext(history, config.displayName);
+				return hasConversation(history) ? context + '\n\n' + renderHandoffContext(history, config.displayName) : context;
 			},
 			savedSettings: () => owned() ? (this.storedAgentSettings(session, config.id) ? this.agentSettingsFor(session, config.id) : initialSettings) : null,
 			onSettingsReady: (settings) => {
@@ -2419,6 +2461,14 @@ class SingleAgentService {
 			this.acpToolChanges.set(event.toolCallId, tracker.beforeTool(event.toolCallId, event.toolName, event.args));
 		}
 		this.onSessionEvent(event as unknown as AgentSessionEvent);
+		if (event.type === 'tool_execution_end' && event.repeatCount) {
+			// A plain custom entry survives timeline refresh, outside the agent's context and handoff.
+			const text = `外部智能体已连续 ${event.repeatCount} 次以相同参数调用同一工具并得到相同结果。若任务没有进展，可以暂停或补充指示。`;
+			let id: string;
+			try { id = session.sessionManager.appendCustomEntry(EXTENSION_NOTICE_CUSTOM_TYPE, { message: text, notificationType: 'warning' }); }
+			catch { id = this.nextId('system'); }
+			this.fire({ type: 'system-message', id, order: this.timelineOrder++, text, systemKind: 'extension-notice', runId: this.conversationRuns?.active?.id });
+		}
 		if (tracker && event.type === 'tool_execution_end') {
 			const before = this.acpToolChanges.get(event.toolCallId) ?? Promise.resolve();
 			this.acpToolChanges.delete(event.toolCallId);
@@ -2526,7 +2576,7 @@ class SingleAgentService {
 		const model = change.model ?? previous.model;
 		const options = change.option ? { ...previous.options, [change.option[0]]: change.option[1] } : previous.options;
 		try { manager.appendCustomEntry(AGENT_SETTINGS_CUSTOM_TYPE, { ...(model ? { model } : {}), options }); } catch { /* the choice still applies now */ }
-		if (agentId && rememberForAgent) this.agents.preferences.remember(agentId, change);
+		if (agentId && rememberForAgent && this.persistAgentPreference) this.agents.preferences.remember(agentId, change);
 	}
 
 	/** Change one of the external agent's session settings (reasoning effort, mode, ...). */
@@ -2776,10 +2826,10 @@ class SingleAgentService {
 			mode: 'rpc',
 			commandContextActions: {
 				waitForIdle: () => runtime.session.waitForIdle(),
-				newSession: (options) => this.runExtensionSessionAction(runtime, () => runtime.newSession(options)),
-				fork: (id, options) => this.runExtensionSessionAction(runtime, () => runtime.fork(id, options)),
+				newSession: (options) => this.replaceExtensionSession(runtime, () => runtime.newSession(options)),
+				fork: (id, options) => this.replaceExtensionSession(runtime, () => runtime.fork(id, options)),
 				navigateTree: (id, options) => this.runTreeNavigation(runtime, () => runtime.session.navigateTree(id, options)),
-				switchSession: (path, options) => this.runExtensionSessionAction(runtime, async () => {
+				switchSession: (path, options) => this.replaceExtensionSession(runtime, async () => {
 					const release = this.reserveSessionSwitch(path);
 					try {
 						if (!(await this.listSessions()).some((session) => session.path === path)) throw new Error('会话不属于当前工作区');
@@ -2896,10 +2946,11 @@ class SingleAgentService {
 		const settings = this.agentSettingsFor(session, binding.agentId);
 		const model = settings.model ?? null;
 		const sameSettings = this.acpModelId === model && this.acpOptions.every(option => settings.options[option.id] === option.currentValue);
-		const resolved = resolveBranchNativeSession(session.sessionManager.getEntries(), session.sessionManager.getBranch());
+		const branch = session.sessionManager.getBranch();
+		const resolved = resolveBranchNativeSession(session.sessionManager.getEntries(), branch);
 		const sameNative = Boolean(this.acp) && resolved.nativeSessionId !== null && resolved.nativeSessionId === binding.nativeSessionId && !this.acpSeedHistory && !resolved.seedHistory;
 		binding.nativeSessionId = resolved.nativeSessionId;
-		this.acpSeedHistory = resolved.seedHistory;
+		this.acpSeedHistory = resolved.seedHistory || (!resolved.nativeSessionId && !!readSideChatContext(branch));
 		this.acpModelId = model;
 		this.acpApproval = this.storedAgentSettings(session, binding.agentId)?.options[AGENT_APPROVAL_OPTION] === 'agent' ? 'agent' : AGENT_APPROVAL_DEFAULT;
 		// Keep the catalog, but only publish choices belonging to this branch.
@@ -2920,6 +2971,15 @@ class SingleAgentService {
 
 	/** SDK command-context actions otherwise default to successful no-ops. Keep
 	 * the replacement runtime, subscriptions and renderer snapshot in sync. */
+	assertSessionReplaceable(): void {
+		if (this.isSideChat) throw new Error('侧边聊天不能切换到其他会话');
+	}
+
+	private async replaceExtensionSession<T>(runtime: PiRuntime, action: () => Promise<T>): Promise<T> {
+		this.assertSessionReplaceable();
+		return this.runExtensionSessionAction(runtime, action);
+	}
+
 	private async runExtensionSessionAction<T>(runtime: PiRuntime, action: () => Promise<T>): Promise<T> {
 		if (this.runtime !== runtime) throw new Error('扩展指令的会话已失效');
 		return this.runLifecycle(async () => {
@@ -3869,6 +3929,17 @@ export class AgentService {
 		return thumbnail;
 	}
 
+	async listSideChats(parent: UiSideChatParent): Promise<UiSideChat[]> {
+		this.requireActive().requireSideChatParent(parent);
+		const chats = await listSideChatFiles(parent, userText);
+		this.requireActive().requireSideChatParent(parent);
+		return chats;
+	}
+
+	async createSideChat(parent: UiSideChatParent, title: string): Promise<UiSideChat> {
+		return this.requireActive().createSideChat(parent, title, () => { this.requireActive().requireSideChatParent(parent); });
+	}
+
 	/** Forwards to the active context (3.1). */
 	getSessionStats(): UiSessionStats {
 		if (!this.active) throw new Error('会话尚未初始化');
@@ -3931,15 +4002,20 @@ export class AgentService {
 		return result;
 	}
 
-	async init({ cwd, sessionPath, fresh, excludeSessionPaths, agentId, persistAgentPreference }: AgentInitOptions): Promise<void> {
+	async init({ cwd, sessionPath, fresh, excludeSessionPaths, agentId, persistAgentPreference, sideChatParentId }: AgentInitOptions): Promise<void> {
 		if (typeof cwd !== 'string' || !cwd.trim()) throw new Error('工作区路径无效');
 		if (sessionPath && fresh) throw new Error('不能同时指定已有会话和新会话');
+		if (sideChatParentId !== undefined) {
+			if (!sessionPath || !sideChatParentId) throw new Error('侧边聊天必须指定会话文件和主会话');
+			persistAgentPreference = false;
+		}
 		if (agentId !== undefined && !isValidAgentId(agentId)) throw new Error('Agent 参数无效');
 		if (!sessionPath && !fresh) return this.runTransition(() => this.transitionSwitchWorkspace(cwd, excludeSessionPaths ?? []));
 		await this.runTransition(async () => {
 			if (sessionPath) {
 				await this.withSessionOpenLock(sessionPath, async () => {
-					if (!(await sessionBelongsToWorkspace(sessionPath, cwd))) throw new Error('会话不属于指定工作区');
+					if (sideChatParentId !== undefined) await requireSideChatFile({ cwd, sessionId: sideChatParentId }, sessionPath);
+					else if (!(await sessionBelongsToWorkspace(sessionPath, cwd))) throw new Error('会话不属于指定工作区');
 					const existing = this.findLoadedContext(cwd, sessionPath);
 					if (existing) {
 						this.activate(existing[0], existing[1]);
@@ -3947,6 +4023,7 @@ export class AgentService {
 					}
 					await this.openContext({
 						cwd, sessionPath, fresh,
+						...(sideChatParentId !== undefined ? { sideChatParentId } : {}),
 						...(agentId !== undefined ? { agentId } : {}),
 						...(persistAgentPreference !== undefined ? { persistAgentPreference } : {}),
 					});
@@ -3964,6 +4041,7 @@ export class AgentService {
 	}
 
 	async switchWorkspace(cwd: string, excludeSessionPaths: string[] = []): Promise<void> {
+		this.active?.assertSessionReplaceable();
 		if (typeof cwd !== 'string' || !cwd.trim()) throw new Error('工作区路径无效');
 		await this.runTransition(() => this.transitionSwitchWorkspace(cwd, excludeSessionPaths), { supersede: true });
 	}
@@ -4141,6 +4219,7 @@ export class AgentService {
 	}
 
 	async switchSession(path: string): Promise<void> {
+		this.active?.assertSessionReplaceable();
 		// cwd 在切换体执行时才读取：排队等在其它导航后面时，工作区可能已被更新点击换过，
 		// 旧工作区的会话应按「不属于当前工作区」拒绝，而不是被误加载成激活上下文。
 		await this.runTransition(async () => {
@@ -4195,6 +4274,7 @@ export class AgentService {
 	}
 
 	async newSession(): Promise<void> {
+		this.active?.assertSessionReplaceable();
 		await this.runTransition(async () => {
 			const cwd = this.cwd;
 			if (!cwd) throw new Error('请先打开工作区');
@@ -4802,6 +4882,7 @@ export class AgentService {
 	async handoffToAgent(agentId: string): Promise<void> {
 		if (typeof agentId !== 'string' || !agentId || agentId.length > 64) throw new Error('Agent 参数无效');
 		const source = this.requireActive();
+		source.assertSessionReplaceable();
 		const target = agentId === PI_AGENT_ID ? null : this.agents.get(agentId);
 		if (agentId !== PI_AGENT_ID && !target) throw new Error('Agent 不存在：' + agentId);
 		if (target && !target.enabled) throw new Error(target.displayName + ' 已停用，请在设置中启用');

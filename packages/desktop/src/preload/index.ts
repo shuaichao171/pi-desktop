@@ -23,6 +23,11 @@ async function invoke(channel: string, ...args: unknown[]) {
 	}
 }
 
+const onSideChatChanged: NonNullable<AgentBridge['onSideChatChanged']> = (listener) => {
+	const wrapped = (_event: Electron.IpcRendererEvent, parent: Parameters<typeof listener>[0]) => listener(parent);
+	ipcRenderer.on(IPC_CHANNELS.sideChatChanged, wrapped);
+	return () => ipcRenderer.removeListener(IPC_CHANNELS.sideChatChanged, wrapped);
+};
 const onSplitPaneChanged: NonNullable<AgentBridge['onSplitPaneChanged']> = (listener) => {
 	const wrapped = (_event: Electron.IpcRendererEvent, panes: UiSplitPaneState[]) => listener(panes);
 	ipcRenderer.on(IPC_CHANNELS.splitPaneChanged, wrapped);
@@ -340,6 +345,10 @@ const bridge: AgentBridge = {
 	resolveProjectDirectory: (candidates) => invoke(IPC_CHANNELS.workspaceResolveProjectCandidate, candidates),
 	openSessionInNewWindow: (path) => invoke(IPC_CHANNELS.sessionOpenWindow, path),
 	openSplitPane: (cwd, sessionPath) => invoke(IPC_CHANNELS.splitPaneOpen, cwd, sessionPath),
+	listSideChats: (parent) => invoke(IPC_CHANNELS.sideChatList, parent),
+	openSideChat: (parent, id) => invoke(IPC_CHANNELS.sideChatOpen, parent, id),
+	releaseSideChat: (paneId) => invoke(IPC_CHANNELS.sideChatRelease, paneId),
+	onSideChatChanged,
 	closeSplitPane: (paneId) => invoke(IPC_CHANNELS.splitPaneClose, paneId),
 	listSplitPanes: () => invoke(IPC_CHANNELS.splitPaneList),
 	setSplitPaneHidden: (hidden, paneId) => invoke(IPC_CHANNELS.splitPaneSetHidden, hidden, paneId),

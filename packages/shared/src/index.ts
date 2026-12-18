@@ -78,6 +78,10 @@ export const IPC_CHANNELS = {
   automationChanged: 'automation:changed',
   rendererReady: 'window:renderer-ready',
   splitPaneOpen: 'split-pane:open',
+  sideChatList: 'side-chat:list',
+  sideChatOpen: 'side-chat:open',
+  sideChatRelease: 'side-chat:release',
+  sideChatChanged: 'side-chat:changed',
   splitPaneClose: 'split-pane:close',
   splitPaneSetBounds: 'split-pane:set-bounds',
   splitPaneClosed: 'split-pane:closed',
@@ -1156,6 +1160,7 @@ export interface AppInfo {
   electronVersion: string;
   platform: string;
   windowMode?: 'full' | 'pai' | 'pane' | 'multi';
+  sideChat?: boolean;
 }
 
 // 'available' = an update was found but nothing downloads until the user consents.
@@ -1262,6 +1267,15 @@ export interface UiAppearanceState {
 /** A conversation that was still running when the app last went away (quit, kill or crash). */
 /** One split pane of the main window, as listed under "Loaded sessions". */
 export interface UiSplitPaneState { paneId: number; cwd: string; sessionPath: string | null; hidden: boolean; busy: boolean }
+
+export interface UiSideChatParent { cwd: string; sessionId: string }
+export interface UiSideChat {
+  id: string;
+  title: string;
+  sessionPath: string;
+  createdAt: number;
+  busy?: boolean;
+}
 
 export interface UiInterruptedRun { cwd: string; path: string }
 
@@ -1489,6 +1503,12 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   openSessionInNewWindow(path: string): Promise<void>;
   /** Opens a conversation as an embedded split pane inside the main window (any project); resolves with the new pane id. */
   openSplitPane(cwd: string, sessionPath?: string): Promise<number>;
+  listSideChats?(parent: UiSideChatParent): Promise<UiSideChat[]>;
+  /** Without an ID, fork the active conversation. Only the host may resolve a child path. */
+  openSideChat?(parent: UiSideChatParent, id?: string): Promise<{ chat: UiSideChat; paneId: number }>;
+  /** The tab was removed. An active reply can finish before its view is retired. */
+  releaseSideChat?(paneId: number): Promise<void>;
+  onSideChatChanged?(listener: (parent: UiSideChatParent) => void): () => void;
   /** Closes a pane of this window by id (pane renderer self-close or main window request). */
   closeSplitPane(paneId?: number): Promise<void>;
   /** Ids of this window's open panes, oldest first (a reloaded main renderer resyncs its regions). */

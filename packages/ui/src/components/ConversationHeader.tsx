@@ -1,4 +1,5 @@
 import { useRef, type RefObject } from 'react';
+import type { UiSideChat } from '@pidesktop/shared';
 import { ChatHeaderMenu } from './ChatHeaderMenu';
 import { ChatTitle, type ChatTitleHandle } from './ChatTitle';
 import { ConversationSummary } from './ConversationSummary';
@@ -28,6 +29,7 @@ export function ConversationHeader({
 	onOpenChanges,
 	onOpenTerminal,
 	onOpenSideChat,
+	sideChats,
 	onOpenMcpSettings,
 	onOpenPlugins,
 	paneMode = false,
@@ -46,7 +48,8 @@ export function ConversationHeader({
 	workbenchToggleRef?: RefObject<HTMLButtonElement | null>;
 	onOpenChanges?: () => void;
 	onOpenTerminal?: () => void;
-	onOpenSideChat?: () => void;
+	onOpenSideChat?: (id?: string) => void;
+	sideChats?: readonly UiSideChat[];
 	onOpenMcpSettings?: () => void;
 	onOpenPlugins?: () => void;
 	paneMode?: boolean;
@@ -71,7 +74,7 @@ export function ConversationHeader({
 				<ChatHeaderMenu title={title} sessionPath={sessionPath} cwd={cwd ?? ''} paneMode={paneMode} onRename={() => titleRef.current?.beginRename()} onOpenCommit={onOpenCommit} />
 				{showRightActions && <div className={`pd-summary-toolbar${docked ? ' is-docked' : ''}`}>
 					{docked && <span className="pd-summary-title">{t('chat.summary.label')}</span>}
-					<ConversationSummary cwd={cwd} title={title} onOpenSideChat={onOpenSideChat} onOpenCommit={onOpenCommit} onOpenTerminal={onOpenTerminal} onOpenChanges={onOpenChanges} onOpenMcpSettings={onOpenMcpSettings} onOpenPlugins={onOpenPlugins} />
+					<ConversationSummary cwd={cwd} sideChats={sideChats} onOpenSideChat={onOpenSideChat} onOpenCommit={onOpenCommit} onOpenTerminal={onOpenTerminal} onOpenChanges={onOpenChanges} onOpenMcpSettings={onOpenMcpSettings} onOpenPlugins={onOpenPlugins} />
 					{onToggleWorkbench && !workbenchOpen && (
 						<HoverTooltip title={t('app.showTabs')}>
 							<button

@@ -5,6 +5,7 @@
  * exactly like a Pi one. Pure: no I/O, so replayed update sequences test it.
  */
 import { isAbsolute, relative } from 'node:path';
+import { RepeatToolGuard } from '../repeatToolGuard.ts';
 import type { AcpContentBlock, AcpPlanEntry, AcpSessionUpdate, AcpStopReason, AcpToolCall, AcpToolCallContent, AcpToolKind, AcpAvailableCommand } from './protocol.ts';
 
 export interface PiTextContent { type: 'text'; text: string }
@@ -49,7 +50,7 @@ export type PiShapedEvent =
 	| { type: 'message_end'; message: PiMessage }
 	| { type: 'tool_execution_start'; toolCallId: string; toolName: string; args: Record<string, unknown> }
 	| { type: 'tool_execution_update'; toolCallId: string; toolName: string; args: Record<string, unknown>; partialResult: { content: PiTextContent[] } }
-	| { type: 'tool_execution_end'; toolCallId: string; toolName: string; result: { content: PiTextContent[] }; isError: boolean };
+	| { type: 'tool_execution_end'; toolCallId: string; toolName: string; result: { content: PiTextContent[] }; isError: boolean; repeatCount?: number };
 
 export interface AssemblerOutput {
 	events: PiShapedEvent[];
@@ -141,7 +142,7 @@ export function toolCommand(rawInput: unknown): string | undefined {
 	return undefined;
 }
 
-interface OpenTool { name: string; args: Record<string, unknown>; call: AcpToolCall; output: string }
+interface OpenTool { name: string; args: Record<string, unknown>; call: AcpToolCall; output: string; priorPrompt?: boolean }
 
 export class AcpTurnAssembler {
 	private readonly cwd: string;
@@ -149,6 +150,7 @@ export class AcpTurnAssembler {
 	model: string;
 	private assistant: PiAssistantMessage | null = null;
 	private readonly tools = new Map<string, OpenTool>();
+	private readonly repeats = new RepeatToolGuard();
 	/**
 	 * Tool calls that ended (completed, failed, or closed with their turn) since the
 	 * last prompt. A later update for one, such as Claude Code's result for a call
@@ -170,6 +172,8 @@ export class AcpTurnAssembler {
 
 	userMessage(text: string, images: PiImageContent[] = []): AssemblerOutput {
 		this.ended.clear();
+		this.repeats.reset();
+		for (const tool of this.tools.values()) tool.priorPrompt = true;
 		const message: PiUserMessage = {
 			role: 'user',
 			content: images.length ? [{ type: 'text', text }, ...images] : text,
@@ -214,6 +218,7 @@ export class AcpTurnAssembler {
 
 	/** Close the turn: the open reply ends with the prompt's stop reason; unfinished tools end as cancelled. */
 	finish(stopReason: AcpStopReason | 'error', errorMessage?: string): AssemblerOutput {
+		this.repeats.reset();
 		const out: AssemblerOutput = { events: [], persist: [] };
 		const reason: PiAssistantMessage['stopReason'] = stopReason === 'cancelled' ? 'aborted'
 			: stopReason === 'max_tokens' ? 'length'
@@ -318,18 +323,31 @@ export class AcpTurnAssembler {
 		const output = toolOutputText(call);
 		const text = tool.output = output ?? tool.output;
 		if (call.status === 'completed' || call.status === 'failed') {
-			this.endTool(out, call.toolCallId, tool, text || (call.status === 'failed' ? '执行失败' : ''), call.status === 'failed');
+			const failed = call.status === 'failed';
+			this.endTool(out, call.toolCallId, tool, text || (failed ? '执行失败' : ''), failed, this.observeRepeat(tool, failed));
 			this.tools.delete(call.toolCallId);
 			return;
 		}
 		if (text || output !== undefined) out.events.push({ type: 'tool_execution_update', toolCallId: call.toolCallId, toolName: tool.name, args: tool.args, partialResult: { content: [{ type: 'text', text }] } });
 	}
 
-	private endTool(out: AssemblerOutput, id: string, tool: OpenTool, text: string, isError: boolean): void {
+	private observeRepeat(tool: OpenTool, failed: boolean): number | undefined {
+		if (tool.priorPrompt) return;
+		const { rawInput, rawOutput, content } = tool.call;
+		// A title or a truncated preview alone cannot establish an identical tool call.
+		if (tool.name === 'tool' || tool.name === 'think' || rawInput == null || (rawOutput == null && !content?.length)) {
+			this.repeats.reset();
+			return;
+		}
+		const command = toolCommand(rawInput);
+		return this.repeats.observe(tool.name, command ? { rawInput, command } : rawInput, [rawOutput, content], failed);
+	}
+
+	private endTool(out: AssemblerOutput, id: string, tool: OpenTool, text: string, isError: boolean, repeatCount?: number): void {
 		this.ended.add(id);
 		if (this.ended.size > MAX_ENDED_TOOLS) this.ended.delete(this.ended.values().next().value!);
 		const result = { content: [{ type: 'text' as const, text }] };
-		out.events.push({ type: 'tool_execution_end', toolCallId: id, toolName: tool.name, result, isError });
+		out.events.push({ type: 'tool_execution_end', toolCallId: id, toolName: tool.name, result, isError, ...(repeatCount ? { repeatCount } : {}) });
 		out.persist.push({ role: 'toolResult', toolCallId: id, toolName: tool.name, content: result.content, isError, timestamp: Date.now() });
 	}
 }

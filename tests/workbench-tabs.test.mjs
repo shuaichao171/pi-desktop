@@ -7,6 +7,7 @@ import {
 	closeWorkbenchTab,
 	createInitialWorkbenchTabs,
 	getActiveWorkbenchTab,
+	markSideChatPaneClosed,
 	MAX_STORED_PAGE_CHARS,
 	normalizeWebUrlInput,
 	openFileWorkbenchTab,
@@ -14,8 +15,10 @@ import {
 	openNewLauncherWorkbenchTab,
 	openPageWorkbenchTab,
 	openResultFileWorkbenchTab,
+	openSideChatWorkbenchTab,
 	openSingletonWorkbenchTab,
 	openWebWorkbenchTab,
+	removedSideChatPanes,
 	updateWorkbenchTab,
 	WorkbenchTabsStore,
 } from '../packages/ui/src/workbenchTabs.ts';
@@ -155,6 +158,105 @@ test('subagents share the workbench with page drafts and restore as a singleton 
 	assert.equal(closed.state.tabs.find(item => item.id === page.id).content, 'Keep this draft');
 });
 
+const sideChatParent = { cwd: '/work', sessionId: 'parent' };
+const sideChatRequest = (id, paneId, title = id, parent = sideChatParent) => ({
+	requestId: paneId, parent, paneId,
+	chat: { id, title, sessionPath: `/side/${id}.jsonl`, createdAt: 1 },
+});
+
+test('side chats replace the launcher, switch independently, and reconnect a replacement native pane in place', () => {
+	let state = openSideChatWorkbenchTab(createInitialWorkbenchTabs('New'), sideChatRequest('first', 51), sideChatParent);
+	const first = getActiveWorkbenchTab(state);
+	assert.equal(first.kind, 'sidechat');
+	assert.equal(state.tabs.length, 1);
+	state = openSideChatWorkbenchTab(state, sideChatRequest('second', 52), sideChatParent);
+	const second = getActiveWorkbenchTab(state);
+	assert.notEqual(second.id, first.id);
+	state = openSideChatWorkbenchTab(state, sideChatRequest('first', 53, 'Renamed'), sideChatParent);
+	assert.equal(state.tabs.length, 2);
+	assert.equal(state.activeId, first.id);
+	assert.equal(getActiveWorkbenchTab(state).title, 'Renamed');
+	assert.equal(getActiveWorkbenchTab(state).sideChat.paneId, 53);
+	const closed = closeWorkbenchTab(state, first.id, 'New');
+	assert.equal(closed.shouldClosePane, false);
+	assert.equal(closed.state.activeId, second.id);
+	assert.equal(getActiveWorkbenchTab(closed.state).sideChat.paneId, 52);
+});
+
+test('a background side chat can close and reconnect without disturbing the active draft or a replacement pane', () => {
+	let state = openSideChatWorkbenchTab(createInitialWorkbenchTabs('New'), sideChatRequest('first', 51), sideChatParent);
+	const sideId = state.activeId;
+	state = openPageWorkbenchTab(state, 'notes.md');
+	state = updateWorkbenchTab(state, state.activeId, { content: 'Keep this draft', dirty: true });
+	const draft = getActiveWorkbenchTab(state);
+	assert.equal(markSideChatPaneClosed(state, 100), state, 'regular split pane closures are ignored');
+	state = markSideChatPaneClosed(state, 51);
+	assert.equal(getActiveWorkbenchTab(state), draft);
+	assert.equal(state.tabs.find(item => item.id === sideId).sideChat.paneId, null);
+	state = openSideChatWorkbenchTab(state, sideChatRequest('first', 52), sideChatParent);
+	assert.equal(state.activeId, sideId);
+	assert.equal(state.tabs.length, 2);
+	assert.equal(getActiveWorkbenchTab(state).sideChat.paneId, 52);
+	assert.equal(markSideChatPaneClosed(state, 51), state, 'a delayed close cannot invalidate the new pane');
+	state = markSideChatPaneClosed(state, 52);
+	assert.equal(state.activeId, sideId);
+	assert.equal(getActiveWorkbenchTab(state).sideChat.paneId, null);
+	assert.equal(closeWorkbenchTab(state, sideId, 'New').state.tabs[0], draft);
+});
+
+test('only removed side chat tabs release their native panes, including on eviction and parent switches', () => {
+	const first = openSideChatWorkbenchTab(createInitialWorkbenchTabs('New'), sideChatRequest('first', 51), sideChatParent);
+	const both = openSideChatWorkbenchTab(first, sideChatRequest('second', 52), sideChatParent);
+	const switched = openSideChatWorkbenchTab(both, sideChatRequest('first', 51), sideChatParent);
+	assert.deepEqual(removedSideChatPanes(both.tabs, switched.tabs), []);
+	assert.deepEqual(removedSideChatPanes(both.tabs, markSideChatPaneClosed(both, 51).tabs), []);
+	const closed = closeWorkbenchTab(both, first.activeId, 'New').state;
+	assert.deepEqual(removedSideChatPanes(both.tabs, closed.tabs), [51]);
+	const store = new WorkbenchTabsStore();
+	store.write(sideChatParent.cwd, both);
+	assert.deepEqual(removedSideChatPanes(both.tabs, store.read(sideChatParent.cwd, 'New').tabs), [51, 52]);
+	let full = both;
+	for (let i = 0; i < 14; i++) full = openFileWorkbenchTab(full, `file-${i}.md`);
+	const overflow = openFileWorkbenchTab(full, 'extra.md');
+	assert.deepEqual(removedSideChatPanes(full.tabs, overflow.tabs), [51]);
+});
+
+test('side chats reject late parent changes and stay out of both workspace memory and persisted drafts', () => {
+	let state = openSingletonWorkbenchTab(createInitialWorkbenchTabs('New'), 'files', 'Files');
+	state = openPageWorkbenchTab(state, 'notes.md');
+	state = updateWorkbenchTab(state, state.activeId, { content: 'Keep this draft', dirty: true });
+	const store = new WorkbenchTabsStore();
+	store.write(sideChatParent.cwd, state);
+	const beforeSideChat = state;
+	const draft = getActiveWorkbenchTab(state);
+	const request = sideChatRequest('private-chat', 912345, 'Private title');
+	for (const current of [{ ...sideChatParent, sessionId: 'another' }, { ...sideChatParent, cwd: '/other' }, { ...sideChatParent, sessionId: null }]) {
+		assert.equal(openSideChatWorkbenchTab(state, request, current), state);
+	}
+	state = openSideChatWorkbenchTab(state, request, sideChatParent);
+	store.write(sideChatParent.cwd, state);
+	assert.equal(getActiveWorkbenchTab(state).kind, 'sidechat', 'persisting does not remove the live tab');
+	assert.deepEqual(store.read(sideChatParent.cwd, 'New'), beforeSideChat);
+	const json = store.serialize();
+	assert.doesNotMatch(json, /sidechat|private-chat|Private title|912345|paneId/);
+	const restored = new WorkbenchTabsStore(json).read(sideChatParent.cwd, 'New');
+	assert.equal(restored.activeId, draft.id);
+	assert.equal(getActiveWorkbenchTab(restored).content, 'Keep this draft');
+	const forged = new WorkbenchTabsStore(JSON.stringify([[sideChatParent.cwd, state]])).read(sideChatParent.cwd, 'New');
+	assert.deepEqual(forged.tabs.map(item => item.kind), ['files', 'page']);
+});
+
+test('side chats respect tab capacity without evicting drafts', () => {
+	let state = openPageWorkbenchTab(createInitialWorkbenchTabs('New'), 'notes.md');
+	state = updateWorkbenchTab(state, state.activeId, { content: 'Keep this draft', dirty: true });
+	for (let index = 1; index <= 20; index++) {
+		state = openSideChatWorkbenchTab(state, sideChatRequest(`chat-${index}`, index), sideChatParent);
+	}
+	assert.equal(state.tabs.length, 16);
+	assert.equal(state.tabs[0].content, 'Keep this draft');
+	assert.equal(getActiveWorkbenchTab(state).sideChat.id, 'chat-20');
+});
+
 test('closing the last tab closes the pane and clears content before reopening', () => {
 	let state = createInitialWorkbenchTabs('新标签页');
 	const soleLauncherClose = closeWorkbenchTab(state, state.activeId, '新标签页');
@@ -162,6 +264,7 @@ test('closing the last tab closes the pane and clears content before reopening',
 
 	const lastTabStates = [
 		...['git', 'terminal', 'files', 'command', 'subagents'].map(kind => openSingletonWorkbenchTab(state, kind, kind)),
+		openSideChatWorkbenchTab(state, sideChatRequest('last', 54), sideChatParent),
 		openFileWorkbenchTab(state, 'README.md'),
 		openResultFileWorkbenchTab(state, { cwd: '/work', path: '/outside/SKILL.md' }),
 		openHtmlWorkbenchTab(state, { cwd: '/work', path: 'report.html' }),

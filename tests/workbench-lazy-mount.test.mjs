@@ -157,6 +157,7 @@ function mountShell(storage, chatState = { appInfo: { platform: 'win32' }, cwd: 
 			}
 			if (specifier === '../i18n') return { useT: () => ({ t: (key) => key }) };
 			if (specifier === './splitPaneRegions') return { useSplitPaneRegions: () => ({ paneIds: [], hostRef: { current: null } }), SPLIT_PANE_OPENED_EVENT: 'pi-split-pane-opened' };
+			if (specifier === './useSideChats') return { useSideChats: () => ({ sideChats: [], sideChatRequest: null, openSideChat() {} }) };
 			if (specifier === '../useInterruptedRunResume') return { useInterruptedRunResume: () => {} };
 			if (specifier === '../sidebarSections') return { useSidebarSectionVisible: () => true };
 			if (specifier === './useSidebarPeek') return { useSidebarPeek: () => sidebarPeek };

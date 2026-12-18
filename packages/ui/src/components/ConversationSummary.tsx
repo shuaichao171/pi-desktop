@@ -6,6 +6,7 @@ import {
 	isSubagentFleetNodeActive,
 	type McpFeaturesBridge,
 	type UiMcpSnapshot,
+	type UiSideChat,
 	type UiSubagentFleetNode,
 	type WorkspaceGitStatus,
 } from '@pidesktop/shared';
@@ -75,7 +76,7 @@ function projectNameFromCwd(cwd: string | null): string {
  */
 export function ConversationSummary({
 	cwd,
-	title,
+	sideChats = [],
 	onOpenSideChat,
 	onOpenChanges,
 	onOpenCommit,
@@ -84,8 +85,8 @@ export function ConversationSummary({
 	onOpenPlugins,
 }: {
 	cwd: string | null;
-	title: string;
-	onOpenSideChat?(): void;
+	sideChats?: readonly UiSideChat[];
+	onOpenSideChat?(id?: string): void;
 	onOpenChanges?(): void;
 	onOpenCommit?(): void;
 	onOpenTerminal?(): void;
@@ -285,13 +286,28 @@ export function ConversationSummary({
 
 			{cwd && onOpenSideChat && (
 				<section className="pd-summary-section" aria-label={t('workbenchTabs.sideChat')}>
-					<div className="pd-summary-heading">{t('workbenchTabs.sideChat')}</div>
-					<button type="button" className="pd-summary-row pd-summary-side-chat"
-						title={t('chat.summary.newSideChat')} aria-label={`${t('chat.summary.newSideChat')} · ${title}`}
+					<div className="pd-summary-heading">
+						<span>{t('workbenchTabs.sideChat')}</span>
+						{sideChats.length > 0 && <HoverTooltip title={t('chat.summary.newSideChat')}>
+							<button type="button" className="pd-summary-icon-btn pd-summary-new-side-chat" aria-label={t('chat.summary.newSideChat')}
+								onClick={() => { close(); onOpenSideChat(); }}>
+								<Icon name="plus" width="17" height="17" />
+							</button>
+						</HoverTooltip>}
+					</div>
+					{sideChats.length === 0 && <button type="button" className="pd-summary-row pd-summary-new-side-chat"
 						onClick={() => { close(); onOpenSideChat(); }}>
-						<Icon name="message" width="17" height="17" />
-						<span className="pd-summary-row-label">{title}</span>
-					</button>
+						<Icon name="messagePlus" width="17" height="17" />
+						<span className="pd-summary-row-label">{t('chat.summary.newSideChat')}</span>
+					</button>}
+					{sideChats.map(chat => (
+						<button key={chat.id} type="button" className="pd-summary-row pd-summary-side-chat" data-side-chat-id={chat.id}
+							title={chat.title} onClick={() => { close(); onOpenSideChat(chat.id); }}>
+							<Icon name="message" width="17" height="17" />
+							<span className="pd-summary-row-label">{chat.title}</span>
+							{chat.busy && <span className="pd-session-spinner" aria-label={t('sessions.running')}><Icon name="loader" width="14" height="14" /></span>}
+						</button>
+					))}
 				</section>
 			)}
 

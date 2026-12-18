@@ -8,6 +8,7 @@
  * own agent host, never touching the main window's workspace.
  */
 import { app, BrowserWindow, dialog, WebContentsView, type WebContents } from 'electron';
+import type { UiSideChatParent } from '@pidesktop/shared';
 import { join } from 'node:path';
 import { IPC_CHANNELS, requireDialogResponse, type AgentEventEnvelope, type UiExtensionDialogRequest, type UiExtensionDialogResponse, type UiSplitPaneState } from '@pidesktop/shared';
 import { getAppLocale } from './appLocale';
@@ -28,6 +29,26 @@ const paneStartupNotices = new Map<WebContents, UiExtensionDialogRequest[]>();
 const paneNotificationReady = new WeakSet<WebContents>();
 const pendingUnreadPaths = new Set<string>();
 const parentWindowsWatched = new WeakSet<BrowserWindow>();
+// A closed tab is distinct from a temporarily hidden tab. Keep its agent
+// through the end of an in-flight turn and allow quick reopens without a restart.
+const releasedChats = new WeakMap<PaiPaneSlot, NodeJS.Timeout | null>();
+
+function retainSideChat(entry: PaiPaneSlot): void {
+	const timer = releasedChats.get(entry);
+	if (timer) clearTimeout(timer);
+	releasedChats.delete(entry);
+}
+
+export function releaseSideChatPane(entry: PaiPaneSlot): void {
+	if (!entry.sideChatParent || entry.disposed || entry.closing) return;
+	retainSideChat(entry);
+	entry.view.setVisible(false);
+	const timer = entry.busy ? null : setTimeout(() => {
+		if (entry.busy || entry.disposed || entry.closing) return;
+		void closeSplitPane(entry);
+	}, 30_000).unref();
+	releasedChats.set(entry, timer);
+}
 
 let hooks: {
 	engineOptions: AgentHostEngineOptions;
@@ -67,15 +88,23 @@ function paneErrorDialog(parentWin: BrowserWindow | undefined, message: string):
 
 let nextPaneId = 1;
 
-export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; sessionPath?: string; background?: string }): number {
+export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; sessionPath?: string; background?: string; sideChatParent?: UiSideChatParent }): number {
 	const cwd = validatePaiWorkspace(request.cwd);
 	const sessionPath = request.sessionPath === undefined ? undefined : validatePaiSession(request.sessionPath);
+	if (request.sideChatParent && !sessionPath) throw new Error('侧边聊天缺少会话');
 	if (sessionPath && hooks?.isAutomationRunning(cwd, sessionPath)) throw new Error('自动化仍在运行，请结束后再打开窗格');
 	// 同一会话已在某窗格 → 不重复创建，聚焦已有窗格并返回其 id（多窗格下
 	// 重复点是「回到那个窗格」，不是错误）。
 	if (sessionPath) {
 		const existing = paneSlots().find((slot) => slot.sessionPath === sessionPath || slot.liveSessionPath === sessionPath);
 		if (existing) {
+			if (existing.sideChatParent || request.sideChatParent) {
+				if (existing.parentWin !== parentWin || !request.sideChatParent || existing.sideChatParent?.sessionId !== request.sideChatParent.sessionId
+					|| existing.sideChatParent.cwd !== request.sideChatParent.cwd || existing.closing || existing.disposed) throw new Error('侧边聊天已在其他窗口中打开');
+				// The workbench selects the tab and positions its view before it receives focus.
+				retainSideChat(existing);
+				return existing.paneId;
+			}
 			// A hidden pane comes back into the layout rather than opening a twin.
 			if (existing.hidden) setPaneHidden(existing, false);
 			if (!existing.parentWin.isDestroyed() && !existing.webContents.isDestroyed()) {
@@ -99,13 +128,18 @@ export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; 
 	// 创建即给非零 bounds：0 尺寸 view 在 Electron 44 下页面加载事件会被冻结
 	// （loadURL 永不 settle）。先按「右侧均分」估算落位，主窗占位区上报真实
 	// rect 后立即覆盖（renderer 拿到 paneId 后才渲染占位区）。
-	view.setBounds(estimatedPaneBounds(parentWin, paneIdsFor(parentWin).length + 1));
+	if (request.sideChatParent) {
+		// Never flash over the transcript while the lazy workbench mounts.
+		view.setBounds({ x: 0, y: 0, width: 1, height: 1 });
+		view.setVisible(false);
+	} else view.setBounds(estimatedPaneBounds(parentWin, paneIdsFor(parentWin).length + 1));
 	const entry: PaiPaneSlot = {
 		paneId: nextPaneId++,
 		view, parentWin,
 		webContents: view.webContents,
 		cwd,
 		...(sessionPath ? { sessionPath } : {}),
+		sideChatParent: request.sideChatParent,
 		agent: null!,
 		liveSessionPath: null,
 		busy: false,
@@ -124,7 +158,7 @@ export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; 
 		},
 	}, hooks?.engineOptions);
 	registerPaneSlot(entry);
-	notifyPanesChanged(parentWin);
+	notifyPaneState(entry);
 	// Attach immediately: an unattached WebContentsView does not advance page
 	// loads in Electron 44.
 	parentWin.contentView.addChildView(view);
@@ -150,18 +184,22 @@ export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; 
 		const event = envelope.event;
 		if (event.type === 'ready' && entry.liveSessionPath !== event.sessionPath) {
 			entry.liveSessionPath = event.sessionPath;
-			notifyPanesChanged(entry.parentWin);
+			notifyPaneState(entry);
 		}
 		if (event.type === 'status' && entry.busy !== (event.status === 'busy')) {
 			entry.busy = event.status === 'busy';
+			if (releasedChats.has(entry)) releaseSideChatPane(entry);
 			hooks?.updateKeepAwakeBusy();
-			notifyPanesChanged(entry.parentWin);
+			notifyPaneState(entry);
 		}
-		if (event.type === 'session-runtime') hooks?.trackRuntime?.(`pane:${entry.paneId}`, event);
+		if (entry.sideChatParent && event.type === 'sessions-changed') notifyPaneState(entry);
+		// Private child sessions cannot be resumed as main-window conversations.
+		if (!entry.sideChatParent && event.type === 'session-runtime') hooks?.trackRuntime?.(`pane:${entry.paneId}`, event);
 		if (entry.webContents.isDestroyed()) return;
 		entry.webContents.send(IPC_CHANNELS.agentEvent, envelope);
 	});
 	entry.agent.onBackgroundActivity((_paneCwd, path) => {
+		if (entry.sideChatParent) return;
 		if (entry.liveSessionPath === path || pendingUnreadPaths.has(path)) return;
 		pendingUnreadPaths.add(path);
 		hooks?.markBackgroundActivity(path);
@@ -179,7 +217,7 @@ export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; 
 			revealPane(entry);
 		}).catch((error: unknown) => reportFailure(error instanceof Error ? error.message : String(error)));
 	};
-	void entry.agent.init({ cwd, ...(sessionPath ? { sessionPath } : { fresh: true }) })
+	void entry.agent.init({ cwd, ...(sessionPath ? { sessionPath } : { fresh: true }), ...sideChatInit(entry) })
 		.then(() => { startLoad(); })
 		.catch((error: unknown) => {
 			console.error('split pane agent failed to initialize:', error);
@@ -202,6 +240,17 @@ function estimatedPaneBounds(parentWin: BrowserWindow, count: number): { x: numb
 function watchParentWindow(parentWin: BrowserWindow): void {
 	if (parentWindowsWatched.has(parentWin)) return;
 	parentWindowsWatched.add(parentWin);
+	// Native views survive a renderer reload. No tab from the previous page
+	// can report bounds or hide its overlay after an unclean renderer exit.
+	const releaseOrphans = () => {
+		for (const entry of paneSlots()) {
+			if (entry.parentWin === parentWin && entry.sideChatParent && !entry.webContents.isDestroyed()) releaseSideChatPane(entry);
+		}
+	};
+	parentWin.webContents.on('render-process-gone', releaseOrphans);
+	parentWin.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+		if (mainFrame && !inPlace) releaseOrphans();
+	});
 	parentWin.once('closed', () => {
 		for (const entry of paneSlots().filter((slot) => slot.parentWin === parentWin)) {
 			entry.closing = true;
@@ -246,6 +295,8 @@ export function setPaneBounds(parentWin: BrowserWindow, paneId: number, rect: { 
 	const entry = paneById(parentWin, paneId);
 	if (!entry || entry.webContents.isDestroyed()) return;
 	const visible = !entry.hidden && rect.width >= 1 && rect.height >= 1;
+	if (entry.sideChatParent && visible) retainSideChat(entry);
+	if (entry.sideChatParent && !visible && entry.webContents.isFocused()) parentWin.webContents.focus();
 	entry.view.setVisible(visible);
 	if (!visible) return;
 	// Round inward (ceil the top-left corner, floor the bottom-right one) so the
@@ -268,9 +319,16 @@ export function paneById(parentWin: BrowserWindow, paneId: number): PaiPaneSlot 
 
 /** Every live pane of a window with what it hosts; hidden ones included. */
 export function describePanes(parentWin: BrowserWindow): UiSplitPaneState[] {
-	return paneSlots().filter((slot) => slot.parentWin === parentWin && !slot.disposed && !slot.closing).map((slot) => ({
+	return paneSlots().filter((slot) => slot.parentWin === parentWin && !slot.sideChatParent && !slot.disposed && !slot.closing).map((slot) => ({
 		paneId: slot.paneId, cwd: slot.cwd, sessionPath: slot.liveSessionPath ?? slot.sessionPath ?? null, hidden: Boolean(slot.hidden), busy: slot.busy,
 	}));
+}
+
+function notifyPaneState(entry: PaiPaneSlot): void {
+	if (!entry.sideChatParent) return notifyPanesChanged(entry.parentWin);
+	if (!entry.parentWin.isDestroyed() && !entry.parentWin.webContents.isDestroyed()) {
+		entry.parentWin.webContents.send(IPC_CHANNELS.sideChatChanged, entry.sideChatParent);
+	}
 }
 
 function notifyPanesChanged(parentWin: BrowserWindow): void {
@@ -296,7 +354,7 @@ export function setPaneHidden(entry: PaiPaneSlot, hidden: boolean): void {
 
 /** Shown pane ids of a window, oldest first (a reloaded main renderer resyncs its regions from it). */
 export function paneIdsFor(parentWin: BrowserWindow): number[] {
-	return paneSlots().filter((slot) => slot.parentWin === parentWin && !slot.disposed && !slot.closing && !slot.hidden).map((slot) => slot.paneId);
+	return paneSlots().filter((slot) => slot.parentWin === parentWin && !slot.sideChatParent && !slot.disposed && !slot.closing && !slot.hidden).map((slot) => slot.paneId);
 }
 
 export async function closeSplitPane(entry: PaiPaneSlot, options?: { skipConfirm?: boolean }): Promise<void> {
@@ -324,7 +382,7 @@ export async function closeSplitPane(entry: PaiPaneSlot, options?: { skipConfirm
 	if (!entry.parentWin.isDestroyed() && !entry.parentWin.webContents.isDestroyed()) {
 		entry.parentWin.webContents.send(IPC_CHANNELS.splitPaneClosed, entry.paneId);
 	}
-	notifyPanesChanged(entry.parentWin);
+	notifyPaneState(entry);
 	await disposePaneEntry(entry);
 	try { if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close(); } catch { /* Already gone. */ }
 }
@@ -332,6 +390,7 @@ export async function closeSplitPane(entry: PaiPaneSlot, options?: { skipConfirm
 async function disposePaneEntry(entry: PaiPaneSlot): Promise<void> {
 	if (entry.disposed) return;
 	entry.disposed = true;
+	retainSideChat(entry);
 	// Closing a pane on purpose ends its conversations; during app shutdown the record is frozen.
 	hooks?.trackRuntime?.(`pane:${entry.paneId}`, null);
 	try { await entry.agent.dispose(); }
@@ -343,13 +402,18 @@ export async function disposeAllPanes(): Promise<void> {
 	await Promise.allSettled(paneSlots().map((entry) => disposePaneEntry(entry)));
 }
 
+function sideChatInit(entry: PaiPaneSlot) {
+	return entry.sideChatParent ? { sideChatParentId: entry.sideChatParent.sessionId, persistAgentPreference: false } : {};
+}
+
 async function recoverPaneAgent(entry: PaiPaneSlot): Promise<void> {
 	if (entry.disposed || entry.webContents.isDestroyed()) return;
 	const held = new Set(paneHeldSessionPaths());
 	held.delete(entry.liveSessionPath ?? '');
 	const excludeSessionPaths = [...held];
 	try {
-		if (entry.liveSessionPath) await entry.agent.init({ cwd: entry.cwd, sessionPath: entry.liveSessionPath, excludeSessionPaths });
+		if (entry.sideChatParent) await entry.agent.init({ cwd: entry.cwd, sessionPath: entry.sessionPath, ...sideChatInit(entry) });
+		else if (entry.liveSessionPath) await entry.agent.init({ cwd: entry.cwd, sessionPath: entry.liveSessionPath, excludeSessionPaths });
 		else await entry.agent.init({ cwd: entry.cwd, fresh: true });
 	} catch (error) {
 		console.error('split pane agent recovery failed:', error);

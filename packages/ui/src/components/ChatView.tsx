@@ -50,6 +50,14 @@ const LOAD_OLDER_TRIGGER_PX = 600;
 
 function EmptyState() {
 	const { t } = useT();
+	const sideChat = useChatStore(s => s.appInfo?.sideChat);
+	if (sideChat) return (
+		<div className="pd-side-chat-empty">
+			<Icon name="messagePlus" width="34" height="34" />
+			<h1>{t('workbenchTabs.sideChat')}</h1>
+			<p>{t('chat.sideChat.hint')}</p>
+		</div>
+	);
 	return (
 		<div className="pd-empty-state">
 			<svg className="pd-empty-mark" viewBox="0 0 224 224" aria-hidden="true" focusable="false">
@@ -197,10 +205,11 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	// Empty-draft chrome — centered composer, transparent header, project context
 	// bar — belongs to a settled new conversation. A pending switch keeps the
 	// bottom composer layout and shows only the loading placeholder.
-	const settledEmpty = isEmpty && !sessionLoading;
+	const sideChat = useChatStore(s => s.appInfo?.sideChat);
+	const settledEmpty = isEmpty && !sessionLoading && !sideChat;
 	// The project bar stays on a new conversation that shows an error, so a failed
 	// project change can be retried from the composer.
-	const showProjectBar = isNewConversation && !sessionLoading;
+	const showProjectBar = isNewConversation && !sessionLoading && !sideChat;
 	const awaitingResponse = !layoutPending && agentStatus === 'busy' && !runs.some(run => run.status === 'running') && !error && !messages.some((message) => message.status === 'streaming') && !activities.some((activity) => activity.status === 'running');
 	const [revealMessage, setRevealMessage] = useState<{ id: string; request: number; visit: object } | null>(null);
 	const bodyRef = useRef<HTMLDivElement>(null);
@@ -865,7 +874,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 				{!isEmpty && !sessionLoading && <ConversationRail messages={messages} getScrollElement={getScrollElement} markedIds={railMarkedIds ?? undefined} onJumpToMessage={jumpToMessage} />}
 				<div className="pd-conversation-footer">
 					<GoalBeacon />
-					<ProjectOfferBar />
+					{!sideChat && <ProjectOfferBar />}
 					<ExtensionWidgets placement="aboveEditor" />
 					<Composer header={showProjectBar ? <ComposerContextBar /> : undefined} onOpenModelManagement={onOpenModelManagement} />
 					<ExtensionWidgets placement="belowEditor" />

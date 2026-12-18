@@ -41,10 +41,7 @@ function overlayRects(): DOMRect[] {
  */
 export function useSplitPaneRegions(enabled: boolean, visible: boolean) {
 	const [paneIds, setPaneIds] = useState<number[]>([]);
-	const hostRef = useRef<HTMLDivElement | null>(null);
-	const lastReported = useRef(new Map<number, string>());
-	const visibleRef = useRef(visible);
-	visibleRef.current = visible;
+	const { hostRef, lastReported } = usePaneBounds(paneIds, enabled, visible);
 
 	useEffect(() => {
 		if (!enabled) return;
@@ -87,6 +84,16 @@ export function useSplitPaneRegions(enabled: boolean, visible: boolean) {
 			window.removeEventListener(SPLIT_PANE_OPENED_EVENT, opened);
 		};
 	}, [enabled]);
+
+	return { paneIds, hostRef };
+}
+
+/** Both split columns and the selected side-chat tab host native views. */
+export function usePaneBounds(paneIds: readonly number[], enabled: boolean, visible: boolean) {
+	const hostRef = useRef<HTMLDivElement | null>(null);
+	const lastReported = useRef(new Map<number, string>());
+	const visibleRef = useRef(visible);
+	visibleRef.current = visible;
 
 	const report = useCallback(() => {
 		const bridge = useChatStore.getState().bridge;
@@ -137,5 +144,5 @@ export function useSplitPaneRegions(enabled: boolean, visible: boolean) {
 		};
 	}, [enabled, paneIds, report]);
 
-	return { paneIds, hostRef };
+	return { hostRef, lastReported };
 }

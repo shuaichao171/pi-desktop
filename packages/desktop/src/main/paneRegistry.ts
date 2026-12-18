@@ -1,5 +1,6 @@
 import type { BrowserWindow, IpcMainInvokeEvent, WebContents, WebContentsView } from 'electron';
 import type { createIsolatedAgentService } from './agentClient';
+import type { UiSideChatParent } from '@pidesktop/shared';
 
 export interface PaiPaneSlot {
 	paneId: number;
@@ -8,6 +9,8 @@ export interface PaiPaneSlot {
 	webContents: WebContents;
 	cwd: string;
 	sessionPath?: string;
+	/** Workbench tabs are native views too, but never regular split columns. */
+	sideChatParent?: UiSideChatParent;
 	agent: PaneAgentService;
 	liveSessionPath: string | null;
 	busy: boolean;

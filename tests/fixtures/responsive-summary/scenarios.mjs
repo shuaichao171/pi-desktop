@@ -171,19 +171,53 @@ export default async function responsiveSummary(review) {
     f.snapshot.subagentFleet.runs.length = 4;
     f.mcpServers = ['GitHub', '网页搜索'].map(name => ({ id: name, name, enabled: true, transport: 'http', scope: 'user', status: 'connected', tools: [] }));
     window.piDesktop.getWorkspaceGitStatus = async () => ({ isRepository: false, entries: [] });
-    window.piDesktop.setSplitPaneBounds = async () => {};
-    window.piDesktop.openSplitPane = async (...args) => { window.__sideChat = args; return 123; };
   })()`);
   await review.waitFor('document.querySelector(".pd-summary-dock .pd-summary-repository-trigger")?.textContent === "分支不可用" && document.querySelectorAll(".pd-summary-source").length === 2');
   await checkLayout('Project without a Git branch');
-  await review.assert('document.querySelector(".pd-summary-side-chat").textContent === document.querySelector(".pd-conversation-header-title").textContent', 'The side chat row uses the current conversation title');
+  await review.assert('document.querySelector(".pd-summary-new-side-chat").textContent === "新建侧边聊天"', 'A new conversation offers to start a side chat');
   await review.assert('[...document.querySelectorAll(".pd-summary-source")].every(row => row.querySelector("svg") && row.title.includes("已连接"))', 'Source icons keep the connection status available on hover');
   await review.screenshot('summary-sections');
   await review.viewport(960, 700);
   await review.click('.pd-conversation-summary-btn');
-  await review.click('.pd-summary-popover .pd-summary-side-chat');
-  await review.waitFor(`!document.querySelector('.pd-summary-popover') && Boolean(document.querySelector('[data-pane-id="123"]'))`);
-  await review.assert('window.__sideChat.length === 1 && window.__sideChat[0] === window.__modelReview.snapshot.cwd', 'The side chat opens in this project without sharing the active session file');
+  await review.click('.pd-summary-popover .pd-summary-new-side-chat');
+  await review.waitFor(`!document.querySelector('.pd-summary-popover') && window.__modelReview.paneBounds?.[123]?.width > 250`);
+  await review.assert(`(() => {
+    const f = window.__modelReview, [owner] = f.calls.find(c => c.name === 'openSideChat').args;
+    return owner.cwd === f.snapshot.cwd && owner.sessionId === f.snapshot.sessionId
+      && !document.querySelector('.pd-split-pane-host') && Boolean(document.querySelector('.pd-workbench .pd-workbench-body [data-side-chat-pane="123"]'));
+  })()`, 'The side chat opens inside the workbench for the current parent, never as an extra split column');
+  await review.viewport(1480, 820);
+  await review.evaluate(`(() => {
+    const f = window.__modelReview; f.sideChats[0].title = '分析模型配置与切换流程'; f.sideChats[0].busy = true; f.emitSideChatChanged();
+  })()`);
+  await review.waitFor(`document.querySelector('[data-tab-kind="sidechat"] .pd-workbench-tab-label')?.textContent === '分析模型配置与切换流程'`);
+  await review.click('.pd-conversation-summary-btn');
+  await review.waitFor(`Boolean(document.querySelector('[data-side-chat-id="123"] .pd-session-spinner'))`);
+  await review.click('.pd-summary-popover .pd-summary-new-side-chat');
+  await review.waitFor(`window.__modelReview.paneBounds[123].width === 0 && window.__modelReview.paneBounds[124]?.width > 250`);
+  await review.click('.pd-conversation-summary-btn');
+  await review.click('[data-side-chat-id="123"]');
+  await review.waitFor('window.__modelReview.paneBounds[123].width > 250 && window.__modelReview.paneBounds[124].width === 0');
+  await review.assert('document.querySelectorAll(\'[data-tab-kind="sidechat"]\').length === 2', 'Selecting an existing side chat reuses its tab and hides the other native view');
+  await review.click('.pd-workbench-tab.is-active .pd-workbench-tab-close');
+  await review.waitFor('window.__modelReview.paneBounds[123].width === 0');
+  await review.click('.pd-workbench-close');
+  await review.waitFor(`document.querySelectorAll('.pd-summary-dock .pd-summary-side-chat').length === 2`);
+  await review.mouseMove(450, 310);
+  await review.settle(300);
+  await review.screenshot('side-chats-summary');
+  await review.click('[data-side-chat-id="123"]');
+  await review.waitFor('window.__modelReview.paneBounds[123].width > 250');
+  await review.assert('window.__modelReview.sideChats.length === 2', 'Closing and reopening a tab keeps both child histories');
+
+  await review.viewport(460, 720);
+  await review.reloadWithFixture(`(() => {
+    const getInfo = window.piDesktop.getAppInfo;
+    window.piDesktop.getAppInfo = async () => ({ ...await getInfo(), windowMode: 'pane', sideChat: true });
+  })()`);
+  await review.waitFor('Boolean(document.querySelector(".is-side-chat .pd-side-chat-empty"))');
+  await review.assert('!document.querySelector(".pd-conversation-header") && document.querySelector(".pd-composer-shell").getBoundingClientRect().bottom > 600', 'The child has a bottom composer and uses the tab bar as its header');
+  await review.screenshot('side-chat-child');
 }
 
 if (process.argv.includes('--check')) {

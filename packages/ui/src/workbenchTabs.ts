@@ -1,13 +1,22 @@
 import { workspaceMemoryKey } from './workbenchMemory.ts';
-import type { ResultFileTarget } from '@pidesktop/shared';
+import type { ResultFileTarget, UiSideChat, UiSideChatParent } from '@pidesktop/shared';
 import { previewWorkspacePath } from './filePreviewBase.ts';
 
-export type WorkbenchTabKind = 'launcher' | 'git' | 'terminal' | 'files' | 'file' | 'command' | 'page' | 'web' | 'subagents' | 'html';
+export type WorkbenchTabKind = 'launcher' | 'git' | 'terminal' | 'files' | 'file' | 'command' | 'page' | 'web' | 'subagents' | 'html' | 'sidechat';
+
+export interface WorkbenchSideChatRequest {
+	requestId: number;
+	parent: UiSideChatParent;
+	chat: UiSideChat;
+	paneId: number;
+}
 
 export interface WorkbenchTabItem {
 	id: string;
 	kind: WorkbenchTabKind;
 	title: string;
+	/** The native pane belongs to one parent conversation and lasts only for this window. */
+	sideChat?: { parent: UiSideChatParent; id: string; paneId: number | null };
 	/** Workspace-relative file path for `file` tabs and for `page` tabs bound to a file (see `pathSaved`). */
 	path?: string;
 	/** Local HTML result target, including paths outside the workspace and resolution hints. */
@@ -171,6 +180,43 @@ export function openSingletonWorkbenchTab(
 	const existing = state.tabs.find((item) => item.kind === kind);
 	if (existing) return { ...state, activeId: existing.id };
 	return insertTab(state, { id: nextTabId(kind), kind, title });
+}
+
+export function openSideChatWorkbenchTab(
+	state: WorkbenchTabsState,
+	{ parent, chat, paneId }: WorkbenchSideChatRequest,
+	current: { cwd: string; sessionId: string | null },
+): WorkbenchTabsState {
+	// Pane creation is asynchronous. Never bind a late result to the next conversation.
+	if (parent.sessionId !== current.sessionId || parent.cwd !== current.cwd) return state;
+	const existing = state.tabs.find(item => item.kind === 'sidechat' && item.sideChat?.id === chat.id
+		&& item.sideChat.parent.sessionId === parent.sessionId && item.sideChat.parent.cwd === parent.cwd);
+	const tab: WorkbenchTabItem = {
+		id: existing?.id ?? nextTabId('sidechat'), kind: 'sidechat', title: chat.title,
+		sideChat: { parent, id: chat.id, paneId },
+	};
+	// A replacement native view (e.g. after a crash) keeps the same logical tab.
+	if (existing) return { activeId: existing.id, tabs: state.tabs.map(item => item === existing ? tab : item) };
+	return insertTab(state, tab);
+}
+
+/** A child renderer can close while another tab is selected. Keep its tab available for reconnection. */
+export function markSideChatPaneClosed(state: WorkbenchTabsState, paneId: number): WorkbenchTabsState {
+	const target = state.tabs.find(item => item.kind === 'sidechat' && item.sideChat?.paneId === paneId);
+	if (!target?.sideChat) return state;
+	const closed = { ...target, sideChat: { ...target.sideChat, paneId: null } };
+	return { ...state, tabs: state.tabs.map(item => item === target ? closed : item) };
+}
+
+/** Only a removed tab relinquishes its native pane. Activation and visibility are independent. */
+export function removedSideChatPanes(previous: readonly WorkbenchTabItem[], tabs: readonly WorkbenchTabItem[]): number[] {
+	const removed: number[] = [];
+	for (const item of previous) {
+		const paneId = item.sideChat?.paneId;
+		if (item.kind !== 'sidechat' || paneId == null) continue;
+		if (!tabs.some(tab => tab.id === item.id || tab.sideChat?.paneId === paneId)) removed.push(paneId);
+	}
+	return removed;
 }
 
 export function openFileWorkbenchTab(state: WorkbenchTabsState, path: string): WorkbenchTabsState {
@@ -508,10 +554,13 @@ export class WorkbenchTabsStore {
 	write(cwd: string, state: WorkbenchTabsState): void {
 		const key = workspaceMemoryKey(cwd);
 		if (!key) return;
-		// A forged cache entry must not restore a result owned by another workspace.
-		const tabs = state.tabs.filter(tab => !tab.target || workspaceMemoryKey(tab.target.cwd) === key);
+		// Side chats stay in the mounted conversation only. Neither the workspace
+		// cache nor its serialized form may restore a native handle in another session.
+		const tabs = state.tabs.filter(tab => tab.kind !== 'sidechat' && (!tab.target || workspaceMemoryKey(tab.target.cwd) === key));
 		if (tabs.length !== state.tabs.length) {
-			state = tabs.length ? { tabs, activeId: tabs.some(tab => tab.id === state.activeId) ? state.activeId : tabs[0]!.id } : createInitialWorkbenchTabs('新标签页');
+			const previousId = this.entries.get(key)?.activeId;
+			const active = tabs.find(tab => tab.id === state.activeId) ?? tabs.find(tab => tab.id === previousId) ?? tabs[0];
+			state = active ? { tabs, activeId: active.id } : createInitialWorkbenchTabs('新标签页');
 		}
 		this.entries.delete(key);
 		this.entries.set(key, state);

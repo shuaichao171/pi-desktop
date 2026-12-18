@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import type { ResultFilePreview, ResultFileTarget, WorkspaceCommandEvent, WorkspaceEntry, WorkspaceGitGraphCommit, WorkspaceGitStatus, WorkspaceGitSyncAction } from '@pidesktop/shared';
+import type { ResultFilePreview, ResultFileTarget, UiSideChat, WorkspaceCommandEvent, WorkspaceEntry, WorkspaceGitGraphCommit, WorkspaceGitStatus, WorkspaceGitSyncAction } from '@pidesktop/shared';
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
 import { Icon } from './Icons';
@@ -21,6 +21,7 @@ import { runWithFeedback } from '../operationFeedback';
 import { contextMenuPosition, type ContextMenuPoint } from '../contextMenuPosition';
 import { WorkbenchGitFeatures } from './WorkbenchGitFeatures';
 import { WorkspaceTerminalPane } from './WorkspaceTerminalPane';
+import { SideChatHost } from './SideChatHost';
 import { WorkbenchLauncherView, WorkbenchPageView, WorkbenchWebView } from './WorkbenchTabViews';
 import { WorkbenchHtmlPreview } from './WorkbenchHtmlPreview';
 import { ResultFilePreviewDialog } from './ResultFilePreviewDialog';
@@ -31,6 +32,7 @@ import { useWorkbenchMemory } from '../useWorkbenchMemory';
 import {
 	closeWorkbenchTab,
 	getActiveWorkbenchTab,
+	markSideChatPaneClosed,
 	openResultFileWorkbenchTab,
 	resolveFileWorkbenchTab,
 	pinFileWorkbenchTab,
@@ -38,12 +40,15 @@ import {
 	isHtmlResultPath,
 	openNewLauncherWorkbenchTab,
 	openPageWorkbenchTab,
+	openSideChatWorkbenchTab,
 	openSingletonWorkbenchTab,
 	openWebWorkbenchTab,
+	removedSideChatPanes,
 	updateWorkbenchTab,
 	webTabTitle,
 	WORKBENCH_TABS_STORAGE_KEY,
 	WorkbenchTabsStore,
+	type WorkbenchSideChatRequest,
 	type WorkbenchTabItem,
 	type WorkbenchTabKind,
 	type WorkbenchTabsState,
@@ -54,6 +59,7 @@ import './workbenchTabs.css';
 const OfficeFilePreview = lazy(() => import('./OfficeFilePreview'));
 
 export type WorkbenchTab = WorkbenchTabKind;
+export type { WorkbenchSideChatRequest };
 type CommandRun = { id: string; command: string; cwd: string };
 export interface WorkbenchOpenRequest { cwd: string; path: string; requestId: number; htmlTarget?: ResultFileTarget; fileTarget?: ResultFileTarget; origin?: ResultFileSessionSnapshot }
 export interface WorkbenchTabRequest { kind: 'git' | 'launcher' | 'files' | 'terminal' | 'command' | 'page' | 'subagents'; requestId: number }
@@ -79,6 +85,7 @@ function tabIcon(item: WorkbenchTabItem) {
 		case 'page': return <Icon name="fileText" width="14" height="14" />;
 		case 'web': return <Icon name="globe" width="14" height="14" />;
 		case 'subagents': return <Icon name="subagents" width="14" height="14" />;
+		case 'sidechat': return <Icon name="message" width="14" height="14" />;
 		case 'html': return <Icon name="globe" width="14" height="14" />;
 	}
 }
@@ -103,6 +110,8 @@ export function WorkbenchSidePane({
 	openRequest,
 	terminalRequest,
 	tabRequest,
+	sideChatRequest,
+	sideChats,
 	onTabChange,
 	onImagePreviewChange,
 	onOpenSideChat,
@@ -120,6 +129,8 @@ export function WorkbenchSidePane({
 	openRequest?: WorkbenchOpenRequest | null;
 	terminalRequest?: number;
 	tabRequest?: WorkbenchTabRequest | null;
+	sideChatRequest?: WorkbenchSideChatRequest | null;
+	sideChats?: readonly UiSideChat[];
 	onTabChange?(tab: WorkbenchTab): void;
 	onImagePreviewChange?(image: boolean): void;
 	onOpenSideChat?(): void;
@@ -154,18 +165,21 @@ export function WorkbenchSidePane({
 	useEffect(() => { try { localStorage.setItem('pi-desktop.workbench-preview-ratio', String(previewRatio)); } catch {} }, [previewRatio]);
 	const bridge = useChatStore((state) => state.bridge);
 	const cwd = useChatStore((state) => state.cwd);
+	const sessionId = useChatStore((state) => state.sessionId);
 	const navigationPending = useChatStore((state) => state.navigationPending);
 	const { state: remembered, update: remember } = useWorkbenchMemory(cwd);
 	const { directory, selectedFile, diffPath, diffSource } = remembered;
 	const [tabsState, setTabsState] = useState<WorkbenchTabsState>(() => getTabsStore(launcherTitle).read(cwd, launcherTitle));
 	const [storageWarningTabIds, setStorageWarningTabIds] = useState<string[]>([]);
 	const storageWarningKeyRef = useRef('');
-	const lastTabsCwdRef = useRef(cwd);
+	const lastTabsOwner = useRef({ cwd, sessionId });
 	useLayoutEffect(() => {
-		if (lastTabsCwdRef.current === cwd) return;
-		lastTabsCwdRef.current = cwd;
-		setTabsState(getTabsStore(launcherTitle).read(cwd, launcherTitle));
-	}, [cwd, launcherTitle]);
+		const previous = lastTabsOwner.current;
+		lastTabsOwner.current = { cwd, sessionId };
+		if (previous.cwd !== cwd || (previous.sessionId !== sessionId && tabsState.tabs.some(item => item.kind === 'sidechat'))) {
+			setTabsState(getTabsStore(launcherTitle).read(cwd, launcherTitle));
+		}
+	}, [cwd, sessionId, launcherTitle, tabsState.tabs]);
 	function updateStorageWarnings(ids: string[]) {
 		const key = ids.join('\0');
 		if (key === storageWarningKeyRef.current) return;
@@ -202,6 +216,7 @@ export function WorkbenchSidePane({
 	}
 	const activeTab = getActiveWorkbenchTab(tabsState);
 	const tab = activeTab.kind;
+	const activeSideChat = activeTab.sideChat;
 	const imagePreview = tab === 'file' && resolveFileDisplay(activeTab.resolvedPath ?? activeTab.target?.path ?? activeTab.path ?? '').kind === 'image';
 	useLayoutEffect(() => { onImagePreviewChange?.(imagePreview); }, [imagePreview, onImagePreviewChange]);
 	// Keep visited editors and web documents alive when another tab is selected.
@@ -449,6 +464,25 @@ export function WorkbenchSidePane({
 		}
 		mutateTabs((state) => openResultFileWorkbenchTab(state, target, openRequest.requestId));
 	}, [open, bridge, cwd, openRequest]);
+
+	const handledSideChatRequest = useRef<number | null>(null);
+	// A background tab has no mounted SideChatHost to receive the close event.
+	useLayoutEffect(() => bridge?.onSplitPaneClosed?.(paneId => {
+		setTabsState(state => markSideChatPaneClosed(state, paneId));
+	}), [bridge]);
+	const previousTabs = useRef(tabsState.tabs);
+	useEffect(() => {
+		for (const paneId of removedSideChatPanes(previousTabs.current, tabsState.tabs)) {
+			void bridge?.releaseSideChat?.(paneId).catch(() => {});
+		}
+		previousTabs.current = tabsState.tabs;
+	}, [bridge, tabsState.tabs]);
+	useEffect(() => {
+		if (!sideChatRequest || sideChatRequest.requestId === handledSideChatRequest.current) return;
+		// Consume stale requests too, so returning to their parent cannot replay them.
+		handledSideChatRequest.current = sideChatRequest.requestId;
+		if (open) mutateTabs(state => openSideChatWorkbenchTab(state, sideChatRequest, useChatStore.getState()));
+	}, [open, sideChatRequest]);
 
 	useEffect(() => {
 		if (!bridge) return;
@@ -898,7 +932,8 @@ export function WorkbenchSidePane({
 				<div ref={tabstrip} className="pd-workbench-tabstrip" role="tablist" aria-label={t('workbench.tabs')}>
 					{tabsState.tabs.map((item) => {
 						const isActive = item.id === activeTab.id;
-						const label = item.kind === 'launcher' ? launcherTitle : item.kind === 'subagents' ? t('fleet.title') : item.title;
+						const label = item.kind === 'launcher' ? launcherTitle : item.kind === 'subagents' ? t('fleet.title')
+							: item.kind === 'sidechat' ? sideChats?.find(chat => chat.id === item.sideChat?.id)?.title ?? item.title : item.title;
 						return (
 							<div key={item.id} className={`pd-workbench-tab${isActive ? ' is-active' : ''}${item.isPreview ? ' is-preview' : ''}`} data-tab-kind={item.kind}>
 								<button
@@ -990,6 +1025,10 @@ export function WorkbenchSidePane({
 				)}
 
 				<div ref={subagents?.setHost} className="pd-workbench-subagents-host" hidden={tab !== 'subagents'} />
+				{open && !suspended && tab === 'sidechat' && activeSideChat && activeSideChat.parent.cwd === cwd
+					&& activeSideChat.parent.sessionId === sessionId && (activeSideChat.paneId === null
+						? <div className="pd-side-chat-empty" role="status">{t('chat.sideChat.closed')}</div>
+						: <SideChatHost key={activeSideChat.paneId} paneId={activeSideChat.paneId} />)}
 				{tabsState.tabs.filter(item => item.kind === 'html' && item.target && workspaceMemoryKey(item.target.cwd) === workspaceMemoryKey(cwd) && (item.id === activeTab.id || visitedTabs.has(item.id))).map(item => (
 					<div key={`${cwd}:${item.id}`} className="pd-workbench-tab-view" hidden={item.id !== activeTab.id}>
 						<WorkbenchHtmlPreview target={{ ...item.target!, cwd }} />
