@@ -63,6 +63,9 @@ export class AttachmentStore {
 			try { const record = JSON.parse(readFileSync(join(this.owners, file), 'utf8')) as Owner; if (record.scope === scopeId && record.refs.some((ref) => ref.id === id)) { authorized = true; break; } } catch { /* Damaged owners grant no access. */ }
 		}
 		if (!authorized) throw new Error('附件不属于此会话或已经移除');
+		return this.readBlob(id);
+	}
+	private readBlob(id: string): UiAttachment {
 		let raw: string; try { const path = this.blob(id); if (statSync(path).size > ATTACHMENT_MAX_BYTES) throw new Error('附件超过读取限制'); raw = readFileSync(path, 'utf8'); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('附件文件缺失，请重新添加'); throw error; }
 		if (digest(raw) !== id) throw new Error('附件内容校验失败，请重新添加');
 		const attachment = JSON.parse(raw) as UiAttachment; validateStoredAttachment(attachment); return attachment;
@@ -81,6 +84,41 @@ export class AttachmentStore {
 		return { version: (current?.version ?? 0) + 1, text: request.text, attachments: refs, missing: [] };
 	}
 	release(owner: string): void { try { unlinkSync(this.ownerPath(owner)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; } }
+	/** Re-key only the source's own records. Immutable blobs stay shared across scopes. */
+	planOwnerCopies(from: UiInputScope, to: UiInputScope, queueImages: Map<string, Set<string>>): Map<string, Owner> {
+		const source = inputScopeKey(from), target = inputScopeKey(to);
+		const copies = new Map<string, Owner>();
+		const checked = new Map<string, UiAttachment['kind']>();
+		const copy = (name: string, record: Owner) => {
+			if (record.scope !== source) throw new Error('附件引用不属于此会话');
+			for (const ref of record.refs) {
+				if (!checked.has(ref.id)) checked.set(ref.id, this.readBlob(ref.id).kind);
+				if (checked.get(ref.id) !== ref.kind) throw new Error('附件类型不匹配');
+			}
+			copies.set(this.ownerPath(name), { ...record, scope: target });
+		};
+		const draft = this.owner(`draft:${source}`);
+		if (draft) copy(`draft:${target}`, draft);
+		for (const [id, images] of queueImages) {
+			const record = this.owner(`queue:${source}:${id}`);
+			if (!record || [...images].some(image => !record.refs.some(ref => ref.id === image && ref.kind === 'image'))) {
+				throw new Error('排队图片引用缺失，请先检查侧边聊天');
+			}
+			copy(`queue:${target}:${id}`, record);
+		}
+		// Staged uploads can predate a saved draft. Preserve their original expiry.
+		for (const name of readdirSync(this.owners)) {
+			if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+			const path = join(this.owners, name);
+			let record: Owner;
+			try { record = JSON.parse(readFileSync(path, 'utf8')) as Owner; } catch { continue; }
+			if (record?.scope === target) throw new Error('目标侧边聊天已有附件或草稿，无法覆盖');
+			if (record?.scope !== source || !record.expires || record.expires <= Date.now()) continue;
+			const id = record.refs[0]?.id;
+			if (record.refs.length === 1 && id && path === this.ownerPath(`stage:${source}:${id}`)) copy(`stage:${target}:${id}`, record);
+		}
+		return copies;
+	}
 	/** Only permanent session deletion releases all draft, queue and staging owners. */
 	releaseScope(scope: UiInputScope): void {
 		const key = inputScopeKey(scope);

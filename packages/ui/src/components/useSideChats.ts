@@ -11,20 +11,28 @@ export function useSideChats(enabled: boolean, showTabs: () => void) {
 	const bridge = useChatStore(s => s.bridge);
 	const cwd = useChatStore(s => s.cwd);
 	const sessionId = useChatStore(s => s.sessionId);
-	const parent = useMemo(() => enabled && cwd && sessionId ? { cwd, sessionId } : null, [enabled, cwd, sessionId]);
+	// Optimistic navigation can pair the destination cwd with the previous session id.
+	const loading = useChatStore(s => s.navigationPending || s.sessionLoading);
+	const parent = useMemo(() => enabled && !loading && cwd && sessionId ? { cwd, sessionId } : null, [enabled, loading, cwd, sessionId]);
 	const [list, setList] = useState<{ parent: typeof parent; chats: UiSideChat[] }>();
 	const [request, setRequest] = useState<WorkbenchSideChatRequest | null>(null);
 	const sequence = useRef(0);
 	const revision = useRef(0);
 
+	function current() {
+		const state = useChatStore.getState();
+		return state.cwd === cwd && state.sessionId === sessionId && !state.navigationPending && !state.sessionLoading;
+	}
+
 	useEffect(() => {
 		if (!parent || !bridge?.listSideChats) return;
 		const refresh = () => {
+			if (!current()) return;
 			const version = ++revision.current;
 			void bridge.listSideChats!(parent).then(chats => {
-				if (version === revision.current) setList({ parent, chats });
+				if (version === revision.current && current()) setList({ parent, chats });
 			}).catch(error => {
-				if (version === revision.current && !useChatStore.getState().navigationPending) {
+				if (version === revision.current && current()) {
 					operationFeedback.show({ id: 'side-chat:list', kind: 'error', title, detail: String(error) });
 				}
 			});
@@ -37,10 +45,6 @@ export function useSideChats(enabled: boolean, showTabs: () => void) {
 	}, [parent, bridge, title]);
 
 	function openSideChat(id?: string) {
-		const current = () => {
-			const state = useChatStore.getState();
-			return state.cwd === cwd && state.sessionId === sessionId && !state.navigationPending && !state.sessionLoading;
-		};
 		if (!current()) return;
 		if (!parent || !bridge?.openSideChat) {
 			operationFeedback.show({ id: 'side-chat:unsupported', kind: 'warning', title, detail: t('workbenchTabs.sideChatUnsupported') });
@@ -66,5 +70,6 @@ export function useSideChats(enabled: boolean, showTabs: () => void) {
 		});
 	}
 
-	return { sideChats: list?.parent === parent ? list.chats : [], sideChatRequest: request?.parent === parent ? request : null, openSideChat };
+	// An unconfirmed list must not be mistaken for a parent with no children.
+	return { sideChats: list?.parent === parent ? list.chats : undefined, sideChatRequest: request?.parent === parent ? request : null, openSideChat };
 }

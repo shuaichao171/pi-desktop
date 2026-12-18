@@ -15,7 +15,7 @@
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createReadStream, existsSync, writeFileSync } from 'node:fs';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, extname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -124,6 +124,7 @@ import { SessionFileChanges } from './fileChanges.ts';
 import { repeatToolGuardExtension } from './repeatToolGuard.ts';
 import { createPersonalizationService } from './personalization.ts';
 import { AttachmentStore } from './attachmentStore.ts';
+import { SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
 import { DurableInputQueue } from './inputQueue.ts';
 import { ConversationRunTracker, isConversationRunEntry, latestUnassociatedRunId, readConversationRuns, selectConversationRuns } from './conversationRuns.ts';
 import { sessionTiming } from './sessionMetrics.ts';
@@ -150,7 +151,7 @@ import type { PluginUpdateCheck } from '../../shared/src/pluginUpdates.ts';
 import { checkPluginUpdate } from './pluginUpdates.ts';
 import { buildNextInputContext, cleanNextInputSuggestion, NEXT_INPUT_SYSTEM_PROMPT, NEXT_INPUT_TIMEOUT_MS } from './nextInputSuggestion.ts';
 import { buildSideQuestionPrompt, sideQuestionAnswerFrom, SIDE_QUESTION_SYSTEM_PROMPT, SIDE_QUESTION_TIMEOUT_MS } from './sideQuestion.ts';
-import { createSideChatFile, isSideChatEntry, listSideChatFiles, readSideChatContext, requireSideChatFile } from './sideChats.ts';
+import { createSideChatFile, isSideChatEntry, listSideChatFiles, readSideChatContext, requireSideChatFile, SIDE_CONTEXT, sideChatHistory } from './sideChats.ts';
 
 export interface AgentInitOptions {
 	cwd: string;
@@ -939,6 +940,7 @@ class SingleAgentService {
 		const settings = id ? this.agentSettingsFor(session, id) : null;
 		return createSideChatFile(parent, title, {
 			manager: session.sessionManager,
+			attachments: sideChatAttachments,
 			model: session.model,
 			thinkingLevel: session.thinkingLevel,
 			agent: id && settings ? {
@@ -1617,6 +1619,16 @@ class SingleAgentService {
 			});
 			markInitPhase('runtime');
 			this.runtime = runtime;
+			if (this.isSideChat) {
+				// Check the current model on each request. Switching to a text-only
+				// model must not erase the original snapshot for a later vision model.
+				const { agent } = runtime.session;
+				const convert = agent.convertToLlm;
+				agent.convertToLlm = messages => convert(runtime.session.model?.input.includes('image') ? messages : messages.map(message =>
+					message.role === 'custom' && message.customType === SIDE_CONTEXT && Array.isArray(message.content)
+						? { ...message, content: message.content.map(part => part.type === 'image'
+							? { type: 'text' as const, text: '（当前模型不支持图片）' } : part) } : message));
+			}
 			await this.bindSession();
 			markInitPhase('bind');
 			if (!restorePath && start.agentId && this.persistAgentPreference) {
@@ -2152,7 +2164,7 @@ class SingleAgentService {
 		if (!binding || binding.agentId === PI_AGENT_ID) return;
 		const resolved = resolveBranchNativeSession(entries, branch);
 		this.agentBinding = { agentId: binding.agentId, config: this.agents.get(binding.agentId) ?? null, nativeSessionId: resolved.nativeSessionId };
-		this.acpSeedHistory = resolved.seedHistory || (!resolved.nativeSessionId && !!readSideChatContext(branch));
+		this.acpSeedHistory = resolved.seedHistory || (this.isSideChat && !resolved.nativeSessionId && !!readSideChatContext(branch));
 		this.acpModelId = this.agentSettingsFor(session, binding.agentId).model ?? null;
 		// Only the conversation's own record: the approval setting is never carried over from another one.
 		this.acpApproval = this.storedAgentSettings(session, binding.agentId)?.options[AGENT_APPROVAL_OPTION] === 'agent' ? 'agent' : AGENT_APPROVAL_DEFAULT;
@@ -2426,6 +2438,7 @@ class SingleAgentService {
 			},
 			historyContext: () => {
 				if (!owned()) return null;
+				if (this.isSideChat) return sideChatHistory(manager, userText, sideChatAttachments);
 				// The transcript minus the prompt being sent, which travels on its own.
 				const branch = manager.getBranch();
 				let last = -1;
@@ -2433,10 +2446,7 @@ class SingleAgentService {
 					const entry = branch[index]!;
 					if (entry.type === 'message' && entry.message.role === 'user') { last = index; break; }
 				}
-				const history = last >= 0 ? branch.filter((_, index) => index !== last) : branch;
-				const context = readSideChatContext(history);
-				if (!context) return renderHandoffContext(history, config.displayName);
-				return hasConversation(history) ? context + '\n\n' + renderHandoffContext(history, config.displayName) : context;
+				return renderHandoffContext(last >= 0 ? branch.filter((_, index) => index !== last) : branch, config.displayName);
 			},
 			savedSettings: () => owned() ? (this.storedAgentSettings(session, config.id) ? this.agentSettingsFor(session, config.id) : initialSettings) : null,
 			onSettingsReady: (settings) => {
@@ -2950,7 +2960,7 @@ class SingleAgentService {
 		const resolved = resolveBranchNativeSession(session.sessionManager.getEntries(), branch);
 		const sameNative = Boolean(this.acp) && resolved.nativeSessionId !== null && resolved.nativeSessionId === binding.nativeSessionId && !this.acpSeedHistory && !resolved.seedHistory;
 		binding.nativeSessionId = resolved.nativeSessionId;
-		this.acpSeedHistory = resolved.seedHistory || (!resolved.nativeSessionId && !!readSideChatContext(branch));
+		this.acpSeedHistory = resolved.seedHistory || (this.isSideChat && !resolved.nativeSessionId && !!readSideChatContext(branch));
 		this.acpModelId = model;
 		this.acpApproval = this.storedAgentSettings(session, binding.agentId)?.options[AGENT_APPROVAL_OPTION] === 'agent' ? 'agent' : AGENT_APPROVAL_DEFAULT;
 		// Keep the catalog, but only publish choices belonging to this branch.
@@ -3704,6 +3714,8 @@ export class AgentService {
 	private readonly reservedSessionPaths = new Map<string, SingleAgentService>();
 	/** Held across the main-process trash move, including cross-volume copies. */
 	private readonly deletingSessionPaths = new Map<string, string>();
+	/** Retire only the side of a two-phase move the desktop actually deletes. */
+	private readonly sideChatMoves = new Map<string, { target: string; children: SideChatRelocation }>();
 	private readonly projectTrustByCwd = new Map<string, boolean>();
 	private readonly lastContextByCwd = new Map<string, string>();
 	/** Sessions the user loaded ("已加载会话"): their contexts stay warm and are never evicted. */
@@ -3930,8 +3942,13 @@ export class AgentService {
 	}
 
 	async listSideChats(parent: UiSideChatParent): Promise<UiSideChat[]> {
+		// A ready event can reach the renderer just before navigation or the
+		// previous project's deletion releases its transition. Recheck the owner
+		// after the handoff rather than dropping the destination's first list.
+		if (this.transition) await this.transition;
 		this.requireActive().requireSideChatParent(parent);
 		const chats = await listSideChatFiles(parent, userText);
+		if (this.transition) await this.transition;
 		this.requireActive().requireSideChatParent(parent);
 		return chats;
 	}
@@ -4345,12 +4362,20 @@ export class AgentService {
 		const text = await readFile(path, 'utf8');
 		const newline = text.indexOf('\n');
 		const header = JSON.parse(newline < 0 ? text : text.slice(0, newline)) as Record<string, unknown>;
-		if (header.type !== 'session') throw new Error('会话文件缺少头信息');
+		if (header.type !== 'session' || typeof header.id !== 'string' || !header.id) throw new Error('会话文件缺少头信息');
 		const directory = SessionManager.create(targetCwd).getSessionDir();
 		await mkdir(directory, { recursive: true });
 		const target = join(directory, basename(path));
 		const body = newline < 0 ? '' : text.slice(newline + 1);
-		await writeFile(target, `${JSON.stringify({ ...header, cwd: resolve(targetCwd) })}\n${body}`, { flag: 'wx' });
+		const children = await SideChatRelocation.prepare({ cwd, sessionId: header.id }, targetCwd);
+		try {
+			assertAvailable();
+			await writeNewTranscript(target, `${JSON.stringify({ ...header, cwd: resolve(targetCwd) })}\n${body}`);
+		} catch (error) {
+			await children.remove('target');
+			throw error;
+		}
+		if (children.hasChildren) this.sideChatMoves.set(sessionPathKey(path), { target: sessionPathKey(target), children });
 		this.fireGlobal({ type: 'sessions-changed', cwd });
 		this.fireGlobal({ type: 'sessions-changed', cwd: targetCwd });
 		return target;
@@ -4370,6 +4395,8 @@ export class AgentService {
 				const sessions = await this.listSessions(cwd);
 				if (!sessions.some((session) => sessionPathKey(session.path) === key)) throw new Error('会话不属于指定工作区');
 			}
+			const move = this.sideChatMoves.get(key);
+			if (move) await move.children.verifyBeforeRetiringSource();
 			const entries = [...this.contexts.entries()].filter(([, context]) => {
 				const loadedPath = context.getSnapshot().sessionPath;
 				return loadedPath != null && sessionPathKey(loadedPath) === key;
@@ -4400,8 +4427,14 @@ export class AgentService {
 		}));
 	}
 
-	releaseSessionDeletion(path: string): void {
-		this.deletingSessionPaths.delete(sessionPathKey(path));
+	async releaseSessionDeletion(path: string): Promise<void> {
+		const key = sessionPathKey(path);
+		if (!this.deletingSessionPaths.delete(key) || existsSync(path)) return;
+		for (const [source, move] of this.sideChatMoves) {
+			if (key !== source && key !== move.target) continue;
+			this.sideChatMoves.delete(source);
+			await move.children.remove(key === source ? 'source' : 'target');
+		}
 	}
 
 	listModels(): UiModelSummary[] { return this.active?.listModels() ?? []; }
@@ -5758,13 +5791,19 @@ function withTextAttachments(text: string, attachments: UiAttachment[]): string 
 	return result;
 }
 
+function validImageAttachment(image: Extract<UiAttachment, { kind: 'image' }>): boolean {
+	return /^image\/(png|jpeg|gif|webp)$/.test(image.mimeType)
+		&& typeof image.data === 'string' && image.data.length > 0 && image.data.length <= 14_000_000
+		&& /^[-A-Za-z0-9+/]*={0,2}$/.test(image.data);
+}
+
+function sideChatAttachments(message: MessageLike): UiAttachment[] | undefined {
+	return userAttachments(message)?.filter(item => item.kind === 'text' || validImageAttachment(item));
+}
+
 function imageAttachments(attachments: UiAttachment[]): { type: 'image'; data: string; mimeType: string }[] {
 	return attachments.filter((item): item is Extract<UiAttachment, { kind: 'image' }> => item.kind === 'image').map((image) => {
-		if (!/^image\/(png|jpeg|gif|webp)$/.test(image.mimeType) ||
-			typeof image.data !== 'string' || image.data.length === 0 || image.data.length > 14_000_000 ||
-			!/^[-A-Za-z0-9+/]*={0,2}$/.test(image.data)) {
-			throw new Error('图片附件格式无效或过大');
-		}
+		if (!validImageAttachment(image)) throw new Error('图片附件格式无效或过大');
 		return { type: 'image', data: image.data, mimeType: image.mimeType };
 	});
 }

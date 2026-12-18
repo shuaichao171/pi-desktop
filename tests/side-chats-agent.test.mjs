@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { seedTestModel, TEST_MODEL_PROVIDER } from './helpers/testModel.mjs';
+import { seedTestModel, TEST_MODEL_ID, TEST_MODEL_PROVIDER } from './helpers/testModel.mjs';
 import { AGENT_APPROVAL_OPTION } from '../packages/shared/src/agentRuntimes.ts';
 
-async function setup(t) {
+async function setup(t, baseUrl) {
 	const root = mkdtempSync(join(tmpdir(), 'pi-side-chats-'));
 	const cwd = join(root, 'workspace');
 	mkdirSync(cwd);
@@ -19,6 +20,8 @@ async function setup(t) {
 	const config = JSON.parse(readFileSync(path, 'utf8'));
 	const models = config.providers[TEST_MODEL_PROVIDER].models;
 	models.push({ ...models[0], id: 'side-chat-test', reasoning: true });
+	models.push({ ...models[0], id: 'text-only', input: ['text'] });
+	if (baseUrl) config.providers[TEST_MODEL_PROVIDER].baseUrl = baseUrl;
 	writeFileSync(path, JSON.stringify(config));
 	const services = [];
 	t.after(async () => {
@@ -139,7 +142,7 @@ test('Pi side chat snapshots the selected branch only, hides context and derives
 	saved.branch(fork);
 	saved.appendMessage({ role: 'user', content: [
 		{ type: 'text', text: 'visible prompt\n\n<!-- pi-desktop:attachments-v1 -->\nattachment body' },
-		{ type: 'image', mimeType: 'image/png', data: 'image-secret' },
+		{ type: 'image', mimeType: 'image/png', data: 'invalid-image-secret!' },
 	], timestamp: Date.now() });
 	saved.appendMessage(assistant([{ type: 'text', text: 'visible reply' }, { type: 'thinking', thinking: 'hidden thought' },
 		{ type: 'toolCall', name: 'unpaired', id: 'pending-tool', arguments: {} }]));
@@ -150,6 +153,10 @@ test('Pi side chat snapshots the selected branch only, hides context and derives
 	const chat = await main.createSideChat(parent, '侧边聊天 1');
 	const raw = readFileSync(chat.sessionPath, 'utf8');
 	assert.doesNotMatch(raw, /sibling transcript|prefix|image-secret|attachment body|hidden thought|pending-tool|resume work|queued task/);
+	// Before media snapshots, side chats had no offset metadata and used a string context.
+	const legacy = entries(chat.sessionPath);
+	delete legacy[1].data.seedBytes;
+	writeFileSync(chat.sessionPath, legacy.map(entry => JSON.stringify(entry)).join('\n') + '\n');
 	const child = SessionManager.open(chat.sessionPath);
 	const [seed] = child.buildSessionContext().messages;
 	assert.equal(seed.role, 'custom');
@@ -181,6 +188,148 @@ async function until(predicate) {
 		await new Promise(resolve => setTimeout(resolve, 20));
 	}
 }
+
+const tinyImage = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+const image = (data = tinyImage) => ({ kind: 'image', mimeType: 'image/png', data, name: 'source.png' });
+const attachment = text => ({ kind: 'text', name: '引用.txt', text, mimeType: 'text/plain' });
+
+test('a 40,000-character answer does not evict the last user attachments or revive compacted and sibling images', async t => {
+	const { cwd, main, SessionManager } = await setup(t);
+	const saved = SessionManager.create(cwd);
+	const question = (body, data) => saved.appendMessage({ role: 'user', timestamp: Date.now(), content: [
+		{ type: 'text', text: 'question\n\n<!-- pi-desktop:attachments-v1 -->\n<attached-file name="a.txt" mime="text/plain" length="'
+			+ body.length + '">\n' + body + '\n</attached-file>\n' },
+		{ type: 'image', mimeType: 'image/png', data },
+	] });
+	const fork = question('compacted body', 'Y29tcGFjdGVk');
+	question('sibling body', 'c2libGluZw==');
+	saved.branch(fork);
+	const kept = question('active body', tinyImage);
+	saved.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'start' + 'x'.repeat(40_000) + 'end' }],
+		api: 'openai-completions', provider: TEST_MODEL_PROVIDER, model: TEST_MODEL_ID,
+		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: 'stop', timestamp: Date.now() });
+	saved.appendCompaction('earlier summary', kept, 1234);
+	await main.init({ cwd, sessionPath: saved.getSessionFile() });
+	const chat = await main.createSideChat({ cwd, sessionId: main.getSnapshot().sessionId }, '侧边聊天');
+	const [seed] = SessionManager.open(chat.sessionPath).buildSessionContext().messages;
+	assert.deepEqual(seed.content.filter(part => part.type === 'image').map(part => part.data), [tinyImage]);
+	const text = seed.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
+	assert.match(text, /active body.*xend/s);
+	assert.doesNotMatch(text, /start|compacted body|sibling body/);
+});
+
+test('Pi delivers the saved image and file to a local model on reopen, skips images on text-only models and indexes past large snapshots', async t => {
+	const received = [];
+	const server = createServer(async (request, response) => {
+		const chunks = [];
+		for await (const chunk of request) chunks.push(chunk);
+		const body = JSON.parse(Buffer.concat(chunks).toString());
+		received.push(body);
+		response.writeHead(200, { 'content-type': 'text/event-stream' });
+		const frame = (delta, finish_reason) => 'data: ' + JSON.stringify({ id: 'local', object: 'chat.completion.chunk',
+			model: body.model, choices: [{ index: 0, delta, finish_reason }] }) + '\n\n';
+		response.end(frame({ role: 'assistant', content: 'OK' }, null) + frame({}, 'stop') + 'data: [DONE]\n\n');
+	});
+	await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+	t.after(() => { server.closeAllConnections(); server.close(); });
+	const { cwd, main, create } = await setup(t, 'http://127.0.0.1:' + server.address().port + '/v1');
+	const send = async (service, text, files) => {
+		const previous = received.length;
+		await service.prompt(text, undefined, files);
+		await until(() => received.length > previous && service.getSnapshot().status === 'idle');
+		return received.at(-1).messages.filter(message => message.role === 'user').flatMap(message =>
+			typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content);
+	};
+	await main.init({ cwd, fresh: true });
+	await main.setModel(TEST_MODEL_PROVIDER, TEST_MODEL_ID, false);
+	// Keep each fixture under Pi's auto-resize threshold while the total exceeds a single-image budget.
+	const data = [1, 2, 3, 4, 5].map(value => Buffer.concat([Buffer.from(tinyImage, 'base64'), Buffer.alloc(2_200_000, value)]).toString('base64'));
+	const source = join(cwd, 'local-only.txt');
+	writeFileSync(source, 'do not open the source');
+	const original = await send(main, '请看附件', [...data.map(image), { ...attachment('already attached content'), mimeType: 'text/x-pi-file-reference',
+		source: { kind: 'file', workspace: cwd, path: source } }]);
+	assert.deepEqual(original.filter(block => block.type === 'image_url').map(block => block.image_url.url.length),
+		data.map(content => content.length + 'data:image/png;base64,'.length));
+	const parent = { cwd, sessionId: main.getSnapshot().sessionId };
+	const chat = await main.createSideChat(parent, '侧边聊天 1');
+	assert.ok(readFileSync(chat.sessionPath).length > 14_000_000);
+	const pane = create();
+	await pane.init(paneOptions(parent, chat));
+	assert.deepEqual(pane.getSnapshot().messages, []);
+	const check = (blocks, vision) => {
+		const images = blocks.filter(part => part.type === 'image_url');
+		const text = blocks.filter(part => part.type === 'text').map(part => part.text).join('\n');
+		assert.equal(images.length, vision ? data.length : 0);
+		if (vision) assert.ok(images.every((image, index) => image.image_url.url === 'data:image/png;base64,' + data[index]));
+		assert.match(text, /引用\.txt[\s\S]*already attached content/);
+		assert.doesNotMatch(text, /local-only\.txt|do not open the source/);
+	};
+	check(await send(pane, '读取大图'), true);
+	assert.equal((await main.listSideChats(parent))[0].title, '读取大图');
+	await pane.setModel(TEST_MODEL_PROVIDER, 'text-only');
+	check(await send(pane, '只看正文'), false);
+	await pane.dispose();
+	const reopened = create();
+	await reopened.init(paneOptions(parent, chat));
+	await reopened.setModel(TEST_MODEL_PROVIDER, TEST_MODEL_ID);
+	check(await send(reopened, '再次读取图片'), true);
+	assert.ok(!reopened.getSnapshot().messages.some(message => message.text === '请看附件'));
+});
+
+for (const vision of [true, false]) test('ACP delivers side attachments only to supported inputs, including cold recovery (vision=' + vision + ')', async t => {
+	const { cwd, main, create } = await setup(t);
+	const adapter = join(cwd, 'capture-agent.mjs'), log = join(cwd, 'received.jsonl');
+	writeFileSync(adapter, `
+		import { appendFileSync } from 'node:fs';
+		import { createInterface } from 'node:readline';
+		const send = payload => console.log(JSON.stringify({ jsonrpc: '2.0', ...payload }));
+		createInterface({ input: process.stdin }).on('line', line => {
+			const { method, id, params } = JSON.parse(line);
+			if (id === undefined) return;
+			let result = {};
+			if (method === 'initialize') result = { protocolVersion: 1, authMethods: [],
+				agentCapabilities: { loadSession: false, promptCapabilities: { image: ${vision} } } };
+			if (method === 'session/new') result = { sessionId: 'native-' + process.pid };
+			if (method === 'session/prompt') {
+				appendFileSync(process.argv[2], JSON.stringify(params.prompt) + '\\n');
+				send({ method: 'session/update', params: { sessionId: params.sessionId,
+					update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'reply' } } } });
+				result = { stopReason: 'end_turn' };
+			}
+			send({ id, result });
+		});
+	`);
+	await main.saveAgent({ displayName: 'Capture', command: process.execPath, args: [adapter, log], enabled: true });
+	await main.init({ cwd, fresh: true, agentId: 'capture' });
+	const send = async (service, text, files) => {
+		const count = existsSync(log) ? entries(log).length : 0;
+		await service.prompt(text, undefined, files);
+		await until(() => existsSync(log) && entries(log).length > count && service.getSnapshot().status === 'idle');
+		return entries(log).at(-1);
+	};
+	await send(main, 'initial question', [attachment('parent body'), image()]);
+	const parent = { cwd, sessionId: main.getSnapshot().sessionId };
+	const chat = await main.createSideChat(parent, '侧边聊天 1');
+	const pane = create();
+	await pane.init(paneOptions(parent, chat));
+	const first = await send(pane, 'first question');
+	const textOf = blocks => blocks.filter(item => item.type === 'text').map(item => item.text).join('\n');
+	const imagesOf = blocks => blocks.filter(item => item.type === 'image').map(item => item.data);
+	assert.match(textOf(first), /initial question.*引用\.txt.*parent body.*first question/s);
+	assert.deepEqual(imagesOf(first), vision ? [tinyImage] : []);
+	const second = await send(pane, 'second question', [attachment('child body')]);
+	assert.doesNotMatch(textOf(second), /parent body/);
+	assert.deepEqual(imagesOf(second), []);
+	await pane.dispose();
+	const reopened = create();
+	await reopened.init(paneOptions(parent, chat));
+	const resumed = await send(reopened, 'third question');
+	assert.match(textOf(resumed), /parent body.*first question.*second question.*child body.*third question/s);
+	assert.deepEqual(imagesOf(resumed), vision ? [tinyImage] : []);
+	assert.ok(!reopened.getSnapshot().messages.some(message => message.text === 'initial question'));
+	assert.equal((await main.listSideChats(parent))[0].title, 'first question');
+});
 
 test('a busy ACP parent keeps running while its child receives context once and resumes independently', async t => {
 	const { cwd, main, create } = await setup(t);

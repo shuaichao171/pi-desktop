@@ -11,7 +11,7 @@ import {
 	type AcpAvailableCommand, type AcpConfigOption, type AcpContentBlock, type AcpInitializeResult, type AcpNewSessionResult, type AcpPlanEntry,
 	type AcpPromptResult, type AcpRequestPermissionOutcome, type AcpRequestPermissionParams, type AcpSessionNotification, type AcpSessionUpdate, type AcpSteeringResult, type AcpStopReason, type AcpToolCall,
 } from './protocol.ts';
-import { AcpTurnAssembler, contentText, type PiImageContent, type PiMessage, type PiShapedEvent } from './turnAssembler.ts';
+import { AcpTurnAssembler, contentText, type PiImageContent, type PiMessage, type PiShapedEvent, type PiTextContent } from './turnAssembler.ts';
 
 /** Codex's legacy adapter represents a child finishing as an empty pseudo-tool.
  * A real result, error, or tool that already opened still goes through the assembler. */
@@ -91,7 +91,7 @@ export interface AcpConversationHooks {
 	 */
 	onUnpromptedEnd?(result: AcpTurnResult): void;
 	/** Rendered transcript used when the agent cannot resume its own session. */
-	historyContext(): string | null;
+	historyContext(): string | (PiTextContent | PiImageContent)[] | null;
 	/** Settings the user chose earlier, applied again to a resumed session (agents reset them). */
 	savedSettings?(): AgentSettingsRecord | null;
 	/** Final startup settings, including defaults, kept with this conversation only. */
@@ -390,10 +390,12 @@ export class AcpConversation {
 		const permission = new AbortController();
 		try {
 			const sessionId = this.sessionId!;
-			const prefix = [withHistory && this.contextLost ? this.hooks.historyContext() : null, input.contextPrefix].filter(Boolean).join('\n\n');
+			const history = withHistory && this.contextLost ? this.hooks.historyContext() : null;
+			const prefix = [typeof history === 'string' ? history : null, input.contextPrefix].filter(Boolean).join('\n\n');
 			this.running = turn;
 			this.permissionAbort = permission;
-			const result = await this.connection!.request<AcpPromptResult>('session/prompt', { sessionId, prompt: this.promptBlocks(input, prefix) });
+			const prompt = this.promptBlocks(input, prefix, Array.isArray(history) ? history : []);
+			const result = await this.connection!.request<AcpPromptResult>('session/prompt', { sessionId, prompt });
 			if (withHistory && this.contextLost) {
 				this.contextLost = false;
 				this.seedHistory = false;
@@ -414,8 +416,13 @@ export class AcpConversation {
 		}
 	}
 
-	private promptBlocks(input: AcpTurnInput, prefix?: string | null): AcpContentBlock[] {
+	private promptBlocks(input: AcpTurnInput, prefix?: string | null, history: (PiTextContent | PiImageContent)[] = []): AcpContentBlock[] {
 		const blocks: AcpContentBlock[] = [];
+		for (const part of history) {
+			if (part.type === 'text') blocks.push({ type: 'text', text: part.text });
+			if (part.type === 'image') blocks.push(this.supportsImages ? { type: 'image', data: part.data, mimeType: part.mimeType }
+				: { type: 'text', text: '（当前 Agent 不支持图片）' });
+		}
 		if (prefix) blocks.push({ type: 'text', text: prefix });
 		blocks.push({ type: 'text', text: input.text });
 		if (this.supportsImages) for (const image of input.images ?? []) blocks.push({ type: 'image', data: image.data, mimeType: image.mimeType });

@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { test } from 'node:test';
+import { seedTestModel } from './helpers/testModel.mjs';
+import { AttachmentStore } from '../packages/agent/src/attachmentStore.ts';
+
+async function setup(t) {
+	const temp = await realpath(tmpdir());
+	const root = await mkdtemp(join(temp, 'pi-move-side-chats-'));
+	const cwd = join(root, 'source'), project = join(root, 'another-project');
+	const old = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map(name => [name, process.env[name]]));
+	process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+	process.env.PI_OFFLINE = '1';
+	const services = [];
+	t.after(async () => {
+		for (const service of services) await service.dispose();
+		for (const [name, value] of old) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		assert.equal(dirname(await realpath(root)), temp);
+		await rm(root, { recursive: true, maxRetries: 4 });
+	});
+	seedTestModel(process.env.PI_CODING_AGENT_DIR);
+	await Promise.all([mkdir(cwd), mkdir(project)]);
+	const { AgentService } = await import('../packages/agent/src/index.ts');
+	const { SessionManager } = await import('@earendil-works/pi-coding-agent');
+	const create = () => {
+		const service = new AgentService();
+		services.push(service);
+		return service;
+	};
+	const main = create();
+	const manager = SessionManager.create(cwd);
+	const image = { type: 'image', data: 'aW1hZ2U=', mimeType: 'image/png' };
+	const text = 'main\n\n<!-- pi-desktop:attachments-v1 -->\n<attached-file name="notes.txt" mime="text%2Fplain" length="8">\nfilebody\n</attached-file>\n';
+	manager.appendMessage({ role: 'user', content: [{ type: 'text', text }, image], timestamp: Date.now() });
+	const answer = { role: 'assistant', content: [{ type: 'text', text: 'reply' }], api: 'anthropic-messages',
+		model: 'test-model', provider: 'desktop-test-model', stopReason: 'stop', timestamp: Date.now(),
+		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+	manager.appendMessage(answer);
+	const source = manager.getSessionFile();
+	await main.init({ cwd, sessionPath: source });
+	const parent = { cwd, sessionId: main.getSnapshot().sessionId };
+	const first = await main.createSideChat(parent, 'first');
+	const second = await main.createSideChat(parent, 'empty');
+	const side = SessionManager.open(first.sessionPath);
+	side.appendMessage({ role: 'user', content: [{ type: 'text', text: 'side question' }, image], timestamp: Date.now() });
+	side.appendMessage(answer);
+	const store = new AttachmentStore(join(process.env.PI_CODING_AGENT_DIR, 'desktop-inputs', 'attachments'));
+	const scope = { cwd, sessionPath: first.sessionPath };
+	const attachment = store.put(scope, { kind: 'image', name: 'draft.png', data: image.data, mimeType: image.mimeType });
+	store.saveDraft({ ...scope, text: 'pending', attachmentIds: [attachment.id], expectedVersion: 0 });
+	const destination = { cwd: project, sessionId: parent.sessionId };
+	const paths = await import('../packages/agent/src/sideChats.ts');
+	const targetDir = await paths.sideDirectory(destination, true);
+	const target = join(SessionManager.create(project).getSessionDir(), basename(source));
+	return { cwd, project, source, target, parent, destination, main, create, image, first, second, store, scope, attachment, targetDir, SessionManager };
+}
+
+async function removeParent(service, path, cwd) {
+	await service.prepareSessionDeletion(path, cwd);
+	try { await unlink(path); }
+	finally { await service.releaseSessionDeletion(path); }
+}
+
+test('moving a parent preserves multiple children, embedded images, text attachments and the private draft', async t => {
+	const { cwd, project, main, source, parent, destination, first, second, create, image, scope, store, attachment, SessionManager } = await setup(t);
+	const moved = await main.relocateSession(source, cwd, project);
+	assert.equal((await main.listSideChats(parent)).length, 2);
+	await main.init({ cwd: project, sessionPath: moved });
+	const children = await main.listSideChats(destination);
+	assert.deepEqual(children.map(c => c.id).sort(), [first.id, second.id].sort());
+	const child = children.find(c => c.id === first.id);
+	assert.equal(child.title, 'side question');
+	assert.equal(children.find(c => c.id === second.id).title, 'empty');
+	const newScope = { cwd: project, sessionPath: child.sessionPath };
+	const seed = SessionManager.open(child.sessionPath).buildSessionContext().messages[0];
+	assert.ok(seed.content.some(part => part.type === 'image' && part.data === image.data));
+	assert.match(JSON.stringify(seed.content), /notes.txt.*filebody/);
+	await removeParent(main, source, cwd);
+	for (const chat of [first, second]) assert.equal(existsSync(chat.sessionPath), false);
+	assert.equal(store.getDraft(scope).text, '');
+	assert.equal(store.getDraft(newScope).text, 'pending');
+	assert.equal(store.read(newScope, attachment.id).data, image.data);
+	const pane = create();
+	await pane.init({ ...newScope, sideChatParentId: destination.sessionId });
+	assert.deepEqual(pane.getSnapshot().messages.map(m => m.text), ['side question', 'reply']);
+	assert.equal(pane.getSnapshot().messages[0].attachments[0].data, image.data);
+	assert.equal((await main.listSessions(project)).length, 1);
+});
+
+test('a late change to the source prevents deleting the only up-to-date side chat', async t => {
+	const { cwd, project, main, source, first, SessionManager } = await setup(t);
+	const moved = await main.relocateSession(source, cwd, project);
+	await main.init({ cwd: project, sessionPath: moved });
+	SessionManager.open(first.sessionPath).appendSessionInfo('updated late');
+	await assert.rejects(main.prepareSessionDeletion(source, cwd), /已更新/);
+	assert.ok(existsSync(source));
+	assert.match(await readFile(first.sessionPath, 'utf8'), /updated late/);
+});
+
+test('a cancelled move removes only staged children, preserves the source and permits retry', async t => {
+	const { cwd, project, main, source, parent, first, targetDir, scope, store, attachment } = await setup(t);
+	const moved = await main.relocateSession(source, cwd, project);
+	const staged = join(targetDir, basename(first.sessionPath));
+	assert.equal(existsSync(staged), true);
+	await removeParent(main, moved, project);
+	assert.equal(existsSync(staged), false);
+	assert.equal((await main.listSideChats(parent)).length, 2);
+	assert.equal(store.read(scope, attachment.id).name, 'draft.png');
+	assert.equal(await main.relocateSession(source, cwd, project), moved);
+});
+
+test('a relocated side chat cannot resume an ACP process or restore old workspace files', async t => {
+	const { cwd, project, main, source, first, targetDir, SessionManager } = await setup(t);
+	const original = SessionManager.open(first.sessionPath);
+	original.appendCustomEntry('pi-desktop-agent', { agentId: 'external', nativeSessionId: 'source-runtime' });
+	original.appendCustomEntry('pi-desktop:file-changes-v1', { files: [{ path: 'local.md' }] });
+	original.appendCustomEntry('pi-desktop-agent', { agentId: 'external', nativeSessionId: 'branch-runtime' });
+	await main.relocateSession(source, cwd, project);
+	const entries = SessionManager.open(join(targetDir, basename(first.sessionPath))).getEntries();
+	const bindings = entries.filter(entry => entry.customType === 'pi-desktop-agent').map(entry => entry.data);
+	assert.deepEqual(bindings, [{ agentId: 'external' }, { agentId: 'external' }]);
+	assert.ok(!entries.some(entry => entry.customType === 'pi-desktop:file-changes-v1'));
+	assert.match(await readFile(first.sessionPath, 'utf8'), /source-runtime/);
+});
+
+test('a foreign child blocks the copy without dropping conversations or publishing the parent', async t => {
+	const { main, cwd, source, project, target, targetDir, first, second } = await setup(t);
+	const ordered = [first, second].sort((a, b) => a.id.localeCompare(b.id));
+	const foreign = ordered[1].sessionPath;
+	const lines = (await readFile(foreign, 'utf8')).split('\n');
+	const meta = JSON.parse(lines[1]);
+	meta.data.parentSessionId = 'other-parent';
+	lines[1] = JSON.stringify(meta);
+	await writeFile(foreign, lines.join('\n'));
+	await assert.rejects(main.relocateSession(source, cwd, project), /不属于/);
+	assert.equal(existsSync(target), false);
+	for (const child of ordered) {
+		assert.equal(existsSync(child.sessionPath), true);
+		assert.equal(existsSync(join(targetDir, basename(child.sessionPath))), false);
+	}
+});
+
+test('copy failure rolls back new children and never overwrites an existing destination', async t => {
+	const { cwd, project, main, source, target, first, second, targetDir, store, scope } = await setup(t);
+	await writeFile(target, 'existing', { flag: 'wx' });
+	await assert.rejects(main.relocateSession(source, cwd, project), { code: 'EEXIST' });
+	assert.equal(await readFile(target, 'utf8'), 'existing');
+	const childPath = join(targetDir, basename(first.sessionPath));
+	assert.equal(existsSync(childPath), false);
+	assert.equal(existsSync(join(targetDir, basename(second.sessionPath))), false);
+	assert.equal(store.getDraft({ cwd: project, sessionPath: childPath }).text, '');
+	assert.equal(store.getDraft(scope).text, 'pending');
+	await unlink(target);
+	await writeFile(childPath, 'other conversation', { flag: 'wx' });
+	await assert.rejects(main.relocateSession(source, cwd, project), /侧边聊天/);
+	assert.equal(existsSync(target), false);
+	assert.equal(await readFile(childPath, 'utf8'), 'other conversation');
+});

@@ -12,6 +12,7 @@ import type { UiSideChatParent } from '@pidesktop/shared';
 import { join } from 'node:path';
 import { IPC_CHANNELS, requireDialogResponse, type AgentEventEnvelope, type UiExtensionDialogRequest, type UiExtensionDialogResponse, type UiSplitPaneState } from '@pidesktop/shared';
 import { getAppLocale } from './appLocale';
+import { workspaceKey } from './workspaceKey';
 import { rendererLaunchUrl, validatePaiSession, validatePaiWorkspace } from './desktopLaunch';
 import { guardExternalNavigation } from './externalLinks';
 import { createIsolatedAgentService, type AgentHostEngineOptions } from './agentClient';
@@ -32,6 +33,40 @@ const parentWindowsWatched = new WeakSet<BrowserWindow>();
 // A closed tab is distinct from a temporarily hidden tab. Keep its agent
 // through the end of an in-flight turn and allow quick reopens without a restart.
 const releasedChats = new WeakMap<PaiPaneSlot, NodeJS.Timeout | null>();
+const sideChatTasks = new WeakSet<PaiPaneSlot>();
+const sideChatSubagents = new WeakSet<PaiPaneSlot>();
+const idleWaiters = new WeakMap<PaiPaneSlot, Set<() => void>>();
+
+function sideChatWorking(entry: PaiPaneSlot): boolean {
+	return entry.busy || sideChatTasks.has(entry) || sideChatSubagents.has(entry);
+}
+
+function wakeMoves(entry: PaiPaneSlot): void {
+	if (!entry.disposed && !entry.closing && sideChatWorking(entry)) return;
+	for (const resolve of idleWaiters.get(entry) ?? []) resolve();
+	idleWaiters.delete(entry);
+}
+
+/** Only close writers belonging to this parent. The caller must wait outside
+ * the workspace queue so navigation and approvals can still complete. */
+export async function prepareSideChatsForMove(parent: UiSideChatParent): Promise<{ wait: Promise<void> } | null> {
+	const siblings = paneSlots().filter(pane => !pane.closing && !pane.disposed && pane.sideChatParent?.sessionId === parent.sessionId
+		&& workspaceKey(pane.sideChatParent.cwd) === workspaceKey(parent.cwd));
+	if (!siblings.length) return null;
+	const snapshots = await Promise.all(siblings.map(pane => pane.agent.getSnapshot()));
+	const active = siblings.filter(pane => !pane.closing && !pane.disposed && sideChatWorking(pane));
+	if (active.length) {
+		return { wait: Promise.all(active.map(pane => new Promise<void>(resolve => {
+			const waiters = idleWaiters.get(pane) ?? new Set();
+			waiters.add(resolve);
+			idleWaiters.set(pane, waiters);
+		}))).then(() => {}) };
+	}
+	// A turn may have started or ended while the snapshot crossed the process boundary.
+	if (snapshots.some(snapshot => snapshot.status === 'busy')) return { wait: new Promise<void>(resolve => setTimeout(resolve, 250)) };
+	await Promise.all(siblings.map(pane => closeSplitPane(pane)));
+	return null;
+}
 
 function retainSideChat(entry: PaiPaneSlot): void {
 	const timer = releasedChats.get(entry);
@@ -43,8 +78,8 @@ export function releaseSideChatPane(entry: PaiPaneSlot): void {
 	if (!entry.sideChatParent || entry.disposed || entry.closing) return;
 	retainSideChat(entry);
 	entry.view.setVisible(false);
-	const timer = entry.busy ? null : setTimeout(() => {
-		if (entry.busy || entry.disposed || entry.closing) return;
+	const timer = sideChatWorking(entry) ? null : setTimeout(() => {
+		if (sideChatWorking(entry) || entry.disposed || entry.closing) return;
 		void closeSplitPane(entry);
 	}, 30_000).unref();
 	releasedChats.set(entry, timer);
@@ -192,6 +227,16 @@ export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; 
 			hooks?.updateKeepAwakeBusy();
 			notifyPaneState(entry);
 		}
+		if (entry.sideChatParent && (event.type === 'background-tasks' || event.type === 'session-runtime')) {
+			const pending = event.type === 'background-tasks' ? sideChatTasks : sideChatSubagents;
+			const running = event.type === 'background-tasks' ? event.tasks.some(task => task.status === 'running') : !!event.runtime.subagentRunning;
+			if (pending.has(entry) !== running) {
+				if (running) pending.add(entry);
+				else pending.delete(entry);
+				if (releasedChats.has(entry)) releaseSideChatPane(entry);
+				notifyPaneState(entry);
+			}
+		}
 		if (entry.sideChatParent && event.type === 'sessions-changed') notifyPaneState(entry);
 		// Private child sessions cannot be resumed as main-window conversations.
 		if (!entry.sideChatParent && event.type === 'session-runtime') hooks?.trackRuntime?.(`pane:${entry.paneId}`, event);
@@ -326,6 +371,7 @@ export function describePanes(parentWin: BrowserWindow): UiSplitPaneState[] {
 
 function notifyPaneState(entry: PaiPaneSlot): void {
 	if (!entry.sideChatParent) return notifyPanesChanged(entry.parentWin);
+	wakeMoves(entry);
 	if (!entry.parentWin.isDestroyed() && !entry.parentWin.webContents.isDestroyed()) {
 		entry.parentWin.webContents.send(IPC_CHANNELS.sideChatChanged, entry.sideChatParent);
 	}
@@ -390,6 +436,7 @@ export async function closeSplitPane(entry: PaiPaneSlot, options?: { skipConfirm
 async function disposePaneEntry(entry: PaiPaneSlot): Promise<void> {
 	if (entry.disposed) return;
 	entry.disposed = true;
+	wakeMoves(entry);
 	retainSideChat(entry);
 	// Closing a pane on purpose ends its conversations; during app shutdown the record is frozen.
 	hooks?.trackRuntime?.(`pane:${entry.paneId}`, null);

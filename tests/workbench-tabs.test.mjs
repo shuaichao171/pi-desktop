@@ -19,6 +19,7 @@ import {
 	openSingletonWorkbenchTab,
 	openWebWorkbenchTab,
 	removedSideChatPanes,
+	restoreMovedSideChatTabs,
 	updateWorkbenchTab,
 	WorkbenchTabsStore,
 } from '../packages/ui/src/workbenchTabs.ts';
@@ -202,6 +203,52 @@ test('a background side chat can close and reconnect without disturbing the acti
 	assert.equal(state.activeId, sideId);
 	assert.equal(getActiveWorkbenchTab(state).sideChat.paneId, null);
 	assert.equal(closeWorkbenchTab(state, sideId, 'New').state.tabs[0], draft);
+});
+
+test('moved side chats keep their logical tabs and selection but reopen with destination titles and fresh panes', () => {
+	const target = { ...sideChatParent, cwd: '/moved' };
+	const first = sideChatRequest('first', 51);
+	const second = sideChatRequest('second', 52);
+	let source = openSideChatWorkbenchTab(createInitialWorkbenchTabs('New'), first, sideChatParent);
+	source = openSideChatWorkbenchTab(source, second, sideChatParent);
+	source = markSideChatPaneClosed(markSideChatPaneClosed(source, 51), 52);
+	const destination = createInitialWorkbenchTabs('New');
+	const chats = [sideChatRequest('second', 71, 'Latest', target).chat, first.chat];
+	const restored = restoreMovedSideChatTabs(destination, source, target, chats);
+	assert.deepEqual(restored.tabs.map(item => item.id), source.tabs.map(item => item.id));
+	assert.equal(restored.activeId, source.activeId);
+	assert.equal(getActiveWorkbenchTab(restored).title, 'Latest');
+	for (const tab of restored.tabs) {
+		assert.deepEqual(tab.sideChat, { parent: target, id: tab.sideChat.id, paneId: null, needsPane: true });
+	}
+	assert.equal(restoreMovedSideChatTabs(restored, source, target, chats), restored, 'no duplicate restore');
+	const opened = openSideChatWorkbenchTab(restored, sideChatRequest('second', 71, 'Latest', target), target);
+	assert.equal(opened.activeId, source.activeId);
+	assert.equal(getActiveWorkbenchTab(opened).sideChat.paneId, 71);
+	assert.equal(opened.tabs[0].sideChat.needsPane, true, 'the background tab stays lazy');
+	assert.equal(markSideChatPaneClosed(opened, 52), opened, 'old close notifications cannot invalidate the new view');
+});
+
+test('only verified closed children of a moved parent follow it, preserving destination tabs and drafts', () => {
+	const target = { ...sideChatParent, cwd: '/moved' };
+	const first = sideChatRequest('first', 51);
+	let source = openSideChatWorkbenchTab(createInitialWorkbenchTabs('New'), first, sideChatParent);
+	let destination = openPageWorkbenchTab(createInitialWorkbenchTabs('New'), 'notes.md');
+	destination = updateWorkbenchTab(destination, destination.activeId, { content: 'Keep this draft', dirty: true });
+	const draft = getActiveWorkbenchTab(destination);
+	assert.equal(restoreMovedSideChatTabs(destination, source, target, [first.chat]), destination, 'a live pane is not a move');
+	source = markSideChatPaneClosed(source, 51);
+	assert.equal(restoreMovedSideChatTabs(destination, source, sideChatParent, [first.chat]), destination, 'same workspace');
+	assert.equal(restoreMovedSideChatTabs(destination, source, { ...target, sessionId: 'other' }, [first.chat]), destination, 'wrong parent');
+	assert.equal(restoreMovedSideChatTabs(destination, source, target, [sideChatRequest('other', 52).chat]), destination, 'wrong child');
+	const background = openFileWorkbenchTab(source, 'source-only.md');
+	const restored = restoreMovedSideChatTabs(destination, background, target, [first.chat]);
+	assert.equal(getActiveWorkbenchTab(restored), draft);
+	assert.deepEqual(restored.tabs.map(item => item.kind), ['page', 'sidechat']);
+	const store = new WorkbenchTabsStore();
+	store.write(target.cwd, restored);
+	assert.deepEqual(store.read(target.cwd, 'New'), destination);
+	assert.doesNotMatch(store.serialize(), /sidechat|needsPane|paneId/);
 });
 
 test('only removed side chat tabs release their native panes, including on eviction and parent switches', () => {

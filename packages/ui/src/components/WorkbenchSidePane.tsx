@@ -44,6 +44,7 @@ import {
 	openSingletonWorkbenchTab,
 	openWebWorkbenchTab,
 	removedSideChatPanes,
+	restoreMovedSideChatTabs,
 	updateWorkbenchTab,
 	webTabTitle,
 	WORKBENCH_TABS_STORAGE_KEY,
@@ -167,19 +168,29 @@ export function WorkbenchSidePane({
 	const cwd = useChatStore((state) => state.cwd);
 	const sessionId = useChatStore((state) => state.sessionId);
 	const navigationPending = useChatStore((state) => state.navigationPending);
+	const sessionLoading = useChatStore((state) => state.sessionLoading);
 	const { state: remembered, update: remember } = useWorkbenchMemory(cwd);
 	const { directory, selectedFile, diffPath, diffSource } = remembered;
 	const [tabsState, setTabsState] = useState<WorkbenchTabsState>(() => getTabsStore(launcherTitle).read(cwd, launcherTitle));
 	const [storageWarningTabIds, setStorageWarningTabIds] = useState<string[]>([]);
 	const storageWarningKeyRef = useRef('');
 	const lastTabsOwner = useRef({ cwd, sessionId });
+	const pendingSideChats = useRef<WorkbenchTabsState | null>(null);
 	useLayoutEffect(() => {
 		const previous = lastTabsOwner.current;
 		lastTabsOwner.current = { cwd, sessionId };
 		if (previous.cwd !== cwd || (previous.sessionId !== sessionId && tabsState.tabs.some(item => item.kind === 'sidechat'))) {
+			// Workspace and session changes can arrive separately, with an intermediate reset.
+			const closed = tabsState.tabs.filter(item => item.sideChat?.paneId === null);
+			if (closed.length) pendingSideChats.current = { tabs: closed, activeId: tabsState.activeId };
 			setTabsState(getTabsStore(launcherTitle).read(cwd, launcherTitle));
 		}
-	}, [cwd, sessionId, launcherTitle, tabsState.tabs]);
+		const pending = pendingSideChats.current;
+		if (!pending || navigationPending || sessionLoading || !sessionId || !cwd) return;
+		if (pending.tabs[0]?.sideChat?.parent.sessionId === sessionId && !sideChats) return;
+		pendingSideChats.current = null;
+		if (sideChats) setTabsState(state => restoreMovedSideChatTabs(state, pending, { cwd, sessionId }, sideChats));
+	}, [cwd, sessionId, launcherTitle, tabsState, navigationPending, sessionLoading, sideChats]);
 	function updateStorageWarnings(ids: string[]) {
 		const key = ids.join('\0');
 		if (key === storageWarningKeyRef.current) return;
@@ -483,6 +494,26 @@ export function WorkbenchSidePane({
 		handledSideChatRequest.current = sideChatRequest.requestId;
 		if (open) mutateTabs(state => openSideChatWorkbenchTab(state, sideChatRequest, useChatStore.getState()));
 	}, [open, sideChatRequest]);
+	useEffect(() => {
+		if (!open || suspended || navigationPending || sessionLoading || !activeSideChat?.needsPane || !bridge?.openSideChat) return;
+		const { parent, id } = activeSideChat;
+		if (parent.cwd !== cwd || parent.sessionId !== sessionId) return;
+		// Keep restored tabs lazy. Never activate a tab or reopen the workbench on a late reply.
+		let cancelled = false;
+		function bind(paneId: number | null) {
+			setTabsState(state => ({ ...state, tabs: state.tabs.map(item => item.sideChat === activeSideChat
+				? { ...item, sideChat: { parent, id, paneId } } : item) }));
+		}
+		void bridge.openSideChat(parent, id).then(({ chat, paneId }) => {
+			if (cancelled || chat.id !== id) {
+				if (!previousTabs.current.some(item => item.sideChat?.paneId === paneId)) void bridge.releaseSideChat?.(paneId).catch(() => {});
+				if (!cancelled) bind(null);
+				return;
+			}
+			bind(paneId);
+		}).catch(() => { if (!cancelled) bind(null); });
+		return () => { cancelled = true; };
+	}, [open, suspended, navigationPending, sessionLoading, activeSideChat, bridge, cwd, sessionId]);
 
 	useEffect(() => {
 		if (!bridge) return;
@@ -1027,7 +1058,7 @@ export function WorkbenchSidePane({
 				<div ref={subagents?.setHost} className="pd-workbench-subagents-host" hidden={tab !== 'subagents'} />
 				{open && !suspended && tab === 'sidechat' && activeSideChat && activeSideChat.parent.cwd === cwd
 					&& activeSideChat.parent.sessionId === sessionId && (activeSideChat.paneId === null
-						? <div className="pd-side-chat-empty" role="status">{t('chat.sideChat.closed')}</div>
+						? <div className="pd-side-chat-empty" role="status">{t(activeSideChat.needsPane ? 'chat.loadingSession' : 'chat.sideChat.closed')}</div>
 						: <SideChatHost key={activeSideChat.paneId} paneId={activeSideChat.paneId} />)}
 				{tabsState.tabs.filter(item => item.kind === 'html' && item.target && workspaceMemoryKey(item.target.cwd) === workspaceMemoryKey(cwd) && (item.id === activeTab.id || visitedTabs.has(item.id))).map(item => (
 					<div key={`${cwd}:${item.id}`} className="pd-workbench-tab-view" hidden={item.id !== activeTab.id}>

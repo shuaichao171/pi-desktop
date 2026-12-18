@@ -16,7 +16,7 @@ export interface WorkbenchTabItem {
 	kind: WorkbenchTabKind;
 	title: string;
 	/** The native pane belongs to one parent conversation and lasts only for this window. */
-	sideChat?: { parent: UiSideChatParent; id: string; paneId: number | null };
+	sideChat?: { parent: UiSideChatParent; id: string; paneId: number | null; needsPane?: true };
 	/** Workspace-relative file path for `file` tabs and for `page` tabs bound to a file (see `pathSaved`). */
 	path?: string;
 	/** Local HTML result target, including paths outside the workspace and resolution hints. */
@@ -206,6 +206,32 @@ export function markSideChatPaneClosed(state: WorkbenchTabsState, paneId: number
 	if (!target?.sideChat) return state;
 	const closed = { ...target, sideChat: { ...target.sideChat, paneId: null } };
 	return { ...state, tabs: state.tabs.map(item => item === target ? closed : item) };
+}
+
+/** A move closes the old views first. Only reattach children verified at the destination. */
+export function restoreMovedSideChatTabs(
+	state: WorkbenchTabsState,
+	previous: WorkbenchTabsState,
+	parent: UiSideChatParent,
+	chats: readonly UiSideChat[],
+): WorkbenchTabsState {
+	const moved: WorkbenchTabItem[] = [];
+	for (const tab of previous.tabs) {
+		const child = tab.sideChat;
+		if (!child || child.paneId !== null || child.parent.cwd === parent.cwd || child.parent.sessionId !== parent.sessionId) continue;
+		const chat = chats.find(item => item.id === child.id);
+		if (!chat || state.tabs.some(item => item.sideChat?.id === chat.id)) continue;
+		moved.push({ ...tab, title: chat.title, sideChat: { parent, id: chat.id, paneId: null, needsPane: true } });
+	}
+	if (!moved.length) return state;
+	const active = moved.find(item => item.id === previous.activeId);
+	const existing = active && state.tabs.length === 1 && state.tabs[0]?.kind === 'launcher' ? [] : state.tabs;
+	// Never evict destination tabs for a background restore. Give the active chat first choice of a free slot.
+	const slots = MAX_TABS_PER_WORKSPACE - existing.length;
+	if (slots <= 0) return state;
+	const restored = moved.slice(0, slots);
+	if (active && !restored.includes(active)) restored[slots - 1] = active;
+	return { tabs: [...existing, ...restored], activeId: active?.id ?? state.activeId };
 }
 
 /** Only a removed tab relinquishes its native pane. Activation and visibility are independent. */

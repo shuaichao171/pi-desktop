@@ -20,6 +20,18 @@ const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(valu
 const pending = (row: Row) => row.state === 'accepted' || row.state === 'recovered' || row.state === 'editing';
 const validId = (id: string) => typeof id === 'string' && /^[a-zA-Z0-9_-]{8,128}$/.test(id);
 
+/** Restore the ledger only. Nothing enters an SDK queue before an explicit confirmation. */
+export function readRecoveredInputQueue(file: string): DiskState {
+	const saved = JSON.parse(readFileSync(file, 'utf8')) as DiskState;
+	if (!Array.isArray(saved.rows) || !Number.isSafeInteger(saved.version) || typeof saved.paused !== 'boolean') throw new Error('输入账本损坏；已停止恢复以避免重复执行');
+	for (const row of saved.rows) if (row.state === 'accepted' || row.state === 'reserved' || row.state === 'editing') {
+		row.reason = row.state === 'editing' ? '上次编辑尚未保存；确认后恢复原始输入' : '上次运行的接收或消费状态不确定；确认后才重新发送';
+		row.state = 'recovered'; row.version++;
+	}
+	saved.version++;
+	return saved;
+}
+
 /** Version-checked adapter for the Pi PendingMessageQueue protocol (Pi ≤1.3 and 1.4+). */
 export class DurableInputQueue {
 	private state: DiskState = { version: 0, paused: false, rows: [], mutations: {} };
@@ -44,14 +56,8 @@ export class DurableInputQueue {
 		if (!Array.isArray(this.port._steeringMessages) || !Array.isArray(this.port._followUpMessages) || typeof this.port._emitQueueUpdate !== 'function' || (typeof this.port._runAgentPrompt !== 'function' && typeof this.port._startRun !== 'function')) throw new Error('Pi SDK 队列显示协议不兼容');
 		mkdirSync(root, { recursive: true }); this.file = join(root, `${inputScopeKey(scope)}.json`);
 		if (existsSync(this.file)) {
-			const saved = JSON.parse(readFileSync(this.file, 'utf8')) as DiskState;
-			if (!Array.isArray(saved.rows) || !Number.isSafeInteger(saved.version) || typeof saved.paused !== 'boolean') throw new Error('输入账本损坏；已停止恢复以避免重复执行');
-			this.state = saved;
-			for (const row of this.state.rows) if (row.state === 'accepted' || row.state === 'reserved' || row.state === 'editing') {
-				row.reason = row.state === 'editing' ? '上次编辑尚未保存；确认后恢复原始输入' : '上次运行的接收或消费状态不确定；确认后才重新发送';
-				row.state = 'recovered'; row.version++;
-			}
-			this.state.version++; this.save(this.state);
+			this.state = readRecoveredInputQueue(this.file);
+			this.save(this.state);
 		}
 		this.wrap('steer', this.port.agent.steeringQueue); this.wrap('followUp', this.port.agent.followUpQueue);
 	}

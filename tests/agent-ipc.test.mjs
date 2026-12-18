@@ -624,6 +624,145 @@ test('side chat IPC scopes creation, reuse, busy state and host recovery to the 
   assert.equal(ipcRenderer.listenerCount(IPC_CHANNELS.sideChatChanged), 0);
 });
 
+test('moving a conversation waits for its own side chats without blocking navigation and reopens them under the new project', async (t) => {
+  const temp = await realpath(tmpdir());
+  const root = await mkdtemp(join(temp, 'pi-side-chat-move-'));
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+  const main = createPaneHostWindow();
+  const cwd = join(root, 'temporary'), project = join(root, 'project');
+  await Promise.all([mkdir(cwd), mkdir(project)]);
+  await writeFile(join(root, 'workspace.json'), JSON.stringify({ cwd, workspaces: [cwd] }));
+  const source = { cwd, sessionId: crypto.randomUUID() };
+  const other = { cwd, sessionId: crypto.randomUUID() };
+  const target = { cwd: project, sessionId: source.sessionId };
+  const pathOf = parent => join(parent.cwd, parent.sessionId + '.jsonl');
+  const transcript = (owner, id) => JSON.stringify({ type: 'session', version: 3, id, cwd: owner, timestamp: new Date().toISOString() }) + '\n';
+  const children = new Map();
+  async function seed(parent, ids) {
+    await writeFile(pathOf(parent), transcript(parent.cwd, parent.sessionId), { flag: 'wx' });
+    const directory = join(parent.cwd, 'side-chats', parent.sessionId);
+    await mkdir(directory, { recursive: true });
+    const chats = ids.map((id, index) => ({ id, title: 'Child ' + index, sessionPath: join(directory, id + '.jsonl'), createdAt: index + 1 }));
+    for (const chat of chats) await writeFile(chat.sessionPath, transcript(parent.cwd, chat.id), { flag: 'wx' });
+    children.set(pathOf(parent), chats);
+    return chats;
+  }
+  const [busyChat, quietChat] = await seed(source, [crypto.randomUUID(), crypto.randomUUID()]);
+  const [unrelatedChat] = await seed(other, [crypto.randomUUID()]);
+  let active = source;
+  const operations = [];
+  globalThis.__ipcUserData = root;
+  globalThis.__ipcWindows = [main];
+  globalThis.__ipcRendererEvent = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
+  globalThis.__ipcHandlers = new Map();
+  globalThis.__ipcAgent = {
+    onEvent() {}, onBackgroundActivity() {}, async dispose() {},
+    async getSnapshot() { return { ...active, sessionPath: pathOf(active), status: 'idle' }; },
+    async listSessions(folder) {
+      return [source, other, target].filter(parent => parent.cwd === folder && children.has(pathOf(parent)))
+        .map(parent => ({ id: parent.sessionId, path: pathOf(parent) }));
+    },
+    async switchWorkspace(folder) {
+      assert.equal(folder, project);
+      active = target;
+    },
+    async switchSession(path) {
+      active = [source, other, target].find(parent => parent.cwd === active.cwd && pathOf(parent) === path);
+      assert.ok(active);
+    },
+    async listSideChats(parent) {
+      assert.deepEqual(parent, active);
+      return children.get(pathOf(parent));
+    },
+    async relocateSession(path, from, to) {
+      operations.push('copy');
+      assert.deepEqual([path, from, to], [pathOf(source), cwd, project]);
+      // The agent owns the file copy. This IPC test exercises the handoff of the
+      // old and new paths, including when another conversation is now active.
+      await seed(target, [busyChat.id, quietChat.id]);
+      return pathOf(target);
+    },
+  };
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?move-side-chats');
+  const { closeSplitPane } = await import('../packages/desktop/src/main/splitPanes.ts');
+  const { paneSlots } = await import('../packages/desktop/src/main/paneRegistry.ts');
+  t.after(async () => {
+    for (const pane of paneSlots().filter(item => item.parentWin === main)) await closeSplitPane(pane, { skipConfirm: true });
+    await ipc.disposeServices();
+    delete globalThis.__ipcCreatePaneView;
+    delete globalThis.__ipcWindows;
+    delete globalThis.__ipcRendererEvent;
+    delete globalThis.__ipcPreloadBridge;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    assert.equal(dirname(root), temp);
+    await rm(root, { recursive: true });
+  });
+  ipc.registerIpc({ getDialogWindow: () => main });
+  await import('../packages/desktop/src/preload/index.ts?move-side-chats');
+  const bridge = globalThis.__ipcPreloadBridge;
+  async function open(parent, chat) {
+    let emit, init, status = 'idle';
+    globalThis.__ipcAgent = {
+      onEvent(listener) { emit = listener; }, onBackgroundActivity() {},
+      async getSnapshot() { return { cwd: parent.cwd, sessionId: chat.id, sessionPath: chat.sessionPath, status }; },
+      async init(options) { init = options; },
+      async dispose() { operations.push(chat.id); },
+    };
+    const { paneId } = await bridge.openSideChat(parent, chat.id);
+    const view = paneSlots().find(slot => slot.paneId === paneId).view;
+    return { paneId, view, init, status(next) { status = next; emit({ event: { type: 'status', status } }); } };
+  }
+  const busy = await open(source, busyChat);
+  busy.status('busy');
+  await bridge.releaseSideChat(busy.paneId);
+  const quiet = await open(source, quietChat);
+  await bridge.setSplitPaneBounds(quiet.paneId, { x: 800, y: 40, width: 400, height: 740 });
+  await bridge.switchSession(pathOf(other));
+  const unrelated = await open(other, unrelatedChat);
+  unrelated.status('busy');
+  await bridge.switchSession(pathOf(source));
+  const moving = bridge.moveSessionToWorkspace(pathOf(source), project);
+  let timer;
+  try {
+    await Promise.race([
+      bridge.switchSession(pathOf(other)),
+      moving.then(() => assert.fail('the active child has not finished yet')),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('side chat blocked workspace activation')), 3000); }),
+    ]);
+    assert.equal(active, other);
+    assert.ok(!operations.includes('copy'), 'a hidden busy child still owns the original file');
+    assert.equal(busy.view.webContents.isDestroyed(), false);
+  } finally {
+    clearTimeout(timer);
+    busy.status('idle');
+  }
+  // An unrelated child remains busy throughout the move, even in the same workspace.
+  await t.waitFor(() => assert.ok(operations.includes('copy')), { timeout: 3000 });
+  const moved = await moving;
+  assert.deepEqual(moved, { path: pathOf(target), cwd: project });
+  assert.deepEqual(operations.slice(0, 2).sort(), [busyChat.id, quietChat.id].sort());
+  assert.equal(operations[2], 'copy');
+  assert.equal(quiet.view.webContents.isDestroyed(), true);
+  assert.equal(busy.view.webContents.isDestroyed(), true);
+  assert.equal(unrelated.view.webContents.isDestroyed(), false);
+  assert.equal(active, other, 'background relocation must not steal the active session');
+  await bridge.switchSession(pathOf(source));
+  await assert.rejects(bridge.openSideChat(source, busyChat.id), /迁移/);
+  await assert.rejects(bridge.openSideChat(source), /迁移/);
+  await bridge.switchWorkspace(moved.cwd);
+  await bridge.switchSession(moved.path);
+  const chats = await bridge.listSideChats(target);
+  assert.deepEqual(chats.map(chat => chat.id), [busyChat.id, quietChat.id]);
+  const reopened = await open(target, chats[0]);
+  assert.notEqual(reopened.paneId, busy.paneId);
+  assert.equal(reopened.init.cwd, project);
+  assert.equal(reopened.init.sessionPath, chats[0].sessionPath);
+  assert.equal(reopened.init.sideChatParentId, target.sessionId);
+  assert.deepEqual(await bridge.describeSplitPanes(), []);
+});
+
 test('composer workspace selection creates a fresh session, including the first detach to home, while normal selection restores history', async (t) => {
   const temp = await realpath(tmpdir());
   const root = await mkdtemp(join(temp, 'pi-desktop-fresh-workspace-'));

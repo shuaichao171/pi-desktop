@@ -22,7 +22,7 @@ import type { UiSideChatParent } from '@pidesktop/shared';
 import { guardExternalNavigation } from './externalLinks';
 import { InterruptedRunTracker, isRunningRuntime } from './interruptedRuns';
 import { hostedHeldSessionPaths, isPaiSender, isPaiWindow, isPaneSender, paiHeldSessionPaths, paiSlotForSender, paiWindowSlots, paneHeldSessionPaths, paneSlotForSender, paneSlots, registerPaiWindowSlot, unregisterPaiWindowSlot } from './paiWindows';
-import { initSplitPanes, openSplitPane, releaseSideChatPane, closeSplitPane, setPaneBounds, setPaneHidden, describePanes, notifyPaneRendererReady, disposeAllPanes, panePendingDialogRequests, paneById, paneIdsFor, resolvePanePendingDialog } from './splitPanes';
+import { initSplitPanes, openSplitPane, prepareSideChatsForMove, releaseSideChatPane, closeSplitPane, setPaneBounds, setPaneHidden, describePanes, notifyPaneRendererReady, disposeAllPanes, panePendingDialogRequests, paneById, paneIdsFor, resolvePanePendingDialog } from './splitPanes';
 import { getAppLocale, setAppLocale } from './appLocale';
 import { appIconPath, destroyAppTray, invalidateAppTrayData, updateAppTrayMenu } from './tray';
 import { updateService } from './updateService';
@@ -1312,15 +1312,16 @@ async function sessionDeletionOwner(path: string): Promise<string> {
 }
 
 /** Read only the session header line: machine-wide sessions may name a workspace the app never opened. */
-async function readSessionHeaderOwner(path: string): Promise<string | null> {
+async function readSessionHeader(path: string): Promise<{ cwd: string; id?: string } | null> {
 	try {
 		const stream = createReadStream(path, { encoding: 'utf8' });
 		const lines = createInterface({ input: stream, crlfDelay: Infinity });
 		try {
 			for await (const line of lines) {
 				if (!line.trim()) continue;
-				const entry = JSON.parse(line) as { type?: unknown; cwd?: unknown };
-				return entry?.type === 'session' && typeof entry.cwd === 'string' && entry.cwd ? entry.cwd : null;
+				const entry = JSON.parse(line) as { type?: unknown; cwd?: unknown; id?: unknown };
+				return entry?.type === 'session' && typeof entry.cwd === 'string' && entry.cwd
+					? { cwd: entry.cwd, id: typeof entry.id === 'string' ? entry.id : undefined } : null;
 			}
 			return null;
 		} finally { lines.close(); stream.destroy(); }
@@ -1371,7 +1372,7 @@ async function requireSessionOwners(paths: string[], allowCurrentDraft = false):
 		// workspaces the app never opened fall back to the header's own cwd, confirmed
 		// against that workspace's listing so a stale header cannot forge ownership.
 		if (!owner) {
-			const headerOwner = await readSessionHeaderOwner(path);
+			const headerOwner = (await readSessionHeader(path))?.cwd;
 			if (headerOwner && (await sessionsFor(headerOwner)).has(path)) owner = headerOwner;
 		}
 		if (!owner) throw new Error('未找到会话');
@@ -1399,6 +1400,15 @@ function queueWorkspaceActivation<T>(action: () => Promise<T>): Promise<T> {
 	});
 	workspaceActivationQueue = result.then(() => undefined, () => undefined);
 	return result;
+}
+
+async function queueSessionMove(attempt: () => Promise<{ path: string; cwd: string } | { wait: Promise<void> }>) {
+	for (;;) {
+		const result = await queueWorkspaceActivation(attempt);
+		if (!('wait' in result)) return result;
+		// Recheck ownership and any newly opened children after the busy turn settles.
+		await result.wait;
+	}
 }
 
 function queueRemoteNavigation<T>(action: (check: () => void) => Promise<T>): Promise<T> {
@@ -2542,10 +2552,13 @@ export function registerIpc(options: {
 		invalidateSessionListing(owner);
 		return forked;
 	}));
+	// Between the copy and the renderer's handoff, a new writer at the source
+	// would be invisible in the destination. Retire the guard on commit or rollback.
+	const movingParents = new Map<string, { source: string; target: string; cwd: string }>();
 	// Automatic project assignment: the first message of a temporary conversation named
 	// a folder the user then chose to open as a project. The transcript is copied into
 	// that project; the renderer switches to the copy and deletes the source itself.
-	handleRendererInvoke(IPC_CHANNELS.sessionMoveToWorkspace, (event, path: unknown, cwd: unknown) => queueWorkspaceActivation(async () => {
+	handleRendererInvoke(IPC_CHANNELS.sessionMoveToWorkspace, (event, path: unknown, cwd: unknown) => queueSessionMove(async () => {
 		const win = invokingWindow(event);
 		if (event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid session-move sender');
 		const source = normalizeSessionPath(path);
@@ -2556,6 +2569,10 @@ export function registerIpc(options: {
 		const [project] = await registerExplicitWorkspaces([directory]);
 		if (!project) throw new Error('项目目录无效');
 		if (workspaceKey(project) === workspaceKey(owner)) return { path: source, cwd: owner };
+		const header = await readSessionHeader(source);
+		if (!header?.id || workspaceKey(header.cwd) !== workspaceKey(owner)) throw new Error('主会话来源已变化，请刷新后重试');
+		const pending = await prepareSideChatsForMove({ cwd: owner, sessionId: header.id });
+		if (pending) return pending;
 		const moved = await agentService.relocateSession(source, owner, project);
 		sessionOwnerByPath.set(moved, project);
 		invalidateSessionListing(owner);
@@ -2567,6 +2584,7 @@ export function registerIpc(options: {
 			meta[moved] = kept;
 			await saveSessionMeta(meta);
 		});
+		movingParents.set(header.id, { source, target: moved, cwd: owner });
 		return { path: moved, cwd: project };
 	}));
 	function requireSideChatParent(value: unknown): UiSideChatParent {
@@ -2589,6 +2607,8 @@ export function registerIpc(options: {
 		if (id !== undefined && (typeof id !== 'string' || !id || id.length > 256)) throw new Error('侧边聊天编号无效');
 		return queueWorkspaceActivation(async () => {
 			// Resolve IDs against the active parent in the agent. Never open a renderer-supplied file.
+			const move = movingParents.get(parent.sessionId);
+			if (move && workspaceKey(move.cwd) === workspaceKey(parent.cwd)) throw new Error('主会话正在迁移，请稍后再打开侧边聊天');
 			const siblings = await agentService.listSideChats(parent);
 			const title = getAppLocale() === 'en-US' ? 'Side chat' : '侧边聊天';
 			const chat = id === undefined
@@ -2838,6 +2858,9 @@ export function registerIpc(options: {
 			});
 			await sessionGroupService?.removeSession(target);
 		} finally {
+			for (const [id, move] of movingParents) {
+				if (move.source === target || move.target === target) movingParents.delete(id);
+			}
 			await agentService.releaseSessionDeletion(target);
 		}
 	}));
