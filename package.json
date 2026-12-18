@@ -25,7 +25,7 @@
     "test:model-settings-ui": "pnpm build && node tests/fixtures/model-settings/preflight.mjs && node tests/fixtures/model-settings/run.mjs --run"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.6.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
     "ws": "8.23.1",
     "yaml": "2.9.0"
   }
