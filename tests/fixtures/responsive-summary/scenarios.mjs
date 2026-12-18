@@ -60,6 +60,13 @@ export default async function responsiveSummary(review) {
     const composer=document.querySelector('.pd-composer-shell').getBoundingClientRect();
     return content.getBoundingClientRect().right<=card.left+1 && composer.right<=card.left+1;
   })()`;
+  const alignedDock = `(() => {
+    const rect = selector => document.querySelector(selector).getBoundingClientRect();
+    const toolbar = rect('.pd-summary-toolbar.is-docked'), dock = rect('.pd-summary-dock');
+    return Math.abs(toolbar.left - dock.left) <= 1 && Math.abs(toolbar.bottom - dock.top) <= 1
+      && Math.abs(dock.bottom - rect('.pd-conversation-surface').bottom) <= 1
+      && Math.abs(rect('.pd-summary-title').left - rect('.pd-summary-heading > span').left) <= 1;
+  })()`;
   const finishMotion = async () => {
     await review.evaluate('Promise.race([Promise.allSettled(document.getAnimations().filter(a => a.effect?.getTiming().iterations !== Infinity).map(a => a.finished)), new Promise(resolve => setTimeout(resolve, 1500))])');
     await review.settle();
@@ -67,6 +74,7 @@ export default async function responsiveSummary(review) {
   const checkLayout = async name => {
     await review.assert(scrollEdge, `${name}: the native conversation scrollbar stays at the pane's right edge`);
     await review.assert(noOverlap, `${name}: message and composer content leave room for the summary`);
+    await review.assert(alignedDock, `${name}: the summary header and full-height rail share one left edge`);
     await review.assert('document.documentElement.scrollWidth <= innerWidth', `${name}: no horizontal page overflow`);
   };
   const checkAnimation = async name => {
@@ -106,6 +114,7 @@ export default async function responsiveSummary(review) {
   await review.click('.pd-conversation-summary-btn');
   await review.waitFor('Boolean(document.querySelector(".pd-summary-popover"))');
   await review.assert('!document.querySelector(".pd-summary-dock .pd-summary-card")', 'Narrow layout mounts only the requested popover');
+  await review.assert('!document.querySelector(".pd-summary-title")', 'The dock heading does not displace narrow header controls');
   await review.screenshot('summary-narrow');
   await review.key('Escape');
   await review.viewport(1800, 1000);
@@ -151,6 +160,29 @@ export default async function responsiveSummary(review) {
   await review.viewport(1000, 600);
   await review.waitFor('document.querySelector(".pd-summary-dock").hidden');
   await review.assert(scrollEdge, 'Resizing an empty conversation removes the reserved width without moving its scrollbar');
+
+  await review.viewport(1480, 820);
+  await review.reloadWithFixture(`(() => {
+    (${installSummaryFixture.toString()})(2);
+    const f = window.__modelReview;
+    f.snapshot.messages[0].text = '分析模型配置与切换流程';
+    f.snapshot.messages[1].text = '已核对模型列表、配置迁移、上下文窗口和切换后的请求参数。';
+    f.snapshot.subagentFleet.runs.length = 4;
+    f.mcpServers = ['GitHub', '网页搜索'].map(name => ({ id: name, name, enabled: true, transport: 'http', scope: 'user', status: 'connected', tools: [] }));
+    window.piDesktop.getWorkspaceGitStatus = async () => ({ isRepository: false, entries: [] });
+    window.piDesktop.setSplitPaneBounds = async () => {};
+    window.piDesktop.openSplitPane = async (...args) => { window.__sideChat = args; return 123; };
+  })()`);
+  await review.waitFor('document.querySelector(".pd-summary-dock .pd-summary-repository-trigger")?.textContent === "分支不可用" && document.querySelectorAll(".pd-summary-source").length === 2');
+  await checkLayout('Project without a Git branch');
+  await review.assert('document.querySelector(".pd-summary-side-chat").textContent === document.querySelector(".pd-conversation-header-title").textContent', 'The side chat row uses the current conversation title');
+  await review.assert('[...document.querySelectorAll(".pd-summary-source")].every(row => row.querySelector("svg") && row.title.includes("已连接"))', 'Source icons keep the connection status available on hover');
+  await review.screenshot('summary-sections');
+  await review.viewport(960, 700);
+  await review.click('.pd-conversation-summary-btn');
+  await review.click('.pd-summary-popover .pd-summary-side-chat');
+  await review.waitFor(`!document.querySelector('.pd-summary-popover') && Boolean(document.querySelector('[data-pane-id="123"]'))`);
+  await review.assert('window.__sideChat.length === 1 && window.__sideChat[0] === window.__modelReview.snapshot.cwd', 'The side chat opens in this project without sharing the active session file');
 }
 
 if (process.argv.includes('--check')) {

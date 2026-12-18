@@ -23,7 +23,7 @@ function mount({ width = 1000, fleet = null, bridge = null, workbenchOpen = fals
   // needs to know whether a running task is out of view, so the stub mirrors that.
   const tasksSection = () => state.backgroundTasks.some(task => task.status === 'running') ? { type: 'SummaryBackgroundTasks', props: {} } : null;
   let activeHooks, cursor, dirty = true, layout, dock, tree, currentWidth = width;
-  const dockElement = { parentElement: { getBoundingClientRect: () => ({ width: currentWidth }) } };
+  const dockElement = { parentElement: { closest: () => null, getBoundingClientRect: () => ({ width: currentWidth }) } };
   const triggerElement = { id: 'summary-trigger' };
   const slot = () => activeHooks[cursor++] ?? (activeHooks[cursor - 1] = {});
   const effect = (callback, deps) => {
@@ -88,7 +88,7 @@ function mount({ width = 1000, fleet = null, bridge = null, workbenchOpen = fals
       provider.type.context.current = provider.props.value;
       dock = renderComponent('dock', layout.ConversationSummaryDock, {});
       dock.props.ref(dockElement);
-      tree = renderComponent('summary', summary.ConversationSummary, { cwd: state.cwd });
+      tree = renderComponent('summary', summary.ConversationSummary, { cwd: state.cwd, title: 'Summary test' });
       const trigger = elements(tree).find(node => node.type === 'button' && node.props.className?.includes('pd-conversation-summary-btn'));
       trigger.props.ref.current = triggerElement;
       while (pending.length) pending.shift()();
@@ -260,6 +260,22 @@ test('source reads from a previous conversation cannot replace the new summary',
   requests[0](snapshot('Obsolete source')); await flush();
   assert.ok(app.render().some(node => textOf(node) === 'Current source'));
   assert.ok(!app.render().some(node => textOf(node).includes('Obsolete source')));
+});
+
+test('source rows distinguish disconnected and unhealthy sources without repeating connected badges', async t => {
+  const servers = ['connected', 'disconnected', 'connecting', 'error'].map(status => ({
+    id: status, name: status, scope: 'user', transport: 'http', status,
+  }));
+  const bridge = { getMcpSnapshot: async () => ({ servers, cliServers: [] }) };
+  const app = mount({ width: 1400, bridge }); t.after(() => app.dispose());
+  await flush();
+  const rows = app.render().filter(node => node.props.className?.includes('pd-summary-source'));
+  assert.equal(rows.length, 4);
+  assert.match(rows[0].props.title, /chat.summary.mcpConnected/);
+  assert.doesNotMatch(textOf(rows[0]), /chat.summary.mcpConnected/);
+  assert.match(textOf(rows[1]), /mcp.statusDisconnected/);
+  assert.match(textOf(rows[2]), /chat.summary.mcpConnecting/);
+  assert.match(textOf(rows[3]), /chat.summary.mcpError/);
 });
 
 const runningAgent = (id, extra = {}) => ({ id, kind: 'subagent', label: id, state: 'running', ...extra });

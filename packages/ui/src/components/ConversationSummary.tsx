@@ -13,7 +13,7 @@ import { useChatStore } from '../store';
 import { useT } from '../i18n';
 import { ExitPresence } from './ExitPresence';
 import { HoverTooltip } from './HoverTooltip';
-import { Icon } from './Icons';
+import { Icon, type IconName } from './Icons';
 import { SidebarPopover } from './SidebarPopover';
 import { SummaryBackgroundTasks } from './SummaryBackgroundTasks';
 import { SummaryRepositoryMenu, type SummaryRepositoryAction } from './SummaryRepositoryMenu';
@@ -33,8 +33,15 @@ interface SummarySubagentRow {
 interface SummarySourceRow {
 	key: string;
 	name: string;
+	icon: IconName;
 	status: 'connected' | 'connecting' | 'error' | 'disconnected' | 'cli';
 	badge: string;
+}
+
+function sourceIcon(name: string, remote: boolean): IconName {
+	if (/\bgithub\b/i.test(name)) return 'github';
+	if (remote || /web[-_ ]?search|网页搜索/i.test(name)) return 'globe';
+	return 'plugins';
 }
 
 function flattenFleetAgents(runs: UiSubagentFleetNode[]): Array<{ rootId: string; node: UiSubagentFleetNode }> {
@@ -63,11 +70,13 @@ function projectNameFromCwd(cwd: string | null): string {
 
 /**
  * Responsive conversation summary: an embedded rail on wide panes and an
- * anchored popover on narrow panes. Changes, Subagent panel entry, background
- * tasks, and MCP Sources with direct links to MCP settings and Plugins.
+ * anchored popover on narrow panes. Both share repository and side chat
+ * actions, subagents, background tasks and MCP sources.
  */
 export function ConversationSummary({
 	cwd,
+	title,
+	onOpenSideChat,
 	onOpenChanges,
 	onOpenCommit,
 	onOpenTerminal,
@@ -75,6 +84,8 @@ export function ConversationSummary({
 	onOpenPlugins,
 }: {
 	cwd: string | null;
+	title: string;
+	onOpenSideChat?(): void;
 	onOpenChanges?(): void;
 	onOpenCommit?(): void;
 	onOpenTerminal?(): void;
@@ -213,20 +224,23 @@ export function ConversationSummary({
 					? t('chat.summary.mcpConnecting')
 					: server.status === 'error'
 						? t('chat.summary.mcpError')
-						: '';
-			rows.push({ key: `mcp:${server.scope}:${server.id}`, name, status: server.status, badge });
+						: t('mcp.statusDisconnected');
+			rows.push({ key: `mcp:${server.scope}:${server.id}`, name, icon: sourceIcon(name, server.transport === 'http'), status: server.status, badge });
 		}
 		for (const cli of mcpSnapshot.cliServers) {
 			const name = cli.name.trim();
 			if (!name || seen.has(name.toLowerCase())) continue;
 			seen.add(name.toLowerCase());
-			rows.push({ key: `cli:${cli.scope}:${name}`, name, status: 'cli', badge: t('chat.summary.mcpCli') });
+			rows.push({ key: `cli:${cli.scope}:${name}`, name, icon: 'terminal', status: 'cli', badge: t('chat.summary.mcpCli') });
 		}
 		return rows;
 	}, [mcpSnapshot, t]);
 
 	const projectName = projectNameFromCwd(cwd);
 	const gitBranch = gitStatus?.isRepository ? (gitStatus.branch || 'HEAD') : null;
+	const repositoryLabel = !cwd ? t('chat.summary.noWorkspace')
+		: gitBranch ? `${projectName} · ${gitBranch}`
+		: gitStatus ? t('chat.summary.branchUnavailable') : projectName;
 	const changeCount = gitStatus?.isRepository ? gitStatus.entries.length : fileChanges.length;
 	const visibleSources = sourceRows.slice(0, 5);
 
@@ -244,81 +258,93 @@ export function ConversationSummary({
 	}
 
 	const completedSubagents = subagentRows.filter(row => row.status === 'done').length;
-	const content = (<div className="pd-summary-sections">
-							<section className="pd-summary-section" aria-label={t('chat.summary.changes')}>
-								<div className="pd-summary-heading">
-									<span>{t('chat.summary.changes')}</span>
-									{changeCount > 0 && <span className="pd-summary-badge">{t('chat.summary.changeCount', { count: String(changeCount) })}</span>}
-								</div>
-								<SummaryRepositoryMenu cwd={cwd} gitStatus={gitStatus}
-									label={cwd ? (gitBranch ? `${projectName} · ${gitBranch}` : projectName) : t('chat.summary.noWorkspace')}
-									canCommit={Boolean(onOpenCommit)} canOpenChanges={Boolean(onOpenChanges)} canOpenTerminal={Boolean(onOpenTerminal)} onAction={repositoryAction} />
-							</section>
+	const content = (
+		<div className="pd-summary-sections">
+			<section className="pd-summary-section" aria-label={t('chat.summary.changes')}>
+				<div className="pd-summary-heading">
+					<span>{t('chat.summary.changes')}</span>
+					{changeCount > 0 && <span className="pd-summary-badge">{t('chat.summary.changeCount', { count: String(changeCount) })}</span>}
+				</div>
+				<SummaryRepositoryMenu cwd={cwd} gitStatus={gitStatus} label={repositoryLabel}
+					canCommit={Boolean(onOpenCommit)} canOpenChanges={Boolean(onOpenChanges)} canOpenTerminal={Boolean(onOpenTerminal)} onAction={repositoryAction} />
+			</section>
 
-							{subagentRows.length > 0 && <><hr className="pd-summary-divider" />
-							<section className="pd-summary-section" aria-label={t('chat.summary.subagents')}>
-			<button type="button" className="pd-summary-heading pd-summary-disclosure" aria-expanded={subagentsExpanded} onClick={() => setSubagentsExpanded(value => !value)}>
-				<span>{t('chat.summary.subagents')}</span><Icon name="chevronRight" className={subagentsExpanded ? 'is-expanded' : undefined} width="14" height="14" />
-			</button>
-			{subagentsExpanded && <button type="button" className="pd-summary-row pd-summary-subagents-trigger" disabled={!subagentFleet?.runs.length} onClick={() => { close(); requestOpenSubagentPanel(); }}>
-				<span className="pd-summary-agent-avatars" aria-hidden="true">{subagentRows.slice(0, 4).map(row => <SubagentAvatar key={row.key} id={row.target?.nodeId ?? row.key} size={19} />)}</span>
-				<span className="pd-summary-agent-counts">
-					{activeSubagents > 0 && <span>{t('chat.summary.subagentsRunning', { count: String(activeSubagents) })}</span>}
-					{completedSubagents > 0 && <span>{t('chat.summary.subagentsComplete', { count: String(completedSubagents) })}</span>}
-					{subagentRows.length > activeSubagents + completedSubagents && <span>{t('chat.summary.subagentsInactive', { count: String(subagentRows.length - activeSubagents - completedSubagents) })}</span>}
-				</span>
-			</button>}
-		</section></>}
+			{cwd && onOpenSideChat && (
+				<section className="pd-summary-section" aria-label={t('workbenchTabs.sideChat')}>
+					<div className="pd-summary-heading">{t('workbenchTabs.sideChat')}</div>
+					<button type="button" className="pd-summary-row pd-summary-side-chat"
+						title={t('chat.summary.newSideChat')} aria-label={`${t('chat.summary.newSideChat')} · ${title}`}
+						onClick={() => { close(); onOpenSideChat(); }}>
+						<Icon name="message" width="17" height="17" />
+						<span className="pd-summary-row-label">{title}</span>
+					</button>
+				</section>
+			)}
 
-							<SummaryBackgroundTasks />
+			{subagentRows.length > 0 && (
+				<section className="pd-summary-section" aria-label={t('chat.summary.subagents')}>
+					<button type="button" className="pd-summary-heading pd-summary-disclosure" aria-expanded={subagentsExpanded} onClick={() => setSubagentsExpanded(value => !value)}>
+						<span>{t('chat.summary.subagents')}</span>
+						<Icon name="chevronRight" className={subagentsExpanded ? 'is-expanded' : undefined} width="14" height="14" />
+					</button>
+					{subagentsExpanded && (
+						<button type="button" className="pd-summary-row pd-summary-subagents-trigger" disabled={!subagentFleet?.runs.length} onClick={() => { close(); requestOpenSubagentPanel(); }}>
+							<span className="pd-summary-agent-avatars" aria-hidden="true">
+								{subagentRows.slice(0, 4).map(row => <SubagentAvatar key={row.key} id={row.target?.nodeId ?? row.key} size={18} />)}
+							</span>
+							<span className="pd-summary-agent-counts">
+								{activeSubagents > 0 && <span>{t('chat.summary.subagentsRunning', { count: String(activeSubagents) })}</span>}
+								{completedSubagents > 0 && <span>{t('chat.summary.subagentsComplete', { count: String(completedSubagents) })}</span>}
+								{subagentRows.length > activeSubagents + completedSubagents && <span>{t('chat.summary.subagentsInactive', { count: String(subagentRows.length - activeSubagents - completedSubagents) })}</span>}
+							</span>
+						</button>
+					)}
+				</section>
+			)}
 
-							{(visibleSources.length > 0 || sourcesLoading || onOpenMcpSettings) && <hr className="pd-summary-divider" />}
+			<SummaryBackgroundTasks />
 
-							{visibleSources.length > 0 || sourcesLoading ? <section className="pd-summary-section" aria-label={t('chat.summary.sources')}>
-								<div className="pd-summary-heading">
-									<span>{t('chat.summary.sources')}</span>
-									{onOpenMcpSettings && (
-										<HoverTooltip title={t('chat.summary.addSource')}>
-											<button
-												type="button"
-												className="pd-summary-icon-btn"
-												aria-label={t('chat.summary.addSource')}
-												onClick={() => { close(); onOpenMcpSettings(); }}
-											>
-												<Icon name="plus" width="14" height="14" />
-											</button>
-										</HoverTooltip>
-									)}
-								</div>
-								{sourcesLoading && visibleSources.length === 0 && (
-									<div className="pd-summary-empty">{t('chat.summary.sourcesLoading')}</div>
-								)}
-								{visibleSources.map((source) => (
-									<button
-										key={source.key}
-										type="button"
-										className="pd-summary-row"
-										onClick={() => { close(); onOpenMcpSettings?.(); }}
-									>
-										<span className={`pd-summary-source-dot is-${source.status}`} aria-hidden="true" />
-										<span className="pd-summary-row-label">{source.name}</span>
-										{source.badge && <small className="pd-summary-row-meta">{source.badge}</small>}
-									</button>
-								))}
-								{(onOpenPlugins || onOpenMcpSettings) && (
-									<button
-										type="button"
-										className="pd-summary-row is-subtle"
-										onClick={() => { close(); (onOpenPlugins ?? onOpenMcpSettings)?.(); }}
-									>
-										<Icon name="plugins" width="15" height="15" />
-										<span className="pd-summary-row-label">{t('chat.summary.viewAll')}</span>
-									</button>
-								)}
-							</section> : onOpenMcpSettings ? <button type="button" className="pd-summary-row is-subtle" onClick={() => { close(); onOpenMcpSettings(); }}>
-								<Icon name="plus" width="15" height="15" /><span className="pd-summary-row-label">{t('chat.summary.addSource')}</span>
-							</button> : null}
-						</div>);
+			{visibleSources.length > 0 || sourcesLoading ? (
+				<section className="pd-summary-section" aria-label={t('chat.summary.sources')}>
+					<div className="pd-summary-heading">
+						<span>{t('chat.summary.sources')}</span>
+						{onOpenMcpSettings && (
+							<HoverTooltip title={t('chat.summary.addSource')}>
+								<button type="button" className="pd-summary-icon-btn" aria-label={t('chat.summary.addSource')}
+									onClick={() => { close(); onOpenMcpSettings(); }}>
+									<Icon name="plus" width="17" height="17" />
+								</button>
+							</HoverTooltip>
+						)}
+					</div>
+					{sourcesLoading && visibleSources.length === 0 && (
+						<div className="pd-summary-empty">{t('chat.summary.sourcesLoading')}</div>
+					)}
+					{visibleSources.map((source) => (
+						<button key={source.key} type="button" className="pd-summary-row pd-summary-source"
+							title={`${source.name} · ${source.badge}`}
+							onClick={() => { close(); onOpenMcpSettings?.(); }}>
+							<Icon name={source.icon} width="17" height="17" />
+							<span className="pd-summary-row-label">{source.name}</span>
+							{source.status !== 'connected' && <small className={`pd-summary-row-meta is-${source.status}`}>{source.badge}</small>}
+						</button>
+					))}
+					{(onOpenPlugins || onOpenMcpSettings) && (
+						<button type="button" className="pd-summary-row is-subtle"
+							onClick={() => { close(); (onOpenPlugins ?? onOpenMcpSettings)?.(); }}>
+							<Icon name="sources" width="17" height="17" />
+							<span className="pd-summary-row-label">{t('chat.summary.viewAll')}</span>
+						</button>
+					)}
+				</section>
+			) : onOpenMcpSettings ? (
+				<button type="button" className="pd-summary-row is-subtle" onClick={() => { close(); onOpenMcpSettings(); }}>
+					<Icon name="plus" width="17" height="17" />
+					<span className="pd-summary-row-label">{t('chat.summary.addSource')}</span>
+				</button>
+			) : null}
+		</div>
+	);
 	return <>
 		<HoverTooltip title={t('chat.summary.label')}>
 			<button ref={triggerRef} type="button" className={`pd-conversation-action-btn pd-conversation-summary-btn${visible ? ' is-active' : ''}${!visible && hasUnseenSubagents ? ' has-unseen-subagents' : ''}${!visible && runningBackgroundTasks > 0 ? ' has-running-tasks' : ''}`}

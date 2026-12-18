@@ -164,6 +164,18 @@ export default async function summaryFileReview(review) {
   await finishMotion('summary-file-close-after-toggle-motion');
   await review.assert('!document.querySelector(".pd-changes-panel") && Boolean(document.querySelector(".pd-summary-dock:not([hidden]) .pd-summary-card"))', 'Closing review after manual toggles restores the summary without a second resize animation');
   await review.screenshot('summary-file-after-manual-toggle');
+
+  await review.viewport(2700, 1000);
+  await prepareTarget(file('src/engine.ts'));
+  await review.click(file('src/engine.ts'));
+  await review.waitFor('Boolean(document.querySelector(".pd-changes-panel")) && !document.querySelector(".pd-summary-dock").hidden');
+  await review.assert(`(() => {
+    const rect = selector => document.querySelector(selector).getBoundingClientRect();
+    const toolbar = rect('.pd-summary-toolbar.is-docked');
+    return Math.abs(toolbar.left - rect('.pd-summary-dock').left) <= 1
+      && Math.abs(toolbar.right - rect('.pd-changes-panel').left) <= 1;
+  })()`, 'When both panels fit, the summary toolbar stays over the rail and clear of file review');
+  await review.screenshot('summary-file-ultrawide');
 }
 
 if (process.argv.includes('--check')) {

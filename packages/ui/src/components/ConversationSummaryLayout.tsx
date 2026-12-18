@@ -48,13 +48,24 @@ export function ConversationSummaryDock({ reviewOpen = false }: { reviewOpen?: b
 	useLayoutEffect(() => {
 		const surface = dock?.parentElement;
 		if (!surface || !measure) return;
-		const update = () => measure(surface.getBoundingClientRect().width);
+		// The header spans the whole host, but review and agent panels can sit
+		// beside the summary. Align its toolbar with the actual conversation.
+		const host = surface.closest<HTMLElement>('.pd-chat-view-host');
+		const update = () => {
+			const width = surface.getBoundingClientRect().width;
+			measure(width);
+			if (width >= SUMMARY_DOCK_MIN_WIDTH && !workbenchOpen) host?.style.setProperty('--pd-summary-pane-width', `${width}px`);
+			else host?.style.removeProperty('--pd-summary-pane-width');
+		};
 		// Tabs and file review change the chat width in this commit. Measure before paint
 		// so the old 300px reservation never squeezes the newly narrowed chat.
 		update();
 		const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update);
 		observer?.observe(surface);
-		return () => observer?.disconnect();
+		return () => {
+			observer?.disconnect();
+			host?.style.removeProperty('--pd-summary-pane-width');
+		};
 	}, [dock, measure, reviewOpen, workbenchOpen]);
 	if (!layout) return null;
 	return <aside ref={layout.setDock} className="pd-summary-dock" data-animate={layout.animate} hidden={!layout.docked} aria-label={t('chat.summary.label')} />;

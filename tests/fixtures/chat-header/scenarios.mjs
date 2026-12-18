@@ -49,16 +49,20 @@ export default async function chatHeaderScenarios(review) {
   await review.assert(`Math.abs(document.querySelector('.pd-main').getBoundingClientRect().width-document.querySelector('.pd-chat-view-host').getBoundingClientRect().width)<1`, 'The conversation fills the available main area');
   await review.record('font-rendering', `(() => { const s=getComputedStyle(document.querySelector('.pd-turn-answer .pd-markdown'));return {family:s.fontFamily,weight:s.fontWeight,size:s.fontSize,color:s.color}; })()`);
   await review.screenshot('chat-header-conversation');
-  // Open the Codex-style Summary popover and verify Changes, Subagents, and MCP Sources.
+  // At 1440px the conversation already has room for the rail. Narrow it to test the popover.
+  await review.assert('document.querySelector(".pd-summary-toolbar.is-docked .pd-summary-title")?.textContent === "摘要" && Boolean(document.querySelector(".pd-summary-dock:not([hidden])"))', 'Wide headers label the docked summary');
+  await review.viewport(1100, 1000);
+  await review.waitFor('document.querySelector(".pd-summary-dock").hidden');
   await review.click('.pd-conversation-summary-btn');
   await review.waitFor('document.querySelector(".pd-summary-popover")?.textContent.includes("main") && document.querySelector(".pd-summary-popover")?.textContent.includes("GitHub")');
   await review.screenshot('chat-header-summary');
   await review.key('Escape');
   await review.waitFor('!document.querySelector(".pd-summary-popover")');
+  await review.viewport(1440, 1000);
   // Open the Codex-style tabbed workbench via the Show Tabs button and verify the New Tab launcher.
   await review.click('.pd-conversation-tabs-btn');
   await review.waitFor('Boolean(document.querySelector(".pd-workbench.is-open .pd-workbench-launcher"))');
-  await review.assert('document.querySelectorAll(".pd-workbench-launcher-card").length === 4', 'New Tab launcher shows all four Codex-style action cards');
+  await review.assert('document.querySelectorAll(".pd-workbench-launcher-card").length === 6', 'New Tab launcher shows all six action cards');
   await review.screenshot('chat-header-tabs-launcher');
   await review.click('.pd-workbench .pd-workbench-close');
   await review.waitFor('!document.querySelector(".pd-workbench.is-open")');

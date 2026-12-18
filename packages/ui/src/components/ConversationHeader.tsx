@@ -2,6 +2,7 @@ import { useRef, type RefObject } from 'react';
 import { ChatHeaderMenu } from './ChatHeaderMenu';
 import { ChatTitle, type ChatTitleHandle } from './ChatTitle';
 import { ConversationSummary } from './ConversationSummary';
+import { useSummaryLayout } from './ConversationSummaryLayout';
 import { SubagentPanelButton } from './FleetCard';
 import { HoverTooltip } from './HoverTooltip';
 import { Icon } from './Icons';
@@ -26,6 +27,7 @@ export function ConversationHeader({
 	workbenchToggleRef,
 	onOpenChanges,
 	onOpenTerminal,
+	onOpenSideChat,
 	onOpenMcpSettings,
 	onOpenPlugins,
 	paneMode = false,
@@ -44,6 +46,7 @@ export function ConversationHeader({
 	workbenchToggleRef?: RefObject<HTMLButtonElement | null>;
 	onOpenChanges?: () => void;
 	onOpenTerminal?: () => void;
+	onOpenSideChat?: () => void;
 	onOpenMcpSettings?: () => void;
 	onOpenPlugins?: () => void;
 	paneMode?: boolean;
@@ -52,7 +55,9 @@ export function ConversationHeader({
 }) {
 	const { t } = useT();
 	const titleRef = useRef<ChatTitleHandle>(null);
-	const showRightActions = Boolean(!paneMode && (onToggleWorkbench || onOpenChanges || onOpenMcpSettings || onOpenPlugins));
+	const layout = useSummaryLayout();
+	const docked = Boolean(layout?.docked && layout.dock);
+	const showRightActions = Boolean(!paneMode && (onToggleWorkbench || onOpenChanges || onOpenSideChat || onOpenMcpSettings || onOpenPlugins));
 	return (
 		<div className="pd-conversation-header">
 			{cwd && <WorkspaceOpenButton key={cwd} cwd={cwd} />}
@@ -64,8 +69,9 @@ export function ConversationHeader({
 			<div className="pd-conversation-header-actions">
 				{paneMode && <SubagentPanelButton />}
 				<ChatHeaderMenu title={title} sessionPath={sessionPath} cwd={cwd ?? ''} paneMode={paneMode} onRename={() => titleRef.current?.beginRename()} onOpenCommit={onOpenCommit} />
-				{showRightActions && <>
-					<ConversationSummary cwd={cwd} onOpenCommit={onOpenCommit} onOpenTerminal={onOpenTerminal} onOpenChanges={onOpenChanges} onOpenMcpSettings={onOpenMcpSettings} onOpenPlugins={onOpenPlugins} />
+				{showRightActions && <div className={`pd-summary-toolbar${docked ? ' is-docked' : ''}`}>
+					{docked && <span className="pd-summary-title">{t('chat.summary.label')}</span>}
+					<ConversationSummary cwd={cwd} title={title} onOpenSideChat={onOpenSideChat} onOpenCommit={onOpenCommit} onOpenTerminal={onOpenTerminal} onOpenChanges={onOpenChanges} onOpenMcpSettings={onOpenMcpSettings} onOpenPlugins={onOpenPlugins} />
 					{onToggleWorkbench && !workbenchOpen && (
 						<HoverTooltip title={t('app.showTabs')}>
 							<button
@@ -80,7 +86,7 @@ export function ConversationHeader({
 							</button>
 						</HoverTooltip>
 					)}
-				</>}
+				</div>}
 				{onClose && <HoverTooltip title={closeLabel ?? t('pane.close')}><button className="pd-icon-button pd-conversation-header-close" type="button" aria-label={closeLabel ?? t('pane.close')} onClick={onClose}><Icon name="close" width="15" height="15" /></button></HoverTooltip>}
 			</div>
 		</div>
