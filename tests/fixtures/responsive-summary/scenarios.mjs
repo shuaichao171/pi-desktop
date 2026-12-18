@@ -100,6 +100,7 @@ export default async function responsiveSummary(review) {
   await review.click('.pd-summary-disclosure');
   await review.click('.pd-summary-subagents-trigger');
   await review.waitFor('Boolean(document.querySelector(".pd-fleet-sidepanel:not([aria-hidden=true])"))');
+  await review.assert('!document.querySelector(".pd-summary-popover")', 'Navigating from the summary into a detail tab leaves the summary closed');
   await review.assert('document.querySelector("[data-fleet-group=active]").textContent.includes("0")', 'The active group retains its empty state');
   await review.assert('document.querySelectorAll("[data-fleet-group=finished] .pd-fleet-node-row").length === 10', 'History initially shows ten agents');
   await review.screenshot('summary-subagents');

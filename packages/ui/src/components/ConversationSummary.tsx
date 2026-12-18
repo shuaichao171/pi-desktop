@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useSummaryLayout } from './ConversationSummaryLayout';
 import { SubagentAvatar } from './SubagentAvatar';
@@ -98,14 +98,15 @@ export function ConversationSummary({
 	const activities = useChatStore((s) => s.activities);
 	const fileChanges = useChatStore((s) => s.fileChanges);
 	const backgroundTasks = useChatStore((s) => s.backgroundTasks);
-	const [openScope, setOpenScope] = useState<string | null>(null);
+	const [popover, setPopover] = useState<{ scope: string; automatic: boolean } | null>(null);
 	const [subagentsExpanded, setSubagentsExpanded] = useState(true);
 	const layout = useSummaryLayout();
 	const sessionId = useChatStore((s) => s.sessionId);
 	const scope = JSON.stringify([cwd, sessionId]);
-	const popoverScope = JSON.stringify([scope, Boolean(layout?.workbenchOpen)]);
+	const tabsScope = JSON.stringify([scope, 'tabs']);
+	const popoverScope = layout?.workbenchOpen ? tabsScope : scope;
 	// A previous conversation's open popover must not acknowledge this one's work.
-	const open = !layout?.wide && openScope === popoverScope;
+	const open = !layout?.wide && !layout?.workbenchOverlay && popover?.scope === popoverScope;
 	const docked = Boolean(layout?.docked && layout.dock);
 	const visible = docked || open;
 	// Running background tasks are only listed inside the summary, so the trigger
@@ -119,12 +120,22 @@ export function ConversationSummary({
 	const [branchRequest, setBranchRequest] = useState<BranchOpenRequest>();
 	const [featureRequest, setFeatureRequest] = useState<WorkbenchGitFeatureOpenRequest>();
 	const requestId = useRef(0);
-	useEffect(() => { setOpenScope(null); setGitStatus(null); setBranchRequest(undefined); setFeatureRequest(undefined); }, [cwd, bridge]);
+	useEffect(() => { setPopover(null); setGitStatus(null); setBranchRequest(undefined); setFeatureRequest(undefined); }, [cwd, bridge]);
 
-	useEffect(() => { setOpenScope(null); }, [layout?.wide, layout?.workbenchOpen, cwd, sessionId]);
+	// While docked, prepare a card only for this conversation's adjacent tabs.
+	// That keeps visible=true across the handoff, without resetting Git/MCP.
+	// Any other disappearance (dismissal, narrowing, overlay) cancels it.
+	useLayoutEffect(() => {
+		if (docked && (!popover?.automatic || popover.scope !== tabsScope)) setPopover({ scope: tabsScope, automatic: true });
+		else if (!visible && popover) setPopover(null);
+	}, [docked, visible, popover, tabsScope]);
+
+	// Closing tabs can require a second layout pass to measure the restored
+	// chat width. Keep the current subscription until that pass settles.
+	const keepSnapshot = visible || (!layout?.workbenchOpen && popover?.scope === tabsScope);
 	useEffect(() => {
 		setGitStatus(null); setMcpSnapshot(null);
-		if (!visible) return;
+		if (!keepSnapshot) return;
 		let cancelled = false;
 		let gitRequest = 0;
 		const refreshGit = () => {
@@ -152,7 +163,7 @@ export function ConversationSummary({
 			setSourcesLoading(false);
 		}
 		return () => { cancelled = true; unsubscribe?.(); };
-	}, [visible, bridge, cwd, sessionId, fileChanges]);
+	}, [keepSnapshot, bridge, cwd, sessionId, fileChanges]);
 
 	const subagentRows = useMemo<SummarySubagentRow[]>(() => {
 		const rows: SummarySubagentRow[] = [];
@@ -245,7 +256,8 @@ export function ConversationSummary({
 	const visibleSources = sourceRows.slice(0, 5);
 
 	function close() {
-		setOpenScope(null);
+		// A destination chosen inside the summary should open on its own.
+		setPopover(null);
 	}
 	function repositoryAction(action: SummaryRepositoryAction) {
 		const anchor = triggerRef.current;
@@ -258,6 +270,8 @@ export function ConversationSummary({
 	}
 
 	const completedSubagents = subagentRows.filter(row => row.status === 'done').length;
+	const avatarRows = layout?.workbenchOpen && activeSubagents > 0
+		? subagentRows.filter(row => row.status === 'running') : subagentRows;
 	const content = (
 		<div className="pd-summary-sections">
 			<section className="pd-summary-section" aria-label={t('chat.summary.changes')}>
@@ -290,7 +304,7 @@ export function ConversationSummary({
 					{subagentsExpanded && (
 						<button type="button" className="pd-summary-row pd-summary-subagents-trigger" disabled={!subagentFleet?.runs.length} onClick={() => { close(); requestOpenSubagentPanel(); }}>
 							<span className="pd-summary-agent-avatars" aria-hidden="true">
-								{subagentRows.slice(0, 4).map(row => <SubagentAvatar key={row.key} id={row.target?.nodeId ?? row.key} size={18} />)}
+								{avatarRows.slice(0, 4).map(row => <SubagentAvatar key={row.key} id={row.target?.nodeId ?? row.key} size={18} />)}
 							</span>
 							<span className="pd-summary-agent-counts">
 								{activeSubagents > 0 && <span>{t('chat.summary.subagentsRunning', { count: String(activeSubagents) })}</span>}
@@ -349,13 +363,19 @@ export function ConversationSummary({
 		<HoverTooltip title={t('chat.summary.label')}>
 			<button ref={triggerRef} type="button" className={`pd-conversation-action-btn pd-conversation-summary-btn${visible ? ' is-active' : ''}${!visible && hasUnseenSubagents ? ' has-unseen-subagents' : ''}${!visible && runningBackgroundTasks > 0 ? ' has-running-tasks' : ''}`}
 				aria-label={t('chat.summary.label')} aria-haspopup={layout?.wide ? undefined : 'dialog'} aria-expanded={visible}
-				onClick={() => { if (layout?.wide) layout.toggleDock(); else setOpenScope(value => value === popoverScope ? null : popoverScope); }}>
+				onClick={() => { if (layout?.wide) layout.toggleDock(); else setPopover(open ? null : { scope: popoverScope, automatic: false }); }}>
 				<Icon name="summary" width="16" height="16" />
 			</button>
 		</HoverTooltip>
 		{docked && layout?.dock && createPortal(<div className="pd-summary-card">{content}</div>, layout.dock)}
-		{!layout?.wide && <ExitPresence key={popoverScope} show={Boolean(open && triggerRef.current)} surface="pd-summary-popover">
-			{!layout?.wide && open && triggerRef.current && <SidebarPopover anchor={triggerRef.current} align="end" dialog className="pd-summary-popover pd-summary-card" label={t('chat.summary.label')} onClose={close}>{content}</SidebarPopover>}
+		{!layout?.wide && !layout?.workbenchOverlay && <ExitPresence key={popoverScope} show={Boolean(open && triggerRef.current)} surface="pd-summary-popover">
+			{open && triggerRef.current && (
+				<SidebarPopover anchor={triggerRef.current} align="end" dialog className="pd-summary-popover pd-summary-card"
+					container={layout?.workbenchOpen ? layout.dock?.parentElement : undefined}
+					autoFocus={!popover.automatic} label={t('chat.summary.label')} onClose={close}>
+					{content}
+				</SidebarPopover>
+			)}
 		</ExitPresence>}
 		{branchRequest && <BranchChip openRequest={branchRequest} hideTrigger onRequestClose={() => setBranchRequest(undefined)} />}
 		{featureRequest && <WorkbenchGitFeatures openRequest={featureRequest} hideToolbar onRequestClose={() => setFeatureRequest(undefined)} />}

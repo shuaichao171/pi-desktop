@@ -111,6 +111,25 @@
 
 .pd-summary-popover .pd-summary-sections { gap: 12px; }
 
+/* Tabs take the right column. Keep the floating summary inside the chat,
+   including when the tab width changes independently of the window. */
+.pd-conversation-surface > .pd-summary-popover.pd-sidebar-popover {
+	position: absolute;
+	top: 8px;
+	right: 10px;
+	width: min(302px, calc(100% - 20px));
+	max-height: calc(100% - 16px);
+	padding: 9px 12px;
+	overscroll-behavior: contain;
+	scrollbar-width: thin;
+	transform-origin: right top;
+	background: color-mix(in srgb, var(--pd-menu), var(--pd-text) 5%);
+	border-color: color-mix(in srgb, var(--pd-text) 6%, transparent);
+}
+
+.pd-conversation-surface > .pd-summary-popover .pd-summary-sections { gap: 15px; }
+.pd-conversation-surface > .pd-summary-popover .pd-summary-agent-counts { flex: 1; justify-content: space-between; }
+
 .pd-summary-section {
 	display: flex;
 	flex-direction: column;

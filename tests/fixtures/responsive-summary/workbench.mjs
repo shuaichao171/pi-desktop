@@ -10,8 +10,13 @@ function installSummaryWorkbenchFixture() {
     text: `第 ${index + 1} 条标签页布局记录。\n\n` + '摘要和标签页应该共享右侧空间，开关面板时消息不应反复换行，已经关闭的摘要也不应自行展开。'.repeat(8),
   }));
   fixture.snapshot.historyTotal = fixture.snapshot.messages.length;
+  fixture.snapshot.messages[0].text = '核对模型配置和切换流程';
+  fixture.mcpServers = ['GitHub', '网页搜索'].map(name => ({ id: name, name, enabled: true, transport: 'http', scope: 'user', status: 'connected', tools: [] }));
   fixture.snapshot.subagentFleet = { source: 'codex', generatedAt: now, omittedRuns: 0, omittedChildren: 0,
-    runs: [{ id: 'summary-tabs-agent', kind: 'subagent', label: 'Layout review', state: 'complete', startedAt: now - 90000, endedAt: now - 60000 }] };
+    runs: ['complete', 'running', 'running', 'running'].map((state, i) => ({
+      id: 'summary-tabs-agent-' + i, kind: 'subagent', label: 'Layout review ' + i, state,
+      startedAt: now - 90000, ...(state === 'complete' ? { endedAt: now - 60000 } : {}),
+    })) };
   window.piDesktop.getWorkspaceGitStatus = async () => ({ isRepository: true, branch: 'main', entries: [], ahead: 0, behind: 0, truncated: false });
   window.piDesktop.listSlashCommands = async () => [{ name: 'subagents-inspect-rpc', description: 'Inspect fixture agents', source: 'builtin' }];
 }
@@ -66,6 +71,13 @@ export default async function summaryWorkbench(review) {
   const docked = 'Boolean(document.querySelector(".pd-summary-dock:not([hidden]) .pd-summary-card"))';
   const tabsOpen = 'Boolean(document.querySelector(".pd-workbench.is-open"))';
   const popover = 'Boolean(document.querySelector(".pd-summary-popover:not(.is-closing)"))';
+  const floatingInChat = `(() => {
+    const rect = selector => document.querySelector(selector)?.getBoundingClientRect();
+    const card = rect('.pd-summary-popover:not(.is-closing)'), chat = rect('.pd-conversation-surface');
+    return card && !document.querySelector('.pd-summary-title') && card.left >= chat.left
+      && Math.abs(chat.right - card.right - 10) <= 1 && Math.abs(card.top - chat.top - 8) <= 1
+      && card.bottom <= chat.bottom && card.right < rect('.pd-workbench').left;
+  })()`;
   const activeKind = kind => `document.querySelector('.pd-workbench-tab.is-active')?.dataset.tabKind === ${JSON.stringify(kind)}`;
   const finishMotion = async () => {
     await review.evaluate('Promise.race([Promise.allSettled(document.getAnimations().filter(animation => animation.effect?.getTiming().iterations !== Infinity).map(animation => animation.finished)), new Promise(resolve => setTimeout(resolve, 1200))])');
@@ -104,6 +116,7 @@ export default async function summaryWorkbench(review) {
     await review.click('.pd-conversation-summary-btn');
     await review.waitFor(popover);
     await finishMotion();
+    await review.assert(floatingInChat, `${label}: the card stays within the chat, clear of the tabs`);
     await review.assert(`(() => {
       const before=window.__summaryTabsBefore;
       return Boolean(document.querySelector('.pd-workbench.is-open'))
@@ -123,9 +136,18 @@ export default async function summaryWorkbench(review) {
   await measureToggle('.pd-conversation-tabs-btn', 'summary-tabs-open-motion');
   await review.waitFor(activeKind('launcher'));
   await review.assert(`!(${docked})`, 'Opening tabs explicitly releases the summary rail');
+  await review.assert(floatingInChat, 'Opening tabs converts a visible summary into a card in the same interaction');
+  await review.assert('!document.activeElement.closest(".pd-summary-popover")', 'Automatic transfer does not take keyboard focus');
+  await review.viewport(1440, 820);
+  await finishMotion();
+  await review.assert(floatingInChat, 'The floating summary follows the resized conversation');
+  await review.assert('document.querySelectorAll(".pd-summary-popover .pd-subagent-avatar").length === 3 && document.querySelector(".pd-summary-agent-counts").textContent.includes("1 完成")', 'Only active agent avatars appear next to the running count while a separate total shows completed work');
+  await review.screenshot('summary-tabs-handoff');
+  await review.viewport(1800, 1000);
 
   await review.clickText('.pd-workbench-launcher-card', '新建页面');
   await review.waitFor(activeKind('page'));
+  await review.assert(`!(${popover})`, 'Interacting with the workbench dismisses the floating summary');
   await review.fill('.pd-workbench-page-title', '布局检查.md');
   await review.fill('.pd-workbench-page-editor', '# 保留草稿\n\n摘要与标签页切换不会重建这份草稿。');
   await review.evaluate('void (window.__summaryTabsEditor = document.querySelector(".pd-workbench-page-editor"))');
@@ -149,6 +171,9 @@ export default async function summaryWorkbench(review) {
   await review.viewport(2200, 1000);
   await measureToggle('.pd-conversation-tabs-btn', 'summary-tabs-ultrawide-open');
   await review.assert('document.querySelector(".pd-conversation-surface").getBoundingClientRect().width >= 1096', 'The ultrawide chat can independently pass the old summary breakpoint');
+  await review.assert(floatingInChat, 'Even ultrawide windows hand off the visible summary');
+  await review.key('Escape');
+  await review.waitFor(`!(${popover}) && (${tabsOpen})`);
   await assertPopupGeometry('Ultrawide summary popover');
   await review.screenshot('summary-tabs-ultrawide');
   await review.key('Escape');
@@ -169,6 +194,7 @@ export default async function summaryWorkbench(review) {
   for (const width of [1800, 1440]) {
     await review.viewport(width, 1000);
     await measureToggle('.pd-conversation-tabs-btn', `summary-tabs-dismissed-open-${width}`);
+    await review.assert(`!(${popover})`, 'A manually dismissed rail cannot leave an automatic card');
     await measureToggle('.pd-workbench-close', `summary-tabs-dismissed-close-${width}`);
     await review.assert(`!(${docked}) && !(${popover})`, `At ${width}px, closing tabs does not resurrect a dismissed summary`);
   }

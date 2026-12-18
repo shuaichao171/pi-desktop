@@ -8,8 +8,11 @@ import { contextMenuPosition, type ContextMenuPoint } from '../contextMenuPositi
 let openPopoverCount = 0;
 
 /** A measured, keyboard-accessible menu shared by the sidebar controls. */
-export function SidebarPopover({ anchor, trigger = anchor, point, label, dialog = false, placement = 'bottom', align = 'end', className, children, onClose }: {
+export function SidebarPopover({ anchor, trigger = anchor, point, label, dialog = false, placement = 'bottom', align = 'end', container, autoFocus = true, className, children, onClose }: {
 	anchor: HTMLElement; trigger?: HTMLElement; point?: ContextMenuPoint; label: string; dialog?: boolean; placement?: 'bottom' | 'top';
+	/** A pane-local surface uses CSS positioning so it follows splitters without remeasuring the viewport. */
+	container?: HTMLElement | null;
+	autoFocus?: boolean;
 	/** Which anchor edge the menu lines up with: sidebar menus hang from the right, composer menus from the left. */
 	align?: 'start' | 'end'; className?: string; children: ReactNode; onClose(): void;
 }) {
@@ -28,7 +31,7 @@ export function SidebarPopover({ anchor, trigger = anchor, point, label, dialog 
 	const [position, setPosition] = useState<{ top: number; left: number; origin: string } | null>(null);
 	useLayoutEffect(() => {
 		const menu = ref.current;
-		if (!menu) return;
+		if (!menu || container) return;
 		const place = () => {
 			const rect = anchor.getBoundingClientRect();
 			const box = menu.getBoundingClientRect();
@@ -48,11 +51,22 @@ export function SidebarPopover({ anchor, trigger = anchor, point, label, dialog 
 		observer.observe(menu);
 		window.addEventListener('resize', place);
 		return () => { observer.disconnect(); window.removeEventListener('resize', place); };
-	}, [anchor, placement, align, point?.x, point?.y]);
-	const positioned = position !== null;
+	}, [anchor, placement, align, point?.x, point?.y, container]);
+	const positioned = Boolean(container) || position !== null;
 	useLayoutEffect(() => {
-		if (positioned) ref.current?.querySelector<HTMLElement>('input, button:not(:disabled)')?.focus();
-	}, [positioned, anchor, trigger, point?.x, point?.y]);
+		if (positioned && autoFocus) ref.current?.querySelector<HTMLElement>('input, button:not(:disabled)')?.focus();
+	}, [positioned, autoFocus, anchor, trigger, point?.x, point?.y]);
+	useEffect(() => {
+		if (autoFocus) return;
+		// A card that appeared without taking focus still responds to Escape.
+		const escape = (event: KeyboardEvent) => {
+			if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || document.querySelector('.pd-sidebar-submenu')) return;
+			event.preventDefault();
+			closeRef.current();
+		};
+		document.addEventListener('keydown', escape);
+		return () => document.removeEventListener('keydown', escape);
+	}, [autoFocus]);
 	useEffect(() => {
 		const outside = (event: Event) => {
 			const target = event.target as Node;
@@ -67,7 +81,7 @@ export function SidebarPopover({ anchor, trigger = anchor, point, label, dialog 
 		return () => {
 			document.removeEventListener('pointerdown', outside, true);
 			document.removeEventListener('focusin', outside);
-			queueMicrotask(() => {
+			if (autoFocus) queueMicrotask(() => {
 				// Keep a newly mounted editor's focus; otherwise restore keyboard
 				// navigation after an action unmounts this portal.
 				if (document.activeElement !== document.body) return;
@@ -76,9 +90,9 @@ export function SidebarPopover({ anchor, trigger = anchor, point, label, dialog 
 				[...document.querySelectorAll<HTMLButtonElement>('.pd-sidebar-mode [aria-selected="true"], .pd-new-session, .pd-activity-sessions')].find(available)?.focus();
 			});
 		};
-	}, [trigger]);
+	}, [trigger, autoFocus]);
 	return createPortal(<div ref={ref} className={`pd-sidebar-popover${dialog ? ' is-form' : ''}${className ? ` ${className}` : ''}`} role={dialog ? 'dialog' : 'menu'} aria-label={label}
-		style={{ top: position?.top, left: position?.left, transformOrigin: position?.origin, visibility: positioned ? 'visible' : 'hidden' }} onKeyDown={(event) => {
+		style={container ? undefined : { top: position?.top, left: position?.left, transformOrigin: position?.origin, visibility: positioned ? 'visible' : 'hidden' }} onKeyDown={(event) => {
 			if (event.nativeEvent.isComposing) return;
 			if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose(); trigger.focus(); return; }
 			if (dialog || event.target instanceof Element && event.target.closest('.pd-sidebar-submenu')) return;
@@ -94,5 +108,5 @@ export function SidebarPopover({ anchor, trigger = anchor, point, label, dialog 
 			const index = items.indexOf(document.activeElement as HTMLButtonElement);
 			const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
 			items[next]?.focus();
-		}}>{children}</div>, document.body);
+		}}>{children}</div>, container ?? document.body);
 }

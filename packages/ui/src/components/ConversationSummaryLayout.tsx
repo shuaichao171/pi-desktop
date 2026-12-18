@@ -9,13 +9,14 @@ const SummaryLayoutContext = createContext<{
 	setDock(node: HTMLElement | null): void;
 	wide: boolean;
 	workbenchOpen: boolean;
+	workbenchOverlay: boolean;
 	docked: boolean;
 	animate: boolean;
 	measure(width: number): void;
 	toggleDock(): void;
 } | null>(null);
 
-export function ConversationSummaryProvider({ children, workbenchOpen = false }: { children: ReactNode; workbenchOpen?: boolean }) {
+export function ConversationSummaryProvider({ children, workbenchOpen = false, workbenchOverlay = false }: { children: ReactNode; workbenchOpen?: boolean; workbenchOverlay?: boolean }) {
 	const [dock, setDock] = useState<HTMLElement | null>(null);
 	const [layout, setLayout] = useState({ wide: false, dismissed: false, animate: false });
 	const measure = useCallback((width: number) => setLayout(previous => {
@@ -28,11 +29,11 @@ export function ConversationSummaryProvider({ children, workbenchOpen = false }:
 	const value = useMemo(() => ({
 		// Tabs own the side area while open; the summary remains available as a
 		// popover without reserving a second column, even on very wide windows.
-		dock, setDock, workbenchOpen, wide: layout.wide && !workbenchOpen,
+		dock, setDock, workbenchOpen, workbenchOverlay: workbenchOpen && workbenchOverlay, wide: layout.wide && !workbenchOpen,
 		docked: layout.wide && !workbenchOpen && !layout.dismissed, animate: layout.animate && !workbenchOpen,
 		measure,
 		toggleDock: () => setLayout(previous => ({ ...previous, dismissed: !previous.dismissed, animate: true })),
-	}), [dock, layout, measure, workbenchOpen]);
+	}), [dock, layout, measure, workbenchOpen, workbenchOverlay]);
 	return <SummaryLayoutContext.Provider value={value}>{children}</SummaryLayoutContext.Provider>;
 }
 

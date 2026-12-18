@@ -84,7 +84,7 @@ function mount({ width = 1000, fleet = null, bridge = null, workbenchOpen = fals
     do {
       assert.ok(++iterations < 20, 'layout effects must settle without a resize feedback loop');
       dirty = false;
-      const provider = renderComponent('provider', layout.ConversationSummaryProvider, { children: null, workbenchOpen: state.workbenchOpen });
+      const provider = renderComponent('provider', layout.ConversationSummaryProvider, { children: null, workbenchOpen: state.workbenchOpen, workbenchOverlay: state.workbenchOverlay });
       provider.type.context.current = provider.props.value;
       dock = renderComponent('dock', layout.ConversationSummaryDock, {});
       dock.props.ref(dockElement);
@@ -155,10 +155,14 @@ test('tabs reserve the side area even on wide windows while summary popovers lea
   assert.equal(app.dock.props.hidden, true);
   assert.equal(app.dock.props['data-animate'], false);
   assert.equal(app.portal(), undefined);
-  assert.equal(app.popover(), undefined);
+  assert.equal(app.popover().props.autoFocus, false, 'a visible rail becomes a floating card without taking focus');
   assert.equal(app.trigger().props['aria-haspopup'], 'dialog');
   app.click('pd-conversation-summary-btn');
-  assert.ok(app.popover());
+  assert.equal(app.popover(), undefined);
+  app.resize(1250);
+  assert.equal(app.popover(), undefined, 'resizing the tabs cannot reopen a closed card');
+  app.click('pd-conversation-summary-btn');
+  assert.equal(app.popover().props.autoFocus, true, 'an explicit opening keeps keyboard navigation');
   assert.equal(app.state.workbenchOpen, true, 'consulting the summary preserves the active tabs');
   app.resize(1300);
   assert.ok(app.popover());
@@ -173,6 +177,7 @@ test('tab handoffs preserve manual dismissal and measure the final width before 
   const app = mount({ width: 1400 }); t.after(() => app.dispose());
   app.click('pd-conversation-summary-btn');
   app.setWorkbench(true, 980);
+  assert.equal(app.popover(), undefined, 'a dismissed rail stays hidden when tabs open');
   app.setWorkbench(false, 1400);
   assert.equal(app.dock.props.hidden, true);
   assert.equal(app.popover(), undefined);
@@ -181,9 +186,43 @@ test('tab handoffs preserve manual dismissal and measure the final width before 
   assert.equal(app.dock.props['data-animate'], true, 'an explicit toggle keeps its animation');
   app.setWorkbench(true, 980);
   assert.equal(app.dock.props['data-animate'], false);
+  assert.ok(app.popover(), 'the visible summary also transfers when tabs shrink the chat below its breakpoint');
   app.setWorkbench(false, 1400);
   assert.ok(app.portal(), 'closing tabs measures the new wide pane without waiting for ResizeObserver');
   assert.equal(app.dock.props['data-animate'], false, 'automatic restoration does not replay a manual animation');
+});
+
+test('the floating summary cannot cross a session or modal workbench boundary', t => {
+  const app = mount({ width: 1600 }); t.after(() => app.dispose());
+  app.setWorkbench(true, 1000);
+  assert.ok(app.popover());
+  app.state.sessionId = 'session-two';
+  assert.equal(app.popover(), undefined);
+  app.setWorkbench(false, 1600);
+  app.setWorkbench(true, 1000);
+  assert.ok(app.popover());
+  app.state.workbenchOverlay = true;
+  assert.equal(app.popover(), undefined);
+  app.state.workbenchOverlay = false;
+  assert.equal(app.popover(), undefined, 'returning to adjacent tabs is not another handoff');
+});
+
+test('converting the rail to a card preserves source data and groups running agents separately', async t => {
+  let reads = 0;
+  const bridge = { getMcpSnapshot: async () => {
+    reads++;
+    return { servers: [{ id: 'github', name: 'GitHub', scope: 'user', status: 'connected' }], cliServers: [] };
+  } };
+  const fleet = { runs: [runningAgent('done', { state: 'complete' }), runningAgent('one'), runningAgent('two'), runningAgent('three')] };
+  const app = mount({ width: 1600, bridge, fleet }); t.after(() => app.dispose());
+  await flush();
+  app.setWorkbench(true, 950);
+  assert.equal(reads, 1);
+  assert.match(textOf(app.popover()), /GitHub/);
+  assert.equal(app.render().filter(node => node.type === 'SubagentAvatar').length, 3);
+  assert.match(textOf(app.find('pd-summary-agent-counts')), /subagentsRunning:3.*subagentsComplete:1/);
+  app.setWorkbench(false, 1600);
+  assert.equal(reads, 1);
 });
 
 test('narrow tab handoffs close popovers even without changing the responsive mode', t => {
