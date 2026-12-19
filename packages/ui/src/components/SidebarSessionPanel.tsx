@@ -1737,7 +1737,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 					return menuItem({ icon: 'dockTop', label: t(loaded ? 'sidebar.unloadSession' : 'sidebar.loadSession'), shortcut: 'L', onSelect: () => { setPopup(null); void (loaded ? unloadSessionFromMain(s.path) : loadSessionIntoMain(s.workspace, s.path)); } });
 				})()}
 				{menuItem({ icon: 'pencil', label: t('sidebar.rename'), shortcut: 'R', onSelect: () => { renameCancelled.current = false; setRenaming(popup.session.path); setRenameDraft(titleOf(popup.session)); setPopup(null); } })}
-				{menuItem({ icon: 'gitBranch', label: t('sidebar.fork'), shortcut: 'F', disabled: !bridge?.forkSession || navigating || sessionBusy(popup.session), onSelect: () => forkFromMenu(popup.session) })}
+				{menuItem({ icon: 'gitBranch', label: t('sidebar.fork'), shortcut: 'F', disabled: !bridge?.forkSession || navigating, onSelect: () => forkFromMenu(popup.session) })}
 				{menuItem({ icon: 'archive', label: t(popup.session.archived ? 'sidebar.unarchive' : 'sidebar.archive'), shortcut: 'A', onSelect: () => { const s = popup.session; sessionAction(s, popup.anchor, () => setSessionArchivedWithUndo(s.path, !s.archived, titleOf(s))); } })}
 				<hr />
 				{menuItem({ icon: 'trash', label: t('sidebar.deleteSession'), shortcut: 'Delete', danger: true, onSelect: () => {

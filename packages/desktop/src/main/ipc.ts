@@ -2555,8 +2555,14 @@ export function registerIpc(options: {
 	handleRendererInvoke(IPC_CHANNELS.sessionFork, (_event, path: string, name?: string) => queueWorkspaceActivation(async () => {
 		path = normalizeSessionPath(path);
 		if (name !== undefined && (typeof name !== 'string' || !name.trim() || name.trim().length > 200 || /[\u0000-\u001f\u007f]/u.test(name))) throw new Error('会话名称无效');
+		if (automationExecutor.isSessionRunning(path)) throw new Error('自动化仍在运行，请结束后再 Fork');
 		const owner = await requireSessionOwner(path);
-		const forked = await agentService.forkSession(path, owner, name?.trim());
+		const targetKey = workspaceKey(path);
+		const hostedAgent = (paneSlots().find((slot) => !slot.closing && !slot.disposed
+			&& ((slot.sessionPath && workspaceKey(slot.sessionPath) === targetKey)
+				|| (slot.liveSessionPath && workspaceKey(slot.liveSessionPath) === targetKey)))?.agent as PaiAgentService | undefined)
+			?? (paiWindowSlots().find((slot) => slot.liveSessionPath && workspaceKey(slot.liveSessionPath) === targetKey)?.agent as PaiAgentService | undefined);
+		const forked = await (hostedAgent ?? agentService).forkSession(path, owner, name?.trim());
 		// A fork writes a new transcript beside the source; the owner's listing must re-list.
 		invalidateSessionListing(owner);
 		return forked;
@@ -2963,7 +2969,10 @@ export function registerIpc(options: {
 
 	handleRendererInvoke(IPC_CHANNELS.agentForkMessage, async (event, entryId: string) => {
 		if (typeof entryId !== 'string' || !entryId.trim() || entryId.length > 512 || entryId.includes('\0')) throw new Error('消息标识无效');
-		await agentFor(event).forkAssistantMessage(entryId);
+		const hosted = isPaiSender(event) || isPaneSender(event);
+		const result = await agentFor(event).forkAssistantMessage(entryId, hosted ? { allowNewSession: false } : undefined);
+		if (result?.mode === 'session' && result.cwd) invalidateSessionListing(result.cwd);
+		return result;
 	});
 
 	handleRendererInvoke(IPC_CHANNELS.agentUpdateQueuedMessage, async (event, id: string, action: 'edit' | 'remove' | 'steer', text?: string) => {

@@ -1303,6 +1303,17 @@ export interface UiEditMessageResult {
   cancelled: boolean;
 }
 
+/**
+ * Result of forking from an assistant message:
+ * - `branch`: in-place conversation tree fork (session was idle).
+ * - `session`: exported branch into a new session file without interrupting a running turn.
+ */
+export interface UiForkMessageResult {
+  mode: 'branch' | 'session';
+  sessionPath?: string;
+  cwd?: string;
+}
+
 export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBridge, DataFeaturesBridge, WorkbenchFeaturesBridge, ManagementFeaturesBridge, PluginUpdatesBridge, McpFeaturesBridge, ResultFilesBridge, CloudSyncFeaturesBridge, GoalFeaturesBridge, SideQuestionFeatureBridge, RemoteAccessFeaturesBridge, CcSwitchProtocolBridge {
   getPersonalization(): Promise<UiInstructionDocument[]>;
   saveInstruction(request: UiSaveInstructionRequest): Promise<UiSaveInstructionResult>;
@@ -1566,8 +1577,8 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   /** Rewind to a sent user message and resend the edited text (zcode-style edit).
    * fileMode 'rewind' also restores files touched by later rounds before resending. */
   editMessage(entryId: string, text: string, attachments?: UiAttachment[], fileMode?: 'keep' | 'rewind'): Promise<UiEditMessageResult>;
-  /** Fork the conversation at an assistant message: the visible branch rewinds to it and the next prompt grows a new branch (zcode-style fork). */
-  forkAssistantMessage(entryId: string): Promise<void>;
+  /** Fork the conversation at an assistant message: rewinds the branch in place when idle, or exports a new session file without interrupting a running turn. */
+  forkAssistantMessage(entryId: string): Promise<UiForkMessageResult>;
   /** Edit, remove, or steer-early a queued instruction while the agent is busy (Codex-style queue management). */
   updateQueuedMessage(id: string, action: 'edit' | 'remove' | 'steer', text?: string): Promise<void>;
   /** Kill the conversation's running bash/powershell commands (exit 130 + marker) without aborting the turn. Returns how many were interrupted. */

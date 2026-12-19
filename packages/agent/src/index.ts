@@ -48,6 +48,7 @@ import type {
 	UiContextSource,
 	UiContextUsage,
 	UiEditMessageResult,
+	UiForkMessageResult,
 	UiExtensionDialogRequest,
 	UiExtensionDialogResponse,
 	UiExtensionSummary,
@@ -125,6 +126,7 @@ import { repeatToolGuardExtension } from './repeatToolGuard.ts';
 import { createPersonalizationService } from './personalization.ts';
 import { AttachmentStore } from './attachmentStore.ts';
 import { SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
+import { defaultForkTitle, forkSessionFileFromDisk, selectMessageForkBranch, selectSafeRunningForkBranch, writeForkedSessionFile } from './sessionFork.ts';
 import { DurableInputQueue } from './inputQueue.ts';
 import { ConversationRunTracker, isConversationRunEntry, latestUnassociatedRunId, readConversationRuns, selectConversationRuns } from './conversationRuns.ts';
 import { sessionTiming } from './sessionMetrics.ts';
@@ -615,6 +617,7 @@ class SingleAgentService {
 	/** Original attachment references for temporary live message ids, until ready
 	 * replaces them with persisted ids. Strings are shared, never copied. */
 	private readonly liveMessageAttachments = new Map<string, UiAttachment[]>();
+	private readonly liveAssistantMessages = new Map<string, object>();
 	private state: Omit<AgentSnapshot, 'sequence'> = {
 		status: 'uninitialized',
 		model: '',
@@ -1849,12 +1852,74 @@ class SingleAgentService {
 		}
 	}
 
-	/** Fork the conversation in place: move the visible branch leaf to an assistant message so the next prompt grows a new branch. */
-	async forkAssistantMessage(entryId: string): Promise<void> {
+	/** Fork the conversation from an assistant message: rewinds in place when idle, or exports a new session file without interrupting a running turn. */
+	async forkAssistantMessage(entryId: string, options?: { allowNewSession?: boolean }): Promise<UiForkMessageResult> {
+		if (this.closing) throw new Error('应用正在退出');
+		if (this.lifecycleOperation) throw new Error('会话正在切换，请稍后再试');
 		const runtime = this.runtime;
 		if (!runtime) throw new Error('Agent is not initialized');
-		this.requireIdleSession();
-		await this.runTreeNavigation(runtime, () => runtime.session.navigateTree(entryId));
+		if (this.agentBinding && !this.agentSupportsBranching()) throw new Error('当前外部代理不支持切换或编辑对话分支');
+		if (!this.isConversationRunning(runtime.session)) {
+			this.requireIdleSession();
+			await this.runTreeNavigation(runtime, () => runtime.session.navigateTree(entryId));
+			return { mode: 'branch' };
+		}
+		if (options?.allowNewSession === false) throw new Error('当前会话仍在运行，请等待完成后再分叉');
+		if (this.isSideChat) throw new Error('侧边聊天运行中暂不支持分叉，请等待完成后再试');
+		const manager = runtime.session.sessionManager;
+		const resolvedId = this.resolveAssistantEntryId(manager, entryId);
+		if (!resolvedId) throw new Error('当前回答尚未完成，请等待完成后再分叉，或从更早的已完成回答分叉');
+		const branch = selectMessageForkBranch(manager.getBranch(), manager.getBranch(resolvedId), resolvedId);
+		const target = await writeForkedSessionFile({
+			sourcePath: manager.getSessionFile(),
+			targetCwd: this.cwd,
+			sessionDir: manager.getSessionDir(),
+			entries: branch,
+			name: defaultForkTitle(manager.getSessionName(), branch, userText),
+			version: manager.getHeader()?.version,
+		});
+		this.fire({ type: 'sessions-changed', cwd: this.cwd });
+		return { mode: 'session', sessionPath: target, cwd: this.cwd };
+	}
+
+	/** Export the live running conversation up to its latest completed turn without interrupting it. */
+	async forkRunningSession(cwd = this.cwd, name?: string): Promise<string> {
+		if (this.closing) throw new Error('应用正在退出');
+		if (this.lifecycleOperation) throw new Error('会话正在切换，请稍后重试');
+		const manager = this.runtime?.session.sessionManager;
+		if (!manager) throw new Error('会话尚未初始化');
+		const safeBranch = selectSafeRunningForkBranch(manager.getBranch());
+		if (!safeBranch) throw new Error('当前对话尚无已完成的回复，请等待本轮完成后再 Fork');
+		return writeForkedSessionFile({
+			sourcePath: manager.getSessionFile(),
+			targetCwd: cwd,
+			sessionDir: sessionPathKey(cwd) === sessionPathKey(this.cwd) ? manager.getSessionDir() : undefined,
+			entries: safeBranch,
+			name: name ?? defaultForkTitle(manager.getSessionName(), safeBranch, userText),
+			version: manager.getHeader()?.version,
+		});
+	}
+
+	isBusyForFork(): boolean {
+		const session = this.runtime?.session;
+		return this.state.status !== 'idle' || this.activePromptCalls > 0 || this.activeConfigurationCalls > 0
+			|| (session ? !session.isIdle : false) || this.acp?.busy === true;
+	}
+
+	private isConversationRunning(session: PiRuntime['session']): boolean {
+		return this.activePromptCalls > 0 || !session.isIdle || this.acp?.busy === true || this.state.status === 'busy';
+	}
+
+	private resolveAssistantEntryId(manager: SessionManager, entryId: string): string | null {
+		if (manager.getEntry(entryId)) return entryId;
+		const raw = this.liveAssistantMessages.get(entryId);
+		if (!raw) return null;
+		const branch = manager.getBranch();
+		for (let index = branch.length - 1; index >= 0; index -= 1) {
+			const entry = branch[index]!;
+			if (entry.type === 'message' && entry.message === raw) return entry.id;
+		}
+		return null;
 	}
 
 	/** Stable-ID transaction; never clears and asynchronously rebuilds SDK payloads. */
@@ -3122,6 +3187,7 @@ class SingleAgentService {
 		this.unsubscribe?.();
 		this.unsubscribe = null;
 		this.liveMessageAttachments.clear();
+		this.liveAssistantMessages.clear();
 		this.assistantId = null;
 		this.toolTitles.clear();
 		this.toolUpdateAt.clear();
@@ -3290,6 +3356,7 @@ class SingleAgentService {
 		switch (event.type) {
 			case 'reset':
 				this.liveMessageAttachments.clear();
+				this.liveAssistantMessages.clear();
 				this.queuedMessages = [];
 				this.deliveredEmptyQueued = { steer: 0, followUp: 0 };
 				this.state = {
@@ -3324,6 +3391,7 @@ class SingleAgentService {
 				break;
 			case 'ready':
 				this.liveMessageAttachments.clear();
+				this.liveAssistantMessages.clear();
 				this.state = {
 					...this.state,
 					agent: event.agent,
@@ -3600,6 +3668,7 @@ class SingleAgentService {
 				if (event.message.role === 'assistant') this.conversationRuns?.assistantEnd(event.message.stopReason);
 				if (event.message.role === 'assistant' && this.assistantId) {
 					const id = this.assistantId;
+					this.liveAssistantMessages.set(id, event.message);
 					const thinkingStatus = event.message.stopReason === 'error' ? 'error' : event.message.stopReason === 'aborted' ? 'interrupted' : 'done';
 					let thinking = assistantThinking(event.message, thinkingStatus);
 					const previous = this.state.messages.find((message) => message.id === id);
@@ -4319,9 +4388,10 @@ export class AgentService {
 	}
 
 	/**
-	 * Sidebar "Fork": copy a whole conversation into a new session file beside it.
-	 * The source file is only read, so it stays exactly as it was; a running
-	 * conversation is refused so the copy never captures a half-written turn.
+	 * Sidebar / Header "Fork": copy a conversation into a new session file beside it.
+	 * The source file is never mutated. When the source conversation is currently
+	 * running, fork from its live in-memory branch cleanly cut at the latest
+	 * completed assistant reply so the original keeps running uninterrupted.
 	 */
 	async forkSession(path: string, cwd = this.cwd, name?: string): Promise<string> {
 		if (typeof path !== 'string' || !path || path.length > 32768 || /[\u0000-\u001f\u007f]/.test(path)) throw new Error('会话路径无效');
@@ -4332,12 +4402,12 @@ export class AgentService {
 		assertAvailable();
 		if (!cwd || !(await sessionBelongsToWorkspace(path, cwd))) throw new Error('会话不属于当前工作区');
 		assertAvailable();
-		const loaded = [...this.contexts.values()].find((service) => service.cwd === cwd && service.getSnapshot().sessionPath === path);
-		if (loaded && loaded.getSnapshot().status !== 'idle') throw new Error('会话正在运行，请结束后再 Fork');
-		const manager = SessionManager.forkFrom(path, cwd);
-		const target = manager.getSessionFile();
-		if (!target) throw new Error('Fork 失败：未能创建新会话');
-		if (name) manager.appendSessionInfo(name.trim());
+		const loaded = [...this.contexts.values()].find((service) => sessionPathKey(service.cwd) === sessionPathKey(cwd)
+			&& service.getSnapshot().sessionPath !== null
+			&& sessionPathKey(service.getSnapshot().sessionPath!) === sessionPathKey(path));
+		const target = loaded && loaded.isBusyForFork()
+			? await loaded.forkRunningSession(cwd, name?.trim())
+			: await forkSessionFileFromDisk(path, cwd, { name: name?.trim() });
 		this.fireGlobal({ type: 'sessions-changed', cwd });
 		return target;
 	}
@@ -4770,9 +4840,9 @@ export class AgentService {
 		return this.requireActive().editUserMessage(entryId, text, attachments, fileMode).finally(() => { void this.trimContexts(); });
 	}
 
-	forkAssistantMessage(entryId: string): Promise<void> {
+	forkAssistantMessage(entryId: string, options?: { allowNewSession?: boolean }): Promise<UiForkMessageResult> {
 		if (this.pluginOperation) return Promise.reject(new Error('插件设置正在更新，请稍后再试'));
-		return this.requireActive().forkAssistantMessage(entryId).finally(() => { void this.trimContexts(); });
+		return this.requireActive().forkAssistantMessage(entryId, options).finally(() => { void this.trimContexts(); });
 	}
 
 	updateQueuedMessage(id: string, action: 'edit' | 'remove' | 'steer', text?: string): Promise<void> {

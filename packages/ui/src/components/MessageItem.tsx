@@ -231,13 +231,19 @@ const AssistantMessageItem = memo(function AssistantMessageItem({ message, highl
 	const { t } = useT();
 	const c = useConversationCopy();
 	const [showReasoning] = useMessageStreamShowReasoning();
-	const idle = useChatStore((s) => s.status === 'idle');
+	const status = useChatStore((s) => s.status);
+	const idle = status === 'idle';
+	const hostedChatWindow = useChatStore((s) => s.hostedChatWindow);
+	const navigationPending = useChatStore((s) => s.navigationPending);
+	const sessionLoading = useChatStore((s) => s.sessionLoading);
 	const jumpToMessage = useContext(JumpToMessageContext);
 	const bodyRef = useRef<HTMLDivElement>(null);
 	const [selection, setSelection] = useState('');
 	const [selectionPosition, setSelectionPosition] = useState({ left: 0, top: 0 });
 	const [copied, setCopied] = useState(false);
 	const [forking, setForking] = useState(false);
+	const forkAsNewSession = status === 'busy' && !hostedChatWindow && message.status !== 'streaming';
+	const forkDisabled = forking || navigationPending || sessionLoading || (!idle && !forkAsNewSession);
 	const canFork = useChatStore((s) => agentCapabilities(s.agent).session.fork);
 	const canBranch = useChatStore((s) => agentCapabilities(s.agent).session.branch);
 	const canEdit = useChatStore((s) => agentCapabilities(s.agent).session.editUserMessage);
@@ -259,8 +265,8 @@ const AssistantMessageItem = memo(function AssistantMessageItem({ message, highl
 		actionPending.current = true;
 		setForking(true);
 		try {
-			await useChatStore.getState().forkMessage(message.id);
-			operationFeedback.show({ id: `fork:${message.id}`, kind: 'success', title: c('forked') });
+			const result = await useChatStore.getState().forkMessage(message.id);
+			operationFeedback.show({ id: `fork:${message.id}`, kind: 'success', title: c(result?.mode === 'session' ? 'forkedNewSession' : 'forked') });
 		} catch (cause) {
 			operationFeedback.show({ id: `fork:${message.id}`, kind: 'error', title: t('message.fork'), detail: cause instanceof Error ? cause.message : String(cause) });
 		} finally {
@@ -322,7 +328,7 @@ const AssistantMessageItem = memo(function AssistantMessageItem({ message, highl
 					<div className="pd-message-actions">
 						<HoverTooltip title={t(copied ? 'message.copied' : 'message.copy')}><button type="button" className="pd-message-action" onClick={() => void copy()} aria-label={t(copied ? 'message.copied' : 'message.copy')}><Icon name={copied ? 'check' : 'copy'} width="14" height="14" /></button></HoverTooltip>
 						{canRegenerate && canBranch && canEdit && <HoverTooltip title={t('message.regenerate')} description={c('regenerateHint')}><button type="button" className="pd-message-action" onClick={() => void regenerate()} disabled={regenerating || !idle} aria-label={t('message.regenerate')}><Icon name="rotateCcw" width="14" height="14" />{regenerating && <span role="status">{c('regenerating')}</span>}</button></HoverTooltip>}
-						{canFork && <HoverTooltip title={t('message.fork')} description={c('forkHint')}><button type="button" className="pd-message-action" onClick={() => void fork()} disabled={forking || !idle} aria-label={t('message.fork')}><Icon name="gitBranch" width="14" height="14" />{forking && <span role="status">{c('forking')}</span>}</button></HoverTooltip>}
+						{canFork && <HoverTooltip title={t('message.fork')} description={c(forkAsNewSession ? 'forkBusyHint' : 'forkHint')}><button type="button" className="pd-message-action" onClick={() => void fork()} disabled={forkDisabled} aria-label={t('message.fork')}><Icon name="gitBranch" width="14" height="14" />{forking && <span role="status">{c('forking')}</span>}</button></HoverTooltip>}
 						{jumpToMessage && <HoverTooltip title={t('message.jumpToStart')}><button type="button" className="pd-message-action" onClick={() => jumpToMessage(message.id)} aria-label={t('message.jumpToStart')}><Icon name="arrowUp" width="14" height="14" /></button></HoverTooltip>}
 						<HoverTooltip title={t('sideQuestion.action')} description={t('sideQuestion.placeholder')}><button type="button" className="pd-message-action" onClick={() => {
 							// An aside anchors on the turn's opening user message (btw_history semantics).

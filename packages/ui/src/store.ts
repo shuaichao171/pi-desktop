@@ -37,6 +37,7 @@ import type {
 	UiFileChangeTurn,
 	UiContextUsage,
 	UiEditMessageResult,
+	UiForkMessageResult,
 	UiMessage,
 	UiConversationRun,
 	UiModelSummary,
@@ -301,8 +302,8 @@ interface ChatState {
 	editMessage(entryId: string, text: string, attachments?: UiAttachment[], fileMode?: 'keep' | 'rewind'): Promise<UiEditMessageResult>;
 	/** Rewind to the latest user message and resend it, keeping the old reply as a branch (3.4). */
 	regenerate(replyId?: string): Promise<void>;
-	/** Fork the conversation at an assistant message (rewinds the visible branch to it). */
-	forkMessage(entryId: string): Promise<void>;
+	/** Fork the conversation at an assistant message (rewinds in place when idle, or opens a new forked session while running). */
+	forkMessage(entryId: string): Promise<UiForkMessageResult>;
 	/** Refetch the session entry tree so branch switchers follow the current branch state. */
 	refreshBranchTree(): Promise<void>;
 	/** Switch the visible branch onto another entry (‹ k/n › switcher / session tree). */
@@ -1929,18 +1930,26 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 	},
 
 	async forkMessage(entryId) {
-		const { bridge, status, cwd, sessionId, navigationPending, sessionLoading } = get();
-		if (!bridge || !entryId) return;
+		const { bridge, status, cwd, sessionId, navigationPending, sessionLoading, hostedChatWindow } = get();
+		if (!bridge || !entryId) return { mode: 'branch' };
 		// A keep-warm preview may be painted while the host still holds the source
 		// session; entry ids from it must not be forked against the wrong session.
-		if (status !== 'idle' || navigationPending || sessionLoading) {
+		const canForkWhileBusy = status === 'busy' && !hostedChatWindow;
+		if ((status !== 'idle' && !canForkWhileBusy) || navigationPending || sessionLoading) {
 			const error = new Error(translate('store.sessionBusy'));
 			set({ error: error.message });
 			throw error;
 		}
 		set({ error: null });
 		try {
-			await bridge.forkAssistantMessage(entryId);
+			const result = (await bridge.forkAssistantMessage(entryId)) ?? { mode: 'branch' as const };
+			if (result.mode === 'session' && result.sessionPath) {
+				const targetCwd = result.cwd || cwd;
+				if (targetCwd && get().bridge === bridge && get().cwd === cwd && get().sessionId === sessionId) {
+					await get().selectSession(targetCwd, result.sessionPath);
+				}
+			}
+			return result;
 		} catch (error) {
 			if (get().bridge === bridge && get().cwd === cwd && get().sessionId === sessionId) set({ error: errorMessage(error) });
 			throw error;

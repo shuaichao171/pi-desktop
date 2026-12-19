@@ -63,6 +63,7 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 	const submenuTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const saved = Boolean(sessionPath);
 	const busy = status !== 'idle';
+	const canForkSession = Boolean(saved && bridge?.forkSession && !navigationPending && (status === 'idle' || status === 'busy'));
 	const canRename = Boolean(bridge && sessionId && !navigationPending && (status === 'idle' || status === 'busy') && sessionPath && onRename);
 
 	function clearSubmenuTimer() {
@@ -313,7 +314,7 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 			{menuItem({ icon: 'panelRight', label: t('sidebar.openIn'), shortcut: 'O', submenu: 'open', disabled: !cwd && !saved })}
 			<hr />
 			{onRename && menuItem({ icon: 'pencil', label: t('sidebar.rename'), shortcut: 'R', disabled: !canRename, onSelect: () => { close(); onRename(); } })}
-			{!paneMode && menuItem({ icon: 'gitBranch', label: t('sidebar.fork'), shortcut: 'F', disabled: !saved || !bridge?.forkSession || navigationPending || busy, onSelect: forkConversation })}
+			{!paneMode && menuItem({ icon: 'gitBranch', label: t('sidebar.fork'), shortcut: 'F', disabled: !canForkSession, onSelect: forkConversation })}
 			{menuItem({ icon: 'pin', label: t(session?.pinned ? 'sidebar.unpin' : 'sidebar.pin'), shortcut: 'P', disabled: !saved, onSelect: () => perform({ pinned: !session?.pinned }) })}
 			{menuItem({ icon: 'messageDot', label: t(session?.unread ? 'sidebar.markRead' : 'sidebar.markUnread'), shortcut: 'U', disabled: !saved, onSelect: () => perform(session?.unread ? { unread: false, expectedUnreadAt: session.unreadAt } : { unread: true }) })}
 			<hr />
