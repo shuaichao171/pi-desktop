@@ -2572,7 +2572,7 @@ export function registerIpc(options: {
 	const movingParents = new Map<string, { source: string; target: string; cwd: string }>();
 	// Automatic project assignment: the first message of a temporary conversation named
 	// a folder the user then chose to open as a project. The transcript is copied into
-	// that project; the renderer switches to the copy and deletes the source itself.
+	// that project; the renderer hands off the draft before deleting the source.
 	handleRendererInvoke(IPC_CHANNELS.sessionMoveToWorkspace, (event, path: unknown, cwd: unknown) => queueSessionMove(async () => {
 		const win = invokingWindow(event);
 		if (event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid session-move sender');
@@ -2608,6 +2608,9 @@ export function registerIpc(options: {
 			await saveSessionMeta(meta);
 		});
 		movingParents.set(header.id, { source, target: moved, cwd: owner });
+		// Neither session needs to be active during a background draft handoff.
+		inputFeatures?.rememberScope({ cwd: owner, sessionPath: source });
+		inputFeatures?.rememberScope({ cwd: project, sessionPath: moved });
 		return { path: moved, cwd: project };
 	}));
 	function requireSideChatParent(value: unknown): UiSideChatParent {

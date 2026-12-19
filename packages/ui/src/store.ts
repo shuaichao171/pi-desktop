@@ -12,6 +12,8 @@ import { createStore, type StoreApi } from 'zustand/vanilla';
 import { sessionOpenMetrics } from './sessionOpenMetrics.ts';
 import { translate } from './i18n.ts';
 import { parseSlashCommand } from './composerSlash.ts';
+import type { ComposerDraft } from './composerDrafts.ts';
+import { PersistedComposerDrafts } from './persistedDrafts.ts';
 import { mergeRuntimeStates, sessionRuntimeKey, type WorkspaceSessionRequest } from './managementState.ts';
 import { mergeConversationRuns } from './conversationRuns.ts';
 import { operationFeedback } from './operationFeedback.ts';
@@ -234,9 +236,11 @@ interface ChatState {
 	/** A new standalone conversation is prepared without blocking its local draft. */
 	sessionPreparation: { requestId: number; draftScope: UiInputScope } | null;
 	draftTransfer: { requestId: number; from: UiInputScope; to: UiInputScope } | null;
-	/** Completed creations whose local draft was left before the backend receipt arrived.
-	 *  `draft` carries a handed-off first input that could not be delivered, so it is restored there. */
-	backgroundDraftTransfers: Array<{ requestId: number; from: UiInputScope; to: UiInputScope; draft?: { text: string; attachments: UiAttachment[] } }>;
+	/** Deferred composer handoffs. Restore an undelivered first input (`draft`)
+	 *  or adopt a project move's already verified snapshot (`relocatedDraft`). */
+	backgroundDraftTransfers: Array<{ requestId: number; from: UiInputScope; to: UiInputScope; draft?: ComposerDraft; relocatedDraft?: ComposerDraft }>;
+	/** The mounted composer can have newer edits than its last successful save. */
+	readMoveDraft?(scope: UiInputScope, saved?: ComposerDraft): Promise<ComposerDraft | undefined>;
 	/** A project directory found in the first message of an unassigned conversation, shown above the composer. */
 	projectOffer: ProjectOffer | null;
 	/** Accepted moves already reflected in the UI while waiting for their turn to settle on disk. */
@@ -2473,7 +2477,11 @@ function retargetPendingMove(moveId: string, canonicalTarget: string): void {
 }
 
 function isPendingMoveReady(state: ChatState, move: PendingSessionMove): boolean {
-	if (move.state !== 'waiting' || !move.sourcePath) return false;
+	return move.state === 'waiting' && canFinishSessionMove(state, move);
+}
+
+function canFinishSessionMove(state: ChatState, move: PendingSessionMove): boolean {
+	if (!move.sourcePath) return false;
 	if (state.navigationPending || state.sessionLoading) return false;
 	const runtime = state.sessionRuntimes[sessionRuntimeKey(move.sourceCwd, move.sourcePath)];
 	if (runtime?.subagentRunning) return false;
@@ -2487,7 +2495,7 @@ function completePendingMoveState(
 	moveId: string,
 	source: string,
 	moved: { path: string; cwd: string },
-	draftTransfer?: { requestId: number; from: UiInputScope; to: UiInputScope },
+	draftTransfer?: ChatState['backgroundDraftTransfers'][number],
 ): void {
 	store.setState((state) => {
 		const move = state.pendingSessionMoves.find((item) => item.id === moveId);
@@ -2596,8 +2604,6 @@ async function deleteRelocatedSource(bridge: AgentBridge, source: string): Promi
 		sessionConversationPreviews.delete(source);
 	} catch {
 		// A source that cannot be removed simply stays behind as an ordinary temporary conversation.
-	} finally {
-		pendingSessionDeletions.delete(source);
 	}
 }
 
@@ -2644,6 +2650,25 @@ async function processPendingSessionMoves(): Promise<void> {
 	}
 }
 
+async function copyMoveDraft(bridge: AgentBridge, from: UiInputScope, to: UiInputScope): Promise<ComposerDraft | undefined> {
+	const persistence = new PersistedComposerDrafts(bridge);
+	let draft = await store.getState().readMoveDraft?.(from);
+	if (!draft) {
+		// The composer may have unmounted or left before hydration completed.
+		const saved = await persistence.load(from);
+		if (saved.missing.length) throw new Error(translate('store.projectDraftFailed'));
+		draft = await store.getState().readMoveDraft?.(from, saved.draft) ?? saved.draft;
+	}
+	for (;;) {
+		if (store.getState().bridge !== bridge) return;
+		await persistence.saveForMove(to, draft);
+		// An edit or file read may have completed while IPC was in flight.
+		const latest: ComposerDraft | undefined = await store.getState().readMoveDraft?.(from, draft);
+		if (!latest || latest.text === draft.text && latest.attachments === draft.attachments) return draft;
+		draft = latest;
+	}
+}
+
 /**
  * Accepted moves complete in the background once their turn settles (transcript
  * complete on disk): copy into the project, seamlessly hand off if still open
@@ -2669,25 +2694,6 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 			return;
 		}
 		latestMove = foundMove;
-		const afterMove = store.getState();
-		const stillForeground = afterMove.sessionId === latestMove.sessionId || afterMove.sessionPath === source;
-		if (stillForeground && (afterMove.status !== 'idle' || afterMove.queuedCount > 0)) {
-			if (moved.path !== source) void bridge.deleteSession(moved.path).catch(() => undefined);
-			store.setState((state) => ({
-				pendingSessionMoves: state.pendingSessionMoves.map((item) => item.id === moveId ? { ...item, state: 'waiting' } : item),
-			}));
-			return;
-		}
-		if (!stillForeground) {
-			const runtime = afterMove.sessionRuntimes[sessionRuntimeKey(latestMove.sourceCwd, source)];
-			if (runtime && (runtime.phase === 'running' || runtime.phase === 'waiting-input' || runtime.phase === 'waiting-approval' || runtime.subagentRunning)) {
-				if (moved.path !== source) void bridge.deleteSession(moved.path).catch(() => undefined);
-				store.setState((state) => ({
-					pendingSessionMoves: state.pendingSessionMoves.map((item) => item.id === moveId ? { ...item, state: 'waiting' } : item),
-				}));
-				return;
-			}
-		}
 		await store.getState().refreshWorkspaces();
 		if (store.getState().bridge !== bridge) return;
 		if (moved.path === source) {
@@ -2696,7 +2702,26 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 			void store.getState().refreshWorkspaceSessions(moved.cwd);
 			return;
 		}
+		const from = { cwd: latestMove.sourceCwd, sessionPath: source };
+		const to = { cwd: moved.cwd, sessionPath: moved.path };
+		let relocatedDraft: ComposerDraft | undefined;
+		try {
+			if (canFinishSessionMove(store.getState(), latestMove)) relocatedDraft = await copyMoveDraft(bridge, from, to);
+		} catch (error) {
+			// Retire only the staged transcript, releasing its side chats for retry.
+			await bridge.deleteSession(moved.path).catch(() => undefined);
+			throw error;
+		}
 		const currentNow = store.getState();
+		if (currentNow.bridge !== bridge) return;
+		if (!relocatedDraft || !currentNow.pendingSessionMoves.some(item => item.id === moveId) || !canFinishSessionMove(currentNow, latestMove)) {
+			await bridge.deleteSession(moved.path).catch(() => undefined);
+			if (store.getState().bridge !== bridge) return;
+			store.setState((state) => ({
+				pendingSessionMoves: state.pendingSessionMoves.map((item) => item.id === moveId ? { ...item, state: 'waiting' } : item),
+			}));
+			return;
+		}
 		const openInForeground = currentNow.sessionId === latestMove.sessionId || currentNow.sessionPath === source;
 		if (openInForeground) {
 			// Prime the keep-warm cache under moved.path so switching to the relocated
@@ -2715,33 +2740,18 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 					historyTotal: currentNow.historyTotal,
 				});
 			}
-			const transfer = {
-				requestId: -(++relocateDraftTransferSequence),
-				from: { cwd: latestMove.sourceCwd, sessionPath: source },
-				to: { cwd: moved.cwd, sessionPath: moved.path },
-			};
-			pendingSessionDeletions.add(source);
-			completePendingMoveState(moveId, source, moved, transfer);
-			let opened = false;
-			try {
-				opened = await store.getState().selectSession(moved.cwd, moved.path);
-			} catch (error) {
-				pendingSessionDeletions.delete(source);
-				throw error;
+		}
+		pendingSessionDeletions.add(source);
+		completePendingMoveState(moveId, source, moved, { requestId: -(++relocateDraftTransferSequence), from, to, relocatedDraft });
+		try {
+			if (openInForeground) {
+				const opened = await store.getState().selectSession(moved.cwd, moved.path);
+				if (store.getState().bridge !== bridge || (!opened && store.getState().sessionPath === source)) return;
 			}
-			if (store.getState().bridge !== bridge) { pendingSessionDeletions.delete(source); return; }
-			if (opened || store.getState().sessionPath !== source) {
-				await syncMovedLoadedSession(bridge, source, moved);
-				await deleteRelocatedSource(bridge, source);
-			} else {
-				pendingSessionDeletions.delete(source);
-			}
-		} else {
-			// User switched to another conversation: finish relocation quietly without stealing focus.
-			pendingSessionDeletions.add(source);
-			completePendingMoveState(moveId, source, moved);
 			await syncMovedLoadedSession(bridge, source, moved);
 			await deleteRelocatedSource(bridge, source);
+		} finally {
+			pendingSessionDeletions.delete(source);
 		}
 		operationFeedback.show({ id: 'project-offer', kind: 'success', title: translate('store.projectMoved', { project: projectLeaf(moved.cwd) }) });
 		void store.getState().refreshWorkspaceSessions(moved.cwd);
@@ -3072,6 +3082,9 @@ async function refreshSessionCache(cwd: string, reportError = true): Promise<voi
 			}
 			if (incoming.length) {
 				for (const move of incoming) {
+					// The copied transcript can already appear in a listing. Keep
+					// opening the original until its draft has been verified.
+					if (move.state === 'moving') projected = projected.filter(item => item.id !== move.sessionId || item.path === move.sourcePath);
 					if (!move.row || pendingSessionDeletions.has(move.sourcePath!)) continue;
 					if (projected.some((item) => item.path === move.sourcePath)) continue;
 					const [replayed] = replayPendingSessionOverlays([move.row]);

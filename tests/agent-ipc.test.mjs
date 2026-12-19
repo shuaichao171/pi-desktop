@@ -747,6 +747,17 @@ test('moving a conversation waits for its own side chats without blocking naviga
   assert.equal(quiet.view.webContents.isDestroyed(), true);
   assert.equal(busy.view.webContents.isDestroyed(), true);
   assert.equal(unrelated.view.webContents.isDestroyed(), false);
+  // The renderer can hand off the main draft before opening either conversation.
+  const from = { cwd, sessionPath: pathOf(source) };
+  const to = { cwd: moved.cwd, sessionPath: moved.path };
+  const picture = { kind: 'image', name: 'next.png', mimeType: 'image/png', data: 'YQ==' };
+  assert.equal((await bridge.getInputDraft(from)).text, '');
+  const ref = await bridge.putInputAttachment(to, picture);
+  await bridge.saveInputDraft({ ...to, expectedVersion: 0, text: 'Next turn', attachmentIds: [ref.id] });
+  const draft = await bridge.getInputDraft(to);
+  assert.equal(draft.text, 'Next turn');
+  assert.deepEqual(await bridge.readInputAttachment(to, draft.attachments[0].id), picture);
+  await assert.rejects(bridge.getInputDraft({ cwd: project, sessionPath: from.sessionPath }), /会话已变化/);
   assert.equal(active, other, 'background relocation must not steal the active session');
   await bridge.switchSession(pathOf(source));
   await assert.rejects(bridge.openSideChat(source, busyChat.id), /迁移/);

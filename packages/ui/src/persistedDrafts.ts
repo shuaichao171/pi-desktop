@@ -1,6 +1,7 @@
 import type { UiAttachment } from '@pidesktop/shared';
 import type { InputFeatureBridge, UiInputScope, UiStoredAttachment } from '../../shared/src/inputFeatures';
 import type { ComposerDraft } from './composerDrafts';
+import { translate } from './i18n.ts';
 
 type Entry = { version: number; refs: WeakMap<UiAttachment, string>; loading?: Promise<{ draft: ComposerDraft; missing: UiStoredAttachment[] }>; requested?: ComposerDraft; saving?: Promise<void> };
 export class PersistedComposerDrafts {
@@ -18,6 +19,24 @@ export class PersistedComposerDrafts {
 			}
 			return { draft: { text: snapshot.text, attachments }, missing };
 		}).catch((error: unknown) => { entry.loading = undefined; throw error; });
+	}
+	/** A move must survive a fresh window. load() caches the initial snapshot, so
+	 * verify the committed owner and each immutable blob directly through IPC. */
+	async saveForMove(scope: UiInputScope, draft: ComposerDraft): Promise<void> {
+		await this.save(scope, draft);
+		const refs = this.entry(scope).refs;
+		for (const attachment of draft.attachments) {
+			const id = refs.get(attachment);
+			if (!id) throw new Error(translate('store.projectDraftFailed'));
+			await this.bridge.readInputAttachment(scope, id);
+		}
+		// Staging also grants blob access. Check that the draft still owns all
+		// references after the last asynchronous read, in their original order.
+		const saved = await this.bridge.getInputDraft(scope);
+		if (saved.text !== draft.text || saved.missing.length || saved.attachments.length !== draft.attachments.length
+			|| saved.attachments.some((ref, i) => ref.id !== refs.get(draft.attachments[i]!))) {
+			throw new Error(translate('store.projectDraftFailed'));
+		}
 	}
 	save(scope: UiInputScope, draft: ComposerDraft): Promise<void> {
 		const entry = this.entry(scope); entry.requested = draft;

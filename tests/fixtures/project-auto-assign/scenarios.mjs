@@ -4,9 +4,51 @@
 function installFixture() {
   const fixture = window.__modelReview, bridge = window.piDesktop;
   const state = window.__projectOfferReview = { resolved: [], registered: [], submitted: [] };
+  const { cwd, sessionPath, sessionId, messages } = fixture.snapshot;
+  const target = { cwd: 'D:\\work\\new-app', sessionPath: 'D:\\sessions\\session.jsonl', sessionId };
+  bridge.getDefaultWorkspace = async () => cwd;
+  bridge.listWorkspaces = async () => [cwd, ...state.registered];
   bridge.listSessionsPage = async () => ({ sessions: [], total: 0, hasMore: false, revision: 1 });
-  bridge.resolveProjectDirectory = async candidates => { state.resolved.push(candidates); return 'D:\\work\\new-app'; };
+  bridge.resolveProjectDirectory = async candidates => { state.resolved.push(candidates); return target.cwd; };
   bridge.registerProjectWorkspace = async dir => { state.registered.push(dir); return dir; };
+  bridge.moveSessionToWorkspace = async () => ({ cwd: target.cwd, path: target.sessionPath });
+  bridge.deleteSession = async path => { state.deletedSource = path === sessionPath; };
+  state.open = name => {
+    const scope = name === 'moved' ? target : { cwd, sessionId: 'other', sessionPath: 'C:\\renderer-review\\other.jsonl' };
+    const history = name === 'moved' ? messages : [];
+    Object.assign(fixture.snapshot, scope, { status: 'idle', messages: history, historyTotal: history.length });
+    fixture.emitAgent({ ...fixture.snapshot, type: 'ready' });
+    fixture.emitAgent({ type: 'status', status: 'idle' });
+  };
+  state.finishReply = () => fixture.emitAgent({ type: 'session-runtime', cwd, path: sessionPath, runtime: { phase: 'idle' } });
+
+  const key = scope => JSON.stringify([scope.cwd, scope.sessionPath]);
+  const drafts = new Map(), files = new Map();
+  bridge.putInputAttachment = async (scope, file) => {
+    const id = crypto.randomUUID();
+    const ref = { id, version: 1, kind: file.kind, name: file.name, mimeType: file.mimeType, size: file.text.length };
+    files.set(id, { owner: key(scope), file: structuredClone(file), ref });
+    return ref;
+  };
+  bridge.saveInputDraft = async request => {
+    const saved = { version: request.expectedVersion + 1, text: request.text, attachments: request.attachmentIds.map(id => files.get(id).ref), missing: [] };
+    drafts.set(key(request), saved);
+    return structuredClone(saved);
+  };
+  bridge.getInputDraft = async scope => {
+    const saved = drafts.get(key(scope));
+    if (key(scope) === key(target) && saved?.attachments.length === 1) state.targetRead = saved.text;
+    return structuredClone(saved ?? { version: 0, text: '', attachments: [], missing: [] });
+  };
+  bridge.readInputAttachment = async (scope, id) => {
+    const stored = files.get(id);
+    if (stored?.owner !== key(scope)) throw new Error('Attachment belongs to another draft');
+    if (key(scope) === key(target) && !state.finishRead) {
+      state.fileRead = stored.file.text;
+      await new Promise(resolve => { state.finishRead = resolve; });
+    }
+    return structuredClone(stored.file);
+  };
   bridge.submitInput = async request => {
     state.submitted.push(request.text);
     const message = { id: 'entry-' + request.id, order: 0, role: 'user', text: request.text, attachments: [], status: 'done' };
@@ -55,4 +97,28 @@ export default async function projectAutoAssignScenarios(review) {
   await review.assert(`window.__projectOfferReview.registered[0] === 'D:\\\\work\\\\new-app'`, 'The new project is registered immediately');
   await review.assert(`document.querySelector('.pd-workspace-open-label')?.textContent?.trim() === 'new-app'`, 'The conversation header switches to the target project immediately');
   await review.screenshot('auto-assign-03-moved-immediately');
+
+  // Type a follow-up while the reply is still running, then leave this conversation.
+  await review.fill(textarea, '下一条消息');
+  await review.evaluate(`(() => {
+    const data = new DataTransfer();
+    data.items.add(new File(['pending content'], 'notes.txt', { type: 'text/plain' }));
+    const input = document.querySelector('.pd-composer-file-input');
+    input.files = data.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await review.waitFor('Boolean(document.querySelector(".pd-composer-attachment"))');
+  await review.evaluate('window.__projectOfferReview.open("other")');
+  await review.waitFor('!document.querySelector(".pd-composer-attachment")');
+  await review.fill(textarea, '另一个会话的草稿');
+  await review.evaluate('window.__projectOfferReview.finishReply()');
+  await review.waitFor('Boolean(window.__projectOfferReview.finishRead)');
+  await review.assert('window.__projectOfferReview.deletedSource === undefined', 'The original survives while attachment readback is pending');
+  await review.evaluate('window.__projectOfferReview.finishRead()');
+  await review.waitFor('window.__projectOfferReview.deletedSource === true');
+  await review.assert('window.__projectOfferReview.targetRead === "下一条消息" && window.__projectOfferReview.fileRead === "pending content"', 'Both text and attachment are readable under the new scope');
+  await review.assert('document.querySelector(".pd-composer-shell textarea").value === "另一个会话的草稿" && !document.querySelector(".pd-composer-attachment")', 'Background relocation leaves the current composer alone');
+  await review.evaluate('window.__projectOfferReview.open("moved")');
+  await review.waitFor('document.querySelector(".pd-composer-shell textarea").value === "下一条消息" && document.querySelector(".pd-composer-attachment-name")?.textContent.includes("notes.txt")');
+  await review.screenshot('auto-assign-04-restored-draft');
 }

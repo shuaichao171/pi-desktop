@@ -5,8 +5,8 @@ import { inspectAttachmentFile, MAX_ATTACHMENTS } from '@pidesktop/shared/attach
 import { clearSubmittedDraft, restoreSubmittedDraft, type ComposerDraft } from '../composerDrafts';
 import { AttachmentRemovalHistory, canRestoreAttachmentText, insertAttachmentText } from '../composerAttachmentRecovery';
 import { useDraftPrewarm } from '../useDraftPrewarm';
-import { useT, type Translate } from '../i18n';
-import { useChatStore } from '../store';
+import { translate, useT, type Translate } from '../i18n';
+import { useChatStore, useChatStoreInstance } from '../store';
 import { Icon } from './Icons';
 import { ComposerControls } from './ComposerControls';
 import { ExtensionDialogSlot } from './ExtensionDialogHost';
@@ -32,6 +32,7 @@ import { PromptHistoryCursor, promptHistoryDirection, readPromptHistory, savePro
 
 /** Per-item attachment read state (attachments task): 'reading' blocks send, 'failed' offers retry or dismiss. */
 type PendingAttachmentJob = { id: string; name: string; kind: 'file' | 'context'; state: 'reading' | 'failed'; error?: string };
+type AttachmentTarget = { key: string; done?: Promise<unknown> };
 /** The user cancelled this read: its job is dropped, not kept as a failure that blocks sending. */
 class AttachmentCancelledError extends Error {}
 
@@ -90,6 +91,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 	const sessionPreparation = useChatStore((s) => s.sessionPreparation);
 	const draftTransfer = useChatStore((s) => s.draftTransfer);
 	const backgroundDraftTransfers = useChatStore((s) => s.backgroundDraftTransfers);
+	const chatStore = useChatStoreInstance();
 	const queuedMessages = useChatStore((s) => s.queuedMessages);
 	const agent = useChatStore((s) => s.agent);
 	const platform = useChatStore((s) => s.appInfo?.platform);
@@ -133,7 +135,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 	const cancelledPdfJobs = useRef(new Set<string>());
 	const sendRequest = useRef<{ key: string; scope: { cwd: string; sessionPath: string | null }; text: string; attachments: UiAttachment[]; id: string; behavior?: BusyBehavior; preparationRequestId?: number } | null>(null);
 	const handledDraftTransfers = useRef(new Set<number>());
-	const attachmentTargets = useRef(new Set<{ key: string }>());
+	const attachmentTargets = useRef(new Set<AttachmentTarget>());
 	const transferredScopes = useRef(new Map<string, UiInputScope>());
 	const submissionErrorsByKey = useRef(new Map<string, string>());
 	const textRef = useRef(text);
@@ -203,14 +205,37 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			void durable.current?.drafts.save(scope, draft).catch(() => { /* Best effort: the text itself lives in localStorage. */ });
 		}
 	}
-	function applyDraftTransfer(transfer: (NonNullable<typeof draftTransfer> & { draft?: { text: string; attachments: UiAttachment[] } }) | null, background = false) {
+	useLayoutEffect(() => {
+		if (!bridge) return;
+		const readMoveDraft = async (scope: UiInputScope, saved?: ComposerDraft) => {
+			const key = draftStorageKey(scope.cwd, scope.sessionPath);
+			// Include file/context reads still in flight for this conversation only.
+			const pending = [...attachmentTargets.current].filter(target => target.key === key);
+			if (pending.length) await Promise.all(pending.map(target => target.done));
+			if (missingByKey.current.get(key)?.length) throw new Error(translate('store.projectDraftFailed'));
+			const local = draftsRef.current.get(key);
+			if (loadedDrafts.current.has(key)) return local;
+			// Leaving during hydration cancels its effect. Combine the stored
+			// snapshot with edits (including explicit clears) still held here.
+			if (!saved) return;
+			return {
+				text: textEdits.current.has(key) ? local?.text ?? '' : local?.text || readDraft(key) || saved.text,
+				attachments: local && attachmentEdits.current.has(key) ? local.attachments : saved.attachments,
+			};
+		};
+		chatStore.setState({ readMoveDraft });
+		return () => {
+			if (chatStore.getState().readMoveDraft === readMoveDraft) chatStore.setState({ readMoveDraft: undefined });
+		};
+	}, [chatStore, bridge]);
+	function applyDraftTransfer(transfer: typeof backgroundDraftTransfers[number] | null, background = false) {
 		if (useChatStore.getState().bridge !== bridge) return;
 		if (!transfer || handledDraftTransfers.current.has(transfer.requestId)) return;
 		const from = draftStorageKey(transfer.from.cwd, transfer.from.sessionPath);
 		const to = draftStorageKey(transfer.to.cwd, transfer.to.sessionPath);
 		if (!background && currentKeyRef.current !== from && draftKey !== to && sendRequest.current?.preparationRequestId !== transfer.requestId) return;
 		if (currentKeyRef.current === from) draftsRef.current.set(from, { text: textRef.current, attachments: attachmentsRef.current });
-		let draft = draftsRef.current.get(from) ?? { text: readDraft(from), attachments: [] };
+		let draft = transfer.relocatedDraft ?? draftsRef.current.get(from) ?? { text: readDraft(from), attachments: [] };
 		// A first input that could not be delivered after the user left comes back
 		// as draft text, merged with anything typed into that draft since.
 		if (transfer.draft) {
@@ -228,7 +253,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			if (restoredAttachmentCaret.current?.key === from) restoredAttachmentCaret.current.key = to;
 		}
 		const hydration = draftHydrations.current.get(from);
-		if (hydration && !loadedDrafts.current.has(from)) {
+		if (!transfer.relocatedDraft && hydration && !loadedDrafts.current.has(from)) {
 			draftHydrations.current.set(to, hydration);
 			hydrationScopes.current.set(to, hydration.scope);
 		} else loadedDrafts.current.add(to);
@@ -240,7 +265,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		handledDraftTransfers.current.add(transfer.requestId);
 		if (background) {
 			if (currentKeyRef.current === to) { textRef.current = draft.text; attachmentsRef.current = draft.attachments; setText(draft.text); setAttachments(draft.attachments); }
-			persistTransferredDraft(to);
+			if (draft !== transfer.relocatedDraft) persistTransferredDraft(to);
 		}
 	}
 	useLayoutEffect(() => {
@@ -537,12 +562,12 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			textareaRef.current?.focus({ preventScroll: true });
 		});
 		if (hasContextSource(attachmentsRef.current, request)) { consumeDraftMention(key, original, mention); return; }
-		const target = { key };
+		const target: AttachmentTarget = { key };
 		attachmentTargets.current.add(target);
 		setSubmissionError(null);
 		const label = request.path.split('/').pop() || request.path;
 		try {
-			await runAttachmentJob({ id: crypto.randomUUID(), name: label, kind: 'context' }, async () => {
+			target.done = runAttachmentJob({ id: crypto.randomUUID(), name: label, kind: 'context' }, async () => {
 				if ((draftsRef.current.get(target.key)?.attachments.length ?? 0) >= MAX_ATTACHMENTS) throw new Error(t('composer.maxAttachments', { count: MAX_ATTACHMENTS }));
 				const attachment = await bridge.readContext(request);
 				const current = draftsRef.current.get(target.key)?.attachments ?? [];
@@ -552,6 +577,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 				}
 				consumeDraftMention(target.key, original, mention);
 			});
+			await target.done;
 		} finally { attachmentTargets.current.delete(target); }
 	}
 
@@ -577,7 +603,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 
 	async function addFiles(files: File[]) {
 		if (!files.length) return;
-		const target = { key: currentKeyRef.current };
+		const target: AttachmentTarget = { key: currentKeyRef.current };
 		attachmentTargets.current.add(target);
 		setSubmissionError(null);
 		const queue = [...files];
@@ -608,7 +634,10 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			}
 		};
 		// Bounded concurrency: a large drop still leaves the editor responsive.
-		try { await Promise.all(Array.from({ length: Math.min(3, files.length) }, () => worker())); }
+		try {
+			target.done = Promise.all(Array.from({ length: Math.min(3, files.length) }, () => worker()));
+			await target.done;
+		}
 		finally { attachmentTargets.current.delete(target); }
 	}
 

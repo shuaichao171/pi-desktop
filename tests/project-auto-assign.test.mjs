@@ -1,7 +1,11 @@
 // 识别项目目录：未归属的空对话，第一条消息里写了目录时，在输入框上方弹出横幅；
 // 选择「转移」后横幅立即消失、前台先把对话移入目标项目，后台等本轮回复结束再把记录复制到项目并删除临时会话。设置中默认开启，可关闭。
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
+import { AttachmentStore } from '../packages/agent/src/attachmentStore.ts';
 import { detectMessageProject, normalizeProjectAutoAssign, projectPathCandidates, setProjectAutoAssignEnabled } from '../packages/ui/src/projectAutoAssign.ts';
 import { backendWorkspaceForSession, displayWorkspaceForSession, useChatStore } from '../packages/ui/src/store.ts';
 import { operationFeedback } from '../packages/ui/src/operationFeedback.ts';
@@ -60,6 +64,22 @@ test('path candidates cover quoted paths, paths glued to Chinese text and UNC sh
 const project = 'C:/projects/source';
 const temporary = 'C:/conversations/temp';
 const source = `${temporary}/current.jsonl`;
+const from = { cwd: temporary, sessionPath: source };
+const to = { cwd: project, sessionPath: `${project}/current.jsonl` };
+const picture = { kind: 'image', name: 'next.png', mimeType: 'image/png', data: 'YQ==' };
+const note = { kind: 'text', name: 'notes.txt', mimeType: 'text/plain', text: 'Pending details' };
+function attachDraftStorage(t, bridge) {
+	const root = mkdtempSync(join(tmpdir(), 'pi-move-draft-'));
+	t.after(() => rmSync(root, { recursive: true }));
+	const storage = new AttachmentStore(root);
+	bridge.getInputDraft = async scope => storage.getDraft(scope);
+	bridge.saveInputDraft = async request => storage.saveDraft(request);
+	bridge.putInputAttachment = async (scope, file) => storage.put(scope, file);
+	bridge.readInputAttachment = async (scope, id) => storage.read(scope, id);
+	const attachmentIds = [picture, note].map(file => storage.put(from, file).id);
+	storage.saveDraft({ ...from, expectedVersion: 0, text: 'Next turn', attachmentIds });
+	return storage;
+}
 const tick = async () => { for (let i = 0; i < 8; i += 1) await new Promise(resolve => setImmediate(resolve)); };
 function fixture({ cwd = temporary, messages = [], resolved = null, moveError = null, registerError = null, sessionLists = {} } = {}) {
 	const calls = [], prompts = [];
@@ -73,6 +93,8 @@ function fixture({ cwd = temporary, messages = [], resolved = null, moveError = 
 		listWorkspaces: async () => [...knownWorkspaces],
 		listConversationWorkspaces: async () => [temporary],
 		getDefaultWorkspace: async () => temporary,
+		getInputDraft: async () => ({ text: '', attachments: [], missing: [], version: 0 }),
+		saveInputDraft: async request => ({ ...request, version: request.expectedVersion + 1 }),
 		listSessions: async target => [...(lists[target] ?? [])],
 		listSessionsPage: async target => ({ sessions: [...(lists[target] ?? [])], total: (lists[target] ?? []).length, hasMore: false, revision: 1 }),
 		prompt: async text => { prompts.push(text); },
@@ -178,10 +200,21 @@ test('accepting an unregistered folder during a reply adds and registers the pro
 	assert.equal(useChatStore.getState().pendingSessionMoves.length, 0);
 });
 
-test('switching away during a pending move routes re-selection to sourceCwd and finishes quietly in the background', async () => {
+test('switching away during a pending move routes re-selection to sourceCwd and finishes quietly in the background', async t => {
 	const otherWorkspace = 'C:/projects/other';
 	const otherPath = `${otherWorkspace}/other.jsonl`;
 	const host = fixture({ sessionLists: { [otherWorkspace]: [{ path: otherPath, id: 'other', firstMessage: 'other', modified: new Date().toISOString(), messageCount: 1 }] } });
+	const storage = attachDraftStorage(t, host.bridge);
+	const gate = Promise.withResolvers();
+	const reads = [];
+	host.bridge.readInputAttachment = async (scope, id) => {
+		const file = storage.read(scope, id);
+		if (scope.sessionPath === to.sessionPath) {
+			reads.push(file);
+			if (file.kind === 'text') await gate.promise;
+		}
+		return file;
+	};
 	host.knownWorkspaces.push(otherWorkspace);
 	useChatStore.setState({ workspaces: [...host.knownWorkspaces] });
 	await useChatStore.getState().send(`${project} 审查项目`);
@@ -203,12 +236,91 @@ test('switching away during a pending move routes re-selection to sourceCwd and 
 	const callsBeforeSettle = host.calls.length;
 	useChatStore.getState().handleEvent({ type: 'session-runtime', cwd: temporary, path: source, runtime: { phase: 'idle' } });
 	await tick();
+	assert.deepEqual(reads, [picture, note]);
+	assert.deepEqual(host.calls.slice(callsBeforeSettle), [['move', source, project]], 'deletion waits for the last attachment read');
+	host.lists[project] = [{ ...host.lists[temporary][0], path: to.sessionPath }];
+	await useChatStore.getState().refreshWorkspaceSessions(project);
+	assert.deepEqual(useChatStore.getState().sessionsByWorkspace[project].map(row => row.path), [source], 'the staged copy cannot be opened mid-transfer');
+	gate.resolve();
+	await tick();
+	const [transfer] = useChatStore.getState().backgroundDraftTransfers;
+	assert.deepEqual(transfer.from, from);
+	assert.deepEqual(transfer.to, to);
+	assert.deepEqual(transfer.relocatedDraft, { text: 'Next turn', attachments: [picture, note] });
+	storage.releaseScope(from);
+	const reopened = new AttachmentStore(storage.root);
+	const draft = reopened.getDraft(to);
+	assert.equal(draft.text, 'Next turn');
+	assert.deepEqual(draft.attachments.map(ref => reopened.read(to, ref.id)), [picture, note]);
 	const settleCalls = host.calls.slice(callsBeforeSettle).map(call => call[0]);
 	assert.deepEqual(settleCalls, ['move', 'delete'], 'background relocation never steals focus from the active conversation');
 	assert.equal(useChatStore.getState().cwd, otherWorkspace);
 	assert.equal(useChatStore.getState().sessionPath, otherPath);
 	assert.equal(useChatStore.getState().pendingSessionMoves.length, 0);
 });
+
+test('foreground handoff includes edits made while the previous draft is being verified', async t => {
+	const { bridge, calls } = fixture();
+	const storage = attachDraftStorage(t, bridge);
+	let local = { text: 'More recent than disk', attachments: [picture] };
+	useChatStore.setState({ readMoveDraft: async () => local });
+	bridge.readInputAttachment = async (scope, id) => {
+		const file = storage.read(scope, id);
+		if (file.kind === 'image') local = { text: 'Latest edit', attachments: [note] };
+		return file;
+	};
+	await useChatStore.getState().send(`${project} 审查项目`);
+	await tick();
+	useChatStore.getState().acceptProjectOffer();
+	await tick();
+	const draft = storage.getDraft(to);
+	assert.equal(draft.text, 'Latest edit');
+	assert.deepEqual(draft.attachments.map(ref => storage.read(to, ref.id)), [note]);
+	assert.deepEqual(calls.at(-1), ['delete', source]);
+});
+
+for (const problem of ['save', 'wrong text', 'lost attachment', 'unreadable attachment', 'cleared while reading']) {
+	test(`a failed draft handoff (${problem}) keeps the source and rolls back the staged copy`, async t => {
+		const { bridge, calls } = fixture();
+		const storage = attachDraftStorage(t, bridge);
+		bridge.saveInputDraft = async request => {
+			if (problem === 'save') throw new Error('Disk full');
+			return storage.saveDraft(request);
+		};
+		bridge.getInputDraft = async scope => {
+			const saved = storage.getDraft(scope);
+			if (scope.sessionPath === to.sessionPath && saved.version) {
+				if (problem === 'wrong text') saved.text = 'Stale';
+				if (problem === 'lost attachment') saved.attachments.pop();
+			}
+			return saved;
+		};
+		bridge.readInputAttachment = async (scope, id) => {
+			if (scope.sessionPath === to.sessionPath && problem === 'unreadable attachment') throw new Error('Unreadable file');
+			if (scope.sessionPath === to.sessionPath && problem === 'cleared while reading') {
+				storage.saveDraft({ ...to, text: '', attachmentIds: [], expectedVersion: storage.getDraft(to).version });
+			}
+			return storage.read(scope, id);
+		};
+		await useChatStore.getState().send(`${project} 审查项目`);
+		await tick();
+		useChatStore.getState().acceptProjectOffer();
+		await tick();
+		assert.deepEqual(calls, [['move', source, project], ['delete', to.sessionPath]]);
+		assert.equal(useChatStore.getState().projectOffer?.state, 'failed');
+		assert.equal(useChatStore.getState().sessionPath, source);
+		assert.deepEqual(useChatStore.getState().backgroundDraftTransfers, []);
+		assert.equal(storage.getDraft(from).text, 'Next turn');
+		assert.deepEqual(storage.getDraft(from).attachments.map(ref => storage.read(from, ref.id)), [picture, note]);
+		if (problem === 'unreadable attachment') {
+			bridge.readInputAttachment = async (scope, id) => storage.read(scope, id);
+			useChatStore.getState().acceptProjectOffer();
+			await tick();
+			assert.deepEqual(calls.at(-1), ['delete', source], 'retry can finish once attachments are readable again');
+			assert.equal(useChatStore.getState().sessionPath, to.sessionPath);
+		}
+	});
+}
 
 test('a folder that is not a project yet moves immediately when already idle', async () => {
 	const host = fixture({ resolved: 'D:\\new\\app' });
