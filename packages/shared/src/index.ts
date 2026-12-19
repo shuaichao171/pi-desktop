@@ -142,6 +142,7 @@ export const IPC_CHANNELS = {
   sessionDelete: 'session:delete',
   sessionMoveToWorkspace: 'session:move-to-workspace',
   workspaceResolveProjectCandidate: 'workspace:resolve-project-candidate',
+  workspaceRegisterProject: 'workspace:register-project',
   appCommand: 'app:command',
   interruptedRunsTake: 'interrupted-runs:take',
   desktopSettingsGet: 'desktop-settings:get',
@@ -1499,6 +1500,8 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   moveSessionToWorkspace?(path: string, cwd: string): Promise<{ path: string; cwd: string }>;
   /** First candidate that names an existing directory outside the conversation storage (a file resolves to its folder), or null. */
   resolveProjectDirectory?(candidates: string[]): Promise<string | null>;
+  /** Registers an existing folder as an opened project without switching the active workspace; returns its canonical path. */
+  registerProjectWorkspace?(cwd: string): Promise<string>;
   /** Opens a conversation in its own pai chat window (a separate app instance). */
   openSessionInNewWindow(path: string): Promise<void>;
   /** Opens a conversation as an embedded split pane inside the main window (any project); resolves with the new pane id. */

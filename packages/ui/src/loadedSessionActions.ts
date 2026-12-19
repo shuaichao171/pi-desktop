@@ -18,12 +18,13 @@ export async function loadSessionIntoMain(cwd: string, path: string): Promise<bo
 		return true;
 	}
 	if (main.some((item) => item.path === path)) return true;
-	if (!addLoadedSession({ cwd, path })) {
+	const backendCwd = useChatStore.getState().pendingSessionMoves?.find((move) => move.sourcePath === path)?.sourceCwd ?? cwd;
+	if (!addLoadedSession({ cwd: backendCwd, path })) {
 		operationFeedback.show({ id: 'loaded-sessions', kind: 'warning', title: translate('loaded.full', { count: MAX_LOADED_SESSIONS }) });
 		return false;
 	}
 	try {
-		await bridge.loadSession(cwd, path);
+		await bridge.loadSession(backendCwd, path);
 		return true;
 	} catch (error) {
 		removeLoadedSession(path);

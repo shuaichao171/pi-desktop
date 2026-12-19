@@ -1,11 +1,12 @@
 // 识别项目目录：设置「对话」页的开关默认开启；临时对话的第一条消息写了目录时，输入框上方出现横幅，
-// 可选择「转移」（回复进行中则等本轮结束）或点 X 关闭。全部为模拟 bridge。
+// 选择「转移」后横幅立即消失、前台立即移入目标项目，后台等本轮结束再落盘迁移。全部为模拟 bridge。
 // node tests/fixtures/model-settings/run.mjs --run --scenario=../project-auto-assign/scenarios.mjs
 function installFixture() {
   const fixture = window.__modelReview, bridge = window.piDesktop;
-  const state = window.__projectOfferReview = { resolved: [], submitted: [] };
+  const state = window.__projectOfferReview = { resolved: [], registered: [], submitted: [] };
   bridge.listSessionsPage = async () => ({ sessions: [], total: 0, hasMore: false, revision: 1 });
   bridge.resolveProjectDirectory = async candidates => { state.resolved.push(candidates); return 'D:\\work\\new-app'; };
+  bridge.registerProjectWorkspace = async dir => { state.registered.push(dir); return dir; };
   bridge.submitInput = async request => {
     state.submitted.push(request.text);
     const message = { id: 'entry-' + request.id, order: 0, role: 'user', text: request.text, attachments: [], status: 'done' };
@@ -48,13 +49,10 @@ export default async function projectAutoAssignScenarios(review) {
   await review.assert(`document.querySelector('.pd-project-offer').textContent.includes('new-app') && Boolean(document.querySelector('.pd-project-offer-move'))`, 'The bar names the folder and offers to move');
   await review.screenshot('auto-assign-02-offer');
 
-  // Accepting during a running reply waits for it to finish.
+  // Accepting during a running reply dismisses the bar immediately and moves the conversation into the project in the UI.
   await review.click('.pd-project-offer-move');
-  await review.waitFor(`document.querySelector('.pd-project-offer')?.classList.contains('is-waiting')`);
-  await review.screenshot('auto-assign-03-waiting');
-
-  // X closes the bar.
-  await review.click('.pd-project-offer-close');
   await review.waitFor('!document.querySelector(".pd-project-offer")');
-  await review.assert('true', 'Closing removes the bar');
+  await review.assert(`window.__projectOfferReview.registered[0] === 'D:\\\\work\\\\new-app'`, 'The new project is registered immediately');
+  await review.assert(`document.querySelector('.pd-workspace-open-label')?.textContent?.trim() === 'new-app'`, 'The conversation header switches to the target project immediately');
+  await review.screenshot('auto-assign-03-moved-immediately');
 }

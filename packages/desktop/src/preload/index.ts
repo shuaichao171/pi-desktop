@@ -343,6 +343,7 @@ const bridge: AgentBridge = {
 	forkSession: (path, name) => invoke(IPC_CHANNELS.sessionFork, path, name),
 	moveSessionToWorkspace: (path, cwd) => invoke(IPC_CHANNELS.sessionMoveToWorkspace, path, cwd),
 	resolveProjectDirectory: (candidates) => invoke(IPC_CHANNELS.workspaceResolveProjectCandidate, candidates),
+	registerProjectWorkspace: (cwd) => invoke(IPC_CHANNELS.workspaceRegisterProject, cwd),
 	openSessionInNewWindow: (path) => invoke(IPC_CHANNELS.sessionOpenWindow, path),
 	openSplitPane: (cwd, sessionPath) => invoke(IPC_CHANNELS.splitPaneOpen, cwd, sessionPath),
 	listSideChats: (parent) => invoke(IPC_CHANNELS.sideChatList, parent),

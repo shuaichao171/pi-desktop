@@ -4357,8 +4357,10 @@ export class AgentService {
 		assertAvailable();
 		if (!cwd || !(await sessionBelongsToWorkspace(path, cwd))) throw new Error('会话不属于当前工作区');
 		assertAvailable();
-		const loaded = [...this.contexts.values()].find((service) => service.cwd === cwd && service.getSnapshot().sessionPath === path);
-		if (loaded && loaded.getSnapshot().status !== 'idle') throw new Error('会话正在运行，请结束后再转移');
+		const loaded = [...this.contexts.values()].find((service) => sessionPathKey(service.cwd) === sessionPathKey(cwd)
+			&& service.getSnapshot().sessionPath !== null
+			&& sessionPathKey(service.getSnapshot().sessionPath!) === sessionPathKey(path));
+		if (loaded && (loaded.getSnapshot().status !== 'idle' || !loaded.canEvict)) throw new Error('会话正在运行，请结束后再转移');
 		const text = await readFile(path, 'utf8');
 		const newline = text.indexOf('\n');
 		const header = JSON.parse(newline < 0 ? text : text.slice(0, newline)) as Record<string, unknown>;

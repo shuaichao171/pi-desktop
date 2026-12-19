@@ -1,9 +1,10 @@
 // 识别项目目录：未归属的空对话，第一条消息里写了目录时，在输入框上方弹出横幅；
-// 选择「转移」后等本轮回复结束，把对话复制到该项目、切换过去并删除临时会话。设置中默认开启，可关闭。
+// 选择「转移」后横幅立即消失、前台先把对话移入目标项目，后台等本轮回复结束再把记录复制到项目并删除临时会话。设置中默认开启，可关闭。
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { detectMessageProject, normalizeProjectAutoAssign, projectPathCandidates, setProjectAutoAssignEnabled } from '../packages/ui/src/projectAutoAssign.ts';
-import { useChatStore } from '../packages/ui/src/store.ts';
+import { backendWorkspaceForSession, displayWorkspaceForSession, useChatStore } from '../packages/ui/src/store.ts';
+import { operationFeedback } from '../packages/ui/src/operationFeedback.ts';
 import { sessionOpenMetrics } from '../packages/ui/src/sessionOpenMetrics.ts';
 
 const projects = ['E:\\ai-work2\\pi_desttop', 'E:\\ai-work2\\other', 'D:\\code\\app', 'D:\\code\\app\\packages\\web', '/home/me/site'];
@@ -60,33 +61,53 @@ const project = 'C:/projects/source';
 const temporary = 'C:/conversations/temp';
 const source = `${temporary}/current.jsonl`;
 const tick = async () => { for (let i = 0; i < 8; i += 1) await new Promise(resolve => setImmediate(resolve)); };
-function fixture({ cwd = temporary, messages = [], resolved = null, moveError = null } = {}) {
+function fixture({ cwd = temporary, messages = [], resolved = null, moveError = null, registerError = null, sessionLists = {} } = {}) {
 	const calls = [], prompts = [];
+	const knownWorkspaces = [project, temporary];
+	const lists = {
+		[temporary]: [{ path: `${temporary}/current.jsonl`, id: 'current', firstMessage: `${project} 审查项目`, modified: new Date().toISOString(), messageCount: 1 }],
+		[project]: [],
+		...sessionLists,
+	};
 	const bridge = {
-		listWorkspaces: async () => [project, temporary],
+		listWorkspaces: async () => [...knownWorkspaces],
 		listConversationWorkspaces: async () => [temporary],
 		getDefaultWorkspace: async () => temporary,
-		listSessions: async () => [],
-		listSessionsPage: async () => ({ sessions: [], total: 0, hasMore: false, revision: 1 }),
+		listSessions: async target => [...(lists[target] ?? [])],
+		listSessionsPage: async target => ({ sessions: [...(lists[target] ?? [])], total: (lists[target] ?? []).length, hasMore: false, revision: 1 }),
 		prompt: async text => { prompts.push(text); },
 		resolveProjectDirectory: async candidates => { calls.push(['resolve', candidates]); return resolved; },
+		registerProjectWorkspace: async target => {
+			calls.push(['register', target]);
+			if (registerError) throw new Error(registerError);
+			if (!knownWorkspaces.includes(target)) knownWorkspaces.push(target);
+			return target;
+		},
 		moveSessionToWorkspace: async (path, target) => {
 			calls.push(['move', path, target]);
 			if (moveError) throw new Error(moveError);
+			if (!knownWorkspaces.includes(target)) knownWorkspaces.push(target);
 			return { path: `${target}/current.jsonl`, cwd: target };
 		},
 		switchWorkspace: async target => { calls.push(['switchWorkspace', target]); },
+		removeWorkspace: async target => {
+			calls.push(['removeWorkspace', target]);
+			const idx = knownWorkspaces.indexOf(target);
+			if (idx >= 0) knownWorkspaces.splice(idx, 1);
+		},
 		switchSession: async path => {
 			calls.push(['switchSession', path]);
 			const target = path.slice(0, path.lastIndexOf('/'));
-			useChatStore.getState().handleEvent({ type: 'ready', cwd: target, sessionId: 'moved', sessionPath: path, model: 'model', modelProvider: 'provider',
+			const id = path === source ? 'current' : path.endsWith('/other.jsonl') ? 'other' : 'moved';
+			useChatStore.getState().handleEvent({ type: 'ready', cwd: target, sessionId: id, sessionPath: path, model: 'model', modelProvider: 'provider',
 				thinkingLevel: 'off', availableThinkingLevels: ['off'], contextUsage: null, messages: [], activities: [], fileChanges: [] });
 		},
 		deleteSession: async path => { calls.push(['delete', path]); },
 	};
 	useChatStore.setState({ bridge, cwd, sessionId: 'current', sessionPath: `${cwd}/current.jsonl`, status: 'idle',
-		workspaces: [project, temporary], conversationWorkspaces: [temporary], defaultWorkspace: temporary, messages });
-	return { bridge, calls, prompts };
+		workspaces: [...knownWorkspaces], conversationWorkspaces: [temporary], defaultWorkspace: temporary, messages,
+		sessionsByWorkspace: { [temporary]: [...lists[temporary]], [project]: [...lists[project]] } });
+	return { bridge, calls, prompts, lists, knownWorkspaces };
 }
 
 beforeEach(() => {
@@ -105,15 +126,27 @@ test('a message naming an opened project is sent where it is and offers a move',
 	assert.equal(host.calls.length, 0, 'opened projects match without asking the main process');
 });
 
-test('an accepted offer waits for the reply to finish, then moves, opens the copy and deletes the source', async () => {
+test('accepting during a reply dismisses the bar and moves the UI immediately, then relocates on disk once idle', async () => {
 	const host = fixture();
 	await useChatStore.getState().send(`${project} 审查项目`);
 	await tick();
 	useChatStore.getState().handleEvent({ type: 'status', status: 'busy' });
 	useChatStore.getState().acceptProjectOffer();
 	await tick();
-	assert.equal(useChatStore.getState().projectOffer.state, 'waiting');
-	assert.equal(host.calls.length, 0, 'nothing moves while the reply is still running');
+	// Banner is gone immediately and UI already shows the conversation inside the target project.
+	assert.equal(useChatStore.getState().projectOffer, null);
+	assert.equal(useChatStore.getState().pendingSessionMoves.length, 1);
+	assert.equal(useChatStore.getState().pendingSessionMoves[0].state, 'waiting');
+	assert.equal(displayWorkspaceForSession(useChatStore.getState().pendingSessionMoves, useChatStore.getState().cwd, useChatStore.getState().sessionPath, useChatStore.getState().sessionId), project);
+	assert.equal(useChatStore.getState().sessionsByWorkspace[temporary].some(s => s.path === source), false, 'removed from unassigned list immediately');
+	assert.equal(useChatStore.getState().sessionsByWorkspace[project].some(s => s.path === source), true, 'placed into target project immediately');
+	assert.equal(host.calls.length, 0, 'disk relocation waits while the reply is still running');
+	// Refreshing either workspace while running keeps the optimistic placement intact.
+	await useChatStore.getState().refreshWorkspaceSessions(temporary);
+	await useChatStore.getState().refreshWorkspaceSessions(project);
+	assert.equal(useChatStore.getState().sessionsByWorkspace[temporary].some(s => s.path === source), false);
+	assert.equal(useChatStore.getState().sessionsByWorkspace[project].some(s => s.path === source), true);
+	// Once the reply ends, backend relocates, opens the copy, transfers draft scope and deletes the source.
 	useChatStore.getState().handleEvent({ type: 'status', status: 'idle' });
 	await tick();
 	assert.deepEqual(host.calls.map(call => call[0]), ['move', 'switchWorkspace', 'switchSession', 'delete']);
@@ -122,9 +155,62 @@ test('an accepted offer waits for the reply to finish, then moves, opens the cop
 	assert.equal(useChatStore.getState().cwd, project);
 	assert.equal(useChatStore.getState().sessionPath, `${project}/current.jsonl`);
 	assert.equal(useChatStore.getState().projectOffer, null);
+	assert.equal(useChatStore.getState().pendingSessionMoves.length, 0);
+	assert.equal(useChatStore.getState().backgroundDraftTransfers.some(t => t.from.sessionPath === source && t.to.sessionPath === `${project}/current.jsonl`), true);
 });
 
-test('a folder that is not a project yet is checked on disk and offered as a new project', async () => {
+test('accepting an unregistered folder during a reply adds and registers the project immediately', async () => {
+	const host = fixture({ resolved: 'D:\\new\\app' });
+	await useChatStore.getState().send('D:\\new\\app 审查项目');
+	await tick();
+	assert.deepEqual(host.calls[0], ['resolve', ['D:\\new\\app']]);
+	assert.deepEqual(useChatStore.getState().projectOffer, { sessionId: 'current', directory: 'D:\\new\\app', registered: false, state: 'offered' });
+	useChatStore.getState().handleEvent({ type: 'status', status: 'busy' });
+	useChatStore.getState().acceptProjectOffer();
+	assert.equal(useChatStore.getState().projectOffer, null);
+	assert.equal(useChatStore.getState().workspaces.includes('D:\\new\\app'), true, 'new project appears in sidebar immediately');
+	assert.equal(useChatStore.getState().sessionsByWorkspace['D:\\new\\app']?.some(s => s.path === source), true);
+	await tick();
+	assert.deepEqual(host.calls[1], ['register', 'D:\\new\\app'], 'unregistered folder is persisted immediately while reply runs');
+	useChatStore.getState().handleEvent({ type: 'status', status: 'idle' });
+	await tick();
+	assert.equal(host.calls.some(call => call[0] === 'move' && call[1] === source && call[2] === 'D:\\new\\app'), true);
+	assert.equal(useChatStore.getState().pendingSessionMoves.length, 0);
+});
+
+test('switching away during a pending move routes re-selection to sourceCwd and finishes quietly in the background', async () => {
+	const otherWorkspace = 'C:/projects/other';
+	const otherPath = `${otherWorkspace}/other.jsonl`;
+	const host = fixture({ sessionLists: { [otherWorkspace]: [{ path: otherPath, id: 'other', firstMessage: 'other', modified: new Date().toISOString(), messageCount: 1 }] } });
+	host.knownWorkspaces.push(otherWorkspace);
+	useChatStore.setState({ workspaces: [...host.knownWorkspaces] });
+	await useChatStore.getState().send(`${project} 审查项目`);
+	await tick();
+	useChatStore.getState().handleEvent({ type: 'status', status: 'busy' });
+	useChatStore.getState().acceptProjectOffer();
+	await tick();
+	// Switch away to another conversation while the moved conversation keeps running in the background.
+	await useChatStore.getState().selectSession(otherWorkspace, otherPath);
+	assert.equal(useChatStore.getState().cwd, otherWorkspace);
+	assert.equal(useChatStore.getState().sessionPath, otherPath);
+	// Clicking the pending-moved row under `project` resolves to its real backend workspace (`temporary`).
+	assert.equal(backendWorkspaceForSession(useChatStore.getState().pendingSessionMoves, project, source), temporary);
+	await useChatStore.getState().selectSession(project, source);
+	assert.equal(host.calls.at(-2)[0], 'switchWorkspace');
+	assert.equal(host.calls.at(-2)[1], temporary);
+	// Switch back to `other`, then let the background conversation settle.
+	await useChatStore.getState().selectSession(otherWorkspace, otherPath);
+	const callsBeforeSettle = host.calls.length;
+	useChatStore.getState().handleEvent({ type: 'session-runtime', cwd: temporary, path: source, runtime: { phase: 'idle' } });
+	await tick();
+	const settleCalls = host.calls.slice(callsBeforeSettle).map(call => call[0]);
+	assert.deepEqual(settleCalls, ['move', 'delete'], 'background relocation never steals focus from the active conversation');
+	assert.equal(useChatStore.getState().cwd, otherWorkspace);
+	assert.equal(useChatStore.getState().sessionPath, otherPath);
+	assert.equal(useChatStore.getState().pendingSessionMoves.length, 0);
+});
+
+test('a folder that is not a project yet moves immediately when already idle', async () => {
 	const host = fixture({ resolved: 'D:\\new\\app' });
 	await useChatStore.getState().send('D:\\new\\app 审查项目');
 	await tick();
@@ -134,9 +220,10 @@ test('a folder that is not a project yet is checked on disk and offered as a new
 	await tick();
 	assert.deepEqual(host.calls[1], ['move', source, 'D:\\new\\app']);
 	assert.equal(useChatStore.getState().projectOffer, null);
+	assert.equal(useChatStore.getState().pendingSessionMoves.length, 0);
 });
 
-test('a failed move stays on the bar with its reason and can be retried or dismissed', async () => {
+test('a failed move rolls back and stays on the bar in foreground, or notifies with retry in background', async () => {
 	const host = fixture({ moveError: '会话文件不存在' });
 	await useChatStore.getState().send(`${project} 看看`);
 	await tick();
@@ -145,11 +232,78 @@ test('a failed move stays on the bar with its reason and can be retried or dismi
 	assert.equal(useChatStore.getState().projectOffer.state, 'failed');
 	assert.equal(useChatStore.getState().projectOffer.error, '会话文件不存在');
 	assert.equal(useChatStore.getState().cwd, temporary);
+	assert.equal(useChatStore.getState().pendingSessionMoves.length, 0);
+	assert.equal(useChatStore.getState().sessionsByWorkspace[temporary].some(s => s.path === source), true, 'rolled back to unassigned list');
 	useChatStore.getState().acceptProjectOffer();
 	await tick();
 	assert.equal(host.calls.filter(call => call[0] === 'move').length, 2, 'retry tries again');
 	useChatStore.getState().dismissProjectOffer();
 	assert.equal(useChatStore.getState().projectOffer, null);
+
+	// Background failure notifies via operationFeedback instead of hijacking the other conversation's bar.
+	const otherWorkspace = 'C:/projects/other';
+	const otherPath = `${otherWorkspace}/other.jsonl`;
+	const bgHost = fixture({ moveError: '磁盘只读' });
+	bgHost.knownWorkspaces.push(otherWorkspace);
+	useChatStore.setState({ workspaces: [...bgHost.knownWorkspaces] });
+	await useChatStore.getState().send(`${project} 看看`);
+	await tick();
+	useChatStore.getState().handleEvent({ type: 'status', status: 'busy' });
+	useChatStore.getState().acceptProjectOffer();
+	await useChatStore.getState().selectSession(otherWorkspace, otherPath);
+	useChatStore.getState().handleEvent({ type: 'session-runtime', cwd: temporary, path: source, runtime: { phase: 'idle' } });
+	await tick();
+	assert.equal(useChatStore.getState().projectOffer, null);
+	assert.equal(useChatStore.getState().pendingSessionMoves.length, 0);
+	const notice = operationFeedback.getSnapshot().find(item => item.id === `project-offer:${source}`);
+	assert.ok(notice && notice.kind === 'error' && notice.title.includes('磁盘只读') && typeof notice.retry === 'function');
+	operationFeedback.dismiss(`project-offer:${source}`);
+});
+
+test('removing the target project cancels a pending move and restores the session row', async () => {
+	const host = fixture();
+	await useChatStore.getState().send(`${project} 审查项目`);
+	await tick();
+	useChatStore.getState().handleEvent({ type: 'status', status: 'busy' });
+	useChatStore.getState().acceptProjectOffer();
+	assert.equal(useChatStore.getState().pendingSessionMoves.length, 1);
+	await useChatStore.getState().removeWorkspace(project);
+	assert.equal(useChatStore.getState().pendingSessionMoves.length, 0);
+	assert.equal(useChatStore.getState().sessionsByWorkspace[temporary].some(s => s.path === source), true);
+	useChatStore.getState().handleEvent({ type: 'status', status: 'idle' });
+	await tick();
+	assert.equal(host.calls.some(call => call[0] === 'move'), false, 'cancelled move never executes after project removal');
+});
+
+test('a second turn started while disk copy is in flight discards the stale copy and retries when settled', async () => {
+	const host = fixture();
+	let resolveFirstMove;
+	let moveCount = 0;
+	host.bridge.moveSessionToWorkspace = async (path, target) => {
+		host.calls.push(['move', path, target]);
+		moveCount += 1;
+		if (moveCount === 1) {
+			await new Promise(resolve => { resolveFirstMove = resolve; });
+		}
+		return { path: `${target}/current.jsonl`, cwd: target };
+	};
+	await useChatStore.getState().send(`${project} 审查项目`);
+	await tick();
+	useChatStore.getState().acceptProjectOffer();
+	// While the first copy is in flight, a new turn begins.
+	useChatStore.getState().handleEvent({ type: 'status', status: 'busy' });
+	resolveFirstMove();
+	await tick();
+	assert.deepEqual(host.calls.map(call => call[0]), ['move', 'delete'], 'stale copy is deleted instead of switching away from the new turn');
+	assert.deepEqual(host.calls[1], ['delete', `${project}/current.jsonl`]);
+	assert.equal(useChatStore.getState().pendingSessionMoves[0]?.state, 'waiting');
+	assert.equal(useChatStore.getState().cwd, temporary);
+	// When the second turn settles, the relocation completes normally.
+	useChatStore.getState().handleEvent({ type: 'status', status: 'idle' });
+	await tick();
+	assert.equal(moveCount, 2);
+	assert.equal(useChatStore.getState().cwd, project);
+	assert.equal(useChatStore.getState().pendingSessionMoves.length, 0);
 });
 
 test('no offer when the setting is off, the message has no folder, or the conversation is not new and unassigned', async () => {

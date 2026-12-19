@@ -28,6 +28,7 @@ export function LoadedSessionsRegion({ titleFor, projectNameFor, indicatorFor, o
 	const currentPath = useChatStore((s) => s.sessionPath);
 	const currentBusy = useChatStore((s) => s.status === 'busy');
 	const runtimes = useChatStore((s) => s.sessionRuntimes);
+	const pendingSessionMoves = useChatStore((s) => s.pendingSessionMoves);
 	const paneHeld = new Set(panes.map((pane) => pane.sessionPath).filter(Boolean));
 	const rows: Row[] = [
 		...main.filter((entry) => !paneHeld.has(entry.path)).map((entry): Row => ({
@@ -77,7 +78,8 @@ export function LoadedSessionsRegion({ titleFor, projectNameFor, indicatorFor, o
 			{rows.map((row) => {
 				const active = row.kind === 'main' && row.path === currentPath;
 				const title = titleFor(row.path);
-				const project = projectNameFor?.(row.cwd) ?? null;
+				const effectiveCwd = (row.path ? pendingSessionMoves?.find((move) => move.sourcePath === row.path)?.targetCwd : undefined) ?? row.cwd;
+				const project = projectNameFor?.(effectiveCwd) ?? null;
 				const indicator = indicatorFor?.(row.path) ?? null;
 				const leading = indicator?.kind === 'subagents'
 					? <Icon name="subagents" className="pd-session-spinner is-subagents" width="13" height="13" />

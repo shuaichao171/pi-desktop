@@ -61,6 +61,21 @@ export function removeLoadedSession(path: string): void {
 	publish({ ...state, main: state.main.filter((item) => item.path !== path) }, true);
 }
 
+/** Updates a loaded conversation in place when its file moves into another workspace. */
+export function replaceLoadedSession(oldPath: string, next: LoadedSessionEntry): boolean {
+	if (!state.main.some((item) => item.path === oldPath)) return false;
+	const replaced: LoadedSessionEntry[] = [];
+	const seen = new Set<string>();
+	for (const item of state.main) {
+		const entry = item.path === oldPath ? { cwd: next.cwd, path: next.path } : item;
+		if (seen.has(entry.path)) continue;
+		seen.add(entry.path);
+		replaced.push(entry);
+	}
+	publish({ ...state, main: replaced }, true);
+	return true;
+}
+
 export function setLoadedPanes(panes: UiSplitPaneState[]): void {
 	publish({ ...state, panes: panes.map((pane) => ({ ...pane })) }, false);
 }

@@ -1563,7 +1563,7 @@ const mainOnlyChannels = new Set<string>([
 	IPC_CHANNELS.appRelaunch, IPC_CHANNELS.windowClosePromptResponse, IPC_CHANNELS.windowClosePromptAck,
 	IPC_CHANNELS.splitPaneOpen, IPC_CHANNELS.splitPaneSetBounds, IPC_CHANNELS.splitPaneList, IPC_CHANNELS.splitPaneDescribe,
 	IPC_CHANNELS.agentLoadSession, IPC_CHANNELS.agentUnloadSession,
-	IPC_CHANNELS.workspacePick, IPC_CHANNELS.workspaceProjectsDirectory, IPC_CHANNELS.workspaceCreateProject, IPC_CHANNELS.workspaceAddDropped, IPC_CHANNELS.workspaceResolveProjectCandidate,
+	IPC_CHANNELS.workspacePick, IPC_CHANNELS.workspaceProjectsDirectory, IPC_CHANNELS.workspaceCreateProject, IPC_CHANNELS.workspaceAddDropped, IPC_CHANNELS.workspaceResolveProjectCandidate, IPC_CHANNELS.workspaceRegisterProject,
 	IPC_CHANNELS.workspaceSwitch, IPC_CHANNELS.workspaceDefault, IPC_CHANNELS.workspaceRemove, IPC_CHANNELS.workspaceListPinned, IPC_CHANNELS.workspaceSetPinned,
 	IPC_CHANNELS.pluginCatalog, IPC_CHANNELS.pluginMutate, IPC_CHANNELS.pluginPreview, IPC_CHANNELS.pluginRevealPath, IPC_CHANNELS.pluginPickDirectory, IPC_CHANNELS.pluginDiscover,
 	IPC_CHANNELS.agentSetExtensionEnabled, PLUGIN_UPDATE_CHANNELS.checkPluginUpdate,
@@ -2383,6 +2383,15 @@ export function registerIpc(options: {
 	handleRendererInvoke(IPC_CHANNELS.workspaceAddDropped, (_event, paths: unknown) => registerExplicitWorkspaces(paths));
 	handleRendererInvoke(IPC_CHANNELS.workspaceResolveProjectCandidate, async (_event, candidates: unknown) =>
 		resolveProjectCandidate(candidates, await projectCandidateExclusions()));
+	handleRendererInvoke(IPC_CHANNELS.workspaceRegisterProject, (event, cwd: unknown) => queueWorkspaceActivation(async () => {
+		const win = invokingWindow(event);
+		if (event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid workspace-register sender');
+		const directory = await resolveProjectCandidate([cwd], await projectCandidateExclusions());
+		if (!directory) throw new Error('项目目录无效');
+		const [project] = await registerExplicitWorkspaces([directory]);
+		if (!project) throw new Error('项目目录无效');
+		return project;
+	}));
 	handleRendererInvoke(IPC_CHANNELS.workspaceListPinned, () => listPinnedWorkspaces());
 	handleRendererInvoke(IPC_CHANNELS.workspaceSetPinned, (_event, cwds: unknown) => setPinnedWorkspaces(cwds));
 	handleRendererInvoke(IPC_CHANNELS.agentListSessionGroups, () => groups.list());
@@ -2574,14 +2583,22 @@ export function registerIpc(options: {
 		const pending = await prepareSideChatsForMove({ cwd: owner, sessionId: header.id });
 		if (pending) return pending;
 		const moved = await agentService.relocateSession(source, owner, project);
+		const activePath = (await agentService.getSnapshot()).sessionPath;
+		const movingActive = activePath !== null && workspaceKey(activePath) === workspaceKey(source);
 		sessionOwnerByPath.set(moved, project);
 		invalidateSessionListing(owner);
 		invalidateSessionListing(project);
 		await withSessionMeta(async (meta) => {
 			const previous = meta[source];
 			if (!previous) return;
-			const { unread: _unread, unreadAt: _unreadAt, ...kept } = previous;
-			meta[moved] = kept;
+			if (movingActive) {
+				const { unread: _unread, unreadAt: _unreadAt, ...kept } = previous;
+				meta[moved] = kept;
+			} else {
+				// A background conversation may have finished while the user worked elsewhere:
+				// preserve its unread marker so the moved row still signals the finished reply.
+				meta[moved] = { ...previous };
+			}
 			await saveSessionMeta(meta);
 		});
 		movingParents.set(header.id, { source, target: moved, cwd: owner });

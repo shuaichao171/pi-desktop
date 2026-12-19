@@ -95,6 +95,7 @@ export function ConversationSummary({
 }) {
 	const { t } = useT();
 	const bridge = useChatStore((s) => s.bridge);
+	const runtimeCwd = useChatStore((s) => s.cwd);
 	const subagentFleet = useChatStore((s) => s.subagentFleet);
 	const activities = useChatStore((s) => s.activities);
 	const fileChanges = useChatStore((s) => s.fileChanges);
@@ -150,7 +151,7 @@ export function ConversationSummary({
 		refreshGit();
 		// The dock can stay open across checkouts, commits and external file edits.
 		const unsubscribe = bridge?.onWorkspaceChanged?.((event) => {
-			if (event.cwd === cwd && event.git) refreshGit();
+			if ((event.cwd === cwd || event.cwd === runtimeCwd) && event.git) refreshGit();
 		});
 		const mcpBridge = bridge as (typeof bridge & Partial<McpFeaturesBridge>) | null;
 		if (typeof mcpBridge?.getMcpSnapshot === 'function') {
@@ -164,7 +165,7 @@ export function ConversationSummary({
 			setSourcesLoading(false);
 		}
 		return () => { cancelled = true; unsubscribe?.(); };
-	}, [keepSnapshot, bridge, cwd, sessionId, fileChanges]);
+	}, [keepSnapshot, bridge, cwd, runtimeCwd, sessionId, fileChanges]);
 
 	const subagentRows = useMemo<SummarySubagentRow[]>(() => {
 		const rows: SummarySubagentRow[] = [];

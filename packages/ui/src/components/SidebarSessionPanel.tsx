@@ -170,6 +170,9 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const workspaceNavigationPending = useChatStore((s) => s.navigationPending);
 	const sessionId = useChatStore((s) => s.sessionId);
 	const sessionPath = useChatStore((s) => s.sessionPath);
+	const displayCwd = useChatStore((s) =>
+		s.pendingSessionMoves?.find((move) => (s.sessionPath ? move.sourcePath === s.sessionPath : Boolean(s.sessionId) && move.sessionId === s.sessionId))?.targetCwd ?? s.cwd,
+	);
 	const hasUserMessage = useChatStore((s) => s.messages.some((message) => message.role === 'user'));
 	// The draft row is titled like saved rows: its first message's first line.
 	const unsavedTitle = useChatStore((s) => s.messages.find((message) => message.role === 'user')?.text.trim().split(/\r?\n/)[0] ?? '');
@@ -255,9 +258,9 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	}, [cwd, workspaces, defaultWorkspace]);
 	const projectPaths = useMemo(() => sidebarProjectPaths(workspaces, null, conversationWorkspaces), [workspaces, conversationWorkspaces]);
 	const currentProject = useMemo(() => {
-		const key = sidebarWorkspaceKey(cwd);
+		const key = sidebarWorkspaceKey(displayCwd);
 		return projectPaths.find(path => sidebarWorkspaceKey(path) === key);
-	}, [projectPaths, cwd]);
+	}, [projectPaths, displayCwd]);
 	useEffect(() => { projectMetadata.sync(projectPaths, currentProject ?? ''); }, [projectMetadata, projectPaths, currentProject]);
 	const projectDisplayName = (workspace: string) => projectNicknames[workspace]?.nickname || workspaceName(workspace);
 	const [barCssDraft, setBarCssDraft] = useState<string | null>(null);
@@ -419,7 +422,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	useLayoutEffect(() => {
 		if (!visible || alternateViewOpen || focusedChats || !sessionPath || !scrollRef.current) return;
 		return revealActiveSession(scrollRef.current, sessionPath);
-	}, [visible, alternateViewOpen, focusedChats, archived, sessionPath, cwd]);
+	}, [visible, alternateViewOpen, focusedChats, archived, sessionPath, displayCwd]);
 	// --- Scroll edge fade (zcode WorkspaceSidebar) --------------------------------
 	// 对滚动容器直接应用 CSS mask(而非 overlay):上/下 32px 渐隐,滚到边界立即消失。
 	const [showScrollTopMask, setShowScrollTopMask] = useState(false);
@@ -1094,7 +1097,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		// zcode keeps selection local: a slow in-flight switch never blocks a new click.
 		// Store navigation generations discard stale results; the agent queues the newest
 		// navigation while an older one finishes loading, so every click stays responsive.
-		if (session.workspace === cwd && session.path === sessionPath) {
+		if (session.workspace === displayCwd && session.path === sessionPath) {
 			// Clicking the current session still leaves an alternate view
 			// (automations/plugins) so route the click back to the conversation.
 			onNavigate();
@@ -1129,7 +1132,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	}
 	const titleOf = (session: SidebarSession) => session.name?.trim() || session.firstMessage.trim().split(/\r?\n/)[0] || t('sidebar.unnamed');
 	function renderSession(session: SidebarSession, container: string | null) {
-		const active = !alternateViewOpen && session.workspace === cwd && session.path === sessionPath;
+		const active = !alternateViewOpen && session.workspace === displayCwd && session.path === sessionPath;
 		const title = titleOf(session);
 		const pinLabel = t(session.pinned ? 'sidebar.unpinSession' : 'sidebar.pinSession');
 		const archiveLabel = t(session.archived ? 'sidebar.unarchiveSession' : 'sidebar.archiveSession');
@@ -1248,7 +1251,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		}
 		const bar = options.workspace ? projectBarStyle(projectBars[options.workspace]) : null;
 		const anim = options.workspace ? PROJECT_BAR_ANIMS.find((item) => item.id === projectAnims[options.workspace!]) : undefined;
-		return <section className={`pd-sidebar-group${key === 'pinned' ? ' is-pinned' : ''}${options.group ? ' is-custom' : ''}${options.workspace === cwd ? ' is-current' : ''}${isDraggedProject ? ' is-project-drag-source' : ''}${bar ? ' has-project-bar' : ''}${anim ? ' has-anim-bar' : ''}`} key={key} data-section-key={key} data-project-path={options.workspace} data-project-drop={projectDrop} style={{ '--pd-group-color': color, ...(bar ? { '--pd-project-bar': bar.background, '--pd-project-bar-text': bar.light ? '#1f2430' : '#ffffff' } : {}), ...(anim ? { '--pd-bar-anim': anim.animation, '--pd-bar-size': anim.size } : {}) } as CSSProperties}>
+		return <section className={`pd-sidebar-group${key === 'pinned' ? ' is-pinned' : ''}${options.group ? ' is-custom' : ''}${options.workspace === displayCwd ? ' is-current' : ''}${isDraggedProject ? ' is-project-drag-source' : ''}${bar ? ' has-project-bar' : ''}${anim ? ' has-anim-bar' : ''}`} key={key} data-section-key={key} data-project-path={options.workspace} data-project-drop={projectDrop} style={{ '--pd-group-color': color, ...(bar ? { '--pd-project-bar': bar.background, '--pd-project-bar-text': bar.light ? '#1f2430' : '#ffffff' } : {}), ...(anim ? { '--pd-bar-anim': anim.animation, '--pd-bar-size': anim.size } : {}) } as CSSProperties}>
 			<div className="pd-sidebar-group-heading" data-drag-heading={droppable ? key : undefined} data-drag-container={droppable ? key : undefined} onContextMenu={menuTarget ? (event) => {
 				event.preventDefault(); event.stopPropagation();
 				openSectionMenu(event.currentTarget, { x: event.clientX, y: event.clientY });
@@ -1350,7 +1353,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	function sessionBusy(session: SidebarSession) {
 		const phase = sessionRuntimes[sessionRuntimeKey(session.workspace, session.path)]?.phase;
 		return phase === 'running' || phase === 'waiting-input' || phase === 'waiting-approval'
-			|| session.workspace === cwd && session.path === sessionPath && status !== 'idle';
+			|| session.workspace === displayCwd && session.path === sessionPath && status !== 'idle';
 	}
 	function openInNewWindow(session: SidebarSession) {
 		setPopup(null);
@@ -1660,7 +1663,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 					const activeCount = projectSessions.filter((session) => {
 						const phase = sessionRuntimes[sessionRuntimeKey(workspace, session.path)]?.phase;
 						return phase === 'running' || phase === 'waiting-input' || phase === 'waiting-approval';
-					}).length + (workspace === cwd && !sessionPath && (status === 'busy' || status === 'starting') ? 1 : 0);
+					}).length + (workspace === displayCwd && !sessionPath && (status === 'busy' || status === 'starting') ? 1 : 0);
 					setProjectRemovalTarget({ summary: { workspace, name: projectDisplayName(workspace), sessionCount: projectSessions.length, activeCount }, anchor });
 					setPopup(null);
 				} })}

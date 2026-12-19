@@ -10,7 +10,8 @@ function folderName(path: string): string {
 /**
  * Bar above the composer when the first message of an unassigned conversation
  * names a folder: explains what was detected and offers to move the conversation
- * there. It never blocks the conversation; accepting moves it once the reply ends.
+ * there. Accepting dismisses the bar and moves the conversation in the UI at
+ * once while the backend completes the transcript relocation once idle.
  */
 export function ProjectOfferBar() {
 	const { t } = useT();

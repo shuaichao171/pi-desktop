@@ -17,6 +17,7 @@ import { mergeConversationRuns } from './conversationRuns.ts';
 import { operationFeedback } from './operationFeedback.ts';
 import { detectMessageProject, getProjectAutoAssignEnabled, projectPathCandidates } from './projectAutoAssign.ts';
 import { sidebarProjectPaths, sidebarWorkspaceKey } from './sidebarOrganization.ts';
+import { getLoadedSessions, replaceLoadedSession } from './loadedSessions.ts';
 import { readModelCatalogCache, writeModelCatalogCache, type ModelCatalogSnapshot } from './modelCatalogCache.ts';
 import { buildSideQuestionContext } from './sideQuestionContext.ts';
 import type { UiAgentError, UiSideQuestion } from '@pidesktop/shared';
@@ -70,6 +71,58 @@ export interface ProjectOffer {
 	registered: boolean;
 	state: 'offered' | 'waiting' | 'moving' | 'failed';
 	error?: string;
+}
+
+/**
+ * An accepted project move whose conversation is already shown inside `targetCwd`
+ * in the UI while the backend waits for the live turn to finish before copying
+ * the transcript on disk and removing the temporary source.
+ */
+export interface PendingSessionMove {
+	id: string;
+	sessionId: string;
+	sourceCwd: string;
+	sourcePath: string | null;
+	targetCwd: string;
+	registered: boolean;
+	state: 'waiting' | 'moving';
+	/** Latest sidebar summary captured from `sourceCwd` (or synthesized until listed). */
+	row?: UiSessionSummary;
+}
+
+/** Find a pending relocation matching a session path (or sessionId before its path is known). */
+export function findPendingSessionMove(
+	moves: readonly PendingSessionMove[],
+	identity: { sessionPath?: string | null; sessionId?: string | null },
+): PendingSessionMove | undefined {
+	if (identity.sessionPath) {
+		const byPath = moves.find((move) => move.sourcePath === identity.sessionPath);
+		if (byPath) return byPath;
+	}
+	if (identity.sessionId) {
+		return moves.find((move) => move.sessionId === identity.sessionId);
+	}
+	return undefined;
+}
+
+/** Workspace where a session should be displayed (its target project while a move is pending). */
+export function displayWorkspaceForSession(
+	moves: readonly PendingSessionMove[],
+	cwd: string,
+	sessionPath: string | null,
+	sessionId?: string | null,
+): string {
+	return findPendingSessionMove(moves, { sessionPath, sessionId })?.targetCwd ?? cwd;
+}
+
+/** Real backend workspace owning a session (its source workspace while a move is pending on disk). */
+export function backendWorkspaceForSession(
+	moves: readonly PendingSessionMove[],
+	cwd: string,
+	sessionPath: string | null,
+): string {
+	if (!sessionPath) return cwd;
+	return moves.find((move) => move.sourcePath === sessionPath)?.sourceCwd ?? cwd;
 }
 
 /** Identity of the content on screen, independent of the selected or live session. */
@@ -185,6 +238,8 @@ interface ChatState {
 	backgroundDraftTransfers: Array<{ requestId: number; from: UiInputScope; to: UiInputScope; draft?: { text: string; attachments: UiAttachment[] } }>;
 	/** A project directory found in the first message of an unassigned conversation, shown above the composer. */
 	projectOffer: ProjectOffer | null;
+	/** Accepted moves already reflected in the UI while waiting for their turn to settle on disk. */
+	pendingSessionMoves: PendingSessionMove[];
 	/** Aside Q&A records of the loaded conversation, keyed to turn anchors (never in the Pi transcript). */
 	sideQuestions: UiSideQuestion[];
 	/** The turn whose inline aside input is open; editOfId pre-fills a re-ask of that record. */
@@ -303,6 +358,8 @@ let unsubscribeAgentEvent: (() => void) | null = null;
 let unsubscribeSideQuestions: (() => void) | null = null;
 let bridgeGeneration = 0;
 let historyLoadRequest = 0;
+let pendingMoveSequence = 0;
+let relocateDraftTransferSequence = 0;
 // Bumped whenever a ready event lands or a failed navigation rolls back: an
 // in-flight session peek that resolves after that point no longer matters (its
 // switch already ended) and must never paint over the settled conversation.
@@ -498,6 +555,7 @@ const store = createStore<ChatState>((set, get) => ({
 	draftTransfer: null,
 	backgroundDraftTransfers: [],
 	projectOffer: null,
+	pendingSessionMoves: [],
 	sideQuestions: [],
 	sideQuestionTarget: null,
 
@@ -711,7 +769,7 @@ modelProviders: [...get().modelProviders],
 					cwd: event.cwd,
 					sessionId: null,
 					sessionPath: pendingSelection,
-					sessions: get().sessionsByWorkspace[event.cwd] ?? [],
+					sessions: get().sessionsByWorkspace[displayWorkspaceForSession(get().pendingSessionMoves, event.cwd, pendingSelection)] ?? [],
 					// zcode no-blank-out: reset only re-scopes the view. The previous
 					// conversation, its queue and change cards stay rendered until the
 					// paired ready replaces them wholesale — clearing here made every
@@ -730,18 +788,44 @@ modelProviders: [...get().modelProviders],
 				const pending = currentPreparedInput();
 				if (pending?.dispatched) pending.runtimeStatus = event.status;
 				const previousStatus = get().status;
-				set((state) => ({
-					status: event.status, statusMessage: event.message, retryAttempt: event.attempt, retryMaxAttempts: event.maxAttempts,
-					...(event.status === 'error' ? {
-						runs: state.runs.map(run => run.status === 'running' ? { ...run, status: 'interrupted' as const, finishedAt: null } : run),
-						messages: state.messages.map((message) => message.status === 'streaming' ? {
-							...message, status: 'error' as const, errorMessage: event.message ?? message.errorMessage,
-							thinkingStatus: message.thinkingStatus === 'streaming' ? 'error' as const : message.thinkingStatus,
-						} : message),
-						activities: state.activities.map((activity) => activity.status === 'running'
-							? { ...activity, status: 'interrupted' as const } : activity),
-					} : {}),
-				}));
+				set((state) => {
+					const next: Partial<ChatState> = {
+						status: event.status, statusMessage: event.message, retryAttempt: event.attempt, retryMaxAttempts: event.maxAttempts,
+						...(event.status === 'error' ? {
+							runs: state.runs.map(run => run.status === 'running' ? { ...run, status: 'interrupted' as const, finishedAt: null } : run),
+							messages: state.messages.map((message) => message.status === 'streaming' ? {
+								...message, status: 'error' as const, errorMessage: event.message ?? message.errorMessage,
+								thinkingStatus: message.thinkingStatus === 'streaming' ? 'error' as const : message.thinkingStatus,
+							} : message),
+							activities: state.activities.map((activity) => activity.status === 'running'
+								? { ...activity, status: 'interrupted' as const } : activity),
+						} : {}),
+					};
+					const activeMove = findPendingSessionMove(state.pendingSessionMoves, { sessionPath: state.sessionPath, sessionId: state.sessionId });
+					if (activeMove?.sourcePath && (event.status === 'busy' || event.status === 'idle')) {
+						const sourceKey = sessionRuntimeKey(activeMove.sourceCwd, activeMove.sourcePath);
+						const targetKey = sessionRuntimeKey(activeMove.targetCwd, activeMove.sourcePath);
+						const existing = state.sessionRuntimes[sourceKey];
+						// Keep mirrored runtime in sync when a status flip arrives without a separate session-runtime event.
+						const runtime: UiSessionRuntimeState | undefined = event.status === 'busy'
+							? (existing && existing.phase !== 'idle' ? existing : { phase: 'running' })
+							: (existing?.phase === 'running' ? { ...existing, phase: 'idle' } : existing);
+						if (runtime) {
+							const sessionRuntimes = { ...state.sessionRuntimes, [sourceKey]: runtime, [targetKey]: runtime };
+							const targetList = state.sessionsByWorkspace[activeMove.targetCwd];
+							const updatedTarget = targetList ? mergeRuntimeStates(activeMove.targetCwd, targetList, sessionRuntimes) : undefined;
+							next.sessionRuntimes = sessionRuntimes;
+							if (activeMove.row) {
+								next.pendingSessionMoves = state.pendingSessionMoves.map((item) => item.id === activeMove.id ? { ...item, row: { ...item.row!, runtime } } : item);
+							}
+							if (updatedTarget) {
+								next.sessionsByWorkspace = { ...state.sessionsByWorkspace, [activeMove.targetCwd]: updatedTarget };
+								if (currentDisplayCwd(state) === activeMove.targetCwd) next.sessions = updatedTarget;
+							}
+						}
+					}
+					return next;
+				});
 				if (event.status === 'idle' && previousStatus !== 'idle') void get().refreshSessions();
 				return;
 			}
@@ -770,7 +854,7 @@ modelProviders: [...get().modelProviders],
 						availableThinkingLevels: event.availableThinkingLevels,
 						contextUsage: event.contextUsage ? { ...event.contextUsage } : null,
 						cwd: event.cwd,
-						sessions: get().sessionsByWorkspace[event.cwd] ?? [],
+						sessions: get().sessionsByWorkspace[displayWorkspaceForSession(get().pendingSessionMoves, event.cwd, event.sessionPath, event.sessionId)] ?? [],
 						sessionId: event.sessionId,
 						sessionPath: event.sessionPath,
 						// The painted preview proved identical, so it is now authoritative: the
@@ -819,7 +903,7 @@ modelProviders: [...get().modelProviders],
 					availableThinkingLevels: event.availableThinkingLevels,
 					contextUsage: event.contextUsage ? { ...event.contextUsage } : null,
 					cwd: event.cwd,
-					sessions: get().sessionsByWorkspace[event.cwd] ?? [],
+					sessions: get().sessionsByWorkspace[displayWorkspaceForSession(get().pendingSessionMoves, event.cwd, event.sessionPath, event.sessionId)] ?? [],
 					sessionId: event.sessionId,
 					sessionPath: event.sessionPath,
 					// Authoritative content replaced any painted preview; the transcript's
@@ -1002,13 +1086,31 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 			case 'session-runtime': {
 				set((state) => {
 					const sessionRuntimes = { ...state.sessionRuntimes, [sessionRuntimeKey(event.cwd, event.path)]: event.runtime };
-					const cached = state.sessionsByWorkspace[event.cwd];
-					const sessions = cached ? mergeRuntimeStates(event.cwd, cached, sessionRuntimes) : undefined;
-					return { sessionRuntimes, ...(sessions ? { sessionsByWorkspace: { ...state.sessionsByWorkspace, [event.cwd]: sessions }, ...(state.cwd === event.cwd ? { sessions } : {}) } : {}) };
+					const move = state.pendingSessionMoves.find((item) => item.sourcePath === event.path);
+					if (move) sessionRuntimes[sessionRuntimeKey(move.targetCwd, event.path)] = event.runtime;
+					let sessionsByWorkspace = state.sessionsByWorkspace;
+					let changed = false;
+					for (const workspace of move ? [event.cwd, move.targetCwd] : [event.cwd]) {
+						const cached = sessionsByWorkspace[workspace];
+						if (!cached) continue;
+						if (!changed) { sessionsByWorkspace = { ...sessionsByWorkspace }; changed = true; }
+						sessionsByWorkspace[workspace] = mergeRuntimeStates(workspace, cached, sessionRuntimes);
+					}
+					const pendingSessionMoves = move?.row
+						? state.pendingSessionMoves.map((item) => item.id === move.id ? { ...item, row: { ...item.row!, runtime: event.runtime } } : item)
+						: state.pendingSessionMoves;
+					const displayCwd = currentDisplayCwd(state);
+					return {
+						sessionRuntimes,
+						...(move?.row ? { pendingSessionMoves } : {}),
+						...(changed ? { sessionsByWorkspace, ...(sessionsByWorkspace[displayCwd] ? { sessions: sessionsByWorkspace[displayCwd] } : {}) } : {}),
+					};
 				});
 				// A newly persisted background conversation may not have a row yet (including one started from mobile in a new folder).
 				if (!get().workspaces.includes(event.cwd) && !get().conversationWorkspaces.includes(event.cwd)) void get().refreshWorkspaces();
-				if (!get().sessionsByWorkspace[event.cwd]?.some((session) => session.path === event.path)) void get().refreshWorkspaceSessions(event.cwd);
+				const movedTarget = get().pendingSessionMoves.find((item) => item.sourcePath === event.path)?.targetCwd;
+				const lookupWorkspace = movedTarget ?? event.cwd;
+				if (!get().sessionsByWorkspace[lookupWorkspace]?.some((session) => session.path === event.path)) void get().refreshWorkspaceSessions(event.cwd);
 				return;
 			}
 			case 'subagent-fleet':
@@ -1120,7 +1222,8 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 			const conversationWorkspaces = automaticDirectories ?? (defaultWorkspace ? [defaultWorkspace] : []);
 			if (get().bridge !== bridge || request !== workspacesRequest) return;
 			const current = get();
-			const paths = current.cwd && !workspaces.includes(current.cwd) ? [current.cwd, ...workspaces] : workspaces;
+			const basePaths = current.cwd && !workspaces.includes(current.cwd) ? [current.cwd, ...workspaces] : workspaces;
+			const paths = mergePendingMoveWorkspaces(basePaths, current.pendingSessionMoves);
 			set({
 				workspaces: stablePaths(current.workspaces, paths),
 				conversationWorkspaces: stablePaths(current.conversationWorkspaces, conversationWorkspaces),
@@ -1168,19 +1271,43 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 		}
 		if (get().bridge !== bridge) return;
 		sessionListRequests.set(cwd, (sessionListRequests.get(cwd) ?? 0) + 1);
-		set((state) => ({
-			workspaces: state.workspaces.filter((path) => path !== cwd),
-			sessionsByWorkspace: Object.fromEntries(Object.entries(state.sessionsByWorkspace).filter(([path]) => path !== cwd)),
-			workspaceSessionRequests: Object.fromEntries(Object.entries(state.workspaceSessionRequests).filter(([path]) => path !== cwd)),
-			sessionRuntimes: Object.fromEntries(Object.entries(state.sessionRuntimes).filter(([key]) => !key.startsWith(`${JSON.stringify([cwd]).slice(0, -1)},`))),
-		}));
+		const cancelledSources = new Set<string>();
+		set((state) => {
+			const removedKey = sidebarWorkspaceKey(cwd);
+			const remainingMoves: PendingSessionMove[] = [];
+			const nextSessionsByWorkspace: Record<string, UiSessionSummary[]> = {};
+			for (const [path, list] of Object.entries(state.sessionsByWorkspace)) {
+				if (path !== cwd) nextSessionsByWorkspace[path] = list;
+			}
+			for (const move of state.pendingSessionMoves) {
+				if (sidebarWorkspaceKey(move.targetCwd) === removedKey) {
+					if (move.sourceCwd) cancelledSources.add(move.sourceCwd);
+					if (move.row && move.sourceCwd && Object.hasOwn(nextSessionsByWorkspace, move.sourceCwd)) {
+						nextSessionsByWorkspace[move.sourceCwd] = upsertSessionRow(nextSessionsByWorkspace[move.sourceCwd]!, move.row);
+					}
+					continue;
+				}
+				remainingMoves.push(move);
+			}
+			const nextDisplayCwd = displayWorkspaceForSession(remainingMoves, state.cwd, state.sessionPath, state.sessionId);
+			return {
+				workspaces: state.workspaces.filter((path) => path !== cwd),
+				pendingSessionMoves: remainingMoves,
+				sessionsByWorkspace: nextSessionsByWorkspace,
+				...(nextSessionsByWorkspace[nextDisplayCwd] ? { sessions: nextSessionsByWorkspace[nextDisplayCwd] } : {}),
+				workspaceSessionRequests: Object.fromEntries(Object.entries(state.workspaceSessionRequests).filter(([path]) => path !== cwd)),
+				sessionRuntimes: Object.fromEntries(Object.entries(state.sessionRuntimes).filter(([key]) => !key.startsWith(`${JSON.stringify([cwd]).slice(0, -1)},`))),
+			};
+		});
+		for (const sourceCwd of cancelledSources) void get().refreshWorkspaceSessions(sourceCwd);
 		await get().refreshWorkspaces();
 	},
 
 	async updateSessionMeta(path, patch) {
 		const { bridge, cwd, sessionId, navigationRequestId } = get();
 		if (!bridge) return;
-		const workspace = Object.entries(get().sessionsByWorkspace).find(([, sessions]) => sessions.some((session) => session.path === path))?.[0] ?? cwd;
+		const pendingMove = get().pendingSessionMoves.find((item) => item.sourcePath === path);
+		const workspace = pendingMove?.sourceCwd ?? Object.entries(get().sessionsByWorkspace).find(([, sessions]) => sessions.some((session) => session.path === path))?.[0] ?? cwd;
 		const isCurrent = () => currentSessionNavigation(bridge, navigationRequestId) && get().cwd === cwd && get().sessionId === sessionId;
 		// zcode setOverlay semantics: boolean flags flip in the cached lists
 		// immediately, persistence converges through the authoritative refetch,
@@ -1223,6 +1350,10 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 			await bridge.deleteSession(path);
 			// Deleted conversations must not resurface from the keep-warm cache.
 			sessionConversationPreviews.delete(path);
+			set((state) => {
+				const remaining = state.pendingSessionMoves.filter((move) => move.sourcePath !== path);
+				return remaining.length === state.pendingSessionMoves.length ? {} : { pendingSessionMoves: remaining };
+			});
 		} catch (error) {
 			pendingSessionDeletions.delete(path);
 			if (get().bridge === bridge) restoreSessionRows(hidden);
@@ -1626,15 +1757,16 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				return false;
 			}
 		}
-		const request = beginSessionNavigation({ cwd, path });
+		const backendCwd = backendWorkspaceForSession(get().pendingSessionMoves, cwd, path);
+		const request = beginSessionNavigation({ cwd: backendCwd, path });
 		const loadingGeneration = beginSessionLoadIndicator(set);
-		const workspaceChanged = get().cwd !== cwd;
+		const workspaceChanged = get().cwd !== backendCwd;
 		// zcode instant selection: the sidebar highlights the target immediately; the
 		// transcript paints from cache or clears to the loading placeholder.
-		beginOptimisticSessionSwitch(set, { cwd, sessionPath: path });
+		beginOptimisticSessionSwitch(set, { cwd: backendCwd, sessionPath: path });
 		try {
 			if (workspaceChanged) {
-				await bridge.switchWorkspace(cwd);
+				await bridge.switchWorkspace(backendCwd);
 				if (!currentSessionNavigation(bridge, request)) return false;
 			}
 			await bridge.switchSession(path);
@@ -1643,7 +1775,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 			// List refreshes only feed the sidebar (zcode keeps them off the switch
 			// critical path): the conversation itself is already loaded because
 			// switchSession resolves after its reset/ready events were applied.
-			void get().refreshWorkspaceSessions(cwd);
+			void get().refreshWorkspaceSessions(backendCwd);
 			if (workspaceChanged) void get().refreshWorkspaces();
 			return currentSessionNavigation(bridge, request);
 		} catch (error) {
@@ -1663,14 +1795,19 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 	},
 
 	acceptProjectOffer() {
-		const offer = get().projectOffer;
-		if (!offer || offer.state === 'moving' || offer.state === 'waiting') return;
-		set({ projectOffer: { ...offer, state: 'waiting', error: undefined } });
-		void moveOfferedConversation();
+		const state = get(), offer = state.projectOffer, bridge = state.bridge;
+		if (!offer || !bridge || state.sessionId !== offer.sessionId) return;
+		startPendingSessionMove({
+			sessionId: offer.sessionId,
+			sourceCwd: state.cwd,
+			sourcePath: state.sessionPath,
+			targetCwd: offer.directory,
+			registered: offer.registered,
+		});
 	},
 
 	dismissProjectOffer() {
-		if (get().projectOffer?.state !== 'moving') set({ projectOffer: null });
+		set({ projectOffer: null });
 	},
 
 	openSideQuestion(anchorEntryId, options) {
@@ -2142,40 +2279,467 @@ function beginProjectDetection(text: string): ProjectDetection | null {
 		.catch(() => null) };
 }
 
+function currentDisplayCwd(state: Pick<ChatState, 'cwd' | 'sessionPath' | 'sessionId' | 'pendingSessionMoves'>): string {
+	return displayWorkspaceForSession(state.pendingSessionMoves, state.cwd, state.sessionPath, state.sessionId);
+}
+
+function mergePendingMoveWorkspaces(base: readonly string[], moves: readonly PendingSessionMove[]): string[] {
+	if (!moves.length) return [...base];
+	const seen = new Set(base.map(sidebarWorkspaceKey));
+	const merged = [...base];
+	for (const move of moves) {
+		const key = sidebarWorkspaceKey(move.targetCwd);
+		if (!seen.has(key)) {
+			seen.add(key);
+			merged.push(move.targetCwd);
+		}
+	}
+	return merged;
+}
+
+function upsertSessionRow(list: readonly UiSessionSummary[], row: UiSessionSummary): UiSessionSummary[] {
+	const index = list.findIndex((item) => item.path === row.path);
+	if (index < 0) return [row, ...list];
+	const next = [...list];
+	next[index] = row;
+	return next;
+}
+
+function buildPendingMoveRow(
+	state: ChatState,
+	sourceCwd: string,
+	sourcePath: string | null,
+	sessionId: string,
+): UiSessionSummary | undefined {
+	if (!sourcePath) return undefined;
+	const existing = state.sessionsByWorkspace[sourceCwd]?.find((item) => item.path === sourcePath);
+	const runtime = state.sessionRuntimes[sessionRuntimeKey(sourceCwd, sourcePath)]
+		?? (state.sessionPath === sourcePath && state.status === 'busy' ? { phase: 'running' as const } : undefined);
+	if (existing) return runtime ? { ...existing, runtime } : existing;
+	const firstUser = state.messages.find((message) => message.role === 'user')?.text ?? '';
+	const now = new Date().toISOString();
+	return {
+		path: sourcePath,
+		id: sessionId,
+		firstMessage: firstUser,
+		modified: now,
+		created: now,
+		messageCount: state.messages.length || 1,
+		...(runtime ? { runtime } : {}),
+	};
+}
+
 async function offerDetectedProject(detection: ProjectDetection): Promise<void> {
 	const found = await detection.lookup;
 	const state = store.getState();
-	if (!found || state.bridge !== detection.bridge || !state.sessionId || inProject(state.cwd, currentProjectPaths(state))) return;
+	if (!found || state.bridge !== detection.bridge || !state.sessionId || inProject(state.cwd, currentProjectPaths(state))
+		|| findPendingSessionMove(state.pendingSessionMoves, { sessionPath: state.sessionPath, sessionId: state.sessionId })) return;
 	store.setState({ projectOffer: { sessionId: state.sessionId, directory: found.directory, registered: found.registered, state: 'offered' } });
 }
 
 /**
- * Accepted offers move once the conversation is idle (its transcript is then
- * complete on disk): copy into the project, switch to the copy, delete the source.
+ * Accepts a detected project move: immediately dismisses the banner and moves
+ * the conversation into the target project in the UI, while the backend waits
+ * for the live turn to settle before copying the transcript on disk.
  */
-async function moveOfferedConversation(): Promise<void> {
-	const state = store.getState(), offer = state.projectOffer, bridge = state.bridge;
-	if (!offer || offer.state !== 'waiting' || !bridge) return;
-	if (state.sessionId !== offer.sessionId || state.status !== 'idle' || state.navigationPending || state.sessionLoading || !state.sessionPath) return;
-	const source = state.sessionPath;
-	const moving: ProjectOffer = { ...offer, state: 'moving' };
-	store.setState({ projectOffer: moving });
+function startPendingSessionMove(request: {
+	sessionId: string;
+	sourceCwd: string;
+	sourcePath: string | null;
+	targetCwd: string;
+	registered: boolean;
+	row?: UiSessionSummary;
+}): void {
+	const state = store.getState(), bridge = state.bridge;
+	if (!bridge) return;
+	const existing = findPendingSessionMove(state.pendingSessionMoves, { sessionPath: request.sourcePath, sessionId: request.sessionId });
+	if (existing?.state === 'moving') return;
+	const targetKey = sidebarWorkspaceKey(request.targetCwd);
+	const existingWorkspace = state.workspaces.find((workspace) => sidebarWorkspaceKey(workspace) === targetKey);
+	const targetCwd = existingWorkspace ?? request.targetCwd;
+	const registered = request.registered || Boolean(existingWorkspace);
+	const row = request.row ?? buildPendingMoveRow(state, request.sourceCwd, request.sourcePath, request.sessionId);
+	const move: PendingSessionMove = {
+		id: `project-move-${++pendingMoveSequence}`,
+		sessionId: request.sessionId,
+		sourceCwd: request.sourceCwd,
+		sourcePath: request.sourcePath,
+		targetCwd,
+		registered,
+		state: 'waiting',
+		...(row ? { row } : {}),
+	};
+	store.setState((current) => {
+		const pendingSessionMoves = [
+			...current.pendingSessionMoves.filter((item) => item.sessionId !== move.sessionId && (!move.sourcePath || item.sourcePath !== move.sourcePath)),
+			move,
+		];
+		const workspaces = mergePendingMoveWorkspaces(current.workspaces, [move]);
+		const sessionRuntimes = { ...current.sessionRuntimes };
+		let mirroredRuntime: UiSessionRuntimeState | undefined;
+		if (move.sourcePath) {
+			const sourceKey = sessionRuntimeKey(move.sourceCwd, move.sourcePath);
+			mirroredRuntime = current.sessionRuntimes[sourceKey]
+				?? (current.sessionPath === move.sourcePath && current.status === 'busy' ? { phase: 'running' } : undefined);
+			if (mirroredRuntime) {
+				sessionRuntimes[sourceKey] = mirroredRuntime;
+				sessionRuntimes[sessionRuntimeKey(targetCwd, move.sourcePath)] = mirroredRuntime;
+			}
+		}
+		const sessionsByWorkspace = { ...current.sessionsByWorkspace };
+		if (move.sourcePath && sessionsByWorkspace[move.sourceCwd]) {
+			sessionsByWorkspace[move.sourceCwd] = sessionsByWorkspace[move.sourceCwd]!.filter((item) => item.path !== move.sourcePath);
+		}
+		if (move.row) {
+			const movedRow = mirroredRuntime ? { ...move.row, runtime: mirroredRuntime } : move.row;
+			sessionsByWorkspace[targetCwd] = mergeRuntimeStates(targetCwd, upsertSessionRow(sessionsByWorkspace[targetCwd] ?? [], movedRow), sessionRuntimes);
+		}
+		const nextDisplayCwd = displayWorkspaceForSession(pendingSessionMoves, current.cwd, current.sessionPath, current.sessionId);
+		const workspaceSessionRequests = !registered && !Object.hasOwn(current.workspaceSessionRequests, targetCwd)
+			? { ...current.workspaceSessionRequests, [targetCwd]: { phase: 'idle' as const, requestId: 0 } }
+			: current.workspaceSessionRequests;
+		return {
+			projectOffer: current.projectOffer?.sessionId === move.sessionId ? null : current.projectOffer,
+			pendingSessionMoves,
+			workspaces,
+			workspaceSessionRequests,
+			sessionRuntimes,
+			sessionsByWorkspace,
+			...(sessionsByWorkspace[nextDisplayCwd] ? { sessions: sessionsByWorkspace[nextDisplayCwd] } : {}),
+		};
+	});
+	// Run immediately when idle; otherwise keep waiting in the background.
+	void processPendingSessionMoves();
+	// If the conversation is still running and the folder is not registered yet,
+	// register it as a project right away so the sidebar project persists immediately.
+	const live = store.getState().pendingSessionMoves.find((item) => item.id === move.id);
+	if (live?.state === 'waiting' && !live.registered && bridge.registerProjectWorkspace) {
+		void bridge.registerProjectWorkspace(live.targetCwd).then((canonical) => {
+			if (store.getState().bridge !== bridge) return;
+			retargetPendingMove(move.id, canonical);
+			void store.getState().refreshWorkspaces();
+			void store.getState().refreshWorkspaceSessions(canonical);
+		}).catch((error) => {
+			if (store.getState().bridge !== bridge) return;
+			failPendingMove(move.id, errorMessage(error));
+		});
+	}
+}
+
+function retargetPendingMove(moveId: string, canonicalTarget: string): void {
+	store.setState((state) => {
+		const move = state.pendingSessionMoves.find((item) => item.id === moveId);
+		if (!move) return state;
+		const previousTarget = move.targetCwd;
+		const updated: PendingSessionMove = { ...move, targetCwd: canonicalTarget, registered: true };
+		const pendingSessionMoves = state.pendingSessionMoves.map((item) => item.id === moveId ? updated : item);
+		if (previousTarget === canonicalTarget) return { pendingSessionMoves };
+		const sessionsByWorkspace = { ...state.sessionsByWorkspace };
+		const sessionRuntimes = { ...state.sessionRuntimes };
+		if (move.sourcePath) {
+			const previousKey = sessionRuntimeKey(previousTarget, move.sourcePath);
+			const nextKey = sessionRuntimeKey(canonicalTarget, move.sourcePath);
+			if (sessionRuntimes[previousKey]) {
+				sessionRuntimes[nextKey] = sessionRuntimes[previousKey]!;
+				delete sessionRuntimes[previousKey];
+			}
+			if (sessionsByWorkspace[previousTarget]) {
+				sessionsByWorkspace[previousTarget] = sessionsByWorkspace[previousTarget]!.filter((item) => item.path !== move.sourcePath);
+			}
+			if (move.row) {
+				sessionsByWorkspace[canonicalTarget] = mergeRuntimeStates(canonicalTarget, upsertSessionRow(sessionsByWorkspace[canonicalTarget] ?? [], move.row), sessionRuntimes);
+			}
+		}
+		const previousKey = sidebarWorkspaceKey(previousTarget);
+		const workspaces = state.workspaces.map((workspace) => sidebarWorkspaceKey(workspace) === previousKey ? canonicalTarget : workspace);
+		const nextDisplayCwd = displayWorkspaceForSession(pendingSessionMoves, state.cwd, state.sessionPath, state.sessionId);
+		return {
+			pendingSessionMoves,
+			workspaces: mergePendingMoveWorkspaces(workspaces, [updated]),
+			sessionsByWorkspace,
+			sessionRuntimes,
+			...(sessionsByWorkspace[nextDisplayCwd] ? { sessions: sessionsByWorkspace[nextDisplayCwd] } : {}),
+		};
+	});
+}
+
+function isPendingMoveReady(state: ChatState, move: PendingSessionMove): boolean {
+	if (move.state !== 'waiting' || !move.sourcePath) return false;
+	if (state.navigationPending || state.sessionLoading) return false;
+	const runtime = state.sessionRuntimes[sessionRuntimeKey(move.sourceCwd, move.sourcePath)];
+	if (runtime?.subagentRunning) return false;
+	const isForeground = state.sessionId === move.sessionId || state.sessionPath === move.sourcePath;
+	if (isForeground) return state.status === 'idle' && state.queuedCount === 0;
+	const phase = runtime?.phase ?? 'idle';
+	return phase === 'idle' || phase === 'failed';
+}
+
+function completePendingMoveState(
+	moveId: string,
+	source: string,
+	moved: { path: string; cwd: string },
+	draftTransfer?: { requestId: number; from: UiInputScope; to: UiInputScope },
+): void {
+	store.setState((state) => {
+		const move = state.pendingSessionMoves.find((item) => item.id === moveId);
+		const pendingSessionMoves = state.pendingSessionMoves.filter((item) => item.id !== moveId);
+		const sessionRuntimes = { ...state.sessionRuntimes };
+		if (move) {
+			delete sessionRuntimes[sessionRuntimeKey(move.targetCwd, source)];
+			if (moved.path !== source) delete sessionRuntimes[sessionRuntimeKey(move.sourceCwd, source)];
+		}
+		const sessionsByWorkspace = { ...state.sessionsByWorkspace };
+		if (move && move.sourceCwd !== moved.cwd && sessionsByWorkspace[move.sourceCwd]) {
+			sessionsByWorkspace[move.sourceCwd] = sessionsByWorkspace[move.sourceCwd]!.filter((item) => item.path !== source);
+		}
+		if (move && move.targetCwd !== moved.cwd && sessionsByWorkspace[move.targetCwd]) {
+			sessionsByWorkspace[move.targetCwd] = sessionsByWorkspace[move.targetCwd]!.filter((item) => item.path !== source);
+		}
+		const targetList = sessionsByWorkspace[moved.cwd];
+		if (targetList) {
+			const hasMoved = targetList.some((item) => item.path === moved.path);
+			if (moved.path !== source) {
+				sessionsByWorkspace[moved.cwd] = hasMoved
+					? targetList.filter((item) => item.path !== source)
+					: targetList.map((item) => item.path === source ? { ...item, path: moved.path } : item);
+			}
+		}
+		const nextDisplayCwd = displayWorkspaceForSession(pendingSessionMoves, state.cwd, state.sessionPath, state.sessionId);
+		return {
+			pendingSessionMoves,
+			sessionRuntimes,
+			sessionsByWorkspace,
+			...(sessionsByWorkspace[nextDisplayCwd] ? { sessions: sessionsByWorkspace[nextDisplayCwd] } : {}),
+			...(draftTransfer ? { backgroundDraftTransfers: [...state.backgroundDraftTransfers, draftTransfer] } : {}),
+		};
+	});
+}
+
+function failPendingMove(moveId: string, message: string, fallback?: PendingSessionMove): void {
+	const current = store.getState();
+	const move = current.pendingSessionMoves.find((item) => item.id === moveId) ?? fallback;
+	if (!move) return;
+	const stillForeground = current.sessionId === move.sessionId || (move.sourcePath !== null && current.sessionPath === move.sourcePath);
+	store.setState((state) => {
+		const pendingSessionMoves = state.pendingSessionMoves.filter((item) => item.id !== moveId);
+		const sessionRuntimes = { ...state.sessionRuntimes };
+		if (move.sourcePath) delete sessionRuntimes[sessionRuntimeKey(move.targetCwd, move.sourcePath)];
+		const sessionsByWorkspace = { ...state.sessionsByWorkspace };
+		if (move.sourcePath && sessionsByWorkspace[move.targetCwd]) {
+			sessionsByWorkspace[move.targetCwd] = sessionsByWorkspace[move.targetCwd]!.filter((item) => item.path !== move.sourcePath);
+		}
+		if (move.row && move.sourceCwd && Object.hasOwn(sessionsByWorkspace, move.sourceCwd)) {
+			sessionsByWorkspace[move.sourceCwd] = mergeRuntimeStates(move.sourceCwd, upsertSessionRow(sessionsByWorkspace[move.sourceCwd]!, move.row), sessionRuntimes);
+		}
+		const targetKey = sidebarWorkspaceKey(move.targetCwd);
+		const keepTargetWorkspace = move.registered
+			|| sidebarWorkspaceKey(state.cwd) === targetKey
+			|| pendingSessionMoves.some((item) => sidebarWorkspaceKey(item.targetCwd) === targetKey);
+		const workspaces = keepTargetWorkspace ? state.workspaces : state.workspaces.filter((workspace) => sidebarWorkspaceKey(workspace) !== targetKey);
+		const workspaceSessionRequests = keepTargetWorkspace
+			? state.workspaceSessionRequests
+			: Object.fromEntries(Object.entries(state.workspaceSessionRequests).filter(([path]) => sidebarWorkspaceKey(path) !== targetKey));
+		const nextDisplayCwd = displayWorkspaceForSession(pendingSessionMoves, state.cwd, state.sessionPath, state.sessionId);
+		return {
+			pendingSessionMoves,
+			workspaces,
+			workspaceSessionRequests,
+			sessionRuntimes,
+			sessionsByWorkspace,
+			...(sessionsByWorkspace[nextDisplayCwd] ? { sessions: sessionsByWorkspace[nextDisplayCwd] } : {}),
+			...(stillForeground ? {
+				projectOffer: { sessionId: move.sessionId, directory: move.targetCwd, registered: move.registered, state: 'failed' as const, error: message },
+			} : {}),
+		};
+	});
+	if (!stillForeground) {
+		operationFeedback.show({
+			id: `project-offer:${move.sourcePath ?? move.sessionId}`,
+			kind: 'error',
+			title: translate('projectOffer.failed', { message }),
+			retry: async () => {
+				startPendingSessionMove({
+					sessionId: move.sessionId,
+					sourceCwd: move.sourceCwd,
+					sourcePath: move.sourcePath,
+					targetCwd: move.targetCwd,
+					registered: move.registered,
+					row: move.row,
+				});
+			},
+		});
+	}
+	void store.getState().refreshWorkspaces();
+	if (move.sourceCwd) void store.getState().refreshWorkspaceSessions(move.sourceCwd);
+}
+
+async function syncMovedLoadedSession(bridge: AgentBridge, source: string, moved: { path: string; cwd: string }): Promise<void> {
+	if (moved.path === source) return;
+	if (!getLoadedSessions().main.some((entry) => entry.path === source)) return;
+	replaceLoadedSession(source, { cwd: moved.cwd, path: moved.path });
+	await bridge.unloadSession?.(source).catch(() => undefined);
+	await bridge.loadSession?.(moved.cwd, moved.path).catch(() => undefined);
+}
+
+async function deleteRelocatedSource(bridge: AgentBridge, source: string): Promise<void> {
+	try {
+		await bridge.deleteSession(source);
+		sessionConversationPreviews.delete(source);
+	} catch {
+		// A source that cannot be removed simply stays behind as an ordinary temporary conversation.
+	} finally {
+		pendingSessionDeletions.delete(source);
+	}
+}
+
+function backfillPendingMovePaths(): void {
+	const state = store.getState();
+	if (!state.sessionId || !state.sessionPath) return;
+	const missing = state.pendingSessionMoves.find((move) => move.sessionId === state.sessionId && !move.sourcePath);
+	if (!missing) return;
+	const sourceCwd = missing.sourceCwd || state.cwd;
+	const row = missing.row ?? buildPendingMoveRow(state, sourceCwd, state.sessionPath, state.sessionId);
+	store.setState((current) => {
+		const updated: PendingSessionMove = { ...missing, sourceCwd, sourcePath: state.sessionPath!, ...(row ? { row } : {}) };
+		const pendingSessionMoves = current.pendingSessionMoves.map((item) => item.id === missing.id ? updated : item);
+		const sessionRuntimes = { ...current.sessionRuntimes };
+		const sourceKey = sessionRuntimeKey(sourceCwd, state.sessionPath!);
+		const runtime = current.sessionRuntimes[sourceKey] ?? (current.status === 'busy' ? { phase: 'running' as const } : undefined);
+		if (runtime) {
+			sessionRuntimes[sourceKey] = runtime;
+			sessionRuntimes[sessionRuntimeKey(updated.targetCwd, state.sessionPath!)] = runtime;
+		}
+		const sessionsByWorkspace = { ...current.sessionsByWorkspace };
+		if (sessionsByWorkspace[sourceCwd]) {
+			sessionsByWorkspace[sourceCwd] = sessionsByWorkspace[sourceCwd]!.filter((item) => item.path !== state.sessionPath);
+		}
+		if (row) {
+			sessionsByWorkspace[updated.targetCwd] = mergeRuntimeStates(updated.targetCwd, upsertSessionRow(sessionsByWorkspace[updated.targetCwd] ?? [], row), sessionRuntimes);
+		}
+		const nextDisplayCwd = displayWorkspaceForSession(pendingSessionMoves, current.cwd, current.sessionPath, current.sessionId);
+		return {
+			pendingSessionMoves,
+			sessionRuntimes,
+			sessionsByWorkspace,
+			...(sessionsByWorkspace[nextDisplayCwd] ? { sessions: sessionsByWorkspace[nextDisplayCwd] } : {}),
+		};
+	});
+}
+
+async function processPendingSessionMoves(): Promise<void> {
+	backfillPendingMovePaths();
+	const state = store.getState();
+	if (!state.bridge || !state.pendingSessionMoves.length) return;
+	for (const move of state.pendingSessionMoves) {
+		if (isPendingMoveReady(store.getState(), move)) void executePendingSessionMove(move.id);
+	}
+}
+
+/**
+ * Accepted moves complete in the background once their turn settles (transcript
+ * complete on disk): copy into the project, seamlessly hand off if still open
+ * (or finish quietly if the user switched away), and remove the temporary source.
+ */
+async function executePendingSessionMove(moveId: string): Promise<void> {
+	const initial = store.getState();
+	const bridge = initial.bridge;
+	const move = initial.pendingSessionMoves.find((item) => item.id === moveId);
+	if (!bridge || !move || !isPendingMoveReady(initial, move) || !move.sourcePath) return;
+	const source = move.sourcePath;
+	store.setState((state) => ({
+		pendingSessionMoves: state.pendingSessionMoves.map((item) => item.id === moveId ? { ...item, state: 'moving' } : item),
+	}));
+	let latestMove: PendingSessionMove = { ...move, state: 'moving' };
 	try {
 		if (!bridge.moveSessionToWorkspace) throw new Error(translate('store.projectMoveUnavailable'));
-		const moved = await bridge.moveSessionToWorkspace(source, offer.directory);
+		const moved = await bridge.moveSessionToWorkspace(source, move.targetCwd);
 		if (store.getState().bridge !== bridge) return;
-		await store.getState().refreshWorkspaces();
-		if (moved.path !== source) {
-			const opened = await store.getState().selectSession(moved.cwd, moved.path);
-			// Only once the copy is open is the source removed; a source that cannot be
-			// removed simply stays behind as an ordinary temporary conversation.
-			if (opened) await store.getState().deleteSession(source).catch(() => undefined);
+		const foundMove = store.getState().pendingSessionMoves.find((item) => item.id === moveId);
+		if (!foundMove) {
+			if (moved.path !== source) void bridge.deleteSession(moved.path).catch(() => undefined);
+			return;
 		}
-		if (store.getState().projectOffer === moving) store.setState({ projectOffer: null });
+		latestMove = foundMove;
+		const afterMove = store.getState();
+		const stillForeground = afterMove.sessionId === latestMove.sessionId || afterMove.sessionPath === source;
+		if (stillForeground && (afterMove.status !== 'idle' || afterMove.queuedCount > 0)) {
+			if (moved.path !== source) void bridge.deleteSession(moved.path).catch(() => undefined);
+			store.setState((state) => ({
+				pendingSessionMoves: state.pendingSessionMoves.map((item) => item.id === moveId ? { ...item, state: 'waiting' } : item),
+			}));
+			return;
+		}
+		if (!stillForeground) {
+			const runtime = afterMove.sessionRuntimes[sessionRuntimeKey(latestMove.sourceCwd, source)];
+			if (runtime && (runtime.phase === 'running' || runtime.phase === 'waiting-input' || runtime.phase === 'waiting-approval' || runtime.subagentRunning)) {
+				if (moved.path !== source) void bridge.deleteSession(moved.path).catch(() => undefined);
+				store.setState((state) => ({
+					pendingSessionMoves: state.pendingSessionMoves.map((item) => item.id === moveId ? { ...item, state: 'waiting' } : item),
+				}));
+				return;
+			}
+		}
+		await store.getState().refreshWorkspaces();
+		if (store.getState().bridge !== bridge) return;
+		if (moved.path === source) {
+			completePendingMoveState(moveId, source, moved);
+			operationFeedback.show({ id: 'project-offer', kind: 'success', title: translate('store.projectMoved', { project: projectLeaf(moved.cwd) }) });
+			void store.getState().refreshWorkspaceSessions(moved.cwd);
+			return;
+		}
+		const currentNow = store.getState();
+		const openInForeground = currentNow.sessionId === latestMove.sessionId || currentNow.sessionPath === source;
+		if (openInForeground) {
+			// Prime the keep-warm cache under moved.path so switching to the relocated
+			// transcript never flashes blank or drops the current reading position.
+			if (currentNow.messages.length + currentNow.activities.length > 0) {
+				sessionConversationPreviews.delete(moved.path);
+				sessionConversationPreviews.set(moved.path, {
+					at: Date.now(),
+					cwd: moved.cwd,
+					messages: currentNow.messages,
+					activities: currentNow.activities,
+					runs: currentNow.runs,
+					fileChanges: currentNow.fileChanges,
+					fileChangeTurns: currentNow.fileChangeTurns,
+					fileChangeActiveRunId: currentNow.fileChangeActiveRunId,
+					historyTotal: currentNow.historyTotal,
+				});
+			}
+			const transfer = {
+				requestId: -(++relocateDraftTransferSequence),
+				from: { cwd: latestMove.sourceCwd, sessionPath: source },
+				to: { cwd: moved.cwd, sessionPath: moved.path },
+			};
+			pendingSessionDeletions.add(source);
+			completePendingMoveState(moveId, source, moved, transfer);
+			let opened = false;
+			try {
+				opened = await store.getState().selectSession(moved.cwd, moved.path);
+			} catch (error) {
+				pendingSessionDeletions.delete(source);
+				throw error;
+			}
+			if (store.getState().bridge !== bridge) { pendingSessionDeletions.delete(source); return; }
+			if (opened || store.getState().sessionPath !== source) {
+				await syncMovedLoadedSession(bridge, source, moved);
+				await deleteRelocatedSource(bridge, source);
+			} else {
+				pendingSessionDeletions.delete(source);
+			}
+		} else {
+			// User switched to another conversation: finish relocation quietly without stealing focus.
+			pendingSessionDeletions.add(source);
+			completePendingMoveState(moveId, source, moved);
+			await syncMovedLoadedSession(bridge, source, moved);
+			await deleteRelocatedSource(bridge, source);
+		}
 		operationFeedback.show({ id: 'project-offer', kind: 'success', title: translate('store.projectMoved', { project: projectLeaf(moved.cwd) }) });
-		void store.getState().refreshSessions();
+		void store.getState().refreshWorkspaceSessions(moved.cwd);
+		if (latestMove.sourceCwd && latestMove.sourceCwd !== moved.cwd) void store.getState().refreshWorkspaceSessions(latestMove.sourceCwd);
 	} catch (error) {
-		if (store.getState().projectOffer === moving) store.setState({ projectOffer: { ...offer, state: 'failed', error: errorMessage(error) } });
+		if (store.getState().bridge !== bridge) return;
+		failPendingMove(moveId, errorMessage(error), latestMove);
 	}
 }
 
@@ -2418,7 +2982,8 @@ function finishPreparedBusy(input: PreparedInput): void {
 function acceptedSessionTitle(state: ChatState, text: string): Partial<ChatState> {
 	const { cwd, sessionPath: path, sessionId: id } = state;
 	if (!cwd || !path || !id || !text.trim() || state.messages.some((message) => message.role === 'user' && message.id !== currentPreparedInput()?.message.id)) return {};
-	const cached = state.sessionsByWorkspace[cwd] ?? state.sessions;
+	const targetCwd = displayWorkspaceForSession(state.pendingSessionMoves, cwd, path, id);
+	const cached = state.sessionsByWorkspace[targetCwd] ?? state.sessions;
 	const existing = cached.find((session) => session.path === path && session.id === id);
 	if (existing?.firstMessage.trim() && existing.messageCount > 0) return {};
 	// Use the accepted event, never the editable draft or a delayed prompt promise.
@@ -2426,7 +2991,7 @@ function acceptedSessionTitle(state: ChatState, text: string): Partial<ChatState
 	const entry: UiSessionSummary = { ...existing, path, id, firstMessage: text,
 		modified: new Date().toISOString(), messageCount: Math.max(existing?.messageCount ?? 0, 1) };
 	const sessions = [...cached.filter((session) => session.path !== path), entry];
-	return { sessions, sessionsByWorkspace: { ...state.sessionsByWorkspace, [cwd]: sessions } };
+	return { sessions, sessionsByWorkspace: { ...state.sessionsByWorkspace, [targetCwd]: sessions } };
 }
 
 async function refreshModelSettings(): Promise<void> {
@@ -2458,10 +3023,14 @@ const SESSION_LIST_FIRST_PAGE = 100;
 const SESSION_LIST_CONTINUATION_PAGE = 500;
 
 async function refreshSessionCache(cwd: string, reportError = true): Promise<void> {
-	const { bridge, hostedChatWindow, navigationRequestId } = store.getState();
+	const { bridge, hostedChatWindow, navigationRequestId, pendingSessionMoves } = store.getState();
 	// Session lists only feed the sidebar and the @-mention picker; a hosted pai
 	// window must not reach the main-window-only listing channel.
 	if (!bridge || !cwd || hostedChatWindow) return;
+	// An optimistically shown new project is not in workspace.json until its
+	// registration resolves; skip early listing so the main process does not reject it.
+	const targetKey = sidebarWorkspaceKey(cwd);
+	if (pendingSessionMoves.some((move) => !move.registered && sidebarWorkspaceKey(move.targetCwd) === targetKey)) return;
 	const request = (sessionListRequests.get(cwd) ?? 0) + 1;
 	sessionListRequests.set(cwd, request);
 	// A newer request (a new refresh or a bridge swap) supersedes every pending
@@ -2471,10 +3040,44 @@ async function refreshSessionCache(cwd: string, reportError = true): Promise<voi
 		store.setState((state) => {
 			const visible = pendingSessionDeletions.size ? sessions.filter((session) => !pendingSessionDeletions.has(session.path)) : sessions;
 			const overlaid = replayPendingSessionOverlays(visible);
-			const merged = mergeRuntimeStates(cwd, overlaid, state.sessionRuntimes);
-			return { sessionsByWorkspace: { ...state.sessionsByWorkspace, [cwd]: merged },
+			const cwdKey = sidebarWorkspaceKey(cwd);
+			const outgoing = state.pendingSessionMoves.filter((move) => move.sourcePath && sidebarWorkspaceKey(move.sourceCwd) === cwdKey);
+			const incoming = state.pendingSessionMoves.filter((move) => move.sourcePath && sidebarWorkspaceKey(move.targetCwd) === cwdKey);
+			let nextMoves = state.pendingSessionMoves;
+			let movesChanged = false;
+			const sessionsByWorkspace = { ...state.sessionsByWorkspace };
+			let projected = overlaid;
+			if (outgoing.length) {
+				const outgoingByPath = new Map(outgoing.map((move) => [move.sourcePath!, move]));
+				const kept: UiSessionSummary[] = [];
+				for (const item of overlaid) {
+					const move = outgoingByPath.get(item.path);
+					if (!move) { kept.push(item); continue; }
+					if (!movesChanged) { nextMoves = [...state.pendingSessionMoves]; movesChanged = true; }
+					const index = nextMoves.findIndex((candidate) => candidate.id === move.id);
+					if (index >= 0) nextMoves[index] = { ...nextMoves[index]!, row: item };
+					const targetList = sessionsByWorkspace[move.targetCwd] ?? [];
+					sessionsByWorkspace[move.targetCwd] = mergeRuntimeStates(move.targetCwd, upsertSessionRow(targetList, item), state.sessionRuntimes);
+				}
+				projected = kept;
+			}
+			if (incoming.length) {
+				for (const move of incoming) {
+					if (!move.row || pendingSessionDeletions.has(move.sourcePath!)) continue;
+					if (projected.some((item) => item.path === move.sourcePath)) continue;
+					const [replayed] = replayPendingSessionOverlays([move.row]);
+					if (replayed) projected = [replayed, ...projected];
+				}
+			}
+			const merged = mergeRuntimeStates(cwd, projected, state.sessionRuntimes);
+			sessionsByWorkspace[cwd] = merged;
+			const displayCwd = displayWorkspaceForSession(nextMoves, state.cwd, state.sessionPath, state.sessionId);
+			return {
+				sessionsByWorkspace,
+				...(movesChanged ? { pendingSessionMoves: nextMoves } : {}),
 				workspaceSessionRequests: { ...state.workspaceSessionRequests, [cwd]: { phase, requestId: request } },
-				...(state.cwd === cwd ? { sessions: merged } : {}) };
+				...(sessionsByWorkspace[displayCwd] ? { sessions: sessionsByWorkspace[displayCwd] } : {}),
+			};
 		});
 	};
 	store.setState((state) => ({ workspaceSessionRequests: { ...state.workspaceSessionRequests,
@@ -2577,7 +3180,8 @@ function applySessionMetaOverlay(path: string, patch: UiSessionMetaPatch): Sessi
 			changed = true;
 		}
 		if (!changed) return state;
-		return { sessionsByWorkspace, ...(state.cwd && sessionsByWorkspace[state.cwd] ? { sessions: sessionsByWorkspace[state.cwd] } : {}) };
+		const displayCwd = currentDisplayCwd(state);
+		return { sessionsByWorkspace, ...(displayCwd && sessionsByWorkspace[displayCwd] ? { sessions: sessionsByWorkspace[displayCwd] } : {}) };
 	});
 	return overlay;
 }
@@ -2605,7 +3209,8 @@ function restoreSessionMetaOverlay(overlay: SessionMetaOverlay, patch: UiSession
 			changed = true;
 		}
 		if (!changed) return state;
-		return { sessionsByWorkspace, ...(state.cwd && sessionsByWorkspace[state.cwd] ? { sessions: sessionsByWorkspace[state.cwd] } : {}) };
+		const displayCwd = currentDisplayCwd(state);
+		return { sessionsByWorkspace, ...(displayCwd && sessionsByWorkspace[displayCwd] ? { sessions: sessionsByWorkspace[displayCwd] } : {}) };
 	});
 }
 
@@ -2832,11 +3437,12 @@ function beginOptimisticSessionSwitch(set: (partial: Partial<ChatState>) => void
 	if (!identityChanged && nextSessionId === state.sessionId) return;
 	const preview = identityChanged && target.sessionPath !== null ? takeSessionConversationPreview(nextCwd, target.sessionPath) : undefined;
 	const retainedOwner = state.transcriptOwner ?? { cwd: state.cwd, sessionPath: state.sessionPath, sessionId: state.sessionId };
+	const displayCwd = displayWorkspaceForSession(state.pendingSessionMoves, nextCwd, target.sessionPath, nextSessionId);
 	set({
 		cwd: nextCwd,
 		sessionId: nextSessionId,
 		sessionPath: target.sessionPath,
-		sessions: state.sessionsByWorkspace[nextCwd] ?? [],
+		sessions: state.sessionsByWorkspace[displayCwd] ?? [],
 		// The fleet card belongs to the conversation being left: the host re-emits the
 		// target session's fleet (if any) once its session binds, so a stale card must
 		// never survive a switch — warm-painted or cold. The open aside composer
@@ -2995,13 +3601,16 @@ function flushPendingBranchViewSync(bridge: AgentBridge, request: number): void 
 	void state.syncBranchView(path);
 }
 
-// An accepted offer waits for the turn to settle; re-check whenever the state that
-// gates the move changes. The move marks the offer "moving" first, so this never re-enters.
+// Accepted project moves wait in the background for their turn to settle; re-check
+// whenever any state that gates a foreground or background move changes.
 store.subscribe((state, previous) => {
-	if (state.projectOffer?.state !== 'waiting') return;
-	if (state.status !== previous.status || state.projectOffer !== previous.projectOffer || state.sessionId !== previous.sessionId
-		|| state.sessionPath !== previous.sessionPath || state.navigationPending !== previous.navigationPending || state.sessionLoading !== previous.sessionLoading) {
-		void moveOfferedConversation();
+	if (!state.pendingSessionMoves.some((move) => move.state === 'waiting')) return;
+	if (state.status !== previous.status || state.queuedCount !== previous.queuedCount
+		|| state.pendingSessionMoves !== previous.pendingSessionMoves
+		|| state.sessionRuntimes !== previous.sessionRuntimes
+		|| state.sessionId !== previous.sessionId || state.sessionPath !== previous.sessionPath
+		|| state.navigationPending !== previous.navigationPending || state.sessionLoading !== previous.sessionLoading) {
+		void processPendingSessionMoves();
 	}
 });
 
