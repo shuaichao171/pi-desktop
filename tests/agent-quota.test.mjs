@@ -45,12 +45,20 @@ test('AgentQuotaService reads Antigravity in print mode, and only from a CLI tha
 	const service = new AgentQuotaService({ workDir, timeoutMs: 15_000 });
 	// The configured `acp` subcommand is dropped for the print-mode call.
 	const agy = (env = {}, version = '1.5.17') => fake('antigravity', 'antigravity', env, { args: [FAKE, 'acp'], version });
+	// Isolate host AGY_CLI_DISABLE_AUTO_UPDATE so the default-suppression check is deterministic.
+	const savedAutoUpdate = Object.keys(process.env)
+		.filter((key) => (process.platform === 'win32' ? key.toUpperCase() === 'AGY_CLI_DISABLE_AUTO_UPDATE' : key === 'AGY_CLI_DISABLE_AUTO_UPDATE'))
+		.map((key) => [key, process.env[key]]);
+	for (const [key] of savedAutoUpdate) delete process.env[key];
 	try {
-		const quota = await service.read(agy());
+		const quota = await service.read(agy({ FAKE_QUOTA_EXPECT_NO_AUTO_UPDATE: 'true' }));
 		assert.equal(quota.ok, true, quota.error);
 		assert.deepEqual(quota.windows.map((window) => [window.group, window.kind, window.usedPercent]), [
 			['Gemini Models', 'weekly', 25], ['Gemini Models', 'five_hour', 10], ['Claude and GPT models', 'weekly', 0], ['Claude and GPT models', 'five_hour', 60],
 		]);
+		// An explicit user override in agent.env wins over the default auto-update suppression.
+		const explicit = await service.read(agy({ AGY_CLI_DISABLE_AUTO_UPDATE: 'false', FAKE_QUOTA_EXPECT_NO_AUTO_UPDATE: 'false' }), true);
+		assert.equal(explicit.ok, true, explicit.error);
 		// Exit code 2: an API-key login, which has no account quota.
 		const apiKey = await service.read(agy({ FAKE_QUOTA_AGY_EXIT: '2' }), true);
 		assert.deepEqual([apiKey.ok, apiKey.windows], [true, []]);
@@ -63,7 +71,13 @@ test('AgentQuotaService reads Antigravity in print mode, and only from a CLI tha
 			assert.equal(old.ok, false);
 			assert.match(old.error, /1\.1\.11/);
 		}
-	} finally { await rm(workDir, { recursive: true, force: true }); }
+	} finally {
+		for (const [key, value] of savedAutoUpdate) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		await rm(workDir, { recursive: true, force: true });
+	}
 });
 
 test('Codex rate limits: the default limit gives the 5-hour and weekly windows, other limits are labelled', () => {

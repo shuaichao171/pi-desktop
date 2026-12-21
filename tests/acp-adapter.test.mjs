@@ -9,7 +9,7 @@ const { AcpTurnAssembler, piToolName, planText, toolCommand } = await import('..
 const { AcpConversation, parseConfigOption, LEGACY_MODE_OPTION } = await import('../packages/agent/src/acp/conversation.ts');
 const { renderHandoffContext, readAgentBinding, readAgentSettings, readIncomingHandoff, hasConversation, AGENT_BINDING_CUSTOM_TYPE, AGENT_SETTINGS_CUSTOM_TYPE, HANDOFF_CUSTOM_TYPE } = await import('../packages/agent/src/acp/handoff.ts');
 const { AgentRegistry, BUILTIN_AGENTS } = await import('../packages/agent/src/acp/agentRegistry.ts');
-const { resolveCommand, spawnResolved, withAgentSearchPath } = await import('../packages/agent/src/acp/command.ts');
+const { isAntigravityExecutable, resolveCommand, spawnResolved, withAgentSearchPath, withAntigravityNoAutoUpdate } = await import('../packages/agent/src/acp/command.ts');
 const { claudeExecutableError, withClaudeCodeExecutable } = await import('../packages/agent/src/acp/claudeExecutable.ts');
 const { AcpRequestError } = await import('../packages/agent/src/acp/protocol.ts');
 
@@ -568,6 +568,55 @@ test('Claude ACP missing executable errors give recovery steps without leaking r
 	assert.match(claudeExecutableError(missing)?.message, /安装独立的 Claude Code|重新安装 Claude ACP/);
 	assert.doesNotMatch(claudeExecutableError(missing)?.message, /Private details/);
 	assert.equal(claudeExecutableError(new AcpRequestError({ code: -32603, message: 'Internal error' })), null);
+});
+
+test('hidden Antigravity CLI background spawns suppress auto-update checks unless explicitly configured', () => {
+	for (const path of ['agy', 'agy.exe', 'C:\\Users\\me\\AppData\\Local\\agy\\bin\\agy.exe', 'C:/Tools/agy.bat', 'AGY.CMD']) {
+		assert.equal(isAntigravityExecutable(path, 'win32'), true, path);
+	}
+	for (const path of ['claude.exe', 'codex-acp.cmd', 'agy-helper.exe', 'C:\\Tools\\node.exe']) {
+		assert.equal(isAntigravityExecutable(path, 'win32'), false, path);
+	}
+	assert.equal(isAntigravityExecutable('/usr/local/bin/agy', 'linux'), true);
+	assert.equal(isAntigravityExecutable('agy', 'linux'), true);
+	for (const path of ['/usr/local/bin/AGY', '/usr/local/bin/agy.exe', '/usr/bin/node']) {
+		assert.equal(isAntigravityExecutable(path, 'linux'), false, path);
+	}
+	assert.deepEqual(withAntigravityNoAutoUpdate({ Path: 'x' }, 'win32'), { Path: 'x', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
+	assert.deepEqual(withAntigravityNoAutoUpdate({ agy_cli_disable_auto_update: '' }, 'win32'), { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
+	assert.deepEqual(withAntigravityNoAutoUpdate({ agy_cli_disable_auto_update: '   ' }, 'win32'), { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
+	const explicitWin = { agy_cli_disable_auto_update: 'false' };
+	assert.equal(withAntigravityNoAutoUpdate(explicitWin, 'win32'), explicitWin);
+	const explicitPosix = { AGY_CLI_DISABLE_AUTO_UPDATE: 'false' };
+	assert.equal(withAntigravityNoAutoUpdate(explicitPosix, 'linux'), explicitPosix);
+	assert.deepEqual(withAntigravityNoAutoUpdate({ PATH: '/usr/bin', AGY_CLI_DISABLE_AUTO_UPDATE: '  ' }, 'linux'), { PATH: '/usr/bin', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
+});
+
+test('spawnResolved injects AGY_CLI_DISABLE_AUTO_UPDATE=true only for hidden Windows agy shims', { skip: process.platform !== 'win32' }, async () => {
+	const root = await mkdtemp(join(tmpdir(), 'pi-agy-spawn-'));
+	try {
+		const printer = join(root, 'print-env.js');
+		await writeFile(printer, 'process.stdout.write(JSON.stringify(process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null));');
+		const agyShim = join(root, 'agy.cmd');
+		const otherShim = join(root, 'other.cmd');
+		const body = `@ECHO off\r\n"${process.execPath}" "${printer}"\r\n`;
+		await writeFile(agyShim, body);
+		await writeFile(otherShim, body);
+		const run = (shim, options) => new Promise((resolve, reject) => {
+			const child = spawnResolved(shim, [], { stdio: ['ignore', 'pipe', 'pipe'], ...options });
+			let out = '';
+			child.stdout.on('data', (chunk) => { out += chunk; });
+			child.once('error', reject);
+			child.once('exit', () => resolve(JSON.parse(out || 'null')));
+		});
+		const baseEnv = { ...process.env };
+		for (const key of Object.keys(baseEnv)) if (key.toUpperCase() === 'AGY_CLI_DISABLE_AUTO_UPDATE') delete baseEnv[key];
+		assert.equal(await run(agyShim, { env: baseEnv, windowsHide: true }), 'true');
+		assert.equal(await run(agyShim, { env: { ...baseEnv, AGY_CLI_DISABLE_AUTO_UPDATE: 'false' }, windowsHide: true }), 'false');
+		assert.equal(await run(otherShim, { env: baseEnv, windowsHide: true }), null);
+	} finally {
+		await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+	}
 });
 
 test('config options replace the flat model list: model menu, reasoning effort and other settings', async () => {

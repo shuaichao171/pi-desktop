@@ -102,6 +102,7 @@ import { ACP_AGENT_CAPABILITIES, AGENT_APPROVAL_DEFAULT, AGENT_APPROVAL_OPTION, 
 import { antigravitySettingsPath, buildAntigravityOrchestratorConfig, isAntigravityOrchestratorModel, orchestratorPresetForPlanner, plannerForOrchestratorPreset, readAntigravityOrchestratorSettings, writeAntigravityOrchestratorSettings } from './acp/antigravityOrchestrator.ts';
 import { AgentRegistry } from './acp/agentRegistry.ts';
 import { AgentQuotaService } from './acp/agentQuota.ts';
+import { AntigravityUpdater } from './acp/antigravityUpdater.ts';
 import { requireApprovalDetails, requireDialogResponse, type UiApprovalDetails, type UiApprovalScope } from '../../shared/src/approval.ts';
 import { requireElicitationResponse } from '../../shared/src/elicitation.ts';
 import { AcpConversation } from './acp/conversation.ts';
@@ -3841,6 +3842,10 @@ export class AgentService {
 	private readonly mcp = new McpManager(getAgentDir());
 	private readonly agents = new AgentRegistry(join(getAgentDir(), 'desktop-agents.json'));
 	private readonly agentQuota = new AgentQuotaService({ workDir: join(getAgentDir(), 'agent-quota') });
+	private readonly antigravityUpdater = new AntigravityUpdater({
+		workDir: join(getAgentDir(), 'agent-quota'),
+		onUpdated: () => this.agents.invalidateProbe('antigravity'),
+	});
 	private closing = false;
 	private readonly requestProjectTrust: RequestProjectTrust;
 	private readonly requestExtensionDialog: RequestExtensionDialog;
@@ -4908,6 +4913,7 @@ export class AgentService {
 		this.agentWarmupTimer = null;
 		if (this.remoteAgentWarmupTimer) clearTimeout(this.remoteAgentWarmupTimer);
 		this.remoteAgentWarmupTimer = null;
+		this.antigravityUpdater.dispose();
 		this.failProviderResyncWaiters(new Error('应用正在退出'));
 		await Promise.allSettled([...this.contexts.values()].map((service) => service.dispose()));
 		await this.mcp.dispose();
@@ -5417,6 +5423,11 @@ export class AgentService {
 			if (event.type === 'sessions-changed') {
 				this.fireGlobal(event);
 			} else {
+				// On Windows hidden `agy` invocations disable its built-in updater to avoid
+				// flashing Windows Terminal; run a silent, throttled `agy update` on new sessions.
+				if (event.type === 'ready' && !event.resync && event.agent?.id === 'antigravity' && event.messages.length === 0 && (event.historyTotal ?? 0) === 0) {
+					this.maybeCheckAntigravityUpdate();
+				}
 				if (this.active === service) {
 					this.fire(event);
 					if (event.type === 'ready' && !event.resync) this.scheduleAgentWarmup(service);
@@ -5617,6 +5628,12 @@ export class AgentService {
 			if (this.remote === service && !this.closing) service.warmupAgent();
 		}, AGENT_WARMUP_DELAY_MS);
 		this.remoteAgentWarmupTimer.unref?.();
+	}
+
+	private maybeCheckAntigravityUpdate(): void {
+		if (this.closing) return;
+		const agent = this.agents.get('antigravity');
+		if (agent) this.antigravityUpdater.schedule(agent);
 	}
 
 	private fire(event: AgentUiEvent): void { this.emit({ sequence: ++this.sequence, event }); }

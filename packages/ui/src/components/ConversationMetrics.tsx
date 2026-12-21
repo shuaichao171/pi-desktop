@@ -135,6 +135,9 @@ function ProviderBalance({ pending: switching = false }: { pending?: boolean }) 
 	return <button type="button" className={className} data-action="refresh-balance" title={tooltip} aria-label={tooltip} onClick={refresh}>{formatUsageBalance(first)}</button>;
 }
 
+/** Background poll interval for external CLI plan limits (spawns a short-lived CLI process). */
+const AGENT_QUOTA_POLL_MS = 30 * 60_000;
+
 /** 5-hour and weekly plan limits of the conversation's external agent; click to re-read. */
 function AgentQuotaMetric({ agentId }: { agentId: string }) {
 	const { t, locale } = useT();
@@ -146,8 +149,8 @@ function AgentQuotaMetric({ agentId }: { agentId: string }) {
 	const [request, setRequest] = useState({ tick: 0, refresh: false });
 	const wasBusy = useRef(false);
 	const pollRef = useRef(() => {});
-	// 额度轮询（非关键）：未聚焦降频、持续未聚焦暂停；宿主有短时缓存，不会频繁启动 Agent。
-	useFocusAwarePoll(() => { pollRef.current(); }, 10 * 60_000);
+	// 额度轮询（非关键）：对话运行中暂停（回合结束会自动刷新），空闲时降频至 30 分钟并遵循未聚焦降频/暂停。
+	useFocusAwarePoll(() => { pollRef.current(); }, status === 'busy' ? 0 : AGENT_QUOTA_POLL_MS);
 	useEffect(() => {
 		if (wasBusy.current && status !== 'busy') setRequest((current) => ({ tick: current.tick + 1, refresh: false }));
 		wasBusy.current = status === 'busy';

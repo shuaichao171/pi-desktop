@@ -172,6 +172,11 @@ export class AgentRegistry {
 		});
 	}
 
+	/** Drop a cached version probe so the next status/quota read re-detects the installed version. */
+	invalidateProbe(id: string): void {
+		this.probes.delete(id);
+	}
+
 	/** Readiness for every agent; `refresh` re-runs the probe instead of using the cached one. */
 	async statuses(refresh = false): Promise<UiAgentStatus[]> {
 		// An installer may have edited the user PATH since the last look.

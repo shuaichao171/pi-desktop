@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { delimiter, extname, isAbsolute, join } from 'node:path';
+import { delimiter, extname, isAbsolute, join, posix, win32 } from 'node:path';
 
 const IS_WINDOWS = process.platform === 'win32';
 
@@ -153,18 +153,51 @@ function forwardsArguments(path: string): boolean {
 	try { return readFileSync(path, 'latin1').slice(0, 65536).includes('%*'); } catch { return false; }
 }
 
+const AGY_DISABLE_AUTO_UPDATE_VAR = 'AGY_CLI_DISABLE_AUTO_UPDATE';
+
+/** True when `resolved` points to the Antigravity CLI executable (`agy`, or `agy.{exe,cmd,bat}` on Windows). */
+export function isAntigravityExecutable(resolved: string, platform: NodeJS.Platform = process.platform): boolean {
+	const name = (platform === 'win32' ? win32 : posix).basename(resolved);
+	return platform === 'win32' ? /^agy(?:\.(?:exe|cmd|bat))?$/i.test(name) : name === 'agy';
+}
+
+/**
+ * Antigravity CLI checks for updates roughly every 15 minutes by spawning a
+ * background updater child. On Windows with Windows Terminal as the default
+ * terminal, that child flashes a visible terminal window (~0.7s) even when the
+ * parent was launched with `windowsHide: true`. Disable auto-updates for hidden
+ * background invocations unless the caller or user explicitly configured the variable.
+ */
+export function withAntigravityNoAutoUpdate(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+	const hasExplicit = Object.entries(env).some(([key, value]) => (
+		platform === 'win32' ? key.toUpperCase() === AGY_DISABLE_AUTO_UPDATE_VAR : key === AGY_DISABLE_AUTO_UPDATE_VAR
+	) && typeof value === 'string' && value.trim() !== '');
+	if (hasExplicit) return env;
+	const next: NodeJS.ProcessEnv = { ...env };
+	if (platform === 'win32') {
+		for (const key of Object.keys(next)) {
+			if (key.toUpperCase() === AGY_DISABLE_AUTO_UPDATE_VAR) delete next[key];
+		}
+	}
+	next[AGY_DISABLE_AUTO_UPDATE_VAR] = 'true';
+	return next;
+}
+
 /**
  * Spawn a resolved executable. Windows batch shims (.cmd/.bat, which is how
  * npm installs CLIs) cannot be spawned directly since Node 20, so they run
  * through cmd.exe with explicit escaping instead of `shell: true`.
  */
 export function spawnResolved(resolved: string, args: string[], options: SpawnOptions): ChildProcess {
+	const spawnOptions = IS_WINDOWS && options.windowsHide && isAntigravityExecutable(resolved, 'win32')
+		? { ...options, env: withAntigravityNoAutoUpdate(options.env ?? process.env, 'win32') }
+		: options;
 	const ext = extname(resolved).toLowerCase();
 	if (IS_WINDOWS && (ext === '.cmd' || ext === '.bat')) {
 		const doubleEscape = forwardsArguments(resolved);
 		const line = [escapeCmdCommand(resolved), ...args.map((arg) => escapeCmdArgument(arg, doubleEscape))].join(' ');
 		const shell = process.env.ComSpec && existsSync(process.env.ComSpec) ? process.env.ComSpec : 'cmd.exe';
-		return spawn(shell, ['/d', '/s', '/c', `"${line}"`], { ...options, windowsVerbatimArguments: true });
+		return spawn(shell, ['/d', '/s', '/c', `"${line}"`], { ...spawnOptions, windowsVerbatimArguments: true });
 	}
-	return spawn(resolved, args, options);
+	return spawn(resolved, args, spawnOptions);
 }

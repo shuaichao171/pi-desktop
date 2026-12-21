@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import type { UiAgentConfig, UiAgentQuota, UiAgentQuotaWindow } from '@pidesktop/shared';
 import { killProcessTree } from '../shellInterrupt.ts';
 import { agentProxyProbeUrl, resolveAgentSystemProxy, withSystemProxy } from './agentProxy.ts';
-import { resolveCommand, spawnResolved, withAgentSearchPath } from './command.ts';
+import { resolveCommand, spawnResolved, withAgentSearchPath, withAntigravityNoAutoUpdate } from './command.ts';
 import { AcpConnection, MethodNotFoundError } from './connection.ts';
 
 /**
@@ -205,9 +205,9 @@ export function versionAtLeast(version: string | null | undefined, minimum: numb
 }
 
 /** Run a command to completion with stdin closed; stdout is capped, the process tree is killed on timeout. */
-function runToCompletion(command: string, args: string[], options: { cwd: string; env?: Record<string, string>; proxy: string | null; timeoutMs: number; timeoutMessage: string }): Promise<{ code: number | null; stdout: string; stderr: string }> {
+function runToCompletion(command: string, args: string[], options: { cwd: string; env?: Record<string, string>; proxy: string | null; timeoutMs: number; timeoutMessage: string; transformEnv?: (env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv }): Promise<{ code: number | null; stdout: string; stderr: string }> {
 	const base = withAgentSearchPath({ ...process.env, ...options.env });
-	const env = withSystemProxy(base, options.proxy);
+	const env = withSystemProxy(options.transformEnv ? options.transformEnv(base) : base, options.proxy);
 	const resolved = resolveCommand(command, env);
 	if (!resolved) return Promise.reject(new Error(`找不到 Agent 命令：${command}`));
 	return new Promise((resolve, reject) => {
@@ -231,7 +231,8 @@ function runToCompletion(command: string, args: string[], options: { cwd: string
 async function readAntigravity(agent: AgentQuotaTarget, deps: Required<AgentQuotaDeps>, proxy: string | null): Promise<{ windows: UiAgentQuotaWindow[]; plan: string | null }> {
 	if (!versionAtLeast(agent.version, AGY_USAGE_MIN_VERSION)) throw new Error(`需要 Antigravity CLI 1.1.11 以上才能查询额度${agent.version ? `（当前 ${agent.version}）` : ''}`);
 	const args = [...agent.args.filter((arg) => arg !== 'acp'), '-p', '/usage', '--output-format', 'json'];
-	const result = await runToCompletion(agent.command, args, { cwd: deps.workDir, env: agent.env, proxy, timeoutMs: deps.timeoutMs, timeoutMessage: 'Antigravity 额度查询超时' });
+	// Suppress agy's ~15-minute background updater so quota checks never flash a console window on Windows.
+	const result = await runToCompletion(agent.command, args, { cwd: deps.workDir, env: agent.env, proxy, timeoutMs: deps.timeoutMs, timeoutMessage: 'Antigravity 额度查询超时', transformEnv: withAntigravityNoAutoUpdate });
 	// Exit code 2: signed in with a GEMINI_API_KEY, which has no account quota.
 	if (result.code === 2) return { windows: [], plan: null };
 	if (result.code !== 0) throw new Error(`Antigravity 额度查询失败（${result.code ?? '已终止'}）${result.stderr.trim() ? `：${result.stderr.trim().split('\n').slice(-2).join(' ')}` : ''}`);
