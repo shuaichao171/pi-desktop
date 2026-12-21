@@ -48,6 +48,7 @@ import type {
 	UiSaveProviderModelsRequest,
 	UiProviderAuthStatus,
 	UiQueuedMessage,
+	UiSessionDeleteBatchResult,
 	UiSessionSummary,
 	UiSessionRuntimeState,
 	UiSessionMetaPatch,
@@ -66,6 +67,8 @@ import {
 	trackBackgroundTasks,
 	type ScopedBackgroundTaskVisibility,
 } from './backgroundTasksState.ts';
+
+export type BulkDeleteOutcome = UiSessionDeleteBatchResult & { skipped: Record<string, string> };
 
 /** A detected project directory for the open conversation; `registered` = already an opened project. */
 export interface ProjectOffer {
@@ -265,7 +268,7 @@ interface ChatState {
 	/** Permanently deletes a conversation after a confirmation; active sessions switch away first. */
 	deleteSession(path: string): Promise<void>;
 	/** Trash several conversations in one batch: sequential bridge calls with independent failures (one bad path never rolls back the rest), a pre-flight re-validation of the selection, and a single cache refresh for the whole batch. */
-	deleteSessions(paths: string[], options?: { expectArchived?: boolean; onProgress?: (done: number, total: number) => void }): Promise<{ deleted: string[]; failed: Record<string, string>; skipped: Record<string, string> }>;
+	deleteSessions(paths: string[], options?: { expectArchived?: boolean; onProgress?: (done: number, total: number) => void }): Promise<BulkDeleteOutcome>;
 	/** True while a background deletion for this path is still in flight on the host. */
 	isSessionDeletionPending(path: string): boolean;
 	updateSessionOrders(entries: { path: string; order: number | null }[]): Promise<void>;
@@ -1461,6 +1464,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 		const failed: Record<string, string> = {};
 		const skipped: Record<string, string> = {};
 		const deleted: string[] = [];
+		const cleanupWarnings = new Set<string>();
 		const deletedSet = new Set<string>();
 		const cachedWorkspaces = get().sessionsByWorkspace;
 		const owners = new Map(targets.map((path) => [path, Object.entries(cachedWorkspaces)
@@ -1577,6 +1581,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 					const chunk = candidates.slice(start, start + CHUNK_SIZE);
 					try {
 						const batch = await bridge.deleteSessionsBatch(chunk);
+						for (const warning of batch.cleanupWarnings ?? []) cleanupWarnings.add(warning);
 						const accounted = new Set<string>();
 						const toRestore: string[] = [];
 						for (const path of batch.deleted) {
@@ -1641,7 +1646,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 		} finally {
 			restoreMany([...retained]);
 		}
-		return { deleted, failed, skipped };
+		return { deleted, failed, skipped, ...(cleanupWarnings.size ? { cleanupWarnings: [...cleanupWarnings] } : {}) };
 	},
 
 	async updateSessionOrders(entries) {

@@ -1957,6 +1957,7 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'operation.collapseNotifications': { 'zh-CN': '收起', 'en-US': 'Collapse' },
   'operation.bulkDeleting': { 'zh-CN': '正在后台删除会话（{done}/{total}）…', 'en-US': 'Deleting conversations ({done}/{total})…' },
   'operation.bulkDeleted': { 'zh-CN': '已删除 {count} 个会话', 'en-US': 'Deleted {count} conversations' },
+  'operation.bulkDeleteCleanupWarning': { 'zh-CN': '{summary}，部分关联信息清理失败', 'en-US': '{summary}. Some related data could not be cleared.' },
   'operation.bulkDeletePartial': { 'zh-CN': '已删除 {deleted} 个，{failed} 个失败', 'en-US': 'Deleted {deleted}; {failed} failed' },
   'operation.bulkDeletePartialSkipped': { 'zh-CN': '已删除 {deleted} 个，{failed} 个失败，跳过 {skipped} 个', 'en-US': 'Deleted {deleted}; {failed} failed; skipped {skipped}' },
   'operation.bulkDeleteSkipped': { 'zh-CN': '已删除 {deleted} 个，跳过 {skipped} 个（状态已变化）', 'en-US': 'Deleted {deleted}; skipped {skipped} (selection outdated)' },

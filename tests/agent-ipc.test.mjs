@@ -1145,6 +1145,62 @@ test('sessionDeleteBatch runs without blocking workspace navigation, updates met
   assert.deepEqual(groupsAfterShutdown[1].sessionPaths, [], 'group cleanup finishes before shutdown completes');
 });
 
+for (const blocked of ['sessions-meta.json', 'session-groups.json', 'reservation']) {
+  test(`sessionDeleteBatch keeps file outcomes and invalidates cached lists when ${blocked} cleanup fails`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pi-ipc-delete-cleanup-'));
+    t.after(() => rm(root, { recursive: true }));
+    const deleted = join(root, 'deleted.jsonl');
+    const retained = join(root, 'retained.jsonl');
+    const meta = join(root, 'sessions-meta.json');
+    const groups = join(root, 'session-groups.json');
+    await writeFile(join(root, 'workspace.json'), JSON.stringify({ cwd: root, workspaces: [root] }));
+    await writeFile(deleted, 'transcript');
+    await mkdir(retained); // rm without recursive must fail for this item.
+    await writeFile(meta, JSON.stringify({ [deleted]: { pinned: true }, [retained]: { archived: true } }));
+    await writeFile(groups, JSON.stringify([{ id: 'g1', name: 'Group', sessionPaths: [deleted, retained] }]));
+    const main = createIpcWindow();
+    globalThis.__ipcUserData = root;
+    globalThis.__ipcWindows = [main];
+    globalThis.__ipcHandlers = new Map();
+    globalThis.__ipcAgent = {
+      onEvent() {}, onBackgroundActivity() {},
+      listSessions: async () => [deleted, retained].filter(existsSync).map(path => ({ path })),
+      getSnapshot: async () => ({ cwd: root, sessionPath: null }),
+      prepareSessionDeletion: async () => {},
+      releaseSessionDeletion: async path => {
+        if (blocked === 'reservation' && path === deleted) throw new Error('release failed');
+      },
+      dispose: async () => {},
+    };
+    const ipc = await import(`../packages/desktop/src/main/ipc.ts?delete-cleanup-${blocked}`);
+    const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+    ipc.registerIpc();
+    t.after(() => ipc.disposeServices());
+    const valid = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
+    const list = () => globalThis.__ipcHandlers.get(IPC_CHANNELS.agentListSessions)(valid, root);
+    assert.equal((await list()).length, 2); // Warm the listing and metadata caches before blocking persistence.
+    const blocker = blocked === 'reservation' ? null : join(root, blocked);
+    if (blocker) {
+      await rm(blocker);
+      await mkdir(blocker);
+    }
+    const result = await globalThis.__ipcHandlers.get(IPC_CHANNELS.sessionDeleteBatch)(valid, [deleted, retained]);
+    assert.deepEqual(result.deleted, [deleted]);
+    assert.deepEqual(Object.keys(result.failed), [retained]);
+    assert.equal(result.cleanupWarnings.length, 1);
+    assert.equal(existsSync(deleted), false);
+    assert.equal(existsSync(retained), true);
+    if (blocker !== groups) {
+      assert.deepEqual(JSON.parse(await readFile(groups, 'utf8'))[0].sessionPaths, [retained]);
+    }
+    if (blocker !== meta) {
+      assert.deepEqual(JSON.parse(await readFile(meta, 'utf8')), { [retained]: { archived: true } });
+    }
+    if (blocker) await rm(blocker, { recursive: true });
+    assert.deepEqual((await list()).map(row => row.path), [retained]);
+  });
+}
+
 test('a conversation switch superseded while queued never loads; the newest click runs', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pi-ipc-switch-latest-'));
   t.after(() => rm(root, { recursive: true, force: true }));

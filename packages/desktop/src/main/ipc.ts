@@ -18,7 +18,7 @@ import { mkdir, rm, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { IPC_CHANNELS, PROJECT_BAR_ANIM_IDS, isValidProjectBarValue, normalizeProjectBarValue, type AgentEventEnvelope, type AppLocale, type UiAppCommand, type UiAttachment, type UiExtensionDialogRequest, type UiNewSessionReceipt, type UiSessionMetaPatch, type UiSessionSummary, type UiSidebarGroupChange, type UiSlashCommandRequest, type UiThinkingLevel, type UiWindowClosePrompt, type UiWindowClosePromptResponse } from '@pidesktop/shared';
 import { createIsolatedAgentService } from './agentClient';
-import type { UiSideChatParent } from '@pidesktop/shared';
+import type { UiSessionDeleteBatchResult, UiSideChatParent } from '@pidesktop/shared';
 import { guardExternalNavigation } from './externalLinks';
 import { InterruptedRunTracker, isRunningRuntime } from './interruptedRuns';
 import { hostedHeldSessionPaths, isPaiSender, isPaiWindow, isPaneSender, paiHeldSessionPaths, paiSlotForSender, paiWindowSlots, paneHeldSessionPaths, paneSlotForSender, paneSlots, registerPaiWindowSlot, unregisterPaiWindowSlot } from './paiWindows';
@@ -2905,10 +2905,14 @@ export function registerIpc(options: {
 		if (event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid session-delete sender');
 		if (!Array.isArray(paths) || paths.length === 0 || paths.length > 200
 			|| !paths.every((entry): entry is string => typeof entry === 'string' && entry.length > 0)) throw new Error('删除会话参数无效');
-		return queueSessionDeleteBatch(async () => {
+		return queueSessionDeleteBatch<UiSessionDeleteBatchResult>(async () => {
 			const deleted: string[] = [];
 			const deletedNormalized: string[] = [];
 			const failed: Record<string, string> = {};
+			const cleanupWarnings: string[] = [];
+			const warn = (step: string, cause: unknown) => {
+				cleanupWarnings.push(`${step}: ${cause instanceof Error ? cause.message : String(cause)}`);
+			};
 			const affectedOwners = new Set<string>();
 			const outcomesByKey = new Map<string, { ok: true } | { ok: false; reason: string }>();
 			for (const raw of paths) {
@@ -2941,37 +2945,50 @@ export function registerIpc(options: {
 						if (hostedHeldSessionPaths().some((entry) => workspaceKey(entry) === key)) throw new Error('会话已在窗格或小窗中打开，请先关闭后再删除');
 						if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再删除会话');
 						await rm(target, { force: true });
+						// The unlink is irreversible, even if cleanup or releasing the reservation fails.
+						affectedOwners.add(owner);
+						deletedNormalized.push(target);
+						deleted.push(raw);
+						outcomesByKey.set(key, { ok: true });
 						sessionOwnerByPath.delete(target);
 						conversationBranchStore().clear(target);
 						sideQuestionStore().clear(target);
 						for (const [id, move] of movingParents) {
 							if (move.source === target || move.target === target) movingParents.delete(id);
 						}
-						affectedOwners.add(owner);
-						deletedNormalized.push(target);
-						deleted.push(raw);
-						outcomesByKey.set(key, { ok: true });
 					} finally {
 						await agentService.releaseSessionDeletion(target);
 					}
 				} catch (cause) {
+					if (outcomesByKey.get(key)?.ok) {
+						warn(target, cause);
+						continue;
+					}
 					const reason = cause instanceof Error ? cause.message : String(cause);
 					failed[raw] = reason;
 					outcomesByKey.set(key, { ok: false, reason });
 				}
 			}
 			if (deletedNormalized.length) {
-				await withSessionMeta(async (meta) => {
-					let changed = false;
-					for (const target of deletedNormalized) {
-						if (Object.hasOwn(meta, target)) { delete meta[target]; changed = true; }
-					}
-					if (changed) await saveSessionMeta(meta);
-				});
-				await sessionGroupService?.removeSessions(deletedNormalized);
 				for (const owner of affectedOwners) invalidateSessionListing(owner);
+				try {
+					await withSessionMeta(async (meta) => {
+						let changed = false;
+						for (const target of deletedNormalized) {
+							if (Object.hasOwn(meta, target)) { delete meta[target]; changed = true; }
+						}
+						if (changed) await saveSessionMeta(meta);
+					});
+				} catch (cause) {
+					warn(getAppLocale() === 'en-US' ? 'Conversation metadata' : '会话元数据', cause);
+				}
+				try {
+					await sessionGroupService?.removeSessions(deletedNormalized);
+				} catch (cause) {
+					warn(getAppLocale() === 'en-US' ? 'Conversation groups' : '会话分组', cause);
+				}
 			}
-			return { deleted, failed };
+			return { deleted, failed, ...(cleanupWarnings.length ? { cleanupWarnings } : {}) };
 		});
 	});
 	handleRendererInvoke(IPC_CHANNELS.agentUpdateSessionOrders, async (_event, entries: { path: string; order: number | null }[]) => {

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
+import { operationFeedback } from '../packages/ui/src/operationFeedback.ts';
+import { deleteSessionsInBackground } from '../packages/ui/src/sessionBulkDelete.ts';
 import { useChatStore } from '../packages/ui/src/store.ts';
 
 // The archive view aggregates conversations across every workspace, so the
@@ -42,6 +44,56 @@ function installBridge(rowsByWorkspace) {
 
 beforeEach(() => {
   useChatStore.setState(useChatStore.getInitialState(), true);
+  for (const notice of operationFeedback.getSnapshot()) operationFeedback.dismiss(notice.id);
+});
+
+test('bulk cleanup warnings survive chunking without restoring deleted rows or retrying their paths', async () => {
+  const rows = Array.from({ length: 10 }, (_, i) => row(PROJECT_A, String(i)));
+  const retained = rows.at(-1);
+  const calls = [];
+  const bridge = {
+    listSessions: async () => calls.length === 2 ? [retained] : [],
+    deleteSessionsBatch: async paths => {
+      calls.push(paths);
+      if (calls.length === 3) return { deleted: paths, failed: {} };
+      const failed = paths.includes(retained.path) ? { [retained.path]: 'locked' } : {};
+      return {
+        deleted: paths.filter(path => path !== retained.path),
+        failed,
+        cleanupWarnings: calls.length === 1 ? ['metadata'] : ['metadata', 'groups'],
+      };
+    },
+  };
+  useChatStore.setState({ bridge, cwd: PROJECT_A, sessions: rows, sessionsByWorkspace: { [PROJECT_A]: rows } });
+  const result = await deleteSessionsInBackground({ id: 'mixed', targets: rows.map(r => ({ path: r.path, title: r.name })) });
+  assert.deepEqual(result.deleted, rows.slice(0, -1).map(r => r.path));
+  assert.deepEqual(result.failed, { [retained.path]: 'locked' });
+  assert.deepEqual(result.cleanupWarnings, ['metadata', 'groups']);
+  assert.deepEqual(useChatStore.getState().sessions, [retained]);
+  const warning = operationFeedback.getSnapshot().find(notice => notice.kind === 'warning');
+  assert.match(warning.detail, /metadata\ngroups/);
+  assert.equal(warning.retry, undefined);
+  const latest = operationFeedback.getSnapshot().at(-1);
+  assert.equal(latest.kind, 'error');
+  assert.match(latest.detail.split('\n')[0], /已删除 9 个，1 个失败，部分关联信息清理失败/);
+  await latest.retry();
+  assert.deepEqual(calls.at(-1), [retained.path]);
+  assert.deepEqual(useChatStore.getState().sessions, []);
+});
+
+test('cleanup alone leaves a warning and no deletion retry', async () => {
+  const only = row(PROJECT_A, 'only');
+  const bridge = {
+    listSessions: async () => [],
+    deleteSessionsBatch: async paths => ({ deleted: paths, failed: {}, cleanupWarnings: ['metadata'] }),
+  };
+  useChatStore.setState({ bridge, cwd: PROJECT_A, sessions: [only], sessionsByWorkspace: { [PROJECT_A]: [only] } });
+  await deleteSessionsInBackground({ id: 'cleanup', targets: [{ path: only.path, title: only.name }] });
+  assert.deepEqual(useChatStore.getState().sessions, []);
+  assert.deepEqual(operationFeedback.getSnapshot().map(notice => notice.kind), ['warning']);
+  const [warning] = operationFeedback.getSnapshot();
+  assert.match(warning.title, /已删除 1 个会话/);
+  assert.equal(warning.retry, undefined);
 });
 
 test('bulk archive deletion validates each selection against its owning workspace', async () => {

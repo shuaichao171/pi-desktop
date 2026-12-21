@@ -1,10 +1,10 @@
 import type { AgentBridge } from '@pidesktop/shared';
 import { translate } from './i18n.ts';
 import { operationFeedback, runWithFeedback } from './operationFeedback.ts';
-import { useChatStore } from './store.ts';
+import { useChatStore, type BulkDeleteOutcome } from './store.ts';
 
 export type BackgroundDeleteTarget = { path: string; title: string };
-export type BulkDeleteOutcome = { deleted: string[]; failed: Record<string, string>; skipped: Record<string, string> };
+export type { BulkDeleteOutcome } from './store.ts';
 
 let batchCounter = 0;
 const activeBatchIds = new Set<string>();
@@ -117,6 +117,17 @@ export async function deleteSessionsInBackground(options: {
 		const failedEntries = Object.entries(result.failed);
 		const skippedEntries = Object.entries(result.skipped);
 
+		// When notices are collapsed, only the latest result is visible.
+		const summary = (text: string) => result.cleanupWarnings?.length
+			? translate('operation.bulkDeleteCleanupWarning', { summary: text }) : text;
+		if (result.cleanupWarnings?.length) {
+			operationFeedback.show({
+				id: `${id}:cleanup`,
+				kind: 'warning',
+				title: summary(translate('operation.bulkDeleted', { count: result.deleted.length })),
+				detail: result.cleanupWarnings.join('\n'),
+			});
+		}
 		if (failedEntries.length) {
 			const failedTargets = failedEntries.map(([path]) => ({ path, title: titleByPath.get(path) ?? path }));
 			const lines = failedEntries.slice(0, 6).map(([path, reason]) => `${titleByPath.get(path) ?? path}: ${reason}`);
@@ -130,7 +141,7 @@ export async function deleteSessionsInBackground(options: {
 				id,
 				kind: 'error',
 				title: translate('operation.bulkDeleteTitle'),
-				detail: [...header, ...lines].join('\n'),
+				detail: [...header.map(summary), ...lines].join('\n'),
 				retry: () => {
 					if (useChatStore.getState().bridge !== ownerBridge) {
 						operationFeedback.dismiss(id);
@@ -152,10 +163,10 @@ export async function deleteSessionsInBackground(options: {
 			operationFeedback.show({
 				id,
 				kind: 'warning',
-				title: translate('operation.bulkDeleteSkipped', { deleted: result.deleted.length, skipped: skippedEntries.length }),
+				title: summary(translate('operation.bulkDeleteSkipped', { deleted: result.deleted.length, skipped: skippedEntries.length })),
 				detail: lines.join('\n'),
 			});
-		} else if (result.deleted.length) {
+		} else if (result.deleted.length && !result.cleanupWarnings?.length) {
 			operationFeedback.show({
 				id,
 				kind: 'success',
