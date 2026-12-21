@@ -1,5 +1,11 @@
 export const MAX_BACKUP_BYTES = 24_000_000;
 
+/** Servers control this header; an unparsable date means "unknown", never a failed request. */
+export function httpDateToIso(value: string | null): string | null {
+	const time = value ? Date.parse(value) : Number.NaN;
+	return Number.isFinite(time) ? new Date(time).toISOString() : null;
+}
+
 /** Enforce the backup limit while receiving bytes, before allocating the full body. */
 export async function readBackupResponse(response: Response): Promise<Uint8Array> {
 	const tooLarge = (): Error => new Error('云端备份超过大小限制（24 MB）');

@@ -5,7 +5,7 @@
 
 import { createHash, createHmac } from 'node:crypto';
 import { recordCloudRequest } from './requestLog.ts';
-import { readBackupResponse } from './responseBody.ts';
+import { httpDateToIso, readBackupResponse } from './responseBody.ts';
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const EMPTY_PAYLOAD_SHA256 = createHash('sha256').update('').digest('hex');
@@ -138,12 +138,11 @@ export async function testS3Connection(target: S3Target): Promise<CloudConnectio
 	const authError = authFailure(head.status, '读取对象');
 	if (authError) return authError;
 	if (head.status === 200 || head.status === 204) {
-		const lastModified = head.headers.get('last-modified');
 		const size = head.headers.get('content-length');
 		return {
 			ok: true,
 			message: '连接成功，云端已有备份',
-			lastModified: lastModified ? new Date(lastModified).toISOString() : null,
+			lastModified: httpDateToIso(head.headers.get('last-modified')),
 			size: size !== null && Number.isFinite(Number(size)) ? Number(size) : null,
 		};
 	}
@@ -169,19 +168,20 @@ export async function testS3Connection(target: S3Target): Promise<CloudConnectio
 
 export async function s3Upload(target: S3Target, bytes: Uint8Array, signal?: AbortSignal): Promise<{ lastModified: string | null }> {
 	const { objectUrl } = targetUrls(target);
-	try {
-		const response = await s3Request(objectUrl, target, 'PUT', bytes, 'application/json', signal);
-		if (!(response.status >= 200 && response.status < 300)) {
-			const authError = authFailure(response.status, '上传对象');
-			throw new Error(authError ? authError.message : `上传失败：服务返回 ${response.status} ${response.statusText || ''}`.trim());
-		}
-		try { await response.arrayBuffer(); } catch { /* body is irrelevant */ }
+	let response: Response;
+	try { response = await s3Request(objectUrl, target, 'PUT', bytes, 'application/json', signal); }
+	catch (error) {
+		// Caller cancellation keeps its own reason; only transport failures are described.
 		signal?.throwIfAborted();
-		return { lastModified: response.headers.get('last-modified') };
-	} catch (error) {
-		if (error instanceof Error && error.message) throw error;
 		throw new Error(`${describeNetworkError(error, objectUrl)}（上传时）`);
 	}
+	if (!(response.status >= 200 && response.status < 300)) {
+		const authError = authFailure(response.status, '上传对象');
+		throw new Error(authError ? authError.message : `上传失败：服务返回 ${response.status} ${response.statusText || ''}`.trim());
+	}
+	try { await response.arrayBuffer(); } catch { /* body is irrelevant */ }
+	signal?.throwIfAborted();
+	return { lastModified: response.headers.get('last-modified') };
 }
 
 /** Returns null when the remote backup does not exist yet. */

@@ -4,7 +4,7 @@
  */
 
 import { recordCloudRequest } from './requestLog.ts';
-import { readBackupResponse } from './responseBody.ts';
+import { httpDateToIso, readBackupResponse } from './responseBody.ts';
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
@@ -107,7 +107,7 @@ export async function testWebdavConnection(target: WebdavTarget): Promise<CloudC
 			return {
 				ok: true,
 				message: directoryReachable ? '连接成功，云端已有备份' : '连接成功（目录尚未创建，上传时自动建立），云端已有备份',
-				lastModified: modified ? new Date(modified).toISOString() : null,
+				lastModified: httpDateToIso(modified),
 				size: length !== null && Number.isFinite(Number(length)) ? Number(length) : null,
 			};
 		}

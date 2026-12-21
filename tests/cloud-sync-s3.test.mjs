@@ -54,3 +54,25 @@ test('S3 signs punctuation, Unicode and literal percent characters in object key
   });
   await s3Download(config);
 });
+
+test('S3 upload explains network failures and timeouts, and keeps the caller cancellation reason', async (t) => {
+  let failure;
+  t.mock.method(globalThis, 'fetch', async () => { throw failure; });
+  failure = new TypeError('fetch failed');
+  await assert.rejects(s3Upload(target, Buffer.from('{}')), /无法连接到 fixture-bucket\.s3\.us-east-1\.amazonaws\.com.*（上传时）/);
+  failure = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+  await assert.rejects(s3Upload(target, Buffer.from('{}')), /连接超时.*（上传时）/);
+  const controller = new AbortController(), reason = new Error('cancelled by caller');
+  t.mock.method(globalThis, 'fetch', async () => { controller.abort(reason); throw reason; });
+  await assert.rejects(s3Upload(target, Buffer.from('{}'), controller.signal), (error) => error === reason);
+});
+
+test('an unparsable Last-Modified date does not fail connection tests', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 200, headers: { 'last-modified': 'not a date', 'content-length': '12' } }));
+  const s3 = await testS3Connection(target);
+  assert.equal(s3.ok, true); assert.equal(s3.lastModified, null); assert.equal(s3.size, 12);
+  t.mock.method(globalThis, 'fetch', async () => new Response('<d:getlastmodified>not a date</d:getlastmodified><d:getcontentlength>12</d:getcontentlength>', { status: 207 }));
+  const { testWebdavConnection } = await import('../packages/desktop/src/main/cloudSync/webdav.ts');
+  const webdav = await testWebdavConnection({ url: 'https://dav.example.invalid/dav', username: 'u', password: 'p', remotePath: 'dir/backup.json' });
+  assert.equal(webdav.ok, true); assert.equal(webdav.lastModified, null); assert.equal(webdav.size, 12);
+});
