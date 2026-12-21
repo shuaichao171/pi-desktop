@@ -1206,12 +1206,14 @@ interface SessionListSnapshot {
 	revision: number;
 	/** Raw agent listing rows (unfiltered); filtering and metadata merge at serve time. */
 	sessions: UiSessionSummary[];
+	/** Invalidations already known when the listing started; later ones are not in these rows. */
+	generation: number;
 }
 const sessionListSnapshots = new Map<string, SessionListSnapshot>();
-const sessionListInFlight = new Map<string, Promise<SessionListSnapshot>>();
-/** Presence = the workspace needs a re-list; the number is the invalidation generation,
- *  so a load that finishes while an invalidation lands does not swallow it. */
-const dirtySessionLists = new Map<string, number>();
+const sessionListInFlight = new Map<string, { generation: number; load: Promise<SessionListSnapshot> }>();
+/** Invalidation count per workspace. It only grows, so a listing is current exactly
+ *  when it started at or after the newest invalidation. */
+const sessionListGenerations = new Map<string, number>();
 let sessionListRevision = 0;
 
 /** Last runtime phase seen per loaded conversation (main agent only). */
@@ -1231,33 +1233,36 @@ function invalidateSessionListingOnPhase(cwd: string, path: string, phase: strin
 
 function invalidateSessionListing(cwd: string): void {
 	const key = workspaceKey(cwd);
-	dirtySessionLists.set(key, (dirtySessionLists.get(key) ?? 0) + 1);
+	sessionListGenerations.set(key, (sessionListGenerations.get(key) ?? 0) + 1);
 }
 
-/** Re-lists the workspace only when its snapshot is missing or dirty; concurrent callers share one load. */
-function sessionListSnapshotFor(cwd: string): Promise<SessionListSnapshot> {
+/** Re-lists the workspace only when its snapshot is missing or outdated; concurrent callers share one load. */
+async function sessionListSnapshotFor(cwd: string): Promise<SessionListSnapshot> {
 	const key = workspaceKey(cwd);
-	const inFlight = sessionListInFlight.get(key);
-	if (inFlight) return inFlight;
-	const cached = sessionListSnapshots.get(key);
-	if (cached && !dirtySessionLists.has(key)) return Promise.resolve(cached);
-	const generation = dirtySessionLists.get(key) ?? 0;
+	const required = sessionListGenerations.get(key) ?? 0;
+	for (;;) {
+		const cached = sessionListSnapshots.get(key);
+		if (cached && cached.generation >= required) return cached;
+		const inFlight = sessionListInFlight.get(key);
+		if (!inFlight) return startSessionListing(cwd, key);
+		if (inFlight.generation >= required) return inFlight.load;
+		// This load began before the change the caller was told about, and the renderer
+		// asks only once per change: let it finish, then list again for them.
+		await inFlight.load.catch(() => {});
+	}
+}
+
+function startSessionListing(cwd: string, key: string): Promise<SessionListSnapshot> {
+	const generation = sessionListGenerations.get(key) ?? 0;
 	const load = (async () => {
 		const sessions = await agentService.listSessions(cwd);
 		for (const session of sessions) rememberSessionOwner(session.path, cwd);
-		const snapshot: SessionListSnapshot = { revision: ++sessionListRevision, sessions };
+		const snapshot: SessionListSnapshot = { revision: ++sessionListRevision, sessions, generation };
 		sessionListSnapshots.set(key, snapshot);
-		// Only clear the dirty flag when no invalidation arrived while listing:
-		// that event may have landed after our directory read, so the next serve
-		// must re-list instead of trusting this snapshot.
-		if ((dirtySessionLists.get(key) ?? 0) === generation) dirtySessionLists.delete(key);
 		return snapshot;
-	})();
-	const tracked = load.finally(() => {
-		if (sessionListInFlight.get(key) === tracked) sessionListInFlight.delete(key);
-	});
-	sessionListInFlight.set(key, tracked);
-	return tracked;
+	})().finally(() => { sessionListInFlight.delete(key); });
+	sessionListInFlight.set(key, { generation, load });
+	return load;
 }
 
 /** One authoritative serve pass shared by the full and paged listings: snapshot rows,
@@ -2709,9 +2714,9 @@ export function registerIpc(options: {
 		if (new Set(paiHeldSessionPaths()).has(path) || paneSlots().some((pane) => pane.sessionPath === path || pane.liveSessionPath === path)) throw new Error('会话已在窗格或小窗中打开');
 		return agentService.loadSession(cwd, path);
 	});
-	handleRendererInvoke(IPC_CHANNELS.agentUnloadSession, (_event, path: unknown) => {
+	handleRendererInvoke(IPC_CHANNELS.agentUnloadSession, async (_event, path: unknown) => {
 		if (typeof path !== 'string') throw new Error('会话参数无效');
-		agentService.unloadSession(path);
+		await agentService.unloadSession(path);
 	});
 	handleRendererInvoke(IPC_CHANNELS.focusHostedSession, (_event, path: unknown) => {
 		if (typeof path !== 'string' || !path) return false;
@@ -2844,17 +2849,24 @@ export function registerIpc(options: {
 	});
 	// Session management page: every transcript under the local pi sessions root,
 	// including workspaces the app has never opened (native pi's listAll scope).
-	handleRendererInvoke(DATA_FEATURE_CHANNELS.listMachineSessions, () => queueWorkspaceActivation(async () => {
-		const [known, meta, runtimeSnapshot, sessions] = await Promise.all([
+	// Reading every transcript on the machine takes seconds, and it changes nothing: it must
+	// not hold the activation queue, or opening a conversation waits for the whole scan.
+	handleRendererInvoke(DATA_FEATURE_CHANNELS.listMachineSessions, async () => {
+		const sessions = await SessionManager.listAll();
+		if (disposingServices) throw new Error('Pi agent is shutting down');
+		const [known, meta, runtimeSnapshot, sizes] = await Promise.all([
 			listWorkspaces().then(value => new Set(value)),
 			withSessionMeta(value => value),
 			agentService.getSnapshot(),
-			SessionManager.listAll(),
+			// null: deleted while the scan ran.
+			Promise.all(sessions.map(session => stat(session.path).then(value => value.size,
+				(error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? null : 0))),
 		]);
 		const running = new Set([...(runtimeSnapshot.sessionRuntimes?.filter(item => !['idle', 'failed'].includes(item.runtime.phase)).map(item => item.path) ?? []), ...paiHeldSessionPaths()]);
 		const rows: UiMachineSessionSummary[] = [];
-		for (const session of sessions) {
-			if (!session.cwd) continue;
+		for (const [index, session] of sessions.entries()) {
+			const bytes = sizes[index];
+			if (!session.cwd || bytes === null || bytes === undefined) continue;
 			const flags = meta[session.path];
 			rows.push({
 				path: session.path, id: session.id, name: session.name, firstMessage: session.firstMessage,
@@ -2864,12 +2876,12 @@ export function registerIpc(options: {
 				...(flags?.unread !== undefined ? { unread: flags.unread } : {}),
 				cwd: session.cwd, registered: known.has(session.cwd),
 				running: running.has(session.path) || automationExecutor.isSessionRunning(session.path),
-				bytes: await stat(session.path).then(value => value.size).catch(() => 0),
+				bytes,
 			});
 		}
 		rows.sort((a, b) => b.modified.localeCompare(a.modified));
 		return rows;
-	}));
+	});
 	handleRendererInvoke(IPC_CHANNELS.sessionDelete, (event, path: unknown) => queueWorkspaceActivation(async () => {
 		const win = invokingWindow(event);
 		if (event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid session-delete sender');
@@ -2886,13 +2898,20 @@ export function registerIpc(options: {
 			await rm(target, { force: true });
 			sessionOwnerByPath.delete(target);
 			invalidateSessionListing(owner);
-			conversationBranchStore().clear(target);
-			sideQuestionStore().clear(target);
-			await withSessionMeta(async (meta) => {
-				delete meta[target];
-				await saveSessionMeta(meta);
-			});
-			await sessionGroupService?.removeSession(target);
+			// The conversation is gone from here on. A leftover record must not report the
+			// deletion as failed: the sidebar would bring back a row without a transcript.
+			for (const cleanup of [
+				() => conversationBranchStore().clear(target),
+				() => sideQuestionStore().clear(target),
+				() => withSessionMeta(async (meta) => {
+					delete meta[target];
+					await saveSessionMeta(meta);
+				}),
+				() => sessionGroupService?.removeSession(target),
+			]) {
+				try { await cleanup(); }
+				catch (error) { console.error('Failed to clean up after deleting a session:', error); }
+			}
 		} finally {
 			for (const [id, move] of movingParents) {
 				if (move.source === target || move.target === target) movingParents.delete(id);

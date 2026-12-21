@@ -218,3 +218,104 @@ test('在途重列期间到达的 sessions-changed 失效不会被完成的重�
   const secondResult = await second;
   assert.deepEqual(secondResult.map((entry) => entry.id), ['0', '1']);
 });
+
+test('失效通知之后的请求不会拿到通知之前开始的旧清单，并共用一次重列', { timeout: 10_000 }, async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'pi-ipc-session-stale-'));
+  const project = join(root, 'project');
+  await mkdir(project);
+  await writeFile(join(root, 'workspace.json'), JSON.stringify({ cwd: project, workspaces: [project] }));
+  const agentRows = [row(project, 1)];
+  const releases = [];
+  let agentEvents = null;
+  globalThis.__ipcUserData = root;
+  globalThis.__ipcWindows = [createIpcWindow()];
+  globalThis.__ipcHandlers = new Map();
+  globalThis.__ipcAgent = {
+    onEvent(callback) { agentEvents = callback; },
+    onBackgroundActivity() {},
+    async dispose() {},
+    getSnapshot: async () => ({ sessionPath: null }),
+    // 目录在请求开始时读取，之后落盘的会话不在这份结果里。
+    listSessions() {
+      const rows = agentRows.map((entry) => ({ ...entry }));
+      return new Promise((resolve) => { releases.push(() => resolve(rows)); });
+    },
+  };
+  t.after(async () => {
+    await ipc.disposeServices();
+    await rm(root, { recursive: true, force: true });
+  });
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?session-stale');
+  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  ipc.registerIpc();
+  const valid = { sender: globalThis.__ipcWindows[0].webContents, senderFrame: globalThis.__ipcWindows[0].webContents.mainFrame };
+  const full = () => globalThis.__ipcHandlers.get(IPC_CHANNELS.agentListSessions)(valid, project);
+  const listed = async (count) => { while (releases.length < count) await new Promise((resolve) => setTimeout(resolve, 5)); };
+
+  const before = full();
+  await listed(1);
+  agentRows.unshift(row(project, 0));
+  agentEvents({ sequence: 2, event: { type: 'sessions-changed', cwd: project } });
+  const after = [full(), full()];
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  releases[0]();
+  assert.deepEqual((await before).map((entry) => entry.id), ['1']);
+  await Promise.race([listed(2), Promise.all(after)]);
+  releases[1]?.();
+  for (const rows of await Promise.all(after)) assert.deepEqual(rows.map((entry) => entry.id), ['0', '1'], '通知后的刷新必须包含新会话');
+  assert.equal(releases.length, 2, '两个后到的请求共用一次重列');
+});
+
+test('全机会话扫描不占用会话切换队列；单个删除的收尾失败不当作删除失败', { timeout: 10_000 }, async (t) => {
+  const { SessionManager } = await import('@earendil-works/pi-coding-agent');
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'pi-ipc-machine-list-'));
+  const kept = join(root, 'kept.jsonl'), gone = join(root, 'gone.jsonl');
+  await writeFile(join(root, 'workspace.json'), JSON.stringify({ cwd: root, workspaces: [root] }));
+  await writeFile(kept, '12345');
+  await writeFile(join(root, 'sessions-meta.json'), JSON.stringify({ [kept]: { pinned: false } }));
+  const released = [];
+  globalThis.__ipcUserData = root;
+  globalThis.__ipcWindows = [createIpcWindow()];
+  globalThis.__ipcHandlers = new Map();
+  globalThis.__ipcAgent = {
+    onEvent() {}, onBackgroundActivity() {}, async dispose() {},
+    getSnapshot: async () => ({ cwd: root, sessionPath: null }),
+    listSessions: async () => [{ ...row(root, 'kept'), path: kept }],
+    prepareSessionDeletion: async () => {}, releaseSessionDeletion: async (path) => { released.push(path); },
+  };
+  const listAll = SessionManager.listAll;
+  let finishScan;
+  const scan = new Promise((resolve) => { finishScan = resolve; });
+  const info = (path) => ({ path, id: path, cwd: root, firstMessage: 'x', messageCount: 1, modified: new Date('2026-10-01T00:00:00Z') });
+  SessionManager.listAll = async () => { await scan; return [info(kept), info(gone)]; };
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?machine-list');
+  t.after(async () => {
+    finishScan();
+    SessionManager.listAll = listAll;
+    await ipc.disposeServices();
+    await rm(root, { recursive: true, force: true });
+  });
+  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  const { DATA_FEATURE_CHANNELS } = await import('../packages/shared/src/dataFeatures.ts');
+  ipc.registerIpc();
+  const valid = { sender: globalThis.__ipcWindows[0].webContents, senderFrame: globalThis.__ipcWindows[0].webContents.mainFrame };
+  const call = (channel, ...args) => globalThis.__ipcHandlers.get(channel)(valid, ...args);
+
+  const machine = call(DATA_FEATURE_CHANNELS.listMachineSessions);
+  const queued = await Promise.race([
+    call(IPC_CHANNELS.agentUpdateSessionMeta, kept, { pinned: true }).then(() => 'done'),
+    new Promise((resolve) => setTimeout(resolve, 2000, 'blocked')),
+  ]);
+  finishScan();
+  assert.equal(queued, 'done', '扫描期间其它会话操作照常执行');
+  const rows = await machine;
+  assert.deepEqual(rows.map((entry) => [entry.path, entry.bytes, entry.pinned]), [[kept, 5, true]], '扫描期间的改动已合入，已消失的文件不再列出');
+
+  const meta = join(root, 'sessions-meta.json');
+  await rm(meta);
+  await mkdir(meta); // 让元数据写入失败
+  const logged = t.mock.method(console, 'error', () => {});
+  await call(IPC_CHANNELS.sessionDelete, kept);
+  assert.ok(logged.mock.calls.some(({ arguments: [message] }) => /clean up after deleting/.test(String(message))));
+  assert.deepEqual(released, [kept]);
+});
