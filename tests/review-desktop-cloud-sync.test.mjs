@@ -15,8 +15,8 @@ registerHooks({ resolve(specifier, context, nextResolve) {
     `);
     if (specifier === './webdav.ts') return stub(`
       export const webdavUpload=async(target,bytes,signal)=>{const f=globalThis.${fixtureKey}; f.uploads++; f.uploadSignal=signal; f.uploadTarget=target; await f.onUpload?.(signal); return {lastModified:null};};
-      export const webdavDownload=async()=>{await globalThis.${fixtureKey}.downloadGate;return null;};
-      export const testWebdavConnection=async()=>({ok:true,lastModified:null,size:null});
+      export const webdavDownload=async()=>{const f=globalThis.${fixtureKey};await f.downloadGate;return f.download ?? null;};
+      export const testWebdavConnection=async()=>({ok:true,lastModified:null,size:globalThis.${fixtureKey}.download?.bytes.length ?? null});
     `);
     if (specifier === './s3.ts') return stub('export const s3Download=async()=>null;export const s3Upload=async()=>({});export const testS3Connection=async()=>({});');
   }
@@ -35,10 +35,45 @@ function fixture(t) {
   f.store = { async tryRead() { const config = structuredClone(f.config); await f.onRead?.(); await f.readGate; return config; },
     async write(value) { f.config = structuredClone(value); }, encrypt: (value) => value, decrypt: (value) => value };
   globalThis[fixtureKey] = f;
-  f.service = createCloudSyncService({ userDataPath: '/fixture', appVersion: 'test', agent: {}, onChanged() {} });
+  f.restore = t.mock.fn(async () => ({ providers: 1, models: 0, credentials: 1 }));
+  f.service = createCloudSyncService({ userDataPath: '/fixture', appVersion: 'test', agent: { restoreProviderBackup: f.restore }, onChanged() {} });
   t.after(async () => { await f.service.dispose(); delete globalThis[fixtureKey]; });
   return f;
 }
+
+function backup(value) {
+  return { lastModified: null, bytes: Buffer.from(JSON.stringify({
+    format: 'pi-desktop.provider-backup', version: 1, appVersion: 'test', uploadedAt: '2026-01-01T00:00:00.000Z',
+    files: { 'models.json': '{"providers":{"fixture":{"models":[]}}}', 'auth.json': JSON.stringify({ fixture: { value } }), 'model-prefs.json': null },
+  })) };
+}
+
+test('restore requires a full preview, even when the connection test found a backup', async (t) => {
+  const f = fixture(t);
+  assert.equal((await f.service.inspect()).revision, null);
+  f.download = backup('one');
+  const { remote } = await f.service.testConnection(f.config);
+  assert.equal(remote.revision, null);
+  await assert.rejects(f.service.restore(remote.revision), /预览并确认/);
+  await assert.rejects(f.service.restore(), /预览并确认/);
+  assert.equal(f.restore.mock.callCount(), 0);
+});
+
+test('restore rejects changed credentials with identical backup metadata until the replacement is previewed', async (t) => {
+  const f = fixture(t);
+  f.download = backup('one');
+  const { revision, ...summary } = await f.service.inspect();
+  f.download = backup('two');
+  await assert.rejects(f.service.restore(revision), /已更改.*重新预览并确认/);
+  assert.equal(f.restore.mock.callCount(), 0);
+
+  const { revision: next, ...replacement } = await f.service.inspect();
+  assert.deepEqual(replacement, summary);
+  assert.notEqual(next, revision);
+  await f.service.restore(next);
+  assert.equal(f.restore.mock.callCount(), 1);
+  assert.equal(f.restore.mock.calls[0].arguments[0].authJson, '{"fixture":{"value":"two"}}');
+});
 
 test('disabling automatic sync cancels a pending upload but keeps manual uploads usable', async (t) => {
   const f = fixture(t);

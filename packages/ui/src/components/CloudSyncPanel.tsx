@@ -140,7 +140,6 @@ export function CloudSyncPanel({ disabled }: { disabled: boolean }) {
 				return { value: next, feedback: t('settings.cloudSyncSaved') };
 			},
 			onSuccess: (next) => {
-				cloudSyncTasks.setRemote(null);
 				if (mounted.current && useChatStore.getState().bridge === bridge) setState(next);
 			},
 		});
@@ -160,32 +159,16 @@ export function CloudSyncPanel({ disabled }: { disabled: boolean }) {
 		});
 	};
 
-	const download = () => {
-		if (!bridge) return;
-		void runCloudSyncInBackground({
-			action: 'download',
-			bridge,
-			pendingTitle: t('settings.cloudSyncDownloading'),
-			failureTitle: t('settings.cloudSyncDownload'),
-			toast: false,
-			run: async () => {
-				const info = await bridge.inspectCloudSyncBackup();
-				return { value: info, feedback: info.uploadedAt === null ? t('settings.cloudSyncNoBackup') : undefined };
-			},
-			onSuccess: (info) => { cloudSyncTasks.setRemote(info); },
-		});
-	};
-
 	const confirmRestore = () => {
-		if (!bridge) return;
-		cloudSyncTasks.setRemote(null);
+		const revision = remote?.revision;
+		if (!bridge || !revision || remote !== cloudSyncTasks.getSnapshot().remote) return;
 		void runCloudSyncInBackground({
 			action: 'restore',
 			bridge,
 			pendingTitle: t('operation.cloudSyncRestoring'),
 			failureTitle: t('settings.cloudSyncConfirmRestore'),
 			run: async () => {
-				const result = await bridge.restoreCloudSyncBackup();
+				const result = await bridge.restoreCloudSyncBackup(revision);
 				// The restored database replaces providers, credentials, and visibility
 				// regardless of whether the Settings panel is still mounted.
 				const store = useChatStore.getState();
@@ -235,20 +218,20 @@ export function CloudSyncPanel({ disabled }: { disabled: boolean }) {
 				<button type="button" data-action="cloud-sync-test" className="pd-btn pd-model-settings-button" disabled={locked} onClick={() => void test()}>{busy === 'test' ? t('settings.cloudSyncTesting') : t('settings.cloudSyncTest')}</button>
 				<button type="button" data-action="cloud-sync-save" className="pd-btn is-primary pd-settings-primary" disabled={locked} onClick={() => void save()}>{busy === 'save' ? t('personalization.saving') : t('settings.cloudSyncSave')}</button>
 				<button type="button" data-action="cloud-sync-upload" className="pd-btn pd-model-settings-button" disabled={locked || !state?.configured} onClick={() => void upload()}>{busy === 'upload' ? t('settings.cloudSyncUploading') : t('settings.cloudSyncUpload')}</button>
-				<button type="button" data-action="cloud-sync-download" className="pd-btn pd-model-settings-button" disabled={locked || !state?.configured} onClick={() => void download()}>{busy === 'download' ? t('settings.cloudSyncDownloading') : t('settings.cloudSyncDownload')}</button>
+				<button type="button" data-action="cloud-sync-download" className="pd-btn pd-model-settings-button" disabled={locked || !state?.configured} onClick={() => { if (bridge) void cloudSyncTasks.preview(bridge); }}>{busy === 'download' ? t('settings.cloudSyncDownloading') : t('settings.cloudSyncDownload')}</button>
 			</div>
-			{remote && (remote.uploadedAt !== null
-				? <div className="pd-cloud-sync-remote" role="region" aria-label={t('settings.cloudSyncDownload')}>
+			{remote && remote.uploadedAt !== null && (
+				<div className="pd-cloud-sync-remote" role="region" aria-label={t('settings.cloudSyncDownload')}>
 					<p className="pd-cloud-sync-remote-time">{t('settings.cloudSyncRemoteAt', { time: formatTime(remote.uploadedAt, locale) })}</p>
 					<p className="pd-cloud-sync-remote-meta">{t('settings.cloudSyncCounts', { providers: dash(remote.providers), models: dash(remote.models), credentials: dash(remote.credentials) })}{remote.size !== null ? ` · ${formatSize(remote.size)}` : ''}{remote.appVersion ? ` · v${remote.appVersion}` : ''}</p>
 					<p className="pd-settings-hint">{t('settings.cloudSyncRestoreConfirm')}</p>
 					<p className="pd-settings-hint">{t('settings.cloudSyncRestoreHint')}</p>
 					<div className="pd-model-settings-form-actions">
 						<button type="button" className="pd-btn pd-model-settings-button" disabled={locked} onClick={() => cloudSyncTasks.setRemote(null)}>{t('settings.modelSettingsCancel')}</button>
-						<button type="button" data-action="cloud-sync-restore" className="pd-btn pd-model-settings-button is-danger" disabled={locked} onClick={() => void confirmRestore()}>{busy === 'restore' ? t('settings.cloudSyncDownloading') : t('settings.cloudSyncConfirmRestore')}</button>
+						<button type="button" data-action="cloud-sync-restore" className="pd-btn pd-model-settings-button is-danger" disabled={locked || !remote.revision} onClick={confirmRestore}>{t('settings.cloudSyncConfirmRestore')}</button>
 					</div>
 				</div>
-				: <p className="pd-model-settings-notice">{t('settings.cloudSyncNoBackup')}</p>)}
+			)}
 			{error && <div className="pd-settings-error pd-model-detail-feedback" role="alert"><span>{error}</span>{task.canRetry && !locked && <button type="button" className="pd-btn pd-model-settings-button" onClick={() => void cloudSyncTasks.retryLast()}>{t('operation.retry')}</button>}</div>}
 			{feedback && <p className="pd-model-settings-feedback pd-model-detail-feedback" role="status">{feedback}</p>}
 			<ul className="pd-cloud-sync-status">

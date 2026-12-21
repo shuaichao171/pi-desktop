@@ -1,7 +1,9 @@
 import type { AgentBridge, UiCloudSyncBackupInfo } from '@pidesktop/shared';
+import { translate } from './i18n.ts';
 import { operationFeedback } from './operationFeedback.ts';
 import { useChatStore } from './store.ts';
 
+export const OPEN_BACKUP_SETTINGS_EVENT = 'pd:open-backup-settings';
 export type CloudSyncActionKind = 'test' | 'save' | 'upload' | 'download' | 'restore';
 
 export interface CloudSyncTaskSnapshot {
@@ -55,6 +57,19 @@ export const cloudSyncTasks = {
 		currentState = { ...currentState, remote };
 		emit();
 	},
+	preview(bridge: AgentBridge) {
+		return runCloudSyncInBackground({
+			action: 'download',
+			bridge,
+			pendingTitle: translate('settings.cloudSyncDownloading'),
+			failureTitle: translate('settings.cloudSyncDownload'),
+			run: async () => {
+				const info = await bridge.inspectCloudSyncBackup();
+				return { value: info, feedback: info.uploadedAt === null ? translate('settings.cloudSyncNoBackup') : undefined };
+			},
+			onSuccess: (info) => { if (info.uploadedAt !== null) cloudSyncTasks.setRemote(info); },
+		});
+	},
 	clearFeedback() {
 		lastRetry = null;
 		if (!currentState.lastFeedback && !currentState.lastError && !currentState.canRetry && !currentState.remote) return;
@@ -76,7 +91,6 @@ export async function runCloudSyncInBackground<T>(options: {
 	pendingTitle: string;
 	failureTitle: string;
 	bridge?: AgentBridge | null;
-	toast?: boolean;
 	run(): Promise<{ value: T; feedback?: string }>;
 	onSuccess?(value: T): void;
 }): Promise<T | null> {
@@ -86,16 +100,15 @@ export async function runCloudSyncInBackground<T>(options: {
 	if (!isBridgeAlive(ownerBridge, initialStoreBridge)) return null;
 	const runId = ++activeRunId;
 	lastRetry = null;
-	currentState = { ...currentState, busy: options.action, lastFeedback: null, lastError: null, canRetry: false };
+	const remote = options.action === 'test' ? currentState.remote : null;
+	currentState = { busy: options.action, lastFeedback: null, lastError: null, canRetry: false, remote };
 	emit();
-	if (options.toast !== false) {
-		operationFeedback.show({ id: NOTICE_ID, kind: 'pending', title: options.pendingTitle });
-	}
+	operationFeedback.show({ id: NOTICE_ID, kind: 'pending', title: options.pendingTitle });
 	try {
 		const { value, feedback } = await options.run();
 		if (runId !== activeRunId) return null;
 		if (!isBridgeAlive(ownerBridge, initialStoreBridge)) {
-			if (options.toast !== false) operationFeedback.dismiss(NOTICE_ID);
+			operationFeedback.dismiss(NOTICE_ID);
 			currentState = { ...currentState, busy: null };
 			emit();
 			return null;
@@ -103,39 +116,45 @@ export async function runCloudSyncInBackground<T>(options: {
 		currentState = { ...currentState, busy: null, lastFeedback: feedback ?? null, lastError: null, canRetry: false };
 		emit();
 		options.onSuccess?.(value);
-		if (options.toast !== false) {
-			if (feedback) operationFeedback.show({ id: NOTICE_ID, kind: 'success', title: feedback });
-			else operationFeedback.dismiss(NOTICE_ID);
-		}
+		if (feedback) operationFeedback.show({ id: NOTICE_ID, kind: 'success', title: feedback });
+		else operationFeedback.dismiss(NOTICE_ID);
 		return value;
 	} catch (cause) {
 		const message = cause instanceof Error ? cause.message : String(cause);
 		if (runId !== activeRunId) return null;
 		if (!isBridgeAlive(ownerBridge, initialStoreBridge)) {
-			if (options.toast !== false) operationFeedback.dismiss(NOTICE_ID);
+			operationFeedback.dismiss(NOTICE_ID);
 			currentState = { ...currentState, busy: null };
 			emit();
 			return null;
 		}
 		const retry = () => {
+			if (lastRetry !== retry) return Promise.resolve(null);
 			if (!isBridgeAlive(ownerBridge, initialStoreBridge)) {
 				if (runId === activeRunId) operationFeedback.dismiss(NOTICE_ID);
 				return Promise.resolve(null);
+			}
+			// Both the inline button and a toast that outlived Settings must
+			// return to preview. Never replay an earlier restore confirmation.
+			if (options.action === 'restore' || options.action === 'download') {
+				if (!ownerBridge) return Promise.resolve(null);
+				if (!operationFeedback.isPresentedLocally(NOTICE_ID) && typeof window !== 'undefined') {
+					window.dispatchEvent(new Event(OPEN_BACKUP_SETTINGS_EVENT));
+				}
+				return cloudSyncTasks.preview(ownerBridge);
 			}
 			return runCloudSyncInBackground({ ...options, bridge: ownerBridge });
 		};
 		lastRetry = retry;
 		currentState = { ...currentState, busy: null, lastFeedback: null, lastError: message, canRetry: true };
 		emit();
-		if (options.toast !== false) {
-			operationFeedback.show({
-				id: NOTICE_ID,
-				kind: 'error',
-				title: options.failureTitle,
-				detail: message,
-				retry,
-			});
-		}
+		operationFeedback.show({
+			id: NOTICE_ID,
+			kind: 'error',
+			title: options.failureTitle,
+			detail: message,
+			retry,
+		});
 		return null;
 	}
 }

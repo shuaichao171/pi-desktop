@@ -8,6 +8,7 @@
  * *.pi-desktop-backup). Auto-sync re-uploads after every provider change.
  */
 
+import { createHmac, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
@@ -60,7 +61,7 @@ export interface CloudSyncService {
 	testConnection(config: UiCloudSyncConfig): Promise<UiCloudSyncTestResult>;
 	upload(reason?: 'manual' | 'auto'): Promise<UiCloudSyncUploadResult>;
 	inspect(): Promise<UiCloudSyncBackupInfo>;
-	restore(): Promise<UiCloudSyncRestoreResult>;
+	restore(revision: string): Promise<UiCloudSyncRestoreResult>;
 	/** Debounced auto upload after any provider-database change. */
 	onProviderDatabaseChanged(): void;
 	dispose(): Promise<void>;
@@ -382,23 +383,30 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		return runQueued(() => performUpload(reason, generation));
 	};
 
+	// Bind confirmation to the exact bytes without retaining credentials or
+	// exposing a reusable fingerprint of the backup to the renderer.
+	const revisionKey = randomBytes(32);
+	const backupRevision = (bytes: Uint8Array) => createHmac('sha256', revisionKey).update(bytes).digest('hex');
+
 	const inspect = (): Promise<UiCloudSyncBackupInfo> => runQueued(async () => {
 		const config = await readConfig();
 		if (!isConfigured(config)) throw new Error('云同步尚未配置完整，请先保存连接信息');
 		const { webdav, s3 } = resolveTarget(config!);
 		const downloaded = webdav ? await webdavDownload(webdav) : await s3Download(s3!);
-		if (!downloaded) return { uploadedAt: null, size: null, providers: null, models: null, credentials: null, appVersion: null };
+		if (!downloaded) return { revision: null, uploadedAt: null, size: null, providers: null, models: null, credentials: null, appVersion: null };
 		const envelope = parseEnvelope(downloaded.bytes, downloaded.lastModified);
 		const counts = countDatabase(envelope.files['models.json'], envelope.files['auth.json']);
-		return { uploadedAt: envelope.uploadedAt, size: downloaded.bytes.length, providers: counts.providers, models: counts.models, credentials: counts.credentials, appVersion: envelope.appVersion || null };
+		return { revision: backupRevision(downloaded.bytes), uploadedAt: envelope.uploadedAt, size: downloaded.bytes.length, providers: counts.providers, models: counts.models, credentials: counts.credentials, appVersion: envelope.appVersion || null };
 	});
 
-	const restore = (): Promise<UiCloudSyncRestoreResult> => runQueued(async () => {
+	const restore = (revision: string): Promise<UiCloudSyncRestoreResult> => runQueued(async () => {
+		if (typeof revision !== 'string' || !revision) throw new Error('请先预览并确认云端备份');
 		const config = await readConfig();
 		if (!isConfigured(config)) throw new Error('云同步尚未配置完整，请先保存连接信息');
 		const { webdav, s3 } = resolveTarget(config!);
 		const downloaded = webdav ? await webdavDownload(webdav) : await s3Download(s3!);
 		if (!downloaded) throw new Error('云端没有备份可下载');
+		if (backupRevision(downloaded.bytes) !== revision) throw new Error('云端备份已更改，请重新预览并确认');
 		const envelope = parseEnvelope(downloaded.bytes, downloaded.lastModified);
 		const counts = await deps.agent.restoreProviderBackup({
 			modelsJson: envelope.files['models.json'],
@@ -429,7 +437,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 			const { webdav, s3 } = resolveTarget(merged);
 			const result: CloudConnectionTest = webdav ? await testWebdavConnection(webdav) : await testS3Connection(s3!);
 			const remote: UiCloudSyncBackupInfo | null = result.lastModified !== null || result.size !== null
-				? { uploadedAt: result.lastModified, size: result.size, providers: null, models: null, credentials: null, appVersion: null }
+				? { revision: null, uploadedAt: result.lastModified, size: result.size, providers: null, models: null, credentials: null, appVersion: null }
 				: null;
 			return { ok: result.ok, message: result.message, remote };
 		},

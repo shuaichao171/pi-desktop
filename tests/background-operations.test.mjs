@@ -9,7 +9,7 @@ import { deleteSessionInBackground, deleteSessionsInBackground, subscribeSession
 import { pluginTasks, runPluginMutationInBackground } from '../packages/ui/src/pluginTasks.ts';
 import { gitTasks, runCreateWorktreeInBackground, runDeliveryPushInBackground, runDraftPrInBackground, runGitCommitInBackground, runGitPushOnlyInBackground } from '../packages/ui/src/gitTasks.ts';
 import { mcpTasks, runMcpRemoveInBackground, runMcpSaveInBackground } from '../packages/ui/src/mcpTasks.ts';
-import { cloudSyncTasks, runCloudSyncInBackground } from '../packages/ui/src/cloudSyncTasks.ts';
+import { cloudSyncTasks, OPEN_BACKUP_SETTINGS_EVENT, runCloudSyncInBackground } from '../packages/ui/src/cloudSyncTasks.ts';
 
 function clearNotices() {
 	for (const notice of operationFeedback.getSnapshot()) operationFeedback.dismiss(notice.id);
@@ -814,35 +814,12 @@ test('cloudSyncTasks stale-bridge settlement never clears active task or toast o
 	assert.equal(cloudSyncTasks.getSnapshot().lastFeedback, 'Saved OK');
 });
 
-test('CloudSyncPanel auto-expands on background error, presents locally only while expanded, and exposes inline retry', async () => {
+function mountCloudSyncPanel() {
 	const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
 	const ts = require('typescript');
 	const source = ts.transpileModule(readFileSync(new URL('../packages/ui/src/components/CloudSyncPanel.tsx', import.meta.url), 'utf8'), {
 		compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
 	}).outputText;
-
-	const bridge = {
-		getCloudSyncState: async () => ({ configured: true, config: null, status: { pending: false, lastUploadAt: null, lastAutoSyncAt: null, lastError: null } }),
-		onCloudSyncChanged: () => () => {},
-		onAgentEvent: () => () => {},
-	};
-	useChatStore.setState({ bridge });
-	cloudSyncTasks.syncBridge(bridge);
-
-	// Background upload fails while Settings is closed -> global error toast is shown.
-	let failOnce = true;
-	await runCloudSyncInBackground({
-		action: 'upload',
-		bridge,
-		pendingTitle: 'Uploading…',
-		failureTitle: 'Upload',
-		run: async () => {
-			if (failOnce) { failOnce = false; throw new Error('webdav 503'); }
-			return { value: { ok: true }, feedback: 'Uploaded after retry' };
-		},
-	});
-	assert.equal(operationFeedback.isPresentedLocally(cloudSyncTasks.noticeId), false);
-
 	const hooks = [];
 	let cursor = 0;
 	let tree;
@@ -875,7 +852,38 @@ test('CloudSyncPanel auto-expands on background error, presents locally only whi
 		for (const item of hooks) if (item.pending) { item.pending = false; item.cleanup?.(); item.cleanup = item.callback(); }
 		return walk(tree);
 	};
+	return { render, walk, unmount() { for (const item of hooks) item.cleanup?.(); } };
+}
 
+function installCloudSyncBridge(overrides = {}) {
+	const bridge = {
+		getCloudSyncState: async () => ({ configured: true, config: null, status: { pending: false, lastUploadAt: null, lastAutoSyncAt: null, lastError: null } }),
+		onCloudSyncChanged: () => () => {},
+		onAgentEvent: () => () => {},
+		...overrides,
+	};
+	useChatStore.setState({ bridge });
+	cloudSyncTasks.syncBridge(bridge);
+	return bridge;
+}
+
+test('CloudSyncPanel auto-expands on background error, presents locally only while expanded, and exposes inline retry', async () => {
+	const bridge = installCloudSyncBridge();
+	// Background upload fails while Settings is closed -> global error toast is shown.
+	let failOnce = true;
+	await runCloudSyncInBackground({
+		action: 'upload',
+		bridge,
+		pendingTitle: 'Uploading…',
+		failureTitle: 'Upload',
+		run: async () => {
+			if (failOnce) { failOnce = false; throw new Error('webdav 503'); }
+			return { value: { ok: true }, feedback: 'Uploaded after retry' };
+		},
+	});
+	assert.equal(operationFeedback.isPresentedLocally(cloudSyncTasks.noticeId), false);
+
+	const { render, walk, unmount } = mountCloudSyncPanel();
 	const nodes = render();
 	const details = nodes.find((node) => node.type === 'details');
 	assert.equal(details?.props.open, true, 'auto-expands details so inline error is immediately visible');
@@ -888,8 +896,76 @@ test('CloudSyncPanel auto-expands on background error, presents locally only whi
 	details.props.onToggle({ currentTarget: { open: false } });
 	render();
 	assert.equal(operationFeedback.isPresentedLocally(cloudSyncTasks.noticeId), false);
-	for (const item of hooks) item.cleanup?.();
+	unmount();
 	assert.ok(operationFeedback.getSnapshot().find((n) => n.id === cloudSyncTasks.noticeId), 'unmounting while collapsed does not swallow unseen error toast');
+});
+
+test('CloudSyncPanel inline restore retry only previews the replacement until it is confirmed', async (t) => {
+	const revisions = ['A', 'B'];
+	const restored = [];
+	const bridge = installCloudSyncBridge({
+		inspectCloudSyncBackup: async () => ({ revision: revisions.shift(), uploadedAt: '2026-10-01T00:00:00Z', size: 2048 }),
+		async restoreCloudSyncBackup(revision) {
+			restored.push(revision);
+			if (revision === 'A') throw new Error('offline');
+			return { providers: 1, models: 2, credentials: 1 };
+		},
+	});
+	const refresh = t.mock.fn(async () => {});
+	useChatStore.setState({ refreshModelProviders: refresh, refreshModels: refresh, refreshProviderAuth: refresh });
+	const { render, unmount } = mountCloudSyncPanel();
+	t.after(unmount);
+	const button = (action) => render().find(n => n.props?.['data-action'] === action);
+	const settle = () => new Promise(resolve => setImmediate(resolve));
+	await cloudSyncTasks.preview(bridge);
+	const first = button('cloud-sync-restore');
+	first.props.onClick();
+	await settle();
+	assert.deepEqual(restored, ['A']);
+	assert.equal(button('cloud-sync-restore'), undefined);
+	render().find(n => n.type === 'button' && n.props.children === 'operation.retry').props.onClick();
+	await settle();
+	assert.equal(cloudSyncTasks.getSnapshot().remote.revision, 'B');
+	first.props.onClick(); // A stale handler cannot confirm the replacement.
+	assert.deepEqual(restored, ['A']);
+	assert.equal(refresh.mock.callCount(), 0);
+	button('cloud-sync-restore').props.onClick();
+	await settle();
+	assert.deepEqual(restored, ['A', 'B']);
+	assert.equal(refresh.mock.callCount(), 3);
+	assert.equal(cloudSyncTasks.getSnapshot().remote, null);
+});
+
+test('restore toast retry returns to Settings and handles a failed preview and a removed backup without replaying restore', async (t) => {
+	globalThis.window = new EventTarget();
+	t.after(() => { delete globalThis.window; });
+	const openBackup = t.mock.fn();
+	window.addEventListener(OPEN_BACKUP_SETTINGS_EVENT, openBackup);
+	let inspected = 0;
+	let restored = 0;
+	const bridge = installCloudSyncBridge({
+		async inspectCloudSyncBackup() {
+			if (++inspected === 1) throw new Error('preview offline');
+			return { revision: null, uploadedAt: null };
+		},
+	});
+	await runCloudSyncInBackground({
+		action: 'restore', bridge, pendingTitle: 'Restoring', failureTitle: 'Restore',
+		run: async () => { restored++; throw new Error('restore failed'); },
+	});
+	const notice = () => operationFeedback.getSnapshot().find(n => n.id === cloudSyncTasks.noticeId);
+	const retry = notice().retry;
+	await retry();
+	assert.equal(openBackup.mock.callCount(), 1);
+	assert.equal(notice().detail, 'preview offline');
+	await retry(); // Discarded callbacks cannot start another preview.
+	assert.equal(inspected, 1);
+	await notice().retry();
+	assert.equal(inspected, 2);
+	assert.equal(restored, 1);
+	assert.equal(cloudSyncTasks.getSnapshot().remote, null);
+	assert.ok(cloudSyncTasks.getSnapshot().lastFeedback);
+	assert.equal(cloudSyncTasks.getSnapshot().canRetry, false);
 });
 
 test('gitTasks tracks busy locks via subscribe and omits dead retry on stale push target errors', async () => {

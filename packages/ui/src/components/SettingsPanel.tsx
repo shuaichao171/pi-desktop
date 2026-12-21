@@ -9,6 +9,7 @@ import { Icon, type IconName } from './Icons';
 import { ScopedErrorBoundary } from './ScopedErrorBoundary';
 import { ModelSettingsPanel } from './ModelSettingsPanel';
 import { CloudSyncPanel } from './CloudSyncPanel';
+import { OPEN_BACKUP_SETTINGS_EVENT } from '../cloudSyncTasks';
 import { CONTENT_FONT_MIN, CONTENT_FONT_MAX, DEFAULT_CONTENT_FONT_SIZE, readContentFontSize, saveContentFontSize, type ContentFontKind } from '../contentFontSize';
 import { FONT_FAMILY_CHOICES, MONO_CHOICES, readFontFamily, saveFontFamily, type FontFamilyKind } from '../fontFamily';
 import { ShortcutSettings } from './ShortcutSettings';
@@ -47,6 +48,7 @@ const SIDEBAR_SECTION_SETTINGS: Array<{ id: SidebarSectionId; label: string; des
 ];
 
 export type ThemePreference = 'system' | 'dark' | 'light';
+export type SettingsInitialPage = 'general' | 'appearance' | 'model' | 'updates' | 'agents' | 'mcp' | 'backup';
 
 // Keep everyday preferences above AI configuration, data, and advanced tools.
 // Desktop-only pages are hidden in the standalone pai window.
@@ -160,7 +162,7 @@ function ProviderCredentialRow({ provider, configured, source, supportsApiKey, o
 	);
 }
 
-export function SettingsPanel({ initialPage = 'general', modelManagementTarget, onClose, themePreference, onThemePreferenceChange, colorPreferences, onColorPreferencesChange, colorSaveFailed }: { initialPage?: 'general' | 'appearance' | 'model' | 'updates' | 'agents' | 'mcp'; modelManagementTarget?: ModelManagementTarget; onClose(): void; themePreference: ThemePreference; onThemePreferenceChange(theme: ThemePreference): void; colorPreferences: ThemeColorPreferences; onColorPreferencesChange(preferences: ThemeColorPreferences): void; colorSaveFailed: boolean }) {
+export function SettingsPanel({ initialPage = 'general', modelManagementTarget, onClose, themePreference, onThemePreferenceChange, colorPreferences, onColorPreferencesChange, colorSaveFailed }: { initialPage?: SettingsInitialPage; modelManagementTarget?: ModelManagementTarget; onClose(): void; themePreference: ThemePreference; onThemePreferenceChange(theme: ThemePreference): void; colorPreferences: ThemeColorPreferences; onColorPreferencesChange(preferences: ThemeColorPreferences): void; colorSaveFailed: boolean }) {
 	const { t, locale, setLocale } = useT();
 	const appInfo = useChatStore((s) => s.appInfo);
 	const [paiLaunch] = useState(() => new URLSearchParams(window.location.search).get('mode') === 'pai');
@@ -234,6 +236,12 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 			setPage(next);
 		});
 	}
+	// An already open dialog must honor unsaved drafts when a toast requests the backup page.
+	useEffect(() => {
+		const openBackup = () => selectPage('backup');
+		window.addEventListener(OPEN_BACKUP_SETTINGS_EVENT, openBackup);
+		return () => window.removeEventListener(OPEN_BACKUP_SETTINGS_EVENT, openBackup);
+	}, [page]);
 	function selectSearchResult(result: SettingsSearchResult) {
 		const navigate = () => {
 			if (result.page === 'model' && result.page !== page) setModelTarget(undefined);

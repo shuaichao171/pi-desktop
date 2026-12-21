@@ -44,9 +44,9 @@ export function registerCloudSyncIpc(agent: AgentHostService, requireTrustedSend
 		requireTrustedSender(event);
 		return service.inspect();
 	});
-	handleRendererInvoke(CLOUD_SYNC_FEATURE_CHANNELS.restore, (event) => {
+	handleRendererInvoke(CLOUD_SYNC_FEATURE_CHANNELS.restore, (event, revision: string) => {
 		requireTrustedSender(event);
-		return service.restore();
+		return service.restore(revision);
 	});
 	return { service, dispose: () => service.dispose() };
 }

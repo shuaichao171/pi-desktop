@@ -70,6 +70,8 @@ export interface UiCloudSyncTestResult {
 
 /** Summary of the backup currently stored in the cloud. */
 export interface UiCloudSyncBackupInfo {
+  /** Opaque content identifier from a full preview, null for metadata-only checks or missing backups. */
+  revision: string | null;
   /** ISO-8601 upload timestamp reported by the cloud copy; null when unknown. */
   uploadedAt: string | null;
   /** Remote file size in bytes; null when unknown. */
@@ -120,8 +122,8 @@ export interface CloudSyncFeaturesBridge {
   uploadCloudSyncBackup(): Promise<UiCloudSyncUploadResult>;
   /** Reads the remote backup summary for the download confirmation dialog. */
   inspectCloudSyncBackup(): Promise<UiCloudSyncBackupInfo>;
-  /** Downloads and applies the remote backup; requires all sessions to be idle. */
-  restoreCloudSyncBackup(): Promise<UiCloudSyncRestoreResult>;
+  /** Applies only the previewed backup while all sessions are idle. */
+  restoreCloudSyncBackup(revision: string): Promise<UiCloudSyncRestoreResult>;
   /** Pushes state updates (auto-sync progress, status changes) to renderers. */
   onCloudSyncChanged(listener: (state: UiCloudSyncState) => void): () => void;
 }

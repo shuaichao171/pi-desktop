@@ -14,7 +14,7 @@ import { ScopedErrorBoundary } from './ScopedErrorBoundary';
 import { ActivityBar } from './ActivityBar';
 import { TopBar } from './TopBar';
 import type { SearchCommand } from './SearchDialog';
-import type { ThemePreference } from './SettingsPanel';
+import type { SettingsInitialPage, ThemePreference } from './SettingsPanel';
 import { AutomationPage, ChatCommitDialog, PluginsPage, RemoteControlPage, SearchDialog, SettingsPanel, WorkbenchSidePane, preloadLazySurfaces } from './lazySurfaces';
 import { Sidebar } from './Sidebar';
 import { useSidebarPeek } from './useSidebarPeek';
@@ -25,6 +25,7 @@ import { WindowControls } from './WindowControls';
 import { ExtensionDialogHost, useExtensionRequestPending, useAnyExtensionRequestPending } from './ExtensionDialogHost';
 import { UpdateNotice } from './UpdateNotice';
 import { OperationFeedback } from './OperationFeedback';
+import { OPEN_BACKUP_SETTINGS_EVENT } from '../cloudSyncTasks';
 import { PageLoading } from './PageLoading';
 import { FolderProjectDropZone } from './FolderProjectDropZone';
 import { ResultFilePreviewDialogRoot } from './ResultFilePreviewDialog';
@@ -185,7 +186,7 @@ export function AppShell() {
 		return Number.isFinite(value) && value >= 320 ? value : null;
 	});
 	const navigationRequest = useRef(0);
-	const [settingsInitialPage, setSettingsInitialPage] = useState<'general' | 'model' | 'updates' | 'agents' | 'mcp'>('general');
+	const [settingsInitialPage, setSettingsInitialPage] = useState<SettingsInitialPage>('general');
 	const [modelManagementTarget, setModelManagementTarget] = useState<ModelManagementTarget>({ kind: 'manage' });
 	const [workbenchOpen, setWorkbenchOpen] = useState(readWorkbenchOpen);
 	// 工作台按首次打开挂载：未打开时文件树/Git 图/终端连同组件代码都不进启动渲染，
@@ -297,6 +298,15 @@ export function AppShell() {
 		return () => window.removeEventListener('keydown', onKeyDown);
 	}, [navigation.goBack, navigation.goForward]);
 
+	useEffect(() => {
+		const openBackup = () => {
+			setSearchOpen(false);
+			setSettingsInitialPage('backup');
+			setSettingsOpen(true);
+		};
+		window.addEventListener(OPEN_BACKUP_SETTINGS_EVENT, openBackup);
+		return () => window.removeEventListener(OPEN_BACKUP_SETTINGS_EVENT, openBackup);
+	}, []);
 
 	// Tray menu / notification-click commands from the main process (4.1).
 	useEffect(() => {
