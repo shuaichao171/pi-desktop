@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync, unlinkSync, utimesSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AttachmentStore } from '../packages/agent/src/attachmentStore.ts';
@@ -38,5 +38,36 @@ test('permanent session deletion releases only its attachment owners and shared 
     const old = Date.now() - 3 * 86400000; utimesSync(join(root, 'blobs', ref.id + '.json'), old / 1000, old / 1000);
     assert.equal(store.collect(Date.now() + 2 * 86400000).removed, 0);
     store.releaseScope(other); assert.equal(store.collect(Date.now() + 2 * 86400000).removed, 1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('adding a damaged attachment again repairs its stored content', () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-input-repair-'));
+  try {
+    const store = new AttachmentStore(root), scope = { cwd: root, sessionPath: 'one' };
+    const image = { kind: 'image', name: 'photo.png', mimeType: 'image/png', data: 'YWJjZA==' };
+    const ref = store.put(scope, image), path = join(root, 'blobs', ref.id + '.json'), original = readFileSync(path, 'utf8');
+    for (const damaged of [original.slice(0, 10), original.replace('YWJj', 'YWJk')]) {
+      writeFileSync(path, damaged);
+      assert.throws(() => store.read(scope, ref.id), /校验失败/);
+      assert.equal(store.put(scope, image).id, ref.id);
+      assert.equal(store.read(scope, ref.id).data, image.data);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('saving text keeps owned attachments without reading them again, but still rejects missing or foreign ones', () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-input-owned-'));
+  try {
+    const store = new AttachmentStore(root), scope = { cwd: root, sessionPath: 'one' };
+    const ref = store.put(scope, { kind: 'image', name: 'photo.png', mimeType: 'image/png', data: 'YWJjZA==' });
+    const first = store.saveDraft({ ...scope, text: 'a', attachmentIds: [ref.id], expectedVersion: 0 });
+    let reads = 0; const read = store.read.bind(store);
+    store.read = (...args) => { reads++; return read(...args); };
+    const second = store.saveDraft({ ...scope, text: 'ab', attachmentIds: [ref.id], expectedVersion: 1 });
+    assert.equal(reads, 0); assert.deepEqual(second.attachments, first.attachments); assert.equal(second.version, 2);
+    assert.throws(() => store.saveDraft({ ...scope, sessionPath: 'two', text: '', attachmentIds: [ref.id], expectedVersion: 0 }), /不属于/);
+    unlinkSync(join(root, 'blobs', ref.id + '.json'));
+    assert.throws(() => store.saveDraft({ ...scope, text: 'abc', attachmentIds: [ref.id], expectedVersion: 2 }), /缺失/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -45,9 +45,10 @@ export class AttachmentStore {
 	put(scope: UiInputScope, attachment: UiAttachment, owner?: string): UiStoredAttachment {
 		const json = validateStoredAttachment(attachment), id = digest(json), path = this.blob(id);
 		owner ??= `stage:${inputScopeKey(scope)}:${id}`;
-		if (!existsSync(path)) {
+		// Adding the same attachment again must also repair a damaged blob; read() tells users to do exactly that.
+		if (!this.holds(path, json)) {
 			this.collect();
-			const used = readdirSync(this.blobs).reduce((sum, name) => sum + statSync(join(this.blobs, name)).size, 0);
+			const used = readdirSync(this.blobs).reduce((sum, name) => name === `${id}.json` ? sum : sum + statSync(join(this.blobs, name)).size, 0);
 			if (used + Buffer.byteLength(json) > this.maxBytes) throw new Error('附件存储已满，请删除不需要的草稿后重试');
 			atomicInputJson(path, attachment);
 		}
@@ -55,6 +56,10 @@ export class AttachmentStore {
 		const previous = this.owner(owner); if (previous && previous.scope !== inputScopeKey(scope)) throw new Error('附件引用不属于此会话');
 		atomicInputJson(this.ownerPath(owner), { scope: inputScopeKey(scope), refs: [...(previous?.refs.filter((item) => item.id !== id) ?? []), ref], updated: Date.now(), version: (previous?.version ?? 0) + 1, ...(owner.startsWith('stage:') ? { expires: Date.now() + RETENTION_MS } : {}) });
 		return ref;
+	}
+	private holds(path: string, json: string): boolean {
+		if (statSync(path, { throwIfNoEntry: false })?.size !== Buffer.byteLength(json)) return false;
+		try { return readFileSync(path, 'utf8') === json; } catch { return false; }
 	}
 	read(scope: UiInputScope, id: string): UiAttachment {
 		const scopeId = inputScopeKey(scope); let authorized = false;
@@ -79,7 +84,14 @@ export class AttachmentStore {
 		if (typeof request.text !== 'string' || request.text.length > 200_000 || !Array.isArray(request.attachmentIds) || request.attachmentIds.length > 12) throw new Error('草稿内容超过限制');
 		const owner = `draft:${inputScopeKey(request)}`, current = this.owner(owner);
 		if (request.expectedVersion !== (current?.version ?? 0)) throw new Error('草稿已被其他窗口修改，请重新读取后合并');
-		const refs = request.attachmentIds.map((id) => { const attachment = this.read(request, id); return { id, version: 1 as const, kind: attachment.kind, name: attachment.name, mimeType: attachment.mimeType, size: statSync(this.blob(id)).size }; });
+		// Drafts are saved while typing. Attachments this draft already owns were validated when
+		// first saved, and read() verifies them again before use: do not re-hash up to 12 blobs per save.
+		const owned = new Map(current?.refs.map((ref) => [ref.id, ref]));
+		const refs = request.attachmentIds.map((id) => {
+			const saved = owned.get(id);
+			if (saved && statSync(this.blob(id), { throwIfNoEntry: false })?.size === saved.size) return saved;
+			const attachment = this.read(request, id); return { id, version: 1 as const, kind: attachment.kind, name: attachment.name, mimeType: attachment.mimeType, size: statSync(this.blob(id)).size };
+		});
 		atomicInputJson(this.ownerPath(owner), { scope: inputScopeKey(request), refs, text: request.text, updated: Date.now(), version: (current?.version ?? 0) + 1 });
 		return { version: (current?.version ?? 0) + 1, text: request.text, attachments: refs, missing: [] };
 	}

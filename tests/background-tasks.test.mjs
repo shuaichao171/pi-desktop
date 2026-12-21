@@ -638,3 +638,25 @@ test('stopping a re-adopted live task settles as failed (not completed/exitedOff
 	assert.doesNotMatch(calls.prompts[0], /离线/);
 	assert.match(calls.prompts[0], /失败/);
 });
+
+test('a task recorded before the last reboot never adopts the process that reused its pid', async () => {
+	const { manager } = await makeManager();
+	const { startedBeforeBoot } = await import('../packages/agent/src/backgroundTasks.ts');
+	const hour = 3_600_000, now = 100 * hour;
+	assert.equal(startedBeforeBoot(now - 3 * hour, now, 2 * hour), true);
+	assert.equal(startedBeforeBoot(now - hour, now, 2 * hour), false);
+	assert.equal(startedBeforeBoot(now - 2 * hour - 1000, now, 2 * hour), false, 'small clock corrections are tolerated');
+	const dir = mkdtempSync(join(tmpdir(), 'bgtask-reboot-'));
+	const registryDir = join(dir, '.pi-desktop-background-tasks');
+	mkdirSync(registryDir, { recursive: true });
+	writeFileSync(join(registryDir, 'session-reboot.json'), JSON.stringify([
+		{ taskId: 'bg-reboot', sessionId: 'session-reboot', command: 'job', cwd: dir, pid: process.pid, logFile: join(registryDir, 'bg-reboot.log'), startedAt: 1, status: 'running' },
+	]));
+	try {
+		manager.adopt('session-reboot', dir);
+		const [record] = manager.currentRecords('session-reboot');
+		assert.equal(record.status, 'completed');
+		assert.equal(record.exitedOffline, true);
+		assert.equal(manager.stop('bg-reboot', 'session-reboot'), false, 'the unrelated live process must not be killed');
+	} finally { manager.clear(); }
+});

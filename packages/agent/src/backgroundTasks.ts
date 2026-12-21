@@ -28,6 +28,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { openSync, closeSync, readFileSync, readSync, existsSync, mkdirSync, renameSync, writeFileSync, statSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { uptime } from 'node:os';
 import { join, dirname } from 'node:path';
 import { Type, type Static } from 'typebox';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
@@ -163,6 +164,17 @@ export function isPidAlive(pid: number): boolean {
 		// EPERM: process exists but is owned by another user — still alive.
 		return (error as NodeJS.ErrnoException).code === 'EPERM';
 	}
+}
+
+/** Clock corrections shortly after boot must not make a live task look older than the system. */
+const BOOT_CLOCK_TOLERANCE_MS = 60_000;
+
+/**
+ * True when the machine restarted after `startedAt`. No task survives a reboot, so its
+ * recorded pid may now belong to an unrelated process that must not be polled or killed.
+ */
+export function startedBeforeBoot(startedAt: number, now = Date.now(), uptimeMs = uptime() * 1000): boolean {
+	return startedAt + BOOT_CLOCK_TOLERANCE_MS < now - uptimeMs;
 }
 
 /** Read the last `maxChars` characters of a UTF-8 file (best effort). */
@@ -425,7 +437,7 @@ export class BackgroundTaskManager {
 			const tracked: TrackedTask = { record, registryPath: path };
 			this.tasks.set(record.taskId, tracked);
 			if (record.status === 'running') {
-				if (record.pid && isPidAlive(record.pid)) {
+				if (record.pid && !startedBeforeBoot(record.startedAt) && isPidAlive(record.pid)) {
 					tracked.pollTimer = setInterval(() => {
 						if (!isPidAlive(record.pid)) {
 							void this.settle(
