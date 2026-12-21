@@ -364,6 +364,7 @@ const bridge: AgentBridge = {
 	setSplitPaneBounds: (paneId, rect) => invoke(IPC_CHANNELS.splitPaneSetBounds, paneId, rect),
 	updateSessionMeta: (path, patch) => invoke(IPC_CHANNELS.agentUpdateSessionMeta, path, patch),
 	deleteSession: (path) => invoke(IPC_CHANNELS.sessionDelete, path),
+	deleteSessionsBatch: (paths) => invoke(IPC_CHANNELS.sessionDeleteBatch, paths),
 	listSessionGroups: () => invoke(IPC_CHANNELS.agentListSessionGroups),
 	updateSessionGroups: (change) => invoke(IPC_CHANNELS.agentUpdateSessionGroups, change),
 	updateSessionOrders: (entries) => invoke(IPC_CHANNELS.agentUpdateSessionOrders, entries),

@@ -15,6 +15,7 @@ import { managementCopy } from '../managementCopy';
 import { resolveSessionIndicator, sessionRuntimeKey, summarizeSessionStates, type WorkspaceSessionRequest } from '../managementState';
 import { operationFeedback, runWithFeedback } from '../operationFeedback';
 import { setSessionArchivedWithUndo } from '../sessionArchive';
+import { deleteSessionInBackground, deleteSessionsInBackground } from '../sessionBulkDelete';
 import { revealActiveSession } from '../sidebarSessionReveal';
 import type { ContextMenuPoint } from '../contextMenuPosition';
 import { changedSidebarOrders, moveSidebarProject, moveSidebarSession } from '../sidebarDrag';
@@ -1556,26 +1557,43 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 			if (opened) { preference({ mode: 'project', projectView: 'project' }); setArchived(false); onNavigate(); }
 		}} />}
 		{projectRemovalTarget && <ProjectRemovalDialog summary={projectRemovalTarget.summary} onRemove={async () => {
-			await removeWorkspace(projectRemovalTarget.summary.workspace);
-			setPinnedProjects((current) => current.filter((path) => sidebarWorkspaceKey(path) !== sidebarWorkspaceKey(projectRemovalTarget.summary.workspace)));
+			const { workspace } = projectRemovalTarget.summary;
+			const ownerBridge = useChatStore.getState().bridge;
+			void runWithFeedback({
+				id: `project-remove:${workspace}`,
+				title: t('sidebar.projectRemove'),
+				success: t('sidebar.projectRemoved'),
+				canRetry: () => useChatStore.getState().bridge === ownerBridge,
+				run: async () => {
+					if (useChatStore.getState().bridge !== ownerBridge) throw new Error(t('operation.connectionChanged'));
+					await removeWorkspace(workspace);
+					setPinnedProjects((current) => current.filter((path) => sidebarWorkspaceKey(path) !== sidebarWorkspaceKey(workspace)));
+				},
+			});
 		}} onClose={(removed) => {
 			const target = projectRemovalTarget;
 			setProjectRemovalTarget(null);
 			if (!removed) requestAnimationFrame(() => target.anchor.isConnected && target.anchor.focus());
-			else operationFeedback.show({ id: `project-remove:${target.summary.workspace}`, kind: 'success', title: t('sidebar.projectRemoved'), detail: target.summary.name });
 		}} />}
 		{trashTarget && <SessionDeleteDialog title={titleOf(trashTarget.session)} workspace={trashTarget.session.workspace} onDelete={async () => {
 			// Close at once instead of holding the modal: the store hides the row
 			// immediately while the host-side delete (seconds on large projects) runs.
 			// The outcome arrives as a toast; a failure restores the row and offers retry.
 			const { path } = trashTarget.session;
-			void runWithFeedback({ id: `session-delete:${path}`, title: t('sidebar.deleteSession'), success: copy.deleted, run: () => useChatStore.getState().deleteSession(path) });
+			void deleteSessionInBackground({ path, successText: copy.deleted });
 		}} onClose={(deleted) => {
 			const target = trashTarget;
 			trashFocus.current = deleted ? { path: target.nextPath } : { path: target.session.path, anchor: target.anchor };
 			setTrashTarget(null);
 		}} />}
-		{bulkTrashTarget && <SessionBulkDeleteDialog sessions={bulkTrashTarget} onDelete={paths => useChatStore.getState().deleteSessions(paths, { expectArchived: true })} onClose={() => {
+		{bulkTrashTarget && <SessionBulkDeleteDialog sessions={bulkTrashTarget} onConfirm={(targets) => {
+			setArchiveSelection((current) => {
+				const next = new Set(current);
+				for (const item of targets) next.delete(item.path);
+				return next;
+			});
+			void deleteSessionsInBackground({ targets, expectArchived: true });
+		}} onClose={() => {
 			trashFocus.current = { anchor: archiveSelectAllRef.current ?? undefined };
 			setBulkTrashTarget(null);
 		}} />}

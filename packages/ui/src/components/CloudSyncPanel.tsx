@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { UiCloudSyncBackupInfo, UiCloudSyncConfig, UiCloudSyncKind, UiCloudSyncState } from '@pidesktop/shared';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import type { UiCloudSyncConfig, UiCloudSyncKind, UiCloudSyncState } from '@pidesktop/shared';
 import { useChatStore } from '../store';
 import { useT, type Locale } from '../i18n';
+import { cloudSyncTasks, runCloudSyncInBackground } from '../cloudSyncTasks';
+import { operationFeedback } from '../operationFeedback';
 import './modelSettingsPanel.css';
 import { formatDate } from '../dateFormat';
 
@@ -36,9 +38,6 @@ const dash = (value: number | null): string => value === null ? '—' : String(v
 export function CloudSyncPanel({ disabled }: { disabled: boolean }) {
 	const { t, locale } = useT();
 	const bridge = useChatStore((state) => state.bridge);
-	const refreshProviders = useChatStore((state) => state.refreshModelProviders);
-	const refreshModels = useChatStore((state) => state.refreshModels);
-	const refreshAuth = useChatStore((state) => state.refreshProviderAuth);
 	const [state, setState] = useState<UiCloudSyncState | null>(null);
 	const [kind, setKind] = useState<UiCloudSyncKind>('webdav');
 	const [autoSync, setAutoSync] = useState(true);
@@ -46,11 +45,28 @@ export function CloudSyncPanel({ disabled }: { disabled: boolean }) {
 	const [webdav, setWebdav] = useState({ url: '', username: '', password: '' });
 	const [s3, setS3] = useState({ endpoint: '', region: 'us-east-1', bucket: '', accessKeyId: '', secret: '' });
 	const [r2, setR2] = useState({ accountId: '', bucket: '', accessKeyId: '', secret: '' });
-	const [busy, setBusy] = useState<'test' | 'save' | 'upload' | 'download' | 'restore' | null>(null);
-	const [error, setError] = useState<string | null>(null);
-	const [feedback, setFeedback] = useState<string | null>(null);
-	const [remote, setRemote] = useState<UiCloudSyncBackupInfo | null>(null);
+	const task = useSyncExternalStore(cloudSyncTasks.subscribe, cloudSyncTasks.getSnapshot, cloudSyncTasks.getSnapshot);
+	const busy = task.busy;
+	const error = task.lastError;
+	const feedback = task.lastFeedback;
+	const remote = task.remote;
 	const applied = useRef(false);
+	const mounted = useRef(true);
+	useEffect(() => {
+		mounted.current = true;
+		// Claim cloud-sync notices while this panel renders inline feedback/errors,
+		// and hand any still-running task back to global toasts on close.
+		const releaseLocal = operationFeedback.presentLocally(cloudSyncTasks.noticeId);
+		return () => {
+			mounted.current = false;
+			releaseLocal();
+			if (!cloudSyncTasks.getSnapshot().busy) {
+				cloudSyncTasks.clearFeedback();
+				operationFeedback.dismiss(cloudSyncTasks.noticeId);
+			}
+		};
+	}, []);
+	useEffect(() => { cloudSyncTasks.syncBridge(bridge); }, [bridge]);
 
 	useEffect(() => {
 		const active = bridge;
@@ -86,48 +102,90 @@ export function CloudSyncPanel({ disabled }: { disabled: boolean }) {
 		...(kind === 'r2' ? { r2: { accountId: r2.accountId.trim(), bucket: r2.bucket.trim(), accessKeyId: r2.accessKeyId.trim(), ...(r2.secret ? { secretAccessKey: r2.secret } : {}), hasSecret: secretSaved } } : {}),
 	}), [kind, autoSync, remotePath, webdav, s3, r2, secretSaved]);
 
-	async function runAction(action: 'test' | 'save' | 'upload' | 'download' | 'restore', work: () => Promise<void>): Promise<void> {
-		setBusy(action); setError(null); setFeedback(null);
-		try { await work(); }
-		catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
-		finally { setBusy(null); }
-	}
-
-	const test = () => runAction('test', async () => {
+	const test = () => {
 		if (!bridge) return;
-		const result = await bridge.testCloudSyncConnection(buildConfig());
-		const suffix = result.remote?.uploadedAt ? ` · ${t('settings.cloudSyncRemoteAt', { time: formatTime(result.remote.uploadedAt, locale) })}` : '';
-		if (result.ok) setFeedback(`${result.message}${suffix}`);
-		else throw new Error(result.message);
-	});
+		const config = buildConfig();
+		void runCloudSyncInBackground({
+			action: 'test',
+			bridge,
+			pendingTitle: t('operation.cloudSyncTesting'),
+			failureTitle: t('settings.cloudSyncTest'),
+			run: async () => {
+				const result = await bridge.testCloudSyncConnection(config);
+				const suffix = result.remote?.uploadedAt ? ` · ${t('settings.cloudSyncRemoteAt', { time: formatTime(result.remote.uploadedAt, locale) })}` : '';
+				if (!result.ok) throw new Error(result.message);
+				return { value: result, feedback: `${result.message}${suffix}` };
+			},
+		});
+	};
 
-	const save = () => runAction('save', async () => {
+	const save = () => {
 		if (!bridge) return;
-		const next = await bridge.saveCloudSyncConfig(buildConfig());
-		setState(next); setRemote(null); setFeedback(t('settings.cloudSyncSaved'));
-	});
+		const config = buildConfig();
+		void runCloudSyncInBackground({
+			action: 'save',
+			bridge,
+			pendingTitle: t('operation.cloudSyncSaving'),
+			failureTitle: t('settings.cloudSyncSave'),
+			run: async () => {
+				const next = await bridge.saveCloudSyncConfig(config);
+				return { value: next, feedback: t('settings.cloudSyncSaved') };
+			},
+			onSuccess: (next) => {
+				cloudSyncTasks.setRemote(null);
+				if (mounted.current && useChatStore.getState().bridge === bridge) setState(next);
+			},
+		});
+	};
 
-	const upload = () => runAction('upload', async () => {
+	const upload = () => {
 		if (!bridge) return;
-		const result = await bridge.uploadCloudSyncBackup();
-		setFeedback(t('settings.cloudSyncUploaded', { size: formatSize(result.bytes), providers: result.providers, models: result.models, credentials: result.credentials }));
-	});
+		void runCloudSyncInBackground({
+			action: 'upload',
+			bridge,
+			pendingTitle: t('operation.cloudSyncUploading'),
+			failureTitle: t('settings.cloudSyncUpload'),
+			run: async () => {
+				const result = await bridge.uploadCloudSyncBackup();
+				return { value: result, feedback: t('settings.cloudSyncUploaded', { size: formatSize(result.bytes), providers: result.providers, models: result.models, credentials: result.credentials }) };
+			},
+		});
+	};
 
-	const download = () => runAction('download', async () => {
+	const download = () => {
 		if (!bridge) return;
-		const info = await bridge.inspectCloudSyncBackup();
-		setRemote(info);
-		if (info.uploadedAt === null) setFeedback(t('settings.cloudSyncNoBackup'));
-	});
+		void runCloudSyncInBackground({
+			action: 'download',
+			bridge,
+			pendingTitle: t('settings.cloudSyncDownloading'),
+			failureTitle: t('settings.cloudSyncDownload'),
+			toast: false,
+			run: async () => {
+				const info = await bridge.inspectCloudSyncBackup();
+				return { value: info, feedback: info.uploadedAt === null ? t('settings.cloudSyncNoBackup') : undefined };
+			},
+			onSuccess: (info) => { cloudSyncTasks.setRemote(info); },
+		});
+	};
 
-	const confirmRestore = () => runAction('restore', async () => {
+	const confirmRestore = () => {
 		if (!bridge) return;
-		const result = await bridge.restoreCloudSyncBackup();
-		setRemote(null);
-		setFeedback(t('settings.cloudSyncRestored', { providers: result.providers, models: result.models, credentials: result.credentials }));
-		// The restored database replaces providers, credentials, and visibility.
-		await Promise.allSettled([refreshProviders(), refreshModels(), refreshAuth()]);
-	});
+		cloudSyncTasks.setRemote(null);
+		void runCloudSyncInBackground({
+			action: 'restore',
+			bridge,
+			pendingTitle: t('operation.cloudSyncRestoring'),
+			failureTitle: t('settings.cloudSyncConfirmRestore'),
+			run: async () => {
+				const result = await bridge.restoreCloudSyncBackup();
+				// The restored database replaces providers, credentials, and visibility
+				// regardless of whether the Settings panel is still mounted.
+				const store = useChatStore.getState();
+				await Promise.allSettled([store.refreshModelProviders(), store.refreshModels(), store.refreshProviderAuth()]);
+				return { value: result, feedback: t('settings.cloudSyncRestored', { providers: result.providers, models: result.models, credentials: result.credentials }) };
+			},
+		});
+	};
 
 	const locked = disabled || !bridge || busy !== null;
 	const inputProps = { disabled: locked, autoComplete: 'off' as const };
@@ -178,7 +236,7 @@ export function CloudSyncPanel({ disabled }: { disabled: boolean }) {
 					<p className="pd-settings-hint">{t('settings.cloudSyncRestoreConfirm')}</p>
 					<p className="pd-settings-hint">{t('settings.cloudSyncRestoreHint')}</p>
 					<div className="pd-model-settings-form-actions">
-						<button type="button" className="pd-btn pd-model-settings-button" disabled={locked} onClick={() => setRemote(null)}>{t('settings.modelSettingsCancel')}</button>
+						<button type="button" className="pd-btn pd-model-settings-button" disabled={locked} onClick={() => cloudSyncTasks.setRemote(null)}>{t('settings.modelSettingsCancel')}</button>
 						<button type="button" data-action="cloud-sync-restore" className="pd-btn pd-model-settings-button is-danger" disabled={locked} onClick={() => void confirmRestore()}>{busy === 'restore' ? t('settings.cloudSyncDownloading') : t('settings.cloudSyncConfirmRestore')}</button>
 					</div>
 				</div>

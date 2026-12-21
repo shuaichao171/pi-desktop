@@ -102,13 +102,21 @@ export class SessionGroupService {
 
 	/** Drops a session from every group (used when a conversation is deleted). */
 	removeSession(path: string): Promise<UiSessionGroup[]> {
+		return this.removeSessions([path]);
+	}
+
+	/** Drops multiple deleted sessions from every group in a single state write. */
+	removeSessions(paths: Iterable<string>): Promise<UiSessionGroup[]> {
+		const targets = new Set(paths);
+		if (!targets.size) return this.list();
 		return this.enqueue(async () => {
 			const groups = await this.read();
 			let changed = false;
 			const next = groups.map((group) => {
-				if (!group.sessionPaths.includes(path)) return group;
+				const filtered = group.sessionPaths.filter((entry) => !targets.has(entry));
+				if (filtered.length === group.sessionPaths.length) return group;
 				changed = true;
-				return { ...group, sessionPaths: group.sessionPaths.filter((entry) => entry !== path) };
+				return { ...group, sessionPaths: filtered };
 			});
 			if (changed) await writeStateFileAsync(this.path, next);
 			return next;

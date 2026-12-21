@@ -4,6 +4,7 @@ import type { DataFeaturesBridge, UiMachineSessionSummary } from '../../../share
 import { useT, type Translate } from '../i18n';
 import { useChatStore } from '../store';
 import { setSessionArchivedWithUndo, subscribeSessionArchiveSettled } from '../sessionArchive';
+import { deleteSessionInBackground, deleteSessionsInBackground, subscribeSessionDeleteSettled, subscribeSessionDeleteStarted } from '../sessionBulkDelete';
 import { createOptimisticArchive } from '../optimisticArchive';
 import { OperationFeedback } from './OperationFeedback';
 import { HoverTooltip } from './HoverTooltip';
@@ -96,6 +97,8 @@ type WorkspaceGroup = {
  * workspaces the app has never opened, grouped by workspace. Deletion matches
  * the native pi CLI — the transcript file is unlinked directly with no trash.
  */
+const SESSION_MANAGEMENT_NOTICE_PREFIXES = ['session-archive:', 'session-delete:', 'session-bulk-delete:'] as const;
+
 export function SessionManagementPanel() {
   const { t, locale } = useT();
   const bridge = useChatStore(state => state.bridge);
@@ -130,7 +133,8 @@ export function SessionManagementPanel() {
     try {
       const next = await dataBridge.listMachineSessions();
       if (current()) {
-        const overlaid = next.map(row => {
+        const store = useChatStore.getState();
+        const overlaid = next.filter((row) => !store.isSessionDeletionPending(row.path)).map(row => {
           const write = archiveWrites.current.get(row.path);
           if (!write) return row;
           if (write.isPending()) return { ...row, archived: write.getArchived() };
@@ -147,9 +151,23 @@ export function SessionManagementPanel() {
 
   useEffect(() => {
     alive.current = true;
-    const unsubscribe = subscribeSessionArchiveSettled(() => { void reload(); });
+    const unsubscribeArchive = subscribeSessionArchiveSettled(() => { void reload(); });
+    const unsubscribeDeleteStarted = subscribeSessionDeleteStarted((paths) => {
+      if (!alive.current || !rowsRef.current) return;
+      const removing = new Set(paths);
+      const next = rowsRef.current.filter((item) => !removing.has(item.path));
+      if (next.length === rowsRef.current.length) return;
+      rowsRef.current = next;
+      setRows(next);
+    });
+    const unsubscribeDeleteSettled = subscribeSessionDeleteSettled(() => { void reload(); });
     void reload();
-    return () => { alive.current = false; unsubscribe(); };
+    return () => {
+      alive.current = false;
+      unsubscribeArchive();
+      unsubscribeDeleteStarted();
+      unsubscribeDeleteSettled();
+    };
   }, [reload]);
 
   const visible = useMemo(() => {
@@ -249,11 +267,30 @@ export function SessionManagementPanel() {
     });
   }
 
-  async function applyDelete(paths: string[]) {
-    if (paths.length === 1) await useChatStore.getState().deleteSession(paths[0]);
-    else await useChatStore.getState().deleteSessions(paths);
-    setSelection(current => { const next = new Set(current); for (const path of paths) next.delete(path); return next; });
-    await reload();
+  function startBackgroundDeleteSingle(row: UiMachineSessionSummary) {
+    const targetPath = row.path;
+    const title = label(row);
+    setSelection((current) => {
+      if (!current.has(targetPath)) return current;
+      const next = new Set(current);
+      next.delete(targetPath);
+      return next;
+    });
+    void deleteSessionInBackground({
+      path: targetPath,
+      successText: t('sessions.deleted', { name: title }),
+      bridge,
+    });
+  }
+
+  function startBackgroundDeleteBulk(targets: SessionDeleteTarget[]) {
+    const targetSet = new Set(targets.map((item) => item.path));
+    setSelection((current) => {
+      const next = new Set(current);
+      for (const path of targetSet) next.delete(path);
+      return next;
+    });
+    void deleteSessionsInBackground({ targets, bridge });
   }
 
   const label = (row: UiMachineSessionSummary) => row.name?.trim() || row.firstMessage || row.id;
@@ -269,7 +306,7 @@ export function SessionManagementPanel() {
   const narrowed = searching || filter !== 'all';
 
   return <section className="pd-session-management" data-setting="sessions">
-    <OperationFeedback scopePrefix="session-archive:" />
+    <OperationFeedback scopePrefix={SESSION_MANAGEMENT_NOTICE_PREFIXES} />
     <header className="pd-session-management-head">
       <div>
         <h2>{t('sessions.title')}</h2>
@@ -386,20 +423,11 @@ export function SessionManagementPanel() {
 
     {renameTarget && <RenameDialog initial={renameTarget.name ?? ''} onClose={() => setRenameTarget(null)} onSave={name => void applyRename(renameTarget, name)} />}
     {deleteTarget && <SessionDeleteDialog title={label(deleteTarget)} workspace={deleteTarget.cwd}
-      onDelete={() => applyDelete([deleteTarget.path])}
-      onClose={deleted => { const row = deleteTarget; setDeleteTarget(null); if (deleted) setNotice(t('sessions.deleted', { name: label(row) })); }} />}
+      onDelete={async () => { startBackgroundDeleteSingle(deleteTarget); }}
+      onClose={() => { setDeleteTarget(null); }} />}
     {bulkTarget && <SessionBulkDeleteDialog sessions={bulkTarget}
-      onDelete={async paths => {
-        const result = paths.length === 1
-          ? await useChatStore.getState().deleteSession(paths[0]).then(
-            () => ({ deleted: [paths[0]], failed: {} as Record<string, string>, skipped: {} as Record<string, string> }),
-            (cause: unknown) => ({ deleted: [] as string[], failed: { [paths[0]]: cause instanceof Error ? cause.message : String(cause) }, skipped: {} as Record<string, string> }))
-          : await useChatStore.getState().deleteSessions(paths);
-        setSelection(current => { const next = new Set(current); for (const path of result.deleted) next.delete(path); return next; });
-        await reload();
-        return result;
-      }}
-      onClose={() => { setBulkTarget(null); setNotice(t('sessions.bulkDeleted')); }} />}
+      onConfirm={(targets) => { startBackgroundDeleteBulk(targets); }}
+      onClose={() => { setBulkTarget(null); }} />}
   </section>;
 }
 

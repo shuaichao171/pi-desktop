@@ -1,11 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import type { McpFeaturesBridge, McpScope, UiMcpCliServer, UiMcpServer, UiMcpServerConfig, UiMcpSnapshot } from '../../../shared/src/mcpFeatures';
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
+import { mcpTasks, runMcpRemoveInBackground, runMcpSaveInBackground } from '../mcpTasks';
 import { technicalInputAttributes } from '../technicalInputAttributes';
 import { HoverTooltip } from './HoverTooltip';
 import { Icon } from './Icons';
+import { OperationFeedback } from './OperationFeedback';
 import './mcpSettingsPanel.css';
+
+const MCP_NOTICE_PREFIXES = ['mcp-save:', 'mcp-remove:'] as const;
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const emptySnapshot: UiMcpSnapshot = { cwd: '', sessionId: '', projectTrusted: false, servers: [], cliServers: [] };
@@ -30,6 +34,8 @@ export function McpSettingsPanel() {
 	const [busy, setBusy] = useState(false), [loading, setLoading] = useState(true), [editing, setEditing] = useState<UiMcpServerConfig | null>(null), [scope, setScope] = useState<McpScope>('user');
 	const [args, setArgs] = useState(''), [references, setReferences] = useState(''), [removing, setRemoving] = useState<UiMcpServer | null>(null);
 	const generation = useRef(0), busyRef = useRef(false), removeDialog = useRef<HTMLDialogElement>(null), editorDialog = useRef<HTMLDialogElement>(null);
+	const backgroundBusy = useSyncExternalStore(mcpTasks.subscribe, mcpTasks.getBusyVersion, mcpTasks.getBusyVersion) > 0;
+	const anyBusy = busy || backgroundBusy;
 	const supported = typeof bridge?.getMcpSnapshot === 'function';
 	useEffect(() => {
 		const version = ++generation.current; setEditing(null); setRemoving(null); setError(null); setLoading(true);
@@ -37,11 +43,18 @@ export function McpSettingsPanel() {
 		void bridge!.getMcpSnapshot().then((value) => { if (generation.current === version) setSnapshot(value); }, (failure) => { if (generation.current === version) setError(errorText(failure)); }).finally(() => { if (generation.current === version) setLoading(false); });
 		return () => { generation.current++; };
 	}, [bridge, cwd, activeSession]);
+	useEffect(() => mcpTasks.onSnapshotUpdated((updatedBridge, next) => {
+		if (updatedBridge !== bridge) return;
+		if (activeSession && next.sessionId && next.sessionId !== activeSession) return;
+		setSnapshot((current) => (!current.sessionId || current.sessionId === next.sessionId) ? next : current);
+	}), [bridge, activeSession]);
 	useEffect(() => { if (removing) removeDialog.current?.showModal(); else removeDialog.current?.close(); }, [removing]);
 	const editorOpen = editing !== null;
 	useEffect(() => { const node = editorDialog.current; if (editorOpen) { if (!node?.open) node?.showModal(); } else node?.close(); }, [editorOpen]);
 	async function run(action: () => Promise<UiMcpSnapshot | string | void>) {
 		if (busyRef.current || !bridge) return;
+		const release = mcpTasks.tryAcquireLocal();
+		if (!release) return;
 		const version = generation.current; busyRef.current = true; setBusy(true); setError(null); setNotice(null);
 		try {
 			const result = await action();
@@ -51,7 +64,7 @@ export function McpSettingsPanel() {
 			if (version !== generation.current) return;
 			setError(errorText(failure));
 			try { const value = await bridge.getMcpSnapshot(); if (version === generation.current) setSnapshot(value); } catch { /* Keep the actionable first error. */ }
-		} finally { busyRef.current = false; setBusy(false); }
+		} finally { release(); busyRef.current = false; setBusy(false); }
 	}
 	function edit(server?: UiMcpServer) {
 		const config = server ?? { id: crypto.randomUUID(), name: '', enabled: true, transport: 'stdio', command: '', args: [], requestTimeoutMs: 30_000 } as UiMcpServerConfig;
@@ -74,10 +87,76 @@ export function McpSettingsPanel() {
 	}
 	const status = (server: UiMcpServer) => ({ disconnected: t('mcp.statusDisconnected'), connecting: t('mcp.statusConnecting'), connected: t('mcp.statusConnected'), error: t('mcp.statusError') })[server.status];
 	const isNew = editing !== null && !snapshot.servers.some((server) => server.id === editing.id);
-	const canAdd = supported && !busy && !loading && Boolean(snapshot.sessionId);
+	const canAdd = supported && !anyBusy && !loading && Boolean(snapshot.sessionId);
 	const addButton = <button type="button" className="pd-btn pd-mcp-button is-primary" disabled={!canAdd} onClick={() => edit()}><Icon name="plus" width="15" height="15" />{t('mcp.addServer')}</button>;
 
+	function submitEditor(event: FormEvent) {
+		event.preventDefault();
+		if (!editing || !bridge || anyBusy) return;
+		if (!editing.name.trim()) return;
+		if (editing.transport === 'stdio' ? !editing.command?.trim() : !editing.url?.trim()) return;
+		if (scope === 'project' && !snapshot.projectTrusted) { setError(t('mcp.untrustedNotice')); return; }
+		let values: Record<string, string>;
+		try { values = refsFromText(references); }
+		catch (failure) { setError(errorText(failure)); return; }
+		const config: UiMcpServerConfig = {
+			...editing,
+			...(editing.transport === 'stdio'
+				? { args: args.split(/\r?\n/u).filter((value) => value.length), environment: values }
+				: { headers: values }),
+		};
+		const targetScope = scope;
+		const addingNew = isNew;
+		const displayName = config.name.trim() || config.id;
+		const previousSnapshot = snapshot;
+		const version = generation.current;
+		setError(null);
+		setNotice(null);
+		setEditing(null);
+		// Optimistically reflect saving/connecting state on the list while the host connects in background.
+		setSnapshot((current) => {
+			const existing = current.servers.some((item) => item.id === config.id && item.scope === targetScope);
+			const nextStatus = config.enabled ? 'connecting' as const : 'disconnected' as const;
+			const nextServers = existing
+				? current.servers.map((item) => item.id === config.id && item.scope === targetScope ? { ...item, ...config, status: nextStatus, error: undefined } : item)
+				: [...current.servers, { ...config, scope: targetScope, status: nextStatus, tools: [] }];
+			return { ...current, servers: nextServers };
+		});
+		void runMcpSaveInBackground({
+			bridge,
+			request: { cwd: snapshot.cwd, sessionId: snapshot.sessionId, scope: targetScope, config },
+			name: displayName,
+			isNew: addingNew,
+			onRollback: () => {
+				if (generation.current === version) setSnapshot(previousSnapshot);
+			},
+		});
+	}
+
+	function confirmRemove() {
+		if (!removing || !bridge || anyBusy) return;
+		const server = removing;
+		const previousSnapshot = snapshot;
+		const version = generation.current;
+		setRemoving(null);
+		setError(null);
+		setNotice(null);
+		setSnapshot((current) => ({
+			...current,
+			servers: current.servers.filter((item) => !(item.id === server.id && item.scope === server.scope)),
+		}));
+		void runMcpRemoveInBackground({
+			bridge,
+			target: target(server),
+			name: server.name,
+			onRollback: () => {
+				if (generation.current === version) setSnapshot(previousSnapshot);
+			},
+		});
+	}
+
 	return <div className="pd-mcp-panel" data-settings-page="mcp">
+		<OperationFeedback scopePrefix={MCP_NOTICE_PREFIXES} />
 		<header className="pd-mcp-head">
 			<div>
 				<h2>MCP</h2>
@@ -85,7 +164,7 @@ export function McpSettingsPanel() {
 			</div>
 			<div className="pd-mcp-toolbar">
 				<HoverTooltip title={t('mcp.refresh')} align="end">
-					<button type="button" className="pd-mcp-icon-button" disabled={!supported || busy || loading} aria-label={t('mcp.refresh')} onClick={() => void run(() => bridge!.getMcpSnapshot())}><Icon name="refresh" width="15" height="15" /></button>
+					<button type="button" className="pd-mcp-icon-button" disabled={!supported || anyBusy || loading} aria-label={t('mcp.refresh')} onClick={() => void run(() => bridge!.getMcpSnapshot())}><Icon name="refresh" width="15" height="15" /></button>
 				</HoverTooltip>
 				{addButton}
 			</div>
@@ -126,7 +205,7 @@ export function McpSettingsPanel() {
 					</div>
 					<span className={`pd-mcp-status is-${server.status}`}>{status(server)}</span>
 					<HoverTooltip title={server.enabled ? t('mcp.disable') : t('mcp.enable')} align="end">
-						<button type="button" role="switch" aria-checked={server.enabled} className="pd-mcp-switch" disabled={busy} onClick={() => void run(() => bridge!.saveMcpServer({ cwd: snapshot.cwd, sessionId: snapshot.sessionId, scope: server.scope, config: { ...server, enabled: !server.enabled } }))}>
+						<button type="button" role="switch" aria-checked={server.enabled} className="pd-mcp-switch" disabled={anyBusy} onClick={() => void run(() => bridge!.saveMcpServer({ cwd: snapshot.cwd, sessionId: snapshot.sessionId, scope: server.scope, config: { ...server, enabled: !server.enabled } }))}>
 							<span className="pd-mcp-sr-only">{server.enabled ? t('mcp.disable') : t('mcp.enable')}</span>
 						</button>
 					</HoverTooltip>
@@ -134,14 +213,14 @@ export function McpSettingsPanel() {
 				<code className="pd-mcp-command" title={commandLine(server)}>{commandLine(server)}</code>
 				{server.error && <p className="pd-mcp-callout pd-mcp-error" role="alert">{server.error}</p>}
 				<footer>
-					<button type="button" className={`pd-btn pd-mcp-button${live ? '' : ' is-primary'}`} disabled={busy && server.status !== 'connecting' || !server.enabled} onClick={() => void toggleConnection(server)}>{live ? t('mcp.disconnect') : t('mcp.connect')}</button>
-					<button type="button" className="pd-btn pd-mcp-button" disabled={busy || !server.enabled} onClick={() => void run(async () => { const result = await bridge!.testMcpServer(target(server)); return t('mcp.testPassed', { count: result.tools.length, elapsed: result.elapsedMs }); })}>{t('mcp.test')}</button>
+					<button type="button" className={`pd-btn pd-mcp-button${live ? '' : ' is-primary'}`} disabled={backgroundBusy || (busy && server.status !== 'connecting') || !server.enabled} onClick={() => void toggleConnection(server)}>{live ? t('mcp.disconnect') : t('mcp.connect')}</button>
+					<button type="button" className="pd-btn pd-mcp-button" disabled={anyBusy || !server.enabled} onClick={() => void run(async () => { const result = await bridge!.testMcpServer(target(server)); return t('mcp.testPassed', { count: result.tools.length, elapsed: result.elapsedMs }); })}>{t('mcp.test')}</button>
 					<span className="pd-mcp-footer-spacer" />
 					<HoverTooltip title={t('mcp.edit')} align="end">
-						<button type="button" className="pd-mcp-icon-button is-ghost" disabled={busy} onClick={() => edit(server)}><Icon name="pencil" width="15" height="15" /><span className="pd-mcp-sr-only">{t('mcp.edit')}</span></button>
+						<button type="button" className="pd-mcp-icon-button is-ghost" disabled={anyBusy} onClick={() => edit(server)}><Icon name="pencil" width="15" height="15" /><span className="pd-mcp-sr-only">{t('mcp.edit')}</span></button>
 					</HoverTooltip>
 					<HoverTooltip title={t('mcp.remove')} align="end">
-						<button type="button" className="pd-mcp-icon-button is-ghost is-danger" disabled={busy} onClick={() => setRemoving(server)}><Icon name="trash" width="15" height="15" /><span className="pd-mcp-sr-only">{t('mcp.remove')}</span></button>
+						<button type="button" className="pd-mcp-icon-button is-ghost is-danger" disabled={anyBusy} onClick={() => setRemoving(server)}><Icon name="trash" width="15" height="15" /><span className="pd-mcp-sr-only">{t('mcp.remove')}</span></button>
 					</HoverTooltip>
 				</footer>
 				{server.tools.length > 0 && <details className="pd-mcp-tools">
@@ -178,16 +257,13 @@ export function McpSettingsPanel() {
 			</div>
 		</section>}
 
-		<dialog ref={editorDialog} className="pd-mcp-editor" aria-labelledby="pd-mcp-editor-title" onCancel={(event) => { event.preventDefault(); if (!busy) setEditing(null); }}>
-			{editing && <form className="pd-mcp-form" onSubmit={(event) => { event.preventDefault(); void run(async () => {
-				const values = refsFromText(references), config: UiMcpServerConfig = { ...editing, ...(editing.transport === 'stdio' ? { args: args.split(/\r?\n/u).filter((value) => value.length), environment: values } : { headers: values }) };
-				const result = await bridge!.saveMcpServer({ cwd: snapshot.cwd, sessionId: snapshot.sessionId, scope, config }); setEditing(null); return result;
-			}); }}>
+		<dialog ref={editorDialog} className="pd-mcp-editor" aria-labelledby="pd-mcp-editor-title" onCancel={(event) => { event.preventDefault(); setEditing(null); }}>
+			{editing && <form className="pd-mcp-form" onSubmit={submitEditor}>
 				<header>
 					<h3 id="pd-mcp-editor-title">{isNew ? t('mcp.addServer') : t('mcp.editServer')}</h3>
-					<button type="button" className="pd-mcp-icon-button is-ghost" disabled={busy} aria-label={t('mcp.close')} onClick={() => setEditing(null)}><Icon name="close" width="15" height="15" /></button>
+					<button type="button" className="pd-mcp-icon-button is-ghost" aria-label={t('mcp.close')} onClick={() => setEditing(null)}><Icon name="close" width="15" height="15" /></button>
 				</header>
-				<fieldset disabled={busy}>
+				<fieldset>
 					<label>{t('mcp.name')}<input required maxLength={80} value={editing.name} onChange={(event) => setEditing({ ...editing, name: event.target.value })} placeholder={t('mcp.namePlaceholder')} /></label>
 					<div className="pd-mcp-field">
 						<span>{t('mcp.transport')}</span>
@@ -212,20 +288,20 @@ export function McpSettingsPanel() {
 					{error && <p className="pd-mcp-callout pd-mcp-error" role="alert">{error}</p>}
 				</fieldset>
 				<footer>
-					<label className="pd-mcp-checkbox"><input type="checkbox" checked={editing.enabled} disabled={busy} onChange={(event) => setEditing({ ...editing, enabled: event.target.checked })} />{t('mcp.enableConfig')}</label>
-					<button type="button" className="pd-btn pd-mcp-button" disabled={busy} onClick={() => setEditing(null)}>{t('mcp.cancel')}</button>
-					<button type="submit" className="pd-btn pd-mcp-button is-primary" disabled={busy}>{t('mcp.save')}</button>
+					<label className="pd-mcp-checkbox"><input type="checkbox" checked={editing.enabled} onChange={(event) => setEditing({ ...editing, enabled: event.target.checked })} />{t('mcp.enableConfig')}</label>
+					<button type="button" className="pd-btn pd-mcp-button" onClick={() => setEditing(null)}>{t('mcp.cancel')}</button>
+					<button type="submit" className="pd-btn pd-mcp-button is-primary" disabled={anyBusy}>{t('mcp.save')}</button>
 				</footer>
 			</form>}
 		</dialog>
 
-		<dialog ref={removeDialog} className="pd-mcp-remove" aria-labelledby="pd-mcp-remove-title" onCancel={(event) => { event.preventDefault(); if (!busy) setRemoving(null); }}>
+		<dialog ref={removeDialog} className="pd-mcp-remove" aria-labelledby="pd-mcp-remove-title" onCancel={(event) => { event.preventDefault(); setRemoving(null); }}>
 			<h3 id="pd-mcp-remove-title">{t('mcp.removeTitle')}</h3>
 			<strong>{removing?.name}</strong>
 			<p>{t('mcp.removeDescription')}</p>
 			<footer>
-				<button type="button" className="pd-btn pd-mcp-button" disabled={busy} onClick={() => setRemoving(null)}>{t('mcp.cancel')}</button>
-				<button type="button" className="pd-btn pd-mcp-button is-danger" disabled={busy || !removing} onClick={() => void run(async () => { const result = await bridge!.removeMcpServer(target(removing!)); setRemoving(null); return result; })}>{t('mcp.confirmRemove')}</button>
+				<button type="button" className="pd-btn pd-mcp-button" onClick={() => setRemoving(null)}>{t('mcp.cancel')}</button>
+				<button type="button" className="pd-btn pd-mcp-button is-danger" disabled={anyBusy || !removing} onClick={confirmRemove}>{t('mcp.confirmRemove')}</button>
 			</footer>
 		</dialog>
 	</div>;

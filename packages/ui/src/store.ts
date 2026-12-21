@@ -265,7 +265,9 @@ interface ChatState {
 	/** Permanently deletes a conversation after a confirmation; active sessions switch away first. */
 	deleteSession(path: string): Promise<void>;
 	/** Trash several conversations in one batch: sequential bridge calls with independent failures (one bad path never rolls back the rest), a pre-flight re-validation of the selection, and a single cache refresh for the whole batch. */
-	deleteSessions(paths: string[], options?: { expectArchived?: boolean }): Promise<{ deleted: string[]; failed: Record<string, string>; skipped: Record<string, string> }>;
+	deleteSessions(paths: string[], options?: { expectArchived?: boolean; onProgress?: (done: number, total: number) => void }): Promise<{ deleted: string[]; failed: Record<string, string>; skipped: Record<string, string> }>;
+	/** True while a background deletion for this path is still in flight on the host. */
+	isSessionDeletionPending(path: string): boolean;
 	updateSessionOrders(entries: { path: string; order: number | null }[]): Promise<void>;
 	refreshModels(): Promise<void>;
 	refreshModelProviders(): Promise<void>;
@@ -342,8 +344,34 @@ function stablePaths(previous: string[], next: string[]): string[] {
  */
 export function createChatStore(): StoreApi<ChatState> {
 const sessionListRequests = new Map<string, number>();
-/** Sessions whose host-side deletion is in flight; listings must not bring them back. */
-const pendingSessionDeletions = new Set<string>();
+/** Sessions whose host-side deletion is in flight (refcounted); listings must not bring them back. */
+const pendingSessionDeletions = new Map<string, number>();
+/** Workspaces whose host-side removal is in flight (refcounted by workspace key); refreshes must not bring them back. */
+const pendingWorkspaceRemovals = new Map<string, number>();
+function retainPendingSessionDeletion(path: string): void {
+	pendingSessionDeletions.set(path, (pendingSessionDeletions.get(path) ?? 0) + 1);
+}
+function releasePendingSessionDeletion(path: string): void {
+	const next = (pendingSessionDeletions.get(path) ?? 0) - 1;
+	if (next > 0) pendingSessionDeletions.set(path, next);
+	else pendingSessionDeletions.delete(path);
+}
+function isPendingSessionDeletion(path: string): boolean {
+	return (pendingSessionDeletions.get(path) ?? 0) > 0;
+}
+function retainPendingWorkspaceRemoval(cwd: string): void {
+	const key = sidebarWorkspaceKey(cwd);
+	pendingWorkspaceRemovals.set(key, (pendingWorkspaceRemovals.get(key) ?? 0) + 1);
+}
+function releasePendingWorkspaceRemoval(cwd: string): void {
+	const key = sidebarWorkspaceKey(cwd);
+	const next = (pendingWorkspaceRemovals.get(key) ?? 0) - 1;
+	if (next > 0) pendingWorkspaceRemovals.set(key, next);
+	else pendingWorkspaceRemovals.delete(key);
+}
+function isPendingWorkspaceRemoval(cwd: string): boolean {
+	return (pendingWorkspaceRemovals.get(sidebarWorkspaceKey(cwd)) ?? 0) > 0;
+}
 let workspacesRequest = 0;
 let settingsRequestCount = 0;
 let settingsGeneration = 0;
@@ -578,6 +606,8 @@ const store = createStore<ChatState>((set, get) => ({
 		historyLoadRequest += 1;
 		const generation = bridgeGeneration;
 		sessionListRequests.clear();
+		pendingSessionDeletions.clear();
+		pendingWorkspaceRemovals.clear();
 		// A new host may not share session files; keep-warm previews never cross bridges.
 		sessionConversationPreviews.clear();
 		// Branch bookkeeping belongs to this bridge: reset the one-time apply and the
@@ -1227,8 +1257,16 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 			const conversationWorkspaces = automaticDirectories ?? (defaultWorkspace ? [defaultWorkspace] : []);
 			if (get().bridge !== bridge || request !== workspacesRequest) return;
 			const current = get();
-			const basePaths = current.cwd && !workspaces.includes(current.cwd) ? [current.cwd, ...workspaces] : workspaces;
-			const paths = mergePendingMoveWorkspaces(basePaths, current.pendingSessionMoves);
+			const visibleWorkspaces = pendingWorkspaceRemovals.size
+				? workspaces.filter((path) => !isPendingWorkspaceRemoval(path))
+				: workspaces;
+			const basePaths = current.cwd && !visibleWorkspaces.includes(current.cwd) && !isPendingWorkspaceRemoval(current.cwd)
+				? [current.cwd, ...visibleWorkspaces]
+				: visibleWorkspaces;
+			const merged = mergePendingMoveWorkspaces(basePaths, current.pendingSessionMoves);
+			const paths = pendingWorkspaceRemovals.size
+				? merged.filter((path) => !isPendingWorkspaceRemoval(path))
+				: merged;
 			set({
 				workspaces: stablePaths(current.workspaces, paths),
 				conversationWorkspaces: stablePaths(current.conversationWorkspaces, conversationWorkspaces),
@@ -1264,15 +1302,45 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 	async removeWorkspace(cwd) {
 		const bridge = get().bridge;
 		if (!bridge || !cwd) return;
-		if (cwd === get().cwd) {
-			// Keep the next conversation separate from the project being removed.
-			await get().newSession();
+		const previousWorkspaces = get().workspaces;
+		const index = previousWorkspaces.indexOf(cwd);
+		// Optimistically hide the project from the sidebar immediately so closing
+		// the confirmation modal feels instantaneous while host cleanup runs, and
+		// prevent mid-removal refreshWorkspaces() (e.g. from newSession()) from
+		// resurrecting it before the host finishes unregistering the workspace.
+		retainPendingWorkspaceRemoval(cwd);
+		let removalReleased = false;
+		const releaseRemoval = () => {
+			if (removalReleased) return;
+			removalReleased = true;
+			releasePendingWorkspaceRemoval(cwd);
+		};
+		if (index >= 0) {
+			set((state) => ({ workspaces: state.workspaces.filter((path) => path !== cwd) }));
 		}
 		try {
+			if (cwd === get().cwd) {
+				// Keep the next conversation separate from the project being removed.
+				await get().newSession();
+			}
 			await bridge.removeWorkspace(cwd);
 		} catch (error) {
-			if (get().bridge === bridge) set({ error: errorMessage(error) });
+			releaseRemoval();
+			if (get().bridge === bridge && !isPendingWorkspaceRemoval(cwd)) {
+				if (index >= 0) {
+					set((state) => state.workspaces.includes(cwd)
+						? { error: errorMessage(error) }
+						: {
+							workspaces: [...state.workspaces.slice(0, index), cwd, ...state.workspaces.slice(index)],
+							error: errorMessage(error),
+						});
+				} else {
+					set({ error: errorMessage(error) });
+				}
+			}
 			throw error;
+		} finally {
+			releaseRemoval();
 		}
 		if (get().bridge !== bridge) return;
 		sessionListRequests.set(cwd, (sessionListRequests.get(cwd) ?? 0) + 1);
@@ -1347,7 +1415,13 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 		// Hide the row at once: the host resolves ownership and evicts cached runtimes
 		// before unlinking, which takes seconds on projects with large transcripts.
 		// Listings that land meanwhile keep it hidden; a failure puts it back.
-		pendingSessionDeletions.add(path);
+		retainPendingSessionDeletion(path);
+		let released = false;
+		const release = () => {
+			if (released) return;
+			released = true;
+			releasePendingSessionDeletion(path);
+		};
 		const hidden = hideSessionRows(path);
 		try {
 			// The main process rejects deleting the open session; switch to a fresh one first.
@@ -1360,18 +1434,25 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				return remaining.length === state.pendingSessionMoves.length ? {} : { pendingSessionMoves: remaining };
 			});
 		} catch (error) {
-			pendingSessionDeletions.delete(path);
-			if (get().bridge === bridge) restoreSessionRows(hidden);
-			set({ error: errorMessage(error) });
+			release();
+			if (get().bridge === bridge) {
+				if (!isPendingSessionDeletion(path)) restoreSessionRows(hidden);
+				set({ error: errorMessage(error) });
+			}
 			throw error;
+		} finally {
+			release();
 		}
-		pendingSessionDeletions.delete(path);
 		// The row is already gone, so the confirming refresh need not hold the caller.
 		// A newer request also discards any listing read before the unlink.
 		const workspaces = new Set([...hidden.workspaces.map(({ workspace }) => workspace), get().cwd]);
 		for (const workspace of workspaces) if (workspace && Object.hasOwn(get().sessionsByWorkspace, workspace)) void get().refreshWorkspaceSessions(workspace);
 	},
 	
+	isSessionDeletionPending(path) {
+		return isPendingSessionDeletion(path);
+	},
+
 	async deleteSessions(paths, options) {
 		const { bridge } = get();
 		const targets = [...new Set(paths)].filter(Boolean);
@@ -1380,15 +1461,48 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 		const failed: Record<string, string> = {};
 		const skipped: Record<string, string> = {};
 		const deleted: string[] = [];
+		const deletedSet = new Set<string>();
 		const cachedWorkspaces = get().sessionsByWorkspace;
 		const owners = new Map(targets.map((path) => [path, Object.entries(cachedWorkspaces)
 			.filter(([, sessions]) => sessions.some((session) => session.path === path)).map(([workspace]) => workspace)]));
 		const deletedWorkspaces = new Set<string>();
-		const dropFromCache = (path: string) => set((state) => ({
-			sessionsByWorkspace: Object.fromEntries(Object.entries(state.sessionsByWorkspace)
-				.map(([workspace, sessions]) => [workspace, sessions.filter((session) => session.path !== path)])),
-			sessions: state.sessions.filter((session) => session.path !== path),
-		}));
+		// Optimistically hide every selected row up front so a background bulk delete
+		// clears the list immediately and listings arriving mid-batch cannot resurrect them.
+		const hiddenByPath = new Map<string, HiddenSessionRows>();
+		const retained = new Set<string>();
+		for (const path of targets) {
+			retainPendingSessionDeletion(path);
+			retained.add(path);
+			hiddenByPath.set(path, hideSessionRows(path));
+		}
+		const releasePending = (path: string) => {
+			if (retained.delete(path)) releasePendingSessionDeletion(path);
+		};
+		const releaseAndRestore = (path: string, fresh?: UiSessionSummary) => {
+			releasePending(path);
+			const hidden = hiddenByPath.get(path);
+			if (!hidden || get().bridge !== bridge || isPendingSessionDeletion(path)) return;
+			if (!fresh) { restoreSessionRows(hidden); return; }
+			restoreSessionRows({
+				...hidden,
+				workspaces: hidden.workspaces.map((item) => ({ ...item, entry: fresh })),
+				current: hidden.current ? { ...hidden.current, entry: fresh } : null,
+			});
+		};
+		const commitDeleted = (path: string) => {
+			deleted.push(path);
+			deletedSet.add(path);
+			releasePending(path);
+			if (get().bridge !== bridge) return;
+			// Archive selections span projects. Invalidate each owning project's
+			// pending pages before dropping the row, including during a long batch.
+			for (const workspace of owners.get(path) ?? []) {
+				deletedWorkspaces.add(workspace);
+				sessionListRequests.set(workspace, (sessionListRequests.get(workspace) ?? 0) + 1);
+			}
+			sessionConversationPreviews.delete(path);
+		};
+		let candidates = targets;
 		try {
 			// zcode deleteArchivedTask guards on archived===1 inside the delete transaction:
 			// the selection may go stale while the confirmation sits open. Re-validate each
@@ -1396,11 +1510,8 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 			// front and report changed paths as skipped instead of hard-failing them. The
 			// archive view aggregates conversations from every workspace, so validating only
 			// the active cwd would mark every foreign-workspace selection stale.
-			let candidates = targets;
 			if (options?.expectArchived) {
-				const cached = get().sessionsByWorkspace;
-				const workspaceOf = (path: string) => Object.entries(cached)
-					.find(([, sessions]) => sessions.some((session) => session.path === path))?.[0] ?? get().cwd;
+				const workspaceOf = (path: string) => owners.get(path)?.[0] ?? get().cwd;
 				const snapshots = new Map<string, Map<string, UiSessionSummary>>();
 				for (const workspace of [...new Set(targets.map(workspaceOf))].filter(Boolean)) {
 					try {
@@ -1408,43 +1519,115 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 						snapshots.set(workspace, new Map(sessions.map((session) => [session.path, session])));
 					} catch (cause) {
 						// One workspace's listing failure must not sink the whole batch: those paths
-						// surface as per-path failures so the dialog can show the actual reason.
+						// surface as per-path failures so the caller can retry them.
 						const reason = cause instanceof Error ? cause.message : String(cause);
 						for (const path of targets) if (workspaceOf(path) === workspace) failed[path] = reason;
 					}
 				}
 				candidates = targets.filter((path) => {
-					if (failed[path]) return false;
+					if (failed[path]) { releaseAndRestore(path); return false; }
 					const session = snapshots.get(workspaceOf(path))?.get(path);
-					if (!session) { skipped[path] = '会话已不存在'; return false; }
-					if (!session.archived) { skipped[path] = '会话已移出归档'; return false; }
+					if (!session) {
+						// Already deleted externally: release the pending guard without
+						// resurrecting a ghost row back into the cached sidebar lists.
+						skipped[path] = '会话已不存在';
+						releasePending(path);
+						sessionConversationPreviews.delete(path);
+						return false;
+					}
+					if (!session.archived) {
+						skipped[path] = '会话已移出归档';
+						releaseAndRestore(path, session);
+						return false;
+					}
 					return true;
 				});
 			}
-			// zcode deleteArchivedTasks: per-item deletion stays sequential and independent —
-			// one failure must neither roll back earlier successes nor hide later ones.
-			if (candidates.includes(get().sessionPath ?? '')) await get().newSession();
-			for (const path of candidates) {
+			const currentActive = get().sessionPath;
+			if (currentActive && candidates.includes(currentActive)) {
 				try {
-					await bridge.deleteSession(path);
-					deleted.push(path);
-					if (get().bridge !== bridge) continue;
-					// Archive selections span projects. Invalidate each owning project's
-					// pending pages before dropping the row, including during a long batch.
-					for (const workspace of owners.get(path) ?? []) {
-						deletedWorkspaces.add(workspace);
-						sessionListRequests.set(workspace, (sessionListRequests.get(workspace) ?? 0) + 1);
-					}
-					dropFromCache(path);
-					// Deleted conversations must not resurface from the keep-warm cache.
-					sessionConversationPreviews.delete(path);
-				} catch (cause) { failed[path] = cause instanceof Error ? cause.message : String(cause); }
+					await get().newSession();
+				} catch (cause) {
+					// Switching away from the active session failed: report only that item
+					// and still proceed with deleting the other archived items.
+					failed[currentActive] = errorMessage(cause);
+					releaseAndRestore(currentActive);
+					candidates = candidates.filter((path) => path !== currentActive);
+				}
 			}
-			// Refresh each affected project once, including archived sessions outside
-			// the active workspace. The result dialog need not wait for those listings.
+			const total = candidates.length;
+			let processed = 0;
+			if (total > 0) options?.onProgress?.(0, total);
+			if (typeof bridge.deleteSessionsBatch === 'function' && candidates.length > 0) {
+				const CHUNK_SIZE = 8;
+				for (let start = 0; start < candidates.length; start += CHUNK_SIZE) {
+					const chunk = candidates.slice(start, start + CHUNK_SIZE);
+					try {
+						const batch = await bridge.deleteSessionsBatch(chunk);
+						const accounted = new Set<string>();
+						for (const path of batch.deleted) {
+							accounted.add(path);
+							commitDeleted(path);
+						}
+						for (const [path, reason] of Object.entries(batch.failed)) {
+							accounted.add(path);
+							failed[path] = reason;
+							releaseAndRestore(path);
+						}
+						for (const path of chunk) {
+							if (accounted.has(path)) continue;
+							failed[path] = '删除未完成';
+							releaseAndRestore(path);
+						}
+					} catch (cause) {
+						const reason = cause instanceof Error ? cause.message : String(cause);
+						for (const path of chunk) {
+							failed[path] = reason;
+							releaseAndRestore(path);
+						}
+					}
+					processed += chunk.length;
+					options?.onProgress?.(processed, total);
+				}
+			} else {
+				// zcode deleteArchivedTasks: per-item deletion stays sequential and independent —
+				// one failure must neither roll back earlier successes nor hide later ones.
+				for (const path of candidates) {
+					try {
+						await bridge.deleteSession(path);
+						commitDeleted(path);
+					} catch (cause) {
+						failed[path] = cause instanceof Error ? cause.message : String(cause);
+						releaseAndRestore(path);
+					}
+					processed += 1;
+					options?.onProgress?.(processed, total);
+				}
+			}
+			if (get().bridge === bridge && deletedSet.size) {
+				set((state) => {
+					const remaining = state.pendingSessionMoves.filter((move) => !move.sourcePath || !deletedSet.has(move.sourcePath));
+					return remaining.length === state.pendingSessionMoves.length ? {} : { pendingSessionMoves: remaining };
+				});
+			}
+			// Refresh each affected project once (including workspaces with stale/skipped
+			// archive selections so restored rows reflect their current archived status).
+			for (const path of Object.keys(skipped)) {
+				for (const workspace of owners.get(path) ?? []) deletedWorkspaces.add(workspace);
+			}
 			if (get().bridge === bridge) for (const workspace of deletedWorkspaces) void get().refreshWorkspaceSessions(workspace);
 		} catch (error) {
-			set({ error: errorMessage(error) });
+			const reason = errorMessage(error);
+			if (get().bridge === bridge) set({ error: reason });
+			for (const path of candidates) {
+				if (!deletedSet.has(path) && !Object.hasOwn(failed, path) && !Object.hasOwn(skipped, path)) {
+					failed[path] = reason;
+				}
+			}
+		} finally {
+			for (const path of [...retained]) {
+				releaseAndRestore(path);
+			}
 		}
 		return { deleted, failed, skipped };
 	},
@@ -2741,7 +2924,7 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 				});
 			}
 		}
-		pendingSessionDeletions.add(source);
+		retainPendingSessionDeletion(source);
 		completePendingMoveState(moveId, source, moved, { requestId: -(++relocateDraftTransferSequence), from, to, relocatedDraft });
 		try {
 			if (openInForeground) {
@@ -2751,7 +2934,7 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 			await syncMovedLoadedSession(bridge, source, moved);
 			await deleteRelocatedSource(bridge, source);
 		} finally {
-			pendingSessionDeletions.delete(source);
+			releasePendingSessionDeletion(source);
 		}
 		operationFeedback.show({ id: 'project-offer', kind: 'success', title: translate('store.projectMoved', { project: projectLeaf(moved.cwd) }) });
 		void store.getState().refreshWorkspaceSessions(moved.cwd);
@@ -3057,7 +3240,7 @@ async function refreshSessionCache(cwd: string, reportError = true): Promise<voi
 	const superseded = () => store.getState().bridge !== bridge || sessionListRequests.get(cwd) !== request;
 	const applySessions = (sessions: UiSessionSummary[], phase: WorkspaceSessionRequest['phase']) => {
 		store.setState((state) => {
-			const visible = pendingSessionDeletions.size ? sessions.filter((session) => !pendingSessionDeletions.has(session.path)) : sessions;
+			const visible = pendingSessionDeletions.size ? sessions.filter((session) => !isPendingSessionDeletion(session.path)) : sessions;
 			const overlaid = replayPendingSessionOverlays(visible);
 			const cwdKey = sidebarWorkspaceKey(cwd);
 			const outgoing = state.pendingSessionMoves.filter((move) => move.sourcePath && sidebarWorkspaceKey(move.sourceCwd) === cwdKey);
@@ -3085,7 +3268,7 @@ async function refreshSessionCache(cwd: string, reportError = true): Promise<voi
 					// The copied transcript can already appear in a listing. Keep
 					// opening the original until its draft has been verified.
 					if (move.state === 'moving') projected = projected.filter(item => item.id !== move.sessionId || item.path === move.sourcePath);
-					if (!move.row || pendingSessionDeletions.has(move.sourcePath!)) continue;
+					if (!move.row || isPendingSessionDeletion(move.sourcePath!)) continue;
 					if (projected.some((item) => item.path === move.sourcePath)) continue;
 					const [replayed] = replayPendingSessionOverlays([move.row]);
 					if (replayed) projected = [replayed, ...projected];

@@ -147,3 +147,15 @@ test('corrupt group data is preserved before recovery and cannot create duplicat
   assert.equal(await readFile(backups[0], 'utf8'), invalid);
   assert.ok((await readdir(root)).every((name) => !name.endsWith('.tmp')), 'atomic writes leave no temporary files');
 });
+
+test('removeSessions drops multiple deleted sessions across groups in one write', async (t) => {
+  const { service, create, first, second } = await fixture(t);
+  const [one] = await service.update({ type: 'create', name: 'One' });
+  const [two] = await service.update({ type: 'create', name: 'Two' });
+  await service.update({ type: 'move-session', sessionPath: first, groupId: one.id });
+  await service.update({ type: 'move-session', sessionPath: second, groupId: two.id });
+  assert.equal((await service.removeSessions([])).length, 2, 'empty batch is a no-op');
+  const next = await service.removeSessions([first, second, first]);
+  assert.deepEqual(next.map((group) => group.sessionPaths), [[], []]);
+  assert.deepEqual((await create().list()).map((group) => group.sessionPaths), [[], []]);
+});

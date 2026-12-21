@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { test } from 'node:test';
+import { beforeEach, test } from 'node:test';
 import vm from 'node:vm';
+import { operationFeedback } from '../packages/ui/src/operationFeedback.ts';
+import * as gitTasks from '../packages/ui/src/gitTasks.ts';
 
 const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
 const ts = require('typescript');
@@ -22,8 +24,13 @@ function elements(node) {
   if (!node || typeof node !== 'object') return [];
   return [node, ...[node.props?.children].flat(Infinity).flatMap(elements)];
 }
+function clearNotices() {
+  for (const notice of operationFeedback.getSnapshot()) operationFeedback.dismiss(notice.id);
+}
+beforeEach(() => clearNotices());
+
 function mount(files = changedFiles, options = {}) {
-  const hooks = [], pushes = [], commits = [], generated = [], scopes = [], timers = [], targetReads = [], keydown = new Set();
+  const hooks = [], pushes = [], commits = [], generated = [], scopes = [], targetReads = [], keydown = new Set();
   let cursor = 0, tree, closed = 0;
   const slot = () => hooks[cursor++] ?? (hooks[cursor - 1] = {});
   const state = { cwd: '/workspace', branch: 'main', head: initialHead, ...options.repository, bridge: {
@@ -48,7 +55,7 @@ function mount(files = changedFiles, options = {}) {
   vm.runInNewContext(source, {
     exports, window: { addEventListener(name, listener) { if (name === 'keydown') keydown.add(listener); }, removeEventListener(name, listener) { if (name === 'keydown') keydown.delete(listener); } },
     document: { activeElement: null }, navigator: { platform: 'Win32' }, HTMLElement: class HTMLElement {}, Element: class Element {},
-    setTimeout: callback => { timers.push(callback); return timers.length; }, clearTimeout() {},
+    setTimeout, clearTimeout,
     require(specifier) {
       if (specifier === 'react') return {
         useState(initial) { const item = slot(); if (!('value' in item)) item.value = typeof initial === 'function' ? initial() : initial; return [item.value, value => { item.value = typeof value === 'function' ? value(item.value) : value; }]; },
@@ -58,6 +65,7 @@ function mount(files = changedFiles, options = {}) {
       if (specifier === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
       if (specifier === '../store') return { useChatStore: Object.assign(select => select(state), { getState: () => state }) };
       if (specifier === '../i18n') return { useT: () => ({ t: key => key }) };
+      if (specifier === '../gitTasks') return gitTasks;
       if (specifier === './Icons') return { Icon: 'icon' };
       throw new Error(`Unexpected import: ${specifier}`);
     },
@@ -70,7 +78,7 @@ function mount(files = changedFiles, options = {}) {
   };
   const all = () => elements(tree);
   return {
-    render, pushes, commits, generated, scopes, state, timers, targetReads, elements: all, get closed() { return closed; },
+    render, pushes, commits, generated, scopes, state, targetReads, elements: all, get closed() { return closed; },
     escape() { for (const listener of [...keydown]) listener({ key: 'Escape', defaultPrevented: false, preventDefault() {}, stopPropagation() {} }); },
     action: name => all().find(node => node.type === 'button' && node.props['data-action'] === name),
     textarea: () => all().find(node => node.type === 'textarea'),
@@ -84,15 +92,18 @@ async function ready(files, options) {
   const app = mount(files, options); app.render(); await flush(); app.render(); return app;
 }
 
-test('a clean repository can push existing commits while commit actions stay disabled', async () => {
+test('a clean repository pushes in the background immediately after closing the dialog', async () => {
   const app = await ready([]);
   assert.equal(app.action('commit').props.disabled, true);
   assert.equal(app.action('commit-and-push').props.disabled, true);
   assert.equal(app.action('push').props.disabled, false);
-  app.action('push').props.onClick(); await flush();
+  app.action('push').props.onClick();
+  assert.equal(app.closed, 1, 'dialog closes immediately instead of trapping the user');
+  await flush();
   assert.deepEqual(app.pushes, [pushRequest()]);
   assert.deepEqual(app.commits, []);
   assert.deepEqual(app.generated, []);
+  assert.equal(operationFeedback.getSnapshot().at(-1)?.kind, 'success');
 });
 
 test('push actions stay disabled when the connected bridge does not support push', async () => {
@@ -109,7 +120,9 @@ test('unavailable push destinations only disable publishing, not local commits',
     assert.equal(app.action('commit-and-push').props.disabled, true);
     assert.equal(app.action('commit').props.disabled, false);
     assert.ok(app.elements().some(node => node.props?.className?.includes('pd-commit-warning')));
-    app.action('commit').props.onClick(); await flush();
+    app.action('commit').props.onClick();
+    assert.equal(app.closed, 1);
+    await flush();
     assert.equal(app.commits.length, 1);
     assert.deepEqual(app.pushes, []);
   }
@@ -165,14 +178,16 @@ test('empty and whitespace-only messages generate from the selected preview befo
   }
 });
 
-test('generation errors and empty model output never commit or push and can be retried', async () => {
+test('generation errors and empty model output never commit or push and surface retryable background notice', async () => {
   for (const generate of [() => { throw new Error('Model unavailable'); }, () => ' \n ']) {
+    clearNotices();
     const app = await ready(changedFiles, { generate });
-    app.action('commit-and-push').props.onClick(); await flush(); app.render();
+    app.action('commit-and-push').props.onClick(); await flush();
     assert.deepEqual(app.commits, []);
     assert.deepEqual(app.pushes, []);
-    assert.equal(app.action('commit').props.disabled, false);
-    assert.ok(app.elements().some(node => node.props?.className?.includes('pd-commit-warning')));
+    const notice = operationFeedback.getSnapshot().at(-1);
+    assert.equal(notice?.kind, 'error');
+    assert.ok(notice?.retry);
   }
 });
 
@@ -186,148 +201,67 @@ test('staged-only message generation and commit consume the same preview', async
   assert.equal(app.commits[0].id, 'preview-stagedOnly');
 });
 
-test('changing scope after a failed commit discards its generated message and generates for the new preview', async () => {
-  let attempts = 0;
-  const app = await ready(changedFiles, {
-    generate: context => 'Message for ' + context,
-    commit: () => { if (++attempts === 1) throw new Error('Preview changed'); return 'abc123'; },
-  });
-  app.action('commit').props.onClick(); await flush(); app.render();
-  assert.equal(app.textarea().props.value, 'Message for DIFF:all');
-  assert.equal(app.action('commit').props.disabled, false);
-  app.checkbox().props.onChange({ target: { checked: false } }); app.render(); await flush(); app.render();
-  assert.equal(app.textarea().props.value, '', 'A generated description cannot survive a scope change');
-  app.action('commit').props.onClick(); await flush();
-  assert.deepEqual(app.generated, ['DIFF:all', 'DIFF:stagedOnly']);
-  assert.deepEqual(JSON.parse(JSON.stringify(app.commits)), [
-    { id: 'preview-all', message: 'Message for DIFF:all' },
-    { id: 'preview-stagedOnly', message: 'Message for DIFF:stagedOnly' },
-  ]);
-});
-
-test('editing a generated message makes it a handwritten message that survives scope changes', async () => {
-  let attempts = 0;
-  const app = await ready(changedFiles, {
-    commit: () => { if (++attempts === 1) throw new Error('Preview changed'); return 'abc123'; },
-  });
-  app.action('commit').props.onClick(); await flush(); app.render();
-  assert.equal(app.textarea().props.value, 'Update app from diff');
-  app.textarea().props.onChange({ target: { value: 'My edited description' } }); app.render();
-  app.checkbox().props.onChange({ target: { checked: false } }); app.render(); await flush(); app.render();
-  assert.equal(app.textarea().props.value, 'My edited description');
-  app.action('commit').props.onClick(); await flush();
-  assert.deepEqual(app.generated, ['DIFF:all'], 'The edited message bypasses a second model call');
-  assert.deepEqual(JSON.parse(JSON.stringify(app.commits[1])), { id: 'preview-stagedOnly', message: 'My edited description' });
-});
-
 test('repeated clicks cannot start concurrent generation or duplicate commits', async () => {
   let finish;
   const app = await ready(changedFiles, { generate: () => new Promise(resolve => { finish = resolve; }) });
   const submit = app.action('commit').props.onClick;
-  submit(); submit(); await flush(); app.render();
+  submit(); submit(); await flush();
   assert.deepEqual(app.generated, ['DIFF:all']);
-  assert.equal(app.action('commit').props.disabled, true);
-  assert.equal(app.checkbox().props.disabled, true);
+  assert.equal(app.closed, 1);
   finish('Generated once'); await flush();
   assert.equal(app.commits.length, 1);
 });
 
-test('a failed post-commit push retries push without creating another commit', async () => {
+test('a failed post-commit push retries push in background without creating another commit', async () => {
   let attempts = 0;
   const app = await ready(changedFiles, { push: () => { if (++attempts === 1) throw new Error('Network unavailable'); } });
-  app.action('commit-and-push').props.onClick(); await flush(); app.render();
+  app.action('commit-and-push').props.onClick(); await flush();
   assert.equal(app.commits.length, 1);
-  assert.equal(app.action('commit').props.disabled, true);
-  assert.equal(app.action('commit-and-push').props.disabled, true);
-  assert.equal(app.action('push').props.disabled, false);
-  app.action('push').props.onClick(); await flush();
-  assert.equal(app.commits.length, 1);
+  const notice = operationFeedback.getSnapshot().at(-1);
+  assert.equal(notice?.kind, 'error');
+  assert.ok(notice?.action, 'surfaces push-only retry action');
+  await notice.action.run();
+  assert.equal(app.commits.length, 1, 'retry must not create a second commit');
   assert.deepEqual(app.pushes, [pushRequest('abc123'), pushRequest('abc123')]);
+  assert.equal(operationFeedback.getSnapshot().at(-1)?.kind, 'success');
 });
 
-test('post-commit push retries keep the committed branch and hash until explicitly refreshed', async () => {
-  for (const change of [state => { state.branch = 'feature/test'; }, state => { state.head = 'b'.repeat(40); }]) {
+test('post-commit push retries keep the committed branch, hash and remote target', async () => {
+  for (const change of [
+    state => { state.branch = 'feature/test'; },
+    state => { state.head = 'b'.repeat(40); },
+    state => { state.remote = 'fork'; },
+    state => { state.url = 'https://example.invalid/another.git'; },
+    state => { state.ref = 'refs/heads/release'; },
+  ]) {
+    clearNotices();
     let attempts = 0;
     const app = await ready(changedFiles, { push: () => { if (++attempts === 1) throw new Error('Network unavailable'); } });
-    app.action('commit-and-push').props.onClick(); await flush(); app.render();
+    app.action('commit-and-push').props.onClick(); await flush();
     assert.deepEqual(app.pushes, [pushRequest('abc123')]);
     change(app.state);
-    app.action('push').props.onClick(); await flush(); app.render();
-    assert.deepEqual(app.pushes, [pushRequest('abc123'), pushRequest('abc123')], 'Retry must retain the original commit target even when repository state changes');
-    assert.equal(app.commits.length, 1, 'Rejected push retries must not create another commit');
-    assert.equal(app.timers.length, 0, 'A rejected push cannot schedule successful dialog completion');
-    assert.equal(app.elements().some(node => node.props?.className?.includes('pd-commit-ok')), false);
-    assert.equal(app.action('commit').props.disabled, true);
-    assert.equal(app.action('commit-and-push').props.disabled, true);
-    assert.ok(app.refresh(), 'The user can refresh the target after a successful commit and failed push');
-    app.refresh().props.onClick(); app.render(); await flush(); app.render();
-    assert.equal(app.checkbox().props.disabled, false, 'Refresh clears the consumed commit target and reloads scope controls');
-    assert.equal(app.action('commit').props.disabled, false);
-    assert.equal(app.generated.length, 1);
-    app.action('push').props.onClick(); await flush(); app.render();
-    assert.deepEqual(app.pushes.at(-1), pushRequest(app.state.head, app.state.branch));
-    assert.equal(app.commits.length, 1, 'Refreshing and pushing the new target must not recommit');
-    assert.equal(app.timers.length, 1);
-    assert.ok(app.elements().some(node => node.props?.className?.includes('pd-commit-ok')));
+    const notice = operationFeedback.getSnapshot().at(-1);
+    assert.equal(notice?.kind, 'error');
+    await notice.action.run();
+    assert.deepEqual(app.pushes, [pushRequest('abc123'), pushRequest('abc123')], 'Retry retains original commit target even when repo state changes');
+    assert.equal(app.commits.length, 1);
+    assert.equal(app.targetReads.length, 1);
+    assert.equal(operationFeedback.getSnapshot().at(-1)?.kind, 'error');
   }
 });
 
-test('push retries retain the displayed remote, URL and destination ref until explicit refresh', async () => {
-  for (const change of [state => { state.remote = 'fork'; }, state => { state.url = 'https://example.invalid/another.git'; }, state => { state.ref = 'refs/heads/release'; }]) {
-    let attempts = 0;
-    const app = await ready(changedFiles, { push: () => { if (++attempts === 1) throw new Error('Network unavailable'); } });
-    app.action('commit-and-push').props.onClick(); await flush(); app.render();
-    change(app.state);
-    app.action('push').props.onClick(); await flush(); app.render();
-    assert.deepEqual(app.pushes, [pushRequest('abc123'), pushRequest('abc123')]);
-    assert.equal(app.commits.length, 1);
-    assert.equal(app.targetReads.length, 1, 'a retry must not implicitly approve a newly resolved target');
-    const shown = app.elements().find(node => node.props?.className === 'pd-commit-push-target');
-    assert.ok(JSON.stringify(shown).includes('https://example.invalid/project.git'));
-    assert.ok(JSON.stringify(shown).includes('refs/heads/main'));
-    assert.equal(app.timers.length, 0);
-    app.refresh().props.onClick(); app.render(); await flush(); app.render();
-    assert.equal(app.targetReads.length, 2);
-    app.action('push').props.onClick(); await flush(); app.render();
-    assert.deepEqual(app.pushes.at(-1), pushRequest(app.state.head, app.state.branch, destination(app.state)));
-    assert.equal(app.commits.length, 1);
-    assert.equal(app.timers.length, 1);
-  }
-});
-
-test('upstream configuration warnings acknowledge successful publication without retry or automatic dismissal', async () => {
+test('upstream configuration warnings surface as warning notice without retry', async () => {
   for (const action of ['commit-and-push', 'push']) {
+    clearNotices();
     const app = await ready(changedFiles, { push: async () => ({ pushed: true, upstreamWarning: 'Local config is locked' }) });
-    app.action(action).props.onClick(); await flush(); app.render();
-    const warning = app.elements().find(node => node.props?.className?.includes('pd-commit-pushed-warning'));
-    assert.ok(warning);
-    assert.ok(JSON.stringify(warning).includes(action === 'push' ? 'chat.pushUpstreamWarning' : 'chat.commitPushUpstreamWarning'));
-    assert.equal(app.refresh(), undefined, 'a completed push must not offer the failure retry flow');
-    assert.equal(app.dialog().props['aria-busy'], false, 'successful publication is no longer a running operation');
-    for (const name of ['commit', 'commit-and-push', 'push']) assert.equal(app.action(name).props.disabled, true);
-    app.action('push').props.onClick(); app.action('commit-and-push').props.onClick(); await flush(); app.render();
+    app.action(action).props.onClick(); await flush();
+    const notice = operationFeedback.getSnapshot().at(-1);
+    assert.equal(notice?.kind, 'warning');
+    assert.equal(notice?.retry, undefined);
+    assert.equal(notice?.action, undefined);
     assert.equal(app.pushes.length, 1);
     assert.equal(app.commits.length, action === 'commit-and-push' ? 1 : 0);
-    assert.equal(app.timers.length, 0, 'the warning stays available for reading');
-    assert.ok(app.elements().find(node => node.props?.className === 'pd-commit-close'));
-    app.escape(); assert.equal(app.closed, 1, 'Escape can dismiss the completed operation');
-    app.elements().find(node => node.props?.className === 'pd-commit-backdrop').props.onClick();
-    assert.equal(app.closed, 2, 'outside presses can dismiss it as well');
   }
-});
-
-test('push-only uses the inspected target and requires refresh after an external branch or HEAD change', async () => {
-  const app = await ready([]);
-  app.state.branch = 'feature/test'; app.state.head = 'c'.repeat(40);
-  app.action('push').props.onClick(); await flush(); app.render();
-  assert.deepEqual(app.pushes, [pushRequest()]);
-  assert.equal(app.timers.length, 0);
-  assert.equal(app.elements().some(node => node.props?.className?.includes('pd-commit-ok')), false);
-  app.refresh().props.onClick(); app.render(); await flush(); app.render();
-  app.action('push').props.onClick(); await flush();
-  assert.deepEqual(app.pushes, [pushRequest(), pushRequest('c'.repeat(40), 'feature/test')]);
-  assert.deepEqual(app.commits, []);
-  assert.deepEqual(app.generated, []);
 });
 
 test('the disclosure exposes exact preview files and switches with commit scope', async () => {
@@ -349,27 +283,18 @@ test('the disclosure exposes exact preview files and switches with commit scope'
   assert.equal(JSON.stringify(disclosure()).includes('assets/new-template.png'), false);
 });
 
-test('generation completion after changing workspace or unmounting never commits', async () => {
-  for (const abandon of [app => { app.state.cwd = '/other'; }, app => app.unmount()]) {
-    let finish;
-    const app = await ready(changedFiles, { generate: () => new Promise(resolve => { finish = resolve; }) });
-    app.action('commit').props.onClick(); await flush();
-    abandon(app); finish('Old workspace message'); await flush();
-    assert.deepEqual(app.commits, []);
-    assert.deepEqual(app.pushes, []);
-  }
-});
-
-test('Ctrl or Command Enter submits without pushing and ignores composition', async () => {
+test('Ctrl or Command Enter submits in background and ignores composition', async () => {
   for (const modifier of ['ctrlKey', 'metaKey']) {
     const app = await ready();
     let prevented = 0;
     const key = { key: 'Enter', [modifier]: true, nativeEvent: { isComposing: true }, preventDefault() { prevented++; } };
     app.dialog().props.onKeyDown(key); await flush();
     assert.equal(app.commits.length, 0);
+    assert.equal(app.closed, 0);
     key.nativeEvent.isComposing = false;
     app.dialog().props.onKeyDown(key); await flush();
     assert.equal(prevented, 1);
+    assert.equal(app.closed, 1);
     assert.equal(app.commits.length, 1);
     assert.deepEqual(app.pushes, []);
   }

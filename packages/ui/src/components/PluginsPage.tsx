@@ -1,5 +1,5 @@
 import { PluginUpdateControls } from './PluginUpdateControls';
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentProps, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { UiPluginCatalog, UiPluginDiscovery, UiPluginMutation, UiPluginPackage, UiPluginResource, UiPluginResourceKind, UiPluginResourcePreview, UiPluginScope } from '@pidesktop/shared';
 import { useChatStore } from '../store';
@@ -7,6 +7,7 @@ import { useT } from '../i18n';
 import { managementCopy } from '../managementCopy';
 import { pluginResourceGroups } from '../managementState';
 import { createPluginCatalogCache } from '../pluginCatalogCache';
+import { pluginTasks, runPluginMutationInBackground } from '../pluginTasks';
 import { PLUGIN_RECOMMENDATIONS, installedNpmPackage, installedRecommendation, npmPackageName, pluginSourceUrl } from '../pluginRecommendations';
 import { technicalInputAttributes } from '../technicalInputAttributes';
 import { restoreScrollWhenReady } from '../restoreScrollWhenReady';
@@ -182,7 +183,8 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const listScroll = useRef(0);
 	const pendingListScroll = useRef<number | null>(null);
-	const busy = pendingKey !== null;
+	const backgroundTask = useSyncExternalStore(pluginTasks.subscribe, pluginTasks.getSnapshot, pluginTasks.getSnapshot);
+	const busy = pendingKey !== null || backgroundTask.activeKey !== null;
 	const ready = Boolean(bridge && cwd && status !== 'starting' && status !== 'uninitialized');
 	const canChange = Boolean(bridge && cwd && status === 'idle' && !settingsLoading && !navigationPending && !loading);
 	// Installing and toggling only write configuration: allowed mid-conversation,
@@ -205,6 +207,23 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 			if (previewCopyTimer.current !== null) window.clearTimeout(previewCopyTimer.current);
 		};
 	}, []);
+	useEffect(() => pluginTasks.onCatalogUpdated((updatedBridge, updatedCwd, value, message, input) => {
+		if (updatedBridge !== bridge) return;
+		if (!mounted.current || updatedCwd !== cwd) return;
+		fetchRequest.current += 1;
+		setCatalog(value);
+		setLoading(false);
+		setError(null);
+		setFeedback(message);
+		if (input.action === 'remove') {
+			const removedKey = JSON.stringify([input.scope, input.source]);
+			setDetailKey((current) => {
+				if (current !== removedKey) return current;
+				pendingListScroll.current = listScroll.current;
+				return null;
+			});
+		}
+	}), [bridge, cwd]);
 	useEffect(() => {
 		discoveryCache.current.clear();
 		setDiscovery(null);
@@ -219,15 +238,20 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 		wasActive.current = active;
 		if (!previous && active && ready && !busy) setRetry((value) => value + 1);
 	}, [active, ready, busy]);
+	const blockingCatalogFetch = pendingKey !== null || (backgroundTask.activeKey !== null && backgroundTask.cwd === cwd);
 	useEffect(() => {
-		if (!ready || !bridge || busy) return;
-		const token = generation.current;
-		const request = ++fetchRequest.current;
-		// Cache-first: paint the previous catalog immediately and refresh behind it;
-		// a failed refresh keeps the cached view and stays retryable through the same error path.
+		if (!ready || !bridge) return;
+		// Cache-first: paint the previous catalog immediately even if a background mutation
+		// is running on this workspace so switching sessions never leaves a blank screen.
 		const cached = pluginCatalogCache.read(cwd);
 		if (cached) setCatalog(cached);
-		else setLoading(true);
+		if (blockingCatalogFetch) {
+			if (!cached) setLoading(true);
+			return;
+		}
+		const token = generation.current;
+		const request = ++fetchRequest.current;
+		if (!cached) setLoading(true);
 		setRefreshing(true);
 		void bridge.getPluginCatalog(cwd).then((value) => {
 			if (!contextCurrent(token) || request !== fetchRequest.current) return;
@@ -235,7 +259,7 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 			setCatalog(value);
 		}).catch((cause) => { if (contextCurrent(token) && request === fetchRequest.current) setError(errorMessage(cause)); }).finally(() => { if (contextCurrent(token) && request === fetchRequest.current) { setLoading(false); setRefreshing(false); } });
 		return () => { fetchRequest.current += 1; setRefreshing(false); };
-	}, [bridge, cwd, sessionId, ready, retry, busy, pluginReloadRevision]);
+	}, [bridge, cwd, sessionId, ready, retry, blockingCatalogFetch, pluginReloadRevision]);
 	function refreshCatalog() { setError(null); setRetry((value) => value + 1); }
 	useEffect(() => {
 		if (tab !== 'discover' || !bridge) return;
@@ -267,7 +291,7 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 	}, [bridge, tab, query, discoveryRetry]);
 
 	async function mutate(input: UiPluginMutation, key: string, done?: () => void, inDialog = false): Promise<boolean> {
-		if (!bridge || !(input.action === 'install' || input.action === 'set-enabled' ? canInstall : canChange) || mutationLock.current) return false;
+		if (!bridge || !(input.action === 'install' || input.action === 'set-enabled' ? canInstall : canChange) || mutationLock.current || pluginTasks.getSnapshot().activeKey !== null) return false;
 		const token = generation.current;
 		mutationLock.current = true; fetchRequest.current += 1; setPendingKey(key); setError(null); setDialogError(null); setFeedback(null);
 		try {
@@ -287,11 +311,29 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 		catch (cause) { if (contextCurrent(token)) setDialogError(errorMessage(cause)); }
 		finally { if (contextCurrent(token)) setPicking(false); }
 	}
+	function startBackgroundMutation(input: UiPluginMutation, key: string, label?: string): Promise<boolean> {
+		if (!bridge || !(input.action === 'install' || input.action === 'set-enabled' ? canInstall : canChange) || mutationLock.current || pluginTasks.getSnapshot().activeKey !== null) {
+			return Promise.resolve(false);
+		}
+		setError(null);
+		setDialogError(null);
+		setFeedback(null);
+		return runPluginMutationInBackground({
+			bridge,
+			input,
+			key,
+			label,
+			onCatalog: (value, completed) => { pluginCatalogCache.write(completed.cwd, value); },
+		});
+	}
 	function showInstall(source = '') { setDialogError(null); setInstall({ source, scope: 'user' }); }
 	function installPackage(event: FormEvent) {
 		event.preventDefault();
-		if (!install || !install.source.trim()) return;
-		void mutate({ cwd, action: 'install', source: install.source.trim(), scope: install.scope }, 'install', () => setInstall(null), true);
+		if (!install || !install.source.trim() || !canInstall || busy || picking || (install.scope === 'project' && !catalog?.projectTrusted)) return;
+		const source = install.source.trim();
+		const targetScope = install.scope;
+		setInstall(null);
+		void startBackgroundMutation({ cwd, action: 'install', source, scope: targetScope }, 'install', npmPackageName(source) || source);
 	}
 	async function showPreview(resource: UiPluginResource) {
 		if (!bridge) return;
@@ -398,8 +440,8 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 					{detail.installed && detailUpdatable && !detail.source.startsWith('npm:') && <button type="button" className="pd-btn pd-plugin-button" onClick={() => { setDialogError(null); setConfirm({ action: 'update', item: detail }); }} disabled={!detailWritable || busy}><Icon name="refresh" width="14" height="14" />{t('plugins.update')}</button>}
 					<button type="button" className="pd-btn pd-plugin-button is-danger" onClick={() => { setDialogError(null); setConfirm({ action: 'remove', item: detail }); }} disabled={!detailWritable || busy}>{t('plugins.remove')}</button>
 				</div></div>
-				{detail.source.startsWith('npm:') && <PluginUpdateControls key={`${cwd}:${detail.scope}:${detail.source}`} item={detail} cwd={cwd} canInstall={canChange && detailWritable && !busy} install={(previewId) => mutate({ cwd, action: 'update-target', scope: detail.scope, previewId }, 'update-target')} />}
-				{detail.installed && !detailUpdatable && <div className="pd-plugin-local-bar"><p className="pd-plugin-note">{t('plugins.localUpdateHint')}</p><button type="button" className={`pd-btn is-sm pd-plugin-button${pendingKey === 'reload' ? ' is-pending' : ''}`} aria-busy={pendingKey === 'reload' || undefined} onClick={() => void mutate({ cwd, action: 'reload' }, 'reload')} disabled={!canChange || busy}><Icon name={pendingKey === 'reload' ? 'loader' : 'refresh'} width="13" height="13" />{t('plugins.reload')}</button></div>}
+				{detail.source.startsWith('npm:') && <PluginUpdateControls key={`${cwd}:${detail.scope}:${detail.source}`} item={detail} cwd={cwd} canInstall={canChange && detailWritable && !busy} install={(previewId) => startBackgroundMutation({ cwd, action: 'update-target', scope: detail.scope, previewId }, 'update-target', detail.name)} />}
+				{detail.installed && !detailUpdatable && <div className="pd-plugin-local-bar"><p className="pd-plugin-note">{t('plugins.localUpdateHint')}</p><button type="button" className={`pd-btn is-sm pd-plugin-button${backgroundTask.activeKey === 'reload' ? ' is-pending' : ''}`} aria-busy={backgroundTask.activeKey === 'reload' || undefined} onClick={() => void startBackgroundMutation({ cwd, action: 'reload' }, 'reload')} disabled={!canChange || busy}><Icon name={backgroundTask.activeKey === 'reload' ? 'loader' : 'refresh'} width="13" height="13" />{t('plugins.reload')}</button></div>}
 			</> : <div className="pd-plugins-intro"><div><h1>{t(tab === 'installed' && kind === 'skills' ? 'plugins.kind.skills' : 'plugins.title')}</h1></div><div className="pd-plugins-intro-actions">
 				<label className="pd-plugins-search"><Icon name="search" width="16" height="16" /><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label={t(SEARCH_LABEL[tab])} placeholder={t(SEARCH_LABEL[tab])} /></label>
 				<HoverTooltip title={t(refreshing ? 'plugins.refreshing' : 'plugins.refresh')} align="end">
@@ -417,7 +459,7 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 			{detail && catalog ? <><section className="pd-plugin-detail-section"><h2>{t('plugins.includes')}</h2><p className="pd-plugin-note">{t('plugins.resourceHint')}</p>{resourcesFor(catalog, detail).length ? <><label className="pd-plugins-search pd-plugin-detail-search"><Icon name="search" width="15" height="15" /><input type="search" value={detailQuery} onChange={(event) => setDetailQuery(event.target.value)} aria-label={t('plugins.searchInstalled')} placeholder={t('plugins.searchInstalled')} /></label><ResourceGroups key={detailKey} resources={detailResources} expanded={Boolean(detailQuery.trim())} renderResource={renderResource} />{!detailResources.length && <p className="pd-plugin-note">{t('plugins.noMatches')}</p>}</> : <div className="pd-plugin-empty is-compact">{t('plugins.noResources')}</div>}{resourcesFor(catalog, detail).some((resource) => resource.kind === 'themes') && <p className="pd-plugin-note">{t('plugins.themeHint')}</p>}</section><section className="pd-plugin-detail-section"><h2>{t('plugins.information')}</h2><dl className="pd-plugin-info"><div><dt>{t('plugins.source')}</dt><dd>{detailSourceUrl ? <a className="pd-plugin-info-link" href={detailSourceUrl} target="_blank" rel="noreferrer">{detail.source}</a> : detail.source}</dd></div><div><dt>{t('plugins.scopeLabel')}</dt><dd>{t(`plugins.scope.${detail.scope}`)}</dd></div>{detail.path && <div><dt>{t('plugins.path')}</dt><dd className="pd-plugin-info-path"><code>{detail.path}</code><span className="pd-plugin-path-actions"><button type="button" className="pd-btn is-sm pd-plugin-button is-ghost" onClick={() => void copyDetailPath(detail.path!)}><Icon name={detailPathCopied ? 'check' : 'copy'} width="13" height="13" />{detailPathCopied ? copy.copied : copy.copyPath}</button>{canReveal && <button type="button" className="pd-btn is-sm pd-plugin-button is-ghost" onClick={() => void revealPluginPath(detail.path!)}><Icon name="folder" width="13" height="13" />{t('plugins.revealFolder')}</button>}</span></dd></div>}</dl></section></> : <>
 				<div className="pd-plugins-toolbar"><div className="pd-plugins-tabs" role="group" aria-label={t('plugins.views')}>{TABS.map((value) => <button type="button" key={value} className={tab === value ? 'is-active' : ''} aria-pressed={tab === value} onClick={() => switchTab(value)}>{t(`plugins.${value}`)}</button>)}</div></div>
 				{tab === 'installed' ? <>
-					<div className="pd-plugin-filters" hidden={!filtersOpen}><label>{t('plugins.scopeLabel')}<select value={scope} onChange={(event) => setScope(event.target.value as typeof scope)}><option value="all">{t('plugins.allScopes')}</option><option value="user">{t('plugins.scope.user')}</option><option value="project">{t('plugins.scope.project')}</option></select></label><label>{t('plugins.kindLabel')}<select value={kind} onChange={(event) => setKind(event.target.value as typeof kind)}><option value="all">{t('plugins.allKinds')}</option>{KINDS.map((value) => <option key={value} value={value}>{t(`plugins.kind.${value}`)}</option>)}</select></label><label>{t('plugins.stateLabel')}<select value={enabledFilter} onChange={(event) => setEnabledFilter(event.target.value as typeof enabledFilter)}><option value="all">{t('plugins.allStates')}</option><option value="enabled">{t('plugins.enabled')}</option><option value="disabled">{t('plugins.disabled')}</option></select></label><button type="button" className={`pd-btn pd-plugin-button is-ghost${pendingKey === 'reload' ? ' is-pending' : ''}`} aria-busy={pendingKey === 'reload' || undefined} onClick={() => void mutate({ cwd, action: 'reload' }, 'reload')} disabled={!canChange || busy}><Icon name={pendingKey === 'reload' ? 'loader' : 'refresh'} width="13" height="13" />{t('plugins.reload')}</button></div>
+					<div className="pd-plugin-filters" hidden={!filtersOpen}><label>{t('plugins.scopeLabel')}<select value={scope} onChange={(event) => setScope(event.target.value as typeof scope)}><option value="all">{t('plugins.allScopes')}</option><option value="user">{t('plugins.scope.user')}</option><option value="project">{t('plugins.scope.project')}</option></select></label><label>{t('plugins.kindLabel')}<select value={kind} onChange={(event) => setKind(event.target.value as typeof kind)}><option value="all">{t('plugins.allKinds')}</option>{KINDS.map((value) => <option key={value} value={value}>{t(`plugins.kind.${value}`)}</option>)}</select></label><label>{t('plugins.stateLabel')}<select value={enabledFilter} onChange={(event) => setEnabledFilter(event.target.value as typeof enabledFilter)}><option value="all">{t('plugins.allStates')}</option><option value="enabled">{t('plugins.enabled')}</option><option value="disabled">{t('plugins.disabled')}</option></select></label><button type="button" className={`pd-btn pd-plugin-button is-ghost${backgroundTask.activeKey === 'reload' ? ' is-pending' : ''}`} aria-busy={backgroundTask.activeKey === 'reload' || undefined} onClick={() => void startBackgroundMutation({ cwd, action: 'reload' }, 'reload')} disabled={!canChange || busy}><Icon name={backgroundTask.activeKey === 'reload' ? 'loader' : 'refresh'} width="13" height="13" />{t('plugins.reload')}</button></div>
 					{!cwd ? <div className="pd-plugin-empty"><Icon name="folder" width="28" height="28" /><h2>{t('plugins.openProjectTitle')}</h2><p>{t('plugins.openProjectHint')}</p><button type="button" className="pd-btn pd-plugin-button" onClick={() => void useChatStore.getState().pickWorkspace().catch((cause) => setError(errorMessage(cause)))}>{t('sidebar.openProject')}</button></div> : loading && !catalog ? <div className="pd-plugin-empty" role="status">{t('plugins.loading')}</div> : catalog && !visiblePackages.length && !standaloneResources.length ? <div className="pd-plugin-empty"><span className="pd-plugin-avatar is-large"><Icon name="plugins" width="25" height="25" /></span><h2>{t(hasFilters ? 'plugins.noMatches' : 'plugins.emptyTitle')}</h2><p>{t(hasFilters ? 'plugins.noMatchesHint' : 'plugins.emptyHint')}</p>{hasFilters ? <button type="button" className="pd-btn pd-plugin-button" onClick={clearFilters}>{t('plugins.clearFilters')}</button> : <button type="button" className="pd-btn pd-plugin-button" onClick={() => { setTab('discover'); setQuery(''); }}>{t('plugins.browse')}<Icon name="arrowRight" width="14" height="14" /></button>}</div> : <>
 						{visiblePackages.length > 0 && <section className="pd-plugin-list-section"><div className="pd-plugin-section-heading"><h2>{t('plugins.packages')}</h2><span>{visiblePackages.length}</span></div><div className="pd-plugin-grid">{visiblePackages.map((item) => {
 							const resources = resourcesFor(catalog!, item);
@@ -452,8 +494,8 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 				})}</div>{!discovery.items.length && !discoveryLoading && <div className="pd-plugin-empty"><Icon name="search" width="25" height="25" /><h2>{t('plugins.noMatches')}</h2><p>{t('plugins.discoveryEmptyHint')}</p></div>}</>}</>}
 			</>}
 		</div></div>
-		{install && <PluginDialog title={t('plugins.add')} onClose={() => setInstall(null)} busy={busy || picking} active={active}><form className="pd-plugin-install-form" onSubmit={installPackage}><div className="pd-plugin-dialog-body"><label className="pd-plugin-field"><span>{t('plugins.source')}</span><input data-autofocus required maxLength={4096} value={install.source} onChange={(event) => setInstall((old) => old ? { ...old, source: event.target.value } : old)} placeholder="npm:package-name@1.0.0" disabled={busy || picking} {...technicalInputAttributes} /></label><div className="pd-plugin-source-help"><p>{t('plugins.sourceHint')}</p><button className="pd-btn pd-plugin-button" type="button" onClick={() => void pickDirectory()} disabled={busy || picking}><Icon name="folder" width="14" height="14" />{t(picking ? 'plugins.picking' : 'plugins.pickDirectory')}</button></div><label className="pd-plugin-field"><span>{t('plugins.installScope')}</span><select value={install.scope} onChange={(event) => setInstall((old) => old ? { ...old, scope: event.target.value as UiPluginScope } : old)} disabled={busy || picking}><option value="user">{t('plugins.scope.user')}</option><option value="project" disabled={!catalog?.projectTrusted}>{t('plugins.scope.project')}</option></select><small>{t(install.scope === 'user' ? 'plugins.userScopeHint' : 'plugins.projectScopeHint')}</small></label><p className="pd-plugin-note">{t('plugins.installHint')}</p>{dialogError && <p className="pd-plugin-alert is-error" role="alert">{dialogError}</p>}{busy && <p className="pd-plugin-note" role="status">{t('plugins.installingHint')}</p>}</div><footer><button className="pd-btn pd-plugin-button" type="button" onClick={() => setInstall(null)} disabled={busy || picking}>{t('plugins.cancel')}</button><button className="pd-btn pd-plugin-button is-primary" type="submit" disabled={!canInstall || busy || picking || !install.source.trim() || (install.scope === 'project' && !catalog?.projectTrusted)}>{t(busy ? 'plugins.installing' : 'plugins.confirmInstall')}</button></footer></form></PluginDialog>}
-		{confirm && <PluginDialog title={t(confirm.action === 'remove' ? 'plugins.removeTitle' : 'plugins.updateTitle')} onClose={() => setConfirm(null)} busy={busy} active={active}><div className="pd-plugin-dialog-body"><p>{t(confirm.action === 'remove' ? 'plugins.removeConfirm' : 'plugins.updateConfirm', { name: confirm.item.name })}</p><code className="pd-plugin-source-code">{confirm.item.source}</code><p className="pd-plugin-note">{t(`plugins.scope.${confirm.item.scope}`)}</p>{dialogError && <p className="pd-plugin-alert is-error" role="alert">{dialogError}</p>}</div><footer><button className="pd-btn pd-plugin-button" type="button" disabled={busy} onClick={() => setConfirm(null)}>{t('plugins.cancel')}</button><button className={`pd-btn pd-plugin-button ${confirm.action === 'remove' ? 'is-danger' : 'is-primary'}`} type="button" disabled={!canChange || busy || (confirm.item.scope === 'project' && !catalog?.projectTrusted)} onClick={() => void mutate({ cwd, action: confirm.action, source: confirm.item.source, scope: confirm.item.scope }, confirm.action, () => { setConfirm(null); if (confirm.action === 'remove') backToList(); }, true)}>{t(busy ? 'plugins.processing' : confirm.action === 'remove' ? 'plugins.remove' : 'plugins.update')}</button></footer></PluginDialog>}
+		{install && <PluginDialog title={t('plugins.add')} onClose={() => setInstall(null)} busy={picking} active={active}><form className="pd-plugin-install-form" onSubmit={installPackage}><div className="pd-plugin-dialog-body"><label className="pd-plugin-field"><span>{t('plugins.source')}</span><input data-autofocus required maxLength={4096} value={install.source} onChange={(event) => setInstall((old) => old ? { ...old, source: event.target.value } : old)} placeholder="npm:package-name@1.0.0" disabled={picking} {...technicalInputAttributes} /></label><div className="pd-plugin-source-help"><p>{t('plugins.sourceHint')}</p><button className="pd-btn pd-plugin-button" type="button" onClick={() => void pickDirectory()} disabled={picking}><Icon name="folder" width="14" height="14" />{t(picking ? 'plugins.picking' : 'plugins.pickDirectory')}</button></div><label className="pd-plugin-field"><span>{t('plugins.installScope')}</span><select value={install.scope} onChange={(event) => setInstall((old) => old ? { ...old, scope: event.target.value as UiPluginScope } : old)} disabled={picking}><option value="user">{t('plugins.scope.user')}</option><option value="project" disabled={!catalog?.projectTrusted}>{t('plugins.scope.project')}</option></select><small>{t(install.scope === 'user' ? 'plugins.userScopeHint' : 'plugins.projectScopeHint')}</small></label><p className="pd-plugin-note">{t('plugins.installHint')}</p>{dialogError && <p className="pd-plugin-alert is-error" role="alert">{dialogError}</p>}</div><footer><button className="pd-btn pd-plugin-button" type="button" onClick={() => setInstall(null)} disabled={picking}>{t('plugins.cancel')}</button><button className="pd-btn pd-plugin-button is-primary" type="submit" disabled={!canInstall || busy || picking || !install.source.trim() || (install.scope === 'project' && !catalog?.projectTrusted)}>{t('plugins.confirmInstall')}</button></footer></form></PluginDialog>}
+		{confirm && <PluginDialog title={t(confirm.action === 'remove' ? 'plugins.removeTitle' : 'plugins.updateTitle')} onClose={() => setConfirm(null)} active={active}><div className="pd-plugin-dialog-body"><p>{t(confirm.action === 'remove' ? 'plugins.removeConfirm' : 'plugins.updateConfirm', { name: confirm.item.name })}</p><code className="pd-plugin-source-code">{confirm.item.source}</code><p className="pd-plugin-note">{t(`plugins.scope.${confirm.item.scope}`)}</p>{dialogError && <p className="pd-plugin-alert is-error" role="alert">{dialogError}</p>}</div><footer><button className="pd-btn pd-plugin-button" type="button" onClick={() => setConfirm(null)}>{t('plugins.cancel')}</button><button className={`pd-btn pd-plugin-button ${confirm.action === 'remove' ? 'is-danger' : 'is-primary'}`} type="button" disabled={!canChange || busy || (confirm.item.scope === 'project' && !catalog?.projectTrusted)} onClick={() => { const current = confirm; setConfirm(null); void startBackgroundMutation({ cwd, action: current.action, source: current.item.source, scope: current.item.scope }, current.action, current.item.name); }}>{t(confirm.action === 'remove' ? 'plugins.remove' : 'plugins.update')}</button></footer></PluginDialog>}
 		{preview && <PluginDialog title={preview.resource.name} onClose={() => { previewRequest.current += 1; setPreview(null); }} active={active} className="pd-plugin-preview-dialog"><div className="pd-plugin-dialog-body">
 			<div className="pd-plugin-preview-toolbar">
 				<div className="pd-plugin-preview-meta"><span className="pd-plugin-tag">{t(`plugins.kind.${preview.resource.kind}`)}</span><code>{preview.resource.path}</code></div>

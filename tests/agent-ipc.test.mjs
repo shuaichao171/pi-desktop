@@ -1011,6 +1011,7 @@ test('session switches and shutdown wait for an accepted asynchronous deletion',
   const ipc = await import('../packages/desktop/src/main/ipc.ts?delete-queue');
   const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
   ipc.registerIpc();
+  t.after(() => ipc.disposeServices());
   const valid = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
   const remove = (path = oldPath) => globalThis.__ipcHandlers.get(IPC_CHANNELS.sessionDelete)(valid, path);
   let started = prepareGate();
@@ -1041,6 +1042,107 @@ test('session switches and shutdown wait for an accepted asynchronous deletion',
   await Promise.all([secondDelete, shutdown]);
   assert.equal(disposed, true);
   assert.equal(releases, 2);
+});
+
+test('sessionDeleteBatch runs without blocking workspace navigation, updates metadata/groups once, and drains cleanly before shutdown', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-ipc-delete-batch-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'workspace.json'), JSON.stringify({ cwd: root, workspaces: [root] }));
+  const firstPath = join(root, 'first.jsonl');
+  const secondPath = join(root, 'second.jsonl');
+  const activePath = join(root, 'active.jsonl');
+  const thirdPath = join(root, 'third.jsonl');
+  await Promise.all([
+    writeFile(firstPath, 'one'),
+    writeFile(secondPath, 'two'),
+    writeFile(activePath, 'active'),
+    writeFile(thirdPath, 'three'),
+  ]);
+  await writeFile(join(root, 'sessions-meta.json'), JSON.stringify({
+    [firstPath]: { archived: true },
+    [secondPath]: { archived: true },
+    [activePath]: { pinned: true },
+  }));
+  await writeFile(join(root, 'session-groups.json'), JSON.stringify([
+    { id: 'g1', name: 'Archive', sessionPaths: [firstPath, activePath] },
+    { id: 'g2', name: 'Other', sessionPaths: [secondPath] },
+  ]));
+  const main = createIpcWindow();
+  globalThis.__ipcUserData = root;
+  globalThis.__ipcWindows = [main];
+  globalThis.__ipcHandlers = new Map();
+  let entered;
+  let release;
+  let switched = false;
+  let disposed = false;
+  let releases = 0;
+  let gateTarget = firstPath;
+  const armGate = (target) => {
+    gateTarget = target;
+    const started = new Promise((resolve) => { entered = resolve; });
+    const finished = new Promise((resolve) => { release = resolve; });
+    globalThis.__ipcPrepare = async () => { entered(); await finished; };
+    return started;
+  };
+  globalThis.__ipcAgent = {
+    onEvent() {}, onBackgroundActivity() {},
+    listSessions: async () => [firstPath, secondPath, activePath, thirdPath].map((path) => ({ path })),
+    getSnapshot: async () => ({ cwd: root, sessionPath: activePath }),
+    switchSession: async () => { switched = true; },
+    prepareSessionDeletion: async (path) => { if (path === gateTarget) await globalThis.__ipcPrepare(); },
+    releaseSessionDeletion: async () => { releases += 1; },
+    dispose: async () => { disposed = true; },
+  };
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?delete-batch');
+  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  ipc.registerIpc();
+  t.after(() => ipc.disposeServices());
+  const valid = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
+  const batchDelete = (paths) => globalThis.__ipcHandlers.get(IPC_CHANNELS.sessionDeleteBatch)(valid, paths);
+
+  await assert.rejects(batchDelete([]), /删除会话参数无效/);
+  await assert.rejects(batchDelete(['']), /删除会话参数无效/);
+
+  const startedFirst = armGate(firstPath);
+  const aliasFirst = join(root, '.', 'first.jsonl');
+  const firstBatch = batchDelete([firstPath, aliasFirst, activePath]);
+  await startedFirst;
+  // Workspace navigation is NOT blocked by an in-flight batch deletion.
+  await globalThis.__ipcHandlers.get(IPC_CHANNELS.agentSwitchSession)(valid, thirdPath);
+  assert.equal(switched, true, 'session switch proceeds while batch delete is in flight');
+  release();
+  const outcome = await firstBatch;
+  assert.deepEqual(outcome.deleted, [firstPath, aliasFirst], 'duplicate alias inherits canonical outcome');
+  assert.match(outcome.failed[activePath] ?? '', /不能删除当前打开的会话/);
+  assert.equal(existsSync(firstPath), false);
+  assert.equal(existsSync(activePath), true);
+  assert.equal(releases, 1);
+
+  const metaAfterFirst = JSON.parse(await readFile(join(root, 'sessions-meta.json'), 'utf8'));
+  assert.equal(Object.hasOwn(metaAfterFirst, firstPath), false);
+  assert.equal(Object.hasOwn(metaAfterFirst, activePath), true);
+  const groupsAfterFirst = JSON.parse(await readFile(join(root, 'session-groups.json'), 'utf8'));
+  assert.deepEqual(groupsAfterFirst[0].sessionPaths, [activePath]);
+
+  // Shutdown must wait for an accepted batch deletion to finish its in-flight item
+  // and flush metadata/groups before disposing agentService, while skipping remaining items.
+  const startedSecond = armGate(secondPath);
+  const secondBatch = batchDelete([secondPath, thirdPath]);
+  await startedSecond;
+  const shutdown = ipc.disposeServices();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(disposed, false, 'disposeServices waits for in-flight sessionDeleteBatch');
+  release();
+  const [secondOutcome] = await Promise.all([secondBatch, shutdown]);
+  assert.equal(disposed, true);
+  assert.deepEqual(secondOutcome.deleted, [secondPath]);
+  assert.match(secondOutcome.failed[thirdPath] ?? '', /shutting down/);
+  assert.equal(existsSync(secondPath), false);
+  assert.equal(existsSync(thirdPath), true, 'items queued after shutdown starts are not unlinked');
+  const metaAfterShutdown = JSON.parse(await readFile(join(root, 'sessions-meta.json'), 'utf8'));
+  assert.equal(Object.hasOwn(metaAfterShutdown, secondPath), false, 'metadata cleanup finishes before shutdown completes');
+  const groupsAfterShutdown = JSON.parse(await readFile(join(root, 'session-groups.json'), 'utf8'));
+  assert.deepEqual(groupsAfterShutdown[1].sessionPaths, [], 'group cleanup finishes before shutdown completes');
 });
 
 test('a conversation switch superseded while queued never loads; the newest click runs', async (t) => {
@@ -1477,6 +1579,7 @@ test('unread settles stamp a rising watermark and clears only against the matchi
     await rm(root, { recursive: true, force: true });
   });
   ipc.registerIpc();
+  t.after(() => ipc.disposeServices());
   const valid = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
   const listRow = async () => (await globalThis.__ipcHandlers.get(IPC_CHANNELS.agentListSessions)(valid, home))[0];
   const updateMeta = (patch) => globalThis.__ipcHandlers.get(IPC_CHANNELS.agentUpdateSessionMeta)(valid, sessionPath, patch);

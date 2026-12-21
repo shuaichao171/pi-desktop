@@ -140,6 +140,7 @@ export const IPC_CHANNELS = {
   conversationStoragePick: 'conversation-storage:pick',
   agentUpdateSessionMeta: 'agent:update-session-meta',
   sessionDelete: 'session:delete',
+  sessionDeleteBatch: 'session:delete-batch',
   sessionMoveToWorkspace: 'session:move-to-workspace',
   workspaceResolveProjectCandidate: 'workspace:resolve-project-candidate',
   workspaceRegisterProject: 'workspace:register-project',
@@ -1553,6 +1554,8 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   updateSessionMeta(path: string, patch: UiSessionMetaPatch): Promise<void>;
   /** Permanently deletes a conversation file (native pi semantics) and clears its desktop metadata. */
   deleteSession(path: string): Promise<void>;
+  /** Permanently deletes a batch of conversation files in one metadata write without locking workspace navigation. */
+  deleteSessionsBatch?(paths: string[]): Promise<{ deleted: string[]; failed: Record<string, string> }>;
   listSessionGroups(): Promise<UiSessionGroup[]>;
   updateSessionGroups(change: UiSidebarGroupChange): Promise<UiSessionGroup[]>;
   /** Persist manual sidebar positions for many sessions in one write. */

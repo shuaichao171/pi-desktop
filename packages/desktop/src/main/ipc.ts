@@ -139,6 +139,7 @@ let remoteWorkspace = '';
 let remoteSessionPath: string | null = null;
 const pendingUnreadPaths = new Set<string>();
 let workspaceActivationQueue: Promise<void> = Promise.resolve();
+let sessionDeleteBatchQueue: Promise<void> = Promise.resolve();
 let remoteNavigationQueue: Promise<void> = Promise.resolve();
 let remoteFocusGeneration = 0;
 let remoteSnapshotSequence = -1;
@@ -1402,6 +1403,15 @@ function queueWorkspaceActivation<T>(action: () => Promise<T>): Promise<T> {
 	return result;
 }
 
+function queueSessionDeleteBatch<T>(action: () => Promise<T>): Promise<T> {
+	const result = sessionDeleteBatchQueue.then(() => {
+		if (disposingServices) throw new Error('Pi agent is shutting down');
+		return action();
+	});
+	sessionDeleteBatchQueue = result.then(() => undefined, () => undefined);
+	return result;
+}
+
 async function queueSessionMove(attempt: () => Promise<{ path: string; cwd: string } | { wait: Promise<void> }>) {
 	for (;;) {
 		const result = await queueWorkspaceActivation(attempt);
@@ -1558,7 +1568,7 @@ const mainOnlyChannels = new Set<string>([
 	IPC_CHANNELS.sideChatList, IPC_CHANNELS.sideChatOpen, IPC_CHANNELS.sideChatRelease,
 	IPC_CHANNELS.agentListWorkspaces, IPC_CHANNELS.workspaceListConversations, IPC_CHANNELS.conversationStoragePick,
 	IPC_CHANNELS.agentListSessions, IPC_CHANNELS.agentListSessionsPage, IPC_CHANNELS.agentSearchSessions, IPC_CHANNELS.agentSwitchSession, IPC_CHANNELS.agentPeekSession,
-	IPC_CHANNELS.sessionRevealFile, IPC_CHANNELS.sessionFork, IPC_CHANNELS.sessionOpenWindow, IPC_CHANNELS.sessionDelete, IPC_CHANNELS.sessionMoveToWorkspace,
+	IPC_CHANNELS.sessionRevealFile, IPC_CHANNELS.sessionFork, IPC_CHANNELS.sessionOpenWindow, IPC_CHANNELS.sessionDelete, IPC_CHANNELS.sessionDeleteBatch, IPC_CHANNELS.sessionMoveToWorkspace,
 	IPC_CHANNELS.agentUpdateSessionMeta, IPC_CHANNELS.agentUpdateSessionOrders, IPC_CHANNELS.agentListSessionGroups, IPC_CHANNELS.agentUpdateSessionGroups,
 	IPC_CHANNELS.appRelaunch, IPC_CHANNELS.windowClosePromptResponse, IPC_CHANNELS.windowClosePromptAck,
 	IPC_CHANNELS.splitPaneOpen, IPC_CHANNELS.splitPaneSetBounds, IPC_CHANNELS.splitPaneList, IPC_CHANNELS.splitPaneDescribe,
@@ -2890,6 +2900,80 @@ export function registerIpc(options: {
 			await agentService.releaseSessionDeletion(target);
 		}
 	}));
+	handleRendererInvoke(IPC_CHANNELS.sessionDeleteBatch, async (event, paths: unknown) => {
+		const win = invokingWindow(event);
+		if (event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid session-delete sender');
+		if (!Array.isArray(paths) || paths.length === 0 || paths.length > 200
+			|| !paths.every((entry): entry is string => typeof entry === 'string' && entry.length > 0)) throw new Error('删除会话参数无效');
+		return queueSessionDeleteBatch(async () => {
+			const deleted: string[] = [];
+			const deletedNormalized: string[] = [];
+			const failed: Record<string, string> = {};
+			const affectedOwners = new Set<string>();
+			const outcomesByKey = new Map<string, { ok: true } | { ok: false; reason: string }>();
+			for (const raw of paths) {
+				let target: string;
+				try { target = normalizeSessionPath(raw); }
+				catch (cause) { failed[raw] = cause instanceof Error ? cause.message : String(cause); continue; }
+				const key = workspaceKey(target);
+				const previous = outcomesByKey.get(key);
+				if (previous) {
+					if (previous.ok) deleted.push(raw);
+					else failed[raw] = previous.reason;
+					continue;
+				}
+				if (disposingServices) {
+					const reason = 'Pi agent is shutting down';
+					failed[raw] = reason;
+					outcomesByKey.set(key, { ok: false, reason });
+					continue;
+				}
+				try {
+					// Re-check held sessions per item because this batch runs outside
+					// queueWorkspaceActivation and the user may open a queued session mid-batch.
+					if (hostedHeldSessionPaths().some((entry) => workspaceKey(entry) === key)) throw new Error('会话已在窗格或小窗中打开，请先关闭后再删除');
+					const owner = await sessionDeletionOwner(target);
+					if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再删除会话');
+					const snapshot = await agentService.getSnapshot();
+					if (snapshot.sessionPath !== null && workspaceKey(snapshot.sessionPath) === key) throw new Error('不能删除当前打开的会话');
+					await agentService.prepareSessionDeletion(target, owner);
+					try {
+						if (hostedHeldSessionPaths().some((entry) => workspaceKey(entry) === key)) throw new Error('会话已在窗格或小窗中打开，请先关闭后再删除');
+						if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再删除会话');
+						await rm(target, { force: true });
+						sessionOwnerByPath.delete(target);
+						conversationBranchStore().clear(target);
+						sideQuestionStore().clear(target);
+						for (const [id, move] of movingParents) {
+							if (move.source === target || move.target === target) movingParents.delete(id);
+						}
+						affectedOwners.add(owner);
+						deletedNormalized.push(target);
+						deleted.push(raw);
+						outcomesByKey.set(key, { ok: true });
+					} finally {
+						await agentService.releaseSessionDeletion(target);
+					}
+				} catch (cause) {
+					const reason = cause instanceof Error ? cause.message : String(cause);
+					failed[raw] = reason;
+					outcomesByKey.set(key, { ok: false, reason });
+				}
+			}
+			if (deletedNormalized.length) {
+				await withSessionMeta(async (meta) => {
+					let changed = false;
+					for (const target of deletedNormalized) {
+						if (Object.hasOwn(meta, target)) { delete meta[target]; changed = true; }
+					}
+					if (changed) await saveSessionMeta(meta);
+				});
+				await sessionGroupService?.removeSessions(deletedNormalized);
+				for (const owner of affectedOwners) invalidateSessionListing(owner);
+			}
+			return { deleted, failed };
+		});
+	});
 	handleRendererInvoke(IPC_CHANNELS.agentUpdateSessionOrders, async (_event, entries: { path: string; order: number | null }[]) => {
 		if (!Array.isArray(entries) || entries.length === 0 || entries.length > 500
 			|| !entries.every((entry) => isRecord(entry) && typeof entry.path === 'string' && entry.path.length > 0 && entry.path.length <= 32768 && !entry.path.includes('\0')
@@ -3106,8 +3190,9 @@ export function disposeServices(): Promise<void> {
 	if (automaticRecoveryTimer) clearTimeout(automaticRecoveryTimer);
 	automaticRecoveryTimer = null;
 	return serviceShutdown = (async () => {
-		// Finish an accepted file move before terminating its host or exiting.
+		// Finish an accepted file move or background deletion batch before terminating its host or exiting.
 		await workspaceActivationQueue;
+		await sessionDeleteBatchQueue;
 		await remoteNavigationQueue;
 		await drainDesktopSettingsQueue();
 		await workspaceSettingsQueue;

@@ -10,7 +10,7 @@ export interface OperationNotice {
 let notices: OperationNotice[] = [];
 const listeners = new Set<() => void>();
 const running = new Set<string>();
-const presentations = new Map<object, string>();
+const presentations = new Map<object, readonly string[]>();
 const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
 function clearPending(id: string) {
 	const timer = pendingTimers.get(id);
@@ -22,13 +22,17 @@ export const operationFeedback = {
 	getSnapshot: () => notices,
 	subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
 	/** A modal can own its recovery actions so the background never times them out. */
-	presentLocally(prefix: string) {
+	presentLocally(prefix: string | readonly string[]) {
+		const prefixes = (typeof prefix === 'string' ? [prefix] : [...prefix]).filter(Boolean);
+		if (!prefixes.length) return () => {};
 		const owner = {};
 		const changed = () => { notices = [...notices]; emit(); };
-		presentations.set(owner, prefix); changed();
+		presentations.set(owner, prefixes); changed();
 		return () => { presentations.delete(owner); changed(); };
 	},
-	isPresentedLocally(id: string) { return [...presentations.values()].some(prefix => id.startsWith(prefix)); },
+	isPresentedLocally(id: string) {
+		return [...presentations.values()].some(prefixes => prefixes.some(prefix => id.startsWith(prefix)));
+	},
 	dismiss(id: string) { clearPending(id); notices = notices.filter(item => item.id !== id); emit(); },
 	show(notice: OperationNotice) {
 		clearPending(notice.id);

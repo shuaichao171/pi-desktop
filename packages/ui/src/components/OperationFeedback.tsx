@@ -51,7 +51,7 @@ function Notice({ notice, index, count, expanded, paused, onDismiss }: {
 	</section>;
 }
 
-export function OperationFeedback({ scopePrefix }: { scopePrefix?: string } = {}) {
+export function OperationFeedback({ scopePrefix }: { scopePrefix?: string | readonly string[] } = {}) {
 	const { t } = useT();
 	const listId = useId();
 	const stack = useRef<HTMLDivElement>(null);
@@ -61,8 +61,13 @@ export function OperationFeedback({ scopePrefix }: { scopePrefix?: string } = {}
 	const [focused, setFocused] = useState(false);
 	const [manualExpanded, setManualExpanded] = useState<boolean | null>(null);
 	const notices = useSyncExternalStore(operationFeedback.subscribe, operationFeedback.getSnapshot, operationFeedback.getSnapshot);
-	useEffect(() => scopePrefix ? operationFeedback.presentLocally(scopePrefix) : undefined, [scopePrefix]);
-	const visible = notices.filter(notice => scopePrefix ? notice.id.startsWith(scopePrefix) : !operationFeedback.isPresentedLocally(notice.id)).reverse();
+	const rawPrefixes = scopePrefix === undefined ? [] : typeof scopePrefix === 'string' ? [scopePrefix] : scopePrefix;
+	const prefixes = rawPrefixes.filter(Boolean);
+	const prefixKey = prefixes.join('\0');
+	useEffect(() => prefixKey ? operationFeedback.presentLocally(prefixKey.split('\0')) : undefined, [prefixKey]);
+	const visible = notices.filter(notice => prefixes.length
+		? prefixes.some(prefix => notice.id.startsWith(prefix))
+		: !operationFeedback.isPresentedLocally(notice.id)).reverse();
 	const expanded = visible.length > 1 && (manualExpanded ?? (hovered || focused));
 	useLayoutEffect(() => {
 		if (transferFocus.current && document.activeElement === document.body) {
