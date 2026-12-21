@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { beforeEach, test } from 'node:test';
+import vm from 'node:vm';
 import { useChatStore } from '../packages/ui/src/store.ts';
-import { operationFeedback } from '../packages/ui/src/operationFeedback.ts';
+import { operationFeedback, runWithFeedback } from '../packages/ui/src/operationFeedback.ts';
 import { deleteSessionInBackground, deleteSessionsInBackground, subscribeSessionDeleteSettled, subscribeSessionDeleteStarted } from '../packages/ui/src/sessionBulkDelete.ts';
 import { pluginTasks, runPluginMutationInBackground } from '../packages/ui/src/pluginTasks.ts';
-import { runCreateWorktreeInBackground, runDeliveryPushInBackground, runDraftPrInBackground, runGitCommitInBackground } from '../packages/ui/src/gitTasks.ts';
+import { gitTasks, runCreateWorktreeInBackground, runDeliveryPushInBackground, runDraftPrInBackground, runGitCommitInBackground, runGitPushOnlyInBackground } from '../packages/ui/src/gitTasks.ts';
 import { mcpTasks, runMcpRemoveInBackground, runMcpSaveInBackground } from '../packages/ui/src/mcpTasks.ts';
 import { cloudSyncTasks, runCloudSyncInBackground } from '../packages/ui/src/cloudSyncTasks.ts';
 
@@ -755,4 +758,344 @@ test('cloudSyncTasks syncBridge preserves feedback on same bridge and clears onl
 	cloudSyncTasks.syncBridge(bridgeB);
 	assert.equal(cloudSyncTasks.getSnapshot().lastFeedback, null);
 	assert.equal(operationFeedback.getSnapshot().find((n) => n.id === cloudSyncTasks.noticeId), undefined);
+});
+
+test('cloudSyncTasks stale-bridge settlement never clears active task or toast on a newer bridge, and retryLast retries failed task', async () => {
+	const bridgeA = { onAgentEvent: () => () => {} };
+	const bridgeB = { onAgentEvent: () => () => {} };
+	useChatStore.setState({ bridge: bridgeA });
+	cloudSyncTasks.syncBridge(bridgeA);
+
+	let resolveOld;
+	const oldRun = runCloudSyncInBackground({
+		action: 'upload',
+		bridge: bridgeA,
+		pendingTitle: 'Old uploading…',
+		failureTitle: 'Old upload',
+		run: () => new Promise((resolve) => { resolveOld = resolve; }),
+	});
+	while (!resolveOld) await new Promise((resolve) => setTimeout(resolve, 5));
+
+	// Switch to bridgeB and start a new task before bridgeA's promise resolves.
+	useChatStore.setState({ bridge: bridgeB });
+	cloudSyncTasks.syncBridge(bridgeB);
+	let resolveNew;
+	let failNewOnce = true;
+	const newRun = runCloudSyncInBackground({
+		action: 'save',
+		bridge: bridgeB,
+		pendingTitle: 'New saving…',
+		failureTitle: 'New save',
+		run: async () => {
+			if (failNewOnce) {
+				await new Promise((resolve) => { resolveNew = resolve; });
+				failNewOnce = false;
+				throw new Error('temporary network error');
+			}
+			return { value: { saved: true }, feedback: 'Saved OK' };
+		},
+	});
+	while (!resolveNew) await new Promise((resolve) => setTimeout(resolve, 5));
+
+	// Stale bridgeA task settles while bridgeB task is running: must NOT clobber bridgeB's busy state or toast.
+	resolveOld({ value: { old: true }, feedback: 'Old uploaded' });
+	await oldRun;
+	assert.equal(cloudSyncTasks.getSnapshot().busy, 'save', 'new bridge task stays busy');
+	assert.equal(operationFeedback.getSnapshot().find((n) => n.id === cloudSyncTasks.noticeId)?.title, 'New saving…');
+
+	// Let bridgeB task fail, then retry via retryLast().
+	resolveNew();
+	await newRun;
+	assert.equal(cloudSyncTasks.getSnapshot().lastError, 'temporary network error');
+	assert.equal(cloudSyncTasks.getSnapshot().canRetry, true);
+	await cloudSyncTasks.retryLast();
+	assert.equal(cloudSyncTasks.getSnapshot().lastError, null);
+	assert.equal(cloudSyncTasks.getSnapshot().canRetry, false);
+	assert.equal(cloudSyncTasks.getSnapshot().lastFeedback, 'Saved OK');
+});
+
+test('CloudSyncPanel auto-expands on background error, presents locally only while expanded, and exposes inline retry', async () => {
+	const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
+	const ts = require('typescript');
+	const source = ts.transpileModule(readFileSync(new URL('../packages/ui/src/components/CloudSyncPanel.tsx', import.meta.url), 'utf8'), {
+		compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+	}).outputText;
+
+	const bridge = {
+		getCloudSyncState: async () => ({ configured: true, config: null, status: { pending: false, lastUploadAt: null, lastAutoSyncAt: null, lastError: null } }),
+		onCloudSyncChanged: () => () => {},
+		onAgentEvent: () => () => {},
+	};
+	useChatStore.setState({ bridge });
+	cloudSyncTasks.syncBridge(bridge);
+
+	// Background upload fails while Settings is closed -> global error toast is shown.
+	let failOnce = true;
+	await runCloudSyncInBackground({
+		action: 'upload',
+		bridge,
+		pendingTitle: 'Uploading…',
+		failureTitle: 'Upload',
+		run: async () => {
+			if (failOnce) { failOnce = false; throw new Error('webdav 503'); }
+			return { value: { ok: true }, feedback: 'Uploaded after retry' };
+		},
+	});
+	assert.equal(operationFeedback.isPresentedLocally(cloudSyncTasks.noticeId), false);
+
+	const hooks = [];
+	let cursor = 0;
+	let tree;
+	const slot = () => hooks[cursor++] ?? (hooks[cursor - 1] = {});
+	const exports = {};
+	vm.runInNewContext(source, {
+		exports,
+		require(specifier) {
+			if (specifier === 'react') return {
+				useState(initial) { const item = slot(); if (!('value' in item)) item.value = typeof initial === 'function' ? initial() : initial; return [item.value, value => { item.value = typeof value === 'function' ? value(item.value) : value; }]; },
+				useRef(initial) { const item = slot(); if (!('current' in item)) item.current = initial; return item; },
+				useCallback(fn) { return fn; },
+				useEffect(callback, deps) { const item = slot(); if (!item.deps || !deps || deps.some((value, index) => value !== item.deps[index])) { item.deps = deps; item.callback = callback; item.pending = true; } },
+				useSyncExternalStore(_sub, getSnap) { return getSnap(); },
+			};
+			if (specifier === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }), Fragment: Symbol.for('Fragment') };
+			if (specifier === '../store') return { useChatStore: Object.assign((select) => select(useChatStore.getState()), { getState: () => useChatStore.getState(), setState: (...a) => useChatStore.setState(...a) }) };
+			if (specifier === '../i18n') return { useT: () => ({ t: (key) => key, locale: 'zh-CN' }) };
+			if (specifier === '../cloudSyncTasks') return { cloudSyncTasks, runCloudSyncInBackground };
+			if (specifier === '../operationFeedback') return { operationFeedback };
+			if (specifier === '../dateFormat') return { formatDate: (value) => String(value) };
+			if (specifier === './modelSettingsPanel.css') return {};
+			throw new Error(`Unexpected import: ${specifier}`);
+		},
+	});
+	const walk = (node) => !node || typeof node !== 'object' ? [] : [node, ...[node.props?.children].flat(Infinity).flatMap(walk)];
+	const render = () => {
+		cursor = 0;
+		tree = exports.CloudSyncPanel({ disabled: false });
+		for (const item of hooks) if (item.pending) { item.pending = false; item.cleanup?.(); item.cleanup = item.callback(); }
+		return walk(tree);
+	};
+
+	const nodes = render();
+	const details = nodes.find((node) => node.type === 'details');
+	assert.equal(details?.props.open, true, 'auto-expands details so inline error is immediately visible');
+	assert.equal(operationFeedback.isPresentedLocally(cloudSyncTasks.noticeId), true, 'claims notice locally while expanded');
+	const alertBox = nodes.find((node) => node.props?.role === 'alert');
+	const retryButton = walk(alertBox).find((node) => node.type === 'button');
+	assert.ok(retryButton, 'exposes inline retry button inside error alert');
+
+	// Collapsing <details> releases local presentation so global toast reappears and unmount does not dismiss it.
+	details.props.onToggle({ currentTarget: { open: false } });
+	render();
+	assert.equal(operationFeedback.isPresentedLocally(cloudSyncTasks.noticeId), false);
+	for (const item of hooks) item.cleanup?.();
+	assert.ok(operationFeedback.getSnapshot().find((n) => n.id === cloudSyncTasks.noticeId), 'unmounting while collapsed does not swallow unseen error toast');
+});
+
+test('gitTasks tracks busy locks via subscribe and omits dead retry on stale push target errors', async () => {
+	const versions = [];
+	const unsub = gitTasks.subscribe(() => versions.push(gitTasks.getVersion()));
+	let releasePush;
+	const target = { remote: 'origin', url: 'https://example.invalid/repo.git', ref: 'refs/heads/main', fingerprint: 'fp' };
+	const api = {
+		syncWorkspaceGit: () => new Promise((_resolve, reject) => { releasePush = () => reject(new Error('分支或提交已变化，请刷新提交窗口后重试')); }),
+	};
+	const pushing = runGitPushOnlyInBackground({ api, cwd: '/stale-push', branch: 'main', head: '1234567890ab', target });
+	assert.equal(gitTasks.isPushBusy('/stale-push', 'main'), true);
+	while (!releasePush) await new Promise((resolve) => setTimeout(resolve, 5));
+	releasePush();
+	assert.equal(await pushing, false);
+	assert.equal(gitTasks.isPushBusy('/stale-push', 'main'), false);
+	assert.ok(versions.length >= 2, 'emits state version changes on acquire and release');
+	const notice = operationFeedback.getSnapshot().find((n) => n.id === 'git-push:/stale-push:main:1234567890ab');
+	assert.equal(notice?.kind, 'error');
+	assert.equal(notice?.action, undefined, 'does not offer dead retry push button when push target/HEAD went stale');
+	unsub();
+});
+
+test('pluginTasks and mcpTasks coordinate local locks and isolate hung bridges from new bridges', async () => {
+	const bridgeA = {
+		mutatePlugin: () => new Promise(() => {}), // hangs forever on old bridge
+		saveMcpServer: () => new Promise(() => {}),
+		getMcpSnapshot: async () => ({ cwd: '/ws', sessionId: 's1', projectTrusted: true, servers: [], cliServers: [] }),
+		onAgentEvent: () => () => {},
+	};
+	const bridgeB = {
+		mutatePlugin: async () => ({ cwd: '/ws', projectTrusted: true, warnings: [], packages: [], resources: [] }),
+		saveMcpServer: async () => ({ cwd: '/ws', sessionId: 's2', projectTrusted: true, servers: [], cliServers: [] }),
+		getMcpSnapshot: async () => ({ cwd: '/ws', sessionId: 's2', projectTrusted: true, servers: [], cliServers: [] }),
+		onAgentEvent: () => () => {},
+	};
+	useChatStore.setState({ bridge: bridgeA, cwd: '/ws', sessionId: 's1' });
+
+	// Start hung plugin + MCP tasks on bridgeA.
+	void runPluginMutationInBackground({ bridge: bridgeA, input: { cwd: '/ws', action: 'install', source: 'npm:hung', scope: 'user' }, key: 'install' });
+	void runMcpSaveInBackground({
+		bridge: bridgeA,
+		request: { cwd: '/ws', sessionId: 's1', scope: 'user', config: { id: 'hung', name: 'Hung', enabled: true, transport: 'stdio', command: 'node', args: [], requestTimeoutMs: 5000 } },
+		name: 'Hung',
+	});
+	assert.equal(pluginTasks.getSnapshot(bridgeA).activeKey, 'install');
+	assert.equal(mcpTasks.isBusy(bridgeA), true);
+
+	// Switch to bridgeB: neither pluginTasks nor mcpTasks should be starved by bridgeA.
+	useChatStore.setState({ bridge: bridgeB, cwd: '/ws', sessionId: 's2' });
+	assert.equal(pluginTasks.getSnapshot(bridgeB).activeKey, null);
+	assert.equal(mcpTasks.isBusy(bridgeB), false);
+
+	// Local plugin lock blocks concurrent background mutation on bridgeB until released.
+	const releasePluginLocal = pluginTasks.tryAcquireLocal(bridgeB);
+	assert.ok(releasePluginLocal);
+	assert.equal(pluginTasks.getSnapshot(bridgeB).activeKey, null, 'local plugin lock does not flip background activeKey');
+	assert.equal(await runPluginMutationInBackground({
+		bridge: bridgeB,
+		input: { cwd: '/ws', action: 'install', source: 'npm:fresh', scope: 'user' },
+		key: 'install',
+	}), false, 'blocked while local plugin mutation holds lock');
+	releasePluginLocal();
+	assert.equal(await runPluginMutationInBackground({
+		bridge: bridgeB,
+		input: { cwd: '/ws', action: 'install', source: 'npm:fresh', scope: 'user' },
+		key: 'install',
+	}), true, 'runs on bridgeB even while bridgeA is still hung');
+
+	assert.equal(await runMcpSaveInBackground({
+		bridge: bridgeB,
+		request: { cwd: '/ws', sessionId: 's2', scope: 'user', config: { id: 'fresh', name: 'Fresh', enabled: true, transport: 'stdio', command: 'node', args: [], requestTimeoutMs: 5000 } },
+		name: 'Fresh',
+	}), true, 'MCP save runs on bridgeB even while bridgeA is still hung');
+});
+
+test('deleteSessions hides rows in one update, preserves order on reverse-ordered failures, and stops on mid-batch bridge swap', async () => {
+	const ws = 'C:\\ws\\order';
+	const makeRow = (id) => ({
+		path: `${ws}\\${id}.jsonl`,
+		id,
+		name: id,
+		firstMessage: id,
+		modified: '2026-12-01T00:00:00Z',
+		messageCount: 1,
+		archived: true,
+	});
+	const rows = [makeRow('a'), makeRow('b'), makeRow('c')];
+	let sessionListUpdates = 0;
+	let releaseBatch;
+	const bridge = {
+		deleteSessionsBatch: () => new Promise((resolve) => {
+			releaseBatch = () => resolve({
+				deleted: [],
+				failed: Object.fromEntries(rows.map((r) => [r.path, 'locked'])),
+			});
+		}),
+		listSessions: async () => structuredClone(rows),
+		onAgentEvent: () => () => {},
+	};
+	useChatStore.setState({ bridge, cwd: ws, sessions: structuredClone(rows), sessionsByWorkspace: { [ws]: structuredClone(rows) } });
+	const unsub = useChatStore.subscribe((next, prev) => {
+		if (next.sessions !== prev.sessions) sessionListUpdates += 1;
+	});
+	// Pass targets in reverse order [c, b, a].
+	const running = useChatStore.getState().deleteSessions([rows[2].path, rows[1].path, rows[0].path]);
+	unsub();
+	assert.equal(sessionListUpdates, 1, 'hides all selected rows in a single batched setState');
+	while (!releaseBatch) await new Promise((resolve) => setTimeout(resolve, 5));
+	releaseBatch();
+	await running;
+	assert.deepEqual(useChatStore.getState().sessions.map((r) => r.id), ['a', 'b', 'c'], 'restores failed rows in original list order');
+
+	// Mid-batch bridge swap after chunk 1 must abort chunk 2 instead of hitting the old bridge.
+	const many = Array.from({ length: 10 }, (_, index) => makeRow(`m${index}`));
+	const sentChunks = [];
+	const newBridge = { newSession: async () => { throw new Error('must not touch new bridge'); }, onAgentEvent: () => () => {} };
+	const swappingBridge = {
+		deleteSessionsBatch: async (chunk) => {
+			sentChunks.push([...chunk]);
+			useChatStore.setState({ bridge: newBridge });
+			return { deleted: [...chunk], failed: {} };
+		},
+		listSessions: async () => [],
+		onAgentEvent: () => () => {},
+	};
+	useChatStore.setState({ bridge: swappingBridge, cwd: ws, sessions: structuredClone(many), sessionsByWorkspace: { [ws]: structuredClone(many) } });
+	await useChatStore.getState().deleteSessions(many.map((r) => r.path));
+	assert.equal(sentChunks.length, 1, 'stops immediately after bridge swap without sending remaining chunks');
+});
+
+test('ProjectCreationDialog assigns an existing folder to a project group only after switchWorkspace succeeds', async () => {
+	const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
+	const ts = require('typescript');
+	const source = ts.transpileModule(readFileSync(new URL('../packages/ui/src/components/ProjectCreationDialog.tsx', import.meta.url), 'utf8'), {
+		compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+	}).outputText;
+
+	let failSwitchOnce = true;
+	const created = [];
+	const closed = [];
+	const bridge = {
+		getProjectsDirectory: async () => 'C:\\projects',
+		pickWorkspace: async () => 'C:\\existing-repo',
+		switchWorkspace: async () => {
+			if (failSwitchOnce) { failSwitchOnce = false; throw new Error('folder unreadable'); }
+		},
+		listWorkspaces: async () => ['C:\\existing-repo'],
+		listSessions: async () => [],
+		onAgentEvent: () => () => {},
+	};
+	useChatStore.setState({ bridge, cwd: 'C:\\other' });
+
+	const hooks = [];
+	let cursor = 0;
+	let tree;
+	const slot = () => hooks[cursor++] ?? (hooks[cursor - 1] = {});
+	const exports = {};
+	vm.runInNewContext(source, {
+		exports,
+		document: { body: {} },
+		require(specifier) {
+			if (specifier === 'react') return {
+				useState(initial) { const item = slot(); if (!('value' in item)) item.value = typeof initial === 'function' ? initial() : initial; return [item.value, value => { item.value = typeof value === 'function' ? value(item.value) : value; }]; },
+				useRef(initial) { const item = slot(); if (!('current' in item)) item.current = initial; return item; },
+				useId() { return 'proj-id'; },
+				useEffect(callback, deps) { const item = slot(); if (!item.deps || !deps || deps.some((value, index) => value !== item.deps[index])) { item.deps = deps; item.callback = callback; item.pending = true; } },
+			};
+			if (specifier === 'react-dom') return { createPortal: (node) => node };
+			if (specifier === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }), Fragment: Symbol.for('Fragment') };
+			if (specifier === '../store') return { useChatStore: Object.assign((select) => select(useChatStore.getState()), { getState: () => useChatStore.getState(), setState: (...a) => useChatStore.setState(...a) }) };
+			if (specifier === '../i18n') return { useT: () => ({ t: (key) => key }) };
+			if (specifier === '../operationFeedback') return { runWithFeedback };
+			if (specifier === './Icons') return { Icon: 'icon' };
+			if (specifier === './projectCreationDialog.css') return {};
+			throw new Error(`Unexpected import: ${specifier}`);
+		},
+	});
+	const walk = (node) => !node || typeof node !== 'object' ? [] : [node, ...[node.props?.children].flat(Infinity).flatMap(walk)];
+	const render = () => {
+		cursor = 0;
+		tree = exports.ProjectCreationDialog({
+			onClose(opened) { closed.push(opened); },
+			onCreated(workspace) { created.push(workspace); },
+		});
+		for (const item of hooks) if (item.pending) { item.pending = false; item.cleanup?.(); item.cleanup = item.callback(); }
+		return walk(tree);
+	};
+
+	let nodes = render();
+	const select = nodes.find((node) => node.type === 'select');
+	select.props.onChange({ target: { value: 'existing' } });
+	nodes = render();
+	const chooseBtn = nodes.find((node) => node.type === 'button' && node.props['data-action'] === 'choose-folder');
+	chooseBtn.props.onClick();
+	await new Promise((resolve) => setImmediate(resolve));
+	nodes = render();
+	const form = nodes.find((node) => node.type === 'form');
+	form.props.onSubmit({ preventDefault() {} });
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(closed, [true]);
+	assert.deepEqual(created, [], 'does not assign existing folder to group when switchWorkspace fails');
+
+	const errNotice = operationFeedback.getSnapshot().find((n) => n.id === 'project-open:C:\\existing-repo');
+	assert.equal(errNotice?.kind, 'error');
+	assert.ok(errNotice?.retry);
+	await errNotice.retry();
+	assert.deepEqual(created, ['C:\\existing-repo'], 'assigns existing folder to group once switchWorkspace succeeds on retry');
 });

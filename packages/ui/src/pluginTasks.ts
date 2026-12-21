@@ -11,7 +11,14 @@ export interface PluginBackgroundTaskState {
 type StateListener = () => void;
 type CatalogListener = (bridge: AgentBridge, cwd: string, catalog: UiPluginCatalog, message: string, input: UiPluginMutation) => void;
 
-let taskState: PluginBackgroundTaskState = { activeKey: null, cwd: null };
+type PluginBridgeSlot = {
+	snapshot: PluginBackgroundTaskState;
+	localBusyCount: number;
+};
+
+const IDLE_STATE: PluginBackgroundTaskState = { activeKey: null, cwd: null };
+const slots = new WeakMap<AgentBridge, PluginBridgeSlot>();
+let lastNullStoreSlot: PluginBridgeSlot | null = null;
 const stateListeners = new Set<StateListener>();
 const catalogListeners = new Set<CatalogListener>();
 
@@ -19,8 +26,44 @@ function emitState() {
 	for (const listener of stateListeners) listener();
 }
 
+function getSlot(bridge: AgentBridge): PluginBridgeSlot {
+	let slot = slots.get(bridge);
+	if (!slot) {
+		slot = { snapshot: IDLE_STATE, localBusyCount: 0 };
+		slots.set(bridge, slot);
+	}
+	return slot;
+}
+
+function resolveSlot(bridge?: AgentBridge | null): PluginBridgeSlot | null {
+	const target = bridge !== undefined ? bridge : useChatStore.getState().bridge;
+	if (target) return slots.get(target) ?? null;
+	return lastNullStoreSlot;
+}
+
 export const pluginTasks = {
-	getSnapshot: () => taskState,
+	getSnapshot: (bridge?: AgentBridge | null) => resolveSlot(bridge)?.snapshot ?? IDLE_STATE,
+	isBusy: (bridge?: AgentBridge | null) => {
+		const slot = resolveSlot(bridge);
+		return Boolean(slot && (slot.snapshot.activeKey !== null || slot.localBusyCount > 0));
+	},
+	/** Acquire exclusive access for local PluginsPage actions (e.g. resource toggles) so background retries never race them. */
+	tryAcquireLocal(bridge?: AgentBridge | null): (() => void) | null {
+		const target = bridge ?? useChatStore.getState().bridge;
+		if (!target) return null;
+		const slot = getSlot(target);
+		if (slot.snapshot.activeKey !== null || slot.localBusyCount > 0) return null;
+		slot.localBusyCount += 1;
+		if (useChatStore.getState().bridge === null) lastNullStoreSlot = slot;
+		emitState();
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			slot.localBusyCount = Math.max(0, slot.localBusyCount - 1);
+			emitState();
+		};
+	},
 	subscribe(listener: StateListener) {
 		stateListeners.add(listener);
 		return () => { stateListeners.delete(listener); };
@@ -82,12 +125,14 @@ export async function runPluginMutationInBackground(options: {
 	label?: string;
 	onCatalog?: (catalog: UiPluginCatalog, input: UiPluginMutation) => void;
 }): Promise<boolean> {
-	if (taskState.activeKey !== null) return false;
 	const { bridge, input, key, label, onCatalog } = options;
 	const initialStoreBridge = useChatStore.getState().bridge;
 	if (!isBridgeAlive(bridge, initialStoreBridge)) return false;
+	const slot = getSlot(bridge);
+	if (slot.snapshot.activeKey !== null || slot.localBusyCount > 0) return false;
 	const noticeId = `plugin:${input.action}:${'source' in input ? input.source : 'previewId' in input ? input.previewId : input.cwd}`;
-	taskState = { activeKey: key, cwd: input.cwd };
+	slot.snapshot = { activeKey: key, cwd: input.cwd };
+	if (initialStoreBridge === null) lastNullStoreSlot = slot;
 	emitState();
 	operationFeedback.show({ id: noticeId, kind: 'pending', title: pendingTitle(input, label) });
 	try {
@@ -142,7 +187,7 @@ export async function runPluginMutationInBackground(options: {
 		});
 		return false;
 	} finally {
-		taskState = { activeKey: null, cwd: null };
+		slot.snapshot = IDLE_STATE;
 		emitState();
 	}
 }

@@ -34,7 +34,11 @@ export function McpSettingsPanel() {
 	const [busy, setBusy] = useState(false), [loading, setLoading] = useState(true), [editing, setEditing] = useState<UiMcpServerConfig | null>(null), [scope, setScope] = useState<McpScope>('user');
 	const [args, setArgs] = useState(''), [references, setReferences] = useState(''), [removing, setRemoving] = useState<UiMcpServer | null>(null);
 	const generation = useRef(0), busyRef = useRef(false), removeDialog = useRef<HTMLDialogElement>(null), editorDialog = useRef<HTMLDialogElement>(null);
-	const backgroundBusy = useSyncExternalStore(mcpTasks.subscribe, mcpTasks.getBusyVersion, mcpTasks.getBusyVersion) > 0;
+	const backgroundBusy = useSyncExternalStore(
+		mcpTasks.subscribe,
+		() => mcpTasks.getBusyVersion(bridge),
+		() => mcpTasks.getBusyVersion(bridge),
+	) > 0;
 	const anyBusy = busy || backgroundBusy;
 	const supported = typeof bridge?.getMcpSnapshot === 'function';
 	useEffect(() => {
@@ -53,7 +57,7 @@ export function McpSettingsPanel() {
 	useEffect(() => { const node = editorDialog.current; if (editorOpen) { if (!node?.open) node?.showModal(); } else node?.close(); }, [editorOpen]);
 	async function run(action: () => Promise<UiMcpSnapshot | string | void>) {
 		if (busyRef.current || !bridge) return;
-		const release = mcpTasks.tryAcquireLocal();
+		const release = mcpTasks.tryAcquireLocal(bridge);
 		if (!release) return;
 		const version = generation.current; busyRef.current = true; setBusy(true); setError(null); setNotice(null);
 		try {
@@ -92,7 +96,7 @@ export function McpSettingsPanel() {
 
 	function submitEditor(event: FormEvent) {
 		event.preventDefault();
-		if (!editing || !bridge || anyBusy) return;
+		if (!editing || !bridge || anyBusy || mcpTasks.isBusy(bridge) || useChatStore.getState().bridge !== (bridge as unknown)) return;
 		if (!editing.name.trim()) return;
 		if (editing.transport === 'stdio' ? !editing.command?.trim() : !editing.url?.trim()) return;
 		if (scope === 'project' && !snapshot.projectTrusted) { setError(t('mcp.untrustedNotice')); return; }
@@ -134,7 +138,7 @@ export function McpSettingsPanel() {
 	}
 
 	function confirmRemove() {
-		if (!removing || !bridge || anyBusy) return;
+		if (!removing || !bridge || anyBusy || mcpTasks.isBusy(bridge) || useChatStore.getState().bridge !== (bridge as unknown)) return;
 		const server = removing;
 		const previousSnapshot = snapshot;
 		const version = generation.current;

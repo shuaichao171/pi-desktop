@@ -50,17 +50,25 @@ export function CloudSyncPanel({ disabled }: { disabled: boolean }) {
 	const error = task.lastError;
 	const feedback = task.lastFeedback;
 	const remote = task.remote;
+	const [open, setOpen] = useState(() => Boolean(busy || error || feedback || remote));
+	const openRef = useRef(open);
+	openRef.current = open;
 	const applied = useRef(false);
 	const mounted = useRef(true);
 	useEffect(() => {
+		if (busy || error || feedback || remote) setOpen(true);
+	}, [busy, error, feedback, remote]);
+	// Claim cloud-sync notices only while <details> is expanded so inline status
+	// is actually visible, handing still-running or collapsed tasks back to global toasts.
+	useEffect(() => {
+		if (!open) return;
+		return operationFeedback.presentLocally(cloudSyncTasks.noticeId);
+	}, [open]);
+	useEffect(() => {
 		mounted.current = true;
-		// Claim cloud-sync notices while this panel renders inline feedback/errors,
-		// and hand any still-running task back to global toasts on close.
-		const releaseLocal = operationFeedback.presentLocally(cloudSyncTasks.noticeId);
 		return () => {
 			mounted.current = false;
-			releaseLocal();
-			if (!cloudSyncTasks.getSnapshot().busy) {
+			if (openRef.current && !cloudSyncTasks.getSnapshot().busy) {
 				cloudSyncTasks.clearFeedback();
 				operationFeedback.dismiss(cloudSyncTasks.noticeId);
 			}
@@ -193,7 +201,7 @@ export function CloudSyncPanel({ disabled }: { disabled: boolean }) {
 	const summaryMeta = state?.configured
 		? t(KINDS.find((item) => item.value === (state.config?.kind ?? 'webdav'))?.labelKey ?? 'settings.cloudSyncWebdav')
 		: '—';
-	return <details className="pd-cloud-sync">
+	return <details className="pd-cloud-sync" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
 		<summary><span>{t('settings.cloudSyncTitle')}</span><span className="pd-cloud-sync-summary-meta">{summaryMeta}</span></summary>
 		<div className="pd-cloud-sync-body">
 			<div className="pd-cloud-sync-grid">
@@ -241,7 +249,7 @@ export function CloudSyncPanel({ disabled }: { disabled: boolean }) {
 					</div>
 				</div>
 				: <p className="pd-model-settings-notice">{t('settings.cloudSyncNoBackup')}</p>)}
-			{error && <div className="pd-settings-error pd-model-detail-feedback" role="alert">{error}</div>}
+			{error && <div className="pd-settings-error pd-model-detail-feedback" role="alert"><span>{error}</span>{task.canRetry && !locked && <button type="button" className="pd-btn pd-model-settings-button" onClick={() => void cloudSyncTasks.retryLast()}>{t('operation.retry')}</button>}</div>}
 			{feedback && <p className="pd-model-settings-feedback pd-model-detail-feedback" role="status">{feedback}</p>}
 			<ul className="pd-cloud-sync-status">
 				{status?.lastUploadAt && <li>{t('settings.cloudSyncLastUpload', { time: formatTime(status.lastUploadAt, locale) })}</li>}

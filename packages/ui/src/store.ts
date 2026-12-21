@@ -1466,14 +1466,13 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 		const owners = new Map(targets.map((path) => [path, Object.entries(cachedWorkspaces)
 			.filter(([, sessions]) => sessions.some((session) => session.path === path)).map(([workspace]) => workspace)]));
 		const deletedWorkspaces = new Set<string>();
-		// Optimistically hide every selected row up front so a background bulk delete
-		// clears the list immediately and listings arriving mid-batch cannot resurrect them.
-		const hiddenByPath = new Map<string, HiddenSessionRows>();
+		// Optimistically hide every selected row in a single store update while
+		// capturing each row's pre-removal index so multi-row restores keep order.
+		const hiddenByPath = hideSessionRowsBatch(targets);
 		const retained = new Set<string>();
 		for (const path of targets) {
 			retainPendingSessionDeletion(path);
 			retained.add(path);
-			hiddenByPath.set(path, hideSessionRows(path));
 		}
 		const releasePending = (path: string) => {
 			if (retained.delete(path)) releasePendingSessionDeletion(path);
@@ -1488,6 +1487,15 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				workspaces: hidden.workspaces.map((item) => ({ ...item, entry: fresh })),
 				current: hidden.current ? { ...hidden.current, entry: fresh } : null,
 			});
+		};
+		const originalOrder = (path: string): number => {
+			const hidden = hiddenByPath.get(path);
+			return hidden?.current?.index ?? hidden?.workspaces[0]?.index ?? Number.MAX_SAFE_INTEGER;
+		};
+		const restoreMany = (pathsToRestore: readonly string[]) => {
+			for (const path of [...pathsToRestore].sort((a, b) => originalOrder(a) - originalOrder(b))) {
+				releaseAndRestore(path);
+			}
 		};
 		const commitDeleted = (path: string) => {
 			deleted.push(path);
@@ -1514,6 +1522,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				const workspaceOf = (path: string) => owners.get(path)?.[0] ?? get().cwd;
 				const snapshots = new Map<string, Map<string, UiSessionSummary>>();
 				for (const workspace of [...new Set(targets.map(workspaceOf))].filter(Boolean)) {
+					if (get().bridge !== bridge) break;
 					try {
 						const sessions = await bridge.listSessions(workspace);
 						snapshots.set(workspace, new Map(sessions.map((session) => [session.path, session])));
@@ -1524,6 +1533,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 						for (const path of targets) if (workspaceOf(path) === workspace) failed[path] = reason;
 					}
 				}
+				if (get().bridge !== bridge) return { deleted, failed, skipped };
 				candidates = targets.filter((path) => {
 					if (failed[path]) { releaseAndRestore(path); return false; }
 					const session = snapshots.get(workspaceOf(path))?.get(path);
@@ -1543,6 +1553,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 					return true;
 				});
 			}
+			if (get().bridge !== bridge) return { deleted, failed, skipped };
 			const currentActive = get().sessionPath;
 			if (currentActive && candidates.includes(currentActive)) {
 				try {
@@ -1555,16 +1566,19 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 					candidates = candidates.filter((path) => path !== currentActive);
 				}
 			}
+			if (get().bridge !== bridge) return { deleted, failed, skipped };
 			const total = candidates.length;
 			let processed = 0;
 			if (total > 0) options?.onProgress?.(0, total);
 			if (typeof bridge.deleteSessionsBatch === 'function' && candidates.length > 0) {
 				const CHUNK_SIZE = 8;
 				for (let start = 0; start < candidates.length; start += CHUNK_SIZE) {
+					if (get().bridge !== bridge) break;
 					const chunk = candidates.slice(start, start + CHUNK_SIZE);
 					try {
 						const batch = await bridge.deleteSessionsBatch(chunk);
 						const accounted = new Set<string>();
+						const toRestore: string[] = [];
 						for (const path of batch.deleted) {
 							accounted.add(path);
 							commitDeleted(path);
@@ -1572,19 +1586,18 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 						for (const [path, reason] of Object.entries(batch.failed)) {
 							accounted.add(path);
 							failed[path] = reason;
-							releaseAndRestore(path);
+							toRestore.push(path);
 						}
 						for (const path of chunk) {
 							if (accounted.has(path)) continue;
 							failed[path] = '删除未完成';
-							releaseAndRestore(path);
+							toRestore.push(path);
 						}
+						restoreMany(toRestore);
 					} catch (cause) {
 						const reason = cause instanceof Error ? cause.message : String(cause);
-						for (const path of chunk) {
-							failed[path] = reason;
-							releaseAndRestore(path);
-						}
+						for (const path of chunk) failed[path] = reason;
+						restoreMany(chunk);
 					}
 					processed += chunk.length;
 					options?.onProgress?.(processed, total);
@@ -1593,6 +1606,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				// zcode deleteArchivedTasks: per-item deletion stays sequential and independent —
 				// one failure must neither roll back earlier successes nor hide later ones.
 				for (const path of candidates) {
+					if (get().bridge !== bridge) break;
 					try {
 						await bridge.deleteSession(path);
 						commitDeleted(path);
@@ -1625,9 +1639,7 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				}
 			}
 		} finally {
-			for (const path of [...retained]) {
-				releaseAndRestore(path);
-			}
+			restoreMany([...retained]);
 		}
 		return { deleted, failed, skipped };
 	},
@@ -3325,21 +3337,38 @@ async function refreshSessionCache(cwd: string, reportError = true): Promise<voi
 /** Rows an optimistic deletion removed, with their positions, so a failed delete restores them in place. */
 type HiddenSessionRows = { path: string; workspaces: { workspace: string; index: number; entry: UiSessionSummary }[]; current: { index: number; entry: UiSessionSummary } | null };
 
-function hideSessionRows(path: string): HiddenSessionRows {
+function hideSessionRowsBatch(paths: readonly string[]): Map<string, HiddenSessionRows> {
 	const state = store.getState();
-	const workspaces = Object.entries(state.sessionsByWorkspace).flatMap(([workspace, sessions]) => {
-		const index = sessions.findIndex((session) => session.path === path);
-		return index < 0 ? [] : [{ workspace, index, entry: sessions[index] }];
-	});
-	const currentIndex = state.sessions.findIndex((session) => session.path === path);
-	const hidden: HiddenSessionRows = { path, workspaces, current: currentIndex < 0 ? null : { index: currentIndex, entry: state.sessions[currentIndex] } };
-	if (!workspaces.length && !hidden.current) return hidden;
-	store.setState((current) => ({
-		sessionsByWorkspace: Object.fromEntries(Object.entries(current.sessionsByWorkspace)
-			.map(([workspace, sessions]) => [workspace, sessions.filter((session) => session.path !== path)])),
-		sessions: current.sessions.filter((session) => session.path !== path),
-	}));
-	return hidden;
+	const targetSet = new Set(paths);
+	const hiddenByPath = new Map<string, HiddenSessionRows>();
+	for (const path of targetSet) hiddenByPath.set(path, { path, workspaces: [], current: null });
+	let anyFound = false;
+	for (const [workspace, sessions] of Object.entries(state.sessionsByWorkspace)) {
+		for (let index = 0; index < sessions.length; index += 1) {
+			const entry = sessions[index]!;
+			if (!targetSet.has(entry.path)) continue;
+			anyFound = true;
+			hiddenByPath.get(entry.path)!.workspaces.push({ workspace, index, entry });
+		}
+	}
+	for (let index = 0; index < state.sessions.length; index += 1) {
+		const entry = state.sessions[index]!;
+		if (!targetSet.has(entry.path)) continue;
+		anyFound = true;
+		hiddenByPath.get(entry.path)!.current = { index, entry };
+	}
+	if (anyFound) {
+		store.setState((current) => ({
+			sessionsByWorkspace: Object.fromEntries(Object.entries(current.sessionsByWorkspace)
+				.map(([workspace, sessions]) => [workspace, sessions.filter((session) => !targetSet.has(session.path))])),
+			sessions: current.sessions.filter((session) => !targetSet.has(session.path)),
+		}));
+	}
+	return hiddenByPath;
+}
+
+function hideSessionRows(path: string): HiddenSessionRows {
+	return hideSessionRowsBatch([path]).get(path)!;
 }
 
 function restoreSessionRows(hidden: HiddenSessionRows): void {

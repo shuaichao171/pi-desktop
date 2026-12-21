@@ -183,7 +183,11 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const listScroll = useRef(0);
 	const pendingListScroll = useRef<number | null>(null);
-	const backgroundTask = useSyncExternalStore(pluginTasks.subscribe, pluginTasks.getSnapshot, pluginTasks.getSnapshot);
+	const backgroundTask = useSyncExternalStore(
+		pluginTasks.subscribe,
+		() => pluginTasks.getSnapshot(bridge),
+		() => pluginTasks.getSnapshot(bridge),
+	);
 	const busy = pendingKey !== null || backgroundTask.activeKey !== null;
 	const ready = Boolean(bridge && cwd && status !== 'starting' && status !== 'uninitialized');
 	const canChange = Boolean(bridge && cwd && status === 'idle' && !settingsLoading && !navigationPending && !loading);
@@ -208,8 +212,12 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 		};
 	}, []);
 	useEffect(() => pluginTasks.onCatalogUpdated((updatedBridge, updatedCwd, value, message, input) => {
-		if (updatedBridge !== bridge) return;
-		if (!mounted.current || updatedCwd !== cwd) return;
+		if (updatedBridge !== bridge || !mounted.current) return;
+		if (updatedCwd !== cwd) {
+			// A user-scope plugin mutation that completed on another workspace still affects this workspace's catalog.
+			if ('scope' in input && input.scope === 'user') setRetry((current) => current + 1);
+			return;
+		}
 		fetchRequest.current += 1;
 		setCatalog(value);
 		setLoading(false);
@@ -291,7 +299,9 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 	}, [bridge, tab, query, discoveryRetry]);
 
 	async function mutate(input: UiPluginMutation, key: string, done?: () => void, inDialog = false): Promise<boolean> {
-		if (!bridge || !(input.action === 'install' || input.action === 'set-enabled' ? canInstall : canChange) || mutationLock.current || pluginTasks.getSnapshot().activeKey !== null) return false;
+		if (!bridge || !(input.action === 'install' || input.action === 'set-enabled' ? canInstall : canChange) || mutationLock.current) return false;
+		const release = pluginTasks.tryAcquireLocal(bridge);
+		if (!release) return false;
 		const token = generation.current;
 		mutationLock.current = true; fetchRequest.current += 1; setPendingKey(key); setError(null); setDialogError(null); setFeedback(null);
 		try {
@@ -301,7 +311,7 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 			setCatalog(value); setFeedback(t(value.warnings.length ? 'plugins.doneWithWarnings' : value.reloadPending ? 'plugins.doneReloadPending' : `plugins.done.${input.action === 'update-target' ? 'update' : input.action}`)); done?.();
 			return true;
 		} catch (cause) { if (contextCurrent(token)) (inDialog ? setDialogError : setError)(errorMessage(cause)); return false; }
-		finally { if (contextCurrent(token)) { mutationLock.current = false; setPendingKey(null); } }
+		finally { release(); if (contextCurrent(token)) { mutationLock.current = false; setPendingKey(null); } }
 	}
 	async function pickDirectory() {
 		if (!bridge || picking || busy) return;
@@ -312,7 +322,7 @@ export function PluginsPage({ active = true, navigationOpen = true, narrow = fal
 		finally { if (contextCurrent(token)) setPicking(false); }
 	}
 	function startBackgroundMutation(input: UiPluginMutation, key: string, label?: string): Promise<boolean> {
-		if (!bridge || !(input.action === 'install' || input.action === 'set-enabled' ? canInstall : canChange) || mutationLock.current || pluginTasks.getSnapshot().activeKey !== null) {
+		if (!bridge || !(input.action === 'install' || input.action === 'set-enabled' ? canInstall : canChange) || mutationLock.current || pluginTasks.isBusy(bridge)) {
 			return Promise.resolve(false);
 		}
 		setError(null);

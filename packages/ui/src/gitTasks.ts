@@ -8,6 +8,39 @@ type GitApi = AgentBridge & Partial<WorkbenchFeaturesBridge>;
 
 const errorText = (cause: unknown): string => cause instanceof Error ? cause.message : String(cause);
 const activeCommitKeys = new Set<string>();
+let stateVersion = 0;
+const stateListeners = new Set<() => void>();
+
+function emitState(): void {
+	stateVersion += 1;
+	for (const listener of stateListeners) listener();
+}
+
+function acquireLock(key: string): boolean {
+	if (activeCommitKeys.has(key)) return false;
+	activeCommitKeys.add(key);
+	emitState();
+	return true;
+}
+
+function releaseLock(key: string): void {
+	if (activeCommitKeys.delete(key)) emitState();
+}
+
+export const gitTasks = {
+	getVersion: () => stateVersion,
+	subscribe(listener: () => void) {
+		stateListeners.add(listener);
+		return () => { stateListeners.delete(listener); };
+	},
+	isCommitBusy: (cwd: string) => activeCommitKeys.has(`commit:${cwd}`),
+	isPushBusy: (cwd: string, branch: string) => activeCommitKeys.has(`push:${cwd}:${branch}`),
+	isDeliveryPushBusy: (cwd: string, branch: string, remote: string) => activeCommitKeys.has(`git-delivery-push:${cwd}:${branch}:${remote}`),
+	isDraftPrBusy: (cwd: string, branch: string, remote: string) => activeCommitKeys.has(`git-delivery-pr:${cwd}:${branch}:${remote}`),
+	isWorktreeBusy: (cwd: string, branch?: string) => branch
+		? activeCommitKeys.has(`git-worktree:${cwd}:${branch}`)
+		: [...activeCommitKeys].some((key) => key.startsWith(`git-worktree:${cwd}:`)),
+};
 
 function isBridgeAlive(api: unknown, initialStoreBridge: unknown): boolean {
 	const current = useChatStore.getState().bridge;
@@ -16,7 +49,7 @@ function isBridgeAlive(api: unknown, initialStoreBridge: unknown): boolean {
 }
 
 function isStalePreviewError(message: string): boolean {
-	return /提交预览已过期|提交预览无效|工作区或暂存区已改变|工作区或提交范围无效|交付预览无效|分支、提交或远端已变化|工作区已切换/.test(message);
+	return /提交预览已过期|提交预览无效|工作区或暂存区已改变|工作区或提交范围无效|交付预览无效|分支、提交或远端已变化|工作区或推送预览已变化|推送预览无效|分支或提交已变化|推送远程地址或目标分支已变化|工作区已切换/.test(message);
 }
 
 async function runPushOnlyStep(options: {
@@ -36,7 +69,7 @@ async function runPushOnlyStep(options: {
 		return false;
 	}
 	const lockKey = `push:${cwd}:${branch}`;
-	if (activeCommitKeys.has(lockKey)) {
+	if (!acquireLock(lockKey)) {
 		// If a commit just succeeded under noticeId while another push for the same
 		// branch is still in flight, never leave noticeId stuck on "committing…".
 		if (committedHash) {
@@ -53,7 +86,6 @@ async function runPushOnlyStep(options: {
 		}
 		return false;
 	}
-	activeCommitKeys.add(lockKey);
 	operationFeedback.show({
 		id: noticeId,
 		kind: 'pending',
@@ -98,15 +130,17 @@ async function runPushOnlyStep(options: {
 				? translate('chat.commitPushFailedAfter', { hash: committedHash, message })
 				: translate('chat.pushFailed', { message }),
 			// A post-commit retry must only retry pushing the exact committed hash/target
-			// and never consume or re-create a second commit.
-			action: {
-				label: translate('operation.gitRetryPush'),
-				run: () => runPushOnlyStep({ ...options, initialStoreBridge }),
-			},
+			// and never consume or re-create a second commit; omit retry when the target itself went stale.
+			...(!isStalePreviewError(message) ? {
+				action: {
+					label: translate('operation.gitRetryPush'),
+					run: () => runPushOnlyStep({ ...options, initialStoreBridge }),
+				},
+			} : {}),
 		});
 		return false;
 	} finally {
-		activeCommitKeys.delete(lockKey);
+		releaseLock(lockKey);
 	}
 }
 
@@ -122,8 +156,7 @@ export async function runGitCommitInBackground(options: {
 	const initialStoreBridge = useChatStore.getState().bridge;
 	if (!isBridgeAlive(api, initialStoreBridge)) return false;
 	const lockKey = `commit:${preview.cwd}`;
-	if (activeCommitKeys.has(lockKey)) return false;
-	activeCommitKeys.add(lockKey);
+	if (!acquireLock(lockKey)) return false;
 	const noticeId = `git-commit:${preview.cwd}:${preview.id}`;
 	let commitMessage = options.message.trim();
 	let committedHash: string | null = null;
@@ -183,7 +216,7 @@ export async function runGitCommitInBackground(options: {
 		});
 		return false;
 	} finally {
-		activeCommitKeys.delete(lockKey);
+		releaseLock(lockKey);
 	}
 
 	if (!isBridgeAlive(api, initialStoreBridge)) {
@@ -233,8 +266,7 @@ export async function runDeliveryPushInBackground(options: {
 	const initialStoreBridge = useChatStore.getState().bridge;
 	if (!isBridgeAlive(api, initialStoreBridge)) return false;
 	const noticeId = `git-delivery-push:${delivery.cwd}:${delivery.branch}:${remote}`;
-	if (activeCommitKeys.has(noticeId)) return false;
-	activeCommitKeys.add(noticeId);
+	if (!acquireLock(noticeId)) return false;
 	operationFeedback.show({
 		id: noticeId,
 		kind: 'pending',
@@ -276,7 +308,7 @@ export async function runDeliveryPushInBackground(options: {
 		});
 		return false;
 	} finally {
-		activeCommitKeys.delete(noticeId);
+		releaseLock(noticeId);
 	}
 }
 
@@ -292,8 +324,7 @@ export async function runDraftPrInBackground(options: {
 	const initialStoreBridge = useChatStore.getState().bridge;
 	if (!isBridgeAlive(api, initialStoreBridge)) return false;
 	const noticeId = `git-delivery-pr:${delivery.cwd}:${delivery.branch}:${remote}`;
-	if (activeCommitKeys.has(noticeId)) return false;
-	activeCommitKeys.add(noticeId);
+	if (!acquireLock(noticeId)) return false;
 	operationFeedback.show({
 		id: noticeId,
 		kind: 'pending',
@@ -342,7 +373,7 @@ export async function runDraftPrInBackground(options: {
 		});
 		return false;
 	} finally {
-		activeCommitKeys.delete(noticeId);
+		releaseLock(noticeId);
 	}
 }
 
@@ -379,8 +410,7 @@ export async function runCreateWorktreeInBackground(options: {
 	const initialStoreBridge = useChatStore.getState().bridge;
 	if (!isBridgeAlive(bridge, initialStoreBridge)) return null;
 	const noticeId = `git-worktree:${cwd}:${branch}`;
-	if (activeCommitKeys.has(noticeId)) return null;
-	activeCommitKeys.add(noticeId);
+	if (!acquireLock(noticeId)) return null;
 	operationFeedback.show({
 		id: noticeId,
 		kind: 'pending',
@@ -456,6 +486,6 @@ export async function runCreateWorktreeInBackground(options: {
 		});
 		return null;
 	} finally {
-		activeCommitKeys.delete(noticeId);
+		releaseLock(noticeId);
 	}
 }

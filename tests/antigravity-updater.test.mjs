@@ -14,9 +14,10 @@ async function makeFakeAgy(root, logFile, name = 'agy') {
 		'import { appendFileSync } from "node:fs";',
 		`const logFile = ${JSON.stringify(logFile)};`,
 		'const mode = process.env.FAKE_UPDATE_MODE || "latest";',
-		'appendFileSync(logFile, JSON.stringify({ argv: process.argv.slice(2), proxy: process.env.HTTPS_PROXY ?? null, mode }) + "\\n");',
+		'appendFileSync(logFile, JSON.stringify({ argv: process.argv.slice(2), proxy: process.env.HTTPS_PROXY ?? null, disableAutoUpdate: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null, mode }) + "\\n");',
 		'if (mode === "hang") { setInterval(() => {}, 1000); }',
 		'else if (mode === "slow") { setTimeout(() => { process.stdout.write("✓ You are already on the latest version.\\n"); process.exit(0); }, 250); }',
+		'else if (mode === "slow-compromise") { setTimeout(() => { process.stdout.write("✓ You are already on the latest version.\\n"); process.exit(0); }, 1500); }',
 		'else if (mode === "fail") { process.stderr.write("network error\\n"); process.exit(1); }',
 		'else if (mode === "updated") { process.stdout.write("Updated agy to 1.6.2\\n"); process.exit(0); }',
 		'else if (mode === "ansi-latest") { process.stdout.write("\\u001b[32m✓\\u001b[0m You are \\u001b[1malready on the latest version\\u001b[0m.\\n"); process.exit(0); }',
@@ -244,6 +245,66 @@ test('AgentRegistry.invalidateProbe clears a cached version so the next status r
 		assert.equal((await registry.status(registry.get('antigravity'))).version, '1.6.1', 'cached until invalidated');
 		registry.invalidateProbe('antigravity');
 		assert.equal((await registry.status(registry.get('antigravity'))).version, '1.6.2', 're-probed after invalidation');
+	} finally {
+		await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+	}
+});
+
+test('AntigravityUpdater survives a compromised lockfile during a long update without throwing uncaught exceptions', async () => {
+	const root = await mkdtemp(join(tmpdir(), 'pi-agy-updater-compromised-'));
+	const uncaught = [];
+	const onUncaught = (error) => { uncaught.push(error); };
+	process.on('uncaughtException', onUncaught);
+	try {
+		const logFile = join(root, 'runs.jsonl');
+		const workDir = join(root, 'work');
+		const cmd = await makeFakeAgy(root, logFile);
+		const updater = new AntigravityUpdater({
+			workDir,
+			enabled: true,
+			env: cleanHostEnv(),
+			startDelayMs: 0,
+			timeoutMs: 10_000,
+			// proper-lockfile clamps stale >= 2000ms and runs updateLock at stale / 2 = 1000ms.
+			lockStaleMs: 2_000,
+		});
+		assert.equal(updater.schedule(agyAgent(cmd, { FAKE_UPDATE_MODE: 'slow-compromise' })), true);
+		await waitForRuns(logFile, 1);
+		// Remove the lockfile while the child is still running so updateLock hits ENOENT at ~1000ms.
+		await rm(join(workDir, 'antigravity-update.json.lock'), { recursive: true, force: true });
+		await updater.whenIdle();
+		assert.deepEqual(uncaught, [], 'compromised lock must never throw an uncaught exception');
+	} finally {
+		process.off('uncaughtException', onUncaught);
+		await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+	}
+});
+
+test('AntigravityUpdater Windows env handling suppresses nested auto-update by default and deduplicates case-differing overrides', { skip: process.platform !== 'win32' }, async () => {
+	const root = await mkdtemp(join(tmpdir(), 'pi-agy-updater-win-env-'));
+	try {
+		const logFile = join(root, 'runs.jsonl');
+		const cmd = await makeFakeAgy(root, logFile);
+
+		// Default hidden Windows spawn injects AGY_CLI_DISABLE_AUTO_UPDATE=true into `agy update`.
+		const defaultUpdater = new AntigravityUpdater({ workDir: join(root, 'w1'), enabled: true, env: cleanHostEnv(), startDelayMs: 0 });
+		assert.equal(defaultUpdater.schedule(agyAgent(cmd)), true);
+		await defaultUpdater.whenIdle();
+
+		// Uppercase agent.env override replaces lowercase host env entry without leaving duplicate keys.
+		const overrideUpdater = new AntigravityUpdater({
+			workDir: join(root, 'w2'),
+			enabled: true,
+			env: { ...cleanHostEnv(), agy_cli_disable_auto_update: 'true' },
+			startDelayMs: 0,
+		});
+		assert.equal(overrideUpdater.schedule(agyAgent(cmd, { AGY_CLI_DISABLE_AUTO_UPDATE: 'false' })), true);
+		await overrideUpdater.whenIdle();
+
+		const runs = await readRuns(logFile);
+		assert.equal(runs.length, 2);
+		assert.equal(runs[0].disableAutoUpdate, 'true');
+		assert.equal(runs[1].disableAutoUpdate, 'false');
 	} finally {
 		await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 	}

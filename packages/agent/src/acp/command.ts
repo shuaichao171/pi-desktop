@@ -162,6 +162,26 @@ export function isAntigravityExecutable(resolved: string, platform: NodeJS.Platf
 }
 
 /**
+ * Merge env overrides onto a base env without leaving duplicate case-differing
+ * keys on Windows (where Node's spawn may otherwise resolve the base key first).
+ */
+export function mergeProcessEnv(
+	base: NodeJS.ProcessEnv,
+	overrides?: Record<string, string>,
+	platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+	if (!overrides) return { ...base };
+	const merged: NodeJS.ProcessEnv = { ...base };
+	if (platform === 'win32') {
+		const overrideKeys = new Set(Object.keys(overrides).map((key) => key.toUpperCase()));
+		for (const key of Object.keys(merged)) {
+			if (overrideKeys.has(key.toUpperCase())) delete merged[key];
+		}
+	}
+	return { ...merged, ...overrides };
+}
+
+/**
  * Antigravity CLI checks for updates roughly every 15 minutes by spawning a
  * background updater child. On Windows with Windows Terminal as the default
  * terminal, that child flashes a visible terminal window (~0.7s) even when the

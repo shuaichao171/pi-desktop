@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import type { UiAgentConfig, UiAgentQuota, UiAgentQuotaWindow } from '@pidesktop/shared';
 import { killProcessTree } from '../shellInterrupt.ts';
 import { agentProxyProbeUrl, resolveAgentSystemProxy, withSystemProxy } from './agentProxy.ts';
-import { resolveCommand, spawnResolved, withAgentSearchPath, withAntigravityNoAutoUpdate } from './command.ts';
+import { mergeProcessEnv, resolveCommand, spawnResolved, withAgentSearchPath, withAntigravityNoAutoUpdate } from './command.ts';
 import { AcpConnection, MethodNotFoundError } from './connection.ts';
 
 /**
@@ -206,7 +206,7 @@ export function versionAtLeast(version: string | null | undefined, minimum: numb
 
 /** Run a command to completion with stdin closed; stdout is capped, the process tree is killed on timeout. */
 function runToCompletion(command: string, args: string[], options: { cwd: string; env?: Record<string, string>; proxy: string | null; timeoutMs: number; timeoutMessage: string; transformEnv?: (env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv }): Promise<{ code: number | null; stdout: string; stderr: string }> {
-	const base = withAgentSearchPath({ ...process.env, ...options.env });
+	const base = withAgentSearchPath(mergeProcessEnv(process.env, options.env));
 	const env = withSystemProxy(options.transformEnv ? options.transformEnv(base) : base, options.proxy);
 	const resolved = resolveCommand(command, env);
 	if (!resolved) return Promise.reject(new Error(`找不到 Agent 命令：${command}`));

@@ -73,7 +73,9 @@ export function ProjectCreationDialog({ onClose, onCreated }: { onClose(opened: 
 			if (!path || !current()) return;
 			const targetPath = path;
 			const shouldRefresh = createdNow;
-			onCreated?.(targetPath);
+			// Newly created folders are already registered by createProject(); existing folders
+			// are only assigned to a project group once switchWorkspace succeeds.
+			if (shouldRefresh) onCreated?.(targetPath);
 			close(true);
 			// Hand off workspace activation (agent boot / session load) to background
 			// navigation so the modal never traps the user while the workspace opens.
@@ -88,6 +90,7 @@ export function ProjectCreationDialog({ onClose, onCreated }: { onClose(opened: 
 					attempt += 1;
 					if (shouldRefresh) await refreshWorkspaces();
 					await switchWorkspace(targetPath, retry ? { force: true } : undefined);
+					if (!shouldRefresh) onCreated?.(targetPath);
 				},
 			});
 		} catch (cause) { if (current()) setError(cause instanceof Error ? cause.message : String(cause)); }

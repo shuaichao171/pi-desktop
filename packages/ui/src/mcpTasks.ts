@@ -6,8 +6,14 @@ import { useChatStore } from './store.ts';
 type StateListener = () => void;
 type SnapshotListener = (bridge: McpFeaturesBridge, snapshot: UiMcpSnapshot) => void;
 
-const activeIds = new Set<string>();
-let localBusyCount = 0;
+type McpBridgeSlot = {
+	activeIds: Set<string>;
+	localBusyCount: number;
+	version: number;
+};
+
+const slots = new WeakMap<object, McpBridgeSlot>();
+let lastNullStoreSlot: McpBridgeSlot | null = null;
 let snapshotVersion = 0;
 const stateListeners = new Set<StateListener>();
 const snapshotListeners = new Set<SnapshotListener>();
@@ -17,23 +23,47 @@ function emitState() {
 	for (const listener of stateListeners) listener();
 }
 
+function getSlot(bridge: object): McpBridgeSlot {
+	let slot = slots.get(bridge);
+	if (!slot) {
+		slot = { activeIds: new Set<string>(), localBusyCount: 0, version: 0 };
+		slots.set(bridge, slot);
+	}
+	return slot;
+}
+
+function resolveSlot(bridge?: McpFeaturesBridge | null): McpBridgeSlot | null {
+	const target = bridge !== undefined ? bridge : (useChatStore.getState().bridge as unknown as McpFeaturesBridge | null);
+	if (target) return slots.get(target) ?? null;
+	return lastNullStoreSlot;
+}
+
 function emitSnapshot(bridge: McpFeaturesBridge, snapshot: UiMcpSnapshot) {
 	for (const listener of snapshotListeners) listener(bridge, snapshot);
 }
 
 export const mcpTasks = {
-	getBusyVersion: () => (activeIds.size > 0 ? snapshotVersion : 0),
-	isBusy: () => activeIds.size > 0 || localBusyCount > 0,
+	getBusyVersion: (bridge?: McpFeaturesBridge | null) => {
+		const slot = resolveSlot(bridge);
+		return slot && slot.activeIds.size > 0 ? slot.version : 0;
+	},
+	isBusy: (bridge?: McpFeaturesBridge | null) => {
+		const slot = resolveSlot(bridge);
+		return Boolean(slot && (slot.activeIds.size > 0 || slot.localBusyCount > 0));
+	},
 	/** Acquire exclusive access for local McpSettingsPanel actions so background retries never race them. */
-	tryAcquireLocal(): (() => void) | null {
-		if (activeIds.size > 0 || localBusyCount > 0) return null;
-		localBusyCount += 1;
+	tryAcquireLocal(bridge?: McpFeaturesBridge | null): (() => void) | null {
+		const target = bridge ?? (useChatStore.getState().bridge as unknown as McpFeaturesBridge | null);
+		const slot = target ? getSlot(target) : (lastNullStoreSlot ??= { activeIds: new Set<string>(), localBusyCount: 0, version: 0 });
+		if (slot.activeIds.size > 0 || slot.localBusyCount > 0) return null;
+		slot.localBusyCount += 1;
+		if (useChatStore.getState().bridge === null) lastNullStoreSlot = slot;
 		emitState();
 		let released = false;
 		return () => {
 			if (released) return;
 			released = true;
-			localBusyCount = Math.max(0, localBusyCount - 1);
+			slot.localBusyCount = Math.max(0, slot.localBusyCount - 1);
 			emitState();
 		};
 	},
@@ -86,10 +116,13 @@ export async function runMcpSaveInBackground(options: {
 }): Promise<boolean> {
 	const { bridge, request, name, isNew, onRollback } = options;
 	const noticeId = `mcp-save:${request.scope}:${request.config.id}`;
-	if (activeIds.size > 0 || localBusyCount > 0) return false;
 	const initialStoreBridge = useChatStore.getState().bridge;
 	if (!isBridgeAlive(bridge, initialStoreBridge)) return false;
-	activeIds.add(noticeId);
+	const slot = getSlot(bridge);
+	if (slot.activeIds.size > 0 || slot.localBusyCount > 0) return false;
+	slot.activeIds.add(noticeId);
+	slot.version = snapshotVersion + 1;
+	if (initialStoreBridge === null) lastNullStoreSlot = slot;
 	emitState();
 	operationFeedback.show({ id: noticeId, kind: 'pending', title: translate('operation.mcpSaving', { name }) });
 	try {
@@ -136,7 +169,7 @@ export async function runMcpSaveInBackground(options: {
 		});
 		return false;
 	} finally {
-		activeIds.delete(noticeId);
+		slot.activeIds.delete(noticeId);
 		emitState();
 	}
 }
@@ -152,10 +185,13 @@ export async function runMcpRemoveInBackground(options: {
 }): Promise<boolean> {
 	const { bridge, target, name, onRollback } = options;
 	const noticeId = `mcp-remove:${target.scope}:${target.id}`;
-	if (activeIds.size > 0 || localBusyCount > 0) return false;
 	const initialStoreBridge = useChatStore.getState().bridge;
 	if (!isBridgeAlive(bridge, initialStoreBridge)) return false;
-	activeIds.add(noticeId);
+	const slot = getSlot(bridge);
+	if (slot.activeIds.size > 0 || slot.localBusyCount > 0) return false;
+	slot.activeIds.add(noticeId);
+	slot.version = snapshotVersion + 1;
+	if (initialStoreBridge === null) lastNullStoreSlot = slot;
 	emitState();
 	operationFeedback.show({ id: noticeId, kind: 'pending', title: translate('operation.mcpRemoving', { name }) });
 	try {
@@ -202,7 +238,7 @@ export async function runMcpRemoveInBackground(options: {
 		});
 		return false;
 	} finally {
-		activeIds.delete(noticeId);
+		slot.activeIds.delete(noticeId);
 		emitState();
 	}
 }

@@ -299,3 +299,28 @@ test('Ctrl or Command Enter submits in background and ignores composition', asyn
     assert.deepEqual(app.pushes, []);
   }
 });
+
+test('reopened ChatCommitDialog reflects in-flight background commit/push and refuses to discard the user draft', async () => {
+  let finishCommit;
+  const first = await ready(changedFiles, {
+    commit: () => new Promise(resolve => { finishCommit = resolve; }),
+  });
+  first.textarea().props.onChange({ target: { value: 'First commit' } }); first.render();
+  first.action('commit').props.onClick(); await flush();
+  assert.equal(first.closed, 1);
+  assert.equal(gitTasks.gitTasks.isCommitBusy('/workspace'), true);
+
+  // Reopen the dialog while the first commit is still running in background.
+  const second = await ready(changedFiles);
+  second.textarea().props.onChange({ target: { value: 'Second draft that must not be dropped' } }); second.render();
+  assert.equal(second.action('commit').props.disabled, true, 'commit stays disabled while background commit is active');
+  assert.equal(second.action('commit-and-push').props.disabled, true);
+  second.action('commit').props.onClick(); await flush();
+  assert.equal(second.closed, 0, 'dialog stays open instead of silently closing and discarding draft');
+  assert.equal(second.textarea().props.value, 'Second draft that must not be dropped');
+
+  finishCommit('fedcba987654'); await flush();
+  second.render();
+  assert.equal(gitTasks.gitTasks.isCommitBusy('/workspace'), false);
+  assert.equal(second.action('commit').props.disabled, false);
+});

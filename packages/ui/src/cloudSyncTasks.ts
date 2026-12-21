@@ -8,14 +8,17 @@ export interface CloudSyncTaskSnapshot {
 	busy: CloudSyncActionKind | null;
 	lastFeedback: string | null;
 	lastError: string | null;
+	canRetry: boolean;
 	remote: UiCloudSyncBackupInfo | null;
 }
 
 type Listener = () => void;
 
 const NOTICE_ID = 'cloud-sync';
-let currentState: CloudSyncTaskSnapshot = { busy: null, lastFeedback: null, lastError: null, remote: null };
+let currentState: CloudSyncTaskSnapshot = { busy: null, lastFeedback: null, lastError: null, canRetry: false, remote: null };
 let trackedBridge: AgentBridge | null = null;
+let activeRunId = 0;
+let lastRetry: (() => Promise<unknown>) | null = null;
 const listeners = new Set<Listener>();
 
 function emit() {
@@ -40,9 +43,11 @@ export const cloudSyncTasks = {
 		const hadPrevious = trackedBridge !== null;
 		trackedBridge = bridge;
 		if (!hadPrevious) return;
+		activeRunId += 1;
+		lastRetry = null;
 		operationFeedback.dismiss(NOTICE_ID);
-		if (!currentState.busy && !currentState.lastFeedback && !currentState.lastError && !currentState.remote) return;
-		currentState = { busy: null, lastFeedback: null, lastError: null, remote: null };
+		if (!currentState.busy && !currentState.lastFeedback && !currentState.lastError && !currentState.canRetry && !currentState.remote) return;
+		currentState = { busy: null, lastFeedback: null, lastError: null, canRetry: false, remote: null };
 		emit();
 	},
 	setRemote(remote: UiCloudSyncBackupInfo | null) {
@@ -51,9 +56,14 @@ export const cloudSyncTasks = {
 		emit();
 	},
 	clearFeedback() {
-		if (!currentState.lastFeedback && !currentState.lastError && !currentState.remote) return;
-		currentState = { ...currentState, lastFeedback: null, lastError: null, remote: null };
+		lastRetry = null;
+		if (!currentState.lastFeedback && !currentState.lastError && !currentState.canRetry && !currentState.remote) return;
+		currentState = { ...currentState, lastFeedback: null, lastError: null, canRetry: false, remote: null };
 		emit();
+	},
+	retryLast(): Promise<unknown> {
+		if (currentState.busy !== null || !lastRetry) return Promise.resolve(null);
+		return lastRetry();
 	},
 };
 
@@ -74,20 +84,23 @@ export async function runCloudSyncInBackground<T>(options: {
 	const initialStoreBridge = useChatStore.getState().bridge;
 	const ownerBridge = options.bridge ?? initialStoreBridge;
 	if (!isBridgeAlive(ownerBridge, initialStoreBridge)) return null;
-	currentState = { ...currentState, busy: options.action, lastFeedback: null, lastError: null };
+	const runId = ++activeRunId;
+	lastRetry = null;
+	currentState = { ...currentState, busy: options.action, lastFeedback: null, lastError: null, canRetry: false };
 	emit();
 	if (options.toast !== false) {
 		operationFeedback.show({ id: NOTICE_ID, kind: 'pending', title: options.pendingTitle });
 	}
 	try {
 		const { value, feedback } = await options.run();
+		if (runId !== activeRunId) return null;
 		if (!isBridgeAlive(ownerBridge, initialStoreBridge)) {
 			if (options.toast !== false) operationFeedback.dismiss(NOTICE_ID);
 			currentState = { ...currentState, busy: null };
 			emit();
 			return null;
 		}
-		currentState = { ...currentState, busy: null, lastFeedback: feedback ?? null, lastError: null };
+		currentState = { ...currentState, busy: null, lastFeedback: feedback ?? null, lastError: null, canRetry: false };
 		emit();
 		options.onSuccess?.(value);
 		if (options.toast !== false) {
@@ -97,13 +110,22 @@ export async function runCloudSyncInBackground<T>(options: {
 		return value;
 	} catch (cause) {
 		const message = cause instanceof Error ? cause.message : String(cause);
+		if (runId !== activeRunId) return null;
 		if (!isBridgeAlive(ownerBridge, initialStoreBridge)) {
 			if (options.toast !== false) operationFeedback.dismiss(NOTICE_ID);
 			currentState = { ...currentState, busy: null };
 			emit();
 			return null;
 		}
-		currentState = { ...currentState, busy: null, lastFeedback: null, lastError: message };
+		const retry = () => {
+			if (!isBridgeAlive(ownerBridge, initialStoreBridge)) {
+				if (runId === activeRunId) operationFeedback.dismiss(NOTICE_ID);
+				return Promise.resolve(null);
+			}
+			return runCloudSyncInBackground({ ...options, bridge: ownerBridge });
+		};
+		lastRetry = retry;
+		currentState = { ...currentState, busy: null, lastFeedback: null, lastError: message, canRetry: true };
 		emit();
 		if (options.toast !== false) {
 			operationFeedback.show({
@@ -111,13 +133,7 @@ export async function runCloudSyncInBackground<T>(options: {
 				kind: 'error',
 				title: options.failureTitle,
 				detail: message,
-				retry: () => {
-					if (!isBridgeAlive(ownerBridge, initialStoreBridge)) {
-						operationFeedback.dismiss(NOTICE_ID);
-						return Promise.resolve(null);
-					}
-					return runCloudSyncInBackground({ ...options, bridge: ownerBridge });
-				},
+				retry,
 			});
 		}
 		return null;

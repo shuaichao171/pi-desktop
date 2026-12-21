@@ -13,6 +13,7 @@ import { SessionTreePanel } from './SessionTreePanel';
 import { SessionDeleteDialog } from './SessionDeleteDialog';
 import { runWithFeedback } from '../operationFeedback';
 import { setSessionArchivedWithUndo } from '../sessionArchive';
+import { deleteSessionInBackground } from '../sessionBulkDelete';
 import { isConversationWorkspace } from '../sidebarOrganization';
 import { managementCopy } from '../managementCopy';
 import { SPLIT_PANE_OPENED_EVENT } from './splitPaneRegions';
@@ -383,7 +384,7 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 			workspace={cwd}
 			onDelete={async () => {
 				const target = sessionPath;
-				void runWithFeedback({ id: `session-delete:${target}`, title: t('sidebar.deleteSession'), success: copy.deleted, run: () => useChatStore.getState().deleteSession(target) });
+				void deleteSessionInBackground({ path: target, successText: copy.deleted });
 			}}
 			onClose={(deleted) => {
 				setDeleteOpen(false);

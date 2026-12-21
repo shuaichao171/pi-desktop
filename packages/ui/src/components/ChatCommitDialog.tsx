@@ -3,7 +3,7 @@ import type { WorkspaceGitPushTarget } from '@pidesktop/shared';
 import type { CommitScope, WorkbenchFeaturesBridge, WorkspaceCommitPreview } from '@pidesktop/shared/workbenchFeatures';
 import { useT } from '../i18n';
 import { useChatStore } from '../store';
-import { runGitCommitInBackground, runGitPushOnlyInBackground } from '../gitTasks';
+import { gitTasks, runGitCommitInBackground, runGitPushOnlyInBackground } from '../gitTasks';
 import { Icon } from './Icons';
 
 function errorText(cause: unknown): string {
@@ -26,17 +26,25 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	const generation = useRef(0);
 	const [loading, setLoading] = useState(true);
 	const [working, setWorking] = useState<'branch' | null>(null);
+	const [, setGitTaskVersion] = useState(() => gitTasks.getVersion());
 	const [message, setMessage] = useState('');
 	const [notice, setNotice] = useState<{ tone: 'error' | 'info' | 'warning'; text: string } | null>(null);
 	const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 	const dialogRef = useRef<HTMLElement | null>(null);
 	const busy = working !== null;
-	const canCommit = !busy && !loading && Boolean(preview?.files.length);
-	const canPush = !busy && !loading && !pushTargetLoading && Boolean(preview?.branch && pushTarget) && typeof api?.syncWorkspaceGit === 'function';
+	const commitInFlight = Boolean(preview && gitTasks.isCommitBusy(preview.cwd));
+	const pushInFlight = Boolean(preview?.branch && gitTasks.isPushBusy(preview.cwd, preview.branch));
+	const canCommit = !busy && !loading && !commitInFlight && Boolean(preview?.files.length);
+	const canPush = !busy && !loading && !pushTargetLoading && !pushInFlight && Boolean(preview?.branch && pushTarget) && typeof api?.syncWorkspaceGit === 'function';
 	const pushHead = preview?.head;
 	const newFileCount = preview?.files.filter(file => file.status.trim() === 'A').length ?? 0;
 	const binaryFileCount = preview?.files.filter(file => file.binary).length ?? 0;
 	const shortcut = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? '⌘↵' : 'Ctrl+↵';
+
+	useEffect(() => {
+		setGitTaskVersion(gitTasks.getVersion());
+		return gitTasks.subscribe(() => setGitTaskVersion(gitTasks.getVersion()));
+	}, []);
 
 	useEffect(() => {
 		if (typeof document === 'undefined') return;
@@ -114,6 +122,10 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	function submit(withPush = false) {
 		if (!api || !canCommit || !preview || actionLock.current) return;
 		if (withPush && !canPush) return;
+		// Check live task lock synchronously before closing so an in-flight
+		// background commit/push never silently discards the user's message.
+		if (gitTasks.isCommitBusy(preview.cwd)) return;
+		if (withPush && preview.branch && gitTasks.isPushBusy(preview.cwd, preview.branch)) return;
 		actionLock.current = true;
 		const snapshot = preview;
 		const draft = message.trim();
@@ -124,6 +136,7 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 
 	function pushOnly() {
 		if (!api || !canPush || !preview?.branch || !pushHead || !pushTarget || actionLock.current) return;
+		if (gitTasks.isPushBusy(preview.cwd, preview.branch)) return;
 		actionLock.current = true;
 		const snapshot = preview;
 		const head = pushHead;
@@ -190,6 +203,8 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 				</div>}
 				{loading && <p className="pd-commit-status" role="status">{t('chat.commitLoading')}</p>}
 				{working === 'branch' && <p className="pd-commit-status" role="status">{t('composer.branchSwitching')}</p>}
+				{commitInFlight && <p className="pd-commit-status" role="status">{t('operation.gitCommitting')}</p>}
+				{!commitInFlight && pushInFlight && <p className="pd-commit-status" role="status">{t('operation.gitPushing', { remote: pushTarget?.remote ?? 'remote' })}</p>}
 				{!loading && preview && !preview.files.length && !notice && <p className="pd-commit-status" role="status">{t('chat.commitEmpty')}</p>}
 				{notice && <div className={`pd-commit-status ${notice.tone === 'warning' ? 'pd-commit-warning pd-commit-pushed-warning' : notice.tone === 'error' ? 'pd-commit-warning' : 'pd-commit-ok'}`} role={notice.tone === 'info' ? 'status' : 'alert'}>
 					<span>{notice.text}</span>

@@ -1551,7 +1551,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		</div>}
 		{/* A failing dialog shows a local error card instead of blanking the whole window. */}
 		<ScopedErrorBoundary scope="dialog" resetKeys={[creatingProject, projectRemovalTarget, trashTarget, bulkTrashTarget]}>
-		{creatingProject && <ProjectCreationDialog onCreated={workspace => { if (newProjectGroup) setProjectGroupItems(current => assignProjectToGroup(current, workspace, newProjectGroup)); setNewProjectGroup(null); }} onClose={(opened) => {
+		{creatingProject && <ProjectCreationDialog onCreated={workspace => { if (newProjectGroup) setProjectGroupItems(current => assignProjectToGroup(current, workspace, newProjectGroup)); }} onClose={(opened) => {
 			setCreatingProject(false);
 			setNewProjectGroup(null);
 			if (opened) { preference({ mode: 'project', projectView: 'project' }); setArchived(false); onNavigate(); }

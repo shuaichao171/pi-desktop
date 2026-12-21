@@ -9,7 +9,7 @@ const { AcpTurnAssembler, piToolName, planText, toolCommand } = await import('..
 const { AcpConversation, parseConfigOption, LEGACY_MODE_OPTION } = await import('../packages/agent/src/acp/conversation.ts');
 const { renderHandoffContext, readAgentBinding, readAgentSettings, readIncomingHandoff, hasConversation, AGENT_BINDING_CUSTOM_TYPE, AGENT_SETTINGS_CUSTOM_TYPE, HANDOFF_CUSTOM_TYPE } = await import('../packages/agent/src/acp/handoff.ts');
 const { AgentRegistry, BUILTIN_AGENTS } = await import('../packages/agent/src/acp/agentRegistry.ts');
-const { isAntigravityExecutable, resolveCommand, spawnResolved, withAgentSearchPath, withAntigravityNoAutoUpdate } = await import('../packages/agent/src/acp/command.ts');
+const { isAntigravityExecutable, mergeProcessEnv, resolveCommand, spawnResolved, withAgentSearchPath, withAntigravityNoAutoUpdate } = await import('../packages/agent/src/acp/command.ts');
 const { claudeExecutableError, withClaudeCodeExecutable } = await import('../packages/agent/src/acp/claudeExecutable.ts');
 const { AcpRequestError } = await import('../packages/agent/src/acp/protocol.ts');
 
@@ -590,6 +590,15 @@ test('hidden Antigravity CLI background spawns suppress auto-update checks unles
 	const explicitPosix = { AGY_CLI_DISABLE_AUTO_UPDATE: 'false' };
 	assert.equal(withAntigravityNoAutoUpdate(explicitPosix, 'linux'), explicitPosix);
 	assert.deepEqual(withAntigravityNoAutoUpdate({ PATH: '/usr/bin', AGY_CLI_DISABLE_AUTO_UPDATE: '  ' }, 'linux'), { PATH: '/usr/bin', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
+	// Windows env merge removes case-differing base keys so overrides win deterministically.
+	assert.deepEqual(
+		mergeProcessEnv({ agy_cli_disable_auto_update: 'true', Path: 'C:\\bin' }, { AGY_CLI_DISABLE_AUTO_UPDATE: 'false' }, 'win32'),
+		{ Path: 'C:\\bin', AGY_CLI_DISABLE_AUTO_UPDATE: 'false' },
+	);
+	assert.deepEqual(
+		mergeProcessEnv({ agy_cli_disable_auto_update: 'true' }, { AGY_CLI_DISABLE_AUTO_UPDATE: 'false' }, 'linux'),
+		{ agy_cli_disable_auto_update: 'true', AGY_CLI_DISABLE_AUTO_UPDATE: 'false' },
+	);
 });
 
 test('spawnResolved injects AGY_CLI_DISABLE_AUTO_UPDATE=true only for hidden Windows agy shims', { skip: process.platform !== 'win32' }, async () => {

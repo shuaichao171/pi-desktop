@@ -6,7 +6,7 @@ import { lockSync } from 'proper-lockfile';
 import type { UiAgentConfig } from '@pidesktop/shared';
 import { killProcessTree } from '../shellInterrupt.ts';
 import { agentProxyProbeUrl, resolveAgentSystemProxy, withSystemProxy } from './agentProxy.ts';
-import { isAntigravityExecutable, resolveCommand, spawnResolved, withAgentSearchPath } from './command.ts';
+import { isAntigravityExecutable, mergeProcessEnv, resolveCommand, spawnResolved, withAgentSearchPath } from './command.ts';
 
 /**
  * Silent, throttled background updater for the Antigravity CLI (`agy update`)
@@ -48,6 +48,8 @@ export interface AntigravityUpdaterDeps {
 	/** Stagger delay before spawning so `agy update` does not race `agy acp` startup. */
 	startDelayMs?: number;
 	timeoutMs?: number;
+	/** Override lockfile stale threshold (primarily for tests exercising compromised-lock handling). */
+	lockStaleMs?: number;
 	resolveProxy?: (url?: string) => Promise<string | null>;
 	/** Called when `agy update` exits 0 and appears to have installed a newer version. */
 	onUpdated?: () => void;
@@ -77,7 +79,7 @@ export function isAntigravityAutoUpdateDisabled(
 }
 
 export class AntigravityUpdater {
-	private readonly deps: Required<Omit<AntigravityUpdaterDeps, 'onUpdated'>> & Pick<AntigravityUpdaterDeps, 'onUpdated'>;
+	private readonly deps: Required<Omit<AntigravityUpdaterDeps, 'onUpdated' | 'lockStaleMs'>> & Pick<AntigravityUpdaterDeps, 'onUpdated' | 'lockStaleMs'>;
 	private readonly stateFile: string;
 	private workDirReady = false;
 	private disposed = false;
@@ -99,6 +101,7 @@ export class AntigravityUpdater {
 			failureCooldownMs: Math.min(deps.failureCooldownMs ?? DEFAULT_FAILURE_COOLDOWN_MS, cooldownMs),
 			startDelayMs: deps.startDelayMs ?? DEFAULT_START_DELAY_MS,
 			timeoutMs: deps.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+			lockStaleMs: deps.lockStaleMs,
 			resolveProxy: deps.resolveProxy ?? resolveAgentSystemProxy,
 			onUpdated: deps.onUpdated,
 		};
@@ -208,8 +211,15 @@ export class AntigravityUpdater {
 	private tryAcquireCrossProcessLock(): (() => void) | null {
 		try {
 			this.ensureWorkDir();
-			const stale = Math.max(10_000, this.deps.timeoutMs + 30_000);
-			return lockSync(this.stateFile, { realpath: false, stale });
+			const stale = this.deps.lockStaleMs ?? Math.max(10_000, this.deps.timeoutMs + 30_000);
+			return lockSync(this.stateFile, {
+				realpath: false,
+				stale,
+				// Held across async proxy lookup and child execution: never throw an
+				// uncaught ECOMPROMISED into the event loop if the lock file is removed
+				// or goes stale across sleep/hibernate.
+				onCompromised: () => {},
+			});
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return null;
 			// Unexpected filesystem error: fail open for the current process only if not locked.
@@ -228,13 +238,16 @@ export class AntigravityUpdater {
 
 			const proxy = await this.deps.resolveProxy(agentProxyProbeUrl(agent, this.deps.env));
 			if (this.disposed) return false;
-			const base = withAgentSearchPath({ ...this.deps.env, ...agent.env });
+			const base = withAgentSearchPath(mergeProcessEnv(this.deps.env, agent.env, this.deps.platform));
 			const env = withSystemProxy(base, proxy, this.deps.platform);
 			const resolved = resolveCommand(agent.command, env);
 			if (!resolved || !isAntigravityExecutable(resolved, this.deps.platform)) return false;
 
 			attempted = true;
 			const result = await new Promise<{ code: number | null; output: string }>((resolve) => {
+				// On Windows, `spawnResolved` with `windowsHide: true` also sets
+				// `AGY_CLI_DISABLE_AUTO_UPDATE=true` unless explicitly overridden, so
+				// explicit `agy update` never spawns a nested visible auto-updater window.
 				const child = spawnResolved(resolved, ['update'], {
 					cwd: this.deps.workDir,
 					env,
