@@ -84,3 +84,30 @@ test('project content search returns exact literal positions, explains skips, re
   assert.equal((await searchProjectFiles(f.cwd, { query: 'needle', mode: 'content', refresh: true })).total, 0);
   assert.equal((await searchProjectFiles(f.cwd, { query: 'renamed' })).total, 0);
 });
+
+test('overlapping first searches share one index load instead of parsing every session again', async t => {
+  const f = await fixture(t);
+  // Large enough that the persisted index is still being read when the second search starts.
+  for (let index = 0; index < 30; index++) await session(f, `s-${index}`, [message('m', null, `needle ${index} ${'history '.repeat(40_000)}`)]);
+  await searchSessionsPage(f.sessionsRoot, [f.cwd], { query: 'needle' });
+  // A fresh module instance stands for an app restart with a persisted index.
+  const restarted = await import('../packages/desktop/src/main/indexedSearch.ts?restarted');
+  const [, latest] = await Promise.all(['need', 'needle'].map(query => restarted.searchSessionsPage(f.sessionsRoot, [f.cwd], { query })));
+  assert.equal(latest.total, 30);
+  assert.equal(latest.diagnostics.filesRead, 0);
+});
+
+test('a search that runs out of time returns the matches found so far, while a cancelled one returns none', async t => {
+  const f = await fixture(t);
+  for (let index = 0; index < 200; index++) await writeFile(join(f.cwd, `file-${String(index).padStart(3, '0')}.txt`), 'needle');
+  assert.equal((await searchProjectFiles(f.cwd, { query: 'file' })).total, 200);
+  const now = Date.now; let calls = 0;
+  t.mock.method(Date, 'now', () => now() + (++calls > 4 ? 9000 : 0));
+  const partial = await searchProjectFiles(f.cwd, { query: 'needle', mode: 'content' });
+  assert.equal(partial.cancelled, undefined); assert.equal(partial.truncated, true);
+  assert.ok(partial.total > 0 && partial.total < 200);
+  t.mock.restoreAll();
+  cancelDataSearch('cancel-files');
+  const cancelled = await searchProjectFiles(f.cwd, { query: 'file', requestId: 'cancel-files' });
+  assert.equal(cancelled.cancelled, true); assert.deepEqual(cancelled.files, []);
+});
