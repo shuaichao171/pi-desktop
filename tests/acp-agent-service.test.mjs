@@ -483,6 +483,19 @@ test('switching agents in an empty conversation isolates saved model and permiss
 	assert.deepEqual(selection(), { model: 'fake-small', effort: 'low', mode: 'ask', approval: 'bypass' }, 'returning to an agent inherits only its global model and effort preferences');
 	assert.equal(service.getSnapshot().sessionPath, path, 'the choices belong to one empty conversation');
 	assert.equal(service.getSnapshot().messages.length, 0, 'warming up and switching agents does not create a conversation turn');
+
+	// Stopping the previous agent leaves the conversation without a binding for a moment.
+	const conversation = service.active.acp, dispose = conversation.dispose.bind(conversation);
+	let release, stopping;
+	const held = new Promise((resolve) => { release = resolve; }), started = new Promise((resolve) => { stopping = resolve; });
+	conversation.dispose = async () => { stopping(); await held; return dispose(); };
+	const switching = service.setSessionAgent('settings-two');
+	await started;
+	try { await assert.rejects(service.prompt('for settings-two'), /设置正在更新/, 'a message sent mid-switch must not reach Pi'); }
+	finally { release(); await switching; }
+	await ready();
+	assert.equal(service.getSnapshot().agent.id, 'settings-two');
+	assert.equal(service.getSnapshot().messages.length, 0);
 });
 
 for (const speedId of ['fast-mode', 'fast_mode']) test(`Codex ${speedId} remembers speed across conversations and restart`, async (t) => {

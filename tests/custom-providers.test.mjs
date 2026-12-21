@@ -546,6 +546,34 @@ test('a models.json provider stays editable when an extension mirrors that same 
     assert.deepEqual(resyncs.map((event) => event.status), ['pending', 'done']);
     const refreshed = (await f.service.listModelProviders()).find((item) => item.provider === provider);
     assert.deepEqual(refreshed.models.map((item) => item.id).sort(), ['mirrored-one', 'mirrored-two'], 'the mirrored catalog catches up once the background rebuild finished');
+
+    // 真实 SDK 会话正在回复时保存：重载必须等它结束，不能先注销它正在用的供应商。
+    const context = f.service.active, session = context.runtime.session;
+    const registered = () => session.modelRuntime.getRegisteredProviderIds().includes(provider);
+    resyncs.length = 0;
+    session._isAgentRunActive = true;
+    try {
+      await f.service.saveProviderModels({ provider, upsert: [{ id: 'mirrored-three', name: 'Mirrored Three', contextWindow: 32768, maxTokens: 4096 }] });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.equal(registered(), true, 'the running conversation keeps its provider');
+      assert.equal(context.pluginReloadError, null, 'the running conversation is not left with a failed reload');
+      assert.deepEqual(resyncs.map((event) => event.status), ['pending']);
+    } finally { session._isAgentRunActive = false; }
+    const settled = Date.now() + 8000;
+    while (!resyncs.some((event) => event.status === 'done') && Date.now() < settled) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(resyncs.map((event) => [event.status, event.warnings ?? []]), [['pending', []], ['done', []]]);
+    assert.ok(session.modelRuntime.getModel(provider, 'mirrored-three'), 'the idle conversation picks the saved model up');
+
+    // 重载途中供应商会暂时注销；期间会话仍须算作镜像它，否则发送和再次保存会绕过等待。
+    let release, during;
+    const reload = session.reload.bind(session), gate = new Promise((resolve) => { release = resolve; });
+    session.reload = async (options) => { during = [registered(), context.usesExtensionProvider(provider)]; await gate; return reload(options); };
+    const reloading = context.reloadPlugins();
+    release();
+    await reloading;
+    delete session.reload;
+    assert.deepEqual(during, [false, true]);
+    assert.equal(registered(), true);
     f.assertOffline();
   } finally { await f.cleanup(); }
 });

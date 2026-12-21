@@ -39,6 +39,8 @@ function stubContext(options) {
 		mirrors: new Set(options.mirrors ?? []),
 		/// 测试闸门：reloadPlugins 挂在这里，验证保存不等待它。
 		blockReload: null,
+		/// 正在回复：不可重载，SDK 会拒绝并留下残缺的扩展供应商。
+		busy: false,
 		concurrentReloads: 0,
 		maxConcurrentReloads: 0,
 	};
@@ -49,9 +51,10 @@ function stubContext(options) {
 		modelProvider: options.modelProvider ?? '',
 		model: options.model ?? '',
 		closing: false,
-		get canEvict() { return true; },
+		get canEvict() { return !state.busy; },
 		usesExtensionProvider: (provider) => state.mirrors.has(provider),
 		async reloadPlugins() {
+			assert.equal(state.busy, false, 'a running conversation must never be reloaded');
 			state.calls.reloadPlugins += 1;
 			state.concurrentReloads += 1;
 			state.maxConcurrentReloads = Math.max(state.maxConcurrentReloads, state.concurrentReloads);
@@ -227,4 +230,66 @@ test('model selection waits for the rebuild and unmapped providers never trigger
 		release?.();
 		await f.cleanup();
 	}
+});
+
+test('a running conversation is rebuilt only after its reply and never blocks the idle ones', async () => {
+	const f = await fixture();
+	const idle = stubContext({ cwd: f.cwd, agentDirectory: f.agentDir, modelProvider: 'mirrored', model: 'm1', mirrors: ['mirrored'] });
+	f.service.contexts.set('second', idle.context);
+	f.active.state.busy = true;
+	try {
+		await f.service.saveCustomProvider(request('mirrored', { baseUrl: 'https://mirrored.example.invalid/v2' }));
+		// 回复进行中的引导消息属于当前这一轮，不能等一个只会在本轮结束后才发生的重载。
+		await f.service.prompt('steer the running reply', 'steer');
+		assert.deepEqual(f.active.calls.prompts, ['steer the running reply']);
+		await until(() => f.resyncEvents().some((event) => event.status === 'done'));
+		assert.equal(idle.calls.reloadPlugins, 1, 'the idle conversation is rebuilt right away');
+		assert.equal(f.active.calls.reloadPlugins, 0);
+		// 空闲会话已经最新：即使另一个会话仍待重载，也能立刻发送。
+		f.service.active = idle.context;
+		await f.service.prompt('idle conversation');
+		assert.deepEqual(idle.calls.prompts, ['idle conversation']);
+		await delay(100);
+		assert.equal(idle.calls.reloadPlugins, 1, 'waiting for the running one does not reload the current ones again');
+
+		f.active.state.busy = false;
+		f.service.active = f.active.context;
+		// 结束后的下一条消息要等到重载完成。
+		await f.service.prompt('after the reply');
+		assert.equal(f.active.calls.reloadPlugins, 1);
+		assert.deepEqual(f.active.calls.prompts, ['steer the running reply', 'after the reply']);
+		assert.equal(idle.calls.reloadPlugins, 1);
+		assert.equal(f.service.providerResync.size, 0, 'nothing stays queued once every conversation is current');
+	} finally { await f.cleanup(); }
+});
+
+test('the pending notice is closed when no loaded conversation mirrors the provider any more', async () => {
+	const f = await fixture();
+	try {
+		await f.service.saveCustomProvider(request('mirrored', { baseUrl: 'https://mirrored.example.invalid/v2' }));
+		f.active.state.mirrors.clear(); // 例如镜像它的会话刚被关闭
+		await until(() => f.resyncEvents().some((event) => event.status === 'done'));
+		assert.equal(f.active.calls.reloadPlugins, 0);
+		assert.deepEqual(f.resyncEvents().map((event) => event.status), ['pending', 'done']);
+		assert.deepEqual(f.resyncEvents()[1].warnings, []);
+	} finally { await f.cleanup(); }
+});
+
+test('a conversation that fails to open is disposed, on the desktop and for a remote client', async () => {
+	const f = await fixture();
+	const disposed = [];
+	f.service.newContext = (key) => {
+		const context = { init: async () => { throw new Error('open failed'); }, dispose: async () => { disposed.push(key); throw new Error('cleanup failed'); } };
+		f.service.contexts.set(key, context);
+		return context;
+	};
+	f.service.activate = () => {};
+	try {
+		await assert.rejects(f.service.openContext({ cwd: f.cwd, fresh: true }), /open failed/);
+		assert.equal(disposed.length, 1);
+		assert.equal(f.service.active, f.active.context, 'the previous conversation stays active');
+		await assert.rejects(f.service.openRemoteContext({ cwd: f.cwd, fresh: true }), /open failed/);
+		assert.equal(disposed.length, 2);
+		assert.deepEqual([...f.service.contexts.keys()], ['main']);
+	} finally { await f.cleanup(); }
 });

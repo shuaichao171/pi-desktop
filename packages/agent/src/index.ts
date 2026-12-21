@@ -545,6 +545,8 @@ class SingleAgentService {
 	private sequence = 0;
 	private activePromptCalls = 0;
 	private activeConfigurationCalls = 0;
+	/** Extension providers a running plugin reload has temporarily unregistered. */
+	private reloadingProviders: ReadonlySet<string> | null = null;
 	private lifecycleOperation: Promise<unknown> | null = null;
 	private closing = false;
 	private runtimeModified = new Date().toISOString();
@@ -1232,7 +1234,10 @@ class SingleAgentService {
 	}
 
 	usesExtensionProvider(provider: string): boolean {
-		return this.runtime?.session.modelRuntime.getRegisteredProviderIds().includes(provider) ?? false;
+		// A reload unregisters every extension provider before the extensions register
+		// them again; the conversation keeps mirroring them for that whole time.
+		return this.reloadingProviders?.has(provider)
+			|| (this.runtime?.session.modelRuntime.getRegisteredProviderIds().includes(provider) ?? false);
 	}
 
 	/** Catalog baseUrl for providers without a models.json entry (official/builtin providers). */
@@ -1398,6 +1403,8 @@ class SingleAgentService {
 		const previousModel = session.model;
 		const previousModelError = this.pluginModelError;
 		const registeredProviders = session.modelRuntime.getRegisteredProviderIds();
+		const reloading = new Set([...registeredProviders, ...this.reloadingProviders ?? []]);
+		this.reloadingProviders = reloading;
 		try {
 			// SDK reload preserves ModelRuntime, including extension registrations.
 			// Remove them first so disabling an extension removes its providers too.
@@ -1420,7 +1427,7 @@ class SingleAgentService {
 		} catch (error) {
 			this.pluginReloadError = `插件重载失败，请修复后重新加载：${errorMessage(error)}`;
 			return [this.pluginReloadError];
-		}
+		} finally { if (this.reloadingProviders === reloading) this.reloadingProviders = null; }
 	}
 
 	private async reloadSessionExtensions(session: PiRuntime['session']): Promise<void> {
@@ -2401,7 +2408,11 @@ class SingleAgentService {
 		}
 		session.sessionManager.appendCustomEntry(AGENT_BINDING_CUSTOM_TYPE, { agentId });
 		this.agentBindingSession = null;
-		await this.bindAgent();
+		// Stopping the previous agent takes a moment, during which the conversation has no
+		// binding: a message sent then must be refused, not answered by Pi instead.
+		this.activeConfigurationCalls += 1;
+		try { await this.bindAgent(); }
+		finally { this.activeConfigurationCalls -= 1; }
 		if (this.persistAgentPreference) this.agents.preferences.rememberLastAgent(agentId);
 		this.fireReady();
 		// An explicit choice: start right away so a missing install or sign-in surfaces now.
@@ -3830,15 +3841,18 @@ export class AgentService {
 	 * Saving a provider writes the file and returns immediately; rebuilding the extension copy
 	 * means a full session reload (re-transpiled extensions), which runs here in the background
 	 * instead of inside the save. Requests that need one of these providers wait for the pass.
+	 * Each entry holds the save revision a conversation must have rebuilt to be current.
 	 */
-	private readonly providerResync = new Set<string>();
+	private readonly providerResync = new Map<string, number>();
 	private providerResyncRun: Promise<void> | null = null;
 	private providerResyncTimer: ReturnType<typeof setTimeout> | null = null;
 	private agentWarmupTimer: ReturnType<typeof setTimeout> | null = null;
 	private remoteAgentWarmupTimer: ReturnType<typeof setTimeout> | null = null;
-	private readonly providerResyncWaiters = new Set<{ provider: string; resolve: () => void; reject: (error: Error) => void }>();
+	private readonly providerResyncWaiters = new Set<{ provider: string; service: SingleAgentService; resolve: () => void; reject: (error: Error) => void }>();
 	/** Save counter; a running pass compares it to know whether its file snapshot is stale. */
 	private providerResyncRevision = 0;
+	/** Save revision each conversation last rebuilt its extension copies at. */
+	private readonly providerResynced = new WeakMap<SingleAgentService, number>();
 	private readonly mcp = new McpManager(getAgentDir());
 	private readonly agents = new AgentRegistry(join(getAgentDir(), 'desktop-agents.json'));
 	private readonly agentQuota = new AgentQuotaService({ workDir: join(getAgentDir(), 'agent-quota') });
@@ -4305,7 +4319,7 @@ export class AgentService {
 
 	private isPinned(service: SingleAgentService): boolean {
 		if (this.backgroundLoading.has(service)) return true;
-		const path = service.getSnapshot().sessionPath;
+		const path = service.sessionPath;
 		return Boolean(path && this.pinnedSessions.has(sessionPathKey(path)));
 	}
 
@@ -4737,15 +4751,16 @@ export class AgentService {
 		if (this.pluginOperation) return Promise.reject(new Error('插件设置正在更新，请稍后再试'));
 		// Selecting a model from a provider whose mirrored copy is stale would resolve against
 		// the pre-save catalog. The check stays synchronous whenever nothing is pending.
-		if (!this.providerResync.has(provider)) return this.requireActive().setModel(provider, id, persist);
-		return this.waitForProviderResync(provider).then(() => this.requireActive().setModel(provider, id, persist));
+		const service = this.requireActive();
+		if (!this.awaitsProviderResync(service, provider)) return service.setModel(provider, id, persist);
+		return this.waitForProviderResync(service, provider).then(() => this.requireActive().setModel(provider, id, persist));
 	}
 	remoteSetModel(provider: string, id: string, sessionId?: string): Promise<void> {
 		const service = this.requireRemote(sessionId);
-		if (!this.providerResync.has(provider)) return service.setModel(provider, id);
+		if (!this.awaitsProviderResync(service, provider)) return service.setModel(provider, id);
 		const expected = sessionId ?? service.getSnapshot().sessionId ?? undefined;
 		const generation = this.remoteFocusGeneration;
-		return this.waitForProviderResync(provider).then(() => {
+		return this.waitForProviderResync(service, provider).then(() => {
 			this.checkRemoteFocus(generation);
 			return this.requireRemote(expected).setModel(provider, id);
 		});
@@ -4797,18 +4812,18 @@ export class AgentService {
 		// The mirror of the provider this request would use must be current first; other providers
 		// keep sending while a background rebuild runs. With nothing pending this starts the turn
 		// synchronously, so the busy transition still lands before this call returns.
-		if (!this.providerResync.has(provider)) return service.prompt(text, behavior, attachments).finally(() => { void this.trimContexts(); });
-		return this.waitForProviderResync(provider)
+		if (!this.awaitsProviderResync(service, provider)) return service.prompt(text, behavior, attachments).finally(() => { void this.trimContexts(); });
+		return this.waitForProviderResync(service, provider)
 			.then(() => service.prompt(text, behavior, attachments))
 			.finally(() => { void this.trimContexts(); });
 	}
 	remotePrompt(text: string, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[], sessionId?: string): Promise<void> {
 		const service = this.requireRemote(sessionId);
 		const snapshot = service.getSnapshot();
-		if (!this.providerResync.has(snapshot.modelProvider)) return service.prompt(text, behavior, attachments).finally(() => { void this.trimContexts(); });
+		if (!this.awaitsProviderResync(service, snapshot.modelProvider)) return service.prompt(text, behavior, attachments).finally(() => { void this.trimContexts(); });
 		const expected = sessionId ?? snapshot.sessionId ?? undefined;
 		const generation = this.remoteFocusGeneration;
-		return this.waitForProviderResync(snapshot.modelProvider)
+		return this.waitForProviderResync(service, snapshot.modelProvider)
 			.then(() => {
 				this.checkRemoteFocus(generation);
 				return this.requireRemote(expected).prompt(text, behavior, attachments);
@@ -4824,8 +4839,8 @@ export class AgentService {
 		const service = !sessionId || active.ownsSession(sessionId) ? active
 			: [...this.contexts.values()].find((context) => context.ownsSession(sessionId)) ?? active;
 		const provider = service.getSnapshot().modelProvider;
-		if (!this.providerResync.has(provider)) return service.submitInput(request).finally(() => { void this.trimContexts(); });
-		return this.waitForProviderResync(provider).then(() => service.submitInput(request)).finally(() => { void this.trimContexts(); });
+		if (!this.awaitsProviderResync(service, provider)) return service.submitInput(request).finally(() => { void this.trimContexts(); });
+		return this.waitForProviderResync(service, provider).then(() => service.submitInput(request)).finally(() => { void this.trimContexts(); });
 	}
 	testProviderModel(request: ModelTestRequest) { return this.requireActive().testProviderModel(request); }
 	cancelProviderModelTest(id: string): void { for (const context of this.contexts.values()) context.cancelProviderModelTest(id); }
@@ -5271,11 +5286,10 @@ export class AgentService {
 	 * arrive while the pass runs stay queued, so the following pass re-reads the newest file.
 	 */
 	private queueProviderResync(provider: string): void {
-		this.providerResync.add(provider);
 		// Bumped on every save so a pass that started earlier can tell that its snapshot of
 		// models.json is already out of date and must run again.
-		this.providerResyncRevision += 1;
-		this.fire({ type: 'provider-resync', providers: [...this.providerResync], status: 'pending' });
+		this.providerResync.set(provider, ++this.providerResyncRevision);
+		this.fire({ type: 'provider-resync', providers: [...this.providerResync.keys()], status: 'pending' });
 		this.scheduleProviderResync(0);
 	}
 
@@ -5284,10 +5298,17 @@ export class AgentService {
 		this.providerResyncTimer = setTimeout(() => { this.providerResyncTimer = null; void this.flushProviderResync(); }, delay);
 	}
 
+	/** True while this conversation's extension copy of the provider predates the given save. */
+	private isProviderStale(service: SingleAgentService, provider: string, revision = this.providerResync.get(provider)): boolean {
+		return revision !== undefined && (this.providerResynced.get(service) ?? 0) < revision && service.usesExtensionProvider(provider);
+	}
+
 	/**
 	 * Runs the rebuild without taking the provider configuration locks: those reject the user's
 	 * next save, while the edit they guard is already committed. An edit that lands mid-pass
 	 * re-queues its provider, and the pass that follows picks up the newer models.json.
+	 * Extensions cannot reload under a running reply, so busy conversations keep their current
+	 * copy and are rebuilt by a later pass, once idle.
 	 */
 	private async flushProviderResync(): Promise<void> {
 		if (this.closing || this.providerResyncRun || this.providerResync.size === 0) return;
@@ -5295,40 +5316,53 @@ export class AgentService {
 			this.scheduleProviderResync(PROVIDER_RESYNC_RETRY_MS);
 			return;
 		}
-		const providers = [...this.providerResync];
+		const pass = new Map(this.providerResync);
 		const revision = this.providerResyncRevision;
+		const staleContexts = () => [...this.contexts.values()].filter((context) =>
+			[...pass].some(([provider, saved]) => this.isProviderStale(context, provider, saved)));
 		const run = (async () => {
-			const contexts = [...this.contexts.values()].filter((context) => providers.some((provider) => context.usesExtensionProvider(provider)));
 			// A context that never mirrored these providers already refreshed from the file.
-			if (!contexts.length) { for (const provider of providers) this.providerResync.delete(provider); return; }
-			const results = await Promise.allSettled(contexts.map((context) => context.reloadPlugins()));
+			const contexts = staleContexts().filter((context) => context.canEvict);
+			const results = await Promise.allSettled(contexts.map(async (context) => {
+				const warnings = await context.reloadPlugins();
+				this.providerResynced.set(context, revision);
+				return warnings;
+			}));
 			const failure = results.find((result) => result.status === 'rejected');
 			if (failure?.status === 'rejected') throw failure.reason instanceof Error ? failure.reason : new Error(String(failure.reason));
+			const waiting = staleContexts();
 			// A save that arrived while this pass ran is not in the file copy it read, so keep it
 			// queued; the follow-up pass picks it up. Nothing more to do when the burst settled.
-			if (this.providerResyncRevision === revision) for (const provider of providers) this.providerResync.delete(provider);
-			const warnings = results.flatMap((result) => result.status === 'fulfilled' ? result.value : []);
-			this.fire({ type: 'provider-resync', providers, status: 'done', warnings });
+			for (const [provider, saved] of pass) {
+				if (this.providerResync.get(provider) === saved && !waiting.some((context) => this.isProviderStale(context, provider, saved))) this.providerResync.delete(provider);
+			}
+			// Nothing was rebuilt and a running conversation still needs it: the notice stays pending.
+			if (contexts.length || !waiting.length) {
+				const warnings = results.flatMap((result) => result.status === 'fulfilled' ? result.value : []);
+				this.fire({ type: 'provider-resync', providers: [...pass.keys()], status: 'done', warnings });
+			}
 			this.settleProviderResyncWaiters();
 		})();
 		this.providerResyncRun = run;
 		try { await run; }
 		catch (error) {
 			const message = errorMessage(error);
-			this.fire({ type: 'provider-resync', providers: [...this.providerResync], status: 'failed', error: message });
+			this.fire({ type: 'provider-resync', providers: [...this.providerResync.keys()], status: 'failed', error: message });
 			this.failProviderResyncWaiters(new Error(`扩展重载失败，供应商配置尚未生效：${message}`));
 			this.scheduleProviderResync(PROVIDER_RESYNC_FAILURE_RETRY_MS);
 		}
 		finally {
 			this.providerResyncRun = null;
-			if (this.providerResync.size) this.scheduleProviderResync(0);
+			// Run again at once only when that pass has something to rebuild (or to clear).
+			const stale = [...this.contexts.values()].filter((context) => [...this.providerResync.keys()].some((provider) => this.isProviderStale(context, provider)));
+			this.scheduleProviderResync(stale.length && !stale.some((context) => context.canEvict) ? PROVIDER_RESYNC_RETRY_MS : 0);
 		}
 	}
 
-	/** Waiters whose provider finished this pass resume; a re-queued one keeps waiting. */
+	/** Waiters whose conversation is current resume; a re-queued one keeps waiting. */
 	private settleProviderResyncWaiters(): void {
 		for (const waiter of [...this.providerResyncWaiters]) {
-			if (this.providerResync.has(waiter.provider)) continue;
+			if (this.awaitsProviderResync(waiter.service, waiter.provider)) continue;
 			this.providerResyncWaiters.delete(waiter);
 			waiter.resolve();
 		}
@@ -5339,20 +5373,28 @@ export class AgentService {
 	}
 
 	/**
-	 * A request that resolves a model from a stale provider waits for the rebuild, so a save
-	 * followed by an immediate send never runs on the pre-save connection. Providers outside
-	 * the pending set are untouched: an unrelated conversation keeps sending while it runs.
+	 * An idle conversation resolving a model from a stale provider waits for the rebuild, so a
+	 * save followed by an immediate send never runs on the pre-save connection. A running one
+	 * does not: its rebuild comes only after the reply, which this input may belong to.
 	 */
-	private async waitForProviderResync(provider: string): Promise<void> {
-		while (!this.closing && this.providerResync.has(provider)) await this.awaitProviderResyncPass(provider);
+	private awaitsProviderResync(service: SingleAgentService, provider: string): boolean {
+		return this.isProviderStale(service, provider) && service.canEvict;
 	}
 
-	private awaitProviderResyncPass(provider: string): Promise<void> {
+	/**
+	 * Providers outside the pending set are untouched: an unrelated conversation keeps
+	 * sending while the rebuild runs.
+	 */
+	private async waitForProviderResync(service: SingleAgentService, provider: string): Promise<void> {
+		while (!this.closing && this.awaitsProviderResync(service, provider)) await this.awaitProviderResyncPass(service, provider);
+	}
+
+	private awaitProviderResyncPass(service: SingleAgentService, provider: string): Promise<void> {
 		this.scheduleProviderResync(0);
 		return new Promise<void>((resolve, reject) => {
 			let timer: ReturnType<typeof setTimeout>;
 			const waiter = {
-				provider,
+				provider, service,
 				resolve: () => { clearTimeout(timer); resolve(); },
 				reject: (error: Error) => { clearTimeout(timer); reject(error); },
 			};
@@ -5384,6 +5426,8 @@ export class AgentService {
 			this.reservedSessionPaths.set(key, service);
 			return () => { if (this.reservedSessionPaths.get(key) === service) this.reservedSessionPaths.delete(key); };
 		}, this.mcp, this.agents);
+		// It has yet to read models.json, so every save up to now is already included.
+		this.providerResynced.set(service, this.providerResyncRevision);
 		service.onInitTiming((timing) => this.initTiming(timing));
 		service.onEvent(({ event }) => {
 			// Busy tracking covers every context: a foreground run that the user
@@ -5403,9 +5447,9 @@ export class AgentService {
 						// zcode semantics: the unread dot appears when a background turn
 						// settles (completed or failed), never for mid-run output. A turn the
 						// user watched to the end stays unread-free.
-						const snapshot = service.getSnapshot();
-						if (snapshot.sessionPath) {
-							this.backgroundActivity(service.cwd, snapshot.sessionPath);
+						const path = service.sessionPath;
+						if (path) {
+							this.backgroundActivity(service.cwd, path);
 							this.fireGlobal({ type: 'sessions-changed', cwd: service.cwd });
 						}
 					}
@@ -5444,7 +5488,7 @@ export class AgentService {
 					this.fireGlobal({ type: 'sessions-changed', cwd: service.cwd });
 				} else if (this.active !== service && (event.type === 'assistant-end' || (event.type === 'tool' && event.activity.status === 'done'))) {
 					// Mid-run background output only refreshes the row (title, counts).
-					if (service.getSnapshot().sessionPath) this.fireGlobal({ type: 'sessions-changed', cwd: service.cwd });
+					if (service.sessionPath) this.fireGlobal({ type: 'sessions-changed', cwd: service.cwd });
 				}
 			}
 			// Fleet snapshots and subagent tool calls flip the sidebar's subagent ring:
@@ -5526,6 +5570,7 @@ export class AgentService {
 			this.active = previous;
 			this.activeKey = previousKey;
 			if (previous && previousKey) this.activate(previousKey, previous);
+			if (!recovered) await service.dispose().catch(() => {});
 			throw error;
 		} finally { this.activeFallback = null; }
 		await this.trimContexts();
@@ -5550,6 +5595,7 @@ export class AgentService {
 				this.remoteKey = previousKey;
 				if (previous && previousKey) this.activateRemote(previousKey, previous);
 			}
+			await service.dispose().catch(() => {});
 			throw error;
 		} finally { this.remoteFallback = null; }
 		await this.trimContexts();
