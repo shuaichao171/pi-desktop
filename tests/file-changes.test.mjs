@@ -265,3 +265,33 @@ test('changes settle per turn with run records, lazy turn diffs and legacy group
     assert.equal(legacy.turns.some(turn => turn.runId === null && turn.items.some(item => item.path === 'legacy.txt')), true);
   } finally { await f.cleanup(); }
 });
+
+test('shell scans reuse settled files but detect same-size edits, restored mtimes, additions and deletions', async () => {
+  const f = await fixture();
+  try {
+    const old = new Date(Date.now() - 60_000), path = (name) => join(f.workspace, name);
+    for (const name of ['same-size.txt', 'restored.txt', 'deleted.txt', 'quiet.txt']) { await writeFile(path(name), 'before\n'); await utimes(path(name), old, old); }
+    // Reuse requires both timestamps to have settled, and utimes itself moves ctime.
+    await new Promise(done => setTimeout(done, 3200));
+    const shell = async (id, run) => { await f.tracker.beforeTool(id, 'bash', {}); await run(); await f.tracker.afterTool(id); };
+    await shell('warm', async () => {});
+    assert.deepEqual(f.tracker.snapshot(), []);
+    let reads = 0; const readFile = f.tracker.readFile.bind(f.tracker);
+    f.tracker.readFile = (...args) => { reads++; return readFile(...args); };
+    await shell('idle', async () => {});
+    assert.equal(reads, 0, 'unchanged files are not opened again');
+    await shell('edit', async () => {
+      await writeFile(path('same-size.txt'), 'after!\n');
+      await writeFile(path('restored.txt'), 'after!\n'); await utimes(path('restored.txt'), old, old);
+      await rm(path('deleted.txt')); await writeFile(path('added.txt'), 'new\n');
+    });
+    assert.deepEqual(f.tracker.snapshot().map(({ path, kind }) => [path, kind]), [['added.txt', 'added'], ['deleted.txt', 'deleted'], ['restored.txt', 'modified'], ['same-size.txt', 'modified']]);
+    for (const name of ['same-size.txt', 'restored.txt']) {
+      const { diff } = f.tracker.diffs({ kind: 'conversation' }).find(item => item.path === name);
+      assert.match(diff, /-before/); assert.match(diff, /\+after!/);
+    }
+    // Freshly written files are never trusted, so a second quick edit is seen too.
+    await shell('again', async () => { await writeFile(path('same-size.txt'), 'third!\n'); });
+    assert.match(f.tracker.diffs({ kind: 'conversation' }).find(item => item.path === 'same-size.txt').diff, /\+third!/);
+  } finally { await f.cleanup(); }
+});

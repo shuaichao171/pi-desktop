@@ -1,3 +1,4 @@
+import type { BigIntStats } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
@@ -18,12 +19,18 @@ const MAX_SCAN_FILES = 3000;
 const MAX_SCAN_TEXT = 4 * 1024 * 1024;
 const MAX_SAVED_FILES = 1000;
 const MAX_SAVED_TEXT = 2 * 1024 * 1024;
+/** A file touched this recently may change again without a new timestamp, so it is always read again. */
+const TIMESTAMP_SETTLE_MS = 3000;
 const SKIP_DIRECTORIES = new Set(['.git', 'node_modules', '.pnpm', 'out', 'dist', 'release', '.cache', '.next', 'coverage', '__pycache__']);
 
 type FileState = { exists: boolean; fingerprint: string; text: string | null; mode?: number; preview?: UiFileChange['preview'] };
 type SavedFile = { path: string; before: FileState; after: FileState };
+/** What a file held while its metadata had `signature`. `complete` is false when only the text budget hid its text. */
+type ObservedFile = { signature: string; size: number; state: FileState; complete: boolean };
 type ToolBaseline = { sessionId: string; broad: boolean; complete: boolean; candidates: Set<string>; files: Map<string, FileState> };
 const missing = (): FileState => ({ exists: false, fingerprint: 'missing', text: '' });
+
+const signatureOf = (info: BigIntStats): string => [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(':');
 
 /** Paths are display-only and must never cause reads outside the workspace. */
 function relativeFilePath(cwd: string, input: unknown): string | null {
@@ -48,6 +55,8 @@ export class SessionFileChanges {
 	private readonly changed: (view: UiFileChangesView) => void;
 	private readonly files = new Map<string, SavedFile>();
 	private readonly pending = new Map<string, ToolBaseline>();
+	/** Files seen by the last shell scan; unchanged ones are not read again before and after every command. */
+	private readonly observed = new Map<string, ObservedFile>();
 	private workspaceReal: string | null = null;
 	private savedText = 0;
 	/** Per-turn aggregates in first-change order; runId null groups pre-run-tracking records. */
@@ -251,7 +260,7 @@ export class SessionFileChanges {
 			if (!broad && !path) return;
 			const listing = broad ? await this.listFiles() : { paths: [path!], complete: true };
 			if (broad && !listing.complete) this.checkpoint.uncovered('Shell 文件扫描未覆盖整个项目，未列出的改动不在撤销范围内。');
-			const files = await this.capture(listing.paths);
+			const files = await this.capture(listing.paths, broad);
 			if (sessionId !== this.manager.getSessionId()) return;
 			this.pending.set(id, { sessionId, broad, complete: listing.complete, candidates: new Set(listing.paths), files });
 		} catch { /* Change previews must never prevent a tool from running. */ }
@@ -263,7 +272,7 @@ export class SessionFileChanges {
 		if (!baseline || baseline.sessionId !== this.manager.getSessionId()) return;
 		try {
 			const paths = baseline.broad ? [...new Set([...baseline.files.keys(), ...(await this.listFiles()).paths])] : [...baseline.files.keys()];
-			const after = await this.capture(paths);
+			const after = await this.capture(paths, baseline.broad);
 			if (baseline.sessionId !== this.manager.getSessionId()) return;
 			const runId = activeRunIdFromEntries(this.manager.getBranch());
 			const updates: SavedFile[] = [];
@@ -302,16 +311,20 @@ export class SessionFileChanges {
 		return record;
 	}
 
-	private async capture(paths: string[]): Promise<Map<string, FileState>> {
+	private async capture(paths: string[], scan: boolean): Promise<Map<string, FileState>> {
 		const result = new Map<string, FileState>();
 		let textBytes = 0;
 		let cursor = 0;
 		const budget = { bytes: 0 };
 		const selected = paths.slice(0, MAX_SCAN_FILES);
+		if (scan) {
+			const current = new Set(selected);
+			for (const path of this.observed.keys()) if (!current.has(path)) this.observed.delete(path);
+		}
 		await Promise.all(Array.from({ length: 8 }, async () => {
 			while (cursor < selected.length) {
 				const path = selected[cursor++]!;
-				const state = await this.readFile(path, textBytes < MAX_SCAN_TEXT, budget);
+				const state = await this.readState(path, textBytes < MAX_SCAN_TEXT, budget, scan);
 				if (!state) continue;
 				textBytes += state.text?.length ?? 0;
 				result.set(path, state);
@@ -320,7 +333,34 @@ export class SessionFileChanges {
 		return result;
 	}
 
-	private async readFile(path: string, includeText: boolean, budget: { bytes: number }): Promise<FileState | null> {
+	/** Shell scans reuse the state of files whose identity, size and timestamps did not move. */
+	private async readState(path: string, includeText: boolean, budget: { bytes: number }, scan: boolean): Promise<FileState | null> {
+		if (!scan) return (await this.readFile(path, includeText, budget))?.state ?? null;
+		const known = this.observed.get(path);
+		if (known && (known.complete || !includeText) && budget.bytes + known.size <= MAX_SCAN_BYTES) {
+			const info = await lstat(resolve(this.cwd, path), { bigint: true }).catch(() => null);
+			if (info?.isFile() && signatureOf(info) === known.signature) {
+				budget.bytes += known.size;
+				return includeText || known.state.text === null ? { ...known.state } : { ...known.state, text: null, preview: 'too-large' };
+			}
+		}
+		const startedAt = Date.now();
+		const read = await this.readFile(path, includeText, budget);
+		this.observed.delete(path);
+		if (!read) return null;
+		if (read.info) {
+			const size = Number(read.info.size);
+			const newest = Math.max(Number(read.info.mtimeMs), Number(read.info.ctimeMs));
+			if (startedAt - newest >= TIMESTAMP_SETTLE_MS) {
+				this.observed.set(path, { signature: signatureOf(read.info), size, state: { ...read.state },
+					complete: read.state.text !== null || read.state.preview !== 'too-large' || size > MAX_FILE_BYTES });
+			}
+		}
+		return read.state;
+	}
+
+	/** `info` is taken before the content is read, so a concurrent write always invalidates it. */
+	private async readFile(path: string, includeText: boolean, budget: { bytes: number }): Promise<{ state: FileState; info?: BigIntStats } | null> {
 		let handle: Awaited<ReturnType<typeof open>> | undefined;
 		try {
 			this.workspaceReal ??= await realpath(this.cwd);
@@ -329,43 +369,44 @@ export class SessionFileChanges {
 			for (const part of path.split('/')) {
 				current = resolve(current, part);
 				try { if ((await lstat(current)).isSymbolicLink()) return null; }
-				catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return missing(); throw error; }
+				catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { state: missing() }; throw error; }
 			}
 			const target = await realpath(absolute);
 			const rel = relative(this.workspaceReal, target);
 			if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return null;
 			handle = await open(absolute, 'r');
-			const info = await handle.stat();
+			const info = await handle.stat({ bigint: true });
 			if (!info.isFile()) return null;
+			const size = Number(info.size);
 			const openedTarget = await realpath(absolute);
 			const openedRel = relative(this.workspaceReal, openedTarget);
-			const currentInfo = await lstat(absolute);
+			const currentInfo = await lstat(absolute, { bigint: true });
 			if (isAbsolute(openedRel) || openedRel === '..' || openedRel.startsWith(`..${sep}`) || currentInfo.isSymbolicLink() || currentInfo.ino !== info.ino || currentInfo.dev !== info.dev) return null;
-			if (info.size > MAX_HASH_BYTES || budget.bytes + info.size > MAX_SCAN_BYTES) return null;
-			budget.bytes += info.size;
-			if (info.size > MAX_FILE_BYTES) {
+			if (size > MAX_HASH_BYTES || budget.bytes + size > MAX_SCAN_BYTES) return null;
+			budget.bytes += size;
+			if (size > MAX_FILE_BYTES) {
 				const hash = createHash('sha256');
 				const chunk = Buffer.alloc(64 * 1024);
 				let offset = 0;
-				while (offset < info.size) {
-					const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, info.size - offset), offset);
+				while (offset < size) {
+					const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - offset), offset);
 					if (!bytesRead) break;
 					hash.update(chunk.subarray(0, bytesRead)); offset += bytesRead;
 				}
-				if (offset !== info.size || (await handle.stat()).size !== info.size) return null;
-				return { exists: true, fingerprint: hash.digest('hex'), text: null, preview: 'too-large' };
+				if (offset !== size || (await handle.stat()).size !== size) return null;
+				return { info: currentInfo, state: { exists: true, fingerprint: hash.digest('hex'), text: null, preview: 'too-large' } };
 			}
-			const buffer = Buffer.alloc(info.size + 1);
+			const buffer = Buffer.alloc(size + 1);
 			const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
 			if ((await handle.stat()).size !== bytesRead) return null;
 			const bytes = buffer.subarray(0, bytesRead);
 			const fingerprint = createHash('sha256').update(bytes).digest('hex');
-			if (bytesRead > MAX_FILE_BYTES || bytesRead > info.size) return { exists: true, fingerprint, text: null, preview: 'too-large' };
-			if (bytes.includes(0)) return { exists: true, fingerprint, text: null, preview: 'binary' };
+			if (bytesRead > MAX_FILE_BYTES || bytesRead > size) return { state: { exists: true, fingerprint, text: null, preview: 'too-large' } };
+			if (bytes.includes(0)) return { info: currentInfo, state: { exists: true, fingerprint, text: null, preview: 'binary' } };
 			try {
 				const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-				return { exists: true, fingerprint, text: includeText ? text : null, mode: info.mode, ...(includeText ? {} : { preview: 'too-large' as const }) };
-			} catch { return { exists: true, fingerprint, text: null, preview: 'binary' }; }
+				return { info: currentInfo, state: { exists: true, fingerprint, text: includeText ? text : null, mode: Number(info.mode), ...(includeText ? {} : { preview: 'too-large' as const }) } };
+			} catch { return { info: currentInfo, state: { exists: true, fingerprint, text: null, preview: 'binary' } }; }
 		} catch { return null; }
 		finally { await handle?.close().catch(() => {}); }
 	}
