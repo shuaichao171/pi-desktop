@@ -9,6 +9,8 @@ const MAX_SESSION_BYTES = 64 * 1024 * 1024;
 const MAX_SCAN_BYTES = 256 * 1024 * 1024;
 const MAX_ENTRIES = 20_000;
 const MAX_TIME = 8000;
+/** Time that checking the listed files always gets, even when listing them used up MAX_TIME. */
+const MIN_CHECK_TIME = 2000;
 /** Concurrent metadata checks for path matches; the pool stays small and result order is kept. */
 const VERIFY_BATCH = 64;
 const DEFAULT_RULES: ProjectSearchRules = {
@@ -26,9 +28,11 @@ export function cancelDataSearch(id: string): void {
 function begin(kind: keyof typeof generations, requestId?: string) {
 	if (requestId !== undefined && (typeof requestId !== 'string' || requestId.length > 200)) throw new Error('搜索请求编号无效');
 	const generation = ++generations[kind], started = Date.now();
+	let deadline = started + MAX_TIME;
 	const cancelled = () => generations[kind] !== generation || !!requestId && cancelledIds.has(requestId);
 	// Running out of time ends the scan but keeps what was found; only a cancelled search returns nothing.
-	return { started, cancelled, stopped: () => cancelled() || Date.now() - started > MAX_TIME };
+	return { started, cancelled, stopped: () => cancelled() || Date.now() > deadline,
+		reserve: (time: number) => { deadline = Math.max(deadline, Date.now() + time); } };
 }
 function queryTerms(query: unknown, sensitive = false): string[] {
 	if (typeof query !== 'string' || query.length > 500 || query.includes('\0')) throw new Error('搜索内容无效或过长');
@@ -319,6 +323,8 @@ async function enumerateProject(root: string, rules: ProjectSearchRules, refresh
 	}
 	cache.files.sort((a, b) => a.path.localeCompare(b.path));
 	if (!cancelled()) projectCaches.set(root, cache);
+	// Out of time: the last full listing finds more than a barely started one, and every match is checked on disk anyway.
+	else if (cache.truncated && previous?.key === key && previous.files.length > cache.files.length) return { ...previous, truncated: true };
 	return cache;
 }
 export async function searchProjectFiles(cwd: string, request: ProjectSearchRequest): Promise<ProjectSearchPage> {
@@ -336,6 +342,7 @@ export async function searchProjectFiles(cwd: string, request: ProjectSearchRequ
 		return { ...result.extra, files: result.results, nextCursor: result.nextCursor, total: result.total, truncated: !!result.nextCursor || !!result.extra.truncated, diagnostics } as ProjectSearchPage;
 	}
 	const cache = await enumerateProject(root, rules, !!request.refresh, token.stopped);
+	token.reserve(MIN_CHECK_TIME);
 	const skipReasons = { binary: 0, large: 0, unreadable: cache.unreadable, ignored: cache.ignored }, results: ProjectSearchMatch[] = [];
 	let truncated = cache.truncated;
 	const included = rules.include.map(globMatcher), pathTerms = terms.map((term) => term.replace(/\\/g, '/'));

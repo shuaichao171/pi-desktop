@@ -102,7 +102,7 @@ test('a search that runs out of time returns the matches found so far, while a c
   for (let index = 0; index < 200; index++) await writeFile(join(f.cwd, `file-${String(index).padStart(3, '0')}.txt`), 'needle');
   assert.equal((await searchProjectFiles(f.cwd, { query: 'file' })).total, 200);
   const now = Date.now; let calls = 0;
-  t.mock.method(Date, 'now', () => now() + (++calls > 4 ? 9000 : 0));
+  t.mock.method(Date, 'now', () => now() + (++calls > 5 ? 9000 : 0));
   const partial = await searchProjectFiles(f.cwd, { query: 'needle', mode: 'content' });
   assert.equal(partial.cancelled, undefined); assert.equal(partial.truncated, true);
   assert.ok(partial.total > 0 && partial.total < 200);
@@ -110,4 +110,32 @@ test('a search that runs out of time returns the matches found so far, while a c
   cancelDataSearch('cancel-files');
   const cancelled = await searchProjectFiles(f.cwd, { query: 'file', requestId: 'cancel-files' });
   assert.equal(cancelled.cancelled, true); assert.deepEqual(cancelled.files, []);
+});
+
+test('running out of time while listing the project still returns the matches listed so far', async t => {
+  const f = await fixture(t);
+  for (let index = 0; index < 200; index++) await writeFile(join(f.cwd, `file-${String(index).padStart(3, '0')}.txt`), 'needle');
+  for (const request of [{ query: 'file' }, { query: 'needle', mode: 'content' }]) {
+    const now = Date.now; let calls = 0;
+    t.mock.method(Date, 'now', () => now() + (++calls > 50 ? 9000 : 0));
+    const partial = await searchProjectFiles(f.cwd, { ...request, refresh: true });
+    t.mock.restoreAll();
+    assert.equal(partial.truncated, true);
+    assert.ok(partial.total > 0 && partial.total < 200, `${partial.total} matches`);
+  }
+});
+
+test('running out of time while checking a known listing for changes searches that listing', async t => {
+  const f = await fixture(t);
+  for (let index = 0; index < 20; index++) { await mkdir(join(f.cwd, `dir-${index}`)); await writeFile(join(f.cwd, `dir-${index}`, 'file.txt'), 'needle'); }
+  assert.equal((await searchProjectFiles(f.cwd, { query: 'file' })).total, 20);
+  await rm(join(f.cwd, 'dir-3', 'file.txt'));
+  const now = Date.now; let calls = 0;
+  t.mock.method(Date, 'now', () => now() + (++calls > 3 ? 9000 : 0));
+  const partial = await searchProjectFiles(f.cwd, { query: 'file' });
+  t.mock.restoreAll();
+  assert.equal(partial.truncated, true);
+  assert.equal(partial.total, 19, 'the deleted file is not reported');
+  const complete = await searchProjectFiles(f.cwd, { query: 'file' });
+  assert.equal(complete.truncated, false); assert.equal(complete.total, 19);
 });
