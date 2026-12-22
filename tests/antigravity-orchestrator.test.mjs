@@ -110,6 +110,35 @@ test('parseAntigravityOrchestratorModels and buildAntigravityOrchestratorConfig 
 	assert.equal(mod.plannerForOrchestratorPreset('gemini-pro-orchestrator', 'Gemini 4 Neon (XHigh)', config.models), 'Gemini 4 Carbon (High)');
 });
 
+test('Orchestrator config and preset mapping support unversioned Gemini display names (agy 1.6+)', () => {
+	const variantModels = [
+		{ id: 'gemini-4-neon-high', name: 'Gemini Neon (High)' },
+		{ id: 'gemini-4-neon-xhigh', name: 'Gemini Neon (XHigh)' },
+		{ id: 'gemini-4-carbon-medium', name: 'Gemini Carbon (Medium)' },
+		{ id: 'gemini-4-carbon-high', name: 'Gemini Carbon (High)' },
+		{ id: 'gemini-helium-high', name: 'Gemini Helium (High)' },
+		{ id: 'gemini-4-hydrogen-high', name: 'Gemini Hydrogen (High)' },
+		{ id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+		{ id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
+	];
+	// Stale "Gemini 4 Neon (High)" in settings.json must not fall back to models[0] (Neon) under Carbon preset.
+	const carbon = mod.buildAntigravityOrchestratorConfig({
+		modelId: 'gemini-pro-orchestrator',
+		variantModels,
+		settings: { planner: 'Gemini 4 Neon (High)' },
+	});
+	assert.ok(carbon);
+	assert.equal(carbon.planner.currentValue, 'Gemini Carbon (High)');
+	assert.equal(carbon.planner.defaultValue, 'Gemini Carbon (High)');
+	assert.equal(carbon.executor.currentValue, 'Gemini Hydrogen (High)');
+
+	const presets = ['gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'gemini-pro-orchestrator-argon'];
+	assert.equal(mod.orchestratorPresetForPlanner('Gemini Neon (High)', presets), 'gemini-pro-orchestrator-neon');
+	assert.equal(mod.orchestratorPresetForPlanner('Gemini Carbon (Medium)', presets), 'gemini-pro-orchestrator');
+	assert.equal(mod.plannerForOrchestratorPreset('gemini-pro-orchestrator-neon', 'Gemini 4 Carbon (XHigh)', carbon.models), 'Gemini Neon (XHigh)');
+	assert.equal(mod.plannerForOrchestratorPreset('gemini-pro-orchestrator', 'Gemini Neon (XHigh)', carbon.models), 'Gemini Carbon (High)');
+});
+
 test('AcpConversation captures availableModels variants alongside configOptions for Antigravity Orchestrator', async (t) => {
 	const { AcpConversation } = await import('../packages/agent/src/acp/conversation.ts');
 	let variantModels = [];
@@ -312,6 +341,16 @@ test('ComposerControls renders Orchestrator summary in model trigger and ModelCo
 	assert.match(html, /Neon \(XHigh\) \/ Hydrogen \(High\)/);
 	assert.doesNotMatch(html, /pd-composer-agent-orchestrator-trigger/);
 	assert.doesNotMatch(html, /pd-composer-agent-effort-trigger/);
+
+	const prevOrchestrator = chatState.agent.orchestrator;
+	chatState.agent.orchestrator = {
+		...prevOrchestrator,
+		planner: { currentValue: 'Gemini Neon (High)', defaultValue: 'Gemini Neon (High)' },
+		executor: { currentValue: 'Gemini Hydrogen (High)', defaultValue: 'Gemini Hydrogen (High)' },
+	};
+	const unversionedHtml = renderToStaticMarkup(react.createElement(ComposerControls, { onOpenModelManagement: () => {} }));
+	assert.match(unversionedHtml, /Neon \(High\) \/ Hydrogen \(High\)/);
+	chatState.agent.orchestrator = prevOrchestrator;
 
 	const { ModelControlPanel } = loadComponent('ModelControlPanel');
 	const renderPanel = (orchestrator) => renderToStaticMarkup(react.createElement(ModelControlPanel, {

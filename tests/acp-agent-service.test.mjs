@@ -956,6 +956,82 @@ test('Antigravity Orchestrator exposes planner/executor models and strengths and
 	await until(() => service.getSnapshot().status === 'idle' && service.getSnapshot().messages.some((m) => m.role === 'assistant' && m.text === 'Gemini 4 Hydrogen (XHigh)'), 'the previously warm conversation uses the new executor on its next turn');
 });
 
+test('Antigravity Orchestrator syncs unversioned Neon/Carbon presets and heals stale settings.json labels', async (t) => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-acp-agy-orch-v16-'));
+	const workspace = join(root, 'workspace');
+	const geminiDir = join(root, 'gemini');
+	const settingsFile = join(geminiDir, 'antigravity-cli', 'settings.json');
+	mkdirSync(workspace);
+	mkdirSync(join(geminiDir, 'antigravity-cli'), { recursive: true });
+	writeFileSync(settingsFile, JSON.stringify({
+		orchestrator: { planner: 'Gemini 4 Neon (XHigh)', executor: 'Gemini Hydrogen (High)' },
+	}, null, 2), 'utf8');
+	const environment = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map((name) => [name, process.env[name]]));
+	process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+	process.env.PI_OFFLINE = '1';
+	let service;
+	t.after(async () => {
+		await service?.dispose();
+		for (const [name, value] of environment) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		try { rmSync(root, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 }); }
+		catch (error) { console.warn('temp cleanup skipped:', error.message); }
+	});
+	const { AgentService } = await import('../packages/agent/src/index.ts');
+	service = new AgentService(undefined, async () => true);
+	await service.saveAgent({
+		id: 'antigravity',
+		displayName: 'Antigravity',
+		command: process.execPath,
+		args: [FAKE_AGENT, '--gemini-dir', geminiDir],
+		env: {
+			FAKE_ACP_SETTINGS: 'antigravity-orchestrator',
+			FAKE_ACP_AGY_UNVERSIONED: '1',
+			FAKE_ACP_LOAD: '1',
+			FAKE_ACP_ORCHESTRATOR_FILE: settingsFile,
+		},
+		enabled: true,
+	});
+	await service.init({ cwd: workspace, fresh: true });
+	await service.setSessionAgent('antigravity');
+	await until(() => service.getSnapshot().agent.models?.length === 6, 'Antigravity unversioned models load');
+
+	// Entering Orchestrator (Carbon) with stale "Gemini 4 Neon (XHigh)" heals settings.json to Carbon.
+	await service.setModel('acp:antigravity', 'gemini-pro-orchestrator');
+	assert.equal(service.getSnapshot().model, 'gemini-pro-orchestrator');
+	assert.equal(service.getSnapshot().agent.orchestrator?.planner.currentValue, 'Gemini Carbon (High)');
+	assert.equal(JSON.parse(readFileSync(settingsFile, 'utf8')).orchestrator.planner, 'Gemini Carbon (High)');
+
+	// Selecting Gemini Neon (High) switches the ACP preset from Carbon to Neon.
+	await service.setAgentOption(ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION, 'Gemini Neon (High)');
+	assert.equal(service.getSnapshot().model, 'gemini-pro-orchestrator-neon');
+	assert.equal(service.getSnapshot().agent.orchestrator?.planner.currentValue, 'Gemini Neon (High)');
+	assert.equal(JSON.parse(readFileSync(settingsFile, 'utf8')).orchestrator.planner, 'Gemini Neon (High)');
+
+	// If settings.json already holds Gemini Neon (High) while the ACP preset drifted to Carbon, re-selecting Neon still reconciles the preset.
+	await service.setModel('acp:antigravity', 'gemini-pro-orchestrator');
+	writeFileSync(settingsFile, JSON.stringify({
+		orchestrator: { planner: 'Gemini Neon (High)', executor: 'Gemini Hydrogen (High)' },
+	}, null, 2), 'utf8');
+	await service.setAgentOption(ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION, 'Gemini Neon (High)');
+	assert.equal(service.getSnapshot().model, 'gemini-pro-orchestrator-neon');
+
+	// Re-entering Orchestrator from a standalone model preserves custom non-preset planners, but aligns conflicting Gemini presets.
+	await service.setAgentOption(ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION, 'Claude Opus 5.5 (High)');
+	await service.setModel('acp:antigravity', 'gemini-4-neon');
+	await service.setModel('acp:antigravity', 'gemini-pro-orchestrator-neon');
+	assert.equal(service.getSnapshot().agent.orchestrator?.planner.currentValue, 'Claude Opus 5.5 (High)');
+
+	await service.setAgentOption(ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION, 'Gemini Carbon (High)');
+	await service.setModel('acp:antigravity', 'gemini-4-neon');
+	await service.setModel('acp:antigravity', 'gemini-pro-orchestrator-neon');
+	assert.equal(service.getSnapshot().model, 'gemini-pro-orchestrator-neon');
+	assert.equal(service.getSnapshot().agent.orchestrator?.planner.currentValue, 'Gemini Neon (High)');
+	assert.equal(JSON.parse(readFileSync(settingsFile, 'utf8')).orchestrator.planner, 'Gemini Neon (High)');
+});
+
 test('Antigravity supports in-place message fork and branch backtracking with isolated native sessions', async (t) => {
 	const root = mkdtempSync(join(tmpdir(), 'pi-acp-agy-fork-'));
 	const workspace = join(root, 'workspace');

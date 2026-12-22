@@ -511,5 +511,5 @@ function agentChoiceText(name: string, description?: string) {
 }
 
 function compactOrchestratorLabel(value: string): string {
-	return value.replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, '').trim() || value;
+	return value.replace(/^Gemini(?:\s+\d+(?:\.\d+)?)?\s+/i, '').trim() || value;
 }

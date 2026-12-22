@@ -44,20 +44,22 @@ const option = {
 	mode: process.env.FAKE_ACP_START_MODE || 'ask',
 	...(speedOptionId ? { [speedOptionId]: 'off' } : {}),
 };
+const unversionedAgy = process.env.FAKE_ACP_AGY_UNVERSIONED === '1';
+const agyName = (name) => unversionedAgy ? name.replace(/^Gemini 4 /, 'Gemini ') : name;
 const agyVariantModels = [
-	{ modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
-	{ modelId: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
-	{ modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
-	{ modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
-	{ modelId: 'gemini-4-carbon-low', name: 'Gemini 4 Carbon (Low)' },
-	{ modelId: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
-	{ modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
-	{ modelId: 'gemini-4-argon-low', name: 'Gemini 4 Argon (Low)' },
-	{ modelId: 'gemini-4-argon-high', name: 'Gemini 4 Argon (High)' },
-	{ modelId: 'gemini-4-hydrogen-low', name: 'Gemini 4 Hydrogen (Low)' },
-	{ modelId: 'gemini-4-hydrogen-medium', name: 'Gemini 4 Hydrogen (Medium)' },
-	{ modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
-	{ modelId: 'gemini-4-hydrogen-xhigh', name: 'Gemini 4 Hydrogen (XHigh)' },
+	{ modelId: 'gemini-4-neon-low', name: agyName('Gemini 4 Neon (Low)') },
+	{ modelId: 'gemini-4-neon-medium', name: agyName('Gemini 4 Neon (Medium)') },
+	{ modelId: 'gemini-4-neon-high', name: agyName('Gemini 4 Neon (High)') },
+	{ modelId: 'gemini-4-neon-xhigh', name: agyName('Gemini 4 Neon (XHigh)') },
+	{ modelId: 'gemini-4-carbon-low', name: agyName('Gemini 4 Carbon (Low)') },
+	{ modelId: 'gemini-4-carbon-medium', name: agyName('Gemini 4 Carbon (Medium)') },
+	{ modelId: 'gemini-4-carbon-high', name: agyName('Gemini 4 Carbon (High)') },
+	{ modelId: 'gemini-4-argon-low', name: agyName('Gemini 4 Argon (Low)') },
+	{ modelId: 'gemini-4-argon-high', name: agyName('Gemini 4 Argon (High)') },
+	{ modelId: 'gemini-4-hydrogen-low', name: agyName('Gemini 4 Hydrogen (Low)') },
+	{ modelId: 'gemini-4-hydrogen-medium', name: agyName('Gemini 4 Hydrogen (Medium)') },
+	{ modelId: 'gemini-4-hydrogen-high', name: agyName('Gemini 4 Hydrogen (High)') },
+	{ modelId: 'gemini-4-hydrogen-xhigh', name: agyName('Gemini 4 Hydrogen (XHigh)') },
 	{ modelId: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
 	{ modelId: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
 	{ modelId: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
@@ -66,9 +68,9 @@ const agyVariantModels = [
 ];
 const configOptions = () => settings === 'antigravity-orchestrator' ? [
 	{ id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: option.model, options: [
-		{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
-		{ value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
-		{ value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+		{ value: 'gemini-4-neon', name: agyName('Gemini 4 Neon') },
+		{ value: 'gemini-4-carbon', name: agyName('Gemini 4 Carbon') },
+		{ value: 'gemini-4-hydrogen', name: agyName('Gemini 4 Hydrogen') },
 		{ value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
 		{ value: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
 		{ value: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
