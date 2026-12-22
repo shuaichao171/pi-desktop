@@ -11,8 +11,8 @@ async function fixture(t) {
   const saved = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map(key => [key, process.env[key]]));
   process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
   process.env.PI_OFFLINE = '1';
-  const [{ AgentService }, { SessionManager }] = await Promise.all([
-    import('../packages/agent/src/index.ts'), import('@earendil-works/pi-coding-agent'),
+  const [{ AgentService }, { SessionManager }, { SessionListing }] = await Promise.all([
+    import('../packages/agent/src/index.ts'), import('@earendil-works/pi-coding-agent'), import('../packages/agent/src/sessionListing.ts'),
   ]);
   const services = [];
   t.after(async () => {
@@ -30,22 +30,22 @@ async function fixture(t) {
     SessionManager.open(manager.getSessionFile(), undefined, workspace).appendSessionInfo(name);
     return manager.getSessionFile();
   };
-  return { root, cwd, service, persist, SessionManager };
+  return { root, cwd, service, persist, SessionManager, SessionListing };
 }
 
 test('a refresh after local and external writes does not reuse an earlier pending scan', async t => {
-  const { cwd, service: createService, persist, SessionManager } = await fixture(t);
+  const { cwd, service: createService, persist, SessionListing } = await fixture(t);
   const service = createService();
   const path = persist(cwd, 'Old name');
   await service.init({ cwd, sessionPath: path });
   let scanned, release;
   const reached = new Promise(resolve => { scanned = resolve; });
   const gate = new Promise(resolve => { release = resolve; });
-  const original = SessionManager.list;
+  const original = SessionListing.list;
   let calls = 0;
-  SessionManager.list = async (...args) => {
+  SessionListing.list = async (...args) => {
     const first = calls++ === 0;
-    const rows = await original.apply(SessionManager, args);
+    const rows = await original.apply(SessionListing, args);
     if (first) { scanned(); await gate; }
     return rows;
   };
@@ -62,7 +62,7 @@ test('a refresh after local and external writes does not reuse an earlier pendin
     assert.ok(after.some(row => row.path === externalPath), 'an external session created before refresh must be visible');
   } finally {
     release();
-    SessionManager.list = original;
+    SessionListing.list = original;
   }
 });
 
@@ -101,19 +101,19 @@ test('header ownership checks retain the SDK directory boundary and reject path 
 });
 
 test('the header fast path accepts SDK-listed paths for either Windows workspace spelling', async t => {
-  const { cwd, service: createService, persist, SessionManager } = await fixture(t);
+  const { cwd, service: createService, persist, SessionManager, SessionListing } = await fixture(t);
   const path = persist(cwd, 'Saved session');
   const workspaces = process.platform === 'win32' ? [cwd, cwd.toUpperCase()] : [cwd];
   for (const workspace of workspaces) {
     const listed = await SessionManager.list(workspace);
     assert.equal(listed.length, 1);
     const service = createService();
-    const original = SessionManager.list;
-    SessionManager.list = async () => { throw new Error('Opening a valid listed header must not scan every session'); };
+    const original = SessionListing.list;
+    SessionListing.list = async () => { throw new Error('Opening a valid listed header must not scan every session'); };
     try {
       await service.init({ cwd: workspace, sessionPath: listed[0].path });
       assert.equal(service.getSnapshot().sessionId, listed[0].id);
-    } finally { SessionManager.list = original; }
+    } finally { SessionListing.list = original; }
     await service.dispose();
   }
 

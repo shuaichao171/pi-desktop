@@ -33,6 +33,7 @@ import { backupCorruptStateFile, backupCorruptStateFileAsync, CorruptStateFileEr
 import { SessionGroupService } from './sessionGroups';
 import { AgentInstallService } from './agentInstaller';
 import { configureAgentSystemProxy } from '@pidesktop/agent/agentSetup';
+import { SessionListing } from '@pidesktop/agent/sessionListing';
 import { broadcastToRenderers, handleRendererInvoke, hostedSenderWorkspace, requireRendererSender, setRendererSenderRestriction } from './rendererIpc';
 import { normalizeUiDiagnostic } from '@pidesktop/shared';
 import { flushDiagnostics, initializeDiagnostics, recordDiagnostic } from './diagnostics';
@@ -60,7 +61,6 @@ import { probePiEngine, readBuiltinEngineInfo, isValidPiEngineSelection } from '
 import type { AgentHostEngineOptions } from './agentClient';
 import type { UiPiEngineSelection, UiPiEngineStatus } from '@pidesktop/shared';
 import { createPluginDiscovery } from './pluginDiscovery';
-import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { registerWorkbenchFeatureIpc } from './workbenchFeatureIpc';
 import { registerInputAttachmentIpc } from './inputAttachmentIpc';
 import { registerDataFeaturesIpc } from './dataFeaturesIpc';
@@ -2849,10 +2849,10 @@ export function registerIpc(options: {
 	});
 	// Session management page: every transcript under the local pi sessions root,
 	// including workspaces the app has never opened (native pi's listAll scope).
-	// Reading every transcript on the machine takes seconds, and it changes nothing: it must
+	// Reading every transcript on the machine can take seconds, and it changes nothing: it must
 	// not hold the activation queue, or opening a conversation waits for the whole scan.
 	handleRendererInvoke(DATA_FEATURE_CHANNELS.listMachineSessions, async () => {
-		const sessions = await SessionManager.listAll();
+		const sessions = await SessionListing.listAll();
 		if (disposingServices) throw new Error('Pi agent is shutting down');
 		const [known, meta, runtimeSnapshot, sizes] = await Promise.all([
 			listWorkspaces().then(value => new Set(value)),

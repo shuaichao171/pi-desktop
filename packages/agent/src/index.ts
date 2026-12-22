@@ -128,6 +128,7 @@ import { createPersonalizationService } from './personalization.ts';
 import { AttachmentStore } from './attachmentStore.ts';
 import { SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
 import { defaultForkTitle, forkSessionFileFromDisk, selectMessageForkBranch, selectSafeRunningForkBranch, writeForkedSessionFile } from './sessionFork.ts';
+import { SessionListing } from './sessionListing.ts';
 import { DurableInputQueue } from './inputQueue.ts';
 import { ConversationRunTracker, isConversationRunEntry, latestUnassociatedRunId, readConversationRuns, selectConversationRuns } from './conversationRuns.ts';
 import { sessionTiming } from './sessionMetrics.ts';
@@ -397,7 +398,7 @@ function projectSubagentInspectReply(raw: unknown): UiSubagentInspectReply | nul
 }
 
 async function listWorkspaceSessions(cwd: string) {
-	const sessions = await SessionManager.list(cwd);
+	const sessions = await SessionListing.list(cwd);
 	return sessions.filter((session) => typeof session.cwd === 'string' && session.cwd.length > 0
 		&& relative(resolve(session.cwd), resolve(cwd)) === '');
 }

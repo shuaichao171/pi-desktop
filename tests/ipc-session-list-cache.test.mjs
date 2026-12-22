@@ -267,7 +267,7 @@ test('失效通知之后的请求不会拿到通知之前开始的旧清单，�
 });
 
 test('全机会话扫描不占用会话切换队列；单个删除的收尾失败不当作删除失败', { timeout: 10_000 }, async (t) => {
-  const { SessionManager } = await import('@earendil-works/pi-coding-agent');
+  const { SessionListing } = await import('../packages/agent/src/sessionListing.ts');
   const root = await mkdtemp(join(await realpath(tmpdir()), 'pi-ipc-machine-list-'));
   const kept = join(root, 'kept.jsonl'), gone = join(root, 'gone.jsonl');
   await writeFile(join(root, 'workspace.json'), JSON.stringify({ cwd: root, workspaces: [root] }));
@@ -283,15 +283,15 @@ test('全机会话扫描不占用会话切换队列；单个删除的收尾失�
     listSessions: async () => [{ ...row(root, 'kept'), path: kept }],
     prepareSessionDeletion: async () => {}, releaseSessionDeletion: async (path) => { released.push(path); },
   };
-  const listAll = SessionManager.listAll;
+  const listAll = SessionListing.listAll;
   let finishScan;
   const scan = new Promise((resolve) => { finishScan = resolve; });
   const info = (path) => ({ path, id: path, cwd: root, firstMessage: 'x', messageCount: 1, modified: new Date('2026-10-01T00:00:00Z') });
-  SessionManager.listAll = async () => { await scan; return [info(kept), info(gone)]; };
+  SessionListing.listAll = async () => { await scan; return [info(kept), info(gone)]; };
   const ipc = await import('../packages/desktop/src/main/ipc.ts?machine-list');
   t.after(async () => {
     finishScan();
-    SessionManager.listAll = listAll;
+    SessionListing.listAll = listAll;
     await ipc.disposeServices();
     await rm(root, { recursive: true, force: true });
   });
