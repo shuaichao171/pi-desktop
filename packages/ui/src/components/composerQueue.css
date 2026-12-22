@@ -55,7 +55,8 @@
 .pd-queue-detail-attachment { display: flex; align-items: center; gap: 8px; margin-block: 6px; color: var(--pd-text-subtle); }
 .pd-queue-detail-attachment span { min-width: 0; overflow-wrap: anywhere; }
 .pd-queue-editor-slot:empty { display: none; }
-.pd-composer-shell:has(.pd-queue-composer-edit) > :not(.pd-queue-editor-slot) { display: none; }
+/* The slot comes first in the shell. Not `:has(…) > :not(…)`: that restyled the whole page whenever any element was added. */
+.pd-composer-shell > .pd-queue-editor-slot:not(:empty) ~ * { display: none; }
 .pd-queue-composer-edit { min-width: 0; }
 .pd-queue-edit-heading { display: flex; align-items: center; gap: 7px; padding: 12px 16px 2px; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); }
 .pd-queue-edit-heading small { margin-left: auto; color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
