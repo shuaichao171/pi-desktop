@@ -72,7 +72,11 @@ export default defineConfig({
 	},
 	renderer: {
 		plugins: [developmentCsp, react(), tailwindcss()],
+		// electron-vite ships readable output by default. Minify the interface, but keep the
+		// names: error details that users report contain stack traces.
+		esbuild: { minifyIdentifiers: false },
 		build: {
+			minify: 'esbuild',
 			rollupOptions: {
 				input: {
 					index: resolve('src/renderer/index.html'),
