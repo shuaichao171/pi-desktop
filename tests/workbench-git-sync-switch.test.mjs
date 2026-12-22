@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { test } from 'node:test';
+import vm from 'node:vm';
+import * as contextMenu from '../packages/ui/src/contextMenuPosition.ts';
+import * as memory from '../packages/ui/src/workbenchMemory.ts';
+import * as reading from '../packages/ui/src/workbenchReading.ts';
+import * as tabs from '../packages/ui/src/workbenchTabs.ts';
+
+const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
+const typescript = require('typescript');
+const compiled = typescript.transpileModule(readFileSync(new URL('../packages/ui/src/components/WorkbenchSidePane.tsx', import.meta.url), 'utf8'), {
+	compilerOptions: { module: typescript.ModuleKind.CommonJS, jsx: typescript.JsxEmit.ReactJSX, target: typescript.ScriptTarget.ES2022 },
+}).outputText;
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+/** Runs the real side pane on a slot-based hook runtime; only leaf components and desktop APIs are stubbed. */
+function mountPane(bridge) {
+	const noop = () => {};
+	const state = { bridge, cwd: 'C:/first', sessionId: 'one', navigationPending: false, sessionLoading: false, status: 'idle' };
+	const hooks = [];
+	let cursor = 0, dirty = false, tree;
+	const slot = () => hooks[cursor] ?? (hooks[cursor] = {});
+	const changed = (previous, next) => !previous || !next || previous.length !== next.length || previous.some((value, index) => !Object.is(value, next[index]));
+	const effect = (callback, dependencies) => {
+		const hook = slot(); cursor++;
+		if (changed(hook.dependencies, dependencies)) { hook.dependencies = dependencies; hook.callback = callback; hook.pending = true; }
+	};
+	const react = {
+		lazy: () => 'Lazy', Suspense: 'Suspense', useId() { slot(); return `id-${cursor++}`; },
+		useState(initial) {
+			const hook = slot(); cursor++;
+			if (!('value' in hook)) hook.value = typeof initial === 'function' ? initial() : initial;
+			return [hook.value, (update) => {
+				const next = typeof update === 'function' ? update(hook.value) : update;
+				if (!Object.is(hook.value, next)) { hook.value = next; dirty = true; }
+			}];
+		},
+		useRef(initial) { const hook = slot(); cursor++; if (!('current' in hook)) hook.current = initial; return hook; },
+		useMemo(factory, dependencies) {
+			const hook = slot(); cursor++;
+			if (changed(hook.dependencies, dependencies)) { hook.dependencies = dependencies; hook.value = factory(); }
+			return hook.value;
+		},
+		useCallback(callback, dependencies) { return react.useMemo(() => callback, dependencies); },
+		useEffect: effect, useLayoutEffect: effect,
+	};
+	const jsx = (type, props) => ({ type, props: props ?? {} });
+	const exports = {};
+	vm.runInNewContext(compiled, {
+		exports, console, queueMicrotask, setTimeout, clearTimeout, AbortController,
+		localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+		window: { addEventListener: noop, removeEventListener: noop, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: noop, requestAnimationFrame: () => 0, cancelAnimationFrame: noop, innerWidth: 1400, innerHeight: 900 },
+		document: { addEventListener: noop, removeEventListener: noop, body: {}, querySelector: () => null, hasFocus: () => true, visibilityState: 'visible' },
+		ResizeObserver: class { observe() {} disconnect() {} },
+		require(id) {
+			if (id === 'react') return react;
+			if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
+			if (id === 'react-dom') return { createPortal: (node) => node };
+			if (id === '../store') return { useChatStore: Object.assign((select) => select(state), { getState: () => state }) };
+			if (id === '../i18n') return { useT: () => ({ t: (key) => key, locale: 'en-US' }) };
+			if (id === '../workbenchTabs') return tabs;
+			if (id === '../workbenchReading') return reading;
+			if (id === '../workbenchMemory') return memory;
+			if (id === '../contextMenuPosition') return contextMenu;
+			if (id === '../useWorkbenchMemory') return { useWorkbenchMemory: () => ({ state: { directory: '', selectedFile: null, diffPath: null, diffSource: 'unstaged' }, update: noop }) };
+			if (id === './WorkbenchSubagentsContext') return { useWorkbenchSubagents: () => null };
+			return new Proxy({}, { get: (_target, name) => String(name) });
+		},
+	});
+	const props = { open: true, width: 420, expanded: false, suspended: false, tabRequest: { kind: 'git', requestId: 1 }, onClose: noop, onToggleExpanded: noop, onOpenSettings: noop };
+	const render = () => {
+		for (let round = 0; round < 40; round++) {
+			dirty = false; cursor = 0;
+			tree = exports.WorkbenchSidePane(props);
+			for (const hook of hooks) if (hook.pending) { hook.pending = false; hook.cleanup?.(); hook.cleanup = hook.callback(); }
+			if (!dirty) return;
+		}
+		throw new Error('The side pane did not settle');
+	};
+	const find = (predicate, node) => {
+		if (Array.isArray(node)) { for (const child of node) { const hit = find(predicate, child); if (hit) return hit; } return null; }
+		if (!node || typeof node !== 'object') return null;
+		return predicate(node) ? node : find(predicate, node.props?.children);
+	};
+	return {
+		state, render,
+		openChanges() { props.tabRequest = { kind: 'git', requestId: props.tabRequest.requestId + 1 }; render(); },
+		async settle() { await tick(); await tick(); render(); },
+		fetchButton: () => find((node) => node.type === 'button' && node.props['aria-label'] === 'workbench.gitFetch', tree),
+		unmount() { for (const hook of hooks) hook.cleanup?.(); },
+	};
+}
+
+test('switching projects during a Git sync clears the sync indicator', async (t) => {
+	let finish;
+	const bridge = {
+		getWorkspaceGitStatus: async () => ({ isRepository: true, branch: 'main', upstream: 'origin/main', hasRemote: true, ahead: 0, behind: 0, entries: [] }),
+		getWorkspaceGitLog: async () => [], getWorkspaceGitGraph: async () => [],
+		listWorkspaceEntries: async () => [], syncWorkspaceGit: () => new Promise((resolve) => { finish = resolve; }),
+		onWorkspaceCommandEvent: () => () => {}, onWorkspaceChanged: () => () => {},
+	};
+	const pane = mountPane(bridge);
+	t.after(() => pane.unmount());
+	pane.render(); await pane.settle(); await pane.settle();
+	const icon = () => pane.fetchButton().props.children.props.name;
+	assert.equal(icon(), 'refresh');
+	pane.fetchButton().props.onClick(); pane.render();
+	assert.equal(icon(), 'loader');
+	assert.equal(pane.fetchButton().props.disabled, true);
+	pane.state.cwd = 'C:/second';
+	pane.render(); pane.openChanges(); await pane.settle(); await pane.settle();
+	assert.equal(icon(), 'refresh', 'the other project is not syncing');
+	assert.equal(pane.fetchButton().props.disabled, false);
+	finish(); await pane.settle();
+	assert.equal(icon(), 'refresh');
+});

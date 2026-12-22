@@ -244,6 +244,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const [renameDraft, setRenameDraft] = useState('');
 	const renameRef = useRef<HTMLInputElement>(null);
 	const renameCancelled = useRef(false);
+	const renameOriginal = useRef('');
 	const [pinnedProjects, setPinnedProjects] = useState<string[]>(readPinnedProjects);
 	const [pinsLoading, setPinsLoading] = useState(true);
 	const [pinsReady, setPinsReady] = useState(false);
@@ -1165,7 +1166,14 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 				if (event.nativeEvent.isComposing) return;
 				if (event.key === 'Enter') event.currentTarget.blur();
 				if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); renameCancelled.current = true; setRenaming(null); }
-			}} onBlur={() => { if (renameCancelled.current) return; setRenaming(null); void perform(() => updateSessionMeta(session.path, { name: renameDraft.trim() })); }} /> : <>
+			}} onBlur={() => {
+				if (renameCancelled.current) return;
+				setRenaming(null);
+				const name = renameDraft.trim();
+				// Leaving the field untouched must not turn a derived title into a fixed name.
+				if (name === renameOriginal.current) return;
+				void perform(() => updateSessionMeta(session.path, { name }));
+			}} /> : <>
 				{/* 悬停预览卡片：首次悬停才懒加载摘要（见 SessionHoverPreview），加载失败静默降级为仅标题。 */}
 				<SessionHoverPreview session={session} title={title} row={<button type="button" className="pd-session-row" onClick={() => openSession(session)} aria-current={active ? 'page' : undefined} aria-haspopup="menu" aria-expanded={menuOpen} onKeyDown={(event) => {
 						if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
@@ -1754,7 +1762,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 					const loaded = loadedMain.some((entry) => entry.path === s.path);
 					return menuItem({ icon: 'dockTop', label: t(loaded ? 'sidebar.unloadSession' : 'sidebar.loadSession'), shortcut: 'L', onSelect: () => { setPopup(null); void (loaded ? unloadSessionFromMain(s.path) : loadSessionIntoMain(s.workspace, s.path)); } });
 				})()}
-				{menuItem({ icon: 'pencil', label: t('sidebar.rename'), shortcut: 'R', onSelect: () => { renameCancelled.current = false; setRenaming(popup.session.path); setRenameDraft(titleOf(popup.session)); setPopup(null); } })}
+				{menuItem({ icon: 'pencil', label: t('sidebar.rename'), shortcut: 'R', onSelect: () => { const draft = titleOf(popup.session); renameCancelled.current = false; renameOriginal.current = draft.trim(); setRenaming(popup.session.path); setRenameDraft(draft); setPopup(null); } })}
 				{menuItem({ icon: 'gitBranch', label: t('sidebar.fork'), shortcut: 'F', disabled: !bridge?.forkSession || navigating, onSelect: () => forkFromMenu(popup.session) })}
 				{menuItem({ icon: 'archive', label: t(popup.session.archived ? 'sidebar.unarchive' : 'sidebar.archive'), shortcut: 'A', onSelect: () => { const s = popup.session; sessionAction(s, popup.anchor, () => setSessionArchivedWithUndo(s.path, !s.archived, titleOf(s))); } })}
 				<hr />

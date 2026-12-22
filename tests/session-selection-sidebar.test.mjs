@@ -125,7 +125,7 @@ function mountSidebar({ legacy = false, panes = [], storage = recentStorage() } 
       return new Proxy({}, { get: (_target, name) => String(name) });
     },
   });
-  const props = { visible: true, onNavigate: noop, onError: message => { throw new Error(message); } };
+  const props = { visible: true, onNavigate: noop, onError: message => { if (message) throw new Error(message); } };
   const render = () => {
     for (let round = 0; round < 40; round++) {
       dirty = false; cursor = 0;
@@ -148,8 +148,17 @@ function mountSidebar({ legacy = false, panes = [], storage = recentStorage() } 
     visit(tree);
     return result;
   };
+  const find = predicate => {
+    const visit = node => {
+      if (Array.isArray(node)) { for (const child of node) { const hit = visit(child); if (hit) return hit; } return null; }
+      if (!node || typeof node !== 'object') return null;
+      if (predicate(node)) return node;
+      return visit(node.props?.children);
+    };
+    return visit(tree);
+  };
   return {
-    store, bridge, render, paths, writes, recent: () => paths('data-recent-project'),
+    find, store, bridge, render, paths, writes, recent: () => paths('data-recent-project'),
     async settle() { await tick(); render(); },
     emit(event) { store.getState().handleEvent(event); render(); },
     advance(time) {
@@ -328,4 +337,37 @@ test('the pre-fix sidebar reproduces the unwanted restored row and its five-seco
   assert.ok(after.includes(remembered), 'the old hook treats the restore as a recent user visit');
   f.advance(6001);
   assert.ok(!f.paths().includes(remembered));
+});
+
+test('an inline rename saves only a changed name, so a derived title never becomes a fixed one', async t => {
+  const f = mountSidebar();
+  t.after(() => f.unmount());
+  const saved = [];
+  f.store.setState({ updateSessionMeta: async (path, patch) => { saved.push([path, patch.name]); } });
+  f.render(); await f.settle();
+  const openRename = () => {
+    const row = f.find(node => node.props?.['data-session-path'] === source && node.props.onContextMenu);
+    assert.ok(row, 'the open conversation has a row');
+    row.props.onContextMenu({ preventDefault() {}, stopPropagation() {}, clientX: 0, clientY: 0, currentTarget: { querySelector: () => ({ focus() {} }) } });
+    f.render();
+    const item = f.find(node => node.type === 'button' && JSON.stringify(node.props.children ?? '').includes('sidebar.rename'));
+    assert.ok(item, 'the menu offers rename');
+    item.props.onClick({ currentTarget: {} });
+    f.render();
+  };
+  const field = () => f.find(node => node.props?.className === 'pd-session-rename');
+  openRename();
+  const title = field().props.value;
+  assert.ok(title);
+  field().props.onBlur(); await f.settle();
+  assert.equal(field(), null, 'leaving the field ends the rename');
+  assert.deepEqual(saved, []);
+  openRename();
+  field().props.onChange({ target: { value: '  Release notes  ' } }); f.render();
+  field().props.onBlur(); await f.settle();
+  assert.deepEqual(saved, [[source, 'Release notes']]);
+  openRename();
+  field().props.onChange({ target: { value: '' } }); f.render();
+  field().props.onBlur(); await f.settle();
+  assert.deepEqual(saved.at(-1), [source, ''], 'clearing the name still resets it');
 });

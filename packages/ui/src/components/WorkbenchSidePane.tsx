@@ -454,6 +454,7 @@ export function WorkbenchSidePane({
 		setBranchCreateOpen(false);
 		setBranchName('');
 		setBranchCreating(false);
+		setGitSyncing(null);
 		setEntryForm(null);
 		setEntryOpBusy(false);
 		setEntryOpError(null);
