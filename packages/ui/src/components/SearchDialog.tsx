@@ -141,6 +141,8 @@ export function SearchDialog({ anchor, commands, onClose, onSelectProject, onSel
 	const [sessionRetry, setSessionRetry] = useState(0);
 	const [fileRetry, setFileRetry] = useState(0);
 	const busyRef = useRef(false);
+	const runningCommandRef = useRef(false);
+	const returnFocusRef = useRef<HTMLElement | null>(null);
 	const mountedRef = useRef(false);
 	const dialogRef = useRef<HTMLDivElement>(null);
 	const inputRef = useRef<HTMLInputElement>(null);
@@ -187,11 +189,12 @@ export function SearchDialog({ anchor, commands, onClose, onSelectProject, onSel
 		mountedRef.current = true;
 		const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		const returnFocus = previousFocus && previousFocus !== document.body ? previousFocus : anchor;
+		returnFocusRef.current = returnFocus ?? null;
 		window.dispatchEvent(new CustomEvent('pd:hover-tooltip-open', { detail: id }));
 		document.documentElement.classList.add('pd-search-widget-open');
 		inputRef.current?.focus();
 		const dismissOutside = (event: Event) => {
-			if (event.target instanceof Node && !dialogRef.current?.contains(event.target) && !anchor?.contains(event.target)) closeRef.current();
+			if (!runningCommandRef.current && event.target instanceof Node && !dialogRef.current?.contains(event.target) && !anchor?.contains(event.target)) closeRef.current();
 		};
 		document.addEventListener('pointerdown', dismissOutside, true);
 		document.addEventListener('focusin', dismissOutside);
@@ -304,6 +307,14 @@ export function SearchDialog({ anchor, commands, onClose, onSelectProject, onSel
 			else setFiles((value) => ({ ...value, loading: false, error: errorMessage(error) }));
 		}
 	};
+	/** Gives focus back first: a page the command opens remembers where focus was, and this widget is about to go. */
+	const runCommand = async (command: SearchCommand) => {
+		runningCommandRef.current = true;
+		if (returnFocusRef.current?.isConnected) returnFocusRef.current.focus({ preventScroll: true });
+		try { await command.run(); }
+		catch (error) { if (mountedRef.current) inputRef.current?.focus(); throw error; }
+		finally { runningCommandRef.current = false; }
+	};
 	const activate = async (row: SearchRow) => {
 		if (busyRef.current) return;
 		if (row.kind === 'more') { chooseScope(row.scope); return; }
@@ -320,7 +331,7 @@ export function SearchDialog({ anchor, commands, onClose, onSelectProject, onSel
 		setPending(true);
 		setActionError(null);
 		try {
-			if (row.kind === 'command') await row.command.run();
+			if (row.kind === 'command') await runCommand(row.command);
 			else if (row.kind === 'project') await onSelectProject(row.project.workspace);
 			else if (row.kind === 'session') await onSelectSession(row.session);
 			else if (row.file.line) await bridge?.openWorkspacePathInEditor(row.file.path, row.file.line, row.file.column, preferredEditorId());

@@ -322,7 +322,7 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 			{menuItem({ icon: 'clock', label: t('chat.stats.menuEntry'), onSelect: () => openPanel('stats') })}
 			{canBranch && menuItem({ icon: 'gitBranch', label: t('chat.tree.menuEntry'), onSelect: () => openPanel('tree') })}
 			{menuItem({ icon: 'copy', label: t('chat.menuExportGroup'), submenu: 'export' })}
-			{onOpenCommit && menuItem({ icon: 'gitCommit', label: t('chat.menuCommit'), disabled: !cwd, onSelect: () => { close(); onOpenCommit(); } })}
+			{onOpenCommit && menuItem({ icon: 'gitCommit', label: t('chat.menuCommit'), disabled: !cwd, onSelect: () => { const trigger = anchor ?? buttonRef.current; close(); trigger?.focus(); onOpenCommit(); } })}
 			<hr />
 			{menuItem({ icon: 'archive', label: t(session?.archived ? 'sidebar.unarchive' : 'sidebar.archive'), shortcut: 'A', disabled: !saved || hostedChatWindow, onSelect: () => perform({ archived: !session?.archived }) })}
 			{menuItem({ icon: 'trash', label: t('sidebar.deleteSession'), shortcut: 'Delete', danger: true, disabled: !saved, onSelect: () => { close(); setDeleteOpen(true); } })}

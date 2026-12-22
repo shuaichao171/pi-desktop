@@ -27,7 +27,7 @@
 .pd-top-bar-sidebar-toggle:disabled { cursor: default; opacity: .45; }
 .pd-top-bar-navigation { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; -webkit-app-region: no-drag; }
 /* The compact search trigger hides while its widget expands from the same spot. */
-.pd-top-bar .pd-sidebar-search-trigger[aria-expanded='true'] { visibility: hidden; }
+.pd-top-bar .pd-sidebar-search-trigger[aria-expanded='true'] { opacity: 0; pointer-events: none; } /* Not visibility: focus returns here before a search command opens a page. */
 html.pd-search-widget-open .is-frameless .pd-top-bar { -webkit-app-region: no-drag; }
 @media (max-width: 640px) {
   .pd-top-bar { gap: 4px; }

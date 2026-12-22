@@ -50,7 +50,7 @@ export default async function commandCenterScenarios(review) {
 	await review.click(button);
 	await review.waitFor(`document.activeElement===document.querySelector('${input}')`);
 	await review.assert(expandsFromTrigger, 'The widget expands in place of the small button into a wide search field');
-	await review.assert(`document.querySelector('${dialog}').getAttribute('aria-modal')==='false' && !document.querySelector('.pd-search-overlay') && !document.querySelector('.pd-app-shell.is-settings-open') && getComputedStyle(document.querySelector('${button}')).visibility==='hidden'`, 'Search is a floating widget without a backdrop, duplicate field or modal lock');
+	await review.assert(`document.querySelector('${dialog}').getAttribute('aria-modal')==='false' && !document.querySelector('.pd-search-overlay') && !document.querySelector('.pd-app-shell.is-settings-open') && getComputedStyle(document.querySelector('${button}')).opacity==='0'`, 'Search is a floating widget without a backdrop, duplicate field or modal lock');
 	await review.waitFor(`document.querySelectorAll('.pd-search-result').length>0`);
 	await review.screenshot('command-center-picker');
 	await review.viewport(900, 900);
@@ -76,6 +76,16 @@ export default async function commandCenterScenarios(review) {
 	await review.key('Escape');
 	await review.waitFor(`!document.querySelector('${dialog}')`);
 	await review.assert(`document.activeElement===document.querySelector('${button}')`, 'Escape restores focus to the title-bar search button');
+	await review.click('.pd-composer-shell textarea');
+	await review.key('k', { ctrl: true });
+	await review.waitFor(`document.activeElement===document.querySelector('${input}')`);
+	await review.fill(input, '> 设置');
+	await review.waitFor(`document.querySelector('.pd-search-result')?.textContent.includes('设置')`);
+	await review.key('Enter');
+	await review.waitFor(`Boolean(document.querySelector('.pd-settings-dialog')) && !document.querySelector('${dialog}')`);
+	await review.key('Escape');
+	await review.waitFor(`!document.querySelector('.pd-settings-dialog')`);
+	await review.assert(`document.activeElement===document.querySelector('.pd-composer-shell textarea')`, 'Closing Settings opened by a search command returns to the composer');
 	await review.click(button);
 	await review.waitFor(`Boolean(document.querySelector('${dialog}'))`);
 	await review.click('.pd-composer-shell textarea');
