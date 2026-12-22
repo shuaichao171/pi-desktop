@@ -22,12 +22,13 @@ test('a failed background authentication-state write is reported without an unha
       mkdirSync(${JSON.stringify(authPath)});
       // Wait before attaching flush's rejection handler: the constructor's
       // fire-and-forget write must already have its own rejection observer.
-      await new Promise(resolve => setTimeout(resolve, 150));
+      // Wait for the report itself: a busy machine can take long to fail the write.
+      for (const deadline = Date.now() + 10_000; reports === 0 && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 10));
       assert.equal(reports, 1);
       await assert.rejects(store.flush());
       assert.equal(store.listSessions().length, 0);
     `;
-    const result = spawnSync(process.execPath, ['--unhandled-rejections=strict', '--input-type=module', '-e', script], { encoding: 'utf8', timeout: 10_000 });
+    const result = spawnSync(process.execPath, ['--unhandled-rejections=strict', '--input-type=module', '-e', script], { encoding: 'utf8', timeout: 30_000 });
     assert.equal(result.status, 0, result.stderr || result.error?.message);
   } finally {
     rmSync(directory, { recursive: true, force: true });

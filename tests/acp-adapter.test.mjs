@@ -726,7 +726,8 @@ test('steering: input sent mid-turn splits the transcript and the newer turn rep
 	try {
 		assert.equal(conversation.canSteer, false, 'nothing is running yet');
 		const first = conversation.prompt({ text: 'slow please' });
-		await until(() => conversation.canSteer, 'the first prompt is running');
+		// Steering is possible once the prompt is sent; the text to split off arrives later.
+		await until(() => conversation.canSteer && r.events.some((event) => event.assistantMessageEvent?.delta === 'working'), 'the first prompt has answered');
 		const started = [];
 		const second = conversation.steer({ text: 'go instead', onStarted: () => started.push('go') });
 		assert.deepEqual(started, ['go'], 'the steered message is in the transcript at once');
