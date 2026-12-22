@@ -189,6 +189,8 @@ const MAX_TOOL_DETAIL_CHARS = 48000;
 const MAX_TOOL_RESULT_IMAGES = 8;
 const MAX_THINKING_CHARS = 48000;
 const THINKING_UPDATE_INTERVAL_MS = 80;
+/** Reply tokens arriving within one window travel as a single delta: every event costs an IPC hop and a render. */
+const TEXT_UPDATE_INTERVAL_MS = 50;
 /** Timeline entries sent in the ready payload; older history loads page-by-page. */
 const READY_HISTORY_LIMIT = 400;
 /** Bound attachment data in every history/snapshot payload, prioritizing recent messages. */
@@ -539,6 +541,8 @@ class SingleAgentService {
 	private assistantId: string | null = null;
 	private pendingThinking: Extract<AgentUiEvent, { type: 'assistant-thinking' }> | null = null;
 	private thinkingTimer: ReturnType<typeof setTimeout> | null = null;
+	private pendingText: { id: string; delta: string } | null = null;
+	private textTimer: ReturnType<typeof setTimeout> | null = null;
 	private idCounter = 0;
 	private timelineOrder = 0;
 	private readonly toolTitles = new Map<string, string>();
@@ -3193,6 +3197,7 @@ class SingleAgentService {
 		this.pluginReloadError = null;
 		this.pluginModelError = null;
 		this.clearPendingThinking();
+		this.clearPendingText();
 		this.contextRefreshSession = null;
 		this.queueRefreshSession = null;
 		this.queuedMessages = [];
@@ -3215,6 +3220,8 @@ class SingleAgentService {
 	}
 
 	private fire(event: AgentUiEvent): void {
+		// Waiting tokens precede whatever happens next, so consumers see the original order.
+		this.flushPendingText();
 		this.reduce(event);
 		this.emit({ sequence: ++this.sequence, event });
 	}
@@ -3529,6 +3536,40 @@ class SingleAgentService {
 		this.pendingThinking = null;
 	}
 
+	private clearPendingText(): void {
+		if (this.textTimer) clearTimeout(this.textTimer);
+		this.textTimer = null;
+		this.pendingText = null;
+	}
+
+	/** Snapshots exclude waiting tokens: the delta that carries them always has a later sequence. */
+	private flushPendingText(): void {
+		const pending = this.pendingText;
+		if (!pending) return;
+		this.pendingText = null;
+		this.fire({ type: 'assistant-delta', ...pending });
+	}
+
+	/** The first token shows at once; the ones that follow within the window are joined. */
+	private publishText(id: string, delta: string): void {
+		if (!this.textTimer) {
+			this.fire({ type: 'assistant-delta', id, delta });
+			this.scheduleTextWindow();
+			return;
+		}
+		if (this.pendingText && this.pendingText.id !== id) this.flushPendingText();
+		this.pendingText = { id, delta: (this.pendingText?.delta ?? '') + delta };
+	}
+
+	private scheduleTextWindow(): void {
+		this.textTimer = setTimeout(() => {
+			this.textTimer = null;
+			if (!this.pendingText) return;
+			this.flushPendingText();
+			this.scheduleTextWindow();
+		}, TEXT_UPDATE_INTERVAL_MS);
+	}
+
 	/** Retain only a bounded, renderer-safe projection while coalescing token updates. */
 	private publishThinking(thinking: UiThinkingOutput, immediate: boolean): void {
 		if (!this.assistantId) return;
@@ -3552,6 +3593,7 @@ class SingleAgentService {
 	private finishInterruptedAssistant(failure?: string, info?: UiAgentError): void {
 		if (!this.assistantId) return;
 		const id = this.assistantId;
+		this.flushPendingText();
 		const message = this.state.messages.find((item) => item.id === id);
 		this.assistantId = null;
 		this.clearPendingThinking();
@@ -3662,7 +3704,7 @@ class SingleAgentService {
 			case 'message_update': {
 				const sub = event.assistantMessageEvent;
 				if (sub.type === 'text_delta' && this.assistantId) {
-					this.fire({ type: 'assistant-delta', id: this.assistantId, delta: sub.delta });
+					this.publishText(this.assistantId, sub.delta);
 				} else if ((sub.type === 'thinking_start' || sub.type === 'thinking_delta' || sub.type === 'thinking_end') && this.assistantId) {
 					const thinkingStatus = sub.type === 'thinking_end' ? 'done' : 'streaming';
 					const thinking = assistantThinking(sub.partial, thinkingStatus);

@@ -1,7 +1,9 @@
-import { memo } from 'react';
+import { Fragment, memo, useContext, useRef } from 'react';
 import Markdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { parseResultFileReference, remarkResultFiles } from '../resultFileReferences';
+import { StreamingContentContext } from '../streamingContent';
+import { splitStreamingMarkdown } from '../streamingMarkdown';
 import { remarkWindowsPathEscapes } from '../windowsPathEscapes';
 import { renderMarkdownPre } from './CodeBlock';
 import { MarkdownImage } from './MarkdownImage';
@@ -20,8 +22,17 @@ function urlTransform(url: string, key: string): string {
   return defaultUrlTransform(url);
 }
 
+const MarkdownPiece = memo(function MarkdownPiece({ children }: { children: string }) {
+  return <Markdown remarkPlugins={plugins} components={components} urlTransform={urlTransform}>{children}</Markdown>;
+});
+
 /** Streaming and highlight re-renders are frequent; identical text must not re-run remark. */
 export const ConversationMarkdown = memo(function ConversationMarkdown({ children, baseFilePath }: { children: string; baseFilePath?: string }) {
-  const markdown = <Markdown remarkPlugins={plugins} components={components} urlTransform={urlTransform}>{children}</Markdown>;
-  return baseFilePath ? <FilePreviewBaseContext.Provider value={baseFilePath}>{markdown}</FilePreviewBaseContext.Provider> : markdown;
+  // A streamed reply keeps its pieces once it settles: merging them would remount finished blocks.
+  const streaming = useContext(StreamingContentContext);
+  const streamed = useRef(streaming);
+  if (streaming) streamed.current = true;
+  const pieces = streamed.current ? splitStreamingMarkdown(children) : [children];
+  const markdown = pieces.map((piece, index) => <Fragment key={index}>{index > 0 && '\n'}<MarkdownPiece>{piece}</MarkdownPiece></Fragment>);
+  return baseFilePath ? <FilePreviewBaseContext.Provider value={baseFilePath}>{markdown}</FilePreviewBaseContext.Provider> : <>{markdown}</>;
 });
