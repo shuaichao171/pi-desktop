@@ -2639,15 +2639,27 @@ class SingleAgentService {
 		await this.ensureAcp(session).setModel(id);
 		this.acpModelId = id;
 		this.saveAgentSettings(session, { model: id });
-		// Switching between Orchestrator presets syncs the planner family in Antigravity settings.json.
-		if (binding.agentId === 'antigravity' && isAntigravityOrchestratorModel(previousModelId) && isAntigravityOrchestratorModel(id) && previousModelId !== id) {
+		// Entering or switching Orchestrator presets keeps Antigravity settings.json aligned
+		// with the chosen preset family (and heals stale/renamed planner labels), while
+		// preserving custom non-preset planners when re-entering from a standalone model.
+		if (binding.agentId === 'antigravity' && isAntigravityOrchestratorModel(id) && previousModelId !== id) {
 			const orchestrator = this.antigravityOrchestratorDescriptor();
 			const config = binding.config ?? this.agents.get(binding.agentId);
 			if (orchestrator && config) {
-				const syncedPlanner = plannerForOrchestratorPreset(id, orchestrator.planner.currentValue, orchestrator.models);
-				if (syncedPlanner && syncedPlanner !== orchestrator.planner.currentValue) {
-					writeAntigravityOrchestratorSettings(antigravitySettingsPath(config), { planner: syncedPlanner });
-					this.scheduleOrchestratorRestart();
+				const settingsFile = antigravitySettingsPath(config);
+				const saved = readAntigravityOrchestratorSettings(settingsFile);
+				const switchingPresets = isAntigravityOrchestratorModel(previousModelId);
+				const savedValid = Boolean(saved.planner && orchestrator.models.some((model) => model.variants.some((variant) => variant.value === saved.planner)));
+				const savedPreset = saved.planner
+					? orchestratorPresetForPlanner(saved.planner, this.acpModels.map((model) => model.id))
+					: null;
+				const shouldSync = switchingPresets || Boolean(saved.planner && (!savedValid || (savedPreset !== null && savedPreset !== id)));
+				if (shouldSync) {
+					const syncedPlanner = plannerForOrchestratorPreset(id, saved.planner ?? orchestrator.planner.currentValue, orchestrator.models);
+					if (syncedPlanner && syncedPlanner !== saved.planner && (saved.planner !== undefined || syncedPlanner !== orchestrator.planner.currentValue)) {
+						writeAntigravityOrchestratorSettings(settingsFile, { planner: syncedPlanner });
+						this.scheduleOrchestratorRestart();
+					}
 				}
 			}
 		}
@@ -2693,14 +2705,18 @@ class SingleAgentService {
 			if (!valid) throw new Error('选项值不可用：' + value);
 			const role = optionId === ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION ? 'planner' : 'executor';
 			const current = role === 'planner' ? orchestrator.planner.currentValue : orchestrator.executor.currentValue;
-			if (current !== value) {
-				writeAntigravityOrchestratorSettings(antigravitySettingsPath(config), { [role]: value });
-				if (role === 'planner') {
-					const nextPreset = orchestratorPresetForPlanner(value, this.acpModels.map((model) => model.id));
-					if (nextPreset && nextPreset !== this.acpModelId) {
-						this.acpModelId = nextPreset;
-						this.saveAgentSettings(session, { model: nextPreset });
-					}
+			const settingsFile = antigravitySettingsPath(config);
+			const savedValue = readAntigravityOrchestratorSettings(settingsFile)[role];
+			const nextPreset = role === 'planner'
+				? orchestratorPresetForPlanner(value, this.acpModels.map((model) => model.id))
+				: null;
+			const settingsChanged = savedValue !== value;
+			const presetChanged = Boolean(nextPreset && nextPreset !== this.acpModelId);
+			if (current !== value || settingsChanged || presetChanged) {
+				if (settingsChanged) writeAntigravityOrchestratorSettings(settingsFile, { [role]: value });
+				if (presetChanged && nextPreset) {
+					this.acpModelId = nextPreset;
+					this.saveAgentSettings(session, { model: nextPreset });
 				}
 				this.scheduleOrchestratorRestart();
 				this.fire({ type: 'model', ...this.selection(session) });

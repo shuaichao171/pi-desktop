@@ -18,10 +18,15 @@ const EFFORT_PATTERN = /^(.+?)\s+\((Low|Medium|High|XHigh|Max)\)$/i;
 const EFFORT_ORDER: Record<string, number> = { '': 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
 const EFFORT_DISPLAY: Record<string, string> = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra', max: 'Max' };
 
-const PRESET_TO_BASE_MODEL: Record<string, string[]> = {
-	'gemini-pro-orchestrator-neon': ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Argon'],
-	'gemini-pro-orchestrator': ['Gemini 4 Carbon', 'Gemini 4 Neon', 'Gemini 4 Argon'],
-	'gemini-pro-orchestrator-argon': ['Gemini 4 Argon', 'Gemini 4 Carbon', 'Gemini 4 Neon'],
+/** Normalize optional Gemini generation numbers ("Gemini 4 Neon" -> "gemini neon") for catalog matching. */
+function canonicalModelKey(name: string): string {
+	return name.trim().replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, 'Gemini ').toLowerCase();
+}
+
+const PRESET_TO_BASE_MODEL: Record<string, readonly string[]> = {
+	'gemini-pro-orchestrator-neon': ['Gemini Neon', 'Gemini Carbon', 'Gemini Argon'],
+	'gemini-pro-orchestrator': ['Gemini Carbon', 'Gemini Neon', 'Gemini Argon'],
+	'gemini-pro-orchestrator-argon': ['Gemini Argon', 'Gemini Carbon', 'Gemini Neon'],
 };
 
 /** Whether an Antigravity ACP model ID selects Orchestrator mode. */
@@ -137,7 +142,8 @@ export function parseAntigravityOrchestratorModels(variantModels: readonly UiAge
 
 function pickDefaultVariant(models: readonly UiAgentOrchestratorModel[], preferredNames: readonly string[], preferredEffort = 'high'): string {
 	for (const target of preferredNames) {
-		const model = models.find((item) => item.name.toLowerCase() === target.toLowerCase());
+		const targetKey = canonicalModelKey(target);
+		const model = models.find((item) => canonicalModelKey(item.name) === targetKey);
 		if (model && model.variants.length) {
 			return (
 				model.variants.find((variant) => variant.effort === preferredEffort)
@@ -168,7 +174,7 @@ export function buildAntigravityOrchestratorConfig(input: {
 	if (!models.length) return null;
 	const plannerPrefs = PRESET_TO_BASE_MODEL[input.modelId ?? ''] ?? PRESET_TO_BASE_MODEL['gemini-pro-orchestrator-neon']!;
 	const defaultPlanner = pickDefaultVariant(models, plannerPrefs, 'high');
-	const defaultExecutor = pickDefaultVariant(models, ['Gemini 4 Hydrogen', 'Gemini 3.8 Flash'], 'high');
+	const defaultExecutor = pickDefaultVariant(models, ['Gemini Hydrogen', 'Gemini Flash'], 'high');
 	return {
 		planner: {
 			currentValue: hasVariant(models, input.settings.planner) ? input.settings.planner : defaultPlanner,
@@ -187,9 +193,9 @@ export function orchestratorPresetForPlanner(plannerValue: string, availablePres
 	const check = (prefix: RegExp, presetId: string) =>
 		prefix.test(plannerValue) && availablePresetIds.includes(presetId) ? presetId : null;
 	return (
-		check(/^Gemini 4 Neon\b/i, 'gemini-pro-orchestrator-neon')
-		?? check(/^Gemini 4 Carbon\b/i, 'gemini-pro-orchestrator')
-		?? check(/^Gemini 4 Argon\b/i, 'gemini-pro-orchestrator-argon')
+		check(/^Gemini(?:\s+\d+(?:\.\d+)?)?\s+Neon\b/i, 'gemini-pro-orchestrator-neon')
+		?? check(/^Gemini(?:\s+\d+(?:\.\d+)?)?\s+Carbon\b/i, 'gemini-pro-orchestrator')
+		?? check(/^Gemini(?:\s+\d+(?:\.\d+)?)?\s+Argon\b/i, 'gemini-pro-orchestrator-argon')
 	);
 }
 
@@ -201,7 +207,8 @@ export function plannerForOrchestratorPreset(
 ): string | null {
 	const targetBase = PRESET_TO_BASE_MODEL[presetId]?.[0];
 	if (!targetBase) return null;
-	const targetModel = models.find((item) => item.name.toLowerCase() === targetBase.toLowerCase());
+	const targetKey = canonicalModelKey(targetBase);
+	const targetModel = models.find((item) => canonicalModelKey(item.name) === targetKey);
 	if (!targetModel || !targetModel.variants.length) return null;
 	const currentEffort = currentPlanner ? (EFFORT_PATTERN.exec(currentPlanner)?.[2]?.toLowerCase() ?? 'high') : 'high';
 	const chosen =
