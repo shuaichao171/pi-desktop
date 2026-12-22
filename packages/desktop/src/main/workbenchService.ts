@@ -123,6 +123,8 @@ export class WorkbenchService {
 	private readonly emit: (event: WorkspaceCommandEvent) => void;
 	private safeHooksPath: string | null = null;
 	private readonly nicknameStore: ProjectNicknameStore | null;
+	/** Directories whose push destination was shown while they were open. */
+	private readonly pushPreviewCwds = new Set<string>();
 
 	constructor(
 		getWorkspace: () => string,
@@ -597,14 +599,17 @@ export class WorkbenchService {
 	async gitSync(action: 'fetch' | 'pull' | 'push', expected?: WorkspaceGitPushExpectation): Promise<WorkspaceGitSyncResult | void> {
 		if (action !== 'fetch' && action !== 'pull' && action !== 'push') throw new Error('Git 同步操作无效');
 		const generation = this.commandGeneration;
-		const approvedCwd = this.getWorkspace();
+		const currentCwd = this.getWorkspace();
 		if (expected !== undefined && (!expected || typeof expected !== 'object' || Array.isArray(expected) || action !== 'push'
-			|| typeof expected.cwd !== 'string' || expected.cwd !== approvedCwd
+			|| typeof expected.cwd !== 'string' || (expected.cwd !== currentCwd && !this.pushPreviewCwds.has(expected.cwd))
 			|| typeof expected.branch !== 'string' || !expected.branch || expected.branch.length > 1024
 			|| typeof expected.head !== 'string' || !/^[a-f0-9]{7,64}$/i.test(expected.head)
 			|| !expected.target || typeof expected.target !== 'object'
 			|| !['remote', 'url', 'ref', 'fingerprint'].every(key => typeof expected!.target[key as keyof WorkspaceGitPushTarget] === 'string'))) throw new Error('工作区或推送预览已变化，请刷新提交窗口后重试');
 		const singleBranchConfirmed = expected !== undefined;
+		// A confirmed push is bound to the previewed directory, commit and destination.
+		// It keeps running there after the user switches to another project.
+		const approvedCwd = expected?.cwd ?? currentCwd;
 		expected = expected ? { ...expected, target: { ...expected.target } } : undefined;
 		const root = await this.workspaceRoot(approvedCwd);
 		const prefix = this.gitPrefix(root);
@@ -624,7 +629,7 @@ export class WorkbenchService {
 			if (!tracking?.upstream) throw new Error('当前分支没有上游分支，无法拉取');
 			args = ['pull', '--ff-only', '--no-rebase'];
 		} else throw new Error('推送预览无效，请刷新后重试');
-		if (generation !== this.commandGeneration || approvedCwd !== this.getWorkspace()) throw new Error('工作区已切换，请重试');
+		if (!singleBranchConfirmed && (generation !== this.commandGeneration || approvedCwd !== this.getWorkspace())) throw new Error('工作区已切换，请重试');
 		try {
 			await execFileAsync('git', [...prefix, ...args], { timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true, env: { ...SAFE_GIT_ENV, GIT_TERMINAL_PROMPT: '0' } });
 		} catch (error) {
@@ -662,6 +667,7 @@ export class WorkbenchService {
 		if (current !== branch) throw new Error('分支已变化，请刷新提交窗口后重试');
 		const { target } = await this.gitPushDestination(prefix, branch, true);
 		if (cwd !== this.getWorkspace() || generation !== this.commandGeneration) throw new Error('工作区已切换，请重试');
+		this.pushPreviewCwds.add(cwd);
 		return target;
 	}
 

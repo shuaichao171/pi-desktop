@@ -29,7 +29,7 @@ async function fixture(t) {
   return { root, work, remote, git, remoteGit, service, head, expected, refreshTarget: async () => { expected.target = await service.gitPushTarget(work, 'main'); }, setCwd: value => { cwd = value; } };
 }
 
-test('approved push retries reject a changed workspace, branch or commit before publishing', async t => {
+test('approved push retries reject a changed branch or commit and unknown directories before publishing', async t => {
   const f = await fixture(t);
   // A failed publication must not turn a retry into approval of a different branch.
   f.git('remote', 'set-url', 'origin', join(f.root, 'missing.git'));
@@ -42,7 +42,8 @@ test('approved push retries reject a changed workspace, branch or commit before 
   writeFileSync(join(f.work, 'a.txt'), 'advanced\n'); f.git('commit', '-qam', 'advanced');
   await assert.rejects(f.service.gitSync('push', f.expected), /分支或提交已变化/);
   f.setCwd(f.root);
-  await assert.rejects(f.service.gitSync('push', f.expected), /工作区或推送预览已变化/);
+  await assert.rejects(f.service.gitSync('push', f.expected), /分支或提交已变化/);
+  await assert.rejects(f.service.gitSync('push', { ...f.expected, cwd: f.remote }), /工作区或推送预览已变化/, 'a directory that was never previewed is refused');
   f.setCwd(f.work);
   await assert.rejects(f.service.gitSync('push', { ...f.expected, head: 'deadbeefdead' }), /分支或提交已变化/);
   f.git('switch', '--detach', '-q', f.head);
@@ -325,3 +326,18 @@ for (const approved of [true, false]) {
     assert.equal(f.remoteGit('rev-parse', 'refs/heads/main'), f.head, 'network publication has completed despite local configuration failure');
   });
 }
+
+test('an approved push completes in its own project after the user switches away', async t => {
+  const f = await fixture(t);
+  const approve = f.service.gitApprovedPush.bind(f.service);
+  f.service.gitApprovedPush = async (...args) => {
+    const approved = await approve(...args);
+    // The app resets workspace services whenever another project is activated.
+    f.setCwd(f.root); await f.service.reset();
+    return approved;
+  };
+  await f.service.gitSync('push', f.expected);
+  assert.equal(f.remoteGit('rev-parse', 'refs/heads/main'), f.head);
+  await f.service.gitSync('push', f.expected);
+  await assert.rejects(f.service.gitPushTarget(f.work, 'main'), /工作区或分支已变化/);
+});

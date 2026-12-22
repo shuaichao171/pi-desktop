@@ -26,6 +26,7 @@ import { ExtensionDialogHost, useExtensionRequestPending, useAnyExtensionRequest
 import { UpdateNotice } from './UpdateNotice';
 import { OperationFeedback } from './OperationFeedback';
 import { OPEN_BACKUP_SETTINGS_EVENT } from '../cloudSyncTasks';
+import { OPEN_COMMIT_DIALOG_EVENT } from '../gitTasks';
 import { PageLoading } from './PageLoading';
 import { FolderProjectDropZone } from './FolderProjectDropZone';
 import { ResultFilePreviewDialogRoot } from './ResultFilePreviewDialog';
@@ -591,6 +592,12 @@ export function AppShell() {
 	const branchCount = useMemo(() => branchTree ? buildConversationTreeIndex(branchTree).leafCount : 0, [branchTree]);
 
 	const [commitOpen, setCommitOpen] = useState(false);
+	// A failed background commit hands its message back to the dialog.
+	useEffect(() => {
+		const openCommit = () => { setSettingsOpen(false); setMainView('chat'); setCommitOpen(true); };
+		window.addEventListener(OPEN_COMMIT_DIALOG_EVENT, openCommit);
+		return () => window.removeEventListener(OPEN_COMMIT_DIALOG_EVENT, openCommit);
+	}, []);
 	// Split panes are native views stacked above this page: they show only while
 	// the chat is the visible page and nothing of the main window overlays them.
 	const { paneIds, hostRef: splitPaneHostRef } = useSplitPaneRegions(!paneMode && !paiMode,

@@ -7,7 +7,7 @@ import { useChatStore } from '../packages/ui/src/store.ts';
 import { operationFeedback, runWithFeedback } from '../packages/ui/src/operationFeedback.ts';
 import { deleteSessionInBackground, deleteSessionsInBackground, subscribeSessionDeleteSettled, subscribeSessionDeleteStarted } from '../packages/ui/src/sessionBulkDelete.ts';
 import { pluginTasks, runPluginMutationInBackground } from '../packages/ui/src/pluginTasks.ts';
-import { gitTasks, runCreateWorktreeInBackground, runDeliveryPushInBackground, runDraftPrInBackground, runGitCommitInBackground, runGitPushOnlyInBackground } from '../packages/ui/src/gitTasks.ts';
+import { gitTasks, OPEN_COMMIT_DIALOG_EVENT, runCreateWorktreeInBackground, runDeliveryPushInBackground, runDraftPrInBackground, runGitCommitInBackground, runGitPushOnlyInBackground } from '../packages/ui/src/gitTasks.ts';
 import { mcpTasks, runMcpRemoveInBackground, runMcpSaveInBackground } from '../packages/ui/src/mcpTasks.ts';
 import { cloudSyncTasks, OPEN_BACKUP_SETTINGS_EVENT, runCloudSyncInBackground } from '../packages/ui/src/cloudSyncTasks.ts';
 
@@ -712,6 +712,30 @@ test('gitTasks omits dead retry for stale commit preview errors and guards workt
 	const staleNotice = operationFeedback.getSnapshot().find((n) => n.id === 'git-commit:/repo:stale-1');
 	assert.equal(staleNotice?.kind, 'error');
 	assert.equal(staleNotice?.retry, undefined, 'does not offer dead retry for invalidated preview');
+
+	// The dialog closed before the commit ran, so the notice leads back to it with the written message.
+	assert.deepEqual(gitTasks.commitDraft('/repo'), { message: 'msg', scope: 'all' });
+	const opened = [], switched = [], { switchWorkspace } = useChatStore.getState();
+	const previousWindow = globalThis.window;
+	globalThis.window = new EventTarget();
+	window.addEventListener(OPEN_COMMIT_DIALOG_EVENT, () => opened.push(useChatStore.getState().cwd));
+	try {
+		useChatStore.setState({ cwd: '/elsewhere', switchWorkspace: async cwd => { switched.push(cwd); useChatStore.setState({ cwd }); } });
+		await staleNotice.action.run();
+	} finally {
+		useChatStore.setState({ switchWorkspace });
+		if (previousWindow === undefined) delete globalThis.window; else globalThis.window = previousWindow;
+	}
+	assert.deepEqual(switched, ['/repo'], 'returns to the project that was being committed');
+	assert.deepEqual(opened, ['/repo']);
+	assert.equal(operationFeedback.getSnapshot().some((n) => n.id === 'git-commit:/repo:stale-1'), false);
+	gitTasks.updateCommitDraft('/repo', { message: 'edited' });
+	gitTasks.updateCommitDraft('/unrelated', { message: 'never failed' });
+	assert.deepEqual(gitTasks.commitDraft('/repo'), { message: 'edited', scope: 'all' });
+	assert.equal(gitTasks.commitDraft('/unrelated'), undefined);
+	api.commitWorkspacePreview = async () => 'abc123';
+	assert.equal(await runGitCommitInBackground({ api, preview: { id: 'fresh-1', cwd: '/repo', branch: 'main', scope: 'all', files: [] }, message: 'edited', withPush: false }), true);
+	assert.equal(gitTasks.commitDraft('/repo'), undefined, 'a successful commit clears the kept message');
 
 	// Worktree open-task action ignores overlapping clicks.
 	let finishSwitch;

@@ -242,6 +242,9 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			draftsRef.current.set(from, draft);
 			draft = restoreSubmittedDraft(draftsRef.current, from, transfer.draft);
 		}
+		// A move that was undone returns the newer version of the draft it had copied.
+		const outdated = transfer.replaces && draftsRef.current.get(to);
+		if (outdated && outdated.text === transfer.replaces!.text && outdated.attachments.length === transfer.replaces!.attachments.length) draftsRef.current.delete(to);
 		if (background) draft = restoreSubmittedDraft(draftsRef.current, to, draft);
 		draftsRef.current.set(to, draft);
 		transferredScopes.current.set(to, transfer.to);
@@ -265,7 +268,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		handledDraftTransfers.current.add(transfer.requestId);
 		if (background) {
 			if (currentKeyRef.current === to) { textRef.current = draft.text; attachmentsRef.current = draft.attachments; setText(draft.text); setAttachments(draft.attachments); }
-			if (draft !== transfer.relocatedDraft) persistTransferredDraft(to);
+			if (transfer.replaces || draft !== transfer.relocatedDraft) persistTransferredDraft(to);
 		}
 	}
 	useLayoutEffect(() => {

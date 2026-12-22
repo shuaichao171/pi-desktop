@@ -22,7 +22,7 @@ import type { UiSessionDeleteBatchResult, UiSideChatParent } from '@pidesktop/sh
 import { guardExternalNavigation } from './externalLinks';
 import { InterruptedRunTracker, isRunningRuntime } from './interruptedRuns';
 import { hostedHeldSessionPaths, isPaiSender, isPaiWindow, isPaneSender, paiHeldSessionPaths, paiSlotForSender, paiWindowSlots, paneHeldSessionPaths, paneSlotForSender, paneSlots, registerPaiWindowSlot, unregisterPaiWindowSlot } from './paiWindows';
-import { initSplitPanes, openSplitPane, prepareSideChatsForMove, releaseSideChatPane, closeSplitPane, setPaneBounds, setPaneHidden, describePanes, notifyPaneRendererReady, disposeAllPanes, panePendingDialogRequests, paneById, paneIdsFor, resolvePanePendingDialog } from './splitPanes';
+import { closeSideChatsForDeletion, initSplitPanes, openSplitPane, prepareSideChatsForMove, releaseSideChatPane, closeSplitPane, setPaneBounds, setPaneHidden, describePanes, notifyPaneRendererReady, disposeAllPanes, panePendingDialogRequests, paneById, paneIdsFor, resolvePanePendingDialog } from './splitPanes';
 import { getAppLocale, setAppLocale } from './appLocale';
 import { appIconPath, destroyAppTray, invalidateAppTrayData, updateAppTrayMenu } from './tray';
 import { updateService } from './updateService';
@@ -2585,6 +2585,14 @@ export function registerIpc(options: {
 	// Between the copy and the renderer's handoff, a new writer at the source
 	// would be invisible in the destination. Retire the guard on commit or rollback.
 	const movingParents = new Map<string, { source: string; target: string; cwd: string }>();
+	/** Either copy ends the move, also when it could not be deleted and stays as an ordinary conversation. */
+	function releaseMovingParent(path: string): void {
+		for (const [id, move] of movingParents) if (move.source === path || move.target === path) movingParents.delete(id);
+	}
+	async function prepareDeletion(path: string, owner: string): Promise<string | null> {
+		try { return await agentService.prepareSessionDeletion(path, owner); }
+		catch (error) { releaseMovingParent(path); throw error; }
+	}
 	// Automatic project assignment: the first message of a temporary conversation named
 	// a folder the user then chose to open as a project. The transcript is copied into
 	// that project; the renderer hands off the draft before deleting the source.
@@ -2891,11 +2899,14 @@ export function registerIpc(options: {
 		// Deleting the loaded session is rejected: the renderer switches to a fresh one first (3.3).
 		const snapshot = await agentService.getSnapshot();
 		if (snapshot.sessionPath === target) throw new Error('不能删除当前打开的会话');
-		await agentService.prepareSessionDeletion(target, owner);
+		const sessionId = await prepareDeletion(target, owner);
+		let removed = false;
 		try {
+			if (sessionId) await closeSideChatsForDeletion({ cwd: owner, sessionId });
 			// Native pi semantics: deleting a conversation unlinks its transcript directly.
 			// There is no app trash and no recovery; only the file itself is removed.
 			await rm(target, { force: true });
+			removed = true;
 			sessionOwnerByPath.delete(target);
 			invalidateSessionListing(owner);
 			// The conversation is gone from here on. A leftover record must not report the
@@ -2913,10 +2924,13 @@ export function registerIpc(options: {
 				catch (error) { console.error('Failed to clean up after deleting a session:', error); }
 			}
 		} finally {
-			for (const [id, move] of movingParents) {
-				if (move.source === target || move.target === target) movingParents.delete(id);
+			releaseMovingParent(target);
+			try { await agentService.releaseSessionDeletion(target, removed); }
+			catch (error) {
+				if (!removed) throw error;
+				// Leftover side chat files must not report the deletion as failed either.
+				console.error('Failed to remove the side chats of a deleted session:', error);
 			}
-			await agentService.releaseSessionDeletion(target);
 		}
 	}));
 	handleRendererInvoke(IPC_CHANNELS.sessionDeleteBatch, async (event, paths: unknown) => {
@@ -2959,11 +2973,14 @@ export function registerIpc(options: {
 					if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再删除会话');
 					const snapshot = await agentService.getSnapshot();
 					if (snapshot.sessionPath !== null && workspaceKey(snapshot.sessionPath) === key) throw new Error('不能删除当前打开的会话');
-					await agentService.prepareSessionDeletion(target, owner);
+					const sessionId = await prepareDeletion(target, owner);
+					let removed = false;
 					try {
 						if (hostedHeldSessionPaths().some((entry) => workspaceKey(entry) === key)) throw new Error('会话已在窗格或小窗中打开，请先关闭后再删除');
 						if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再删除会话');
+						if (sessionId) await closeSideChatsForDeletion({ cwd: owner, sessionId });
 						await rm(target, { force: true });
+						removed = true;
 						// The unlink is irreversible, even if cleanup or releasing the reservation fails.
 						affectedOwners.add(owner);
 						deletedNormalized.push(target);
@@ -2972,11 +2989,9 @@ export function registerIpc(options: {
 						sessionOwnerByPath.delete(target);
 						conversationBranchStore().clear(target);
 						sideQuestionStore().clear(target);
-						for (const [id, move] of movingParents) {
-							if (move.source === target || move.target === target) movingParents.delete(id);
-						}
 					} finally {
-						await agentService.releaseSessionDeletion(target);
+						releaseMovingParent(target);
+						await agentService.releaseSessionDeletion(target, removed);
 					}
 				} catch (cause) {
 					if (outcomesByKey.get(key)?.ok) {

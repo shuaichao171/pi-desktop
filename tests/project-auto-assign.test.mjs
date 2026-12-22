@@ -444,3 +444,67 @@ test('no offer when the setting is off, the message has no folder, or the conver
 	assert.equal(useChatStore.getState().projectOffer, null);
 	assert.equal(host.prompts.length, 1);
 });
+
+for (const failing of ['workspace', 'session', 'interrupted']) {
+	test(`a copy that cannot be opened (${failing}) is retired so the move can be retried`, async t => {
+		const { bridge, calls, lists } = fixture();
+		const storage = attachDraftStorage(t, bridge);
+		const { switchWorkspace, switchSession, moveSessionToWorkspace } = bridge;
+		let broken = true, copies = 0;
+		bridge.moveSessionToWorkspace = async (path, target) => {
+			assert.equal(copies, 0, 'EEXIST');
+			copies += 1;
+			lists[project] = [{ ...lists[temporary][0], path: to.sessionPath }];
+			return moveSessionToWorkspace(path, target);
+		};
+		bridge.deleteSession = async path => {
+			calls.push(['delete', path]);
+			if (path === to.sessionPath) { copies -= 1; lists[project] = []; }
+		};
+		bridge.switchWorkspace = async target => {
+			await switchWorkspace(target);
+			if (broken && failing === 'workspace' && target === project) throw new Error('Folder unavailable');
+		};
+		bridge.switchSession = async path => {
+			if (broken && path === to.sessionPath) {
+				if (failing === 'session') throw new Error('Transcript unavailable');
+				if (failing === 'interrupted') { await useChatStore.getState().selectSession(temporary, source); return; }
+			}
+			return switchSession(path);
+		};
+		await useChatStore.getState().send(`${project} 审查项目`);
+		await tick();
+		useChatStore.getState().acceptProjectOffer();
+		await tick(); await tick();
+		const failed = useChatStore.getState();
+		assert.equal(copies, 0, 'the unopened copy is removed');
+		assert.equal(calls.some(call => call[0] === 'delete' && call[1] === source), false, 'the original stays');
+		assert.equal(failed.projectOffer?.state, 'failed');
+		assert.deepEqual([failed.cwd, failed.sessionPath], [temporary, source]);
+		assert.equal(failed.sessionsByWorkspace[project].length, 0);
+		assert.equal(failed.sessionsByWorkspace[temporary].some(row => row.path === source), true);
+		assert.equal(storage.getDraft(from).text, 'Next turn');
+
+		broken = false;
+		useChatStore.getState().acceptProjectOffer();
+		await tick(); await tick();
+		assert.equal(useChatStore.getState().sessionPath, to.sessionPath, 'the retry completes');
+		assert.equal(copies, 1);
+		assert.deepEqual(calls.at(-1), ['delete', source]);
+	});
+}
+
+test('text typed while the copy was opening returns to the original conversation', async t => {
+	const { bridge } = fixture();
+	attachDraftStorage(t, bridge);
+	const typed = { text: 'Next turn, continued', attachments: [] };
+	bridge.switchWorkspace = async target => { if (target === project) throw new Error('Folder unavailable'); };
+	const relocated = { text: 'Next turn', attachments: [picture, note] };
+	useChatStore.setState({ readMoveDraft: async scope => scope.sessionPath === to.sessionPath ? typed : relocated });
+	await useChatStore.getState().send(`${project} 审查项目`);
+	await tick();
+	useChatStore.getState().acceptProjectOffer();
+	await tick(); await tick();
+	const back = useChatStore.getState().backgroundDraftTransfers.at(-1);
+	assert.deepEqual([back.from, back.to, back.relocatedDraft, back.replaces], [to, from, typed, relocated]);
+});

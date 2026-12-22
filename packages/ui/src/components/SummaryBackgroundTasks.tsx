@@ -285,3 +285,8 @@ export function SummaryBackgroundTasks() {
 		</section>
 	);
 }
+
+/** The same list above the composer, for windows that never show the summary. */
+export function CompactBackgroundTasks() {
+	return <div className="pd-summary-card pd-compact-tasks"><SummaryBackgroundTasks /></div>;
+}

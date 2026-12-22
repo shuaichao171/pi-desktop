@@ -241,7 +241,7 @@ interface ChatState {
 	draftTransfer: { requestId: number; from: UiInputScope; to: UiInputScope } | null;
 	/** Deferred composer handoffs. Restore an undelivered first input (`draft`)
 	 *  or adopt a project move's already verified snapshot (`relocatedDraft`). */
-	backgroundDraftTransfers: Array<{ requestId: number; from: UiInputScope; to: UiInputScope; draft?: ComposerDraft; relocatedDraft?: ComposerDraft }>;
+	backgroundDraftTransfers: Array<{ requestId: number; from: UiInputScope; to: UiInputScope; draft?: ComposerDraft; relocatedDraft?: ComposerDraft; replaces?: ComposerDraft }>;
 	/** The mounted composer can have newer edits than its last successful save. */
 	readMoveDraft?(scope: UiInputScope, saved?: ComposerDraft): Promise<ComposerDraft | undefined>;
 	/** A project directory found in the first message of an unassigned conversation, shown above the composer. */
@@ -2870,6 +2870,42 @@ async function copyMoveDraft(bridge: AgentBridge, from: UiInputScope, to: UiInpu
 }
 
 /**
+ * The copy is on disk but could not be opened. Retire it and return to the
+ * source, so the conversation exists once and the move can be tried again.
+ */
+async function rollBackOpenedMove(bridge: AgentBridge, from: UiInputScope, to: UiInputScope, relocated: ComposerDraft): Promise<void> {
+	const source = from.sessionPath!, copy = to.sessionPath!;
+	// The source kept its own draft. Only bring back what was typed under the copy meanwhile.
+	const latest = await Promise.resolve(store.getState().readMoveDraft?.(to)).catch(() => undefined);
+	// The host may already have activated the target project, or even the copy,
+	// and it refuses to delete an open conversation.
+	const state = store.getState();
+	if (state.bridge !== bridge) return;
+	const returnToSource = () => store.getState().selectSession(from.cwd, source).catch(() => false);
+	const onSource = state.cwd === from.cwd && state.sessionPath === source;
+	if (!onSource) await returnToSource();
+	try { await bridge.deleteSession(copy); }
+	catch {
+		if (onSource && store.getState().bridge === bridge) {
+			await returnToSource();
+			await bridge.deleteSession(copy).catch(() => undefined);
+		}
+	}
+	if (store.getState().bridge !== bridge) return;
+	sessionConversationPreviews.delete(copy);
+	store.setState((current) => {
+		const rows = current.sessionsByWorkspace[to.cwd];
+		return {
+			...(rows ? { sessionsByWorkspace: { ...current.sessionsByWorkspace, [to.cwd]: rows.filter((item) => item.path !== copy) } } : {}),
+			...(latest && (latest.text !== relocated.text || latest.attachments !== relocated.attachments)
+				? { backgroundDraftTransfers: [...current.backgroundDraftTransfers, { requestId: -(++relocateDraftTransferSequence), from: to, to: from, relocatedDraft: latest, replaces: relocated }] }
+				: {}),
+		};
+	});
+	if (Object.hasOwn(store.getState().sessionsByWorkspace, to.cwd)) void store.getState().refreshWorkspaceSessions(to.cwd);
+}
+
+/**
  * Accepted moves complete in the background once their turn settles (transcript
  * complete on disk): copy into the project, seamlessly hand off if still open
  * (or finish quietly if the user switched away), and remove the temporary source.
@@ -2945,8 +2981,14 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 		completePendingMoveState(moveId, source, moved, { requestId: -(++relocateDraftTransferSequence), from, to, relocatedDraft });
 		try {
 			if (openInForeground) {
-				const opened = await store.getState().selectSession(moved.cwd, moved.path);
-				if (store.getState().bridge !== bridge || (!opened && store.getState().sessionPath === source)) return;
+				try {
+					const opened = await store.getState().selectSession(moved.cwd, moved.path);
+					if (store.getState().bridge !== bridge) return;
+					if (!opened && store.getState().sessionPath === source) throw new Error(translate('store.projectMoveInterrupted'));
+				} catch (error) {
+					if (store.getState().bridge === bridge) await rollBackOpenedMove(bridge, from, to, relocatedDraft);
+					throw error;
+				}
 			}
 			await syncMovedLoadedSession(bridge, source, moved);
 			await deleteRelocatedSource(bridge, source);

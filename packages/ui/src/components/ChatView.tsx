@@ -24,6 +24,7 @@ import { useChangesFind } from '../useChangesFind';
 import { createViewportOwnership } from '../viewportOwnership';
 import { RunStatusBar } from './RunStatusBar';
 import { ComposerContextBar } from './ComposerContextBar';
+import { CompactBackgroundTasks } from './SummaryBackgroundTasks';
 import { ProjectOfferBar } from './ProjectOfferBar';
 import { Icon } from './Icons';
 import { MessageItem } from './MessageItem';
@@ -875,6 +876,8 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 				<div className="pd-conversation-footer">
 					<GoalBeacon />
 					{!sideChat && <ProjectOfferBar />}
+					{/* Panes, side chats and the pai window have no conversation summary to list these in. */}
+					{compact && <CompactBackgroundTasks />}
 					<ExtensionWidgets placement="aboveEditor" />
 					<Composer header={showProjectBar ? <ComposerContextBar /> : undefined} onOpenModelManagement={onOpenModelManagement} />
 					<ExtensionWidgets placement="belowEditor" />

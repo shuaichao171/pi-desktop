@@ -19,7 +19,7 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	const [pushTarget, setPushTarget] = useState<WorkspaceGitPushTarget | null>(null);
 	const [pushTargetLoading, setPushTargetLoading] = useState(false);
 	const [pushTargetError, setPushTargetError] = useState<string | null>(null);
-	const [scope, setScope] = useState<CommitScope>('all');
+	const [scope, setScope] = useState<CommitScope>(() => gitTasks.commitDraft(cwd)?.scope ?? 'all');
 	const [revision, setRevision] = useState(0);
 	const [branches, setBranches] = useState<string[]>([]);
 	const actionLock = useRef(false);
@@ -27,7 +27,7 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	const [loading, setLoading] = useState(true);
 	const [working, setWorking] = useState<'branch' | null>(null);
 	const [, setGitTaskVersion] = useState(() => gitTasks.getVersion());
-	const [message, setMessage] = useState('');
+	const [message, setMessage] = useState(() => gitTasks.commitDraft(cwd)?.message ?? '');
 	const [notice, setNotice] = useState<{ tone: 'error' | 'info' | 'warning'; text: string } | null>(null);
 	const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 	const dialogRef = useRef<HTMLElement | null>(null);
@@ -168,9 +168,9 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 					</label>
 				</header>
 				<textarea id="pd-commit-message" ref={textareaRef} value={message} disabled={busy} rows={3} maxLength={4000}
-					aria-label={t('chat.commitMessageLabel')} placeholder={t('chat.commitPlaceholder')} onChange={event => { setMessage(event.target.value); }} />
+					aria-label={t('chat.commitMessageLabel')} placeholder={t('chat.commitPlaceholder')} onChange={event => { setMessage(event.target.value); gitTasks.updateCommitDraft(cwd, { message: event.target.value }); }} />
 				<div className="pd-commit-scope-row">
-					<label className="pd-commit-include-unstaged"><input type="checkbox" checked={scope === 'all'} disabled={busy || loading} onChange={event => { setLoading(true); setPreview(null); setScope(event.target.checked ? 'all' : 'stagedOnly'); }} />{t('chat.commitIncludeUnstaged')}</label>
+					<label className="pd-commit-include-unstaged"><input type="checkbox" checked={scope === 'all'} disabled={busy || loading} onChange={event => { setLoading(true); setPreview(null); const next = event.target.checked ? 'all' : 'stagedOnly'; setScope(next); gitTasks.updateCommitDraft(cwd, { scope: next }); }} />{t('chat.commitIncludeUnstaged')}</label>
 					{preview && <span className="pd-commit-diff" title={t('chat.commitFilesCount', { count: String(preview.files.length) })} aria-label={t('chat.commitDiffStats', { additions: String(preview.additions ?? 0), deletions: String(preview.deletions ?? 0) })}>
 						<span className="pd-commit-diff-additions">+{preview.additions ?? 0}</span><span className="pd-commit-diff-deletions">-{preview.deletions ?? 0}</span>
 					</span>}

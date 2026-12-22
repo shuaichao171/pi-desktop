@@ -1,5 +1,5 @@
 import type { AgentBridge, WorkspaceGitPushTarget } from '@pidesktop/shared';
-import type { GitDeliveryPreview, TaskWorktree, WorkbenchFeaturesBridge, WorkspaceCommitPreview } from '@pidesktop/shared/workbenchFeatures';
+import type { CommitScope, GitDeliveryPreview, TaskWorktree, WorkbenchFeaturesBridge, WorkspaceCommitPreview } from '@pidesktop/shared/workbenchFeatures';
 import { translate } from './i18n.ts';
 import { operationFeedback } from './operationFeedback.ts';
 import { useChatStore } from './store.ts';
@@ -10,6 +10,18 @@ const errorText = (cause: unknown): string => cause instanceof Error ? cause.mes
 const activeCommitKeys = new Set<string>();
 let stateVersion = 0;
 const stateListeners = new Set<() => void>();
+
+/** What the user had entered when a background commit failed, until one succeeds. */
+interface CommitDraft { message: string; scope: CommitScope }
+const commitDrafts = new Map<string, CommitDraft>();
+export const OPEN_COMMIT_DIALOG_EVENT = 'pd:open-commit-dialog';
+
+/** Return to the project whose commit failed and open its dialog with the kept message. */
+async function reopenCommitDialog(cwd: string): Promise<void> {
+	if (useChatStore.getState().cwd !== cwd) await useChatStore.getState().switchWorkspace(cwd);
+	if (useChatStore.getState().cwd !== cwd) return;
+	window.dispatchEvent(new Event(OPEN_COMMIT_DIALOG_EVENT));
+}
 
 function emitState(): void {
 	stateVersion += 1;
@@ -28,6 +40,12 @@ function releaseLock(key: string): void {
 }
 
 export const gitTasks = {
+	commitDraft: (cwd: string): Readonly<CommitDraft> | undefined => commitDrafts.get(cwd),
+	/** Edits in the reopened dialog replace the kept text, so closing it does not bring the old one back. */
+	updateCommitDraft(cwd: string, change: Partial<CommitDraft>) {
+		const draft = commitDrafts.get(cwd);
+		if (draft) commitDrafts.set(cwd, { ...draft, ...change });
+	},
 	getVersion: () => stateVersion,
 	subscribe(listener: () => void) {
 		stateListeners.add(listener);
@@ -193,12 +211,15 @@ export async function runGitCommitInBackground(options: {
 		}
 		operationFeedback.show({ id: noticeId, kind: 'pending', title: translate('operation.gitCommitting') });
 		committedHash = await api.commitWorkspacePreview({ id: preview.id, message: commitMessage });
+		commitDrafts.delete(preview.cwd);
 	} catch (cause) {
 		if (!isBridgeAlive(api, initialStoreBridge)) {
 			operationFeedback.dismiss(noticeId);
 			return false;
 		}
 		const message = errorText(cause);
+		// The dialog is already closed; this is the only copy of what the user wrote.
+		commitDrafts.set(preview.cwd, { message: options.message, scope: preview.scope });
 		operationFeedback.show({
 			id: noticeId,
 			kind: 'error',
@@ -212,7 +233,15 @@ export async function runGitCommitInBackground(options: {
 					}
 					return runGitCommitInBackground({ ...options, message: commitMessage });
 				},
-			} : {}),
+			} : {
+				action: {
+					label: translate('operation.gitReopenCommit'),
+					run: async () => {
+						if (isBridgeAlive(api, initialStoreBridge)) await reopenCommitDialog(preview.cwd);
+						operationFeedback.dismiss(noticeId);
+					},
+				},
+			}),
 		});
 		return false;
 	} finally {

@@ -683,6 +683,8 @@ test('moving a conversation waits for its own side chats without blocking naviga
       await seed(target, [busyChat.id, quietChat.id]);
       return pathOf(target);
     },
+    async prepareSessionDeletion(path) { return [source, other, target].find(parent => pathOf(parent) === path).sessionId; },
+    async releaseSessionDeletion(path, removed) { operations.push([path, removed]); },
   };
   const ipc = await import('../packages/desktop/src/main/ipc.ts?move-side-chats');
   const { closeSplitPane } = await import('../packages/desktop/src/main/splitPanes.ts');
@@ -712,7 +714,8 @@ test('moving a conversation waits for its own side chats without blocking naviga
     };
     const { paneId } = await bridge.openSideChat(parent, chat.id);
     const view = paneSlots().find(slot => slot.paneId === paneId).view;
-    return { paneId, view, init, status(next) { status = next; emit({ event: { type: 'status', status } }); } };
+    return { paneId, view, init, status(next) { status = next; emit({ event: { type: 'status', status } }); },
+      task(next) { emit({ event: { type: 'background-tasks', tasks: [{ taskId: 'server', status: next }] } }); } };
   }
   const busy = await open(source, busyChat);
   busy.status('busy');
@@ -723,6 +726,17 @@ test('moving a conversation waits for its own side chats without blocking naviga
   const unrelated = await open(other, unrelatedChat);
   unrelated.status('busy');
   await bridge.switchSession(pathOf(source));
+  // A development server never ends by itself: say so instead of waiting, whether it
+  // was already running or is started by the reply the move is waiting for.
+  quiet.task('running');
+  await assert.rejects(bridge.moveSessionToWorkspace(pathOf(source), project), /后台任务/);
+  quiet.task('completed');
+  const refused = assert.rejects(bridge.moveSessionToWorkspace(pathOf(source), project), /后台任务/);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  busy.task('running');
+  await refused;
+  busy.task('completed');
+  assert.deepEqual(operations, [], 'refusing a move neither copies nor closes anything');
   const moving = bridge.moveSessionToWorkspace(pathOf(source), project);
   let timer;
   try {
@@ -772,6 +786,17 @@ test('moving a conversation waits for its own side chats without blocking naviga
   assert.equal(reopened.init.sessionPath, chats[0].sessionPath);
   assert.equal(reopened.init.sideChatParentId, target.sessionId);
   assert.deepEqual(await bridge.describeSplitPanes(), []);
+
+  // Deleting a conversation takes its side chats along, so their panes are closed first.
+  await assert.rejects(bridge.deleteSession(pathOf(other)), /侧边聊天仍在运行/);
+  assert.equal(existsSync(pathOf(other)), true);
+  assert.deepEqual(operations.at(-1), [pathOf(other), false]);
+  unrelated.status('idle');
+  await bridge.deleteSession(pathOf(other));
+  assert.equal(existsSync(pathOf(other)), false);
+  assert.equal(unrelated.view.webContents.isDestroyed(), true);
+  assert.equal(reopened.view.webContents.isDestroyed(), false);
+  assert.deepEqual(operations.slice(-2), [unrelatedChat.id, [pathOf(other), true]]);
 });
 
 test('composer workspace selection creates a fresh session, including the first detach to home, while normal selection restores history', async (t) => {

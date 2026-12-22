@@ -260,11 +260,11 @@ async function withRenderer(run) {
 	});
 	try {
 		const { createChatStore, ChatStoreProvider } = await server.ssrLoadModule('/src/store.ts');
-		const { SummaryBackgroundTasks } = await server.ssrLoadModule('/src/components/SummaryBackgroundTasks.tsx');
+		const { CompactBackgroundTasks, SummaryBackgroundTasks } = await server.ssrLoadModule('/src/components/SummaryBackgroundTasks.tsx');
 		const { translate } = await server.ssrLoadModule('/src/i18n.ts');
-		const render = (store) => renderToStaticMarkup(createElement(ChatStoreProvider, { value: { ...store, getInitialState: () => store.getState() } }, createElement(SummaryBackgroundTasks)));
+		const render = (store, component = SummaryBackgroundTasks) => renderToStaticMarkup(createElement(ChatStoreProvider, { value: { ...store, getInitialState: () => store.getState() } }, createElement(component)));
 		const renderWithState = (patch) => { const store = createChatStore(); store.setState(patch); return render(store); };
-		await run({ render, renderWithState, translate, createChatStore });
+		await run({ render, renderWithState, translate, createChatStore, CompactBackgroundTasks, ssrLoadModule: server.ssrLoadModule.bind(server), renderElement: (store, element) => renderToStaticMarkup(createElement(ChatStoreProvider, { value: { ...store, getInitialState: () => store.getState() } }, element)), createElement });
 	} finally {
 		await server.close();
 	}
@@ -392,5 +392,25 @@ test('task bookkeeping follows its conversation: switching sessions never borrow
 		assert.equal(render(store), '');
 		emitFirst(makeTask({ taskId: 'bg-b', status: 'running' }));
 		assert.match(render(store), /data-task-id="bg-b"/);
+	});
+});
+
+test('panes, side chats and the pai window list background tasks above the composer, the main window does not repeat them', async () => {
+	await withRenderer(async ({ createChatStore, translate, ssrLoadModule, renderElement, createElement }) => {
+		const { ChatView } = await ssrLoadModule('/src/components/ChatView.tsx');
+		const state = {
+			bridge: { stopBackgroundTask: async () => true }, cwd: 'C:\\ws', sessionId: 's1', sessionPath: 'C:\\ws\\s1.jsonl', status: 'idle',
+			backgroundTasks: [makeTask({ taskId: 'bg-dev', note: '开发服务器', command: 'pnpm dev', status: 'running' })],
+		};
+		const view = (patch, props) => { const store = createChatStore(); store.setState({ ...state, ...patch }); return renderElement(store, createElement(ChatView, { onOpenModelManagement() {}, ...props })); };
+		for (const patch of [{}, { appInfo: { sideChat: true } }]) {
+			const html = view(patch, { compact: true });
+			const list = html.indexOf('pd-compact-tasks');
+			assert.ok(list > 0 && list < html.indexOf('pd-composer'), 'the list sits above the composer');
+			assert.ok(html.includes('开发服务器'));
+			assert.ok(html.includes(translate('bgTasks.stop')));
+		}
+		assert.ok(view({ backgroundTasks: [] }, { compact: true }).includes('<div class="pd-summary-card pd-compact-tasks"></div>'), 'the empty frame is hidden by :empty');
+		assert.ok(!view({}, {}).includes('pd-compact-tasks'));
 	});
 });

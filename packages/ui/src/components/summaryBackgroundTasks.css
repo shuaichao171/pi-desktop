@@ -237,3 +237,22 @@
 		animation: none;
 	}
 }
+
+/* Split panes, side chats and the pai window list tasks above the composer. */
+.pd-compact-tasks {
+	flex: 0 0 auto;
+	width: min(calc(100% - 44px), 780px);
+	margin: 0 auto 6px;
+	padding: 4px;
+	border: 1px solid var(--pd-border);
+	border-radius: var(--pd-radius-lg);
+	background: var(--pd-surface);
+}
+
+.pd-compact-tasks:empty {
+	display: none;
+}
+
+.pd-compact-tasks .pd-summary-tasks-list {
+	max-height: 132px;
+}

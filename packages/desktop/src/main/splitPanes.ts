@@ -42,18 +42,40 @@ function sideChatWorking(entry: PaiPaneSlot): boolean {
 }
 
 function wakeMoves(entry: PaiPaneSlot): void {
-	if (!entry.disposed && !entry.closing && sideChatWorking(entry)) return;
+	// A background task may never exit, so it ends the wait as well: the retry then refuses the move.
+	if (!entry.disposed && !entry.closing && sideChatWorking(entry) && !sideChatTasks.has(entry)) return;
 	for (const resolve of idleWaiters.get(entry) ?? []) resolve();
 	idleWaiters.delete(entry);
+}
+
+function sideChatPanes(parent: UiSideChatParent): PaiPaneSlot[] {
+	return paneSlots().filter(pane => !pane.closing && !pane.disposed && pane.sideChatParent?.sessionId === parent.sessionId
+		&& workspaceKey(pane.sideChatParent.cwd) === workspaceKey(parent.cwd));
+}
+
+/** Deleting a conversation deletes its side chats, so their writers have to be gone first. */
+export async function closeSideChatsForDeletion(parent: UiSideChatParent): Promise<void> {
+	const panes = sideChatPanes(parent);
+	if (panes.some(sideChatWorking)) {
+		throw new Error(getAppLocale() === 'en-US'
+			? 'A side chat of this conversation is still running. Wait for it to finish or stop it, then delete the conversation.'
+			: '此对话的侧边聊天仍在运行，请等待完成或停止后再删除');
+	}
+	await Promise.all(panes.map(pane => closeSplitPane(pane, { skipConfirm: true })));
 }
 
 /** Only close writers belonging to this parent. The caller must wait outside
  * the workspace queue so navigation and approvals can still complete. */
 export async function prepareSideChatsForMove(parent: UiSideChatParent): Promise<{ wait: Promise<void> } | null> {
-	const siblings = paneSlots().filter(pane => !pane.closing && !pane.disposed && pane.sideChatParent?.sessionId === parent.sessionId
-		&& workspaceKey(pane.sideChatParent.cwd) === workspaceKey(parent.cwd));
+	const siblings = sideChatPanes(parent);
 	if (!siblings.length) return null;
 	const snapshots = await Promise.all(siblings.map(pane => pane.agent.getSnapshot()));
+	// Replies end on their own; a development server does not. Refuse instead of waiting forever.
+	if (siblings.some(pane => !pane.closing && !pane.disposed && sideChatTasks.has(pane))) {
+		throw new Error(getAppLocale() === 'en-US'
+			? 'A side chat of this conversation has a background task running. Open the side chat, stop the task, then retry.'
+			: '此对话的侧边聊天里还有后台任务在运行。请打开该侧边聊天，停止任务后重试');
+	}
 	const active = siblings.filter(pane => !pane.closing && !pane.disposed && sideChatWorking(pane));
 	if (active.length) {
 		return { wait: Promise.all(active.map(pane => new Promise<void>(resolve => {

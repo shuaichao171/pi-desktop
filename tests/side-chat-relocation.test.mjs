@@ -162,3 +162,60 @@ test('copy failure rolls back new children and never overwrites an existing dest
 	assert.equal(existsSync(target), false);
 	assert.equal(await readFile(childPath, 'utf8'), 'other conversation');
 });
+
+test('deleting a conversation removes its side chats, drafts and attachments but nothing else', async t => {
+	const { cwd, main, source, parent, first, second, scope, store, attachment, SessionManager } = await setup(t);
+	const directory = dirname(first.sessionPath);
+	const foreign = join(directory, '11111111-1111-4111-8111-111111111111.jsonl');
+	await writeFile(foreign, 'not a side chat');
+	const other = SessionManager.create(cwd);
+	other.appendMessage({ role: 'user', content: 'other', timestamp: Date.now() });
+	other.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'reply' }], timestamp: Date.now() });
+	await main.switchSession(other.getSessionFile());
+	const otherParent = { cwd, sessionId: main.getSnapshot().sessionId };
+	const kept = await main.createSideChat(otherParent, 'kept');
+
+	// Giving up before the file is removed keeps everything.
+	assert.equal(await main.prepareSessionDeletion(source, cwd), parent.sessionId);
+	await main.releaseSessionDeletion(source, false);
+	assert.equal(existsSync(first.sessionPath), true);
+	assert.equal(store.getDraft(scope).text, 'pending');
+
+	await removeParent(main, source, cwd);
+	for (const chat of [first, second]) assert.equal(existsSync(chat.sessionPath), false);
+	assert.equal(store.getDraft(scope).text, '');
+	assert.throws(() => store.read(scope, attachment.id));
+	assert.equal(await readFile(foreign, 'utf8'), 'not a side chat');
+	assert.equal(existsSync(kept.sessionPath), true);
+});
+
+test('an original left behind by a move can be deleted later without touching the moved side chats', async t => {
+	for (const failure of ['unlink', 'changed']) await t.test(failure, async t => {
+		const { cwd, project, main, source, first, second, targetDir, store, SessionManager } = await setup(t);
+		const moved = await main.relocateSession(source, cwd, project);
+		await main.init({ cwd: project, sessionPath: moved });
+		if (failure === 'unlink') {
+			await main.prepareSessionDeletion(source, cwd);
+			await main.releaseSessionDeletion(source, false); // e.g. EBUSY from a virus scanner.
+			SessionManager.open(first.sessionPath).appendSessionInfo('used again');
+		} else {
+			SessionManager.open(first.sessionPath).appendSessionInfo('used again');
+			await assert.rejects(main.prepareSessionDeletion(source, cwd), /已更新/);
+		}
+		await removeParent(main, source, cwd);
+		assert.equal(existsSync(source), false);
+		for (const chat of [first, second]) {
+			assert.equal(existsSync(chat.sessionPath), false);
+			assert.equal(existsSync(join(targetDir, basename(chat.sessionPath))), true);
+		}
+		assert.equal(store.getDraft({ cwd: project, sessionPath: join(targetDir, basename(first.sessionPath)) }).text, 'pending');
+	});
+});
+
+test('a duplicated transcript in the same project keeps the side chats', async t => {
+	const { cwd, main, source, project, first } = await setup(t);
+	await writeFile(join(dirname(source), 'copy.jsonl'), await readFile(source, 'utf8'));
+	await main.switchWorkspace(project);
+	await removeParent(main, source, cwd);
+	assert.equal(existsSync(first.sessionPath), true);
+});

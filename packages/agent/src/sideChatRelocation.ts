@@ -56,6 +56,24 @@ async function childFiles(parent: UiSideChatParent): Promise<string[]> {
 	}
 }
 
+/**
+ * Remove the side chats of a conversation that has just been deleted for good.
+ * Only verified children of this parent in this project are touched: the same
+ * conversation may also exist, with its own side chats, in another project.
+ */
+export async function removeSideChats(parent: UiSideChatParent): Promise<void> {
+	const errors: unknown[] = [];
+	for (const sessionPath of await childFiles(parent)) {
+		try { await requireSideChatFile(parent, sessionPath); }
+		catch { continue; /* Damaged or foreign files are not ours to delete. */ }
+		try {
+			await unlink(sessionPath);
+			removeSideChatInputs({ cwd: parent.cwd, sessionPath });
+		} catch (error) { errors.push(error); }
+	}
+	if (errors.length) throw new AggregateError(errors, '对话已删除，但它的部分侧边聊天文件未能清理');
+}
+
 export class SideChatRelocation {
 	private readonly copies: Copy[] = [];
 	private readonly sessionId: string;

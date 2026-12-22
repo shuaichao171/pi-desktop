@@ -27,7 +27,6 @@ export class WorktreeDeliveryService {
       const prefix = relative(repo, project); if (isAbsolute(prefix) || prefix.startsWith(`..${sep}`)) throw new Error('项目不属于仓库');
       if (prefix && (await this.git(repo, ['cat-file', '-t', `${commit}:${prefix.split(sep).join('/')}`])).stdout.trim() !== 'tree') throw new Error('所选提交不包含项目目录');
       const id = randomUUID(), path = join(this.directory, 'worktrees', id); await mkdir(resolve(path, '..'), { recursive: true });
-      if (this.currentCwd() !== request.cwd) throw new Error('工作区已切换，请重新创建');
       await this.git(repo, ['worktree', 'add', '-b', request.branch, path, commit]); created = path;
       const item: TaskWorktree = { id, project, cwd: join(path, prefix), branch: request.branch, ref: request.ref, commit, createdAt: new Date().toISOString() };
       const items = await this.listWorktrees(); if (items.length >= 1000) throw new Error('工作树记录数量达到上限'); await this.save('worktrees.json', [...items, item]); return item;
@@ -45,6 +44,9 @@ export class WorktreeDeliveryService {
   }
   async deliveryPreview(cwd: string): Promise<GitDeliveryPreview> {
     if (typeof cwd !== 'string' || cwd !== this.currentCwd()) throw new Error('工作区已切换');
+    return this.describeDelivery(cwd);
+  }
+  private async describeDelivery(cwd: string): Promise<GitDeliveryPreview> {
     const branch = await this.git(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD']).then(result => result.stdout.trim(), () => null);
     if (!branch) throw new Error('Detached HEAD 无法推送，请先创建或切换到本地分支');
     const head = (await this.git(cwd, ['rev-parse', '--verify', 'HEAD'])).stdout.trim();
@@ -58,11 +60,12 @@ export class WorktreeDeliveryService {
     this.deliveries.set(preview.id, preview); while (this.deliveries.size > 20) this.deliveries.delete(this.deliveries.keys().next().value!);
     return { ...preview, remotes: remotes.map(item => ({ ...item, url: safeUrl(item.url) })) };
   }
+  /** Bound to the directory recorded by the preview, whichever project is open by now. */
   private async approved(id: string, remote: string) {
     const preview = this.deliveries.get(id), destination = preview?.remotes.find(item => item.name === remote);
-    if (!preview || !destination || !/^[A-Za-z0-9._/-]+$/.test(remote) || remote.startsWith('-') || preview.cwd !== this.currentCwd()) throw new Error('交付预览无效，请刷新');
-    const refreshed = await this.deliveryPreview(preview.cwd), current = this.deliveries.get(refreshed.id)!;
-    if (preview.cwd !== this.currentCwd() || current.head !== preview.head || current.branch !== preview.branch || current.remotes.find(item => item.name === remote)?.url !== destination.url) throw new Error('分支、提交或远端已变化，请刷新后确认');
+    if (!preview || !destination || !/^[A-Za-z0-9._/-]+$/.test(remote) || remote.startsWith('-')) throw new Error('交付预览无效，请刷新');
+    const refreshed = await this.describeDelivery(preview.cwd), current = this.deliveries.get(refreshed.id)!;
+    if (current.head !== preview.head || current.branch !== preview.branch || current.remotes.find(item => item.name === remote)?.url !== destination.url) throw new Error('分支、提交或远端已变化，请刷新后确认');
     return { preview, destination };
   }
   async push(request: { id: string; remote: string }): Promise<GitDeliveryResult> {

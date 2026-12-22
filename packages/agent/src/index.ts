@@ -17,7 +17,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createReadStream, existsSync, writeFileSync } from 'node:fs';
 import { mkdir, readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, extname, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 
@@ -126,7 +126,7 @@ import { SessionFileChanges } from './fileChanges.ts';
 import { repeatToolGuardExtension } from './repeatToolGuard.ts';
 import { createPersonalizationService } from './personalization.ts';
 import { AttachmentStore } from './attachmentStore.ts';
-import { SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
+import { removeSideChats, SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
 import { defaultForkTitle, forkSessionFileFromDisk, selectMessageForkBranch, selectSafeRunningForkBranch, writeForkedSessionFile } from './sessionFork.ts';
 import { SessionListing } from './sessionListing.ts';
 import { DurableInputQueue } from './inputQueue.ts';
@@ -415,14 +415,14 @@ async function workspaceSessions(cwd: string): Promise<UiSessionSummary[]> {
 }
 
 /** Read only the session header line instead of parsing every conversation. */
-async function readSessionHeaderOwner(path: string): Promise<string | null> {
+async function readSessionHeader(path: string): Promise<{ id?: unknown; cwd?: unknown } | null> {
 	const stream = createReadStream(path, { encoding: 'utf8' });
 	const lines = createInterface({ input: stream, crlfDelay: Infinity });
 	try {
 		for await (const line of lines) {
 			if (!line.trim()) continue;
-			const entry = JSON.parse(line) as { type?: unknown; cwd?: unknown };
-			return entry?.type === 'session' && typeof entry.cwd === 'string' && entry.cwd ? entry.cwd : null;
+			const entry = JSON.parse(line) as { type?: unknown; id?: unknown; cwd?: unknown };
+			return entry?.type === 'session' ? entry : null;
 		}
 		return null;
 	} catch {
@@ -431,6 +431,11 @@ async function readSessionHeaderOwner(path: string): Promise<string | null> {
 		lines.close();
 		stream.destroy();
 	}
+}
+
+async function readSessionHeaderOwner(path: string): Promise<string | null> {
+	const cwd = (await readSessionHeader(path))?.cwd;
+	return typeof cwd === 'string' && cwd ? cwd : null;
 }
 
 /** Same workspace test Pi's own listing applies, kept in one place. */
@@ -3854,6 +3859,8 @@ export class AgentService {
 	private readonly reservedSessionPaths = new Map<string, SingleAgentService>();
 	/** Held across the main-process trash move, including cross-volume copies. */
 	private readonly deletingSessionPaths = new Map<string, string>();
+	/** Side chats to remove once the reserved deletion has gone through. */
+	private readonly deletingSideChats = new Map<string, { cwd: string; sessionId: string }>();
 	/** Retire only the side of a two-phase move the desktop actually deletes. */
 	private readonly sideChatMoves = new Map<string, { target: string; children: SideChatRelocation }>();
 	private readonly projectTrustByCwd = new Map<string, boolean>();
@@ -4531,11 +4538,29 @@ export class AgentService {
 		return target;
 	}
 
-	/** Release idle cached writers, then reserve the path until the desktop has moved the file. */
-	async prepareSessionDeletion(path: string, cwd: string): Promise<void> {
+	/**
+	 * Release idle cached writers, then reserve the path until the desktop has removed the file.
+	 * Returns the conversation id, whose side chats the desktop closes before the removal.
+	 */
+	async prepareSessionDeletion(path: string, cwd: string): Promise<string | null> {
+		try { return await this.reserveSessionDeletion(path, cwd); }
+		catch (error) {
+			this.forgetSideChatMove(path);
+			throw error;
+		}
+	}
+
+	/** A copy that was not retired stays behind as an ordinary conversation with its own side chats. */
+	private forgetSideChatMove(path: string): void {
+		const key = sessionPathKey(path);
+		for (const [source, move] of this.sideChatMoves) if (key === source || key === move.target) this.sideChatMoves.delete(source);
+	}
+
+	private async reserveSessionDeletion(path: string, cwd: string): Promise<string | null> {
 		if (typeof path !== 'string' || !path || path.length > 32768 || /[\u0000-\u001f\u007f]/.test(path)) throw new Error('会话路径无效');
 		if (typeof cwd !== 'string' || !cwd.trim()) throw new Error('工作区路径无效');
 		if (this.trimOperation || this.credentialOperation || this.remoteTransition) throw new Error('会话或设置正在更新，请稍后删除');
+		let sessionId: string | null = null;
 		await this.runTransition(() => this.withSessionOpenLock(path, async () => {
 			const key = sessionPathKey(path);
 			// Directory + header check first: a full listing parses every transcript in
@@ -4554,7 +4579,11 @@ export class AgentService {
 			if (entries.some(([, context]) => context === this.active)) throw new Error('请先切换到其他会话再删除');
 			if (entries.some(([, context]) => !context.canEvict)) throw new Error('会话仍在后台运行，请等待完成或停止后再删除');
 			const detachedRemote = Boolean(this.remote && entries.some(([, context]) => context === this.remote));
+			// The id is gone with the file, so note now whose side chats go with it.
+			const id = (await readSessionHeader(path))?.id ?? entries[0]?.[1].getSnapshot().sessionId;
+			sessionId = typeof id === 'string' && id ? id : null;
 			this.deletingSessionPaths.set(key, cwd);
+			if (sessionId) this.deletingSideChats.set(key, { cwd, sessionId });
 			try {
 				if (detachedRemote) {
 					this.remote = null;
@@ -4572,19 +4601,36 @@ export class AgentService {
 				}
 			} catch (error) {
 				this.deletingSessionPaths.delete(key);
+				this.deletingSideChats.delete(key);
 				throw error;
 			}
 		}));
+		return sessionId;
 	}
 
-	async releaseSessionDeletion(path: string): Promise<void> {
+	/** `removed` is false when the desktop gave up before removing the file. */
+	async releaseSessionDeletion(path: string, removed = !existsSync(path)): Promise<void> {
 		const key = sessionPathKey(path);
-		if (!this.deletingSessionPaths.delete(key) || existsSync(path)) return;
+		const parent = this.deletingSideChats.get(key);
+		this.deletingSideChats.delete(key);
+		if (!this.deletingSessionPaths.delete(key)) return;
+		if (!removed || existsSync(path)) { this.forgetSideChatMove(path); return; }
 		for (const [source, move] of this.sideChatMoves) {
 			if (key !== source && key !== move.target) continue;
 			this.sideChatMoves.delete(source);
 			await move.children.remove(key === source ? 'source' : 'target');
+			return;
 		}
+		if (parent && !(await this.hasSessionCopy(path, parent.sessionId))) await removeSideChats(parent);
+	}
+
+	/** A duplicated transcript in the same project still owns the side chats. */
+	private async hasSessionCopy(path: string, sessionId: string): Promise<boolean> {
+		const directory = dirname(path);
+		for (const name of await readdir(directory).catch(() => [])) {
+			if (name.endsWith('.jsonl') && name !== basename(path) && (await readSessionHeader(join(directory, name)))?.id === sessionId) return true;
+		}
+		return false;
 	}
 
 	listModels(): UiModelSummary[] { return this.active?.listModels() ?? []; }
@@ -4993,6 +5039,7 @@ export class AgentService {
 		await this.mcp.dispose();
 		this.contexts.clear();
 		this.deletingSessionPaths.clear();
+		this.deletingSideChats.clear();
 		this.active = null;
 		this.activeKey = null;
 		this.remote = null;

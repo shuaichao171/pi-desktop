@@ -23,7 +23,6 @@ export class WorkspaceCommitService {
   }
   private async readIndex(path: string) { return readFile(path).catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return null; throw error; }); }
   private async snapshot(cwd: string, scope: CommitScope): Promise<Snapshot> {
-    if (typeof cwd !== 'string' || cwd !== this.currentCwd() || !['all', 'stagedOnly'].includes(scope)) throw new Error('工作区或提交范围无效');
     const root = await realpath(cwd), repository = (await this.git(root, ['rev-parse', '--show-toplevel'])).stdout.trim();
     const directory = await mkdtemp(join(tmpdir(), 'pi-commit-')); const index = resolve(root, (await this.git(root, ['rev-parse', '--git-path', 'index'])).stdout.trim());
     try {
@@ -67,7 +66,10 @@ export class WorkspaceCommitService {
       return { root, repository, directory, index, indexBytes, tree, fingerprint, prefix, preview: { id: randomUUID(), cwd, scope, branch, head, files, additions, deletions, context, truncated: fullDiff.length > 64 * 1024, createdAt: new Date().toISOString() } };
     } catch (error) { await rm(directory, { recursive: true, force: true }); throw error; }
   }
+  /** Only the open workspace can be previewed. An approved preview then belongs to its own
+   *  directory, so its commit may finish after the user has moved on to another project. */
   async preview(request: { cwd: string; scope: CommitScope }): Promise<WorkspaceCommitPreview> {
+    if (typeof request.cwd !== 'string' || request.cwd !== this.currentCwd() || !['all', 'stagedOnly'].includes(request.scope)) throw new Error('工作区或提交范围无效');
     const snapshot = await this.snapshot(request.cwd, request.scope);
     for (const [id, previous] of this.previews) if (Date.now() - Date.parse(previous.preview.createdAt) > 600_000 || this.previews.size >= 8) { this.previews.delete(id); await rm(previous.directory, { recursive: true, force: true }); }
     this.previews.set(snapshot.preview.id, snapshot); return structuredClone(snapshot.preview);
@@ -95,7 +97,7 @@ export class WorkspaceCommitService {
       await mkdir(resolve(current.index, '..'), { recursive: true });
       indexLock = await open(`${current.index}.lock`, 'wx');
       const actualIndex = await this.readIndex(current.index);
-      if (digest(actualIndex ?? '') !== digest(current.indexBytes ?? '') || this.currentCwd() !== saved.preview.cwd) throw new Error('工作区或暂存区已改变，请重新预览');
+      if (digest(actualIndex ?? '') !== digest(current.indexBytes ?? '')) throw new Error('工作区或暂存区已改变，请重新预览');
       await indexLock.writeFile(await readFile(finalIndex)); await indexLock.sync(); await indexLock.close();
       newHead = (await this.git(current.repository, ['commit-tree', current.tree, ...(saved.preview.head ? ['-p', saved.preview.head] : []), '-m', request.message.trim()]).catch(identityError)).stdout.trim();
       await this.git(current.repository, ['update-ref', '-m', 'pi-desktop commit', 'HEAD', newHead, saved.preview.head ?? '0000000000000000000000000000000000000000']); moved = true;

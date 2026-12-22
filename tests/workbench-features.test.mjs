@@ -142,11 +142,15 @@ test('push uses normal refspec and draft PR reuses existing link without a remot
   await git('checkout', '--detach'); await assert.rejects(service.deliveryPreview(root), /Detached HEAD/);
 });
 
-test('branch and workspace changes invalidate an otherwise identical commit preview', async t => {
+test('a branch change invalidates a commit preview, while an approved commit still lands in its own project after a switch', async t => {
   const { root, git } = await repository(t); await writeFile(join(root, 'a'), 'base'); await git('add', '.'); await git('commit', '-qm', 'base'); await writeFile(join(root, 'a'), 'next');
   let cwd = root; const service = new WorkspaceCommitService(() => cwd); t.after(() => service.dispose()); const preview = await service.preview({ cwd, scope: 'all' });
   await git('switch', '-c', 'codex/other'); await assert.rejects(service.commit({ id: preview.id, message: 'wrong branch' }), /已改变/);
-  const fresh = await service.preview({ cwd, scope: 'all' }); cwd = join(root, 'other'); await assert.rejects(service.commit({ id: fresh.id, message: 'wrong workspace' }), /无效|已切换/); assert.equal((await git('log', '-1', '--format=%s')).stdout.trim(), 'base');
+  const fresh = await service.preview({ cwd, scope: 'all' }); cwd = join(root, 'other');
+  await assert.rejects(service.preview({ cwd: root, scope: 'all' }), /工作区或提交范围无效/, 'only the open workspace can be previewed');
+  assert.equal((await git('log', '-1', '--format=%s')).stdout.trim(), 'base');
+  await service.commit({ id: fresh.id, message: 'approved before switching' });
+  assert.equal((await git('log', '-1', '--format=%s')).stdout.trim(), 'approved before switching');
 });
 
 test('draft PR preserves exact multiline body, persists URL and rejects remote changes or failed pushes', async t => {
@@ -197,4 +201,28 @@ test('soleCodeWorkspaceFile prefers a single saved workspace file and ignores am
   assert.equal(await soleCodeWorkspaceFile(root), null, 'search does not descend into subfolders');
   await writeFile(join(root, 'notes.code-workspace-backup'), 'x');
   assert.equal(await soleCodeWorkspaceFile(root), null, 'suffixes that merely contain the extension do not count');
+});
+
+test('switching projects during a commit, delivery or worktree creation does not abort it', async t => {
+  const { root, git } = await repository(t); await writeFile(join(root, 'a'), 'base'); await git('add', '.'); await git('commit', '-qm', 'base'); await git('remote', 'add', 'origin', 'https://github.com/example/review.git');
+  let cwd = root; const pushed = [];
+  const switching = async (file, args, options) => {
+    cwd = join(root, 'elsewhere'); // Every Git call finds the user in another project already.
+    if (args.includes('push')) { pushed.push(args); return { stdout: '', stderr: '' }; }
+    if (file === 'gh') return { stdout: '', stderr: '' };
+    return runFeatureProcess(file, args, options);
+  };
+  await writeFile(join(root, 'a'), 'next');
+  const commits = new WorkspaceCommitService(() => cwd, switching); t.after(() => commits.dispose());
+  const preview = await commits.preview({ cwd: root, scope: 'all' });
+  await commits.commit({ id: preview.id, message: 'while switching' });
+  assert.equal((await git('log', '-1', '--format=%s')).stdout.trim(), 'while switching');
+
+  const delivery = new WorktreeDeliveryService(() => cwd, join(root, '.git', 'desktop-data'), switching);
+  await assert.rejects(delivery.deliveryPreview(root), /工作区已切换/);
+  await assert.rejects(delivery.createWorktree({ cwd: root, ref: 'HEAD', branch: 'codex/none' }), /无效/);
+  cwd = root; const approved = await delivery.deliveryPreview(root);
+  await delivery.push({ id: approved.id, remote: 'origin' });
+  assert.equal(pushed.length, 1); assert.equal(pushed[0][pushed[0].indexOf('-C') + 1], root);
+  cwd = root; assert.equal((await delivery.createWorktree({ cwd: root, ref: 'HEAD', branch: 'codex/kept' })).branch, 'codex/kept');
 });

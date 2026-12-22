@@ -324,3 +324,22 @@ test('reopened ChatCommitDialog reflects in-flight background commit/push and re
   assert.equal(gitTasks.gitTasks.isCommitBusy('/workspace'), false);
   assert.equal(second.action('commit').props.disabled, false);
 });
+
+test('a commit refused because files changed leaves its message and scope in the reopened dialog', async () => {
+  let refuse = true;
+  const commit = () => { if (refuse) throw new Error('工作区或暂存区已改变，请刷新预览后重新确认'); return 'abc123'; };
+  const first = await ready(changedFiles, { commit });
+  first.checkbox().props.onChange({ target: { checked: false } }); first.render(); await flush(); first.render();
+  first.textarea().props.onChange({ target: { value: 'Several lines\nwritten by hand' } }); first.render();
+  first.action('commit').props.onClick(); await flush();
+  assert.equal(first.closed, 1);
+
+  const second = await ready(changedFiles, { commit });
+  assert.equal(second.textarea().props.value, 'Several lines\nwritten by hand');
+  assert.equal(second.checkbox().props.checked, false);
+  assert.deepEqual(second.scopes, ['stagedOnly'], 'the refreshed preview covers what the user had chosen');
+  refuse = false;
+  second.action('commit').props.onClick(); await flush();
+  assert.equal(second.commits[0].message, 'Several lines\nwritten by hand');
+  assert.equal((await ready(changedFiles)).textarea().props.value, '');
+});
