@@ -25,7 +25,7 @@
  *   real user input.
  */
 
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process';
 import { openSync, closeSync, readFileSync, readSync, existsSync, mkdirSync, renameSync, writeFileSync, statSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { uptime } from 'node:os';
@@ -73,6 +73,8 @@ export interface BackgroundTaskRecord {
 	pid: number;
 	logFile: string;
 	startedAt: number;
+	/** Linux boot session the task started in; unaffected by clock changes. */
+	bootId?: string;
 	endedAt?: number;
 	/** null when unknown: killed by a signal, or the exit happened while this host was down. */
 	exitCode?: number | null;
@@ -170,11 +172,49 @@ export function isPidAlive(pid: number): boolean {
 const BOOT_CLOCK_TOLERANCE_MS = 60_000;
 
 /**
- * True when the machine restarted after `startedAt`. No task survives a reboot, so its
- * recorded pid may now belong to an unrelated process that must not be polled or killed.
+ * True when `startedAt` lies before the current boot by the wall clock: the machine restarted
+ * since, or its clock was moved forward while the task ran.
  */
 export function startedBeforeBoot(startedAt: number, now = Date.now(), uptimeMs = uptime() * 1000): boolean {
 	return startedAt + BOOT_CLOCK_TOLERANCE_MS < now - uptimeMs;
+}
+
+function currentBootId(): string | undefined {
+	if (process.platform !== 'linux') return undefined;
+	try { return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || undefined; }
+	catch { return undefined; }
+}
+
+/** When the process was created, by the clock of that moment; null when it cannot be read. */
+function processStartedAt(pid: number): number | null {
+	try {
+		const options: ExecFileSyncOptionsWithStringEncoding = { encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] };
+		const started = process.platform === 'win32'
+			// Plain .NET: cmdlets may fail to load when a newer PowerShell started this app.
+			? Number(execFileSync(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+				['-NoProfile', '-NonInteractive', '-Command', `([DateTimeOffset][Diagnostics.Process]::GetProcessById(${pid}).StartTime).ToUnixTimeMilliseconds()`], options).trim() || Number.NaN)
+			: Date.parse(execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { ...options, env: { ...process.env, LC_ALL: 'C' } }).trim());
+		return Number.isFinite(started) ? started : null;
+	} catch {
+		return null;
+	}
+}
+
+/** Creation time and `startedAt` are taken moments apart by the same clock. */
+const PROCESS_START_TOLERANCE_MS = 10_000;
+
+/**
+ * True when the recorded task itself still runs. No task survives a reboot, so its pid may
+ * now belong to an unrelated process that must not be polled or killed.
+ */
+export function isTaskProcessAlive(record: Pick<BackgroundTaskRecord, 'pid' | 'startedAt' | 'bootId'>): boolean {
+	if (!isPidAlive(record.pid)) return false;
+	const bootId = currentBootId();
+	if (bootId && record.bootId) return bootId === record.bootId;
+	if (!startedBeforeBoot(record.startedAt)) return true;
+	// Either a reboot or a clock correction. Asking the system is slow, but this is rare.
+	const started = processStartedAt(record.pid);
+	return started !== null && Math.abs(started - record.startedAt) <= PROCESS_START_TOLERANCE_MS;
 }
 
 /** Read the last `maxChars` characters of a UTF-8 file (best effort). */
@@ -388,9 +428,10 @@ export class BackgroundTaskManager {
 		const { child, pid } = spawnTask(logFile);
 		// 未拿到 pid 说明启动失败：不登记，避免留下永远 running 的幽灵任务。
 		if (!Number.isInteger(pid) || pid <= 0) throw new Error('后台任务启动失败：未获得进程 pid');
+		const bootId = currentBootId();
 		const record: BackgroundTaskRecord = {
 			taskId, sessionId: request.sessionId, command: request.command, cwd: request.cwd,
-			note: request.note, pid, logFile, startedAt: Date.now(), status: 'running',
+			note: request.note, pid, logFile, startedAt: Date.now(), ...(bootId ? { bootId } : {}), status: 'running',
 		};
 		const registryPath = registryFile(request.sessionDir, request.sessionId);
 		const tracked: TrackedTask = { record, registryPath, child };
@@ -437,7 +478,7 @@ export class BackgroundTaskManager {
 			const tracked: TrackedTask = { record, registryPath: path };
 			this.tasks.set(record.taskId, tracked);
 			if (record.status === 'running') {
-				if (record.pid && !startedBeforeBoot(record.startedAt) && isPidAlive(record.pid)) {
+				if (isTaskProcessAlive(record)) {
 					tracked.pollTimer = setInterval(() => {
 						if (!isPidAlive(record.pid)) {
 							void this.settle(

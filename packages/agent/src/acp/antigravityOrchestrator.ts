@@ -23,6 +23,23 @@ function canonicalModelKey(name: string): string {
 	return name.trim().replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, 'Gemini ').toLowerCase();
 }
 
+/** Sort key of a Gemini generation; names without a number are the CLI's current generation. */
+function modelGeneration(name: string): number {
+	const match = /^Gemini\s+(\d+)(?:\.(\d+))?\s/i.exec(name.trim());
+	return match ? Number(match[1]) * 1000 + Number(match[2] ?? 0) : Number.POSITIVE_INFINITY;
+}
+
+/** The newest usable generation of a model, whatever order the catalog lists them in. */
+function findBaseModel(models: readonly UiAgentOrchestratorModel[], target: string): UiAgentOrchestratorModel | null {
+	const targetKey = canonicalModelKey(target);
+	let newest: UiAgentOrchestratorModel | null = null;
+	for (const item of models) {
+		if (!item.variants.length || canonicalModelKey(item.name) !== targetKey) continue;
+		if (!newest || modelGeneration(item.name) > modelGeneration(newest.name)) newest = item;
+	}
+	return newest;
+}
+
 const PRESET_TO_BASE_MODEL: Record<string, readonly string[]> = {
 	'gemini-pro-orchestrator-neon': ['Gemini Neon', 'Gemini Carbon', 'Gemini Argon'],
 	'gemini-pro-orchestrator': ['Gemini Carbon', 'Gemini Neon', 'Gemini Argon'],
@@ -142,9 +159,8 @@ export function parseAntigravityOrchestratorModels(variantModels: readonly UiAge
 
 function pickDefaultVariant(models: readonly UiAgentOrchestratorModel[], preferredNames: readonly string[], preferredEffort = 'high'): string {
 	for (const target of preferredNames) {
-		const targetKey = canonicalModelKey(target);
-		const model = models.find((item) => canonicalModelKey(item.name) === targetKey);
-		if (model && model.variants.length) {
+		const model = findBaseModel(models, target);
+		if (model) {
 			return (
 				model.variants.find((variant) => variant.effort === preferredEffort)
 				?? model.variants.find((variant) => variant.effort === 'high')
@@ -207,9 +223,8 @@ export function plannerForOrchestratorPreset(
 ): string | null {
 	const targetBase = PRESET_TO_BASE_MODEL[presetId]?.[0];
 	if (!targetBase) return null;
-	const targetKey = canonicalModelKey(targetBase);
-	const targetModel = models.find((item) => canonicalModelKey(item.name) === targetKey);
-	if (!targetModel || !targetModel.variants.length) return null;
+	const targetModel = findBaseModel(models, targetBase);
+	if (!targetModel) return null;
 	const currentEffort = currentPlanner ? (EFFORT_PATTERN.exec(currentPlanner)?.[2]?.toLowerCase() ?? 'high') : 'high';
 	const chosen =
 		targetModel.variants.find((variant) => variant.effort === currentEffort)

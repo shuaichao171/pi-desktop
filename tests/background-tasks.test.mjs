@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, openSync, closeSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, uptime } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
@@ -659,4 +659,24 @@ test('a task recorded before the last reboot never adopts the process that reuse
 		assert.equal(record.exitedOffline, true);
 		assert.equal(manager.stop('bg-reboot', 'session-reboot'), false, 'the unrelated live process must not be killed');
 	} finally { manager.clear(); }
+});
+
+test('a clock moved forward while a task runs does not make it look finished after a restart', async (t) => {
+	const { manager } = await makeManager();
+	const { startedBeforeBoot } = await import('../packages/agent/src/backgroundTasks.ts');
+	const dir = mkdtempSync(join(tmpdir(), 'bgtask-clock-'));
+	const registryDir = join(dir, '.pi-desktop-background-tasks');
+	mkdirSync(registryDir, { recursive: true });
+	const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+	t.after(() => { manager.clear(); child.kill(); });
+	const startedAt = Date.now();
+	writeFileSync(join(registryDir, 'session-clock.json'), JSON.stringify([
+		{ taskId: 'bg-clock', sessionId: 'session-clock', command: 'job', cwd: dir, pid: child.pid, logFile: join(registryDir, 'bg-clock.log'), startedAt, status: 'running',
+			...(process.platform === 'linux' ? { bootId: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() } : {}) },
+	]));
+	const now = Date.now, jump = uptime() * 1000 + 3_600_000;
+	t.mock.method(Date, 'now', () => now() + jump);
+	assert.equal(startedBeforeBoot(startedAt), true, 'by the clock alone this looks like a reboot');
+	manager.adopt('session-clock', dir);
+	assert.equal(manager.currentRecords('session-clock')[0].status, 'running');
 });

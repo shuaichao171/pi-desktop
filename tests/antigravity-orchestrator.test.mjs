@@ -139,6 +139,18 @@ test('Orchestrator config and preset mapping support unversioned Gemini display 
 	assert.equal(mod.plannerForOrchestratorPreset('gemini-pro-orchestrator', 'Gemini Neon (XHigh)', carbon.models), 'Gemini Carbon (High)');
 });
 
+test('the newest generation wins when the catalog still lists an older one of the same name', () => {
+	const names = ['Gemini 3.5 Carbon (High)', 'Gemini 4 Carbon (High)', 'Gemini 4 Neon (High)', 'Gemini 3.8 Flash (High)', 'Gemini 3.10 Flash (High)', 'Gemini 2.5 Flash (High)'];
+	for (const list of [names, [...names].reverse()]) {
+		const config = mod.buildAntigravityOrchestratorConfig({ modelId: 'gemini-pro-orchestrator', variantModels: list.map((name) => ({ id: name, name })), settings: {} });
+		assert.equal(config.planner.defaultValue, 'Gemini 4 Carbon (High)');
+		assert.equal(config.executor.defaultValue, 'Gemini 3.10 Flash (High)');
+		assert.equal(mod.plannerForOrchestratorPreset('gemini-pro-orchestrator', 'Gemini 4 Neon (High)', config.models), 'Gemini 4 Carbon (High)');
+	}
+	const mixed = mod.parseAntigravityOrchestratorModels(['Gemini 4 Carbon (High)', 'Gemini Carbon (High)'].map((name) => ({ id: name, name })));
+	assert.equal(mod.plannerForOrchestratorPreset('gemini-pro-orchestrator', undefined, mixed), 'Gemini Carbon (High)');
+});
+
 test('AcpConversation captures availableModels variants alongside configOptions for Antigravity Orchestrator', async (t) => {
 	const { AcpConversation } = await import('../packages/agent/src/acp/conversation.ts');
 	let variantModels = [];

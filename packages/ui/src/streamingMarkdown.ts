@@ -13,7 +13,11 @@
 
 /** Merge short blocks: hundreds of tiny pieces would cost more than they save. */
 const MIN_PIECE_CHARS = 600;
-const DEFINITION = /^[ \t>*+\-\d.)]*\[[^\]]+\]:/;
+const DEFINITION = /^[ \t>*+\-\d.)]*\[(?:\\.|[^\]\\])+\]:/;
+/** A definition's name may wrap over several lines, but holds no unescaped bracket. */
+const LABEL_OPEN = /^[ \t>*+\-\d.)]*\[(?:\\.|[^[\]\\])*\\?$/;
+const LABEL_CONTINUES = /^(?:\\.|[^[\]\\])*\\?$/;
+const LABEL_CLOSES = /^(?:\\.|[^[\]\\])*\]:/;
 /** First characters that rule out a list item, even while the line is still arriving. */
 const NOT_A_LIST_ITEM = /^(?:[^\s\-+*\d]|[-+*]\S|\d+[^\d.)]|\d+[.)]\S)/;
 const FENCE = /^( *)(`{3,}|~{3,})(.*)$/;
@@ -26,23 +30,25 @@ export function splitStreamingMarkdown(text: string, minPieceChars = MIN_PIECE_C
 	let fence: { indent: number; mark: string } | null = null;
 	let afterBlank = false;
 	let splitting = true;
+	let label = false;
 	for (let start = 0; start < text.length;) {
 		const newline = text.indexOf('\n', start);
 		const end = newline < 0 ? text.length : newline;
 		const line = text.slice(start, end).replace(/\r$/, '');
 		const lineStart = start;
 		start = end + 1;
+		const indent = line.length - line.trimStart().length;
+		// Leaving the list that owns an indented fence also ends the fence.
+		if (fence && line.trim() && indent < fence.indent) { splitting = false; fence = null; }
 		// A definition may arrive long after the cuts it invalidates.
-		if (!fence && DEFINITION.test(line)) return [text];
+		if (!fence && (DEFINITION.test(line) || label && LABEL_CLOSES.test(line))) return [text];
+		label = !fence && !!line.trim() && (LABEL_OPEN.test(line) || label && LABEL_CONTINUES.test(line));
 		if (!splitting) continue;
 		if (!line.trim()) { afterBlank = true; continue; }
 		if (fence) {
-			const indent = line.length - line.trimStart().length;
 			const close = FENCE.exec(line);
 			if (close && !close[3]!.trim() && close[2]![0] === fence.mark[0] && close[2]!.length >= fence.mark.length
 				&& (fence.indent ? indent === fence.indent : indent <= 3)) { fence = null; afterBlank = false; }
-			// Leaving the list that owns an indented fence also ends the fence.
-			else if (indent < fence.indent) { splitting = false; fence = null; }
 			continue;
 		}
 		if (afterBlank && lineStart - pieceStart >= minPieceChars && NOT_A_LIST_ITEM.test(line)) {

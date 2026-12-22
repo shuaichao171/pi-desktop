@@ -22,9 +22,9 @@ const blocks = [
 	'1. step\n\n   ```bash\n   npm test\n\n   # not a heading\n   ```', '- a\n  ```js\n  unclosed', '- ```\n  x', '   ```\n   offset\n   ```', '    ```\n    code\n    ```',
 	'```ts\nconst a = 1;\n\n# comment\n- text\n```', '```\nunclosed\n\n# inside', '~~~\n```\n\nstill code\n~~~', '````md\n```\n\ntext\n```\n````', '``` not `a` fence', '```',
 	'> quote\n> more', '> ```\n> code', '> - nested\n>\n> after', '| a | b |\n| - | - |\n| 1 | 2 |', '<div>\n\ninside', '</div>', '<pre>\n\nraw\n\n</pre>', '<!-- open\n\ncomment -->', 'text <!-- inline',
-	'[ref] and [^1]', '[link](docs/a.md) E:\\proj\\.github\\ci.yml `src/a.ts:3`', '- [ ] task', 'a\\\nb', '\\# escaped', '$$\nx\n\ny\n$$',
+	'[ref] and [^1]', '[k\\]] and [two words]', '[link](docs/a.md) E:\\proj\\.github\\ci.yml `src/a.ts:3`', '- [ ] task', 'a\\\nb', '\\# escaped', '$$\nx\n\ny\n$$',
 ];
-const definitions = ['[ref]: https://example.com', '[^1]: a note', '> [ref]: /quoted', '- [ref]: /listed'];
+const definitions = ['[ref]: https://example.com', '[^1]: a note', '> [ref]: /quoted', '- [ref]: /listed', '[k\\]]: /escaped', '[two\nwords]: /wrapped', '> [two\n> words]: /quoted'];
 
 /** Small deterministic generator, so a failure can be reproduced from its seed. */
 function randomDocument(seed) {
@@ -49,6 +49,16 @@ test('pieces of a streamed reply render exactly like the whole reply', () => {
 		assert.equal(pieces.map(render).filter(Boolean).join('\n'), render(text), `seed ${seed}: ${JSON.stringify(pieces)}`);
 	}
 	assert.ok(split > 1500, `the generator must exercise splitting (${split})`);
+});
+
+test('a definition whose name is escaped or wrapped still reaches links far above it', () => {
+	const filler = 'Ordinary reply text that is long enough to be cut. '.repeat(14);
+	for (const [link, definition] of [['[k\\]]', '[k\\]]: /target'], ['[long label]', '[long\nlabel]: /target'], ['[a b c]', '[a\nb\nc]: /target']]) {
+		const text = `See ${link} first.\n\n${filler}\n\nMore.\n\n${definition}\n`;
+		assert.match(render(text), /href="\/target"/);
+		assert.equal(splitStreamingMarkdown(text).map(render).filter(Boolean).join('\n'), render(text));
+	}
+	assert.ok(splitStreamingMarkdown(`[open bracket\n\n${filler}\n\nMore.\n\nend]: text`).length > 1, 'a blank line ends the name');
 });
 
 test('finished pieces never change while the reply grows, unless a definition arrives', () => {
