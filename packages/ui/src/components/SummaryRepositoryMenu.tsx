@@ -30,6 +30,12 @@ export function SummaryRepositoryMenu({ cwd, label, gitStatus, onAction, canComm
 	const [environment, setEnvironment] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const repository = Boolean(gitStatus?.isRepository);
+	const ahead = repository ? gitStatus?.ahead ?? 0 : 0;
+	const behind = repository ? gitStatus?.behind ?? 0 : 0;
+	const sync = [
+		ahead > 0 && t('chat.summary.ahead', { count: String(ahead) }),
+		behind > 0 && t('chat.summary.behind', { count: String(behind) }),
+	].filter(Boolean).join(' · ');
 	function cancelClose() { if (timer.current) clearTimeout(timer.current); timer.current = null; }
 	function close(restoreFocus = false) {
 		cancelClose(); setOpen(false); setEnvironment(false); setError(null);
@@ -63,12 +69,14 @@ export function SummaryRepositoryMenu({ cwd, label, gitStatus, onAction, canComm
 	}
 	return <>
 		<button ref={trigger} type="button" className="pd-summary-row pd-summary-repository-trigger" disabled={!cwd || navigationPending}
-			aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined}
+			aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined} title={sync ? `${label}\n${sync}` : label}
 			onPointerEnter={event => { if (event.pointerType !== 'touch') show(false); }} onPointerLeave={scheduleClose}
 			onClick={() => show(true)} onKeyDown={event => {
 				if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') { event.preventDefault(); event.stopPropagation(); show(true); }
 			}}>
 			<Icon name="gitBranch" width="15" height="15" /><span className="pd-summary-row-label">{label}</span>
+			{sync && <small className="pd-summary-row-meta pd-summary-sync" aria-label={sync}>{[ahead > 0 && `↑${ahead}`, behind > 0 && `↓${behind}`].filter(Boolean).join(' ')}</small>}
+			{cwd && gitStatus && !repository && <small className="pd-summary-row-meta">{t('chat.summary.notRepository')}</small>}
 		</button>
 		{open && trigger.current && <SidebarSubmenu anchor={trigger.current} side="left" id={menuId} label={t('chat.summary.repositoryActions')} autoFocus={autoFocus}
 			className="pd-summary-actions-menu" onClose={close} onPointerEnter={cancelClose} onPointerLeave={scheduleClose}>

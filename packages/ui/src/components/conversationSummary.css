@@ -147,7 +147,6 @@
 	font-weight: var(--pd-weight-medium);
 }
 
-.pd-summary-card .pd-summary-divider { display: none; }
 .pd-summary-tasks .pd-summary-heading { flex-wrap: wrap; row-gap: 4px; }
 
 .pd-summary-card button.pd-summary-row {
@@ -222,6 +221,7 @@
 
 .pd-summary-row-meta.is-connecting { color: var(--pd-warning); }
 .pd-summary-row-meta.is-error { color: var(--pd-danger); }
+.pd-summary-sync { font-variant-numeric: tabular-nums; }
 
 .pd-summary-badge {
 	flex: 0 0 auto;
@@ -233,6 +233,19 @@
 	font-variant-numeric: tabular-nums;
 	line-height: 16px;
 }
+
+/* The count opens the changes; the popover's full-width button defaults must not stretch it. */
+.pd-summary-card button.pd-summary-badge {
+	width: auto;
+	min-height: 0;
+	padding: 1px 7px;
+	border-radius: var(--pd-radius-pill);
+	background: color-mix(in srgb, var(--pd-text) 9%, transparent);
+	color: var(--pd-text-subtle);
+	font-size: var(--pd-font-xs);
+	white-space: nowrap;
+}
+.pd-summary-card button.pd-summary-badge:hover:not(:disabled) { background: color-mix(in srgb, var(--pd-text) 16%, transparent); color: var(--pd-text); }
 
 .pd-summary-card button.pd-summary-icon-btn {
 	display: inline-grid;
@@ -255,115 +268,6 @@
 	color: var(--pd-text-weak);
 	font-size: var(--pd-font-sm);
 	line-height: 1.45;
-}
-
-/* Subagents drill-down subview */
-.pd-summary-subview {
-	display: flex;
-	flex-direction: column;
-	gap: 6px;
-}
-
-.pd-summary-subhead {
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-	gap: 6px;
-	padding-bottom: 6px;
-	border-bottom: 1px solid var(--pd-border-soft);
-}
-
-.pd-summary-card button.pd-summary-back {
-	display: inline-flex;
-	flex: 0 1 auto;
-	align-items: center;
-	justify-content: flex-start;
-	gap: 4px;
-	width: auto;
-	min-height: 28px;
-	padding: 4px 8px 4px 4px;
-	border-radius: var(--pd-radius-sm);
-	color: var(--pd-text);
-	font-size: var(--pd-font-sm);
-	font-weight: var(--pd-weight-semibold);
-}
-
-.pd-summary-card button.pd-summary-open-panel {
-	flex: 0 0 auto;
-	width: auto;
-	min-height: 26px;
-	padding: 3px 9px;
-	border-radius: var(--pd-radius-pill);
-	background: color-mix(in srgb, var(--pd-brand) 14%, transparent);
-	color: var(--pd-brand);
-	font-size: var(--pd-font-xs);
-	font-weight: var(--pd-weight-medium);
-}
-
-.pd-summary-card button.pd-summary-open-panel:hover {
-	background: color-mix(in srgb, var(--pd-brand) 22%, transparent);
-}
-
-.pd-summary-sublist {
-	display: flex;
-	flex-direction: column;
-	gap: 2px;
-	max-height: 280px;
-	overflow-y: auto;
-}
-
-.pd-summary-card button.pd-summary-subrow {
-	display: flex;
-	align-items: center;
-	justify-content: flex-start;
-	gap: 9px;
-	width: 100%;
-	min-height: 40px;
-	padding: 6px 8px;
-	border-radius: var(--pd-radius-md);
-}
-
-.pd-summary-card button.pd-summary-subrow:disabled {
-	opacity: 0.85;
-	cursor: default;
-}
-
-.pd-summary-subdot {
-	flex: 0 0 auto;
-	width: 8px;
-	height: 8px;
-	margin: 0 2.5px;
-	border-radius: 50%;
-}
-
-.pd-summary-subdot.is-done { background: var(--pd-success); }
-.pd-summary-subdot.is-error { background: var(--pd-danger); }
-.pd-summary-subdot.is-warning { background: var(--pd-warning); }
-
-.pd-summary-subcopy {
-	display: flex;
-	flex: 1 1 auto;
-	flex-direction: column;
-	gap: 1px;
-	min-width: 0;
-}
-
-.pd-summary-subcopy > strong,
-.pd-summary-subcopy > small {
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-
-.pd-summary-subcopy > strong {
-	color: var(--pd-text);
-	font-size: var(--pd-font-caption);
-	font-weight: var(--pd-weight-semibold);
-}
-
-.pd-summary-subcopy > small {
-	color: var(--pd-text-weak);
-	font-size: var(--pd-font-xs);
 }
 
 /* Only explicit summary toggles animate; responsive pane changes settle together. */
@@ -416,3 +320,4 @@
 .pd-summary-agent-avatars { display: inline-flex; flex: 0 0 auto; gap: 2px; }
 .pd-summary-agent-avatars:empty { display: none; }
 .pd-summary-agent-counts { display: flex; flex-wrap: wrap; gap: 3px 8px; color: var(--pd-text-subtle); font-weight: var(--pd-weight-regular); }
+.pd-summary-agent-counts .is-error { color: var(--pd-danger); }

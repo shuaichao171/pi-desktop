@@ -51,7 +51,7 @@ function mount({ width = 1000, fleet = null, bridge = null, workbenchOpen = fals
   const load = source => {
     const exports = {};
     vm.runInNewContext(source, {
-      exports,
+      exports, setTimeout, clearTimeout,
       ResizeObserver: class {
         constructor(callback) { this.callback = callback; }
         observe(target) { assert.equal(target, dockElement.parentElement); observers.add(this); }
@@ -88,7 +88,7 @@ function mount({ width = 1000, fleet = null, bridge = null, workbenchOpen = fals
       provider.type.context.current = provider.props.value;
       dock = renderComponent('dock', layout.ConversationSummaryDock, {});
       dock.props.ref(dockElement);
-      tree = renderComponent('summary', summary.ConversationSummary, { cwd: state.cwd, title: 'Summary test' });
+      tree = renderComponent('summary', summary.ConversationSummary, { cwd: state.cwd, title: 'Summary test', ...state.props });
       const trigger = elements(tree).find(node => node.type === 'button' && node.props.className?.includes('pd-conversation-summary-btn'));
       trigger.props.ref.current = triggerElement;
       while (pending.length) pending.shift()();
@@ -299,6 +299,73 @@ test('source reads from a previous conversation cannot replace the new summary',
   requests[0](snapshot('Obsolete source')); await flush();
   assert.ok(app.render().some(node => textOf(node) === 'Current source'));
   assert.ok(!app.render().some(node => textOf(node).includes('Obsolete source')));
+});
+
+test('repeated file changes keep the summary filled while its status is read again', async t => {
+  const pending = [];
+  let mcpReads = 0;
+  const bridge = {
+    getWorkspaceGitStatus: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+    getMcpSnapshot: async () => { mcpReads++; return { servers: [{ id: 'docs', name: 'Docs', scope: 'user', status: 'connected' }], cliServers: [] }; },
+  };
+  const git = (branch, count) => ({ isRepository: true, branch, entries: Array.from({ length: count }, (_, index) => ({ path: `${index}`, status: ' M' })) });
+  const menu = () => app.render().find(node => node.type === 'SummaryRepositoryMenu').props;
+  const app = mount({ width: 1400, bridge }); t.after(() => app.dispose());
+  pending[0].resolve(git('main', 2)); await flush();
+  assert.equal(menu().label, 'project · main');
+  for (let edit = 1; edit <= 3; edit++) {
+    app.state.fileChanges = [{ path: `${edit}`, kind: 'modified' }]; app.render();
+    assert.equal(menu().label, 'project · main', 'the branch stays while Git is read again');
+    assert.match(textOf(app.find('pd-summary-badge')), /changeCount:2/);
+    assert.ok(app.render().some(node => textOf(node) === 'Docs'), 'sources do not collapse into a loading row');
+  }
+  assert.equal(mcpReads, 1, 'editing files does not re-read MCP servers');
+  pending.at(-1).resolve(git('feature', 3)); pending[1].resolve(git('stale', 9)); await flush();
+  assert.equal(menu().label, 'project · feature');
+  app.state.cwd = '/workspace/other'; app.render();
+  assert.equal(menu().label, 'other', 'another project never shows the previous branch');
+  assert.equal(app.find('pd-summary-badge')?.props.children.endsWith(':3') ?? false, false);
+});
+
+test('a connecting source is read again until it settles, and once more after a turn', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let reads = 0, status = 'connecting';
+  const bridge = { getMcpSnapshot: async () => { reads++; return { servers: [{ id: 'docs', name: 'Docs', scope: 'user', status }], cliServers: [] }; } };
+  const app = mount({ width: 1400, bridge }); t.after(() => app.dispose());
+  await flush();
+  assert.match(textOf(app.find('pd-summary-source')), /mcpConnecting/);
+  status = 'connected';
+  t.mock.timers.tick(2000); await flush();
+  assert.equal(reads, 2);
+  assert.doesNotMatch(textOf(app.find('pd-summary-source')), /mcpConnecting/);
+  t.mock.timers.tick(20000); await flush();
+  assert.equal(reads, 2, 'settled sources are not polled');
+  status = 'error'; app.state.status = 'idle'; app.render(); await flush();
+  assert.match(textOf(app.find('pd-summary-source')), /mcpError/);
+});
+
+test('a failing source stays visible beyond the limit and the rest are counted', async t => {
+  const servers = Array.from({ length: 7 }, (_, index) => ({ id: `s${index}`, name: `s${index}`, scope: 'user', status: index === 6 ? 'error' : 'connected' }));
+  const app = mount({ width: 1400, bridge: { getMcpSnapshot: async () => ({ servers, cliServers: [] }) } }); t.after(() => app.dispose());
+  app.state.props = { onOpenMcpSettings() {} };
+  await flush();
+  const rows = app.render().filter(node => node.props.className?.includes('pd-summary-source'));
+  assert.equal(rows.length, 5);
+  assert.match(textOf(rows[0]), /s6.*mcpError/);
+  assert.ok(app.render().some(node => textOf(node) === 'chat.summary.moreSources:2'));
+});
+
+test('failed agents are told apart from stopped ones, and the change count opens the changes', async t => {
+  const fleet = { runs: [runningAgent('bad', { state: 'failed' }), runningAgent('stopped', { state: 'stopped' }), runningAgent('done', { state: 'complete' })] };
+  const bridge = { getWorkspaceGitStatus: async () => ({ isRepository: true, branch: 'main', entries: [{ path: 'a', status: ' M' }], truncated: true }) };
+  const app = mount({ width: 1400, bridge, fleet }); t.after(() => app.dispose());
+  let opened = 0;
+  app.state.props = { onOpenChanges: () => { opened++; } };
+  await flush();
+  assert.match(textOf(app.find('pd-summary-agent-counts')), /subagentsComplete:1.*subagentsFailed:1.*subagentsInactive:1/);
+  assert.match(textOf(app.find('pd-summary-badge')), /changeCount:1\+/, 'a truncated status is not presented as exact');
+  app.click('pd-summary-badge');
+  assert.equal(opened, 1);
 });
 
 test('source rows distinguish disconnected and unhealthy sources without repeating connected badges', async t => {

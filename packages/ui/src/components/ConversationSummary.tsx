@@ -25,10 +25,9 @@ import './conversationSummary.css';
 
 interface SummarySubagentRow {
 	key: string;
-	label: string;
-	detail: string;
+	/** Stable seed for the agent's avatar. */
+	avatarId: string;
 	status: 'running' | 'done' | 'error' | 'warning';
-	target?: { rootId: string; nodeId: string };
 }
 
 interface SummarySourceRow {
@@ -38,6 +37,10 @@ interface SummarySourceRow {
 	status: 'connected' | 'connecting' | 'error' | 'disconnected' | 'cli';
 	badge: string;
 }
+
+const MAX_VISIBLE_SOURCES = 5;
+/** Connections have no change event, so a pending one is read again until it settles. */
+const CONNECTING_REFRESH_MS = 2000;
 
 function sourceIcon(name: string, remote: boolean): IconName {
 	if (/\bgithub\b/i.test(name)) return 'github';
@@ -100,6 +103,7 @@ export function ConversationSummary({
 	const activities = useChatStore((s) => s.activities);
 	const fileChanges = useChatStore((s) => s.fileChanges);
 	const backgroundTasks = useChatStore((s) => s.backgroundTasks);
+	const agentIdle = useChatStore((s) => s.status === 'idle');
 	const [popover, setPopover] = useState<{ scope: string; automatic: boolean } | null>(null);
 	const [subagentsExpanded, setSubagentsExpanded] = useState(true);
 	const layout = useSummaryLayout();
@@ -122,7 +126,7 @@ export function ConversationSummary({
 	const [branchRequest, setBranchRequest] = useState<BranchOpenRequest>();
 	const [featureRequest, setFeatureRequest] = useState<WorkbenchGitFeatureOpenRequest>();
 	const requestId = useRef(0);
-	useEffect(() => { setPopover(null); setGitStatus(null); setBranchRequest(undefined); setFeatureRequest(undefined); }, [cwd, bridge]);
+	useEffect(() => { setPopover(null); setGitStatus(null); setMcpSnapshot(null); setBranchRequest(undefined); setFeatureRequest(undefined); }, [cwd, bridge]);
 
 	// While docked, prepare a card only for this conversation's adjacent tabs.
 	// That keeps visible=true across the handoff, without resetting Git/MCP.
@@ -135,8 +139,9 @@ export function ConversationSummary({
 	// Closing tabs can require a second layout pass to measure the restored
 	// chat width. Keep the current subscription until that pass settles.
 	const keepSnapshot = visible || (!layout?.workbenchOpen && popover?.scope === tabsScope);
+	// Re-reads keep the previous values on screen: an agent editing files reports
+	// changes continuously, and clearing here would collapse the summary each time.
 	useEffect(() => {
-		setGitStatus(null); setMcpSnapshot(null);
 		if (!keepSnapshot) return;
 		let cancelled = false;
 		let gitRequest = 0;
@@ -153,26 +158,33 @@ export function ConversationSummary({
 		const unsubscribe = bridge?.onWorkspaceChanged?.((event) => {
 			if ((event.cwd === cwd || event.cwd === runtimeCwd) && event.git) refreshGit();
 		});
-		const mcpBridge = bridge as (typeof bridge & Partial<McpFeaturesBridge>) | null;
-		if (typeof mcpBridge?.getMcpSnapshot === 'function') {
-			setSourcesLoading(true);
-			void mcpBridge.getMcpSnapshot().then(
-				(snapshot) => { if (!cancelled) setMcpSnapshot(snapshot); },
-				() => { if (!cancelled) setMcpSnapshot(null); },
-			).finally(() => { if (!cancelled) setSourcesLoading(false); });
-		} else {
-			setMcpSnapshot(null);
-			setSourcesLoading(false);
-		}
 		return () => { cancelled = true; unsubscribe?.(); };
 	}, [keepSnapshot, bridge, cwd, runtimeCwd, sessionId, fileChanges]);
+
+	// Servers connect on demand while the agent works, so a finished turn is worth another look.
+	useEffect(() => {
+		const mcpBridge = bridge as (typeof bridge & Partial<McpFeaturesBridge>) | null;
+		if (!keepSnapshot || typeof mcpBridge?.getMcpSnapshot !== 'function') { setSourcesLoading(false); return; }
+		let cancelled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const refresh = () => {
+			void mcpBridge.getMcpSnapshot!().then(
+				(snapshot) => {
+					if (cancelled) return;
+					setMcpSnapshot(snapshot);
+					if (snapshot.servers.some((server) => server.status === 'connecting')) timer = setTimeout(refresh, CONNECTING_REFRESH_MS);
+				},
+				() => { if (!cancelled) setMcpSnapshot(null); },
+			).finally(() => { if (!cancelled) setSourcesLoading(false); });
+		};
+		setSourcesLoading(true);
+		refresh();
+		return () => { cancelled = true; clearTimeout(timer); };
+	}, [keepSnapshot, bridge, cwd, sessionId, agentIdle]);
 
 	const subagentRows = useMemo<SummarySubagentRow[]>(() => {
 		const rows: SummarySubagentRow[] = [];
 		const seenRunIds = new Set<string>();
-		const activityTaskByRun = new Map(
-			activities.flatMap((item) => item.subagent?.runId ? [[item.subagent.runId, item.subagent.task] as const] : []),
-		);
 		if (subagentFleet) {
 			// Dispatch roots and host monitors are represented by the fleet too, even
 			// though only their agent lanes appear in the summary.
@@ -184,10 +196,8 @@ export function ConversationSummary({
 			for (const { rootId, node } of flattenFleetAgents(subagentFleet.runs)) {
 				rows.push({
 					key: `fleet:${rootId}:${node.id}`,
-					label: node.label,
-					detail: activityTaskByRun.get(node.id) ?? node.activity?.currentTool ?? t(`fleet.state.${node.state}`),
+					avatarId: node.id,
 					status: fleetStateTone(node.state),
-					target: { rootId, nodeId: node.id },
 				});
 			}
 		}
@@ -198,13 +208,12 @@ export function ConversationSummary({
 			if (item.subagent.runId) seenRunIds.add(item.subagent.runId);
 			rows.push({
 				key: `activity:${item.id}`,
-				label: item.subagent.agent || t('chat.subagent.label'),
-				detail: item.subagent.task || item.title,
+				avatarId: `activity:${item.id}`,
 				status: item.status === 'running' ? 'running' : item.status === 'error' ? 'error' : item.status === 'interrupted' ? 'warning' : 'done',
 			});
 		}
 		return rows;
-	}, [activities, subagentFleet, t]);
+	}, [activities, subagentFleet]);
 
 	const activeSubagentKeys = useMemo(() => {
 		if (subagentFleet) {
@@ -252,10 +261,14 @@ export function ConversationSummary({
 	const projectName = projectNameFromCwd(cwd);
 	const gitBranch = gitStatus?.isRepository ? (gitStatus.branch || 'HEAD') : null;
 	const repositoryLabel = !cwd ? t('chat.summary.noWorkspace')
-		: gitBranch ? `${projectName} · ${gitBranch}`
-		: gitStatus ? t('chat.summary.branchUnavailable') : projectName;
+		: gitBranch ? `${projectName} · ${gitBranch}` : projectName;
 	const changeCount = gitStatus?.isRepository ? gitStatus.entries.length : fileChanges.length;
-	const visibleSources = sourceRows.slice(0, 5);
+	const changeCountText = t('chat.summary.changeCount', { count: `${changeCount}${gitStatus?.truncated ? '+' : ''}` });
+	// A failing source must not disappear behind the limit.
+	const visibleSources = sourceRows.length > MAX_VISIBLE_SOURCES
+		? [...sourceRows.filter(row => row.status === 'error'), ...sourceRows.filter(row => row.status !== 'error')].slice(0, MAX_VISIBLE_SOURCES)
+		: sourceRows;
+	const hiddenSources = sourceRows.length - visibleSources.length;
 
 	function close() {
 		// A destination chosen inside the summary should open on its own.
@@ -272,6 +285,8 @@ export function ConversationSummary({
 	}
 
 	const completedSubagents = subagentRows.filter(row => row.status === 'done').length;
+	const failedSubagents = subagentRows.filter(row => row.status === 'error').length;
+	const inactiveSubagents = subagentRows.length - activeSubagents - completedSubagents - failedSubagents;
 	const avatarRows = layout?.workbenchOpen && activeSubagents > 0
 		? subagentRows.filter(row => row.status === 'running') : subagentRows;
 	const content = (
@@ -279,7 +294,10 @@ export function ConversationSummary({
 			<section className="pd-summary-section" aria-label={t('chat.summary.changes')}>
 				<div className="pd-summary-heading">
 					<span>{t('chat.summary.changes')}</span>
-					{changeCount > 0 && <span className="pd-summary-badge">{t('chat.summary.changeCount', { count: String(changeCount) })}</span>}
+					{changeCount > 0 && (onOpenChanges ? <HoverTooltip title={t('chat.summary.viewChanges')}>
+						<button type="button" className="pd-summary-badge" aria-label={`${t('chat.summary.viewChanges')} · ${changeCountText}`}
+							onClick={() => repositoryAction('changes')}>{changeCountText}</button>
+					</HoverTooltip> : <span className="pd-summary-badge">{changeCountText}</span>)}
 				</div>
 				<SummaryRepositoryMenu cwd={cwd} gitStatus={gitStatus} label={repositoryLabel}
 					canCommit={Boolean(onOpenCommit)} canOpenChanges={Boolean(onOpenChanges)} canOpenTerminal={Boolean(onOpenTerminal)} onAction={repositoryAction} />
@@ -321,12 +339,13 @@ export function ConversationSummary({
 					{subagentsExpanded && (
 						<button type="button" className="pd-summary-row pd-summary-subagents-trigger" disabled={!subagentFleet?.runs.length} onClick={() => { close(); requestOpenSubagentPanel(); }}>
 							<span className="pd-summary-agent-avatars" aria-hidden="true">
-								{avatarRows.slice(0, 4).map(row => <SubagentAvatar key={row.key} id={row.target?.nodeId ?? row.key} size={18} />)}
+								{avatarRows.slice(0, 4).map(row => <SubagentAvatar key={row.key} id={row.avatarId} size={18} />)}
 							</span>
 							<span className="pd-summary-agent-counts">
 								{activeSubagents > 0 && <span>{t('chat.summary.subagentsRunning', { count: String(activeSubagents) })}</span>}
 								{completedSubagents > 0 && <span>{t('chat.summary.subagentsComplete', { count: String(completedSubagents) })}</span>}
-								{subagentRows.length > activeSubagents + completedSubagents && <span>{t('chat.summary.subagentsInactive', { count: String(subagentRows.length - activeSubagents - completedSubagents) })}</span>}
+								{failedSubagents > 0 && <span className="is-error">{t('chat.summary.subagentsFailed', { count: String(failedSubagents) })}</span>}
+								{inactiveSubagents > 0 && <span>{t('chat.summary.subagentsInactive', { count: String(inactiveSubagents) })}</span>}
 							</span>
 						</button>
 					)}
@@ -365,6 +384,7 @@ export function ConversationSummary({
 							onClick={() => { close(); (onOpenPlugins ?? onOpenMcpSettings)?.(); }}>
 							<Icon name="sources" width="17" height="17" />
 							<span className="pd-summary-row-label">{t('chat.summary.viewAll')}</span>
+							{hiddenSources > 0 && <small className="pd-summary-row-meta">{t('chat.summary.moreSources', { count: String(hiddenSources) })}</small>}
 						</button>
 					)}
 				</section>

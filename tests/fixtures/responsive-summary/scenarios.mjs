@@ -172,7 +172,7 @@ export default async function responsiveSummary(review) {
     f.mcpServers = ['GitHub', '网页搜索'].map(name => ({ id: name, name, enabled: true, transport: 'http', scope: 'user', status: 'connected', tools: [] }));
     window.piDesktop.getWorkspaceGitStatus = async () => ({ isRepository: false, entries: [] });
   })()`);
-  await review.waitFor('document.querySelector(".pd-summary-dock .pd-summary-repository-trigger")?.textContent === "分支不可用" && document.querySelectorAll(".pd-summary-source").length === 2');
+  await review.waitFor('document.querySelector(".pd-summary-dock .pd-summary-repository-trigger")?.textContent === "project未使用 Git" && document.querySelectorAll(".pd-summary-source").length === 2');
   await checkLayout('Project without a Git branch');
   await review.assert('document.querySelector(".pd-summary-new-side-chat").textContent === "新建侧边聊天"', 'A new conversation offers to start a side chat');
   await review.assert('[...document.querySelectorAll(".pd-summary-source")].every(row => row.querySelector("svg") && row.title.includes("已连接"))', 'Source icons keep the connection status available on hover');

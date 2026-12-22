@@ -280,8 +280,7 @@ test('SummaryBackgroundTasks SSR renders running rows with status, hint and stop
 			backgroundTasks: [makeTask({ taskId: 'bg-old', status: 'completed', exitCode: 0, endedAt: 4000, delivered: true })],
 		}), '');
 
-		// 2. Reply ended (idle) with one running task -> one row with task name, running pill, auto-resume hint, stop action.
-		//    The section lives inside the summary card, so it brings its own divider.
+		// 2. Reply ended (idle) with one running task -> one row with task name, running state, auto-resume hint, stop action.
 		const singleHtml = renderWithState({
 			bridge: { stopBackgroundTask: async () => true },
 			cwd: 'C:\\ws', sessionId: 's1', sessionPath: 'C:\\ws\\s1.jsonl', status: 'idle',
@@ -292,8 +291,10 @@ test('SummaryBackgroundTasks SSR renders running rows with status, hint and stop
 		assert.ok(singleHtml.includes(translate('bgTasks.autoResumeHint')));
 		assert.ok(singleHtml.includes(translate('bgTasks.stop')));
 		assert.match(singleHtml, /data-bg-state="running"/);
-		assert.match(singleHtml, /^<hr class="pd-summary-divider"\/?><section class="pd-summary-section pd-summary-tasks" data-bg-state="running"/);
+		assert.match(singleHtml, /^<section class="pd-summary-section pd-summary-tasks" data-bg-state="running"/);
 		assert.equal((singleHtml.match(/class="pd-summary-task-row"/g) ?? []).length, 1);
+		assert.ok(singleHtml.includes(`role="img" aria-label="${translate('bgTasks.status.running')}"`), 'the spinner names the running state for screen readers');
+		assert.ok(!singleHtml.includes('pd-summary-task-pill'), 'a running row does not repeat its state in a pill');
 		assert.equal((singleHtml.match(/class="pd-summary-task-stop"/g) ?? []).length, 1, 'a running row offers exactly one stop action');
 		assert.ok(!singleHtml.includes('pd-summary-tasks-dismiss'), 'no dismiss action while a task still runs');
 		assert.ok(singleHtml.includes(translate('bgTasks.title')), 'the heading names the section');

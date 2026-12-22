@@ -40,6 +40,11 @@ export default async function summaryRefresh(review) {
   await review.settle();
   await review.assert(branchIs('latest-branch'), 'A slower earlier status response cannot overwrite the latest branch');
   await review.screenshot('summary-workspace-refreshed');
+  await review.evaluate(`window.__modelReview.emitAgent({ type: 'file-changes', items: [{ path: 'a.ts', kind: 'modified' }], turns: [], activeRunId: null })`);
+  await review.waitFor('window.__summaryRefresh.pending.length === 1');
+  await review.assert(branchIs('latest-branch'), 'The branch stays on screen while an edited file triggers another status read');
+  await review.evaluate('window.__summaryRefresh.pending.shift()()');
+  await review.settle();
 
   await review.evaluate(`(() => { const s = window.__summaryRefresh; s.branch = 'hidden-stale'; s.emit(); })()`);
   await review.waitFor('window.__summaryRefresh.pending.length === 1');

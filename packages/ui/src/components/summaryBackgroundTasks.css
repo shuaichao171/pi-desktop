@@ -23,13 +23,6 @@
 	--pd-bg-task-tone: var(--pd-danger);
 }
 
-.pd-summary-tasks-title {
-	display: inline-flex;
-	align-items: center;
-	gap: 6px;
-	min-width: 0;
-}
-
 .pd-summary-tasks-head-actions {
 	display: inline-flex;
 	flex: 0 0 auto;
@@ -49,8 +42,8 @@
 	flex: 0 0 auto;
 	align-items: center;
 	justify-content: center;
-	width: 16px;
-	height: 16px;
+	width: 17px;
+	height: 18px;
 	color: var(--pd-bg-task-tone);
 }
 
@@ -88,7 +81,7 @@
 	flex: 1 1 auto;
 	align-items: flex-start;
 	justify-content: flex-start;
-	gap: 8px;
+	gap: 12px;
 	width: auto;
 	min-width: 0;
 	min-height: 0;
@@ -190,7 +183,7 @@
 
 .pd-summary-task-pending {
 	width: fit-content;
-	margin: 0 8px 4px 30px;
+	margin: 0 8px 4px 37px;
 	padding: 0 6px;
 	border-radius: var(--pd-radius-xs);
 	background: color-mix(in srgb, var(--pd-warning) 14%, transparent);

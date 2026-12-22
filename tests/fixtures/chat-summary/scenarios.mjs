@@ -136,6 +136,7 @@ export default async function summaryScenarios(review) {
   await openActions();
   await review.viewport(480, 800);
   await review.assert(`(() => { const m=document.querySelector('${menu}').getBoundingClientRect(); return m.left >= 0 && m.right <= innerWidth && m.top >= 0 && m.bottom <= innerHeight; })()`, 'An open action menu stays inside the viewport after resizing');
+  await review.assert('document.querySelector(".pd-summary-popover button.pd-summary-badge").getBoundingClientRect().width < 80 && document.querySelector(".pd-summary-popover").scrollWidth <= document.querySelector(".pd-summary-popover").clientWidth', 'The change count stays a compact button inside the narrow popover');
   await review.screenshot('summary-narrow-actions');
   await review.key('Escape');
   await review.key('Escape');
