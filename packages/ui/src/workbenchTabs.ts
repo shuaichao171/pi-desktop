@@ -418,6 +418,30 @@ export function updateWorkbenchTab(
 	return changed ? { ...state, tabs } : state;
 }
 
+/** Follows a renamed file or folder, so open tabs keep reading and saving the moved file instead of its old path. */
+export function renameWorkbenchTabPaths(state: WorkbenchTabsState, cwd: string, from: string, to: string): WorkbenchTabsState {
+	const moved = (path: string | null | undefined): string | null => {
+		if (!path) return null;
+		return path === from ? to : path.startsWith(`${from}/`) ? to + path.slice(from.length) : null;
+	};
+	let changed = false;
+	const tabs = state.tabs.map((item) => {
+		if (item.kind !== 'file' && item.kind !== 'page' && item.kind !== 'html') return item;
+		const target = item.target;
+		const path = moved(item.path ?? (target ? previewWorkspacePath(target.cwd || cwd, target.path) : null));
+		// An HTML tab only reads HTML; after a change of extension it keeps reporting the old file as missing.
+		if (!path || (item.kind === 'html' && !isHtmlResultPath(path))) return item;
+		changed = true;
+		if (item.kind === 'page') return { ...item, path, ...(moved(normalizeWorkspaceRelativePath(item.title)) ? { title: path } : {}) };
+		const { resolvedPath: _resolvedPath, ...rest } = item;
+		return {
+			...rest, title: fileTabTitle(path), ...(item.path ? { path } : {}),
+			...(target ? { target: { cwd: target.cwd, path, ...(target.line ? { line: target.line } : {}), ...(target.column ? { column: target.column } : {}) } } : {}),
+		};
+	});
+	return changed ? { ...state, tabs } : state;
+}
+
 /**
  * Closing the last tab folds away the workbench. Reset content tabs to a fresh
  * launcher for the next explicit open so a closed file or tool does not reappear.

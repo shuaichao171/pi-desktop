@@ -44,6 +44,7 @@ import {
 	openSingletonWorkbenchTab,
 	openWebWorkbenchTab,
 	removedSideChatPanes,
+	renameWorkbenchTabPaths,
 	restoreMovedSideChatTabs,
 	updateWorkbenchTab,
 	webTabTitle,
@@ -835,6 +836,7 @@ export function WorkbenchSidePane({
 				const remap = (path: string) => path === originalPath ? nextPath : path.startsWith(`${originalPath}/`) ? nextPath + path.slice(originalPath.length) : path;
 				if (selectedFile) setSelectedFile(remap(selectedFile));
 				setDirectory(remap(directory));
+				mutateTabs((state) => renameWorkbenchTabPaths(state, workspace, originalPath, nextPath));
 			}
 			setEntryForm(null);
 			setListingRevision((value) => value + 1);

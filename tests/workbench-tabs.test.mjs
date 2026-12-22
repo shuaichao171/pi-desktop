@@ -19,6 +19,7 @@ import {
 	openSingletonWorkbenchTab,
 	openWebWorkbenchTab,
 	removedSideChatPanes,
+	renameWorkbenchTabPaths,
 	restoreMovedSideChatTabs,
 	updateWorkbenchTab,
 	WorkbenchTabsStore,
@@ -1042,4 +1043,34 @@ test('legacy drafts without revisions confirm before overwriting even with a pre
 	save(untrustedView, tree).props.onClick();
 	await flush();
 	assert.deepEqual(writes[4], { path: 'README.md', content: 'x', options: { overwrite: false } });
+});
+
+test('renaming a file or folder moves the open tabs that show it', () => {
+	const cwd = 'C:/work/app';
+	let state = createInitialWorkbenchTabs('New');
+	state = openResultFileWorkbenchTab(state, { cwd, path: 'C:\\work\\app\\docs\\guide.md', line: 7 });
+	const file = getActiveWorkbenchTab(state).id;
+	state = { ...state, tabs: state.tabs.map((tab) => tab.id === file ? { ...tab, isPreview: false, resolvedPath: 'C:/work/app/docs/guide.md' } : tab) };
+	state = openHtmlWorkbenchTab(state, { cwd, path: 'docs/index.html' });
+	const html = getActiveWorkbenchTab(state).id;
+	state = openPageWorkbenchTab(state, 'Untitled.md');
+	const page = getActiveWorkbenchTab(state).id;
+	state = updateWorkbenchTab(state, page, { title: 'docs/notes.md', path: 'docs/notes.md', pathSaved: true, diskRevision: 'r1', content: 'draft', dirty: true });
+	state = openFileWorkbenchTab(state, 'docs-old/other.md');
+	const other = getActiveWorkbenchTab(state);
+	const tab = (next, id) => next.tabs.find((item) => item.id === id);
+
+	const moved = renameWorkbenchTabPaths(state, cwd, 'docs', 'manual');
+	assert.equal(moved.activeId, state.activeId);
+	assert.deepEqual([tab(moved, file).path, tab(moved, file).title, tab(moved, file).target], ['manual/guide.md', 'guide.md', { cwd, path: 'manual/guide.md', line: 7 }]);
+	assert.equal(tab(moved, file).resolvedPath, undefined, 'the reader resolves the new location again');
+	assert.equal(tab(moved, html).target.path, 'manual/index.html');
+	// The unsaved draft and its base revision survive, so the next save updates the moved file.
+	assert.deepEqual(tab(moved, page), { ...tab(state, page), title: 'manual/notes.md', path: 'manual/notes.md' });
+	assert.equal(tab(moved, other.id), other, 'a folder that only shares the prefix is untouched');
+
+	const single = renameWorkbenchTabPaths(state, cwd, 'docs/guide.md', 'docs/handbook.md');
+	assert.equal(tab(single, file).title, 'handbook.md');
+	assert.equal(tab(single, page), tab(state, page));
+	assert.equal(renameWorkbenchTabPaths(state, cwd, 'src', 'lib'), state);
 });
