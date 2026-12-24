@@ -41,8 +41,10 @@ function contextBreakdown(session: AgentSession, entries: SessionEntry[], usage:
 		if (compaction && compaction.nextInput === undefined && entry.type === 'message' && entry.message.role === 'assistant'
 			&& entry.message.api !== 'acp' && entry.message.stopReason !== 'error' && entry.message.stopReason !== 'aborted') {
 			const counts = entry.message.usage;
-			const input = counts && counts.input + counts.cacheWrite + counts.cacheRead;
-			if (measured(input) && input > 0) compaction.nextInput = input;
+			if (counts && [counts.input, counts.cacheWrite, counts.cacheRead].every(measured)) {
+				const input = counts.input + counts.cacheWrite + counts.cacheRead;
+				if (measured(input) && input > 0) compaction.nextInput = input;
+			}
 		}
 	}
 	return { usage, estimate, compaction };

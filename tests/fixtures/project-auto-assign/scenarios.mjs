@@ -91,6 +91,19 @@ export default async function projectAutoAssignScenarios(review) {
   await review.assert(`document.querySelector('.pd-project-offer').textContent.includes('new-app') && Boolean(document.querySelector('.pd-project-offer-move'))`, 'The bar names the folder and offers to move');
   await review.screenshot('auto-assign-02-offer');
 
+  // A second file can keep the same session ID after an interrupted handoff.
+  await review.evaluate(`(() => {
+    const fixture = window.__modelReview;
+    fixture.emitAgent({ ...fixture.snapshot, type: 'ready', sessionPath: fixture.snapshot.sessionPath + '.copy' });
+  })()`);
+  await review.waitFor('!document.querySelector(".pd-project-offer")');
+  await review.evaluate(`(() => {
+    const fixture = window.__modelReview;
+    fixture.emitAgent({ ...fixture.snapshot, type: 'ready' });
+    fixture.emitAgent({ type: 'status', status: 'busy' });
+  })()`);
+  await review.waitFor('!!document.querySelector(".pd-project-offer-move")');
+
   // Accepting during a running reply dismisses the bar immediately and moves the conversation into the project in the UI.
   await review.click('.pd-project-offer-move');
   await review.waitFor('!document.querySelector(".pd-project-offer")');

@@ -74,4 +74,19 @@ export default async function metrics(review) {
   await review.click('.pd-stat-summary');
   await review.waitFor('document.querySelector(".pd-stat-trace li:nth-child(2)")?.textContent.includes("≥1,632")');
   await review.screenshot('metrics-partial-trace');
+  await review.key('Escape');
+  await review.waitFor('!document.querySelector(".pd-stats-page")');
+  await review.evaluate(`(() => {
+    const fixture = window.__modelReview;
+    fixture.sessionStats.timing.latestRun.usageComplete = true;
+    Object.assign(fixture.sessionStats.details.turns[0], { partialTokens:false, partialCost:false });
+    fixture.sessionStats.details.turns[0].steps[1].partialTokens = false;
+    fixture.emitAgent({...structuredClone(fixture.snapshot), type:'ready'});
+    fixture.emitAgent({type:'status',status:'idle'});
+  })()`);
+  await review.settle();
+  await review.click('.pd-metrics-trigger');
+  await review.waitFor('document.querySelector(".pd-metrics-panel")?.textContent.includes("本轮模型用量")');
+  await review.assert('(() => { const body = document.querySelector(".pd-metrics-panel").textContent; return body.includes("1,200") && body.includes("0.005") && !body.includes("≥") && document.querySelector(".pd-metric-input").textContent.includes("≥3,000"); })()', 'Incomplete history does not hide exact usage for a complete latest run');
+  await review.screenshot('metrics-complete-current');
 }

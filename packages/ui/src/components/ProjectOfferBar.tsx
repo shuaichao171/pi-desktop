@@ -1,4 +1,4 @@
-import { useChatStore } from '../store';
+import { selectProjectOffer, useChatStore } from '../store';
 import { useT } from '../i18n';
 import { Icon } from './Icons';
 import './projectOffer.css';
@@ -15,11 +15,10 @@ function folderName(path: string): string {
  */
 export function ProjectOfferBar() {
 	const { t } = useT();
-	const offer = useChatStore((s) => s.projectOffer);
-	const sessionId = useChatStore((s) => s.sessionId);
+	const offer = useChatStore(selectProjectOffer);
 	const accept = useChatStore((s) => s.acceptProjectOffer);
 	const dismiss = useChatStore((s) => s.dismissProjectOffer);
-	if (!offer || offer.sessionId !== sessionId) return null;
+	if (!offer) return null;
 	const project = folderName(offer.directory);
 	const busy = offer.state === 'waiting' || offer.state === 'moving';
 	const message = offer.state === 'waiting' ? t('projectOffer.waiting', { project })

@@ -171,6 +171,14 @@ function finished(record: BackgroundTaskRecord): boolean {
 	return !!(record.delivered || record.notificationCancelled || record.notifiedOnly);
 }
 
+/** Keep live task references, but discard fields removed by another writer. */
+function syncRecord(target: BackgroundTaskRecord, saved: BackgroundTaskRecord): void {
+	for (const key of Object.keys(target) as (keyof BackgroundTaskRecord)[]) {
+		if (!(key in saved)) delete target[key];
+	}
+	Object.assign(target, saved);
+}
+
 /** The batch id lives on the local user message, outside provider-visible text. */
 export function backgroundNotificationId(message: unknown): string | undefined {
 	if (!message || typeof message !== 'object' || !('role' in message) || message.role !== 'user') return;
@@ -816,18 +824,20 @@ export class BackgroundTaskManager {
 	}
 
 	/** Claim or conclude the entire batch with one atomic write, before changing any in-memory flags. */
-	private updateBatch(batch: TrackedTask[], id: string | undefined, state: 'queued' | 'written' | 'cancelled' | 'pending' | 'notified'): void {
+	private updateBatch(batch: TrackedTask[], id: string | undefined, state: 'queued' | 'written' | 'cancelled' | 'pending' | 'notified'): boolean {
 		const path = batch[0]!.registryPath;
 		const records = readRegistry(path);
 		if (!records) throw new Error('无法读取后台任务记录，未更新通知回执');
 		const pending = new Map(batch.map(task => [task.record.taskId, task]));
 		const updates: [TrackedTask, BackgroundTaskRecord][] = [];
+		let changed = false;
 		for (const record of records) {
 			const task = pending.get(record.taskId);
 			if (!task || record.sessionId !== task.record.sessionId) continue;
 			if (finished(record) || record.notificationId !== task.record.notificationId) {
-				Object.assign(task.record, record);
-				throw new Error('后台任务回执已变化，请重新打开会话');
+				syncRecord(task.record, record);
+				changed = true;
+				continue;
 			}
 			if (record.status === 'running') Object.assign(record, task.record);
 			record.notificationId = id;
@@ -836,16 +846,26 @@ export class BackgroundTaskManager {
 			if (state === 'notified') record.notifiedOnly = true;
 			updates.push([task, record]);
 		}
+		if (changed) {
+			// Refresh every external receipt at once. Rebuild a smaller batch
+			// before sending, without charging a prompt failure for each stale row.
+			this.emitChange(batch[0]!.record.sessionId);
+			if (state !== 'queued' && state !== 'notified') throw new Error('后台任务回执已变化，请重新打开会话');
+			const next = batch.find(task => !finished(task.record) && !task.record.notificationId);
+			if (next) this.scheduleDelivery(next.record.taskId, 0);
+			return false;
+		}
 		if (updates.length !== batch.length) throw new Error('后台任务记录不完整，未发送通知');
 		atomicInputJson(path, records);
 		for (const [task, record] of updates) {
-			Object.assign(task.record, record);
+			syncRecord(task.record, record);
 			task.pendingExit = false;
 			task.registryFailures = 0;
 			if (task.deliverTimer) clearTimeout(task.deliverTimer);
 			task.deliverTimer = undefined;
 		}
 		this.emitChange(batch[0]!.record.sessionId);
+		return true;
 	}
 
 	/** Tag only synthetic input, before Pi appends the user message to the session. */
@@ -934,7 +954,7 @@ export class BackgroundTaskManager {
 				const current = hooks.policy?.();
 				if (current?.mode === 'paused') return;
 				if (current?.mode === 'notify') {
-					this.updateBatch(batch, undefined, 'notified');
+					if (!this.updateBatch(batch, undefined, 'notified')) return;
 					hooks.notify('info', '后台任务已结束，请在会话摘要中查看结果。');
 					return;
 				}
@@ -947,7 +967,7 @@ export class BackgroundTaskManager {
 				// 注入当前轮时助手可能已读过日志，尾部给短一些；合并多个任务时总长度有上限。
 				const tailChars = notificationTailChars(steering ? 'steer' : 'wake', batch.length);
 				const entries = batch.map((task) => ({ record: task.record, tail: readOutputTail(task.record.logFile, tailChars) }));
-				this.updateBatch(batch, id, 'queued');
+				if (!this.updateBatch(batch, id, 'queued')) return;
 				if (steering) await hooks.steer!(buildNotificationMessage(entries, 'steer'), id);
 				else {
 					await hooks.prompt(buildNotificationMessage(entries, 'wake'), id);

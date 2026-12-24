@@ -116,10 +116,12 @@ function MetricsDetails({ stats, now, running, showLatest }: { stats: UiSessionS
 	const extra = timing && running && run?.running ? Math.max(0, now - timing.sampledAt) : 0;
 	const ms = (n: number | null | undefined) => n == null ? '—' : n < 1_000 ? `${Math.round(n)} ms` : `${(n / 1_000).toLocaleString(locale, { maximumFractionDigits: 2 })} s`;
 	const speed = (n: number | null) => n === null ? '—' : `${n.toLocaleString(locale, { maximumFractionDigits: 1 })} t/s`;
-	const partial = stats.partialTokens || stats.partialCost;
-	const tokens = (n: number) => stats.partialTokens && !n ? '—' : (stats.partialTokens ? '≥' : '') + n.toLocaleString(locale);
+	const complete = run?.usageComplete ?? !(stats.partialTokens || stats.partialCost);
+	const runUsage = complete ? run?.usage : undefined;
+	const partialTokens = !runUsage && stats.partialTokens;
+	const partialCost = !runUsage && stats.partialCost;
+	const tokens = (n: number) => partialTokens && !n ? '—' : (partialTokens ? '≥' : '') + n.toLocaleString(locale);
 	const row = (label: string, text: string) => <div><dt>{t(label)}</dt><dd>{text}</dd></div>;
-	const runUsage = partial ? undefined : run?.usage;
 	const usage = runUsage ?? stats.tokens;
 	const cost = runUsage?.cost ?? stats.cost;
 	return <>
@@ -141,9 +143,9 @@ function MetricsDetails({ stats, now, running, showLatest }: { stats: UiSessionS
 			{row('chat.stats.tokensOutput', tokens(runUsage && run ? run.outputTokens : stats.tokens.output))}
 			{row('chat.stats.tokensCacheRead', tokens(usage.cacheRead))}
 			{row('chat.stats.tokensCacheWrite', tokens(usage.cacheWrite))}
-			{cost > 0 && row('metrics.estimatedCost', (stats.partialCost ? '≥' : '') + cost.toLocaleString(locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }))}
+			{cost > 0 && row('metrics.estimatedCost', (partialCost ? '≥' : '') + cost.toLocaleString(locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }))}
 		</dl>
-		{partial && <p>{t('metrics.partialUsage')}</p>}
+		{(partialTokens || partialCost) && <p>{t('metrics.partialUsage')}</p>}
 	</>;
 }
 

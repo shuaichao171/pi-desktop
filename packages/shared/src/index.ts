@@ -989,6 +989,10 @@ export interface UiSessionStats {
     running: boolean;
     latestRun: {
       id: string; durationMs: number | null; outputTokens: number; running: boolean;
+      /** The latest turn may be fully measured even if another turn was not. */
+      usageComplete?: boolean;
+      /** A missing output count makes whole-turn throughput unknown. */
+      partialOutput?: boolean;
       generation?: UiRunGeneration;
       /** Sum of timed tool executions, including overlapping intervals. */
       toolMs?: number;

@@ -144,8 +144,93 @@ test('a message naming an opened project is sent where it is and offers a move',
 	assert.deepEqual(host.prompts, ['C:\\projects\\source 审查项目'], 'the message is sent unchanged in the temporary conversation');
 	await tick();
 	assert.equal(useChatStore.getState().cwd, temporary);
-	assert.deepEqual(useChatStore.getState().projectOffer, { sessionId: 'current', directory: project, registered: true, state: 'offered' });
+	assert.deepEqual(useChatStore.getState().projectOffer, { sessionId: 'current', sourceCwd: temporary, sourcePath: source, directory: project, registered: true, state: 'offered' });
 	assert.equal(host.calls.length, 0, 'opened projects match without asking the main process');
+});
+
+test('a late project lookup cannot offer the first message’s directory to another conversation', async () => {
+	const host = fixture();
+	const lookup = Promise.withResolvers();
+	host.bridge.resolveProjectDirectory = () => lookup.promise;
+	await useChatStore.getState().send('D:/new/app 审查项目');
+	await useChatStore.getState().selectSession(temporary, temporary + '/other.jsonl');
+	lookup.resolve('D:/new/app');
+	await tick();
+	assert.equal(useChatStore.getState().projectOffer, null);
+	useChatStore.getState().acceptProjectOffer();
+	await tick();
+	assert.equal(host.calls.some(([kind]) => kind === 'move'), false);
+});
+
+test('accepting a stale offer cannot move a different transcript with the same id', async () => {
+	const host = fixture();
+	await useChatStore.getState().send(project + ' 审查项目');
+	await tick();
+	assert.ok(useChatStore.getState().projectOffer);
+	useChatStore.setState({ sessionPath: temporary + '/copy.jsonl' });
+	useChatStore.getState().acceptProjectOffer();
+	await tick();
+	assert.equal(host.calls.some(([kind]) => kind === 'move'), false);
+});
+
+test('a pending move follows its source path, not a different copy with the same id', async () => {
+	const host = fixture();
+	await useChatStore.getState().send(project + ' 审查项目');
+	await tick();
+	const state = useChatStore.getState;
+	state().handleEvent({ type:'status', status:'busy' });
+	state().acceptProjectOffer();
+	const copy = temporary + '/copy.jsonl';
+	useChatStore.setState({ sessionPath: copy });
+	state().handleEvent({ type:'status', status:'idle' });
+	await tick();
+	assert.equal(host.calls.length, 0, 'the copy becoming idle cannot settle the source');
+	assert.equal(displayWorkspaceForSession(state().pendingSessionMoves, temporary, copy, state().sessionId), temporary);
+	state().handleEvent({type:'session-runtime', cwd:temporary, path:source, runtime:{phase:'idle'}});
+	await tick();
+	assert.deepEqual(host.calls, [['move', source, project], ['delete', source]]);
+	assert.equal(state().sessionPath, copy);
+});
+
+for (const hosted of [false, true]) test('a settling move respects a newer selection during its window lookup (hosted=' + hosted + ')', async () => {
+	const host = fixture(), gate = Promise.withResolvers();
+	const state = useChatStore.getState, other = temporary + '/other.jsonl';
+	host.bridge.focusHostedSession = async path => path === other ? gate.promise : false;
+	await state().send(project + ' 审查项目');
+	await tick();
+	state().handleEvent({ type:'status', status:'busy' });
+	state().acceptProjectOffer();
+	const selection = state().selectSession(temporary, other);
+	state().handleEvent({ type:'status', status:'idle' });
+	await tick();
+	const commandsWhileChecking = [...host.calls];
+	gate.resolve(hosted);
+	assert.equal(await selection, !hosted);
+	await tick();
+	assert.deepEqual(commandsWhileChecking, []);
+	assert.equal(state().sessionPath, hosted ? to.sessionPath : other);
+	assert.equal(state().pendingSessionMoves.length, 0);
+	assert.deepEqual(host.calls.filter(c => c[0] === 'delete'), [['delete', source]]);
+});
+
+test('rolling back an unopened copy cannot supersede a newer user selection still checking its host', async () => {
+	const host = fixture(), staged = Promise.withResolvers(), next = Promise.withResolvers();
+	const state = useChatStore.getState, other = temporary + '/other.jsonl';
+	host.bridge.focusHostedSession = async path => path === to.sessionPath ? staged.promise : path === other ? next.promise : false;
+	await state().send(project + ' 审查项目');
+	await tick();
+	state().acceptProjectOffer();
+	await tick();
+	assert.equal(state().checkingHostedSelection(), true);
+	const selection = state().selectSession(temporary, other);
+	staged.resolve(false);
+	await tick();
+	next.resolve(false);
+	assert.equal(await selection, true);
+	await tick();
+	assert.equal(state().sessionPath, other);
+	assert.deepEqual(host.calls.filter(c => c[0] === 'switchSession'), [['switchSession', other]]);
+	assert.deepEqual(host.calls.filter(c => c[0] === 'delete'), [['delete', to.sessionPath]]);
 });
 
 test('accepting during a reply dismisses the bar and moves the UI immediately, then relocates on disk once idle', async () => {
@@ -200,7 +285,7 @@ test('accepting an unregistered folder during a reply adds and registers the pro
 	await useChatStore.getState().send('D:\\new\\app 审查项目');
 	await tick();
 	assert.deepEqual(host.calls[0], ['resolve', ['D:\\new\\app']]);
-	assert.deepEqual(useChatStore.getState().projectOffer, { sessionId: 'current', directory: 'D:\\new\\app', registered: false, state: 'offered' });
+	assert.deepEqual(useChatStore.getState().projectOffer, { sessionId: 'current', sourceCwd: temporary, sourcePath: source, directory: 'D:\\new\\app', registered: false, state: 'offered' });
 	useChatStore.getState().handleEvent({ type: 'status', status: 'busy' });
 	useChatStore.getState().acceptProjectOffer();
 	assert.equal(useChatStore.getState().projectOffer, null);
@@ -341,7 +426,7 @@ test('a folder that is not a project yet moves immediately when already idle', a
 	await useChatStore.getState().send('D:\\new\\app 审查项目');
 	await tick();
 	assert.deepEqual(host.calls[0], ['resolve', ['D:\\new\\app']]);
-	assert.deepEqual(useChatStore.getState().projectOffer, { sessionId: 'current', directory: 'D:\\new\\app', registered: false, state: 'offered' });
+	assert.deepEqual(useChatStore.getState().projectOffer, { sessionId: 'current', sourceCwd: temporary, sourcePath: source, directory: 'D:\\new\\app', registered: false, state: 'offered' });
 	useChatStore.getState().acceptProjectOffer();
 	await tick();
 	assert.deepEqual(host.calls[1], ['move', source, 'D:\\new\\app']);

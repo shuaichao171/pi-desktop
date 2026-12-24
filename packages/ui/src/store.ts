@@ -73,6 +73,8 @@ export type BulkDeleteOutcome = UiSessionDeleteBatchResult & { skipped: Record<s
 /** A detected project directory for the open conversation; `registered` = already an opened project. */
 export interface ProjectOffer {
 	sessionId: string;
+	sourceCwd: string;
+	sourcePath: string | null;
 	directory: string;
 	registered: boolean;
 	state: 'offered' | 'waiting' | 'moving' | 'failed';
@@ -96,6 +98,11 @@ export interface PendingSessionMove {
 	row?: UiSessionSummary;
 }
 
+/** Both copies of a partly completed move retain the same session ID. */
+function matchesMoveSource(move: Pick<PendingSessionMove, 'sourcePath' | 'sessionId'>, identity: { sessionPath?: string | null; sessionId?: string | null }) {
+	return move.sourcePath && identity.sessionPath ? move.sourcePath === identity.sessionPath : move.sessionId === identity.sessionId;
+}
+
 /** Find a pending relocation matching a session path (or sessionId before its path is known). */
 export function findPendingSessionMove(
 	moves: readonly PendingSessionMove[],
@@ -106,9 +113,16 @@ export function findPendingSessionMove(
 		if (byPath) return byPath;
 	}
 	if (identity.sessionId) {
-		return moves.find((move) => move.sessionId === identity.sessionId);
+		return moves.find(move => matchesMoveSource(move, identity));
 	}
 	return undefined;
+}
+
+export function selectProjectOffer(state: ChatState): ProjectOffer | null {
+	const offer = state.projectOffer;
+	if (!offer || state.navigationPending || state.sessionLoading || offer.sourceCwd !== state.cwd
+		|| offer.sessionId !== state.sessionId || (offer.sourcePath && offer.sourcePath !== state.sessionPath)) return null;
+	return offer;
 }
 
 /** Workspace where a session should be displayed (its target project while a move is pending). */
@@ -1983,6 +1997,8 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 			if (!currentSessionNavigation(bridge, check.request)) return false;
 			if (hosted) {
 				operationFeedback.show({ id: 'select-hosted-session', kind: 'warning', title: translate('store.hostedSessionInPane') });
+				// No navigation events follow a hosted selection to re-arm waiting moves.
+				if (get().pendingSessionMoves.length) void processPendingSessionMoves();
 				return false;
 			}
 		}
@@ -2024,8 +2040,8 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 	},
 
 	acceptProjectOffer() {
-		const state = get(), offer = state.projectOffer, bridge = state.bridge;
-		if (!offer || !bridge || state.sessionId !== offer.sessionId) return;
+		const state = get(), offer = selectProjectOffer(state);
+		if (!offer || !state.bridge || state.checkingHostedSelection()) return;
 		startPendingSessionMove({
 			sessionId: offer.sessionId,
 			sourceCwd: state.cwd,
@@ -2479,7 +2495,13 @@ function prepareConversation(kind: SessionPreparation['kind'], options?: { cwd?:
 	return preparing.promise;
 }
 
-interface ProjectDetection { bridge: AgentBridge; lookup: Promise<{ directory: string; registered: boolean } | null> }
+interface ProjectDetection {
+	bridge: AgentBridge;
+	navigation: number;
+	sessionId: string | null;
+	sessionPath: string | null;
+	lookup: Promise<{ directory: string; registered: boolean } | null>;
+}
 
 /** Projects as the sidebar lists them: temporary conversation folders are not projects. */
 function currentProjectPaths(state: ChatState): string[] {
@@ -2507,11 +2529,12 @@ function beginProjectDetection(text: string): ProjectDetection | null {
 	const projects = currentProjectPaths(state);
 	// Only a conversation outside every project is offered a move.
 	if (inProject(state.cwd, projects)) return null;
+	const source = { bridge, navigation: state.navigationRequestId, sessionId: state.sessionId, sessionPath: state.sessionPath };
 	const project = detectMessageProject(trimmed, projects);
-	if (project) return { bridge, lookup: Promise.resolve({ directory: project, registered: true }) };
+	if (project) return { ...source, lookup: Promise.resolve({ directory: project, registered: true }) };
 	const candidates = projectPathCandidates(trimmed);
 	if (!candidates.length || !bridge.resolveProjectDirectory) return null;
-	return { bridge, lookup: bridge.resolveProjectDirectory(candidates)
+	return { ...source, lookup: bridge.resolveProjectDirectory(candidates)
 		.then((directory) => directory ? { directory, registered: inProject(directory, projects) } : null)
 		.catch(() => null) };
 }
@@ -2569,9 +2592,15 @@ function buildPendingMoveRow(
 async function offerDetectedProject(detection: ProjectDetection): Promise<void> {
 	const found = await detection.lookup;
 	const state = store.getState();
-	if (!found || state.bridge !== detection.bridge || !state.sessionId || inProject(state.cwd, currentProjectPaths(state))
+	// A first input can be accepted before its new session receives an ID.
+	// Once known, the ID and path must still describe that input's conversation.
+	if (!found || !currentSessionNavigation(detection.bridge, detection.navigation) || !state.sessionId
+		|| (detection.sessionId && detection.sessionId !== state.sessionId)
+		|| (detection.sessionPath && detection.sessionPath !== state.sessionPath)
+		|| inProject(state.cwd, currentProjectPaths(state))
 		|| findPendingSessionMove(state.pendingSessionMoves, { sessionPath: state.sessionPath, sessionId: state.sessionId })) return;
-	store.setState({ projectOffer: { sessionId: state.sessionId, directory: found.directory, registered: found.registered, state: 'offered' } });
+	store.setState({ projectOffer: { sessionId: state.sessionId, sourceCwd: state.cwd, sourcePath: state.sessionPath,
+		directory: found.directory, registered: found.registered, state: 'offered' } });
 }
 
 /**
@@ -2608,7 +2637,7 @@ function startPendingSessionMove(request: {
 	};
 	store.setState((current) => {
 		const pendingSessionMoves = [
-			...current.pendingSessionMoves.filter((item) => item.sessionId !== move.sessionId && (!move.sourcePath || item.sourcePath !== move.sourcePath)),
+			...current.pendingSessionMoves.filter(item => item !== existing),
 			move,
 		];
 		const workspaces = mergePendingMoveWorkspaces(current.workspaces, [move]);
@@ -2636,7 +2665,9 @@ function startPendingSessionMove(request: {
 			? { ...current.workspaceSessionRequests, [targetCwd]: { phase: 'idle' as const, requestId: 0 } }
 			: current.workspaceSessionRequests;
 		return {
-			projectOffer: current.projectOffer?.sessionId === move.sessionId ? null : current.projectOffer,
+			projectOffer: current.projectOffer && matchesMoveSource(move, {
+				sessionPath: current.projectOffer.sourcePath, sessionId: current.projectOffer.sessionId,
+			}) ? null : current.projectOffer,
 			pendingSessionMoves,
 			workspaces,
 			workspaceSessionRequests,
@@ -2706,10 +2737,10 @@ function isPendingMoveReady(state: ChatState, move: PendingSessionMove): boolean
 
 function canFinishSessionMove(state: ChatState, move: PendingSessionMove): boolean {
 	if (!move.sourcePath) return false;
-	if (state.navigationPending || state.sessionLoading) return false;
+	if (state.navigationPending || state.sessionLoading || state.checkingHostedSelection()) return false;
 	const runtime = state.sessionRuntimes[sessionRuntimeKey(move.sourceCwd, move.sourcePath)];
 	if (runtime?.subagentRunning) return false;
-	const isForeground = state.sessionId === move.sessionId || state.sessionPath === move.sourcePath;
+	const isForeground = matchesMoveSource(move, state);
 	if (isForeground) return state.status === 'idle' && state.queuedCount === 0;
 	const phase = runtime?.phase ?? 'idle';
 	return phase === 'idle' || phase === 'failed';
@@ -2760,7 +2791,7 @@ function failPendingMove(moveId: string, message: string, fallback?: PendingSess
 	const current = store.getState();
 	const move = current.pendingSessionMoves.find((item) => item.id === moveId) ?? fallback;
 	if (!move) return;
-	const stillForeground = current.sessionId === move.sessionId || (move.sourcePath !== null && current.sessionPath === move.sourcePath);
+	const stillForeground = matchesMoveSource(move, current);
 	store.setState((state) => {
 		const pendingSessionMoves = state.pendingSessionMoves.filter((item) => item.id !== moveId);
 		const sessionRuntimes = { ...state.sessionRuntimes };
@@ -2789,7 +2820,8 @@ function failPendingMove(moveId: string, message: string, fallback?: PendingSess
 			sessionsByWorkspace,
 			...(sessionsByWorkspace[nextDisplayCwd] ? { sessions: sessionsByWorkspace[nextDisplayCwd] } : {}),
 			...(stillForeground ? {
-				projectOffer: { sessionId: move.sessionId, directory: move.targetCwd, registered: move.registered, state: 'failed' as const, error: message },
+				projectOffer: { sessionId: move.sessionId, sourceCwd: move.sourceCwd, sourcePath: move.sourcePath,
+					directory: move.targetCwd, registered: move.registered, state: 'failed' as const, error: message },
 			} : {}),
 		};
 	});
@@ -2901,6 +2933,7 @@ async function copyMoveDraft(bridge: AgentBridge, from: UiInputScope, to: UiInpu
  */
 async function rollBackOpenedMove(bridge: AgentBridge, from: UiInputScope, to: UiInputScope, relocated: ComposerDraft, moveId?: string): Promise<void> {
 	const source = from.sessionPath!, copy = to.sessionPath!;
+	const navigation = store.getState().navigationRequestId;
 	// The source kept its own draft. Only bring back what was typed under the copy meanwhile.
 	const latest = await Promise.resolve(store.getState().readMoveDraft?.(to)).catch(() => undefined);
 	// The host may already have activated the target project, or even the copy,
@@ -2908,8 +2941,11 @@ async function rollBackOpenedMove(bridge: AgentBridge, from: UiInputScope, to: U
 	const state = store.getState();
 	if (state.bridge !== bridge) return;
 	// The renderer may still show the old source while the host has already
-	// activated the copy. Re-select first, then request guarded cleanup once.
-	await state.selectSession(from.cwd, source).catch(() => false);
+	// activated the copy. Re-select unless a newer user navigation owns the
+	// window. In either case let the host check whether cleanup is safe.
+	if (state.navigationRequestId === navigation && !state.navigationPending && !state.sessionLoading && !state.checkingHostedSelection()) {
+		await state.selectSession(from.cwd, source).catch(() => false);
+	}
 	if (store.getState().bridge !== bridge) return;
 	await finishMove(bridge, copy, moveId, 'rollback');
 	if (store.getState().bridge !== bridge) return;
@@ -2978,7 +3014,7 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 			}));
 			return;
 		}
-		const openInForeground = currentNow.sessionId === latestMove.sessionId || currentNow.sessionPath === source;
+		const openInForeground = matchesMoveSource(latestMove, currentNow);
 		if (openInForeground) {
 			// Prime the keep-warm cache under moved.path so switching to the relocated
 			// transcript never flashes blank or drops the current reading position.

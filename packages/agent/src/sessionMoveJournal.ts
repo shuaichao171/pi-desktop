@@ -9,6 +9,13 @@ type RecordData = Omit<UiSessionMoveIssue, 'sourceExists' | 'targetExists'>;
 const validId = (id: string) => typeof id === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id);
 const directory = () => join(getAgentDir(), 'desktop-session-moves');
 
+// The transcript writer is released while the renderer opens the copy.
+// Keep a separate lease on each endpoint until commit, rollback or shutdown.
+function reserveMove(path: string): () => void {
+	try { return acquireTranscriptWrite(path + '.move'); }
+	catch (cause) { throw new Error('会话正在转移或无法锁定，请稍后重试', { cause }); }
+}
+
 function recordPath(id: string): string {
 	if (!validId(id)) throw new Error('会话转移编号无效');
 	return join(directory(), id + '.json');
@@ -30,7 +37,7 @@ function readRecord(path: string, id: string): RecordData {
 export class SessionMoveJournal {
 	readonly id: string;
 	private readonly path: string;
-	private readonly unlock: () => void;
+	private readonly releases: Array<() => void> = [];
 	private row: RecordData;
 	private closed = false;
 
@@ -38,12 +45,20 @@ export class SessionMoveJournal {
 		this.id = data.id;
 		this.path = recordPath(data.id);
 		mkdirSync(directory(), { recursive: true, mode: 0o700 });
-		this.unlock = acquireTranscriptWrite(this.path);
 		this.row = { ...data, phase: 'copying', updatedAt: Date.now(), sideChatCount: 0 };
 		try {
+			this.releases.push(reserveMove(data.source.path));
+			this.releases.push(reserveMove(data.target.path));
+			this.releases.push(acquireTranscriptWrite(this.path));
 			if (existsSync(this.path)) throw new Error('转移编号已使用');
 			atomicInputJson(this.path, this.row);
-		} catch (error) { this.unlock(); throw error; }
+		} catch (error) { this.close(); throw error; }
+	}
+
+	/** The caller holds the writer, so a new move cannot start after this check. */
+	static assertNotMoving(path: string): void {
+		const release = reserveMove(path);
+		release();
 	}
 
 	update(phase: RecordData['phase'], sideChatCount = this.row.sideChatCount, reason?: string): void {
@@ -67,7 +82,7 @@ export class SessionMoveJournal {
 	close(): void {
 		if (this.closed) return;
 		this.closed = true;
-		this.unlock();
+		while (this.releases.length) this.releases.pop()!();
 	}
 }
 

@@ -5,6 +5,7 @@ import { CONVERSATION_RUN_ENTRY } from '../packages/agent/src/conversationRuns.t
 import { SessionMetricsCache } from '../packages/agent/src/metricsCache.ts';
 import { statsDetails, statsPage } from '../packages/agent/src/metricsDetails.ts';
 import { sessionTiming } from '../packages/agent/src/sessionMetrics.ts';
+import { conversationMetricsAt } from '../packages/ui/src/conversationMetrics.ts';
 
 const usage = { input:11, output:5, cacheRead:13, cacheWrite:17, totalTokens:46, cost:{ total:0.004 } };
 const reply = () => ({ role:'assistant', provider:'example', api:'test', model:'model', timestamp:1234, content:[{type:'toolCall',name:'read',id:'tool',arguments:{}}], usage, stopReason:'toolUse' });
@@ -139,6 +140,31 @@ test('missing fields never turn known per-step usage into zero or exact totals a
   assert.equal(turn.steps[3].partialTokens,undefined, 'ordinary tool results need not have usage');
 });
 
+test('incomplete output cannot imply a whole-turn rate or hide a subsequent measured turn', () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  const session = { sessionManager:manager, sessionId:manager.getSessionId(), getContextUsage() {},
+    getSessionStats() { return AgentSession.prototype.getSessionStats.call(this); } };
+  const cache = new SessionMetricsCache(), first = run('first');
+  mark(manager,first);
+  manager.appendMessage(reply());
+  cache.read(session,first,1100);
+  manager.appendMessage({...reply(), usage:{...usage,output:null}});
+  const partial = cache.read(session,first,1500);
+  assert.equal(conversationMetricsAt(partial,1500).tokensPerSecond,null);
+  assert.equal(partial.timing.latestRun.usageComplete,false);
+  finish(manager,first);
+  const second = run('second',2000);
+  mark(manager,second);
+  manager.appendMessage(reply());
+  finish(manager,second);
+  const closed = cache.read(session,null,2600);
+  assert.deepEqual(closed, new SessionMetricsCache().read(session,null,2600));
+  assert.equal(closed.partialTokens,true);
+  assert.equal(closed.timing.latestRun.usageComplete,true);
+  assert.equal(closed.timing.latestRun.usage.input,11);
+  assert.equal(conversationMetricsAt(closed,2600).tokensPerSecond,10);
+});
+
 test('unrelated SDK statistics errors still surface', () => {
   const manager = SessionManager.inMemory(process.cwd());
   const error = new TypeError('SDK failed');
@@ -221,6 +247,9 @@ test('detailed context counts only selected input, splits user attachments and r
   assert.deepEqual(read().compaction, { before:1600 });
   manager.appendMessage({...reply(),stopReason:'error'});
   assert.deepEqual(read().compaction, { before:1600 });
+  manager.appendMessage({...reply(),usage:{...reply().usage,cacheRead:null}});
+  manager.appendMessage({...reply(),usage:{...reply().usage,cacheWrite:-1}});
+  assert.deepEqual(read().compaction, { before:1600 }, 'incomplete input is not a post-compaction measurement');
   manager.appendMessage(reply());
   assert.deepEqual(read().compaction, { before:1600,nextInput:41 });
   assert.equal(statsDetails(session,null,request,undefined,'----').context, undefined, 'no Pi context estimates for ACP');

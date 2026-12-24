@@ -15,7 +15,7 @@ export function conversationMetricsAt(stats: UiSessionStats | null, now: number,
 	const latest = timing.latestRun;
 	const durationMs = timing.durationMs === null ? null : timing.durationMs + (timing.running ? extra : 0);
 	const latestDuration = latest?.durationMs == null ? 0 : latest.durationMs + (latest.running ? extra : 0);
-	return { durationMs, tokensPerSecond: latest && latest.outputTokens > 0 && latestDuration > 0 ? latest.outputTokens * 1_000 / latestDuration : null };
+	return { durationMs, tokensPerSecond: latest && !latest.partialOutput && latest.outputTokens > 0 && latestDuration > 0 ? latest.outputTokens * 1_000 / latestDuration : null };
 }
 export function formatMetricTokens(value: number | undefined, locale: string): string {
 	if (value === undefined || !Number.isFinite(value) || value < 0) return '—';

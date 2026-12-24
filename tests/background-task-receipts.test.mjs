@@ -266,6 +266,51 @@ test('an owner retry corrects an offline exit without replaying the other viewer
 	assert.equal(sent, 1);
 });
 
+test('another window settling a whole batch cannot exhaust a fresh notification’s retries', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-batch-receipts-'));
+	const owner = new BackgroundTaskManager({ retryFirstMs: 5, retryMaxMs: 10 });
+	const viewer = new BackgroundTaskManager();
+	t.after(() => { owner.clear(); viewer.clear(); rmSync(root, { recursive: true }); });
+	const sent = [], warnings = [];
+	let checks = 0, mode = 'paused';
+	const hooks = {
+		isIdle: () => true, receipt: () => 'written', prompt: async text => sent.push(text),
+		notify: (kind, text) => { if (kind === 'warning') warnings.push(text); },
+	};
+	owner.attach('test', { ...hooks, policy: () => { checks++; return { mode, maxWakes: 1 }; } });
+	const old = Array.from({ length: 3 }, () => task(owner, 'test', root));
+	await waitFor(() => checks >= old.length);
+	viewer.attach('test', { ...hooks, policy: () => ({ mode: 'notify', maxWakes: 1 }) });
+	viewer.adopt('test', root);
+	viewer.policyChanged('test');
+	await waitFor(() => viewer.currentRecords('test').every(record => record.notifiedOnly));
+	mode = 'auto';
+	const fresh = task(owner, 'test', root);
+	await waitFor(() => fresh.delivered || warnings.length);
+	assert.equal(sent.length, 1);
+	assert.ok(sent[0].includes(fresh.taskId));
+	assert.ok(old.every(record => record.notifiedOnly && !sent[0].includes(record.taskId)));
+	assert.deepEqual(warnings, []);
+});
+
+test('a poller refreshes corrected exit metadata before it publishes a receipt', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-poller-'));
+	const owner = new BackgroundTaskManager(), viewer = new BackgroundTaskManager();
+	t.after(() => { owner.clear(); viewer.clear(); rmSync(root, { recursive: true }); });
+	const child = new EventEmitter(), sent = [];
+	const record = owner.start({ sessionId: 'test', sessionDir: root, cwd: root, command: 'fixture' }, () => ({ child, pid: process.pid }));
+	viewer.attach('test', { isIdle: () => true, receipt: () => 'written', prompt: async text => sent.push(text), notify() {} });
+	viewer.adopt('test', root);
+	viewer.settle(record.taskId, null, { offline: true });
+	child.emit('exit', 7);
+	await waitFor(() => viewer.currentRecords('test')[0].delivered);
+	const current = toUiBackgroundTask(viewer.currentRecords('test')[0]);
+	assert.equal(current.exitCode, 7);
+	assert.equal(current.exitedOffline, undefined);
+	assert.equal(sent.length, 1);
+	assert.match(sent[0], /退出码 7/);
+});
+
 test('another delivery cannot absorb a pending exit before the owner saves its result', async t => {
 	const root = mkdtempSync(join(tmpdir(), 'pi-notification-batch-exit-'));
 	const manager = new BackgroundTaskManager({ retryFirstMs: 5000 });
@@ -361,7 +406,10 @@ test('a second viewer cannot claim a notification from the active writer', async
 	assert.equal(sent.length, 0);
 	// An already-cancelled batch on disk also wins over a stale in-memory task.
 	writeFileSync(file, JSON.stringify([{ ...record, notificationCancelled: true }]));
-	manager.attach('test', { isIdle: () => true, notify: () => {}, prompt: async text => sent.push(text), receipt: () => 'missing' });
+	const snapshots = [];
+	manager.attach('test', { isIdle: () => true, notify: () => {}, prompt: async text => sent.push(text), receipt: () => 'missing',
+		onChange: records => snapshots.push(records.map(toUiBackgroundTask)) });
 	await waitFor(() => record.notificationCancelled);
+	assert.equal(snapshots.at(-1)?.[0].notification, 'cancelled');
 	assert.equal(sent.length, 0);
 });

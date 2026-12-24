@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
@@ -423,6 +423,49 @@ test('handoff reserves child writers, draft owners and new children through clea
 	} finally { await main.releaseSessionDeletion(source); }
 	writers[1]();
 	assert.deepEqual(await main.listSessionMoveIssues(), []);
+});
+
+for (const side of ['source', 'target']) {
+	test(`another host cannot delete or relocate the ${side} while a handoff awaits acknowledgement`, async t => {
+		const { cwd, project, main, source, create, first, targetDir, SessionManager } = await setup(t);
+		const target = await main.relocateSession(source, cwd, project, moveId);
+		const observer = create();
+		const third = join(dirname(project), 'third-project');
+		await mkdir(third);
+		await observer.init({ cwd: third });
+		const path = side === 'source' ? source : target;
+		const owner = side === 'source' ? cwd : project;
+		await assert.rejects(observer.relocateSession(path, owner, third), /正在转移/);
+		assert.equal(existsSync(join(SessionManager.create(third).getSessionDir(), basename(path))), false);
+		await assert.rejects(observer.prepareSessionDeletion(path, owner), /正在转移/);
+		assert.deepEqual(await observer.listSessionMoveIssues(), []);
+		for (const file of [source, target, first.sessionPath, join(targetDir, basename(first.sessionPath))]) assert.ok(existsSync(file));
+		await removeParent(main, target, project, rollback);
+		assert.equal(await observer.relocateSession(source, cwd, project), target);
+	});
+}
+
+test('shutdown during the last write leaves both copies available for review without a live lease', async t => {
+	const { cwd, project, main, source, target, create, first, targetDir } = await setup(t);
+	const observer = create();
+	const handle = await open(source, 'r');
+	const prototype = Object.getPrototypeOf(handle);
+	await handle.close();
+	const sync = prototype.sync;
+	let closed = false;
+	t.mock.method(prototype, 'sync', async function () {
+		if (!closed && existsSync(target)) {
+			closed = true;
+			await main.dispose();
+		}
+		return sync.call(this);
+	});
+	await assert.rejects(main.relocateSession(source, cwd, project, moveId), /已关闭/);
+	assert.ok(closed);
+	const [issue] = await observer.listSessionMoveIssues();
+	assert.equal(issue.phase, 'conflict');
+	assert.ok(issue.sourceExists && issue.targetExists);
+	for (const file of [first.sessionPath, join(targetDir, basename(first.sessionPath))]) assert.ok(existsSync(file));
 });
 
 test('restart exposes an interrupted copy for review without granting permission to delete it', async t => {

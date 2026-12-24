@@ -4790,6 +4790,9 @@ export class AgentService {
 				await children.remove('target');
 				throw error;
 			}
+			// Disposal may finish while the new transcript is being flushed.
+			// Do not register a handoff whose owner has already released its leases.
+			if (this.closing) throw new Error('会话转移时应用已关闭，已保留两份记录，请重新打开后核对');
 			journal.update('copied');
 		} catch (error) {
 			journal.conflict(errorMessage(error));
@@ -4873,6 +4876,7 @@ export class AgentService {
 			this.deletingSessionPaths.set(key, cwd);
 			if (sessionId) this.deletingSideChats.set(key, { cwd, sessionId });
 			try {
+				if (!move) SessionMoveJournal.assertNotMoving(path);
 				// Either committing the move or rolling it back may race a second
 				// window. Verify both copies and reserve them through the trash move.
 				if (move) {

@@ -40,6 +40,8 @@ export function addMeasuredUsage(target: Pick<UiStatsStep, 'tokens' | 'cost' | '
  * if another tool later in the turn reports a duration. */
 export class TurnUsage {
 	private outputTokens = 0;
+	private partialOutput = false;
+	private usageComplete = true;
 	private toolMs?: number;
 	private missingToolTime = false;
 	private usage?: { input: number; cacheRead: number; cacheWrite: number; cost: number };
@@ -54,13 +56,16 @@ export class TurnUsage {
 		}
 		if (message.role !== 'assistant') return;
 		const output = message.usage?.output;
-		if (Number.isFinite(output) && output > 0) this.outputTokens += output;
-		if (message.usage && message.api !== 'acp' && Number.isFinite(message.usage.input)) {
+		if (measured(output)) this.outputTokens += output;
+		else this.partialOutput = true;
+		if (message.api === 'acp') return;
+		if (incompleteUsage(entry)) this.usageComplete = false;
+		if (message.usage && measured(message.usage.input)) {
 			const usage = this.usage ??= { input: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
 			usage.input += message.usage.input;
-			usage.cacheRead += message.usage.cacheRead || 0;
-			usage.cacheWrite += message.usage.cacheWrite || 0;
-			usage.cost += message.usage.cost?.total || 0;
+			if (measured(message.usage.cacheRead)) usage.cacheRead += message.usage.cacheRead;
+			if (measured(message.usage.cacheWrite)) usage.cacheWrite += message.usage.cacheWrite;
+			if (measured(message.usage.cost?.total)) usage.cost += message.usage.cost.total;
 		}
 	}
 
@@ -69,7 +74,8 @@ export class TurnUsage {
 			id: run.id, durationMs, outputTokens: this.outputTokens, running: run.status === 'running',
 			...(run.generation && { generation: run.generation }),
 			...(!this.missingToolTime && this.toolMs !== undefined && { toolMs: this.toolMs }),
-			...(this.usage && { usage: this.usage }),
+			...(this.partialOutput && { partialOutput: true }),
+			...(this.usage && { usage: this.usage, usageComplete: this.usageComplete }),
 		};
 	}
 }
