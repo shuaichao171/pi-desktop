@@ -49,7 +49,7 @@ export class AttachmentStore {
 	}
 	/** Separate desktop processes share draft files. Keep the established
 	 * side-chat lease and key main draft leases to the attachment store. */
-	private reserveDraftWrite(scope: UiInputScope, sideOnly = false): () => void {
+	reserveDraftWrite(scope: UiInputScope, sideOnly = false): () => void {
 		const side = scope.sessionPath && basename(dirname(dirname(scope.sessionPath))) === 'side-chats';
 		if (sideOnly && !side) return () => {};
 		return acquireTranscriptWrite(join(this.owners, inputScopeKey(scope) + '.draft'), side ? undefined : join(this.root, 'writers'));

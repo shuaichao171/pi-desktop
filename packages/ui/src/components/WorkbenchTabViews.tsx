@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import type { AgentBridge, WorkspaceEntry, WorkspaceFileWriteResult } from '@pidesktop/shared';
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
@@ -292,6 +292,10 @@ export function WorkbenchPageView({
 	// so only the snapshot that reached disk is acknowledged and later keystrokes survive.
 	const tabRef = useRef(tab);
 	tabRef.current = tab;
+	// Leaving and returning to the same project remounts an editor with
+	// the same tab id. Its predecessor must not acknowledge this draft.
+	const editorGeneration = useRef(0);
+	useLayoutEffect(() => () => { editorGeneration.current++; }, [bridge, cwd, tab.id, tab.path]);
 	const needsDiskLoad = Boolean(tab.path && tab.content === undefined);
 	const canWrite = Boolean(cwd && typeof bridge?.writeWorkspaceFile === 'function');
 	const busy = pending !== null || loadingDisk || needsDiskLoad;
@@ -327,15 +331,17 @@ export function WorkbenchPageView({
 
 	async function reloadFromDisk() {
 		if (!tab.path || !cwd || (!bridge?.readWorkspaceFileSnapshot && !bridge?.readWorkspaceFile) || loadingDisk || pending) return;
+		const generation = editorGeneration.current;
 		setLoadingDisk(true);
 		setLoadError(null);
 		setStatus(null);
 		setConfirmation(null);
 		try {
 			const loaded = await readPage(bridge, tab.path);
+			if (generation !== editorGeneration.current) return;
 			onUpdate({ content: loaded.content, diskRevision: loaded.revision, dirty: false, truncated: false });
 		} catch (error) {
-			setLoadError(error instanceof Error ? error.message : String(error));
+			if (generation === editorGeneration.current) setLoadError(error instanceof Error ? error.message : String(error));
 		} finally {
 			setLoadingDisk(false);
 		}
@@ -364,6 +370,7 @@ export function WorkbenchPageView({
 
 	async function saveToWorkspace(confirmed?: { path: string; revision: string | null }) {
 		if (!canWrite || busy) return;
+		const generation = editorGeneration.current;
 		const current = tabRef.current;
 		const target = normalizeWorkspaceRelativePath(current.title);
 		// Confirmation authorizes only the path and revision shown in this prompt.
@@ -384,6 +391,7 @@ export function WorkbenchPageView({
 		setConfirmation(null);
 		try {
 			const result = await bridge!.writeWorkspaceFile!(target, contentAtSave, { overwrite, expectedRevision });
+			if (generation !== editorGeneration.current) return;
 			if (result && !result.saved) {
 				// A rename while the write was pending invalidates that target's collision.
 				if (normalizeWorkspaceRelativePath(tabRef.current.title) === target) {
@@ -411,7 +419,7 @@ export function WorkbenchPageView({
 			setStatus({ kind: 'ok', text: t(titleUnchanged && contentUnchanged ? 'workbenchTabs.pageSaved' : 'workbenchTabs.pageSavedPendingEdits', { path: target }) });
 			onSaved?.(target);
 		} catch (error) {
-			setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) });
+			if (generation === editorGeneration.current) setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) });
 		} finally {
 			setPending(null);
 		}

@@ -185,7 +185,7 @@ test('desktop and remote maintain independent conversation views while sharing w
   }
 });
 
-test('a mobile prompt cannot follow a same-id transcript copy, even while provider refresh is pending', async () => {
+test('mobile prompts, settings and controls cannot follow a same-id copy, even while provider refresh is pending', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-remote-prompt-copy-'));
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
@@ -213,13 +213,35 @@ test('a mobile prompt cannot follow a same-id transcript copy, even while provid
     service.awaitsProviderResync = () => true;
     service.waitForProviderResync = () => gate.promise;
     const pending = service.remotePrompt('delayed', undefined, undefined, sessionId, scope);
+    const pendingModel = service.remoteSetModel('fixture', 'delayed', sessionId, scope);
     service.awaitsProviderResync = () => false;
     await service.remoteSwitchSession(copy, cwd);
     assert.equal(service.getRemoteSnapshot().sessionId, sessionId);
     assert.equal(service.getRemoteSnapshot().sessionPath, copy);
     service.remote.prompt = async () => deliveries.push('copy');
+    const effects = [];
+    service.remote.getFileChangeDiffs = () => { effects.push('diff'); return []; };
+    for (const key of ['abort', 'interruptShellTools', 'stopBackgroundTask', 'updateQueuedMessage',
+      'setModel', 'setThinkingLevel', 'setSessionAgent', 'setAgentOption']) {
+      service.remote[key] = () => effects.push(key);
+    }
     gate.resolve();
-    await assert.rejects(pending, /当前会话已变化/);
+    await Promise.all([pending, pendingModel].map(promise => assert.rejects(promise, /当前会话已变化/)));
+    for (const operation of [
+      () => service.getRemoteHistoryPage(0, 2, sessionId, scope),
+      () => service.getRemoteFileChangeDiffs({ kind: 'conversation' }, sessionId, scope),
+      () => service.remoteAbort(sessionId, scope),
+      () => service.remoteInterruptShellTools(undefined, sessionId, scope),
+      () => service.remoteStopBackgroundTask('bg', sessionId, scope),
+      () => service.remoteUpdateQueuedMessage('row', 'remove', undefined, sessionId, scope),
+      () => service.remoteSetModel('fixture', 'm', sessionId, scope),
+      () => service.remoteSetThinkingLevel('off', sessionId, scope),
+      () => service.remoteSetSessionAgent('pi', sessionId, scope),
+      () => service.remoteSetAgentOption('a', 'b', sessionId, scope),
+    ]) assert.throws(operation, /当前会话已变化/);
+    assert.deepEqual(effects, []);
+    await service.remoteAbort(sessionId, { ...scope, sessionPath: copy });
+    assert.deepEqual(effects, ['abort']);
     assert.throws(() => service.remotePrompt('stale', undefined, undefined, sessionId, scope), /当前会话已变化/);
     assert.throws(() => service.remotePrompt('stale project', undefined, undefined, sessionId,
       { ...scope, sessionPath: copy, cwd: join(root, 'another') }), /当前会话已变化/);

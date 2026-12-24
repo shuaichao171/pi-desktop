@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
-import { once } from 'node:events';
+import { listenForFetch } from './fixtures/loopback-http.mjs';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -92,8 +92,7 @@ test('real directory publication, signed pairing, domain rotation and remote RPC
   const signingKey = generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64');
   const registrationToken = randomBytes(32).toString('hex');
   const directoryServer = createDirectoryServer({ registrationToken });
-  directoryServer.listen(0, '127.0.0.1');
-  await once(directoryServer, 'listening');
+  await listenForFetch(directoryServer);
   const directoryBase = `http://127.0.0.1:${directoryServer.address().port}`;
   const directory = directoryRoute('https://directory.example.com', signingKey);
   const auth = new RemoteAuthStore(join(root, 'auth.json'));

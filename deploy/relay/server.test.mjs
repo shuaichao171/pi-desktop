@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { WebSocket } from 'ws';
+import { listenForFetch } from '../../tests/fixtures/loopback-http.mjs';
 import { createRelayServer, readRelayEnvironment } from './server.mjs';
 
 const TEST_OPTIONS = { timeout: 5_000 };
@@ -35,8 +36,7 @@ function inbox(ws) {
 async function fixture(t, options = {}) {
   const registrationToken = secret();
   const server = createRelayServer({ registrationToken, ...options });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  await listenForFetch(server);
   const port = server.address().port;
   const sockets = [];
   t.after(async () => {

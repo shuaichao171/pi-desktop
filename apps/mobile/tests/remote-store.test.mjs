@@ -55,7 +55,7 @@ test('a first prompt retry returns to its original transcript even if a copy has
       assert.equal(params.path, receipt.sessionPath);
       current = { ...receipt, cwd: 'c:/project/', sessionPath: 'c:/sessions/source.jsonl' };
     }
-    if (method === 'agent.prompt') {
+    if (method === 'agent.prompt' || method === 'agent.setModel') {
       assert.equal(params.sessionId, current.sessionId);
       assert.deepEqual({ ...params.scope }, current);
     }
@@ -72,6 +72,36 @@ test('an ordinary follow-up targets the transcript that owns the composer and ke
   assert.deepEqual(requests, [{
     method: 'agent.prompt', text: 'follow-up', behavior: 'followUp', attachments: draft, sessionId: receipt.sessionId, scope: receipt,
   }]);
+});
+
+test('every control and model selection carries the transcript shown when the action was taken', async () => {
+  const calls = [];
+  const store = provider(async (method, params) => {
+    calls.push(method);
+    assert.equal(params.sessionId, receipt.sessionId);
+    assert.deepEqual(params.scope, receipt);
+  });
+  await store.abortTurn(receipt);
+  await store.interruptShellTools(receipt, 'tool');
+  await store.stopBackgroundTask(receipt, 'bg');
+  await store.updateQueuedMessage(receipt, 'item', 'remove');
+  await store.setModel(receipt, 'p', 'm');
+  await store.setThinkingLevel(receipt, 'high');
+  await store.setSessionAgent(receipt, 'pi');
+  await store.setAgentOption(receipt, 'a', 'b');
+  assert.deepEqual(calls, ['agent.abort', 'agent.interruptShellTools', 'agent.stopBackgroundTask', 'agent.updateQueuedMessage',
+    'agent.setModel', 'agent.setThinkingLevel', 'agent.setSessionAgent', 'agent.setAgentOption']);
+});
+
+test('conversation diffs pass the transcript identity separately from the diff selection', async () => {
+  const store = provider(async (method, params) => {
+    assert.equal(method, 'agent.getFileChangeDiffs');
+    assert.equal(params.sessionId, receipt.sessionId);
+    assert.equal(params.scope.kind, 'conversation');
+    assert.deepEqual(params.target, receipt);
+    return [];
+  });
+  assert.deepEqual(await store.getFileChangeDiffs(receipt, { kind: 'conversation' }), []);
 });
 
 test('a same-id copy that remains selected after a switch receives neither settings nor text', async () => {

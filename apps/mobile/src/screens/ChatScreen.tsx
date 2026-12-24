@@ -380,6 +380,7 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
   }
 
   const connected = connection.phase === 'connected';
+  const controlScope = { cwd: snapshot.cwd, sessionPath: snapshot.sessionPath, sessionId };
   const canControl = connected && canOperate && Boolean(sessionId);
   const canPickModel = isNew ? connected && canOperate : canControl;
   const agentId = isNew ? newConversationSettings.agentId ?? snapshot.defaultAgentId ?? PI_AGENT_ID : snapshot.agent?.id ?? PI_AGENT_ID;
@@ -404,7 +405,7 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
 
   const selectModel = async (provider: string, id: string) => {
     if (!isNew) {
-      if (provider !== currentProvider || id !== currentModelId) await setModel(sessionId, provider, id);
+      if (provider !== currentProvider || id !== currentModelId) await setModel(controlScope, provider, id);
       return;
     }
     const levels = provider === snapshot.modelProvider && id === snapshot.model
@@ -419,7 +420,7 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
 
   const selectThinking = async (thinkingLevel: UiThinkingLevel) => {
     if (!isNew) {
-      if (thinkingLevel !== currentThinking) await setThinkingLevel(sessionId, thinkingLevel);
+      if (thinkingLevel !== currentThinking) await setThinkingLevel(controlScope, thinkingLevel);
       return;
     }
     // Apply the draft's thinking level to the model shown here, even if the new project has a different default.
@@ -530,7 +531,7 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
         }
       />
 
-      {!isNew ? <BackgroundTasksStrip tasks={snapshot.backgroundTasks ?? []} canOperate={canControl} onStop={(taskId) => stopBackgroundTask(sessionId, taskId)} /> : null}
+      {!isNew ? <BackgroundTasksStrip tasks={snapshot.backgroundTasks ?? []} canOperate={canControl} onStop={(taskId) => stopBackgroundTask(controlScope, taskId)} /> : null}
 
       {!isNew && snapshot.queuedMessages.length > 0 ? (
         <View style={[styles.queue, { backgroundColor: theme.surface }]}>
@@ -548,12 +549,12 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
               {canControl ? (
                 <>
                   {supportsSteer ? (
-                    <TextAction label={t('chat.queueSteer')} onPress={() => void runControl(() => updateQueuedMessage(sessionId, q.id, 'steer'))} />
+                    <TextAction label={t('chat.queueSteer')} onPress={() => void runControl(() => updateQueuedMessage(controlScope, q.id, 'steer'))} />
                   ) : null}
                   <TextAction
                     label={t('chat.queueRemove')}
                     tone="danger"
-                    onPress={() => void runControl(() => updateQueuedMessage(sessionId, q.id, 'remove'))}
+                    onPress={() => void runControl(() => updateQueuedMessage(controlScope, q.id, 'remove'))}
                   />
                 </>
               ) : null}
@@ -583,9 +584,9 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
             )}
             <View style={styles.flex} />
             {hasRunningShell ? (
-              <TextAction label={t('chat.interruptShell')} tone="danger" onPress={() => void runControl(() => interruptShellTools(sessionId))} />
+              <TextAction label={t('chat.interruptShell')} tone="danger" onPress={() => void runControl(() => interruptShellTools(controlScope))} />
             ) : null}
-            <TextAction label={t('common.stop')} tone="danger" onPress={() => void runControl(() => abortTurn(sessionId))} />
+            <TextAction label={t('common.stop')} tone="danger" onPress={() => void runControl(() => abortTurn(controlScope))} />
           </View>
         ) : null}
         <ChatComposer
@@ -622,12 +623,12 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
         availableThinking={availableThinking}
         models={models}
         agents={agents}
-        onSelectAgent={isNew ? async (agentId) => setNewConversationSettings({ agentId }) : (agentId) => setSessionAgent(sessionId, agentId)}
+        onSelectAgent={isNew ? async (agentId) => setNewConversationSettings({ agentId }) : (agentId) => setSessionAgent(controlScope, agentId)}
         onSelectModel={selectModel}
         onSelectThinking={selectThinking}
         onSelectAgentOption={isNew ? async (optionId, value) => setNewConversationSettings((prev) => ({
           ...prev, agentOptions: { ...prev.agentOptions, [optionId]: value },
-        })) : (optionId, value) => setAgentOption(sessionId, optionId, value)}
+        })) : (optionId, value) => setAgentOption(controlScope, optionId, value)}
       />
     </KeyboardAvoidingView>
   );

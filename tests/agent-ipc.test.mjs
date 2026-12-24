@@ -1956,7 +1956,13 @@ test('remote access IPC routes mobile traffic to the independent remote focus wi
       remoteListener?.({ sequence: remoteSnapshot.sequence, event: { type: 'ready', cwd, sessionId: 'sess-b-new', sessionPath: remoteSnapshot.sessionPath, model: 'claude-sonnet-4', modelName: 'Claude Sonnet 4', modelProvider: 'anthropic', thinkingLevel: 'off', availableThinkingLevels: ['off'], contextUsage: null, messages: [], activities: [], fileChanges: [] } });
     },
     async remotePrompt(text, _behavior, _attachments, sessionId, scope) { calls.push(['remote.prompt', text, sessionId, scope]); },
-    async remoteAbort(sessionId) { calls.push(['remote.abort', sessionId]); },
+    async remoteAbort(sessionId, scope) { calls.push(['remote.abort', sessionId, scope]); },
+    async remoteSetModel(provider, id, sessionId, scope) { calls.push(['remote.model', provider, id, sessionId, scope]); },
+    async getRemoteHistoryPage(offset, limit, sessionId, scope) {
+      calls.push(['remote.history', offset, limit, sessionId, scope]);
+      return { offset, limit, total: 0, messages: [], activities: [] };
+    },
+    async getRemoteFileChangeDiffs(scope, sessionId, target) { calls.push(['remote.diffs', scope, sessionId, target]); return []; },
     async clearRemoteFocus() { remoteCleared += 1; },
     async listSessions() { return []; },
     async dispose() {},
@@ -2031,6 +2037,14 @@ test('remote access IPC routes mobile traffic to the independent remote focus wi
   await assert.rejects(client.call('agent.prompt', { text: 'Invalid', sessionId: receipt.sessionId, scope: { ...receipt, sessionPath: '' } }), /会话信息无效/);
   await assert.rejects(client.call('agent.prompt', { text: 'Mismatch', sessionId: 'other', scope: receipt }), /会话标识/);
   await client.call('agent.abort', { sessionId: 'sess-b-new' });
+  await client.call('agent.abort', { sessionId: receipt.sessionId, scope: receipt });
+  await client.call('agent.getHistoryPage', { offset: 0, limit: 20, sessionId: receipt.sessionId, scope: receipt });
+  await client.call('agent.getFileChangeDiffs', { scope: { kind: 'conversation' }, sessionId: receipt.sessionId, target: receipt });
+  assert.deepEqual(calls.find(([name]) => name === 'remote.history'), ['remote.history', 0, 20, receipt.sessionId, receipt]);
+  assert.deepEqual(calls.find(([name]) => name === 'remote.diffs'), ['remote.diffs', { kind: 'conversation' }, receipt.sessionId, receipt]);
+  await client.call('agent.setModel', { provider: 'p', id: 'm', sessionId: receipt.sessionId, scope: receipt });
+  await assert.rejects(client.call('agent.abort', { sessionId: 'other', scope: receipt }), /会话标识/);
+  await assert.rejects(client.call('agent.setModel', { provider: 'p', id: 'm', sessionId: receipt.sessionId, scope: {} }), /会话信息无效/);
   await assert.rejects(client.call('agent.abort', { sessionId: '' }), /会话标识无效/);
 
   assert.equal(calls.some(([name]) => name.startsWith('desktop.')), false, 'remote RPCs never invoke desktop foreground methods');
@@ -2039,7 +2053,10 @@ test('remote access IPC routes mobile traffic to the independent remote focus wi
     ['remote.prompt', 'Hello from phone', 'sess-b-new', undefined],
     ['remote.prompt', 'Scoped', 'sess-b-new', receipt],
   ]);
-  assert.deepEqual(calls.filter(([name]) => name === 'remote.abort'), [['remote.abort', 'sess-b-new']]);
+  assert.deepEqual(calls.filter(([name]) => name === 'remote.abort'), [
+    ['remote.abort', 'sess-b-new', undefined], ['remote.abort', receipt.sessionId, receipt],
+  ]);
+  assert.deepEqual(calls.filter(([name]) => name === 'remote.model'), [['remote.model', 'p', 'm', receipt.sessionId, receipt]]);
 
   // Disabling remote access clears the remote focus.
   await globalThis.__ipcHandlers.get(REMOTE_ACCESS_CHANNELS.setConfig)(eventFor, { enabled: false });

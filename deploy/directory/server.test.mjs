@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { once } from 'node:events';
 import { request } from 'node:http';
+import { listenForFetch } from '../../tests/fixtures/loopback-http.mjs';
 import { test } from 'node:test';
 import { createDirectoryServer, directoryRecordMessage, readDirectoryEnvironment, verifyDirectoryRecord } from './server.mjs';
 
@@ -25,8 +26,7 @@ async function fixture(t, options = {}) {
   const registrationToken = secret();
   const server = createDirectoryServer({ registrationToken, now: () => time,
     ...options, limits: { requestBurst: 200, ipRequestBurst: 200, deviceRequestBurst: 200, ...options.limits } });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  await listenForFetch(server);
   const base = `http://127.0.0.1:${server.address().port}`;
   t.after(() => server.shutdown());
   const path = (id) => `${base}/v1/devices/${id}`;

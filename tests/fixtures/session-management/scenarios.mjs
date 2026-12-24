@@ -11,6 +11,10 @@ function installSessionManagementFixture() {
     { path: `E:\\elsewhere\\manage-foreign.jsonl`, id: 'manage-foreign', name: '其他工作区的会话', firstMessage: '其他工作区的会话', modified: '2026-10-06T09:00:00Z', messageCount: 2, cwd: 'E:\\elsewhere', registered: false, running: true, bytes: 1024 },
   ];
   const state = { rows, meta: [], deletes: [], failMetaNext: false, failListing: false };
+  const draftKey = row => 'pi-desktop:draft:' + encodeURIComponent(row.cwd) + ':' + encodeURIComponent(row.path);
+  const draftKeys = rows.map(draftKey);
+  for (const id of draftKeys.slice(1)) localStorage.setItem(id, '临时草稿');
+  state.cachedDrafts = () => draftKeys.slice(1).map(id => localStorage.getItem(id) !== null).join(',');
   Object.assign(fixture.snapshot, { sessionId: rows[0].id, sessionPath: rows[0].path });
   fixture.emitAgent({ ...clone(fixture.snapshot), type: 'ready' });
   bridge.listMachineSessions = async () => { if (state.failListing) throw new Error('模拟列表断连'); return clone(state.rows); };
@@ -84,12 +88,14 @@ export default async function sessionManagementScenarios(review) {
   await review.key('Escape');
   await review.waitFor("!document.querySelector('.pd-session-delete-dialog[open]')");
   await review.assert('window.__sessionManagementReview.deletes.length === 0', 'Esc cancels without deleting');
+  await review.assert('window.__sessionManagementReview.cachedDrafts() === "true,true,true"', 'Cancellation leaves all cached drafts intact');
   await review.evaluate(`(() => { const row = document.querySelector('.pd-session-management-row[data-session-path$=\"manage-beta.jsonl\"]'); [...row.querySelectorAll('button')].find(item => item.textContent === '删除').click(); })()`);
   await review.waitFor("Boolean(document.querySelector('.pd-session-delete-dialog[open]'))");
   await review.evaluate(`(() => { [...document.querySelectorAll('.pd-session-delete-dialog button')].find(item => item.textContent === '永久删除').click(); })()`);
   await review.waitFor('window.__sessionManagementReview.deletes.some(path => path.endsWith("manage-beta.jsonl"))');
   await review.waitFor("!document.querySelector('.pd-session-management-row[data-session-path$=\"manage-beta.jsonl\"]')");
   await review.screenshot('session-management-02-after-delete');
+  await review.assert('window.__sessionManagementReview.cachedDrafts() === "true,false,true"', 'Only the permanently deleted draft leaves the local cache');
 
   await review.evaluate(`(() => { document.querySelector('.pd-session-management-row[data-session-path$=\"manage-alpha.jsonl\"] input[type=checkbox]').click(); })()`);
   await review.screenshot('session-management-selection');
@@ -99,6 +105,7 @@ export default async function sessionManagementScenarios(review) {
   await review.waitFor('window.__sessionManagementReview.deletes.some(path => path.endsWith("manage-alpha.jsonl"))');
   await review.waitFor("!document.querySelector('.pd-session-delete-dialog[open]') && !document.querySelector('.pd-session-management-row[data-session-path$=\"manage-alpha.jsonl\"]') && Boolean(document.querySelector('.pd-session-management .pd-operation-notice.is-success[data-operation-id^=\"session-bulk-delete:\"]'))");
   await review.assert('(() => { const { batches, deletes } = window.__sessionManagementReview; return batches.length === 1 && batches[0].length === 1 && batches[0][0].endsWith("manage-alpha.jsonl") && deletes.length === 2; })()', 'Single and bulk operations delete each confirmed conversation once and only once');
+  await review.assert('window.__sessionManagementReview.cachedDrafts() === "false,false,true"', 'Bulk deletion preserves other projects’ drafts');
   await review.screenshot('session-management-03-after-bulk');
 
   await review.clickText('.pd-settings-nav button', '外观');

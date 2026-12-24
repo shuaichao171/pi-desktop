@@ -3,14 +3,44 @@ import type { InputFeatureBridge, UiInputScope, UiStoredAttachment } from '../..
 import type { ComposerDraft } from './composerDrafts';
 import { translate } from './i18n.ts';
 
+const DRAFT_PREFIX = 'pi-desktop:draft:';
+
+export function draftStorageKey(cwd: string, sessionPath: string | null): string {
+	return `${DRAFT_PREFIX}${encodeURIComponent(cwd)}:${encodeURIComponent(sessionPath ?? 'new')}`;
+}
+
+/** Machine-wide deletion may include workspaces not present in the sidebar.
+ * Match the entire encoded file path and visit storage only once per batch. */
+export function forgetDeletedDrafts(paths: ReadonlySet<string>, forgetLive?: (matches: (key: string) => boolean) => void): void {
+	if (!paths.size) return;
+	const encoded = new Set([...paths].map(encodeURIComponent));
+	const matches = (key: string) => key.startsWith(DRAFT_PREFIX) && encoded.has(key.slice(key.lastIndexOf(':') + 1));
+	forgetLive?.(matches);
+	try {
+		const storage = window.localStorage;
+		for (let i = storage.length - 1; i >= 0; i--) {
+			const key = storage.key(i);
+			if (key && matches(key)) storage.removeItem(key);
+		}
+	} catch { /* Local storage may be unavailable. The host already removed the transcript. */ }
+}
+
 type Entry = { version: number; refs: WeakMap<UiAttachment, string>; loading?: Promise<{ draft: ComposerDraft; missing: UiStoredAttachment[] }>; requested?: { draft: ComposerDraft; moveId?: string }; saving?: Promise<void> };
 export class PersistedComposerDrafts {
 	private readonly entries = new Map<string, Entry>();
 	private readonly bridge: InputFeatureBridge;
 	constructor(bridge: InputFeatureBridge) { this.bridge = bridge; }
 	/** The host removed the staged transcript, including its draft owner. */
-	forget(scope: UiInputScope): void { this.entries.delete(JSON.stringify(scope)); }
-	private entry(scope: UiInputScope): Entry { const key = JSON.stringify(scope); let entry = this.entries.get(key); if (!entry) { entry = { version: 0, refs: new WeakMap() }; this.entries.set(key, entry); } return entry; }
+	forget(scope: UiInputScope): void { this.entries.delete(draftStorageKey(scope.cwd, scope.sessionPath)); }
+	forgetMatching(matches: (key: string) => boolean): void {
+		for (const key of this.entries.keys()) if (matches(key)) this.entries.delete(key);
+	}
+	private entry(scope: UiInputScope): Entry {
+		const key = draftStorageKey(scope.cwd, scope.sessionPath);
+		let entry = this.entries.get(key);
+		if (!entry) { entry = { version: 0, refs: new WeakMap() }; this.entries.set(key, entry); }
+		return entry;
+	}
 	load(scope: UiInputScope): Promise<{ draft: ComposerDraft; missing: UiStoredAttachment[] }> {
 		const entry = this.entry(scope);
 		return entry.loading ??= this.bridge.getInputDraft(scope).then(async (snapshot) => {
@@ -44,7 +74,7 @@ export class PersistedComposerDrafts {
 		const entry = this.entry(scope); entry.requested = { draft, moveId };
 		// A rollback can retire this worker while IPC is pending. The next
 		// move may already own a fresh draft at the exact same path.
-		const key = JSON.stringify(scope);
+		const key = draftStorageKey(scope.cwd, scope.sessionPath);
 		const retired = () => this.entries.get(key) !== entry;
 		return entry.saving ??= Promise.resolve().then(async () => {
 			try {

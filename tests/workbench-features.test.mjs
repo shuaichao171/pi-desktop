@@ -28,6 +28,45 @@ test('stagedOnly preview and commit preserve partial worktree and outside staged
   assert.equal((await git('show', 'HEAD:outside.txt')).stdout, 'outside base\n');
   assert.equal((await git('show', ':outside.txt')).stdout, 'outside staged\n');
 });
+test('all preview honours staged removals and forced additions that match ignore rules', async t => {
+  const { root, git } = await repository(t);
+  const cwd = join(root, 'project'); await mkdir(cwd);
+  await writeFile(join(cwd, 'local.log'), 'tracked\n');
+  await writeFile(join(root, 'outside.txt'), 'outside\n');
+  await git('add', '-f', '.'); await git('commit', '-qm', 'base');
+  await writeFile(join(cwd, '.gitignore'), '*.log\n');
+  await git('rm', '--cached', 'project/local.log');
+  await writeFile(join(cwd, 'local.log'), 'local only\n');
+  await writeFile(join(cwd, 'fixture.log'), 'explicit addition\n');
+  await git('add', '-f', 'project/fixture.log');
+  await writeFile(join(root, 'outside.txt'), 'remain staged\n'); await git('add', 'outside.txt');
+  const service = new WorkspaceCommitService(() => cwd); t.after(() => service.dispose());
+  const preview = await service.preview({ cwd, scope: 'all' });
+  assert.deepEqual(preview.files, [
+    { path: '.gitignore', status: 'A' }, { path: 'fixture.log', status: 'A' }, { path: 'local.log', status: 'D' },
+  ]);
+  assert.doesNotMatch(preview.context, /local only|remain staged/);
+  await service.commit({ id: preview.id, message: 'respect ignored paths' });
+  assert.equal((await git('show', 'HEAD:project/fixture.log')).stdout, 'explicit addition\n');
+  assert.equal((await git('ls-files', '--', 'project/local.log')).stdout, '');
+  assert.equal((await readFile(join(cwd, 'local.log'), 'utf8')), 'local only\n');
+  assert.equal((await git('show', ':outside.txt')).stdout, 'remain staged\n');
+  assert.equal((await git('show', 'HEAD:outside.txt')).stdout, 'outside\n');
+});
+
+test('staged-only commit leaves intent-to-add files unstaged rather than committing empty placeholders', async t => {
+  const { root, git } = await repository(t);
+  const cwd = join(root, 'src'); await mkdir(cwd);
+  await writeFile(join(cwd, 'ready.txt'), 'ready\n'); await git('add', 'src/ready.txt');
+  await writeFile(join(cwd, 'draft.txt'), 'in progress\n'); await git('add', '-N', 'src/draft.txt');
+  const service = new WorkspaceCommitService(() => cwd); t.after(() => service.dispose());
+  const preview = await service.preview({ cwd, scope: 'stagedOnly' });
+  assert.deepEqual(preview.files, [{ path: 'ready.txt', status: 'A' }]);
+  await service.commit({ id: preview.id, message: 'ready only' });
+  assert.equal((await git('ls-tree', '-r', '--name-only', 'HEAD')).stdout, 'src/ready.txt\n');
+  assert.equal((await git('status', '--porcelain')).stdout, ' A src/draft.txt\n');
+});
+
 test('preview version rejects changed index and handles unborn all-scope commits', async t => {
   const { root, git } = await repository(t), service = new WorkspaceCommitService(() => root);
   t.after(() => service.dispose());
@@ -112,6 +151,26 @@ test('staged commit preview preserves tabs and newlines in text and binary paths
   assert.deepEqual([preview.additions, preview.deletions], [4, 0]);
   assert.equal((await git('write-tree')).stdout, indexTree);
 });
+for (const phase of ['GIT_AUTHOR_IDENT', 'pi-desktop commit']) test(`switching to another branch at the same commit during ${phase} cannot redirect a commit`, async t => {
+  const { root, git } = await repository(t);
+  await writeFile(join(root, 'file.txt'), 'base\n'); await git('add', '.'); await git('commit', '-qm', 'base');
+  await git('branch', 'other');
+  const base = (await git('rev-parse', 'HEAD')).stdout;
+  await writeFile(join(root, 'file.txt'), 'pending\n'); await git('add', '.');
+  const service = new WorkspaceCommitService(() => root, async (file, args, options) => {
+    // Both branches share a tree. A ref-only switch does not rewrite the index.
+    if (args.includes(phase)) await git('symbolic-ref', 'HEAD', 'refs/heads/other');
+    return runFeatureProcess(file, args, options);
+  });
+  t.after(() => service.dispose());
+  const preview = await service.preview({ cwd: root, scope: 'stagedOnly' });
+  await assert.rejects(service.commit({ id: preview.id, message: 'for main only' }), /已改变|已切换/);
+  assert.equal((await git('symbolic-ref', '--short', 'HEAD')).stdout.trim(), 'other');
+  assert.equal((await git('rev-parse', 'other')).stdout, base);
+  assert.equal((await git('rev-parse', 'main')).stdout, base);
+  assert.equal((await git('show', ':file.txt')).stdout, 'pending\n');
+});
+
 test('failed index publication rolls back HEAD and leaves the original staged tree', async t => {
   const { root, git } = await repository(t); await writeFile(join(root, 'a'), 'one'); await git('add', '.'); await git('commit', '-qm', 'base'); const head = (await git('rev-parse', 'HEAD')).stdout;
   await writeFile(join(root, 'a'), 'two'); await git('add', 'a'); const indexTree = (await git('write-tree')).stdout;

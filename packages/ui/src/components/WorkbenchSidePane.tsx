@@ -32,6 +32,7 @@ import { useWorkbenchMemory } from '../useWorkbenchMemory';
 import {
 	closeWorkbenchTab,
 	getActiveWorkbenchTab,
+	hasUnsavedPage,
 	markSideChatPaneClosed,
 	openResultFileWorkbenchTab,
 	resolveFileWorkbenchTab,
@@ -937,10 +938,30 @@ export function WorkbenchSidePane({
 				</ScopedErrorBoundary>
 	);
 
+	const [closingPage, setClosingPage] = useState<WorkbenchTabItem | null>(null);
+	const closeDialog = useRef<HTMLDialogElement>(null);
+	const closeTitleId = useId();
+	const canConfirmClose = open && !suspended && closingPage && tabsState.tabs.includes(closingPage);
+	useLayoutEffect(() => {
+		// A workspace switch or a completed save invalidates the pending choice.
+		if (!canConfirmClose) { if (closingPage) setClosingPage(null); return; }
+		const dialog = closeDialog.current!;
+		dialog.showModal();
+		return () => dialog.close();
+	}, [canConfirmClose, closingPage]);
+
 	function handleCloseTab(id: string) {
+		const target = tabsState.tabs.find(item => item.id === id);
+		if (!target) return;
+		if (hasUnsavedPage(target)) { setClosingPage(target); return; }
+		closeTab(target);
+	}
+
+	function closeTab(target: WorkbenchTabItem) {
+		const id = target.id;
 		const { shouldClosePane } = closeWorkbenchTab(tabsState, id, launcherTitle);
-		const restoreFocus = tabstrip.current?.contains(document.activeElement);
-		mutateTabs(current => closeWorkbenchTab(current, id, launcherTitle).state);
+		const restoreFocus = closingPage === target || tabstrip.current?.contains(document.activeElement);
+		mutateTabs(current => current.tabs.includes(target) ? closeWorkbenchTab(current, id, launcherTitle).state : current);
 		if (shouldClosePane) onClose();
 		else if (restoreFocus) requestAnimationFrame(() => tabstrip.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus());
 	}
@@ -966,6 +987,18 @@ export function WorkbenchSidePane({
 				onPointerUp={event => { widthDrag.current = null; onResizing?.(false); if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId); }} onLostPointerCapture={() => { widthDrag.current = null; onResizing?.(false); }}
 				onKeyDown={event => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) { event.preventDefault(); onWidthChange?.(event.key === 'Home' ? 320 : event.key === 'End' ? maximumWidth : width + (event.key === 'ArrowLeft' ? 16 : -16)); } }} />
 			<div className="pd-workbench-content">
+			{canConfirmClose && closingPage && createPortal(
+				<dialog ref={closeDialog} className="pd-session-delete-dialog pd-page-close-confirm" aria-modal="true"
+					aria-labelledby={closeTitleId} onKeyDown={event => event.stopPropagation()}
+					onCancel={event => { event.preventDefault(); setClosingPage(null); }}>
+					<h2 id={closeTitleId}>{t('workbenchTabs.closeUnsavedTitle')}</h2>
+					<strong>{closingPage.title.trim() || t('workbenchTabs.untitledPage')}</strong>
+					<p>{t('workbenchTabs.closeUnsavedHint')}</p>
+					<footer>
+						<button autoFocus type="button" onClick={() => setClosingPage(null)}>{t('workbenchTabs.keepPage')}</button>
+						<button type="button" className="is-danger" onClick={() => { setClosingPage(null); closeTab(closingPage); }}>{t('workbenchTabs.discardPage')}</button>
+					</footer>
+				</dialog>, document.body)}
 			<header className="pd-workbench-tabbar" aria-label={t('workbench.tabs')}>
 				<div ref={tabstrip} className="pd-workbench-tabstrip" role="tablist" aria-label={t('workbench.tabs')}>
 					{tabsState.tabs.map((item) => {

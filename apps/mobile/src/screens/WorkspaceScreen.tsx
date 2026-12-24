@@ -59,6 +59,7 @@ export function WorkspaceScreen({ onBack }: WorkspaceScreenProps) {
   const sessionPath = snapshot?.sessionPath ?? '';
   const fileChanges = snapshot?.fileChanges;
   const diffSessionId = tab === 'changes' ? sessionId : '';
+  const diffSessionPath = tab === 'changes' ? sessionPath || null : null;
 
   const loadReqIdRef = useRef(0);
   const viewerReqIdRef = useRef(0);
@@ -94,8 +95,11 @@ export function WorkspaceScreen({ onBack }: WorkspaceScreenProps) {
   }, [connection.phase]);
 
   const loadCurrent = useCallback(async () => {
-    if (connection.phase !== 'connected' || !snapshotCwd || (tab === 'changes' && !diffSessionId)) return;
     const reqId = ++loadReqIdRef.current;
+    if (connection.phase !== 'connected' || !snapshotCwd || (tab === 'changes' && !diffSessionId)) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
@@ -108,7 +112,8 @@ export function WorkspaceScreen({ onBack }: WorkspaceScreenProps) {
         if (reqId !== loadReqIdRef.current) return;
         setGitStatus(nextStatus);
       } else {
-        const nextDiffs = await getFileChangeDiffs(diffSessionId, { kind: 'conversation' });
+        const target = { cwd: snapshotCwd, sessionId: diffSessionId, sessionPath: diffSessionPath };
+        const nextDiffs = await getFileChangeDiffs(target, { kind: 'conversation' });
         if (reqId !== loadReqIdRef.current) return;
         setChangeDiffs(nextDiffs);
       }
@@ -120,15 +125,14 @@ export function WorkspaceScreen({ onBack }: WorkspaceScreenProps) {
         setLoading(false);
       }
     }
-  }, [connection.phase, snapshotCwd, tab, effectiveDir, diffSessionId, listFiles, getGitStatus, getFileChangeDiffs]);
+  }, [connection.phase, snapshotCwd, tab, effectiveDir, diffSessionId, diffSessionPath, listFiles, getGitStatus, getFileChangeDiffs]);
 
   // Only react to session / fileChanges updates while viewing the Thread Diffs tab.
   const changesFileTrigger = tab === 'changes' ? fileChanges : null;
-  const changesSessionTrigger = tab === 'changes' ? `${sessionId}|${sessionPath}` : '';
 
   useEffect(() => {
     void loadCurrent();
-  }, [loadCurrent, snapshotCwd, changesFileTrigger, changesSessionTrigger]);
+  }, [loadCurrent, changesFileTrigger]);
 
   const notRepository = gitStatus !== null && !gitStatus.isRepository;
   useEffect(() => {

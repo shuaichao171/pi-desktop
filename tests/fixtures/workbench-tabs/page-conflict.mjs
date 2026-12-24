@@ -106,4 +106,38 @@ export default async function pageConflictScenario(review) {
     await review.assert(`${alert}.includes('请勿用作备份') && ${dirty} && ${value} === ${JSON.stringify(copy)}`, 'A partial write warns against using the copy as a backup and keeps the draft unsaved');
   }
   await review.screenshot('page-incomplete-copy');
+
+  // A pending save outlives the editor on a workspace switch. A new editor
+  // may already own the same tab again by the time the old write resolves.
+  await review.reloadWithFixture(`(${installPageFixture.toString()})(); localStorage.setItem('pi-desktop.workbench-open', 'false');`);
+  await review.evaluate(`(() => {
+    const fixture = window.__modelReview, state = window.__pageReview;
+    const origin = structuredClone(fixture.snapshot);
+    state.switchProject = away => {
+      const snapshot = away ? { ...origin, cwd: 'C:/renderer-review/another', sessionId: 'another', sessionPath: 'C:/renderer-review/another/chat.jsonl' } : origin;
+      Object.assign(fixture.snapshot, snapshot);
+      fixture.emitAgent({ type: 'reset', cwd: snapshot.cwd });
+      fixture.emitAgent({ ...structuredClone(snapshot), type: 'ready' });
+      fixture.emitAgent({ type: 'status', status: 'idle' });
+    };
+    const write = window.piDesktop.writeWorkspaceFile;
+    window.piDesktop.writeWorkspaceFile = async (...args) => {
+      const saved = await write(...args);
+      await new Promise(resolve => { state.finishSave = resolve; });
+      return saved;
+    };
+  })()`);
+  await review.click('.pd-conversation-tabs-btn');
+  await review.waitFor(`${value} === ${disk}.content`);
+  await review.fill(editor, '保存时的内容');
+  await review.click(save);
+  await review.waitFor(`Boolean(${state}.finishSave)`);
+  await review.evaluate(`${state}.switchProject(true)`);
+  await review.waitFor(`!document.querySelector('${editor}')`);
+  await review.evaluate(`${state}.switchProject(false)`);
+  await review.waitFor(`${value} === '保存时的内容'`);
+  await review.fill(editor, '切回之后的新内容');
+  await review.evaluate(`${state}.finishSave()`);
+  await review.settle();
+  await review.assert(`${value} === '切回之后的新内容' && ${dirty} && localStorage.getItem('pi-desktop.workbench-tabs.v1').includes('切回之后的新内容')`, 'A stale save cannot overwrite or acknowledge changes made in a remounted tab');
 }

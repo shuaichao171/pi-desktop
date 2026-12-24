@@ -310,6 +310,51 @@ test('manual cleanup after an interrupted move protects side chat writers throug
 	assert.equal(store.getDraft({ cwd: project, sessionPath: join(targetDir, basename(first.sessionPath)) }).text, 'pending');
 });
 
+test('permanent deletion releases the parent draft and queued images only after unlink, preserving a same-id copy', async t => {
+	const { cwd, main, source, project, store, first } = await setup(t);
+	const copy = join(dirname(source), 'copy.jsonl');
+	const original = { cwd, sessionPath: source }, sibling = { cwd, sessionPath: copy };
+	await writeFile(copy, await readFile(source), { flag: 'wx' });
+	const file = { kind: 'image', name: 'shared.png', mimeType: 'image/png', data: 'YWJj' };
+	const ref = store.put(original, file);
+	store.put(sibling, file);
+	for (const scope of [original, sibling]) store.saveDraft({ ...scope, expectedVersion: 0, text: 'draft', attachmentIds: [ref.id] });
+	const queue = main.active.inputQueue;
+	queue.begin({ id: 'pending-parent', sessionId: main.getSnapshot().sessionId, text: 'pending', attachments: [{ ...file, name: 'queued.png' }] });
+	const ledger = queue.file;
+	await main.switchWorkspace(project);
+	await main.prepareSessionDeletion(source, cwd);
+	await main.releaseSessionDeletion(source, false);
+	assert.ok(existsSync(ledger));
+	assert.equal(store.getDraft(original).text, 'draft');
+	await removeParent(main, source, cwd);
+	assert.equal(existsSync(ledger), false, 'the deleted transcript cannot retain a recoverable input');
+	assert.equal(store.getDraft(original).text, '');
+	assert.throws(() => store.read(original, ref.id), /不属于/);
+	assert.equal(store.collect(Date.now() + 2 * 86400000).removed, 1, 'only the queued image loses its final owner');
+	assert.deepEqual(store.read(sibling, ref.id), file);
+	assert.equal(store.getDraft(sibling).text, 'draft');
+	assert.ok(existsSync(first.sessionPath));
+});
+
+test('a parent deletion protects the draft writer and leaves a recreated conversation untouched', async t => {
+	const { cwd, main, source, project, store } = await setup(t);
+	const scope = { cwd, sessionPath: source };
+	const draft = { ...scope, expectedVersion: 1, text: 'new conversation', attachmentIds: [] };
+	store.saveDraft({ ...draft, expectedVersion: 0, text: 'retained' });
+	await main.switchWorkspace(project);
+	const transcript = await readFile(source);
+	await main.prepareSessionDeletion(source, cwd);
+	try {
+		assert.throws(() => store.saveDraft(draft), /正在写入/);
+		await unlink(source);
+		await writeFile(source, transcript, { flag: 'wx' });
+	} finally { await main.releaseSessionDeletion(source, true); }
+	assert.equal(store.getDraft(scope).text, 'retained');
+	store.saveDraft(draft);
+	assert.equal(store.getDraft(scope).text, draft.text);
+});
+
 test('a duplicated transcript in the same project keeps the side chats', async t => {
 	const { cwd, main, source, project, first } = await setup(t);
 	await writeFile(join(dirname(source), 'copy.jsonl'), await readFile(source, 'utf8'));

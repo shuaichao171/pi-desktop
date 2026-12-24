@@ -25,23 +25,19 @@ import { appendCodeQuote, CODE_QUOTE_EVENT, isCodeQuote } from '../codeQuote';
 import { useConversationCopy } from '../conversationCopy';
 import { ImagePreviewDialog } from './ImagePreviewDialog';
 import type { InputFeatureBridge, UiInputScope, UiStoredAttachment } from '../../../shared/src/inputFeatures';
-import { PersistedComposerDrafts } from '../persistedDrafts';
+import { draftStorageKey, PersistedComposerDrafts } from '../persistedDrafts';
 import { useBusyInputBehavior, type BusyInputBehavior as BusyBehavior } from '../busyInputBehavior';
 import { ConversationMetrics } from './ConversationMetrics';
 import { PromptHistoryCursor, promptHistoryDirection, readPromptHistory, savePromptHistory } from '../promptHistory';
 
 /** Per-item attachment read state (attachments task): 'reading' blocks send, 'failed' offers retry or dismiss. */
 type PendingAttachmentJob = { id: string; name: string; kind: 'file' | 'context'; state: 'reading' | 'failed'; error?: string };
-type AttachmentTarget = { key: string; done?: Promise<unknown> };
+type AttachmentTarget = { key: string; done?: Promise<unknown>; retired?: boolean };
 /** The user cancelled this read: its job is dropped, not kept as a failure that blocks sending. */
 class AttachmentCancelledError extends Error {}
 
 /** Plain text beyond this size pastes as a dated .txt attachment instead of flooding the editor (zcode LONG_PASTE_THRESHOLD). */
 const LONG_PASTE_THRESHOLD = 15 * 1024;
-
-function draftStorageKey(cwd: string, sessionPath: string | null): string {
-	return `pi-desktop:draft:${encodeURIComponent(cwd)}:${encodeURIComponent(sessionPath ?? 'new')}`;
-}
 
 function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
 	return a.text === b.text && a.attachments.length === b.attachments.length
@@ -210,8 +206,26 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			void durable.current?.drafts.save(scope, draft).catch(() => { /* Best effort: the text itself lives in localStorage. */ });
 		}
 	}
+	function retireDraft(key: string) {
+		draftsRef.current.delete(key);
+		transferredScopes.current.delete(key);
+		loadedDrafts.current.delete(key);
+		draftHydrations.current.delete(key);
+		hydrationScopes.current.delete(key);
+		textEdits.current.delete(key);
+		attachmentEdits.current.delete(key);
+		missingByKey.current.delete(key);
+		submissionErrorsByKey.current.delete(key);
+	}
 	useLayoutEffect(() => {
 		if (!bridge) return;
+		const forgetLiveDrafts = (matches: (key: string) => boolean) => {
+			if (chatStore.getState().bridge !== bridge) return;
+			for (const key of draftsRef.current.keys()) if (matches(key)) retireDraft(key);
+			for (const target of attachmentTargets.current) if (matches(target.key)) target.retired = true;
+			if (sendRequest.current && matches(sendRequest.current.key)) sendRequest.current = null;
+			durable.current?.drafts.forgetMatching(matches);
+		};
 		const readMoveDraft = async (scope: UiInputScope, saved?: ComposerDraft) => {
 			const key = draftStorageKey(scope.cwd, scope.sessionPath);
 			// Include file/context reads still in flight for this conversation only.
@@ -228,9 +242,9 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 				attachments: local && attachmentEdits.current.has(key) ? local.attachments : saved.attachments,
 			};
 		};
-		chatStore.setState({ readMoveDraft });
+		chatStore.setState({ readMoveDraft, forgetLiveDrafts });
 		return () => {
-			if (chatStore.getState().readMoveDraft === readMoveDraft) chatStore.setState({ readMoveDraft: undefined });
+			if (chatStore.getState().readMoveDraft === readMoveDraft) chatStore.setState({ readMoveDraft: undefined, forgetLiveDrafts: undefined });
 		};
 	}, [chatStore, bridge]);
 	function applyDraftTransfer(transfer: typeof backgroundDraftTransfers[number] | null, background = false) {
@@ -252,14 +266,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		if (transfer.replaces) {
 			// The host confirmed rollback. A retry reuses the same destination
 			// path, so its obsolete text and files cannot stay in the composer.
-			draftsRef.current.delete(from);
-			transferredScopes.current.delete(from);
-			loadedDrafts.current.delete(from);
-			draftHydrations.current.delete(from);
-			hydrationScopes.current.delete(from);
-			textEdits.current.delete(from);
-			attachmentEdits.current.delete(from);
-			missingByKey.current.delete(from);
+			retireDraft(from);
 			durable.current?.drafts.forget(transfer.from);
 			writeDraft(from, '');
 			if (sameDraft(draft, transfer.replaces)) {
@@ -595,6 +602,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			target.done = runAttachmentJob({ id: crypto.randomUUID(), name: label, kind: 'context' }, async () => {
 				if ((draftsRef.current.get(target.key)?.attachments.length ?? 0) >= MAX_ATTACHMENTS) throw new Error(t('composer.maxAttachments', { count: MAX_ATTACHMENTS }));
 				const attachment = await bridge.readContext(request);
+				if (target.retired) return;
 				const current = draftsRef.current.get(target.key)?.attachments ?? [];
 				if (!hasContextSource(current, request)) {
 					if (current.length >= MAX_ATTACHMENTS) throw new Error(t('composer.maxAttachments', { count: MAX_ATTACHMENTS }));
@@ -645,13 +653,14 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		const worker = async () => {
 			for (;;) {
 				const file = queue.shift();
-				if (!file) return;
+				if (!file || target.retired) return;
 				// Once the cap failure is visible, drain quietly instead of adding one
 				// failed row per overflowing file.
 				if (limitReported && (draftsRef.current.get(target.key)?.attachments.length ?? 0) >= MAX_ATTACHMENTS) { queue.length = 0; return; }
 				await runAttachmentJob({ id: crypto.randomUUID(), name: file.name, kind: 'file' }, async () => {
 					if ((draftsRef.current.get(target.key)?.attachments.length ?? 0) >= MAX_ATTACHMENTS) { limitReported = true; throw new Error(t('composer.maxAttachments', { count: MAX_ATTACHMENTS })); }
 					const attachment = await readFileAttachment(file, t, readPdf);
+					if (target.retired) return;
 					const current = draftsRef.current.get(target.key)?.attachments ?? [];
 					if (current.length >= MAX_ATTACHMENTS) { limitReported = true; throw new Error(t('composer.maxAttachments', { count: MAX_ATTACHMENTS })); }
 					changeAttachments([...current, attachment], target.key);
@@ -732,6 +741,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 				optimisticallyCleared = true;
 			}
 			await pending;
+			if (sendRequest.current !== request) return;
 			applyDraftTransfer(useChatStore.getState().draftTransfer);
 			if (attachmentHistory.current.key === request.key && attachmentHistory.current.bridge === bridge) {
 				attachmentHistory.current.history.clear();
@@ -746,6 +756,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 				} else { writeDraft(request.key, ''); void durable.current?.drafts.save(request.scope, { text: '', attachments: [] }).catch(() => { /* A background session's stale draft is invisible to the session being viewed. */ }); }
 			}
 		} catch (error) {
+			if (sendRequest.current !== request) return;
 			applyDraftTransfer(useChatStore.getState().draftTransfer);
 			if (optimisticallyCleared) {
 				const restored = restoreSubmittedDraft(draftsRef.current, request.key, submitted);

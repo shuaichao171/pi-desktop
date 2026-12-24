@@ -41,6 +41,11 @@ function installArchiveSelectionFixture() {
     messages: [{ id: 'archive-review-u', runId: 'archive-review-run', order: 0, role: 'user', text: '整理归档会话', status: 'done' }, { id: 'archive-review-a', runId: 'archive-review-run', order: 1, role: 'assistant', text: '归档会话已整理。', status: 'done' }] });
   localStorage.setItem('pi-desktop.sidebar-organization.v1', JSON.stringify({ mode: 'grouped', projectView: 'project', filter: 'all', sort: 'newest', collapsed: [], projectOrder: [] }));
   localStorage.setItem('pi-desktop:conversation-metrics', JSON.stringify({ speed: true, tokens: true, duration: true }));
+  const keys = workspaces.flatMap(cwd => state.rows[cwd].filter(entry => entry.archived)
+    .map(entry => [entry, 'pi-desktop:draft:' + encodeURIComponent(cwd) + ':' + encodeURIComponent(entry.path)]));
+  const draftKeys = new Map(keys);
+  for (const key of draftKeys.values()) localStorage.setItem(key, '待发送');
+  state.cached = () => entries.map(entry => localStorage.getItem(draftKeys.get(entry)) !== null).join(',');
   window.__archiveSelectionReview = state;
 }
 
@@ -143,10 +148,12 @@ export default async function archiveSelectionScenarios(review) {
   await review.assert(`document.querySelector(${q(failure)}).textContent.includes('已删除 3 个，1 个失败') && Boolean(document.querySelector(${q(row(data.entries[1].path))}))`, 'The error reports partial success and the failed conversation is restored');
   await review.assert(`(() => { const detail = document.querySelector(${q(failure + ' details[open]')}).textContent; return ${state}.entries.every((entry, index) => detail.includes(entry.name) === (index === 1)); })()`, 'Only the failed conversation is named in the retry details');
   await review.assert(`${state}.deletes.every(path => ${state}.entries.some(entry => entry.path === path)) && !${state}.deletes.includes(${q(data.late.path)}) && !${state}.deletes.includes(${q(data.active.path)})`, 'Only the confirmed snapshot is deleted despite a newly arriving archived conversation');
+  await review.assert(`${state}.cached() === "false,true,false,false"`, 'Partial deletion preserves the draft of the failed conversation only');
   await review.screenshot('archive-selection-partial-failure');
   await review.clickText(failure + ' .pd-operation-notice-retry', '重试');
   await review.waitFor(`!document.querySelector(${q(dialog)}) && ${state}.deletes.length === 5 && ${checkboxes} === 1 && Boolean(document.querySelector(${q(notice + '.is-success')}))`);
   await review.assert(`${state}.batches.length === 2 && ${state}.batches[1].length === 1 && ${state}.batches[1][0] === ${q(data.entries[1].path)}`, 'The retry sends one batch containing only the failed conversation');
+  await review.assert(`${state}.cached() === "false,false,false,false"`, 'The successful retry removes the last deleted draft');
   await review.assert(`${state}.entries.every(entry => ${state}.deletes.filter(path => path === entry.path).length === (entry.path === ${q(data.entries[1].path)} ? 2 : 1)) && Boolean(document.querySelector(${q(row(data.late.path))})) && ${selected} === 0 && document.querySelector(${q(remove)}).disabled && !document.querySelector(${q(all)}).checked && !document.querySelector(${q(all)}).indeterminate`, 'Retry deletes only the failed entry once more, leaves new entries intact, and clears successful selection');
   await review.click(all);
   await review.click(remove);

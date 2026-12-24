@@ -50,7 +50,12 @@ test('each explicit load fetches one older page; repeated clicks share the pendi
   const response = deferred();
   const loading = [];
   const pager = new RemoteHistoryPager((value) => loading.push(value));
-  const fetch = (params) => { fetches++; assert.deepEqual(params, { offset: 60, limit: 20 }); return response.promise; };
+  const fetch = (params, _signal, scope) => {
+    fetches++;
+    assert.deepEqual(params, { offset: 60, limit: 20 });
+    assert.deepEqual(scope, { cwd: '/work', sessionId: 'session', sessionPath: '/session.jsonl' });
+    return response.promise;
+  };
   assert.equal(fetches, 0);
   const first = pager.load(() => current, fetch, (next) => { current = next; });
   const second = pager.load(() => current, fetch, (next) => { current = next; });

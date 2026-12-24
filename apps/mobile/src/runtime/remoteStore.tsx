@@ -95,21 +95,21 @@ interface RemoteContextValue {
   readonly sendFirstPrompt: (input: FirstPrompt, rememberSession: (receipt: UiNewSessionReceipt) => void) => Promise<void>;
   readonly sendPrompt: (text: string, scope: UiInputQueueScope, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[]) => Promise<void>;
   readonly processPdfInput: (request: UiPdfInputRequest) => Promise<UiPdfInputResult>;
-  readonly abortTurn: (sessionId: string) => Promise<void>;
-  readonly interruptShellTools: (sessionId: string, toolCallId?: string) => Promise<void>;
-  readonly stopBackgroundTask: (sessionId: string, taskId: string) => Promise<void>;
-  readonly updateQueuedMessage: (sessionId: string, id: string, action: 'edit' | 'remove' | 'steer', text?: string) => Promise<void>;
+  readonly abortTurn: (scope: UiInputQueueScope) => Promise<void>;
+  readonly interruptShellTools: (scope: UiInputQueueScope, toolCallId?: string) => Promise<void>;
+  readonly stopBackgroundTask: (scope: UiInputQueueScope, taskId: string) => Promise<void>;
+  readonly updateQueuedMessage: (scope: UiInputQueueScope, id: string, action: 'edit' | 'remove' | 'steer', text?: string) => Promise<void>;
   readonly respondDialog: (id: string, value: UiExtensionDialogResponse) => Promise<void>;
-  readonly setModel: (sessionId: string, provider: string, id: string) => Promise<void>;
-  readonly setThinkingLevel: (sessionId: string, level: UiThinkingLevel) => Promise<void>;
-  readonly setSessionAgent: (sessionId: string, agentId: string) => Promise<void>;
-  readonly setAgentOption: (sessionId: string, optionId: string, value: string) => Promise<void>;
+  readonly setModel: (scope: UiInputQueueScope, provider: string, id: string) => Promise<void>;
+  readonly setThinkingLevel: (scope: UiInputQueueScope, level: UiThinkingLevel) => Promise<void>;
+  readonly setSessionAgent: (scope: UiInputQueueScope, agentId: string) => Promise<void>;
+  readonly setAgentOption: (scope: UiInputQueueScope, optionId: string, value: string) => Promise<void>;
   readonly listFiles: (cwd: string, relativePath?: string) => Promise<WorkspaceEntry[]>;
   readonly readFile: (cwd: string, relativePath: string) => Promise<string>;
   readonly getGitStatus: (cwd: string) => Promise<WorkspaceGitStatus>;
   readonly getGitDiff: (cwd: string, relativePath: string, source?: 'staged' | 'unstaged' | 'all') => Promise<string>;
   readonly getBranches: () => Promise<WorkspaceBranches>;
-  readonly getFileChangeDiffs: (sessionId: string, scope: UiFileDiffScope) => Promise<UiFileDiff[]>;
+  readonly getFileChangeDiffs: (target: UiInputQueueScope, scope: UiFileDiffScope) => Promise<UiFileDiff[]>;
   readonly getMessageAttachment: (sessionPath: string, messageId: string, index: number, signal?: AbortSignal) => Promise<UiAttachment>;
 }
 
@@ -297,13 +297,13 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         // Dialogs are not sequenced agent events, so reconcile them from the new route.
         setPendingDialogs([...hello.pendingDialogs]);
         void historyPagerRef.current.resumeRefresh(() => snapshotRef.current,
-          (params, signal) => clientRef.current!.callWithOptions('agent.getHistoryPage', params, { timeoutMs: 120_000, signal }),
+          (params, signal, scope) => clientRef.current!.callWithOptions('agent.getHistoryPage', { ...params, sessionId: scope.sessionId, scope }, { timeoutMs: 120_000, signal }),
           setSnapshotSynced).catch(() => { /* Keep visible history; the history footer offers a retry. */ });
       },
       onEvent: (event) => {
         if (event.channel === 'agent-event') {
           void historyPagerRef.current.applyEvent(() => snapshotRef.current, event.payload,
-            (params, signal) => clientRef.current!.callWithOptions('agent.getHistoryPage', params, { timeoutMs: 120_000, signal }),
+            (params, signal, scope) => clientRef.current!.callWithOptions('agent.getHistoryPage', { ...params, sessionId: scope.sessionId, scope }, { timeoutMs: 120_000, signal }),
             setSnapshotSynced).catch(() => { /* Keep visible history; the history footer offers a retry. */ });
           const agentEvent = event.payload.event;
           if (agentEvent.type === 'sessions-changed') {
@@ -686,23 +686,23 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         if (latest !== displayed && (!latest || !matchesReceipt(latest))) throw new Error(t('chat.sessionChanged'));
       };
       checkFocus();
+      const scope = { cwd: current.cwd, sessionPath: current.sessionPath, sessionId };
       if (settings.agentId && (current.agent?.id ?? PI_AGENT_ID) !== settings.agentId) {
-        await client.call('agent.setSessionAgent', { agentId: settings.agentId, sessionId });
+        await client.call('agent.setSessionAgent', { agentId: settings.agentId, sessionId, scope });
         checkFocus();
       }
       if (settings.model) {
-        await client.call('agent.setModel', { ...settings.model, sessionId });
+        await client.call('agent.setModel', { ...settings.model, sessionId, scope });
         checkFocus();
       }
       if (settings.thinkingLevel) {
-        await client.call('agent.setThinkingLevel', { level: settings.thinkingLevel, sessionId });
+        await client.call('agent.setThinkingLevel', { level: settings.thinkingLevel, sessionId, scope });
         checkFocus();
       }
       for (const [optionId, value] of Object.entries(settings.agentOptions ?? {})) {
-        await client.call('agent.setAgentOption', { optionId, value, sessionId });
+        await client.call('agent.setAgentOption', { optionId, value, sessionId, scope });
         checkFocus();
       }
-      const scope = { cwd: current.cwd, sessionPath: current.sessionPath, sessionId };
       await client.call('agent.prompt', { text, attachments, sessionId, scope });
       checkHost();
     }),
@@ -721,26 +721,26 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   );
 
   const abortTurn = useCallback(
-    (sessionId: string) => runAction((c) => c.call('agent.abort', { sessionId }).then(() => undefined)),
+    (scope: UiInputQueueScope) => runAction((c) => c.call('agent.abort', { sessionId: scope.sessionId, scope }).then(() => undefined)),
     [runAction],
   );
 
   const interruptShellTools = useCallback(
-    (sessionId: string, toolCallId?: string) =>
+    (scope: UiInputQueueScope, toolCallId?: string) =>
       runAction((c) =>
-        c.call('agent.interruptShellTools', { sessionId, toolCallId }).then(() => undefined),
+        c.call('agent.interruptShellTools', { sessionId: scope.sessionId, scope, toolCallId }).then(() => undefined),
       ),
     [runAction],
   );
 
   const stopBackgroundTask = useCallback(
-    (sessionId: string, taskId: string) => runAction((c) => c.call('agent.stopBackgroundTask', { taskId, sessionId }).then(() => undefined)),
+    (scope: UiInputQueueScope, taskId: string) => runAction((c) => c.call('agent.stopBackgroundTask', { taskId, sessionId: scope.sessionId, scope }).then(() => undefined)),
     [runAction],
   );
 
   const updateQueuedMessage = useCallback(
-    (sessionId: string, id: string, action: 'edit' | 'remove' | 'steer', text?: string) =>
-      runAction((c) => c.call('agent.updateQueuedMessage', { id, action, text, sessionId }).then(() => undefined)),
+    (scope: UiInputQueueScope, id: string, action: 'edit' | 'remove' | 'steer', text?: string) =>
+      runAction((c) => c.call('agent.updateQueuedMessage', { id, action, text, sessionId: scope.sessionId, scope }).then(() => undefined)),
     [runAction],
   );
 
@@ -751,23 +751,23 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   );
 
   const setModel = useCallback(
-    (sessionId: string, provider: string, id: string) => runAction((c) => c.call('agent.setModel', { provider, id, sessionId }).then(() => undefined)),
+    (scope: UiInputQueueScope, provider: string, id: string) => runAction((c) => c.call('agent.setModel', { provider, id, sessionId: scope.sessionId, scope }).then(() => undefined)),
     [runAction],
   );
 
   const setThinkingLevel = useCallback(
-    (sessionId: string, level: UiThinkingLevel) => runAction((c) => c.call('agent.setThinkingLevel', { level, sessionId }).then(() => undefined)),
+    (scope: UiInputQueueScope, level: UiThinkingLevel) => runAction((c) => c.call('agent.setThinkingLevel', { level, sessionId: scope.sessionId, scope }).then(() => undefined)),
     [runAction],
   );
 
   const setSessionAgent = useCallback(
-    (sessionId: string, agentId: string) => runAction((c) => c.call('agent.setSessionAgent', { agentId, sessionId }).then(() => undefined)),
+    (scope: UiInputQueueScope, agentId: string) => runAction((c) => c.call('agent.setSessionAgent', { agentId, sessionId: scope.sessionId, scope }).then(() => undefined)),
     [runAction],
   );
 
   const setAgentOption = useCallback(
-    (sessionId: string, optionId: string, value: string) =>
-      runAction((c) => c.call('agent.setAgentOption', { optionId, value, sessionId }).then(() => undefined)),
+    (scope: UiInputQueueScope, optionId: string, value: string) =>
+      runAction((c) => c.call('agent.setAgentOption', { optionId, value, sessionId: scope.sessionId, scope }).then(() => undefined)),
     [runAction],
   );
 
@@ -792,7 +792,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   const getBranches = useCallback(() => requireClient().call('workspace.branches'), [requireClient]);
 
   const getFileChangeDiffs = useCallback(
-    (sessionId: string, scope: UiFileDiffScope) => requireClient().call('agent.getFileChangeDiffs', { scope, sessionId }),
+    (target: UiInputQueueScope, scope: UiFileDiffScope) => requireClient().call('agent.getFileChangeDiffs', { scope, sessionId: target.sessionId, target }),
     [requireClient],
   );
 
@@ -818,7 +818,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     if (busyCountRef.current > 0) return false;
     try {
       return await historyPagerRef.current.load(() => snapshotRef.current,
-        (params, signal) => requireClient().callWithOptions('agent.getHistoryPage', params, { timeoutMs: 120_000, signal }),
+        (params, signal, scope) => requireClient().callWithOptions('agent.getHistoryPage', { ...params, sessionId: scope.sessionId, scope }, { timeoutMs: 120_000, signal }),
         setSnapshotSynced);
     } catch (error) {
       if (error instanceof RemoteHistoryChangedError) throw new Error(t('chat.historyChanged'));

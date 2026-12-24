@@ -143,7 +143,7 @@ export function getActiveWorkbenchTab(state: WorkbenchTabsState): WorkbenchTabIt
 	return state.tabs.find((item) => item.id === state.activeId) ?? state.tabs[0]!;
 }
 
-function hasUnsavedPage(tab: WorkbenchTabItem): boolean {
+export function hasUnsavedPage(tab: WorkbenchTabItem): boolean {
 	return tab.kind === 'page' && Boolean(tab.dirty || (!tab.path && tab.content));
 }
 
@@ -434,7 +434,9 @@ export function renameWorkbenchTabPaths(state: WorkbenchTabsState, cwd: string, 
 		// An HTML tab only reads HTML; after a change of extension it keeps reporting the old file as missing.
 		if (!path || (item.kind === 'html' && !isHtmlResultPath(path))) return item;
 		changed = true;
-		if (item.kind === 'page') return { ...item, path, ...(moved(normalizeWorkspaceRelativePath(item.title)) ? { title: path } : {}) };
+		// The title can name a pending Save As destination different from
+		// the file whose revision we own. Remap the two paths independently.
+		if (item.kind === 'page') return { ...item, path, title: moved(normalizeWorkspaceRelativePath(item.title)) ?? item.title };
 		const { resolvedPath: _resolvedPath, ...rest } = item;
 		return {
 			...rest, title: fileTabTitle(path), ...(item.path ? { path } : {}),
@@ -501,9 +503,12 @@ function sanitizeTab(raw: unknown): WorkbenchTabItem | null {
 	if (kind === 'page') {
 		const dirty = Boolean(item.dirty);
 		const storedPath = isSafeRelativePath(item.path) ? normalizeWorkspaceRelativePath(item.path) : undefined;
+		// A page title is the editable save path, not a display label. Neither
+		// shorten it nor invent a filename when the user cleared the field.
+		const saveTitle = typeof item.title === 'string' ? item.title : storedPath ?? '';
 		// Saved clean pages always hydrate fresh from disk on reopen instead of trusting a cached copy.
 		if (storedPath && !dirty) {
-			return { id, kind, title, path: storedPath, pathSaved: true, dirty: false };
+			return { id, kind, title: saveTitle, path: storedPath, pathSaved: true, dirty: false };
 		}
 		// A dirty draft's path only counts when a successful write recorded it; a bare `path` from an
 		// older build may merely mirror the title and must not be mistaken for a saved file.
@@ -515,7 +520,7 @@ function sanitizeTab(raw: unknown): WorkbenchTabItem | null {
 		return {
 			id,
 			kind,
-			title,
+			title: saveTitle,
 			...(path ? { path, pathSaved: true } : {}),
 			...(path && typeof item.diskRevision === 'string' && /^[a-f0-9]{64}$/.test(item.diskRevision)
 				? { diskRevision: item.diskRevision } : {}),

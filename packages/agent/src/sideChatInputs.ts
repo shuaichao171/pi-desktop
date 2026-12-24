@@ -89,10 +89,28 @@ export function copySideChatInputs(from: UiInputScope, to: UiInputScope): void {
 /** Called only for a successfully staged copy being rolled back, or after retiring its source. */
 export function removeSideChatInputs(scope: UiInputScope): void {
 	sideIdentity(scope);
-	const { store, queues } = inputs();
+	removeInputs(scope, inputs());
+}
+
+/** Only manual deletion of a validated parent may retire these inputs.
+ * Moves have a separate draft handoff. An abort or a recreated path keeps
+ * all owners, even when the original unlink was reported as successful. */
+export function reserveParentInputDeletion(scope: UiInputScope): (removed?: boolean) => void {
+	const path = scope.sessionPath;
+	if (!path || !isAbsolute(path) || !isAbsolute(scope.cwd)) throw new Error('会话输入范围无效');
+	const storage = inputs();
+	const release = storage.store.reserveDraftWrite(scope);
+	return (removed = false) => {
+		try {
+			if (removed && !lstatSync(path, { throwIfNoEntry: false })) removeInputs(scope, storage);
+		} finally { release(); }
+	};
+}
+
+function removeInputs(scope: UiInputScope, { store, queues }: ReturnType<typeof inputs>): void {
 	const file = join(queues, inputScopeKey(scope) + '.json');
 	const info = lstatSync(file, { throwIfNoEntry: false });
-	if (info && !info.isFile()) throw new Error('侧边聊天输入队列无效');
+	if (info && !info.isFile()) throw new Error('会话输入队列无效');
 	if (info) unlinkSync(file);
 	store.releaseScope(scope);
 }

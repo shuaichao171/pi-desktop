@@ -1,8 +1,8 @@
-import type { AgentSnapshot, UiHistoryPage } from '@pidesktop/shared';
+import type { AgentSnapshot, UiHistoryPage, UiInputQueueScope } from '@pidesktop/shared';
 import { applyRemoteAgentEvent, historyOffsetAfterToolReplacement } from '@pidesktop/shared/remoteClient';
 
 type RemoteEvent = Parameters<typeof applyRemoteAgentEvent>[1];
-type FetchHistory = (params: { offset: number; limit: number }, signal: AbortSignal) => Promise<UiHistoryPage>;
+type FetchHistory = (params: { offset: number; limit: number }, signal: AbortSignal, scope: UiInputQueueScope) => Promise<UiHistoryPage>;
 
 /** Coalesce streaming/idempotent events so a slow or failed resync never buffers unbounded chunks. */
 function appendRefreshEvent(events: RemoteEvent[], envelope: RemoteEvent): void {
@@ -177,6 +177,9 @@ export class RemoteHistoryPager {
     const refresh = this.refresh;
     const before = (refresh?.snapshot ?? initial)?.historyOffset ?? 0;
     if (!initial?.sessionId || (!refresh && before <= 0)) return Promise.resolve(false);
+    // The host can switch before the matching ready event reaches this phone.
+    // Keep every page, including a multi-page resync, on the original transcript.
+    const scope = { cwd: initial.cwd, sessionPath: initial.sessionPath, sessionId: initial.sessionId };
     const limit = Math.min(20, before);
     const offset = before - limit;
     const generation = this.generation;
@@ -194,7 +197,7 @@ export class RemoteHistoryPager {
             const end = restored.historyOffset!;
             const limit = Math.min(20, end - refresh.offset);
             const offset = end - limit;
-            const page = await fetch({ offset, limit }, controller.signal);
+            const page = await fetch({ offset, limit }, controller.signal, scope);
             if (generation !== this.generation || !sameSession(initial, current())) return false;
             if (page.offset !== offset || page.messages.length + page.activities.length !== limit
               || page.total < (refresh.snapshot.historyTotal ?? end)) {
@@ -212,7 +215,7 @@ export class RemoteHistoryPager {
           publish({ ...restored, historyOffset: refresh.offset });
           return true;
         }
-        const page = await fetch({ offset, limit }, controller.signal);
+        const page = await fetch({ offset, limit }, controller.signal, scope);
         if (generation !== this.generation) return false;
         const latest = current();
         if (!sameSession(initial, latest) || latest.historyOffset !== before) return false;

@@ -1,6 +1,25 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { PersistedComposerDrafts } from '../packages/ui/src/persistedDrafts.ts';
+import { forgetDeletedDrafts, PersistedComposerDrafts } from '../packages/ui/src/persistedDrafts.ts';
+
+test('permanent deletion retires pending writes by full path without blocking a fresh draft at the same path', async () => {
+  const scope = { cwd: 'old', sessionPath: 'C:/old/a:b%20.jsonl' };
+  const writes = [];
+  const drafts = new PersistedComposerDrafts({
+    getInputDraft: async () => ({ version: 0, text: '', attachments: [], missing: [] }),
+    saveInputDraft: async request => { writes.push(request.text); return { version: 1 }; },
+  });
+  const save = (target, text) => drafts.save(target, { text, attachments: [] });
+  const pending = [
+    save(scope, 'deleted'),
+    save({ ...scope, cwd: 'renamed' }, 'deleted too'),
+    save({ ...scope, sessionPath: 'D:/other/a:b%20.jsonl' }, 'same basename'),
+    save({ ...scope, sessionPath: null }, 'new session'),
+  ];
+  forgetDeletedDrafts(new Set([scope.sessionPath]), matches => drafts.forgetMatching(matches));
+  await Promise.all([...pending, save(scope, 'recreated')]);
+  assert.deepEqual(writes.sort(), ['new session', 'recreated', 'same basename']);
+});
 
 test('draft hydration reports missing attachments and retries read errors without silently committing a shortened draft', async () => {
   const scope = { cwd: 'project', sessionPath: 'session' }, picture = { kind: 'image', name: 'one.png', mimeType: 'image/png', data: 'YQ==' };

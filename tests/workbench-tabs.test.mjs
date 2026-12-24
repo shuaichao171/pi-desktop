@@ -26,6 +26,36 @@ import {
 } from '../packages/ui/src/workbenchTabs.ts';
 import * as workbenchTabsModule from '../packages/ui/src/workbenchTabs.ts';
 
+test('a folder rename keeps the separate Save As destination and cannot overwrite the original', async () => {
+	const draft = { id: 'p', kind: 'page', title: 'docs/copy.md', path: 'docs/original.md', pathSaved: true,
+		diskRevision: 'a'.repeat(64), content: 'separate notes', dirty: true };
+	const moved = renameWorkbenchTabPaths({ activeId: 'p', tabs: [draft] }, '/project', 'docs', 'guide');
+	const writes = [];
+	const view = mountPageView(moved.tabs[0], {
+		async writeWorkspaceFile(path, content, options) {
+			writes.push({ path, content, ...options });
+			return { saved: true, revision: 'b'.repeat(64) };
+		},
+	});
+	view.findButtons(view.render()).find(b => b.props.className === 'pd-workbench-page-save').props.onClick();
+	assert.deepEqual(writes, [{ path: 'guide/copy.md', content: draft.content, overwrite: false, expectedRevision: undefined }]);
+	assert.equal(moved.tabs[0].path, 'guide/original.md');
+});
+
+test('persisted page names preserve long paths and deliberately cleared titles across restart', () => {
+	const folder = '目录/'.repeat(72);
+	const path = folder + 'notes.md';
+	const pages = [
+		{ id: 'clean', kind: 'page', title: path, path, pathSaved: true, dirty: false },
+		{ id: 'copy', kind: 'page', title: folder + 'copy.md', path, pathSaved: true, dirty: true, content: 'keep' },
+		{ id: 'empty', kind: 'page', title: '', dirty: true, content: 'untitled' },
+	];
+	const store = new WorkbenchTabsStore();
+	store.write('/project', { activeId: 'copy', tabs: pages });
+	const restored = new WorkbenchTabsStore(store.serialize()).read('/project', 'New');
+	for (const [index, item] of pages.entries()) assert.equal(restored.tabs[index].title, item.title, item.id);
+});
+
 test('presented files and HTML tabs stay distinct from same-name links with external fallback candidates', () => {
 	for (const [open, path] of [[openHtmlWorkbenchTab, 'index.html'], [openResultFileWorkbenchTab, 'report.md']]) {
 		const target = { cwd: '/demo', path, candidates: ['/elsewhere/' + path] };
@@ -505,6 +535,7 @@ function mountPageView(initialTab, bridge, onSaved) {
 		: prev === undefined || prev.length !== next.length || prev.some((v, i) => !Object.is(v, next[i]));
 	const react = {
 		Fragment: Symbol('fragment'),
+		useLayoutEffect: (cb, deps) => react.useEffect(cb, deps),
 		useRef: (initial) => { const s = slotAt(cursor++); if (!('current' in s)) s.current = initial; return s; },
 		useState: (initial) => {
 			const s = slotAt(cursor++);

@@ -312,10 +312,13 @@ export interface RemoteAccessFeaturesBridge {
 /* WebSocket RPC Protocol                                             */
 /* ------------------------------------------------------------------ */
 
+// Retain the top-level id for older desktops. A moved transcript may share it with its original.
+type RemoteSessionTarget = { sessionId?: string; scope?: UiInputQueueScope };
+
 export interface RemoteRpcMethodMap {
   'environment.getDescriptor': { params: void; result: RemoteEnvironmentDescriptor };
   'agent.getSnapshot': { params: void; result: AgentSnapshot };
-  'agent.getHistoryPage': { params: { offset: number; limit: number }; result: UiHistoryPage };
+  'agent.getHistoryPage': { params: RemoteSessionTarget & { offset: number; limit: number }; result: UiHistoryPage };
   'agent.listWorkspaces': { params: void; result: string[] };
   'agent.listConversationWorkspaces': { params: void; result: string[] };
   'agent.listSessions': { params: { cwd?: string } | void; result: UiSessionSummary[] };
@@ -324,26 +327,25 @@ export interface RemoteRpcMethodMap {
   'agent.listAgents': { params: void; result: UiAgentStatus[] };
   'agent.getInputQueue': { params: { scope: UiInputQueueScope }; result: UiInputQueue };
   'agent.getPendingExtensionDialogs': { params: void; result: UiExtensionDialogRequest[] };
-  'agent.getFileChangeDiffs': { params: { scope: UiFileDiffScope; sessionId?: string }; result: UiFileDiff[] };
+  'agent.getFileChangeDiffs': { params: { scope: UiFileDiffScope; sessionId?: string; target?: UiInputQueueScope }; result: UiFileDiff[] };
   'agent.getSessionStats': { params: void; result: UiSessionStats };
   'agent.getMessageAttachment': { params: { sessionPath: string; messageId: string; index: number }; result: UiAttachment };
   'agent.getToolResultImage': { params: { sessionPath: string; toolCallId: string; index: number }; result: UiAttachment };
   'agent.getToolResultThumbnail': { params: { sessionPath: string; toolCallId: string; index: number }; result: UiAttachment };
 
-  // Keep the top-level id for older desktops. A moved transcript can share that id with its original.
-  'agent.prompt': { params: { text: string; behavior?: 'steer' | 'followUp'; attachments?: UiAttachment[]; sessionId?: string; scope?: UiInputQueueScope }; result: { ok: true } };
+  'agent.prompt': { params: RemoteSessionTarget & { text: string; behavior?: 'steer' | 'followUp'; attachments?: UiAttachment[] }; result: { ok: true } };
   'agent.processPdfInput': { params: UiPdfInputRequest; result: UiPdfInputResult };
-  'agent.abort': { params: { sessionId?: string } | void; result: { ok: true } };
+  'agent.abort': { params: RemoteSessionTarget | void; result: { ok: true } };
   'agent.newSession': { params: { cwd?: string } | void; result: UiNewSessionReceipt | null };
   'agent.switchWorkspace': { params: { cwd: string; fresh?: boolean }; result: { ok: true } };
   'agent.switchSession': { params: { path: string; cwd?: string }; result: { ok: true } };
-  'agent.setModel': { params: { provider: string; id: string; sessionId?: string }; result: { ok: true } };
-  'agent.setThinkingLevel': { params: { level: UiThinkingLevel; sessionId?: string }; result: { ok: true } };
-  'agent.setSessionAgent': { params: { agentId: string; sessionId?: string }; result: { ok: true; agent?: UiAgentDescriptor } };
-  'agent.setAgentOption': { params: { optionId: string; value: string; sessionId?: string }; result: { ok: true } };
-  'agent.updateQueuedMessage': { params: { id: string; action: 'edit' | 'remove' | 'steer'; text?: string; sessionId?: string }; result: { ok: true } };
-  'agent.interruptShellTools': { params: { toolCallId?: string; sessionId?: string } | void; result: { interrupted: number } };
-  'agent.stopBackgroundTask': { params: { taskId: string; sessionId?: string }; result: { stopped: boolean } };
+  'agent.setModel': { params: RemoteSessionTarget & { provider: string; id: string }; result: { ok: true } };
+  'agent.setThinkingLevel': { params: RemoteSessionTarget & { level: UiThinkingLevel }; result: { ok: true } };
+  'agent.setSessionAgent': { params: RemoteSessionTarget & { agentId: string }; result: { ok: true; agent?: UiAgentDescriptor } };
+  'agent.setAgentOption': { params: RemoteSessionTarget & { optionId: string; value: string }; result: { ok: true } };
+  'agent.updateQueuedMessage': { params: RemoteSessionTarget & { id: string; action: 'edit' | 'remove' | 'steer'; text?: string }; result: { ok: true } };
+  'agent.interruptShellTools': { params: RemoteSessionTarget & { toolCallId?: string } | void; result: { interrupted: number } };
+  'agent.stopBackgroundTask': { params: RemoteSessionTarget & { taskId: string }; result: { stopped: boolean } };
   'agent.respondExtensionDialog': { params: { id: string; value: UiExtensionDialogResponse }; result: { ok: true } };
 
   'workspace.listEntries': { params: { relativePath?: string; cwd?: string } | void; result: WorkspaceEntry[] };

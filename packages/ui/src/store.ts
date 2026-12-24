@@ -13,7 +13,7 @@ import { sessionOpenMetrics } from './sessionOpenMetrics.ts';
 import { translate } from './i18n.ts';
 import { parseSlashCommand } from './composerSlash.ts';
 import type { ComposerDraft } from './composerDrafts.ts';
-import { PersistedComposerDrafts } from './persistedDrafts.ts';
+import { forgetDeletedDrafts, PersistedComposerDrafts } from './persistedDrafts.ts';
 import { mergeRuntimeStates, sessionRuntimeKey, type WorkspaceSessionRequest } from './managementState.ts';
 import { mergeConversationRuns } from './conversationRuns.ts';
 import { operationFeedback } from './operationFeedback.ts';
@@ -258,6 +258,7 @@ interface ChatState {
 	backgroundDraftTransfers: Array<{ requestId: number; from: UiInputScope; to: UiInputScope; draft?: ComposerDraft; relocatedDraft?: ComposerDraft; replaces?: ComposerDraft }>;
 	/** The mounted composer can have newer edits than its last successful save. */
 	readMoveDraft?(scope: UiInputScope, saved?: ComposerDraft): Promise<ComposerDraft | undefined>;
+	forgetLiveDrafts?(matches: (key: string) => boolean): void;
 	/** A project directory found in the first message of an unassigned conversation, shown above the composer. */
 	projectOffer: ProjectOffer | null;
 	/** Accepted moves already reflected in the UI while waiting for their turn to settle on disk. */
@@ -1473,6 +1474,8 @@ modelProviders: [...get().modelProviders],
 			// The main process rejects deleting the open session; switch to a fresh one first.
 			if (get().sessionPath === path) await get().newSession();
 			await bridge.deleteSession(path);
+			if (get().bridge !== bridge) return;
+			forgetDeletedDrafts(new Set([path]), get().forgetLiveDrafts);
 			// Deleted conversations must not resurface from the keep-warm cache.
 			sessionConversationPreviews.delete(path);
 			set((state) => {
@@ -1688,6 +1691,7 @@ modelProviders: [...get().modelProviders],
 			}
 		} finally {
 			restoreMany([...retained]);
+			if (get().bridge === bridge) forgetDeletedDrafts(deletedSet, get().forgetLiveDrafts);
 		}
 		return { deleted, failed, skipped, ...(cleanupWarnings.size ? { cleanupWarnings: [...cleanupWarnings] } : {}) };
 	},

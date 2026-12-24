@@ -132,6 +132,7 @@ import { SessionFileChanges } from './fileChanges.ts';
 import { repeatToolGuardExtension } from './repeatToolGuard.ts';
 import { createPersonalizationService } from './personalization.ts';
 import { AttachmentStore } from './attachmentStore.ts';
+import { reserveParentInputDeletion } from './sideChatInputs.ts';
 import { relocatedTranscript, removeSideChats, reserveSideChatDeletion, reserveSideChatDirectory, SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
 import { listSessionMoveIssues, resolveSessionMoveIssue, SessionMoveJournal } from './sessionMoveJournal.ts';
 import { SessionRecovery } from './sessionRecovery.ts';
@@ -4035,7 +4036,7 @@ export class AgentService {
 	private readonly reservedSessionPaths = new Map<string, SingleAgentService>();
 	/** Held across the main-process trash move, including cross-volume copies. */
 	private readonly deletingSessionPaths = new Map<string, string>();
-	private readonly deletionWriters = new Map<string, () => void>();
+	private readonly deletionWriters = new Map<string, (removed?: boolean) => void>();
 	/** Side chats to remove once the reserved deletion has gone through. */
 	private readonly deletingSideChats = new Map<string, UiSideChatParent & { paths?: string[] }>();
 	/** Retire only the side of a two-phase move the desktop actually deletes. */
@@ -4230,8 +4231,8 @@ export class AgentService {
 		return this.active.getHistoryPage(offset, limit);
 	}
 
-	getRemoteHistoryPage(offset: number, limit: number): UiHistoryPage {
-		return this.requireRemoteReadable().getHistoryPage(offset, limit);
+	getRemoteHistoryPage(offset: number, limit: number, sessionId?: string, scope?: UiInputQueueScope): UiHistoryPage {
+		return this.requireRemoteReadable(sessionId, scope).getHistoryPage(offset, limit);
 	}
 
 	getMessageAttachment(sessionPath: string, messageId: string, index: number): UiAttachment {
@@ -4887,11 +4888,14 @@ export class AgentService {
 			try {
 				if (!move) {
 					SessionMoveJournal.assertNotMoving(path);
+					const finishInputs = reserveParentInputDeletion({ cwd, sessionPath: path });
+					const finish = (removed?: boolean) => { try { finishInputs(removed); } finally { release(); } };
+					this.deletionWriters.set(key, finish);
 					const parent = this.deletingSideChats.get(key);
 					if (parent) {
 						const children = await reserveSideChatDeletion(parent);
 						parent.paths = children.paths;
-						this.deletionWriters.set(key, () => { try { children.release(); } finally { release(); } });
+						this.deletionWriters.set(key, removed => { try { children.release(); } finally { finish(removed); } });
 					}
 				}
 				// Either committing the move or rolling it back may race a second
@@ -4976,7 +4980,7 @@ export class AgentService {
 				return await removeSideChats(parent, parent.paths);
 			}
 			return [];
-		} finally { release?.(); }
+		} finally { release?.(removed); }
 	}
 
 	/** A duplicated transcript in the same project still owns the side chats. */
@@ -5216,22 +5220,24 @@ export class AgentService {
 		if (!this.awaitsProviderResync(service, provider)) return service.setModel(provider, id, persist);
 		return this.waitForProviderResync(service, provider).then(() => this.requireActive().setModel(provider, id, persist));
 	}
-	remoteSetModel(provider: string, id: string, sessionId?: string): Promise<void> {
-		const service = this.requireRemote(sessionId);
+	remoteSetModel(provider: string, id: string, sessionId?: string, scope?: UiInputQueueScope): Promise<void> {
+		const service = this.requireRemote(sessionId, scope);
 		if (!this.awaitsProviderResync(service, provider)) return service.setModel(provider, id);
-		const expected = sessionId ?? service.getSnapshot().sessionId ?? undefined;
+		const snapshot = service.getSnapshot();
+		const expected = sessionId ?? snapshot.sessionId ?? undefined;
+		const target = scope ?? (expected ? { sessionId: expected, cwd: snapshot.cwd, sessionPath: snapshot.sessionPath } : undefined);
 		const generation = this.remoteFocusGeneration;
 		return this.waitForProviderResync(service, provider).then(() => {
 			this.checkRemoteFocus(generation);
-			return this.requireRemote(expected).setModel(provider, id);
+			return this.requireRemote(expected, target).setModel(provider, id);
 		});
 	}
 	setThinkingLevel(level: UiThinkingLevel, persist = true): Promise<void> {
 		if (this.pluginOperation) return Promise.reject(new Error('插件设置正在更新，请稍后再试'));
 		return this.requireActive().setThinkingLevel(level, persist);
 	}
-	remoteSetThinkingLevel(level: UiThinkingLevel, sessionId?: string): Promise<void> {
-		return this.requireRemote(sessionId).setThinkingLevel(level);
+	remoteSetThinkingLevel(level: UiThinkingLevel, sessionId?: string, scope?: UiInputQueueScope): Promise<void> {
+		return this.requireRemote(sessionId, scope).setThinkingLevel(level);
 	}
 	setProviderApiKey(provider: string, key: string): Promise<void> {
 		return this.updateProviderCredential(provider, (service) => service.setProviderApiKey(provider, key));
@@ -5279,8 +5285,7 @@ export class AgentService {
 			.finally(() => { void this.trimContexts(); });
 	}
 	remotePrompt(text: string, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[], sessionId?: string, scope?: UiInputQueueScope): Promise<void> {
-		const service = this.requireRemote(sessionId);
-		if (scope && !service.matchesSession(scope)) throw new Error('当前会话已变化，请确认后重试');
+		const service = this.requireRemote(sessionId, scope);
 		const snapshot = service.getSnapshot();
 		if (!this.awaitsProviderResync(service, snapshot.modelProvider)) return service.prompt(text, behavior, attachments).finally(() => { void this.trimContexts(); });
 		const expected = sessionId ?? snapshot.sessionId ?? undefined;
@@ -5289,10 +5294,7 @@ export class AgentService {
 		return this.waitForProviderResync(service, snapshot.modelProvider)
 			.then(() => {
 				this.checkRemoteFocus(generation);
-				const current = this.requireRemote(expected);
-				// A second phone can select a different copy while provider settings sync.
-				if (target && !current.matchesSession(target)) throw new Error('当前会话已变化，请确认后重试');
-				return current.prompt(text, behavior, attachments);
+				return this.requireRemote(expected, target).prompt(text, behavior, attachments);
 			})
 			.finally(() => { void this.trimContexts(); });
 	}
@@ -5320,7 +5322,7 @@ export class AgentService {
 	rewindFileCheckpoint(request: { id: string; version: string }) { return this.requireActive().rewindFileCheckpoint(request); }
 	getEditRewindPreview(entryId: string) { return this.requireActive().getEditRewindPreview(entryId); }
 	getFileChangeDiffs(scope: UiFileDiffScope) { return this.requireActive().getFileChangeDiffs(scope); }
-	getRemoteFileChangeDiffs(scope: UiFileDiffScope, sessionId?: string) { return this.requireRemoteReadable(sessionId).getFileChangeDiffs(scope); }
+	getRemoteFileChangeDiffs(scope: UiFileDiffScope, sessionId?: string, target?: UiInputQueueScope) { return this.requireRemoteReadable(sessionId, target).getFileChangeDiffs(scope); }
 	editUserMessage(entryId: string, text: string, attachments?: UiAttachment[], fileMode?: 'keep' | 'rewind'): Promise<UiEditMessageResult> {
 		if (this.pluginOperation) return Promise.reject(new Error('插件设置正在更新，请稍后发送消息'));
 		return this.requireActive().editUserMessage(entryId, text, attachments, fileMode).finally(() => { void this.trimContexts(); });
@@ -5336,16 +5338,16 @@ export class AgentService {
 		return this.requireActive().updateQueuedMessage(id, action, text);
 	}
 
-	remoteUpdateQueuedMessage(id: string, action: 'edit' | 'remove' | 'steer', text?: string, sessionId?: string): Promise<void> {
-		return this.requireRemote(sessionId).updateQueuedMessage(id, action, text);
+	remoteUpdateQueuedMessage(id: string, action: 'edit' | 'remove' | 'steer', text?: string, sessionId?: string, scope?: UiInputQueueScope): Promise<void> {
+		return this.requireRemote(sessionId, scope).updateQueuedMessage(id, action, text);
 	}
 
 	interruptShellTools(toolCallId?: string): number {
 		return this.requireActive().interruptShellTools(toolCallId);
 	}
 
-	remoteInterruptShellTools(toolCallId?: string, sessionId?: string): number {
-		return this.requireRemote(sessionId).interruptShellTools(toolCallId);
+	remoteInterruptShellTools(toolCallId?: string, sessionId?: string, scope?: UiInputQueueScope): number {
+		return this.requireRemote(sessionId, scope).interruptShellTools(toolCallId);
 	}
 
 	stopBackgroundTask(taskId: string): boolean {
@@ -5364,8 +5366,8 @@ export class AgentService {
 		return this.requireActive().backgroundTaskPolicy(scope, change);
 	}
 
-	remoteStopBackgroundTask(taskId: string, sessionId?: string): boolean {
-		return this.requireRemote(sessionId).stopBackgroundTask(taskId);
+	remoteStopBackgroundTask(taskId: string, sessionId?: string, scope?: UiInputQueueScope): boolean {
+		return this.requireRemote(sessionId, scope).stopBackgroundTask(taskId);
 	}
 
 	generateCommitMessage(context: string): Promise<string> {
@@ -5382,8 +5384,8 @@ export class AgentService {
 	}
 	abort(): Promise<void> { return this.active?.abort() ?? Promise.resolve(); }
 	/** A scoped stop must never interrupt the next conversation after a navigation. */
-	remoteAbort(sessionId?: string): Promise<void> {
-		if (sessionId !== undefined) return this.requireRemoteReadable(sessionId).abort();
+	remoteAbort(sessionId?: string, scope?: UiInputQueueScope): Promise<void> {
+		if (sessionId !== undefined || scope) return this.requireRemoteReadable(sessionId, scope).abort();
 		if (this.closing || this.remoteTransition) return Promise.resolve();
 		this.remoteAttached = true;
 		this.adoptActiveForRemoteIfUnset();
@@ -5471,8 +5473,8 @@ export class AgentService {
 		return this.requireActive().setSessionAgent(agentId);
 	}
 
-	remoteSetSessionAgent(agentId: string, sessionId?: string): Promise<void> {
-		return this.requireRemote(sessionId).setSessionAgent(agentId);
+	remoteSetSessionAgent(agentId: string, sessionId?: string, scope?: UiInputQueueScope): Promise<void> {
+		return this.requireRemote(sessionId, scope).setSessionAgent(agentId);
 	}
 
 	/** Change one of the open conversation's agent session settings. */
@@ -5480,8 +5482,8 @@ export class AgentService {
 		return this.requireActive().setAgentOption(optionId, value);
 	}
 
-	remoteSetAgentOption(optionId: string, value: string, sessionId?: string): Promise<void> {
-		return this.requireRemote(sessionId).setAgentOption(optionId, value);
+	remoteSetAgentOption(optionId: string, value: string, sessionId?: string, scope?: UiInputQueueScope): Promise<void> {
+		return this.requireRemote(sessionId, scope).setAgentOption(optionId, value);
 	}
 
 	/**
@@ -5537,19 +5539,21 @@ export class AgentService {
 		return this.active;
 	}
 
-	private requireRemote(sessionId?: string): SingleAgentService {
+	private requireRemote(sessionId?: string, scope?: UiInputQueueScope): SingleAgentService {
 		if (this.providerOperation) throw new Error('供应商配置正在更新，请稍后再试');
 		if (this.pluginOperation) throw new Error('插件设置正在更新，当前会话仍在运行，请稍后再试');
-		return this.requireRemoteReadable(sessionId);
+		return this.requireRemoteReadable(sessionId, scope);
 	}
 
-	private requireRemoteReadable(sessionId?: string): SingleAgentService {
+	private requireRemoteReadable(sessionId?: string, scope?: UiInputQueueScope): SingleAgentService {
 		if (this.closing) throw new Error('应用正在退出');
 		if (this.remoteTransition) throw new Error('会话正在切换，请稍后再试');
 		this.remoteAttached = true;
 		this.adoptActiveForRemoteIfUnset();
 		if (!this.remote) throw new Error('Agent is not initialized');
 		if (sessionId !== undefined && !this.remote.ownsSession(sessionId)) throw new Error('当前会话已变化，请确认后重试');
+		// Relocated copies share an ID. Reject stale controls at dispatch, including after any provider resync.
+		if (scope && !this.remote.matchesSession(scope)) throw new Error('当前会话已变化，请确认后重试');
 		return this.remote;
 	}
 

@@ -1456,6 +1456,13 @@ function requireRemoteSessionId(value: unknown): string | undefined {
 	return value;
 }
 
+function requireRemoteTarget(params: { sessionId?: unknown; scope?: unknown } | void) {
+	const sessionId = requireRemoteSessionId(params?.sessionId);
+	const scope = params?.scope === undefined ? undefined : requireInputQueueScope(params.scope);
+	if (scope && scope.sessionId !== sessionId) throw new Error('会话标识不一致');
+	return [sessionId, scope] as const;
+}
+
 async function readRemoteSnapshot() {
 	const generation = remoteFocusGeneration;
 	const snapshot = await agentService.getRemoteSnapshot();
@@ -1822,7 +1829,7 @@ export function registerIpc(options: {
 			if (!Number.isInteger(pageOffset) || !Number.isInteger(pageLimit) || pageOffset < 0 || pageLimit < 1 || pageLimit > 500) {
 				throw new Error('历史分页参数无效');
 			}
-			return agentService.getRemoteHistoryPage(pageOffset, pageLimit);
+			return agentService.getRemoteHistoryPage(pageOffset, pageLimit, ...requireRemoteTarget(params));
 		},
 		'agent.listWorkspaces': () => listWorkspaces(),
 		'agent.listConversationWorkspaces': () => listConversationWorkspaces(),
@@ -1850,7 +1857,8 @@ export function registerIpc(options: {
 			if (!scope || (scope.kind !== 'conversation' && !(scope.kind === 'turn' && typeof scope.runId === 'string' && scope.runId && scope.runId.length <= 512))) {
 				throw new Error('文件改动范围参数无效');
 			}
-			return agentService.getRemoteFileChangeDiffs(scope.kind === 'turn' ? { kind: 'turn', runId: scope.runId as string } : { kind: 'conversation' }, requireRemoteSessionId(params.sessionId));
+			const target = requireRemoteTarget({ sessionId: params.sessionId, scope: params.target });
+			return agentService.getRemoteFileChangeDiffs(scope.kind === 'turn' ? { kind: 'turn', runId: scope.runId as string } : { kind: 'conversation' }, ...target);
 		},
 		'agent.getSessionStats': () => agentService.getRemoteSessionStats(),
 		'agent.getMessageAttachment': (params) => {
@@ -1876,10 +1884,7 @@ export function registerIpc(options: {
 			const text = params.text;
 			const behavior = params.behavior === 'steer' || params.behavior === 'followUp' ? params.behavior : undefined;
 			const attachments = Array.isArray(params.attachments) ? params.attachments : undefined;
-			const sessionId = requireRemoteSessionId(params.sessionId);
-			const scope = params.scope === undefined ? undefined : requireInputQueueScope(params.scope);
-			if (scope && scope.sessionId !== sessionId) throw new Error('会话标识不一致');
-			await agentService.remotePrompt(text, behavior, attachments, sessionId, scope);
+			await agentService.remotePrompt(text, behavior, attachments, ...requireRemoteTarget(params));
 			return { ok: true as const };
 		},
 		'agent.processPdfInput': (params) => {
@@ -1887,7 +1892,7 @@ export function registerIpc(options: {
 			return inputFeatures.processPdf(params);
 		},
 		'agent.abort': async (params) => {
-			await agentService.remoteAbort(requireRemoteSessionId(params?.sessionId));
+			await agentService.remoteAbort(...requireRemoteTarget(params));
 			return { ok: true as const };
 		},
 		'agent.newSession': (params) => newRemoteConversation(params),
@@ -1927,44 +1932,44 @@ export function registerIpc(options: {
 		},
 		'agent.setModel': async (params) => {
 			if (!isRecord(params) || typeof params.provider !== 'string' || typeof params.id !== 'string') throw new Error('模型参数无效');
-			const { provider, id, sessionId } = params;
-			await agentService.remoteSetModel(provider, id, requireRemoteSessionId(sessionId));
+			await agentService.remoteSetModel(params.provider, params.id, ...requireRemoteTarget(params));
 			return { ok: true as const };
 		},
 		'agent.setThinkingLevel': async (params) => {
 			if (!isRecord(params) || typeof params.level !== 'string') throw new Error('思考强度无效');
 			const level = params.level as UiThinkingLevel;
-			await agentService.remoteSetThinkingLevel(level, requireRemoteSessionId(params.sessionId));
+			await agentService.remoteSetThinkingLevel(level, ...requireRemoteTarget(params));
 			return { ok: true as const };
 		},
 		'agent.setSessionAgent': async (params) => {
 			if (!isRecord(params) || !isValidAgentId(params.agentId)) throw new Error('Agent 参数无效');
-			const { agentId, sessionId } = params;
-			const expected = requireRemoteSessionId(sessionId);
-			await agentService.remoteSetSessionAgent(agentId, expected);
+			const [expected, scope] = requireRemoteTarget(params);
+			await agentService.remoteSetSessionAgent(params.agentId, expected, scope);
 			const snapshot = await readRemoteSnapshot();
-			return { ok: true as const, ...((!expected || snapshot.sessionId === expected) && snapshot.agent ? { agent: snapshot.agent } : {}) };
+			const current = (!expected || snapshot.sessionId === expected)
+				&& (!scope || (scope.cwd === snapshot.cwd && scope.sessionPath === snapshot.sessionPath));
+			return { ok: true as const, ...(current && snapshot.agent ? { agent: snapshot.agent } : {}) };
 		},
 		'agent.setAgentOption': async (params) => {
 			if (!isRecord(params)) throw new Error('Agent 选项无效');
 			const change = requireAgentOptionChange(params.optionId, params.value);
-			await agentService.remoteSetAgentOption(change.optionId, change.value, requireRemoteSessionId(params.sessionId));
+			await agentService.remoteSetAgentOption(change.optionId, change.value, ...requireRemoteTarget(params));
 			return { ok: true as const };
 		},
 		'agent.updateQueuedMessage': async (params) => {
 			if (!isRecord(params) || typeof params.id !== 'string' || !params.id.trim()) throw new Error('排队消息标识无效');
 			if (params.action !== 'edit' && params.action !== 'remove' && params.action !== 'steer') throw new Error('排队消息操作无效');
-			await agentService.remoteUpdateQueuedMessage(params.id, params.action, params.action === 'edit' && typeof params.text === 'string' ? params.text : undefined, requireRemoteSessionId(params.sessionId));
+			await agentService.remoteUpdateQueuedMessage(params.id, params.action, params.action === 'edit' && typeof params.text === 'string' ? params.text : undefined, ...requireRemoteTarget(params));
 			return { ok: true as const };
 		},
 		'agent.interruptShellTools': async (params) => {
 			const toolCallId = isRecord(params) && typeof params.toolCallId === 'string' ? params.toolCallId : undefined;
-			const interrupted = await agentService.remoteInterruptShellTools(toolCallId, requireRemoteSessionId(params?.sessionId));
+			const interrupted = await agentService.remoteInterruptShellTools(toolCallId, ...requireRemoteTarget(params));
 			return { interrupted };
 		},
 		'agent.stopBackgroundTask': async (params) => {
 			if (!isRecord(params) || typeof params.taskId !== 'string' || !params.taskId.trim()) throw new Error('后台任务标识无效');
-			const stopped = await agentService.remoteStopBackgroundTask(params.taskId.trim(), requireRemoteSessionId(params.sessionId));
+			const stopped = await agentService.remoteStopBackgroundTask(params.taskId.trim(), ...requireRemoteTarget(params));
 			return { stopped };
 		},
 		'agent.respondExtensionDialog': (params) => {
