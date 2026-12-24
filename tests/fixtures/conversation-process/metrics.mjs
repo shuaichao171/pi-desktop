@@ -89,4 +89,30 @@ export default async function metrics(review) {
   await review.waitFor('document.querySelector(".pd-metrics-panel")?.textContent.includes("本轮模型用量")');
   await review.assert('(() => { const body = document.querySelector(".pd-metrics-panel").textContent; return body.includes("1,200") && body.includes("0.005") && !body.includes("≥") && document.querySelector(".pd-metric-input").textContent.includes("≥3,000"); })()', 'Incomplete history does not hide exact usage for a complete latest run');
   await review.screenshot('metrics-complete-current');
+  await review.evaluate(`(() => {
+    const turn = window.__modelReview.sessionStats.details.turns[0];
+    turn.stepCount = 61;
+    turn.steps = Array.from({length:60}, (_, i) => ({kind:'tool', label:'step-' + (i + 1)}));
+    const original = window.piDesktop.getSessionStats;
+    let fail = true;
+    window.piDesktop.getSessionStats = async request => {
+      if (request?.stepOffset === 60 && fail) { fail = false; throw Error('page unavailable'); }
+      const result = await original(request);
+      if (request?.stepOffset === 60) result.details.turns[0].steps = [{kind:'tool', label:'step-61'}];
+      return result;
+    };
+  })()`);
+  await review.click('.pd-metrics-panel .pd-metrics-explore');
+  await review.waitFor('document.querySelectorAll(".pd-stat-summary").length === 2');
+  await review.click('.pd-stat-summary');
+  await review.waitFor('document.querySelectorAll(".pd-stat-trace li").length === 60');
+  const nextSteps = 'document.querySelector(".pd-stat-trace nav button:last-child").click()';
+  await review.evaluate(nextSteps);
+  await review.waitFor('!!document.querySelector(".pd-stats-page [role=alert]")');
+  await review.assert('document.querySelector(".pd-stat-trace li:first-child span").textContent === "1"', 'A failed page request preserves the numbering of visible steps');
+  await review.evaluate(nextSteps);
+  await review.waitFor('document.querySelector(".pd-stat-trace li:first-child span")?.textContent === "61"');
+  await review.assert('!document.querySelector(".pd-stats-page [role=alert]") && document.querySelector(".pd-stat-trace li").textContent.includes("step-61")', 'Retry loads the requested page and clears the error');
+  await review.evaluate('document.querySelector(".pd-stat-trace nav").scrollIntoView({block:"end"})');
+  await review.screenshot('metrics-page-retry');
 }

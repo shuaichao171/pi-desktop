@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -291,6 +292,70 @@ test('another window settling a whole batch cannot exhaust a fresh notificationâ
 	assert.ok(sent[0].includes(fresh.taskId));
 	assert.ok(old.every(record => record.notifiedOnly && !sent[0].includes(record.taskId)));
 	assert.deepEqual(warnings, []);
+});
+
+test('a delayed poll cannot resurrect a result already delivered and pruned by its owner', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-pruned-'));
+	const owner = new BackgroundTaskManager(), poller = new BackgroundTaskManager();
+	t.after(() => { owner.clear(); poller.clear(); rmSync(root, { recursive: true }); });
+	const child = new EventEmitter(), sent = [];
+	const hooks = { isIdle: () => true, notify() {}, receipt: () => 'written', prompt: async text => sent.push(text) };
+	owner.attach('test', hooks);
+	poller.attach('test', hooks);
+	const record = owner.start({ sessionId: 'test', sessionDir: root, cwd: root, command: 'fixture' }, () => ({ child, pid: process.pid }));
+	poller.adopt('test', root);
+	child.emit('exit', 0);
+	await waitFor(() => record.delivered);
+	const file = join(root, '.pi-desktop-background-tasks', 'test.json');
+	writeFileSync(file, JSON.stringify([{ ...record, endedAt: 1 }]));
+	owner.prune('test', root);
+	poller.settle(record.taskId, null, { offline: true });
+	assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), []);
+	assert.deepEqual(poller.currentRecords('test'), []);
+	assert.equal(sent.length, 1);
+});
+
+test('a stale batch cannot block fresh results after another host expires its history', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-stale-'));
+	const owner = new BackgroundTaskManager({ retryFirstMs: 5, retryMaxMs: 10 }), other = new BackgroundTaskManager();
+	t.after(() => { owner.clear(); other.clear(); rmSync(root, { recursive: true }); });
+	const stale = task(owner, 'test', root);
+	const file = join(root, '.pi-desktop-background-tasks', 'test.json');
+	writeFileSync(file, JSON.stringify([{ ...stale, delivered: true, endedAt: 1 }]));
+	other.prune('test', root);
+	const sent = [], warnings = [];
+	owner.attach('test', { isIdle: () => true, notify: (_, text) => warnings.push(text), receipt: () => 'written', prompt: async text => sent.push(text) });
+	const fresh = task(owner, 'test', root);
+	await waitFor(() => fresh.delivered || warnings.length);
+	assert.deepEqual(warnings, []);
+	assert.equal(sent.length, 1);
+	assert.ok(sent[0].includes(fresh.taskId) && !sent[0].includes(stale.taskId));
+	assert.deepEqual(owner.currentRecords('test').map(item => item.taskId), [fresh.taskId]);
+});
+
+test('a failed registry rewrite cannot remove a retained log or its in-memory history', t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-prune-write-'));
+	const manager = new BackgroundTaskManager();
+	t.after(() => { manager.clear(); rmSync(root, { recursive: true }); });
+	const record = task(manager, 'test', root);
+	manager.clear();
+	const file = join(root, '.pi-desktop-background-tasks', 'test.json');
+	writeFileSync(record.logFile, 'original');
+	writeFileSync(file, JSON.stringify([{ ...record, delivered: true, endedAt: 1 }]));
+	manager.adopt('test', root);
+	const rename = fs.renameSync;
+	const fail = t.mock.method(fs, 'renameSync', (from, to) => {
+		if (to === file) throw new Error('temporary conflict');
+		return rename(from, to);
+	});
+	syncBuiltinESMExports();
+	try { manager.prune('test', root); }
+	finally { fail.mock.restore(); syncBuiltinESMExports(); }
+	assert.equal(readFileSync(record.logFile, 'utf8'), 'original');
+	assert.equal(manager.currentRecords('test').length, 1);
+	manager.prune('test', root);
+	assert.equal(manager.currentRecords('test').length, 0);
+	assert.equal(fs.existsSync(record.logFile), false);
 });
 
 test('a poller refreshes corrected exit metadata before it publishes a receipt', async t => {

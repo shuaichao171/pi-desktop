@@ -100,6 +100,24 @@ export class SessionGroupService {
 
 	list(): Promise<UiSessionGroup[]> { return this.enqueue(() => this.read()); }
 
+	/** The host verified both paths when staging the move. Keep the original
+	 * beside the copy until commit or rollback removes exactly one of them. */
+	copyMembership(source: string, target: string): Promise<UiSessionGroup[]> {
+		return this.enqueue(async () => {
+			if (!isSessionPath(source) || !isSessionPath(target)) throw new Error('会话路径无效');
+			const groups = await this.read();
+			if (groups.some(group => group.sessionPaths.includes(target))) return groups;
+			for (const group of groups) {
+				const index = group.sessionPaths.indexOf(source);
+				if (index < 0) continue;
+				group.sessionPaths.splice(index + 1, 0, target);
+				await writeStateFileAsync(this.path, groups);
+				break;
+			}
+			return groups;
+		});
+	}
+
 	/** Drops a session from every group (used when a conversation is deleted). */
 	removeSession(path: string): Promise<UiSessionGroup[]> {
 		return this.removeSessions([path]);

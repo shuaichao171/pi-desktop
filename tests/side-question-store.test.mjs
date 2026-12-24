@@ -71,6 +71,40 @@ test('records round-trip, upsert by id, cap, and clear per session', async (t) =
 	assert.deepEqual(new SideQuestionStore(path).list(session), [], 'clear forgets the session');
 });
 
+test('moving a session preserves answers after reopening and guards the retiring side against late writes', async t => {
+	const temp = mkdtempSync(join(tmpdir(), 'pi-side-question-move-'));
+	t.after(() => rmSync(temp, { recursive: true }));
+	const { SideQuestionStore } = await import('../packages/desktop/src/main/sideQuestionStore.ts');
+	const pairs = ['main', 'child'].map(name => ({ source: join(temp, name), target: join(temp, 'copy-' + name) }));
+	const { source, target } = pairs[1];
+	for (const retiring of ['source', 'target']) {
+		const path = join(temp, retiring + '.json');
+		const store = new SideQuestionStore(path);
+		const answer = record({ sessionPath: source, status: 'done', answer: '答案', finishedAt: 2 });
+		store.record(source, record({ sessionPath: source }));
+		assert.throws(() => store.copyForMove(pairs), /仍在运行/);
+		store.record(source, answer);
+		const check = store.copyForMove(pairs);
+		assert.deepEqual(new SideQuestionStore(path).list(target).map(q => [q.sessionPath, q.answer]), [[target, '答案']]);
+		assert.throws(() => store.copyForMove(pairs), /目标已存在/);
+		check(retiring);
+		const kept = retiring === 'source' ? target : source;
+		store.record(kept, { ...answer, sessionPath: kept, answer: 'updated' });
+		check(retiring);
+		const retiringPath = pairs[1][retiring];
+		store.record(retiringPath, { ...answer, sessionPath: retiringPath, answer: 'late' });
+		assert.throws(() => check(retiring), /侧问记录已变化/);
+		store.clear(retiringPath);
+		const reopened = new SideQuestionStore(path);
+		assert.deepEqual(reopened.list(retiringPath), []);
+		assert.equal(reopened.list(kept)[0].answer, 'updated');
+		const checkEmpty = reopened.copyForMove([pairs[0]]);
+		const main = pairs[0][retiring];
+		reopened.record(main, record({ sessionPath: main }));
+		assert.throws(() => checkEmpty(retiring), /侧问记录已变化/);
+	}
+});
+
 test('a deleted record is not resurrected by a late settled write (guards live in ipc)', async (t) => {
 	const temp = mkdtempSync(join(tmpdir(), 'pi-side-question-store-'));
 	t.after(async () => { rmSync(temp, { recursive: true, force: true }); });

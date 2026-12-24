@@ -33,6 +33,24 @@ test('a damaged conversation-branches.json is backed up before it is overwritten
 	assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { version: 1, selections: { 'C:\\sessions\\a.jsonl': 'leaf-1' } }, 'the new record replaces the corrupt file, not the backup');
 });
 
+test('a move copies all selected leaves together and never overwrites a conflicting destination', async t => {
+	const temp = mkdtempSync(join(tmpdir(), 'pi-branch-move-'));
+	t.after(() => rmSync(temp, { recursive: true }));
+	const { ConversationBranchStore } = await import('../packages/desktop/src/main/conversationBranchStore.ts');
+	const path = join(temp, 'conversation-branches.json');
+	const store = new ConversationBranchStore(path);
+	const pairs = ['main', 'child'].map(name => ({ source: join(temp, name), target: join(temp, 'copy-' + name) }));
+	for (const pair of pairs) store.record(pair.source, 'leaf-' + pairs.indexOf(pair));
+	store.record(pairs[1].target, 'existing');
+	assert.throws(() => store.copyForMove(pairs), /目标已有/);
+	assert.equal(store.get(pairs[0].target), null);
+	assert.equal(new ConversationBranchStore(path).get(pairs[1].target), 'existing');
+	store.clear(pairs[1].target);
+	store.copyForMove(pairs);
+	const reopened = new ConversationBranchStore(path);
+	for (const { source, target } of pairs) assert.equal(reopened.get(target), reopened.get(source));
+});
+
 test('branch selections round-trip and clear per session', async (t) => {
 	const temp = mkdtempSync(join(tmpdir(), 'pi-branch-store-'));
 	t.after(async () => { rmSync(temp, { recursive: true, force: true }); });

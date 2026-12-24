@@ -4739,6 +4739,11 @@ export class AgentService {
 	 * the copy. A running conversation is refused.
 	 */
 	async relocateSession(path: string, cwd: string, targetCwd: string, moveId: string = randomUUID()): Promise<string> {
+		return (await this.stageSessionMove(path, cwd, targetCwd, moveId)).path;
+	}
+
+	/** Desktop-only state follows the same verified paths as the transcripts. */
+	async stageSessionMove(path: string, cwd: string, targetCwd: string, moveId: string) {
 		if (typeof path !== 'string' || !path || path.length > 32768 || /[\u0000-\u001f\u007f]/.test(path)) throw new Error('会话路径无效');
 		if (typeof targetCwd !== 'string' || !targetCwd.trim() || targetCwd.length > 32768 || /[\u0000-\u001f\u007f]/.test(targetCwd)) throw new Error('项目路径无效');
 		const assertAvailable = () => {
@@ -4766,7 +4771,7 @@ export class AgentService {
 		} finally { release(); }
 	}
 
-	private async copyForMove(path: string, cwd: string, targetCwd: string, target: string, assertAvailable: () => void, moveId: string): Promise<string> {
+	private async copyForMove(path: string, cwd: string, targetCwd: string, target: string, assertAvailable: () => void, moveId: string) {
 		const text = await readFile(path, 'utf8');
 		const { id: sessionId, contents: copy } = relocatedTranscript(text, cwd, resolve(targetCwd));
 		for (const scope of [{ cwd, sessionPath: path }, { cwd: targetCwd, sessionPath: target }]) {
@@ -4803,7 +4808,7 @@ export class AgentService {
 		});
 		this.fireGlobal({ type: 'sessions-changed', cwd });
 		this.fireGlobal({ type: 'sessions-changed', cwd: targetCwd });
-		return target;
+		return { path: target, sideChats: children.paths };
 	}
 
 	/**

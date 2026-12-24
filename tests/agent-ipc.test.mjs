@@ -651,6 +651,7 @@ test('moving a conversation waits for its own side chats without blocking naviga
   const [busyChat, quietChat] = await seed(source, [crypto.randomUUID(), crypto.randomUUID()]);
   const [unrelatedChat] = await seed(other, [crypto.randomUUID()]);
   let active = source;
+  const heldAnswer = Promise.withResolvers();
   const operations = [];
   globalThis.__ipcUserData = root;
   globalThis.__ipcWindows = [main];
@@ -675,16 +676,29 @@ test('moving a conversation waits for its own side chats without blocking naviga
       assert.deepEqual(parent, active);
       return children.get(pathOf(parent));
     },
-    async relocateSession(path, from, to) {
+    async answerSideQuestion({id}) {
+      if (id === 'waiting') await heldAnswer.promise;
+      return {answer:'saved answer', modelProvider:'mock', modelId:'mock', modelName:null};
+    },
+    async stageSessionMove(path, from, to) {
       operations.push('copy');
       assert.deepEqual([path, from, to], [pathOf(source), cwd, project]);
       // The agent owns the file copy. This IPC test exercises the handoff of the
       // old and new paths, including when another conversation is now active.
       await seed(target, [busyChat.id, quietChat.id]);
-      return pathOf(target);
+      return {path:pathOf(target), sideChats:children.get(pathOf(source)).map((chat, i) => ({
+        source:chat.sessionPath, target:children.get(pathOf(target))[i].sessionPath,
+      }))};
     },
+    async abandonSessionMove() { operations.push('abandon'); },
     async prepareSessionDeletion(path) { return [source, other, target].find(parent => pathOf(parent) === path).sessionId; },
-    async releaseSessionDeletion(path, removed) { operations.push([path, removed]); },
+    async releaseSessionDeletion(path, removed) {
+      operations.push([path, removed]);
+      if (removed) {
+        for (const chat of children.get(path)) await rm(chat.sessionPath);
+        children.delete(path);
+      }
+    },
   };
   const ipc = await import('../packages/desktop/src/main/ipc.ts?move-side-chats');
   const { closeSplitPane } = await import('../packages/desktop/src/main/splitPanes.ts');
@@ -704,6 +718,23 @@ test('moving a conversation waits for its own side chats without blocking naviga
   ipc.registerIpc({ getDialogWindow: () => main });
   await import('../packages/desktop/src/preload/index.ts?move-side-chats');
   const bridge = globalThis.__ipcPreloadBridge;
+  const [group] = await bridge.updateSessionGroups({type:'create', name:'Important'});
+  await bridge.updateSessionGroups({type:'move-session', sessionPath:pathOf(source), groupId:group.id});
+  await bridge.setSessionBranchSelection(pathOf(source), 'older-leaf');
+  await bridge.setSessionBranchSelection(busyChat.sessionPath, 'child-leaf');
+  const ask = {id:'aside-1', anchorEntryId:'user-turn', question:'aside', context:'', contextTruncated:false};
+  const originalAside = await bridge.askSideQuestion({...ask, sessionPath:pathOf(source)});
+  assert.equal(originalAside.status, 'done');
+  const childAside = await bridge.askSideQuestion({...ask, sessionPath:busyChat.sessionPath});
+  const staged = await bridge.moveSessionToWorkspace(pathOf(source), project);
+  const stagedChild = children.get(staged.path)[0].sessionPath;
+  await bridge.deleteSession(staged.path, {moveId:staged.moveId, action:'rollback'});
+  assert.deepEqual(await bridge.listSideQuestions(stagedChild), []);
+  assert.equal(await bridge.getSessionBranchSelection(stagedChild), null);
+  assert.deepEqual(await bridge.listSideQuestions(busyChat.sessionPath), [childAside]);
+  assert.equal(await bridge.getSessionBranchSelection(pathOf(source)), 'older-leaf');
+  assert.deepEqual((await bridge.listSessionGroups())[0].sessionPaths, [pathOf(source)]);
+  operations.length = 0;
   async function open(parent, chat) {
     let emit, init, status = 'idle';
     globalThis.__ipcAgent = {
@@ -718,6 +749,12 @@ test('moving a conversation waits for its own side chats without blocking naviga
       task(next) { emit({ event: { type: 'background-tasks', tasks: [{ taskId: 'server', status: next }] } }); } };
   }
   const busy = await open(source, busyChat);
+  const answering = bridge.askSideQuestion({...ask, id:'waiting', sessionPath:busyChat.sessionPath});
+  try {
+    await assert.rejects(bridge.moveSessionToWorkspace(pathOf(source), project), /侧问仍在运行/);
+    assert.deepEqual(operations, [], 'a running side question is checked before closing panes or creating a copy');
+  } finally { heldAnswer.resolve(); await answering; }
+  await bridge.deleteSideQuestion(busyChat.sessionPath, 'waiting');
   busy.status('busy');
   await bridge.releaseSideChat(busy.paneId);
   const quiet = await open(source, quietChat);
@@ -757,6 +794,13 @@ test('moving a conversation waits for its own side chats without blocking naviga
   const moved = await moving;
   assert.match(moved.moveId, /^[0-9a-f-]{36}$/);
   assert.deepEqual(moved, { path: pathOf(target), cwd: project, moveId: moved.moveId });
+  assert.deepEqual(await bridge.listSideQuestions(moved.path), [{...originalAside, sessionPath:moved.path}]);
+  assert.equal(await bridge.getSessionBranchSelection(moved.path), 'older-leaf');
+  assert.deepEqual(await bridge.listSideQuestions(pathOf(source)), [originalAside], 'original records survive until the handoff is confirmed');
+  const newChild = children.get(moved.path)[0].sessionPath;
+  assert.deepEqual(await bridge.listSideQuestions(newChild), [{...childAside, sessionPath:newChild}]);
+  assert.equal(await bridge.getSessionBranchSelection(newChild), 'child-leaf');
+  assert.deepEqual((await bridge.listSessionGroups())[0].sessionPaths, [pathOf(source), moved.path]);
   await assert.rejects(bridge.deleteSession(moved.path), /转移状态/);
   await assert.rejects(bridge.deleteSession(moved.path, { moveId: moved.moveId, action: 'commit' }), /转移状态/);
   assert.deepEqual(operations.slice(0, 2).sort(), [busyChat.id, quietChat.id].sort());
@@ -800,6 +844,14 @@ test('moving a conversation waits for its own side chats without blocking naviga
   assert.equal(unrelated.view.webContents.isDestroyed(), true);
   assert.equal(reopened.view.webContents.isDestroyed(), false);
   assert.deepEqual(operations.slice(-2), [unrelatedChat.id, [pathOf(other), true]]);
+  await bridge.deleteSession(pathOf(source), {moveId:moved.moveId, action:'commit'});
+  assert.deepEqual(await bridge.listSideQuestions(pathOf(source)), []);
+  assert.deepEqual(await bridge.listSideQuestions(busyChat.sessionPath), []);
+  assert.equal(await bridge.getSessionBranchSelection(busyChat.sessionPath), null);
+  assert.deepEqual(await bridge.listSideQuestions(newChild), [{...childAside, sessionPath:newChild}]);
+  assert.deepEqual(await bridge.listSideQuestions(moved.path), [{...originalAside, sessionPath:moved.path}]);
+  assert.equal(await bridge.getSessionBranchSelection(moved.path), 'older-leaf');
+  assert.deepEqual((await bridge.listSessionGroups())[0].sessionPaths, [moved.path]);
 });
 
 test('a renderer reload during the copy releases the handoff and leaves both transcripts for review', async t => {
@@ -823,11 +875,11 @@ test('a renderer reload during the copy releases the handoff and leaves both tra
     onEvent() {}, onBackgroundActivity() {}, async dispose() {},
     async getSnapshot() { return { cwd, sessionPath: source, status: 'idle' }; },
     async listSessions() { return [{ path: source, id: 'shared' }]; },
-    async relocateSession(_path, _from, _to, moveId) {
+    async stageSessionMove(_path, _from, _to, moveId) {
       started.push(moveId);
       await writeFile(copy, header(project), { flag: 'wx' });
       main.webContents.emit('did-start-loading');
-      return copy;
+      return {path:copy, sideChats:[]};
     },
     async abandonSessionMove(moveId) { abandoned.push(moveId); },
   };
@@ -2033,7 +2085,7 @@ test('conversations open in a pane or pai window are never restored, moved or de
     async activateResidentSession(scope) { calls.push(['activate', scope.sessionPath]); return true; },
     async init(options) { calls.push(['init', options.excludeSessionPaths]); },
     async switchWorkspace(_cwd, excluded) { calls.push(['switchWorkspace', excluded]); },
-    async relocateSession(path) { calls.push(['relocate', path]); return join(project, 'moved.jsonl'); },
+    async stageSessionMove(path) { calls.push(['relocate', path]); return {path:join(project, 'moved.jsonl'),sideChats:[]}; },
     async scanDamagedSessions(cwd) { assert.equal(cwd, root); return [{ path: free, reason: 'tail', recoverable: true }]; },
     async recoverDamagedSession(cwd, path) { assert.deepEqual([cwd, path], [root, free]); return join(root, 'copy.jsonl'); },
     async prepareSessionDeletion() { onPrepare(); return null; },

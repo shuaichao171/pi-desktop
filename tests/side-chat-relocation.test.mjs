@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, open, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -72,11 +74,14 @@ async function removeParent(service, path, cwd, cleanup) {
 
 test('moving a parent preserves multiple children, embedded images, text attachments and the private draft', async t => {
 	const { cwd, project, main, source, parent, destination, first, second, create, image, scope, store, attachment, SessionManager } = await setup(t);
-	const moved = await main.relocateSession(source, cwd, project, moveId);
+	const { path: moved, sideChats } = await main.stageSessionMove(source, cwd, project, moveId);
 	assert.equal((await main.listSideChats(parent)).length, 2);
 	await main.init({ cwd: project, sessionPath: moved });
 	const children = await main.listSideChats(destination);
 	assert.deepEqual(children.map(c => c.id).sort(), [first.id, second.id].sort());
+	assert.deepEqual(new Set(sideChats), new Set([first, second].map(chat => ({
+		source: chat.sessionPath, target: children.find(c => c.id === chat.id).sessionPath,
+	}))));
 	const child = children.find(c => c.id === first.id);
 	assert.equal(child.title, 'side question');
 	assert.equal(children.find(c => c.id === second.id).title, 'empty');
@@ -444,6 +449,48 @@ for (const side of ['source', 'target']) {
 		assert.equal(await observer.relocateSession(source, cwd, project), target);
 	});
 }
+
+test('a crashed handoff releases both process leases and exposes its journal without authorizing deletion', { timeout: 45000 }, async t => {
+	const { cwd, project, source, target, create, first, targetDir, store, scope } = await setup(t);
+	const third = join(dirname(project), 'observer');
+	await mkdir(third);
+	const viewer = create();
+	await viewer.init({ cwd: third });
+	const endpoints = [[source, cwd], [target, project]];
+	const child = fork(new URL('./helpers/session-move-child.mjs', import.meta.url), [cwd, source, project, moveId], {
+		execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true,
+	});
+	const exited = once(child, 'exit');
+	try {
+		const [ready] = await Promise.race([once(child, 'message', { signal: t.signal }), exited]);
+		assert.equal(ready, target);
+		assert.deepEqual(await viewer.listSessionMoveIssues(), []);
+		for (const [path, owner] of endpoints) {
+			await assert.rejects(viewer.relocateSession(path, owner, third), /正在转移/);
+			await assert.rejects(viewer.prepareSessionDeletion(path, owner), /正在转移/);
+		}
+	} finally {
+		if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
+		await exited;
+	}
+	const reopened = create();
+	await reopened.init({ cwd: third });
+	const [issue] = await reopened.listSessionMoveIssues();
+	assert.equal(issue.id, moveId);
+	assert.equal(issue.phase, 'copied');
+	assert.ok(issue.sourceExists && issue.targetExists);
+	await assert.rejects(reopened.prepareSessionDeletion(target, project, rollback), /状态已变化/);
+	for (const [path, owner] of endpoints) {
+		await reopened.prepareSessionDeletion(path, owner);
+		await reopened.releaseSessionDeletion(path, false);
+	}
+	await reopened.resolveSessionMoveIssue(moveId, issue.updatedAt);
+	assert.deepEqual(await viewer.listSessionMoveIssues(), []);
+	const staged = join(targetDir, basename(first.sessionPath));
+	for (const path of [source, target, first.sessionPath, staged]) assert.ok(existsSync(path));
+	assert.equal(store.getDraft(scope).text, 'pending');
+	assert.equal(store.getDraft({ cwd: project, sessionPath: staged }).text, 'pending');
+});
 
 test('shutdown during the last write leaves both copies available for review without a live lease', async t => {
 	const { cwd, project, main, source, target, create, first, targetDir } = await setup(t);

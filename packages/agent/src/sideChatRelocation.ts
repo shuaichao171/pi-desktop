@@ -152,6 +152,11 @@ export class SideChatRelocation {
 
 	get count(): number { return this.copies.length; }
 
+	/** Only publish the two verified paths, never the draft or transcript snapshots. */
+	get paths(): { source: string; target: string }[] {
+		return this.copies.map(pair => ({ source: pair.source.sessionPath, target: pair.target.sessionPath }));
+	}
+
 	async reserveRemoval(which: Side): Promise<void> {
 		try {
 			this.lockDirectories();

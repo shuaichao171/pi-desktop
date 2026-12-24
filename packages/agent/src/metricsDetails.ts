@@ -60,6 +60,7 @@ export function statsPage(entries: SessionEntry[], live: UiConversationRun | nul
 	const start = Math.max(0, end - PAGE_SIZE);
 	const turns: UiStatsTurn[] = runs.slice(start, end).map((run, index) => ({ run, ordinal: start + index + 1, stepCount: 0 }));
 	const byId = new Map(turns.map(t => [t.run.id, t]));
+	if (request.trace !== undefined && !byId.has(request.trace)) throw new Error('会话分支或统计页已变化，请重新打开统计。');
 	const clocks = new Map<string, StepClock[]>();
 	for (const entry of entries) {
 		const run = storedRun(entry);

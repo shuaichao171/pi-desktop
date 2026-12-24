@@ -59,6 +59,26 @@ export class ConversationBranchStore {
 		return this.selections[sessionPath] ?? null;
 	}
 
+	/** Preserve the selected leaf before the first ready event for the copy. */
+	copyForMove(pairs: readonly { source: string; target: string }[]): void {
+		if (this.recoveryFailed) throw new Error('无法核对分支选择，已保留原会话');
+		const selections = { ...this.selections };
+		let changed = false;
+		for (const { source, target } of pairs) {
+			const leaf = this.get(source);
+			const existing = this.get(target);
+			if (existing && existing !== leaf) throw new Error('目标已有不同的分支选择，已保留两份会话');
+			if (!leaf || existing === leaf) continue;
+			selections[target] = leaf;
+			changed = true;
+		}
+		if (!changed) return;
+		const file: ConversationBranchFile = { version: 1, selections };
+		writeStateFile(this.path, file);
+		this.selections = selections;
+		this.lastWritten = JSON.stringify(file);
+	}
+
 	/** Records (null clears) the leaf to restore on the next load. */
 	record(sessionPath: string, leafId: string | null): void {
 		if (!sessionPath || (!leafId && this.selections[sessionPath] === undefined)) return;

@@ -2655,7 +2655,13 @@ export function registerIpc(options: {
 	}));
 	// Between the copy and the renderer's handoff, a new writer at the source
 	// would be invisible in the destination. Retire the guard on commit or rollback.
-	const movingParents = new Map<string, { source: string; target: string; cwd: string; moveId: string; detach(): void }>();
+	type MovingParent = {
+		source: string; target: string; cwd: string; moveId: string; detach(): void;
+		sideChats: { source: string; target: string }[];
+		checkQuestions?: (retiring: 'source' | 'target') => void;
+	};
+	const movingParents = new Map<string, MovingParent>();
+	const retiringQuestions = new Set<string>();
 	/** Either copy ends the move, also when it could not be deleted and stays as an ordinary conversation. */
 	function releaseMovingParent(path: string): void {
 		for (const [id, move] of movingParents) if (move.source === path || move.target === path) {
@@ -2681,6 +2687,14 @@ export function registerIpc(options: {
 		if (!header?.id || workspaceKey(header.cwd) !== workspaceKey(owner)) throw new Error('主会话来源已变化，请刷新后重试');
 		const sessionId = header.id;
 		if (movingParents.has(sessionId)) throw new Error('此会话仍在转移，请稍后再试');
+		// A standalone question does not mark its pane busy. Check it before
+		// closing the pane, then recheck every verified path after the copy.
+		sideQuestionStore().assertMovable(source);
+		for (const pane of paneSlots()) {
+			if (pane.sessionPath && pane.sideChatParent?.sessionId === sessionId && workspaceKey(pane.sideChatParent.cwd) === workspaceKey(owner)) {
+				sideQuestionStore().assertMovable(pane.sessionPath);
+			}
+		}
 		const pending = await prepareSideChatsForMove({ cwd: owner, sessionId });
 		if (pending) return pending;
 		const moveId = randomUUID();
@@ -2702,9 +2716,15 @@ export function registerIpc(options: {
 		event.sender.once?.('did-start-loading', abandon);
 		try {
 			if (event.sender.isDestroyed() || event.senderFrame !== win.webContents.mainFrame) throw new Error('会话转移时窗口已关闭或刷新');
-			const moved = await agentService.relocateSession(source, owner, project, moveId);
-			movingParents.set(sessionId, { source, target: moved, cwd: owner, moveId, detach });
+			const { path: moved, sideChats } = await agentService.stageSessionMove(source, owner, project, moveId);
+			const move: MovingParent = { source, target: moved, cwd: owner, moveId, detach, sideChats };
+			movingParents.set(sessionId, move);
 			if (interrupted || event.sender.isDestroyed()) throw new Error('会话转移时窗口已关闭或刷新');
+			const copies = [{ source, target: moved }, ...sideChats];
+			move.checkQuestions = sideQuestionStore().copyForMove(copies);
+			conversationBranchStore().copyForMove(copies);
+			await groups.copyMembership(source, moved);
+			if (interrupted) throw new Error('会话转移时窗口已关闭或刷新');
 			await registerMovedSession(source, owner, moved, project);
 			if (interrupted) throw new Error('会话转移时窗口已关闭或刷新');
 			return { path: moved, cwd: project, moveId };
@@ -2997,13 +3017,13 @@ export function registerIpc(options: {
 				throw new Error('会话转移状态已变化，已停止删除，请核对两个项目中的会话');
 			}
 		}
-		try { await deleteConversationFile(target, cleanup); }
+		try { await deleteConversationFile(target, cleanup, pending); }
 		catch (error) {
 			if (cleanup) await agentService.abandonSessionMove(cleanup.moveId).catch(() => undefined);
 			throw error;
 		} finally { releaseMovingParent(target); }
 	}));
-	async function deleteConversationFile(target: string, cleanup?: UiSessionMoveCleanup): Promise<void> {
+	async function deleteConversationFile(target: string, cleanup?: UiSessionMoveCleanup, move?: MovingParent): Promise<void> {
 		requireSessionNotHosted(target, '再删除');
 		const owner = await sessionDeletionOwner(target);
 		if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再删除会话');
@@ -3011,11 +3031,18 @@ export function registerIpc(options: {
 		const snapshot = await agentService.getSnapshot();
 		if (snapshot.sessionPath === target) throw new Error('不能删除当前打开的会话');
 		const sessionId = await agentService.prepareSessionDeletion(target, owner, cleanup);
+		const retiring = cleanup?.action === 'commit' ? 'source' : 'target';
+		const children = move?.sideChats.map(pair => pair[retiring]) ?? [];
 		let removed = false;
 		try {
 			// A pane can open while the agent releases its copy; opening one is not queued here.
 			requireSessionNotHosted(target, '再删除');
 			if (sessionId) await closeSideChatsForDeletion({ cwd: owner, sessionId });
+			if (move) {
+				if (!move.checkQuestions) throw new Error('会话转移尚未准备好，请稍后再试');
+				move.checkQuestions(retiring);
+				for (const path of [target, ...children]) retiringQuestions.add(workspaceKey(path));
+			}
 			// Native pi semantics: deleting a conversation unlinks its transcript directly.
 			// There is no app trash and no recovery; only the file itself is removed.
 			await rm(target, { force: true });
@@ -3037,11 +3064,25 @@ export function registerIpc(options: {
 				catch (error) { console.error('Failed to clean up after deleting a session:', error); }
 			}
 		} finally {
-			try { await agentService.releaseSessionDeletion(target, removed); }
+			try {
+				await agentService.releaseSessionDeletion(target, removed);
+				// A duplicate parent can still own these children. Only forget
+				// their desktop state after the agent actually removed the files.
+				if (removed) for (const path of children) {
+					try { await stat(path); }
+					catch (error) {
+						if ((error as NodeJS.ErrnoException).code !== 'ENOENT') continue;
+						conversationBranchStore().clear(path);
+						sideQuestionStore().clear(path);
+					}
+				}
+			}
 			catch (error) {
 				if (!removed || cleanup) throw error;
 				// Leftover side chat files must not report the deletion as failed either.
 				console.error('Failed to remove the side chats of a deleted session:', error);
+			} finally {
+				if (move) for (const path of [target, ...children]) retiringQuestions.delete(workspaceKey(path));
 			}
 		}
 	}
@@ -3279,6 +3320,7 @@ export function registerIpc(options: {
 	handleRendererInvoke(SIDE_QUESTION_CHANNELS.ask, async (event, request: unknown) => {
 		const ask = requireSideQuestionAskRequest(request);
 		const sessionPath = normalizeSessionPath(ask.sessionPath);
+		if (retiringQuestions.has(workspaceKey(sessionPath))) throw new Error('会话正在转移，暂时无法发起侧问');
 		const createdAt = Date.now();
 		const base: UiSideQuestion = {
 			id: ask.id,
@@ -3315,6 +3357,7 @@ export function registerIpc(options: {
 	});
 	handleRendererInvoke(SIDE_QUESTION_CHANNELS.delete, (_event, path: unknown, id: unknown) => {
 		const sessionPath = normalizeSessionPath(path);
+		if (retiringQuestions.has(workspaceKey(sessionPath))) throw new Error('会话正在转移，暂时无法删除侧问');
 		if (typeof id !== 'string' || !id || id.length > 128) throw new Error('侧问标识无效');
 		sideQuestionStore().remove(sessionPath, id);
 		broadcastSideQuestions(sessionPath);

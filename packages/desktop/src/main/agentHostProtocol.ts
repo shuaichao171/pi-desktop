@@ -55,7 +55,7 @@ export const AGENT_HOST_METHODS = [
 	'forkSession',
 	'listSideChats',
 	'createSideChat',
-	'relocateSession',
+	'stageSessionMove',
 	'listSessionMoveIssues',
 	'resolveSessionMoveIssue',
 	'scanDamagedSessions',

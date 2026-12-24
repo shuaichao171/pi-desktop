@@ -11,7 +11,16 @@ function installFixture() {
   bridge.listSessionsPage = async () => ({ sessions: [], total: 0, hasMore: false, revision: 1 });
   bridge.resolveProjectDirectory = async candidates => { state.resolved.push(candidates); return target.cwd; };
   bridge.registerProjectWorkspace = async dir => { state.registered.push(dir); return dir; };
-  bridge.moveSessionToWorkspace = async () => ({ cwd: target.cwd, path: target.sessionPath, moveId: 'move-test' });
+  bridge.listSessionGroups = async () => {
+    if (state.staged) state.groupsRefreshed = true;
+    const paths = state.deletedSource ? [] : [sessionPath];
+    if (state.staged) paths.push(target.sessionPath);
+    return [{ id: 'review', name: '审查', sessionPaths: paths }];
+  };
+  bridge.moveSessionToWorkspace = async () => {
+    state.staged = true;
+    return { cwd: target.cwd, path: target.sessionPath, moveId: 'move-test' };
+  };
   bridge.deleteSession = async path => { state.deletedSource = path === sessionPath; };
   state.open = name => {
     const scope = name === 'moved' ? target : { cwd, sessionId: 'other', sessionPath: 'C:\\renderer-review\\other.jsonl' };
@@ -129,6 +138,7 @@ export default async function projectAutoAssignScenarios(review) {
   await review.assert('window.__projectOfferReview.deletedSource === undefined', 'The original survives while attachment readback is pending');
   await review.evaluate('window.__projectOfferReview.finishRead()');
   await review.waitFor('window.__projectOfferReview.deletedSource === true');
+  await review.waitFor('window.__projectOfferReview.groupsRefreshed === true');
   await review.assert('window.__projectOfferReview.targetRead === "下一条消息" && window.__projectOfferReview.fileRead === "pending content"', 'Both text and attachment are readable under the new scope');
   await review.assert('document.querySelector(".pd-composer-shell textarea").value === "另一个会话的草稿" && !document.querySelector(".pd-composer-attachment")', 'Background relocation leaves the current composer alone');
   await review.evaluate('window.__projectOfferReview.open("moved")');

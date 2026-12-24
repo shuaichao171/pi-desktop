@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -146,6 +146,51 @@ test('corrupt group data is preserved before recovery and cannot create duplicat
   await service.update({ type: 'create', name: 'Recovered' });
   assert.equal(await readFile(backups[0], 'utf8'), invalid);
   assert.ok((await readdir(root)).every((name) => !name.endsWith('.tmp')), 'atomic writes leave no temporary files');
+});
+
+test('a staged conversation keeps its group position after either commit or rollback', async t => {
+  const { service, create, root, first, second } = await fixture(t);
+  const target = join(root, 'copy.jsonl');
+  const [group] = await service.update({ type: 'create', name: 'Work' });
+  const place = sessionPath => service.update({ type: 'move-session', sessionPath, groupId: group.id });
+  const [, , staged, repeated, rolledBack] = await Promise.all([
+    place(first), place(second), service.copyMembership(first, target),
+    service.copyMembership(first, target), service.removeSession(target),
+  ]);
+  assert.deepEqual(staged[0].sessionPaths, [first, target, second]);
+  assert.deepEqual(repeated, staged);
+  assert.deepEqual(rolledBack[0].sessionPaths, [first, second]);
+  await service.copyMembership(first, target);
+  await service.removeSession(first);
+  assert.deepEqual((await create().list())[0].sessionPaths, [target, second]);
+});
+
+test('copying group membership leaves an existing destination or ungrouped session alone', async t => {
+  const { service, root, path, first, second } = await fixture(t);
+  const [one] = await service.update({ type: 'create', name: 'First' });
+  const [two] = await service.update({ type: 'create', name: 'Second' });
+  await service.update({ type: 'move-session', sessionPath: first, groupId: one.id });
+  await service.update({ type: 'move-session', sessionPath: second, groupId: two.id });
+  const original = await service.list();
+  assert.deepEqual(await service.copyMembership(first, second), original);
+  assert.deepEqual(await service.copyMembership(join(root, 'other.jsonl'), join(root, 'new.jsonl')), original);
+  await assert.rejects(service.copyMembership(first, ''), /路径/);
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), original);
+});
+
+test('a group copy rejects failed writes without losing membership or poisoning the queue', async t => {
+  const { service, path, first, second } = await fixture(t);
+  const [group] = await service.update({ type: 'create', name: 'Work' });
+  await service.update({ type: 'move-session', sessionPath: first, groupId: group.id });
+  const handle = await open(path, 'r');
+  const prototype = Object.getPrototypeOf(handle);
+  await handle.close();
+  const failure = new Error('group write interrupted');
+  const sync = t.mock.method(prototype, 'sync', async () => { throw failure; });
+  try { await assert.rejects(service.copyMembership(first, second), error => error === failure); }
+  finally { sync.mock.restore(); }
+  assert.deepEqual((await service.list())[0].sessionPaths, [first]);
+  assert.deepEqual((await service.copyMembership(first, second))[0].sessionPaths, [first, second]);
 });
 
 test('removeSessions drops multiple deleted sessions across groups in one write', async (t) => {

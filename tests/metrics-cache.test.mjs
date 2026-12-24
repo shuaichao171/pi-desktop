@@ -227,6 +227,12 @@ test('statistics page older turns and steps by stable turn id without returning 
   assert.equal(statsPage(m.getBranch(), null, { trace:'r18',stepOffset:60 }).turns[0].steps.length,2);
   assert.deepEqual(statsPage(m.getBranch(),null,{before:page.before}).turns.map(t => t.ordinal), [2,1]);
   assert.throws(() => statsPage(m.getBranch(),null,{before:'stale'}), /分支/);
+  const oldestVisible = page.turns.at(-1).run.id;
+  assert.equal(statsPage(m.getBranch(),null,{trace:oldestVisible}).turns.at(-1).steps.length,60);
+  // A live follow-up can push the selected turn out of the latest 16 between step pages.
+  const followUp = run('r19');
+  mark(m,followUp);
+  assert.throws(() => statsPage(m.getBranch(),followUp,{trace:oldestVisible,stepOffset:60}), /统计页/);
 });
 
 test('detailed context counts only selected input, splits user attachments and reports first measured post-compaction input', () => {

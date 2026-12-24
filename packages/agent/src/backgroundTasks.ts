@@ -385,6 +385,8 @@ function taskBlock(record: BackgroundTaskRecord, tail: string): string {
 interface TrackedTask {
 	record: BackgroundTaskRecord;
 	registryPath: string;
+	/** Distinguish a failed initial save from a row another host has since pruned. */
+	registered: boolean;
 	child?: ChildProcess;
 	pollTimer?: ReturnType<typeof setInterval>;
 	stopPollTimer?: ReturnType<typeof setTimeout>;
@@ -558,9 +560,9 @@ export class BackgroundTaskManager {
 			taskId, sessionId: request.sessionId, command: request.command, cwd: request.cwd,
 			note: request.note, pid, logFile, startedAt: Date.now(), ...(bootId ? { bootId } : {}), status: 'running',
 		};
-		const tracked: TrackedTask = { record, registryPath, child };
+		const tracked: TrackedTask = { record, registryPath, child, registered: false };
 		this.tasks.set(taskId, tracked);
-		this.persist(tracked);
+		tracked.registered = this.persist(tracked);
 		this.emitChange(request.sessionId);
 		child.once('exit', (code, signal) => { this.settle(taskId, code, { signal: signal ?? undefined }); });
 		// 启动后才出现的 spawn 错误（通常不会再有 exit 事件）：按失败结算，settle 本身幂等。
@@ -597,6 +599,7 @@ export class BackgroundTaskManager {
 		try {
 			release = this.hooks.get(tracked.record.sessionId)?.acquireWrite?.();
 			tracked.pendingExit = !this.persist(tracked);
+			if (!tracked.pendingExit) tracked.registered = true;
 		} catch {
 			tracked.pendingExit = true;
 		} finally { release?.(); }
@@ -609,7 +612,15 @@ export class BackgroundTaskManager {
 		const records = readRegistry(path);
 		if (!records) return;
 		const pendingIds = new Set<string>();
-		let added = false;
+		let changed = false;
+		const retained = new Set(records.map(record => record.taskId));
+		for (const task of this.tasks.values()) {
+			if (task.child && task.record.status === 'running') continue;
+			if (task.registryPath === path && task.registered && !retained.has(task.record.taskId)) {
+				this.forgetTask(task);
+				changed = true;
+			}
+		}
 		for (const record of records) {
 			if (record.sessionId !== sessionId) continue;
 			if (record.notificationId && !finished(record)) pendingIds.add(record.notificationId);
@@ -630,12 +641,12 @@ export class BackgroundTaskManager {
 					existing.record = record;
 					existing.pendingExit = false;
 					if (!finished(record) && !record.notificationId) this.scheduleDelivery(record.taskId, 0);
-					added = true;
+					changed = true;
 				}
 				continue;
 			}
-			added = true;
-			const tracked: TrackedTask = { record, registryPath: path };
+			changed = true;
+			const tracked: TrackedTask = { record, registryPath: path, registered: true };
 			this.tasks.set(record.taskId, tracked);
 			if (record.status === 'running') {
 				if (isTaskProcessAlive(record)) {
@@ -659,7 +670,7 @@ export class BackgroundTaskManager {
 		}
 		// Reconcile before exposing recovery controls for an input already in the transcript.
 		if (!this.delivering.has(sessionId)) for (const id of pendingIds) this.reconcile(sessionId, id, true);
-		if (added) this.emitChange(sessionId);
+		if (changed) this.emitChange(sessionId);
 	}
 
 	/** Drop finished, delivered records older than a day, with their log files (called on adopt). */
@@ -676,21 +687,31 @@ export class BackgroundTaskManager {
 	private pruneHistory(path: string, cutoff: number, sessionId: string): void {
 		const records = readRegistry(path);
 		if (!records) return;
-		const kept: BackgroundTaskRecord[] = [];
-		let pruned = false;
+		const kept: BackgroundTaskRecord[] = [], expired: BackgroundTaskRecord[] = [];
 		for (const record of records) {
 			if (record.status === 'running' || !finished(record) || (record.endedAt ?? 0) >= cutoff) kept.push(record);
-			else {
-				removeTaskLog(path, record);
-				const tracked = this.tasks.get(record.taskId);
-				if (tracked && finished(tracked.record)) {
-					this.tasks.delete(record.taskId);
-					pruned = true;
-				}
-			}
+			else expired.push(record);
 		}
-		writeRegistry(path, kept);
-		if (pruned) this.emitChange(sessionId);
+		if (expired.length && this.saveHistory(path, kept, expired)) this.emitChange(sessionId);
+	}
+
+	private forgetTask(task: TrackedTask): void {
+		if (task.pollTimer) clearInterval(task.pollTimer);
+		if (task.stopPollTimer) clearTimeout(task.stopPollTimer);
+		if (task.deliverTimer) clearTimeout(task.deliverTimer);
+		this.tasks.delete(task.record.taskId);
+	}
+
+	// Expiration and capacity eviction must keep the log until the registry
+	// no longer references it, even when the atomic replacement fails.
+	private saveHistory(path: string, kept: BackgroundTaskRecord[], expired: BackgroundTaskRecord[]): boolean {
+		if (!writeRegistry(path, kept)) return false;
+		for (const record of expired) {
+			removeTaskLog(path, record);
+			const task = this.tasks.get(record.taskId);
+			if (task?.registryPath === path) this.forgetTask(task);
+		}
+		return true;
 	}
 
 	/** Kill a running task's process tree (user or model stop). Returns false when not running or outside `sessionId`. */
@@ -737,12 +758,7 @@ export class BackgroundTaskManager {
 
 	/** Test/teardown helper: clear all timers and in-memory state. */
 	clear(): void {
-		for (const tracked of this.tasks.values()) {
-			if (tracked.pollTimer) clearInterval(tracked.pollTimer);
-			if (tracked.stopPollTimer) clearTimeout(tracked.stopPollTimer);
-			if (tracked.deliverTimer) clearTimeout(tracked.deliverTimer);
-		}
-		this.tasks.clear();
+		for (const tracked of this.tasks.values()) this.forgetTask(tracked);
 		this.hooks.clear();
 		this.registrations.clear();
 		this.directories.clear();
@@ -763,6 +779,13 @@ export class BackgroundTaskManager {
 		const records = readRegistry(tracked.registryPath);
 		if (!records) return false;
 		const index = records.findIndex(record => record.taskId === tracked.record.taskId);
+		if (index < 0 && tracked.registered) {
+			// Only acknowledged results are evicted. A delayed exit callback
+			// must not re-create one as pending and wake the user a second time.
+			if (!existsSync(tracked.registryPath)) return false;
+			this.forgetTask(tracked);
+			return true;
+		}
 		if (index >= 0) {
 			const previous = records[index]!;
 			if (previous.exitedOffline && tracked.child && tracked.record.status !== 'running' && !tracked.record.exitedOffline) {
@@ -783,16 +806,14 @@ export class BackgroundTaskManager {
 			records.splice(index, 1);
 		}
 		records.push({ ...tracked.record });
+		const expired: BackgroundTaskRecord[] = [];
 		// 超额时优先淘汰最早的历史记录（running/未投递的永不淘汰）。
 		while (records.length > 30) {
 			const index = records.findIndex((record) => record.status !== 'running' && finished(record) && record.taskId !== tracked.record.taskId);
 			if (index === -1) break;
-			const [removed] = records.splice(index, 1);
-			removeTaskLog(tracked.registryPath, removed);
-			const old = this.tasks.get(removed.taskId);
-			if (old?.registryPath === tracked.registryPath && finished(old.record)) this.tasks.delete(removed.taskId);
+			expired.push(records.splice(index, 1)[0]!);
 		}
-		return writeRegistry(tracked.registryPath, records);
+		return this.saveHistory(tracked.registryPath, records, expired);
 	}
 
 	private retryRegistry(tracked: TrackedTask): boolean {
@@ -834,6 +855,7 @@ export class BackgroundTaskManager {
 		for (const record of records) {
 			const task = pending.get(record.taskId);
 			if (!task || record.sessionId !== task.record.sessionId) continue;
+			pending.delete(record.taskId);
 			if (finished(record) || record.notificationId !== task.record.notificationId) {
 				syncRecord(task.record, record);
 				changed = true;
@@ -846,12 +868,19 @@ export class BackgroundTaskManager {
 			if (state === 'notified') record.notifiedOnly = true;
 			updates.push([task, record]);
 		}
+		if (pending.size && existsSync(path)) {
+			for (const task of pending.values()) {
+				if (!task.registered) continue;
+				this.forgetTask(task);
+				changed = true;
+			}
+		}
 		if (changed) {
 			// Refresh every external receipt at once. Rebuild a smaller batch
 			// before sending, without charging a prompt failure for each stale row.
 			this.emitChange(batch[0]!.record.sessionId);
 			if (state !== 'queued' && state !== 'notified') throw new Error('后台任务回执已变化，请重新打开会话');
-			const next = batch.find(task => !finished(task.record) && !task.record.notificationId);
+			const next = batch.find(task => this.tasks.has(task.record.taskId) && !finished(task.record) && !task.record.notificationId);
 			if (next) this.scheduleDelivery(next.record.taskId, 0);
 			return false;
 		}
@@ -915,7 +944,7 @@ export class BackgroundTaskManager {
 			}
 			tracked.registryFailures = 0;
 			this.emitChange(tracked.record.sessionId);
-			if (finished(tracked.record)) return;
+			if (!this.tasks.has(taskId) || finished(tracked.record)) return;
 		}
 		const { record } = tracked;
 		// 同会话已有一次投递在等确认：它的批次可能已含本任务，稍后再看，避免重复投递。

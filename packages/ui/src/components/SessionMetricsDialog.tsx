@@ -90,15 +90,21 @@ function Turn({ turn, expanded, toggle, offset, page }: {
 	</article>;
 }
 
+type StatsQuery = { history: string[]; trace?: string; stepOffset?: number };
+
 /** A bounded page is fetched on demand. Keep diagnostic data out of background polling. */
 export function SessionMetricsDialog({ onClose }: { onClose(): void }) {
 	const { t } = useT();
 	const bridge = useChatStore(s => s.bridge);
 	const sessionId = useChatStore(s => s.sessionId);
 	const sessionPath = useChatStore(s => s.sessionPath);
-	const [details, setDetails] = useState<UiStatsDetails>();
-	const [history, setHistory] = useState<string[]>([]);
-	const [selection, setSelection] = useState<{ trace?: string; stepOffset?: number }>({});
+	const [request, setRequest] = useState<StatsQuery>({ history: [] });
+	const [page, setPage] = useState<{ details: UiStatsDetails; query: StatsQuery }>();
+	// Keep the visible steps and their numbering together while the next
+	// page is pending or has failed. Retries start at the last successful page.
+	const details = page?.details;
+	const selection = page?.query ?? request;
+	const history = selection.history;
 	const [error, setError] = useState(false);
 	const [pending, setPending] = useState(false);
 	const dialog = useRef<HTMLDialogElement>(null);
@@ -115,17 +121,17 @@ export function SessionMetricsDialog({ onClose }: { onClose(): void }) {
 		if (!bridge || !sessionId) return;
 		setPending(true);
 		setError(false);
-		void bridge.getSessionStats({ sessionId, sessionPath, before, ...selection }).then(stats => {
+		const { history: requestedHistory, ...trace } = request;
+		void bridge.getSessionStats({ sessionId, sessionPath, before: requestedHistory.at(-1), ...trace }).then(stats => {
 			if (!active) return;
 			const next = stats.details;
 			if (!next || stats.sessionId !== sessionId) { setError(true); return; }
-			setDetails(old => ({ ...next, context: next.context ?? old?.context }));
+			setPage(old => ({ query: request, details: { ...next, context: next.context ?? old?.details.context } }));
 		}, () => { if (active) setError(true); }).finally(() => { if (active) setPending(false); });
 		return () => { active = false; };
-	}, [bridge, sessionId, sessionPath, before, selection]);
+	}, [bridge, sessionId, sessionPath, request]);
 	function navigate(next: string[]) {
-		setSelection({});
-		setHistory(next);
+		setRequest({ history: next });
 		viewport.current?.scrollTo(0, 0);
 	}
 	return createPortal(<dialog className="pd-stats-page" ref={dialog} aria-labelledby={heading}
@@ -144,8 +150,8 @@ export function SessionMetricsDialog({ onClose }: { onClose(): void }) {
 				{!details.total && <p>{t('metrics.empty')}</p>}
 				{details.turns.map(turn => <Turn key={turn.run.id} turn={turn}
 					expanded={selection.trace === turn.run.id} offset={selection.stepOffset ?? 0}
-					toggle={() => setSelection(selection.trace === turn.run.id ? {} : { trace: turn.run.id })}
-					page={stepOffset => setSelection({ trace: turn.run.id, stepOffset })} />)}
+					toggle={() => setRequest({ history, trace: selection.trace === turn.run.id ? undefined : turn.run.id })}
+					page={stepOffset => setRequest({ history, trace: turn.run.id, stepOffset })} />)}
 			</>}
 		</div>
 		{(before || details?.before) && <nav>

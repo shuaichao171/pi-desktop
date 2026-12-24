@@ -90,6 +90,45 @@ export class SideQuestionStore {
 		return [...this.records[sessionPath] ?? []].sort((left, right) => left.createdAt - right.createdAt);
 	}
 
+	assertMovable(sessionPath: string): void {
+		if (this.recoveryFailed) throw new Error('无法核对侧问记录，已保留原会话');
+		if (this.records[sessionPath]?.some(row => row.status === 'running')) throw new Error('侧问仍在运行，请等待回答后再转移');
+	}
+
+	/** The answers exist only in this store. Publish all copies in one write,
+	 * and keep the originals until the corresponding transcript is retired. */
+	copyForMove(pairs: readonly { source: string; target: string }[]): (retiring: 'source' | 'target') => void {
+		const records = { ...this.records };
+		let changed = false;
+		const snapshots = pairs.map(({ source, target }) => {
+			this.assertMovable(source);
+			const original = this.list(source);
+			if (this.list(target).length) throw new Error('目标已存在侧问记录，已保留两份会话');
+			const copy = original.map(row => ({ ...row, sessionPath: target }));
+			if (copy.length) {
+				records[target] = [...copy];
+				changed = true;
+			}
+			return { source: original, target: copy };
+		});
+		if (changed) {
+			const file: SideQuestionsFile = { version: 1, records };
+			writeStateFile(this.path, file);
+			this.records = records;
+			this.lastWritten = JSON.stringify(file);
+		}
+		// record() replaces objects. A changed reference also catches an
+		// answer edited in place under an existing ID while the window switched.
+		return retiring => {
+			for (const [index, pair] of pairs.entries()) {
+				const current = this.list(pair[retiring]), saved = snapshots[index]![retiring];
+				if (current.length !== saved.length || current.some((row, i) => row !== saved[i])) {
+					throw new Error('转移期间侧问记录已变化，已保留两份会话，请核对');
+				}
+			}
+		};
+	}
+
 	/** Upserts one record (same id replaces); a deleted record must not resurrect. */
 	record(sessionPath: string, entry: UiSideQuestion): void {
 		if (!sessionPath) return;

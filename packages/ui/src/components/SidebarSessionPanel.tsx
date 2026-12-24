@@ -181,6 +181,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const conversationWorkspaces = useChatStore((s) => s.conversationWorkspaces);
 	const defaultWorkspace = useChatStore((s) => s.defaultWorkspace);
 	const sessionsByWorkspace = useChatStore((s) => s.sessionsByWorkspace);
+	const pendingMoveCount = useChatStore((s) => s.pendingSessionMoves.length);
 	const workspaceRequests = useChatStore((s) => s.workspaceSessionRequests);
 	const sessionRuntimes = useChatStore((s) => s.sessionRuntimes);
 	const switchWorkspace = useChatStore((s) => s.switchWorkspace);
@@ -510,7 +511,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 			if (request === groupRequest.current) { setGroupsError(true); onError(error instanceof Error ? error.message : String(error)); }
 		}).finally(() => { if (request === groupRequest.current) setGroupsLoading(false); });
 		return () => { groupRequest.current += 1; };
-	}, [bridge, onError]);
+	}, [bridge, onError, pendingMoveCount]);
 	useEffect(() => { saveSidebarProjectGroups(projectGroupItems); }, [projectGroupItems]);
 	useEffect(() => { saveUserBarPresets(userBarPresets); }, [userBarPresets]);
 	const workspaceRequestsRef = useRef(workspaceRequests);
