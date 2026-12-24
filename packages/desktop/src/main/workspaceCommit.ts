@@ -22,6 +22,12 @@ export class WorkspaceCommitService {
     return this.run('git', ['-C', root, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=', ...args], { env: safeGitEnv(index ? { GIT_INDEX_FILE: index } : {}), input });
   }
   private async readIndex(path: string) { return readFile(path).catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return null; throw error; }); }
+  /** Paths the user told Git to leave alone. Local edits to them never show in `git status`. */
+  private async flaggedPaths(repository: string, prefix: string) {
+    const records = (await this.git(repository, ['ls-files', '-v', '-z', '--', prefix || '.'])).stdout.split('\0').filter(Boolean);
+    const paths = (test: RegExp) => records.filter(record => test.test(record)).map(record => record.slice(2));
+    return { skipWorktree: paths(/^s /i), assumeUnchanged: paths(/^[a-z] /) };
+  }
   private async snapshot(cwd: string, scope: CommitScope): Promise<Snapshot> {
     const root = await realpath(cwd), repository = (await this.git(root, ['rev-parse', '--show-toplevel'])).stdout.trim();
     const directory = await mkdtemp(join(tmpdir(), 'pi-commit-')); const index = resolve(root, (await this.git(root, ['rev-parse', '--git-path', 'index'])).stdout.trim());
@@ -33,8 +39,17 @@ export class WorkspaceCommitService {
       if (isAbsolute(prefix) || prefix === '..' || prefix.startsWith('../')) throw new Error('工作区不属于仓库');
       const candidate = join(directory, 'candidate');
       await this.git(repository, head ? ['read-tree', head] : ['read-tree', '--empty'], candidate);
-      if (scope === 'all') await this.git(root, ['add', '-A', '--', '.'], candidate);
-      else {
+      if (scope === 'all') {
+        // HEAD carries no index flags. Take flagged paths from the index as they are, or `add` would
+        // commit local edits the user hid with skip-worktree / assume-unchanged.
+        const flags = await this.flaggedPaths(repository, prefix), flagged = new Set([...flags.skipWorktree, ...flags.assumeUnchanged]);
+        if (flagged.size) {
+          const staged = (await this.git(repository, ['ls-files', '--stage', '-z', '--', prefix || '.'])).stdout.split('\0').filter(entry => flagged.has(entry.slice(entry.indexOf('\t') + 1)));
+          await this.git(repository, ['update-index', '-z', '--index-info'], candidate, `${staged.join('\0')}\0`);
+          await this.git(repository, ['update-index', '--assume-unchanged', '-z', '--stdin'], candidate, `${[...flagged].join('\0')}\0`);
+        }
+        await this.git(root, ['add', '-A', '--', '.'], candidate);
+      } else {
         const paths = (await this.git(root, ['ls-files', '-z', '--', '.'], candidate)).stdout.split('\0').filter(Boolean);
         for (let offset = 0; offset < paths.length; offset += 30) await this.git(root, ['update-index', '--force-remove', '--', ...paths.slice(offset, offset + 30)], candidate);
         const entries = (await this.git(repository, ['ls-files', '--stage', '-z', '--', prefix || '.'])).stdout;
@@ -94,6 +109,13 @@ export class WorkspaceCommitService {
       for (let offset = 0; offset < paths.length; offset += 30) await this.git(current.root, ['update-index', '--force-remove', '--', ...paths.slice(offset, offset + 30)], finalIndex);
       const entries = (await this.git(current.repository, ['ls-files', '--stage', '-z', '--', current.prefix || '.'], join(current.directory, 'candidate'))).stdout;
       if (entries) await this.git(current.repository, ['update-index', '-z', '--index-info'], finalIndex, entries);
+      // Rebuilding the entries dropped their flags; without them the next commit would pick up the hidden edits.
+      const kept = new Set(entries.split('\0').map(entry => entry.slice(entry.indexOf('\t') + 1)));
+      const flags = await this.flaggedPaths(current.repository, current.prefix);
+      for (const [flag, flagged] of [['--skip-worktree', flags.skipWorktree], ['--assume-unchanged', flags.assumeUnchanged]] as const) {
+        const present = flagged.filter(path => kept.has(path));
+        if (present.length) await this.git(current.repository, ['update-index', flag, '-z', '--stdin'], finalIndex, `${present.join('\0')}\0`);
+      }
       await mkdir(resolve(current.index, '..'), { recursive: true });
       indexLock = await open(`${current.index}.lock`, 'wx');
       const actualIndex = await this.readIndex(current.index);

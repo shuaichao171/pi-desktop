@@ -1959,3 +1959,78 @@ test('native panes forward chooser steps and release/cancel only to their parent
   assert.equal(paneSent.length, 2, 'unknown paths and malformed arguments notify nobody');
   assert.equal(win.sent.length, 5, 'the host itself never receives the end notice');
 });
+
+test('conversations open in a pane or pai window are never restored, moved or deleted by the main window', async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'pi-ipc-hosted-'));
+  const project = join(root, 'project');
+  await mkdir(project);
+  await writeFile(join(root, 'workspace.json'), JSON.stringify({ cwd: root, workspaces: [root, project] }));
+  const paneSession = join(root, 'pane.jsonl'), paiSession = join(root, 'pai.jsonl'), free = join(root, 'free.jsonl');
+  for (const path of [paneSession, paiSession, free]) await writeFile(path, `${JSON.stringify({ type: 'session', id: path, cwd: root })}\n`);
+  const main = createIpcWindow(), pai = createIpcWindow();
+  globalThis.__ipcUserData = root;
+  globalThis.__ipcWindows = [main, pai];
+  globalThis.__ipcHandlers = new Map();
+  const calls = [];
+  let onPrepare = () => {};
+  globalThis.__ipcAgent = {
+    onEvent() {}, onBackgroundActivity() {}, async dispose() {},
+    async listSessions(cwd) { return cwd === root ? [paneSession, paiSession, free].filter(existsSync).map((path) => ({ path })) : []; },
+    async getSnapshot() { return { cwd: root, sessionPath: null, status: 'idle' }; },
+    async getResidentSessionSnapshot(scope) { return { cwd: scope.cwd, sessionPath: scope.sessionPath }; },
+    async activateResidentSession(scope) { calls.push(['activate', scope.sessionPath]); return true; },
+    async init(options) { calls.push(['init', options.excludeSessionPaths]); },
+    async switchWorkspace(_cwd, excluded) { calls.push(['switchWorkspace', excluded]); },
+    async relocateSession(path) { calls.push(['relocate', path]); return join(project, 'moved.jsonl'); },
+    async prepareSessionDeletion() { onPrepare(); return null; },
+    async releaseSessionDeletion(path, removed) { calls.push(['release', path, removed]); },
+  };
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?hosted-ownership');
+  const { registerPaneSlot, unregisterPaneSlot } = await import('../packages/desktop/src/main/paneRegistry.ts');
+  const { registerPaiWindowSlot, unregisterPaiWindowSlot } = await import('../packages/desktop/src/main/paiWindows.ts');
+  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  ipc.registerIpc({ getDialogWindow: () => main });
+  const paneSender = { mainFrame: {}, isDestroyed: () => false, send() {} };
+  const pane = { paneId: 91, parentWin: main, webContents: paneSender, cwd: root, sessionPath: paneSession, liveSessionPath: null, busy: false };
+  const slot = { win: pai, cwd: root, agent: {}, liveSessionPath: paiSession, busy: false };
+  registerPaneSlot(pane);
+  registerPaiWindowSlot(slot);
+  t.after(async () => {
+    unregisterPaneSlot(paneSender);
+    unregisterPaiWindowSlot(pai);
+    await ipc.disposeServices();
+    delete globalThis.__ipcWindows;
+    await rm(root, { recursive: true, force: true });
+  });
+  const event = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
+  const call = async (channel, ...args) => globalThis.__ipcHandlers.get(channel)(event, ...args);
+
+  await call(IPC_CHANNELS.agentInit, root);
+  await call(IPC_CHANNELS.workspaceSwitch, project);
+  const restores = calls.filter(([name]) => name === 'init' || name === 'switchWorkspace');
+  assert.equal(restores.length, 2);
+  for (const [name, excluded] of restores) assert.deepEqual([...excluded].sort(), [paiSession, paneSession].sort(), name);
+
+  calls.length = 0;
+  for (const path of [paneSession, paiSession]) {
+    await assert.rejects(call(IPC_CHANNELS.agentActivateResident, { cwd: root, sessionId: path, sessionPath: path }), /请先关闭/);
+    await assert.rejects(call(IPC_CHANNELS.sessionMoveToWorkspace, path, project), /请先关闭/);
+    await assert.rejects(call(IPC_CHANNELS.sessionDelete, path), /请先关闭/);
+    assert.equal(existsSync(path), true);
+  }
+  assert.deepEqual(calls, [], 'the agent is never asked to touch them');
+
+  // A pane may open the conversation while the agent is still releasing its own copy.
+  onPrepare = () => { pane.liveSessionPath = free; };
+  await assert.rejects(call(IPC_CHANNELS.sessionDelete, free), /请先关闭/);
+  assert.equal(existsSync(free), true);
+  assert.deepEqual(calls, [['release', free, false]]);
+  onPrepare = () => {};
+  pane.liveSessionPath = null;
+  await call(IPC_CHANNELS.sessionDelete, free);
+  assert.equal(existsSync(free), false, 'a conversation nobody hosts is still deleted');
+
+  assert.equal(await ipc.isAgentWorkActive(), false);
+  slot.busy = true;
+  assert.equal(await ipc.isAgentWorkActive(), true, 'a running pai window asks before quitting');
+});

@@ -66,3 +66,26 @@ test('draft and attachment scopes authorize every live window, not just the main
   assert.equal((await invoke(CH.getInputDraft, pai)).text, 'pai note');
   features.dispose();
 });
+
+test('a split pane may save the draft of the conversation it shows, and no other', async () => {
+  const { registerPaneSlot, unregisterPaneSlot } = await import('../packages/desktop/src/main/paneRegistry.ts');
+  globalThis.__guardAgentDir = mkdtempSync(join(tmpdir(), 'pi-input-guard-pane-'));
+  globalThis.__guardHandlers = new Map();
+  const features = registerInputAttachmentIpc(() => [{ cwd: 'C:\\main', sessionPath: 'C:\\sessions\\main.jsonl' }]);
+  const paneSender = { mainFrame: {}, isDestroyed: () => false };
+  const pane = { webContents: paneSender, parentWin: { isDestroyed: () => false }, cwd: 'C:\\pane', sessionPath: 'C:\\sessions\\pane.jsonl', liveSessionPath: null };
+  registerPaneSlot(pane);
+  const fromPane = (channel, ...args) => globalThis.__guardHandlers.get(channel)({ sender: paneSender, senderFrame: paneSender.mainFrame }, ...args);
+  try {
+    const scope = { cwd: pane.cwd, sessionPath: pane.sessionPath };
+    assert.equal((await fromPane(CH.getInputDraft, scope)).version, 0, 'the requested conversation counts while the pane is loading');
+    pane.liveSessionPath = pane.sessionPath;
+    await fromPane(CH.saveInputDraft, { ...scope, expectedVersion: 0, text: 'pane note', attachmentIds: [] });
+    assert.equal((await fromPane(CH.getInputDraft, scope)).text, 'pane note');
+    await assert.rejects(async () => fromPane(CH.getInputDraft, { ...scope, sessionPath: 'C:\\sessions\\other.jsonl' }), /草稿所属工作区或会话已变化/);
+    await assert.rejects(async () => fromPane(CH.getInputDraft, { cwd: 'C:\\other', sessionPath: pane.sessionPath }), /草稿所属工作区或会话已变化/);
+  } finally {
+    unregisterPaneSlot(paneSender);
+    features.dispose();
+  }
+});

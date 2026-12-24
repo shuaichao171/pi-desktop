@@ -10,8 +10,9 @@ export const runFeatureProcess: ProcessRunner = (file, args, options = {}) => ne
   child.once('close', code => { clearTimeout(timer); if (failed) return; const out = Buffer.concat(stdout).toString('utf8'), err = Buffer.concat(stderr).toString('utf8'); if (code === 0) resolve({ stdout: out, stderr: err }); else reject(new Error(`${file} exited ${code}: ${err.trim() || out.trim()}`)); });
   child.stdin.on('error', () => {}); child.stdin.end(options.input);
 });
+/** Keeps the system config: Git for Windows stores core.autocrlf and the credential helper there. */
 export function safeGitEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...extra, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_LITERAL_PATHSPECS: '1' };
+  const env: NodeJS.ProcessEnv = { ...process.env, ...extra, GIT_TERMINAL_PROMPT: '0', GIT_LITERAL_PATHSPECS: '1' };
   for (const key of Object.keys(env)) if (/^GIT_(?:DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|CONFIG_COUNT|CONFIG_KEY_|CONFIG_VALUE_)/.test(key) && !(key in extra)) delete env[key];
   return env;
 }

@@ -628,17 +628,17 @@ export const agentService = createIsolatedAgentService({ requestProjectTrust: as
 		// workspace selection so neither transition can interrupt the other.
 		void queueWorkspaceActivation(async () => {
 			if (activeWorkspace !== cwd) return;
-			// Hosted pai windows and automations keep working in this cwd; never
+			// Hosted pai windows, split panes and automations keep working in this cwd; never
 			// restore one of their sessions while recovering the main agent host.
-			const excluded = [...automationExecutor.sessionPaths(cwd), ...paiHeldSessionPaths()];
+			const excluded = sessionPathsHeldElsewhere(cwd);
 			await agentService.init(excluded.length ? { cwd, excludeSessionPaths: excluded } : { cwd });
-			if (sessionPath && (await agentService.listSessions(cwd)).some((session) => session.path === sessionPath)) {
+			if (sessionPath && !excluded.includes(sessionPath) && (await agentService.listSessions(cwd)).some((session) => session.path === sessionPath)) {
 				await agentService.switchSession(sessionPath);
 			}
 			if (prevRemoteCwd && remoteAccess?.getState().running && previousRemoteGeneration === remoteFocusGeneration) {
 				void queueRemoteNavigation(async (check) => {
 					if (remoteWorkspace !== prevRemoteCwd || remoteSessionPath !== prevRemoteSessionPath) return;
-					const remoteExcluded = [...automationExecutor.sessionPaths(prevRemoteCwd), ...hostedHeldSessionPaths()];
+					const remoteExcluded = sessionPathsHeldElsewhere(prevRemoteCwd);
 					const canRestore = prevRemoteSessionPath && !remoteExcluded.includes(prevRemoteSessionPath)
 						&& (await agentService.listSessions(prevRemoteCwd)).some((session) => session.path === prevRemoteSessionPath);
 					check();
@@ -730,7 +730,7 @@ export function sendAppCommand(command: UiAppCommand): void {
 	broadcastToRenderers(IPC_CHANNELS.appCommand, command);
 }
 
-/** True while a foreground/background conversation turn, split pane, or automation run is active (4.2). */
+/** True while a foreground/background conversation turn, split pane, pai window, or automation run is active (4.2). */
 export async function isAgentWorkActive(): Promise<boolean> {
 	try {
 		const snapshot = await agentService.getSnapshot();
@@ -738,6 +738,7 @@ export async function isAgentWorkActive(): Promise<boolean> {
 		if (snapshot.sessionRuntimes?.some((item) => isRunningRuntime(item.runtime))) return true;
 	} catch { /* snapshot unavailable — treat as idle */ }
 	if (paneSlots().some((pane) => !pane.closing && !pane.disposed && pane.busy)) return true;
+	if (paiWindowSlots().some((slot) => slot.busy)) return true;
 	try {
 		if (await automationService?.hasActiveRuns()) return true;
 	} catch { /* ignore scheduler errors */ }
@@ -1305,6 +1306,17 @@ async function requireSessionOwner(path: string, allowCurrentDraft = false): Pro
 	return (await requireSessionOwners([path], allowCurrentDraft)).get(normalizeSessionPath(path))!;
 }
 
+/** Conversations an automation run, pai window or split pane is writing; the main agent must not restore them. */
+function sessionPathsHeldElsewhere(cwd: string): string[] {
+	return [...automationExecutor.sessionPaths(cwd), ...hostedHeldSessionPaths()];
+}
+
+/** Refuse to open, move or delete a conversation a pai window or split pane has open. */
+function requireSessionNotHosted(path: string, action = ''): void {
+	const key = workspaceKey(path);
+	if (hostedHeldSessionPaths().some((entry) => workspaceKey(entry) === key)) throw new Error(`会话已在 pai 小窗或分屏窗格中打开，请先关闭它${action}`);
+}
+
 /**
  * Deletion trusts an owner this host already resolved from its own listing:
  * prepareSessionDeletion re-confirms it in the agent with a directory + header
@@ -1313,7 +1325,6 @@ async function requireSessionOwner(path: string, allowCurrentDraft = false): Pro
 async function sessionDeletionOwner(path: string): Promise<string> {
 	const cached = sessionOwnerByPath.get(path);
 	if (!cached || !(await listWorkspaces()).includes(cached)) return requireSessionOwner(path);
-	if (paiHeldSessionPaths().includes(path)) throw new Error('会话已在 pai 小窗中打开，请先关闭该小窗');
 	return cached;
 }
 
@@ -1470,9 +1481,9 @@ async function performWorkspaceActivation(cwd: string, initialize: boolean, fres
 	const previous = activeWorkspace;
 	activeWorkspace = cwd;
 	try {
-		// Hosted pai windows keep working in their own cwd; the main agent never
-		// restores a conversation one of their windows is writing.
-		const excludeSessionPaths = [...automationExecutor.sessionPaths(cwd), ...paiHeldSessionPaths()];
+		// Hosted pai windows and split panes keep working in their own cwd; the main
+		// agent never restores a conversation one of them is writing.
+		const excludeSessionPaths = sessionPathsHeldElsewhere(cwd);
 		if (fresh) await agentService.init({ cwd, fresh: true });
 		else if (initialize) await agentService.init(excludeSessionPaths.length ? { cwd, excludeSessionPaths } : { cwd });
 		else if (excludeSessionPaths.length) await agentService.switchWorkspace(cwd, excludeSessionPaths);
@@ -1881,7 +1892,7 @@ export function registerIpc(options: {
 			await queueRemoteNavigation(async (check) => {
 				if (pluginMutationActive) throw new Error('插件正在更新，请完成后再切换项目');
 				const cwd = await validateRemoteWorkspace(requestedCwd);
-				const excludeSessionPaths = [...automationExecutor.sessionPaths(cwd), ...hostedHeldSessionPaths()];
+				const excludeSessionPaths = sessionPathsHeldElsewhere(cwd);
 				check();
 				await agentService.remoteSwitchWorkspace(cwd, excludeSessionPaths, fresh);
 				check();
@@ -1900,7 +1911,7 @@ export function registerIpc(options: {
 				const canonicalCwd = requestedCwd ? await validateRemoteWorkspace(requestedCwd) : undefined;
 				const target = normalizeSessionPath(params.path);
 				if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再打开会话');
-				if (new Set(hostedHeldSessionPaths()).has(target)) throw new Error('会话已在 pai 小窗或分屏窗格中打开，请先关闭它');
+				requireSessionNotHosted(target);
 				check();
 				await agentService.remoteSwitchSession(target, canonicalCwd);
 				check();
@@ -2455,6 +2466,7 @@ export function registerIpc(options: {
 		const snapshot = await agentService.getResidentSessionSnapshot(scope);
 		if (!snapshot) return false;
 		if (snapshot.sessionPath && automationExecutor.isSessionRunning(snapshot.sessionPath)) throw new Error('自动化仍在运行，请结束后再打开会话');
+		if (snapshot.sessionPath) requireSessionNotHosted(snapshot.sessionPath);
 		if (scope.cwd !== activeWorkspace) await workbenchService?.reset();
 		const previous = activeWorkspace;
 		activeWorkspace = scope.cwd;
@@ -2603,7 +2615,7 @@ export function registerIpc(options: {
 		const directory = await resolveProjectCandidate([cwd], await projectCandidateExclusions());
 		if (!directory) throw new Error('项目目录无效');
 		const owner = await requireSessionOwner(source);
-		if (paiHeldSessionPaths().includes(source)) throw new Error('会话已在 pai 小窗中打开，请先关闭该小窗');
+		requireSessionNotHosted(source, '再移动');
 		const [project] = await registerExplicitWorkspaces([directory]);
 		if (!project) throw new Error('项目目录无效');
 		if (workspaceKey(project) === workspaceKey(owner)) return { path: source, cwd: owner };
@@ -2784,7 +2796,7 @@ export function registerIpc(options: {
 			if (ticket !== latestSessionSwitch) throw new Error('已有更新的切换请求，本次切换已让位');
 			path = normalizeSessionPath(path);
 			if (automationExecutor.isSessionRunning(path)) throw new Error('自动化仍在运行，请结束后再打开会话');
-			if (new Set(hostedHeldSessionPaths()).has(path)) throw new Error('会话已在 pai 小窗或分屏窗格中打开，请先关闭它');
+			requireSessionNotHosted(path);
 			await agentService.switchSession(path);
 			await markSessionRead(path);
 		});
@@ -2894,6 +2906,8 @@ export function registerIpc(options: {
 		const win = invokingWindow(event);
 		if (event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid session-delete sender');
 		const target = normalizeSessionPath(path);
+		try { requireSessionNotHosted(target, '再删除'); }
+		catch (error) { releaseMovingParent(target); throw error; }
 		const owner = await sessionDeletionOwner(target);
 		if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再删除会话');
 		// Deleting the loaded session is rejected: the renderer switches to a fresh one first (3.3).
@@ -2902,6 +2916,8 @@ export function registerIpc(options: {
 		const sessionId = await prepareDeletion(target, owner);
 		let removed = false;
 		try {
+			// A pane can open while the agent releases its copy; opening one is not queued here.
+			requireSessionNotHosted(target, '再删除');
 			if (sessionId) await closeSideChatsForDeletion({ cwd: owner, sessionId });
 			// Native pi semantics: deleting a conversation unlinks its transcript directly.
 			// There is no app trash and no recovery; only the file itself is removed.
@@ -2968,7 +2984,7 @@ export function registerIpc(options: {
 				try {
 					// Re-check held sessions per item because this batch runs outside
 					// queueWorkspaceActivation and the user may open a queued session mid-batch.
-					if (hostedHeldSessionPaths().some((entry) => workspaceKey(entry) === key)) throw new Error('会话已在窗格或小窗中打开，请先关闭后再删除');
+					requireSessionNotHosted(target, '再删除');
 					const owner = await sessionDeletionOwner(target);
 					if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再删除会话');
 					const snapshot = await agentService.getSnapshot();
@@ -2976,7 +2992,7 @@ export function registerIpc(options: {
 					const sessionId = await prepareDeletion(target, owner);
 					let removed = false;
 					try {
-						if (hostedHeldSessionPaths().some((entry) => workspaceKey(entry) === key)) throw new Error('会话已在窗格或小窗中打开，请先关闭后再删除');
+						requireSessionNotHosted(target, '再删除');
 						if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再删除会话');
 						if (sessionId) await closeSideChatsForDeletion({ cwd: owner, sessionId });
 						await rm(target, { force: true });

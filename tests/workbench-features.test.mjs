@@ -226,3 +226,57 @@ test('switching projects during a commit, delivery or worktree creation does not
   assert.equal(pushed.length, 1); assert.equal(pushed[0][pushed[0].indexOf('-C') + 1], root);
   cwd = root; assert.equal((await delivery.createWorktree({ cwd: root, ref: 'HEAD', branch: 'codex/kept' })).branch, 'codex/kept');
 });
+
+test('commit honours system Git config, so unchanged CRLF files stay out of it', async t => {
+  const { root, git } = await repository(t), previous = process.env.GIT_CONFIG_SYSTEM;
+  await writeFile(join(root, 'changed.txt'), 'a\n'); await writeFile(join(root, 'same.txt'), 'x\ny\n'); await git('add', '.'); await git('commit', '-qm', 'base');
+  // Git for Windows keeps core.autocrlf in its system file; use a stand-in instead of this machine's.
+  const system = join(root, '.git', 'system-config'); await writeFile(system, '[core]\n\tautocrlf = true\n');
+  process.env.GIT_CONFIG_SYSTEM = system;
+  t.after(() => { if (previous === undefined) delete process.env.GIT_CONFIG_SYSTEM; else process.env.GIT_CONFIG_SYSTEM = previous; });
+  await writeFile(join(root, 'changed.txt'), 'b\r\n'); await writeFile(join(root, 'same.txt'), 'x\r\ny\r\n');
+  const service = new WorkspaceCommitService(() => root); t.after(() => service.dispose());
+  const preview = await service.preview({ cwd: root, scope: 'all' });
+  assert.deepEqual(preview.files, [{ status: 'M', path: 'changed.txt' }]);
+  await service.commit({ id: preview.id, message: 'change' });
+  assert.equal((await git('show', 'HEAD:changed.txt')).stdout, 'b\n'); assert.equal((await git('show', 'HEAD:same.txt')).stdout, 'x\ny\n');
+});
+
+for (const [flag, letter] of [['--skip-worktree', 'S'], ['--assume-unchanged', 'h']]) {
+  test(`commit leaves ${flag} files alone and keeps them flagged`, async t => {
+    const { root, git } = await repository(t); await mkdir(join(root, 'local'));
+    for (const name of ['app.txt', 'secret.txt', 'gone.txt', 'local/only.txt']) await writeFile(join(root, name), 'base\n');
+    await git('add', '.'); await git('commit', '-qm', 'base');
+    await writeFile(join(root, 'secret.txt'), 'staged\n'); await git('add', 'secret.txt');
+    await git('update-index', flag, 'secret.txt', 'gone.txt', 'local/only.txt');
+    await writeFile(join(root, 'app.txt'), 'public\n'); for (const name of ['secret.txt', 'local/only.txt']) await writeFile(join(root, name), 'private\n');
+    await rm(join(root, 'gone.txt'));
+    const flags = async () => (await git('ls-files', '-v')).stdout.trim().split('\n').filter(line => line.startsWith(`${letter} `)).map(line => line.slice(2));
+    let cwd = root; const service = new WorkspaceCommitService(() => cwd); t.after(() => service.dispose());
+    const preview = await service.preview({ cwd, scope: 'all' });
+    assert.deepEqual(preview.files.map(file => file.path), ['app.txt', 'secret.txt']); assert.doesNotMatch(preview.context, /private/);
+    await service.commit({ id: preview.id, message: 'all' });
+    assert.equal((await git('show', 'HEAD:secret.txt')).stdout, 'staged\n', 'only what was staged before the flag is committed');
+    assert.equal((await git('show', 'HEAD:gone.txt')).stdout, 'base\n');
+    assert.deepEqual(await flags(), ['gone.txt', 'local/only.txt', 'secret.txt']);
+    assert.equal((await git('status', '--porcelain')).stdout, '');
+    // A directory holding nothing but flagged files is simply clean.
+    cwd = join(root, 'local'); assert.deepEqual((await service.preview({ cwd, scope: 'all' })).files, []); cwd = root;
+    await writeFile(join(root, 'app.txt'), 'again\n'); await git('add', 'app.txt');
+    const staged = await service.preview({ cwd, scope: 'stagedOnly' }); assert.deepEqual(staged.files.map(file => file.path), ['app.txt']);
+    await service.commit({ id: staged.id, message: 'staged' });
+    assert.deepEqual(await flags(), ['gone.txt', 'local/only.txt', 'secret.txt']);
+    assert.equal(await readFile(join(root, 'secret.txt'), 'utf8'), 'private\n');
+  });
+}
+
+test('commit in a sparse checkout neither deletes nor restores files outside it', async t => {
+  const { root, git } = await repository(t); await mkdir(join(root, 'in')); await mkdir(join(root, 'out'));
+  for (const name of ['in/a.txt', 'out/b.txt']) await writeFile(join(root, name), 'base\n');
+  await git('add', '.'); await git('commit', '-qm', 'base'); await git('sparse-checkout', 'set', 'in');
+  await writeFile(join(root, 'in/a.txt'), 'new\n');
+  const service = new WorkspaceCommitService(() => root); t.after(() => service.dispose());
+  const preview = await service.preview({ cwd: root, scope: 'all' }); assert.deepEqual(preview.files, [{ status: 'M', path: 'in/a.txt' }]);
+  await service.commit({ id: preview.id, message: 'sparse' });
+  assert.equal((await git('status', '--porcelain')).stdout, ''); assert.equal((await git('show', 'HEAD:out/b.txt')).stdout, 'base\n');
+});

@@ -129,6 +129,7 @@ import { AttachmentStore } from './attachmentStore.ts';
 import { removeSideChats, SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
 import { defaultForkTitle, forkSessionFileFromDisk, selectMessageForkBranch, selectSafeRunningForkBranch, writeForkedSessionFile } from './sessionFork.ts';
 import { SessionListing } from './sessionListing.ts';
+import { lastSessionEntryId } from './sessionTail.ts';
 import { DurableInputQueue } from './inputQueue.ts';
 import { ConversationRunTracker, isConversationRunEntry, latestUnassociatedRunId, readConversationRuns, selectConversationRuns } from './conversationRuns.ts';
 import { sessionTiming } from './sessionMetrics.ts';
@@ -684,6 +685,13 @@ class SingleAgentService {
 	}
 
 	get sessionPath(): string | null { return this.state.sessionPath; }
+
+	/** Another host (split pane, pai window, Pi CLI) appended turns this in-memory copy has never seen. */
+	get transcriptExtendedElsewhere(): boolean {
+		const session = this.runtime?.session;
+		const last = session?.sessionFile ? lastSessionEntryId(session.sessionFile) : null;
+		return last !== null && !session!.sessionManager.getEntry(last);
+	}
 
 	get canEvict(): boolean {
 		return this.activePromptCalls === 0 && this.activeConfigurationCalls === 0 && !this.lifecycleOperation &&
@@ -4031,7 +4039,9 @@ export class AgentService {
 			if (!entry) return;
 			const path = entry[1].getSnapshot().sessionPath;
 			if (path && this.isSessionReserved(path)) throw new Error('会话正在切换或删除，请稍后重试');
-			this.activate(entry[0], entry[1]);
+			if (path && this.isStaleContext(entry[1])) {
+				await this.withSessionOpenLock(path, () => this.replaceStaleContext(entry, () => this.openContext({ cwd: entry[1].cwd, sessionPath: path })));
+			} else this.activate(entry[0], entry[1]);
 			activated = true;
 		}, { supersede: true });
 		return activated;
@@ -4187,17 +4197,19 @@ export class AgentService {
 				await this.withSessionOpenLock(sessionPath, async () => {
 					if (sideChatParentId !== undefined) await requireSideChatFile({ cwd, sessionId: sideChatParentId }, sessionPath);
 					else if (!(await sessionBelongsToWorkspace(sessionPath, cwd))) throw new Error('会话不属于指定工作区');
-					const existing = this.findLoadedContext(cwd, sessionPath);
-					if (existing) {
-						this.activate(existing[0], existing[1]);
-						return;
-					}
-					await this.openContext({
+					const open = () => this.openContext({
 						cwd, sessionPath, fresh,
 						...(sideChatParentId !== undefined ? { sideChatParentId } : {}),
 						...(agentId !== undefined ? { agentId } : {}),
 						...(persistAgentPreference !== undefined ? { persistAgentPreference } : {}),
 					});
+					const existing = this.findLoadedContext(cwd, sessionPath);
+					if (existing) {
+						if (this.isStaleContext(existing[1])) await this.replaceStaleContext(existing, open);
+						else this.activate(existing[0], existing[1]);
+						return;
+					}
+					await open();
 					this.fireGlobal({ type: 'sessions-changed', cwd });
 				});
 				return;
@@ -4224,14 +4236,17 @@ export class AgentService {
 		const excluded = new Set(excludeSessionPaths.map(sessionPathKey));
 		const rememberedPath = existing?.sessionPath;
 		if (existing?.hasSession && (!rememberedPath || (!excluded.has(sessionPathKey(rememberedPath)) && !this.isSessionReserved(rememberedPath)))) {
-			this.activate(remembered!, existing);
+			if (rememberedPath && this.isStaleContext(existing)) {
+				await this.withSessionOpenLock(rememberedPath, () => this.replaceStaleContext([remembered!, existing], () => this.openContext({ cwd, sessionPath: rememberedPath })));
+			} else this.activate(remembered!, existing);
 			return;
 		}
 		const sessionPath = (await this.listSessions(cwd)).find(({ path }) => !excluded.has(sessionPathKey(path)))?.path;
 		await this.withSessionOpenLock(sessionPath, async () => {
 			const loaded = sessionPath ? this.findLoadedContext(cwd, sessionPath) : undefined;
 			if (loaded) {
-				this.activate(loaded[0], loaded[1]);
+				if (this.isStaleContext(loaded[1])) await this.replaceStaleContext(loaded, () => this.openContext({ cwd, sessionPath }));
+				else this.activate(loaded[0], loaded[1]);
 				return;
 			}
 			// Retry may rebind a failed desktop slot, but never reset a live or shared context.
@@ -4256,14 +4271,20 @@ export class AgentService {
 			const excluded = new Set(excludeSessionPaths.map(sessionPathKey));
 			const rememberedPath = existing?.sessionPath;
 			if (existing?.hasSession && (!rememberedPath || (!excluded.has(sessionPathKey(rememberedPath)) && !this.isSessionReserved(rememberedPath)))) {
-				this.activateRemote(remembered!, existing);
+				if (rememberedPath && this.isStaleContext(existing)) {
+					await this.withSessionOpenLock(rememberedPath, async () => {
+						check();
+						await this.replaceStaleContext([remembered!, existing], () => this.openRemoteContext({ cwd, sessionPath: rememberedPath }));
+					});
+				} else this.activateRemote(remembered!, existing);
 				return;
 			}
 			const sessionPath = (await this.listSessions(cwd)).find(({ path }) => !excluded.has(sessionPathKey(path)))?.path;
 			await this.withSessionOpenLock(sessionPath, async () => {
 				check();
 				const loaded = sessionPath ? this.findLoadedContext(cwd, sessionPath) : undefined;
-				if (loaded) this.activateRemote(loaded[0], loaded[1]);
+				if (loaded && this.isStaleContext(loaded[1])) await this.replaceStaleContext(loaded, () => this.openRemoteContext({ cwd, sessionPath }));
+				else if (loaded) this.activateRemote(loaded[0], loaded[1]);
 				else await this.openRemoteContext({ cwd, sessionPath, fresh: !sessionPath });
 			});
 		}, { supersede: true });
@@ -4283,7 +4304,8 @@ export class AgentService {
 					existing = this.findLoadedContext(targetCwd, path);
 				}
 				if (existing) {
-					if (this.remote !== existing[1]) this.activateRemote(existing[0], existing[1]);
+					if (this.isStaleContext(existing[1])) await this.replaceStaleContext(existing, () => this.openRemoteContext({ cwd: targetCwd, sessionPath: path }));
+					else if (this.remote !== existing[1]) this.activateRemote(existing[0], existing[1]);
 					return;
 				}
 				await this.openRemoteContext({ cwd: targetCwd, sessionPath: path });
@@ -4403,7 +4425,8 @@ export class AgentService {
 					existing = this.findLoadedContext(cwd, path);
 				}
 				if (existing) {
-					if (this.active !== existing[1]) this.activate(existing[0], existing[1]);
+					if (this.isStaleContext(existing[1])) await this.replaceStaleContext(existing, () => this.openContext({ cwd, sessionPath: path }));
+					else if (this.active !== existing[1]) this.activate(existing[0], existing[1]);
 					return;
 				}
 				await this.openContext({ cwd, sessionPath: path });
@@ -4467,7 +4490,8 @@ export class AgentService {
 			assertAvailable();
 			loaded = findLoaded();
 		}
-		if (loaded) loaded.renameSession(path, name);
+		// Appending from an outdated copy would branch off before the turns another host added.
+		if (loaded && !this.isStaleContext(loaded)) loaded.renameSession(path, name);
 		else SessionManager.open(path, undefined, cwd).appendSessionInfo(name);
 		this.fireGlobal({ type: 'sessions-changed', cwd });
 	}
@@ -5637,6 +5661,33 @@ export class AgentService {
 			const loadedPath = context.sessionPath;
 			return loadedPath !== null && sessionPathKey(loadedPath) === pathKey;
 		});
+	}
+
+	/** An idle warm copy that no longer matches the transcript because another host kept writing it. */
+	private isStaleContext(service: SingleAgentService): boolean {
+		return service.canEvict && !this.waitingContexts.has(service) && service.transcriptExtendedElsewhere;
+	}
+
+	/**
+	 * Reopen an outdated warm copy from disk. Continuing it would append after its own last
+	 * entry and push the turns the other host wrote off the current branch. `open` moves one
+	 * view to the new copy; the other view follows if it showed the same conversation.
+	 */
+	private async replaceStaleContext([key, service]: [string, SingleAgentService], open: () => Promise<void>): Promise<void> {
+		const { cwd, sessionPath } = service;
+		this.contexts.delete(key);
+		try { await open(); }
+		catch (error) {
+			if (this.closing) await service.dispose().catch(() => {});
+			else this.contexts.set(key, service);
+			throw error;
+		}
+		if (this.lastContextByCwd.get(cwd) === key) this.lastContextByCwd.delete(cwd);
+		if (this.remoteLastContextByCwd.get(cwd) === key) this.remoteLastContextByCwd.delete(cwd);
+		const next = sessionPath ? this.findLoadedContext(cwd, sessionPath) : undefined;
+		if (next && this.active === service) this.activate(next[0], next[1]);
+		if (next && this.remote === service) this.activateRemote(next[0], next[1]);
+		await service.dispose().catch(() => {});
 	}
 
 	/** Serializes cold session lookup + creation per path so desktop and remote never open duplicate contexts. */

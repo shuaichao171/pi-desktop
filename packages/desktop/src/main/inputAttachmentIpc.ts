@@ -32,6 +32,8 @@ export function registerInputAttachmentIpc(getScopes: () => UiInputScope[]): {
 			return;
 		}
 		const key = JSON.stringify([scope?.cwd, scope?.sessionPath]);
+		// A split pane owns the conversation it shows, which the main window may never have opened.
+		if (pane && scope?.cwd === pane.cwd && scope.sessionPath === (pane.liveSessionPath ?? pane.sessionPath ?? null)) { knownScopes.add(key); return; }
 		if (getScopes().some(active => scope?.cwd === active.cwd && scope?.sessionPath === active.sessionPath)) knownScopes.add(key);
 		else if (!knownScopes.has(key)) throw new Error('草稿所属工作区或会话已变化');
 	};
