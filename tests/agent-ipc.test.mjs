@@ -676,8 +676,8 @@ test('moving a conversation waits for its own side chats without blocking naviga
       assert.deepEqual(parent, active);
       return children.get(pathOf(parent));
     },
-    async answerSideQuestion({id}) {
-      if (id === 'waiting') await heldAnswer.promise;
+    async answerSideQuestion({id, question}) {
+      if (id === 'waiting' && question === 'aside') await heldAnswer.promise;
       return {answer:'saved answer', modelProvider:'mock', modelId:'mock', modelName:null};
     },
     async stageSessionMove(path, from, to) {
@@ -695,8 +695,10 @@ test('moving a conversation waits for its own side chats without blocking naviga
     async releaseSessionDeletion(path, removed) {
       operations.push([path, removed]);
       if (removed) {
-        for (const chat of children.get(path)) await rm(chat.sessionPath);
+        const removedPaths = children.get(path).map(chat => chat.sessionPath);
+        for (const child of removedPaths) await rm(child);
         children.delete(path);
+        return removedPaths;
       }
     },
   };
@@ -726,9 +728,14 @@ test('moving a conversation waits for its own side chats without blocking naviga
   const originalAside = await bridge.askSideQuestion({...ask, sessionPath:pathOf(source)});
   assert.equal(originalAside.status, 'done');
   const childAside = await bridge.askSideQuestion({...ask, sessionPath:busyChat.sessionPath});
+  const unrelatedAside = await bridge.askSideQuestion({...ask, sessionPath:unrelatedChat.sessionPath});
+  await bridge.setSessionBranchSelection(unrelatedChat.sessionPath, 'unrelated-leaf');
   const staged = await bridge.moveSessionToWorkspace(pathOf(source), project);
   const stagedChild = children.get(staged.path)[0].sessionPath;
+  const stagedScope = {cwd: project, sessionPath: staged.path};
+  await bridge.saveInputDraft({...stagedScope, moveId: staged.moveId, expectedVersion: 0, text: 'Staged', attachmentIds: []});
   await bridge.deleteSession(staged.path, {moveId:staged.moveId, action:'rollback'});
+  assert.equal((await bridge.getInputDraft(stagedScope)).text, '', 'rollback releases its staged draft for the next attempt');
   assert.deepEqual(await bridge.listSideQuestions(stagedChild), []);
   assert.equal(await bridge.getSessionBranchSelection(stagedChild), null);
   assert.deepEqual(await bridge.listSideQuestions(busyChat.sessionPath), [childAside]);
@@ -753,7 +760,9 @@ test('moving a conversation waits for its own side chats without blocking naviga
   try {
     await assert.rejects(bridge.moveSessionToWorkspace(pathOf(source), project), /侧问仍在运行/);
     assert.deepEqual(operations, [], 'a running side question is checked before closing panes or creating a copy');
+    await bridge.askSideQuestion({...ask, id:'waiting', question:'newer question', sessionPath:busyChat.sessionPath});
   } finally { heldAnswer.resolve(); await answering; }
+  assert.equal((await bridge.listSideQuestions(busyChat.sessionPath)).find(item => item.id === 'waiting').question, 'newer question');
   await bridge.deleteSideQuestion(busyChat.sessionPath, 'waiting');
   busy.status('busy');
   await bridge.releaseSideChat(busy.paneId);
@@ -837,10 +846,13 @@ test('moving a conversation waits for its own side chats without blocking naviga
   // Deleting a conversation takes its side chats along, so their panes are closed first.
   await assert.rejects(bridge.deleteSession(pathOf(other)), /侧边聊天仍在运行/);
   assert.equal(existsSync(pathOf(other)), true);
+  assert.deepEqual(await bridge.listSideQuestions(unrelatedChat.sessionPath), [unrelatedAside]);
   assert.deepEqual(operations.at(-1), [pathOf(other), false]);
   unrelated.status('idle');
   await bridge.deleteSession(pathOf(other));
   assert.equal(existsSync(pathOf(other)), false);
+  assert.deepEqual(await bridge.listSideQuestions(unrelatedChat.sessionPath), []);
+  assert.equal(await bridge.getSessionBranchSelection(unrelatedChat.sessionPath), null);
   assert.equal(unrelated.view.webContents.isDestroyed(), true);
   assert.equal(reopened.view.webContents.isDestroyed(), false);
   assert.deepEqual(operations.slice(-2), [unrelatedChat.id, [pathOf(other), true]]);
@@ -854,7 +866,7 @@ test('moving a conversation waits for its own side chats without blocking naviga
   assert.deepEqual((await bridge.listSessionGroups())[0].sessionPaths, [moved.path]);
 });
 
-test('a renderer reload during the copy releases the handoff and leaves both transcripts for review', async t => {
+for (const reason of ['renderer reload', 'conflicting draft']) test(`a ${reason} releases the handoff and leaves both transcripts for review`, async t => {
   const temp = await realpath(tmpdir());
   const root = await mkdtemp(join(temp, 'pi-move-reload-'));
   const cwd = join(root, 'temporary'), project = join(root, 'project');
@@ -867,7 +879,7 @@ test('a renderer reload during the copy releases the handoff and leaves both tra
   await Promise.all([mkdir(cwd), mkdir(project)]);
   await writeFile(join(root, 'workspace.json'), JSON.stringify({ cwd, workspaces: [cwd] }));
   await writeFile(source, header(cwd));
-  const started = [], abandoned = [];
+  const started = [], abandoned = [], released = [];
   globalThis.__ipcUserData = root;
   globalThis.__ipcWindows = [main];
   globalThis.__ipcHandlers = new Map();
@@ -878,13 +890,15 @@ test('a renderer reload during the copy releases the handoff and leaves both tra
     async stageSessionMove(_path, _from, _to, moveId) {
       started.push(moveId);
       await writeFile(copy, header(project), { flag: 'wx' });
-      main.webContents.emit('did-start-loading');
+      if (reason === 'renderer reload') main.webContents.emit('did-start-loading');
       return {path:copy, sideChats:[]};
     },
     async abandonSessionMove(moveId) { abandoned.push(moveId); },
+    async prepareSessionDeletion() { return 'shared'; },
+    async releaseSessionDeletion(path, removed) { released.push([path, removed]); },
   };
-  const ipc = await import('../packages/desktop/src/main/ipc.ts?move-reload');
-  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?move-reload=' + encodeURIComponent(reason));
+  const { IPC_CHANNELS, INPUT_FEATURE_CHANNELS } = await import('../packages/shared/src/index.ts');
   t.after(async () => {
     await ipc.disposeServices();
     delete globalThis.__ipcWindows;
@@ -896,7 +910,18 @@ test('a renderer reload during the copy releases the handoff and leaves both tra
   ipc.registerIpc({ getDialogWindow: () => main });
   const event = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
   const listeners = main.webContents.listenerCount('did-start-loading');
-  await assert.rejects(globalThis.__ipcHandlers.get(IPC_CHANNELS.sessionMoveToWorkspace)(event, source, project), /窗口/);
+  const call = (channel, ...args) => globalThis.__ipcHandlers.get(channel)(event, ...args);
+  const moving = call(IPC_CHANNELS.sessionMoveToWorkspace, source, project);
+  if (reason === 'renderer reload') await assert.rejects(moving, /窗口/);
+  else {
+    const { moveId } = await moving;
+    const scope = { cwd: project, sessionPath: copy };
+    await call(INPUT_FEATURE_CHANNELS.saveInputDraft, { ...scope, moveId, expectedVersion: 0, text: 'copied', attachmentIds: [] });
+    await call(INPUT_FEATURE_CHANNELS.saveInputDraft, { ...scope, expectedVersion: 1, text: 'new edit', attachmentIds: [] });
+    await assert.rejects(call(IPC_CHANNELS.sessionDelete, copy, { moveId, action: 'rollback' }), /独立草稿/);
+    assert.deepEqual(released, [[copy, false]]);
+    assert.equal((await call(INPUT_FEATURE_CHANNELS.getInputDraft, scope)).text, 'new edit');
+  }
   assert.equal(started.length, 1);
   assert.deepEqual(abandoned, started);
   assert.equal(main.webContents.listenerCount('did-start-loading'), listeners);

@@ -132,7 +132,7 @@ import { SessionFileChanges } from './fileChanges.ts';
 import { repeatToolGuardExtension } from './repeatToolGuard.ts';
 import { createPersonalizationService } from './personalization.ts';
 import { AttachmentStore } from './attachmentStore.ts';
-import { relocatedTranscript, removeSideChats, reserveSideChatDirectory, SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
+import { relocatedTranscript, removeSideChats, reserveSideChatDeletion, reserveSideChatDirectory, SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
 import { listSessionMoveIssues, resolveSessionMoveIssue, SessionMoveJournal } from './sessionMoveJournal.ts';
 import { SessionRecovery } from './sessionRecovery.ts';
 import { readSessionTail } from './sessionTail.ts';
@@ -140,7 +140,7 @@ import { defaultForkTitle, forkSessionFileFromDisk, selectMessageForkBranch, sel
 import { SessionListing } from './sessionListing.ts';
 import { HistoryIndex, type HistoryRow } from './historyIndex.ts';
 import {
-	acquireSessionWrite, acquireTranscriptWrite, guardSessionWrites, matchesTranscript,
+	acquireSessionWrite, acquireTranscriptWrite, assertTranscriptPresent, guardSessionWrites, matchesTranscript,
 	transcriptChanged, transcriptSnapshot, type TranscriptSnapshot,
 } from './sessionWriter.ts';
 import { assertMovableInputQueue, DurableInputQueue } from './inputQueue.ts';
@@ -4035,7 +4035,7 @@ export class AgentService {
 	private readonly deletingSessionPaths = new Map<string, string>();
 	private readonly deletionWriters = new Map<string, () => void>();
 	/** Side chats to remove once the reserved deletion has gone through. */
-	private readonly deletingSideChats = new Map<string, { cwd: string; sessionId: string }>();
+	private readonly deletingSideChats = new Map<string, UiSideChatParent & { paths?: string[] }>();
 	/** Retire only the side of a two-phase move the desktop actually deletes. */
 	private readonly sideChatMoves = new Map<string, {
 		source: TranscriptSnapshot; target: TranscriptSnapshot; children: SideChatRelocation; journal: SessionMoveJournal;
@@ -4322,10 +4322,12 @@ export class AgentService {
 	}
 
 	async createSideChat(parent: UiSideChatParent, title: string): Promise<UiSideChat> {
-		this.requireActive().requireSideChatParent(parent);
+		const session = this.requireActive().requireSideChatParent(parent);
 		const release = reserveSideChatDirectory(parent);
-		try { return await this.requireActive().createSideChat(parent, title, () => { this.requireActive().requireSideChatParent(parent); }); }
-		finally { release(); }
+		try {
+			assertTranscriptPresent(session.sessionManager);
+			return await this.requireActive().createSideChat(parent, title, () => { this.requireActive().requireSideChatParent(parent); });
+		} finally { release(); }
 	}
 
 	/** Forwards to the active context (3.1). */
@@ -4881,7 +4883,15 @@ export class AgentService {
 			this.deletingSessionPaths.set(key, cwd);
 			if (sessionId) this.deletingSideChats.set(key, { cwd, sessionId });
 			try {
-				if (!move) SessionMoveJournal.assertNotMoving(path);
+				if (!move) {
+					SessionMoveJournal.assertNotMoving(path);
+					const parent = this.deletingSideChats.get(key);
+					if (parent) {
+						const children = await reserveSideChatDeletion(parent);
+						parent.paths = children.paths;
+						this.deletionWriters.set(key, () => { try { children.release(); } finally { release(); } });
+					}
+				}
 				// Either committing the move or rolling it back may race a second
 				// window. Verify both copies and reserve them through the trash move.
 				if (move) {
@@ -4928,11 +4938,11 @@ export class AgentService {
 	}
 
 	/** `removed` is false when the desktop gave up before removing the file. */
-	async releaseSessionDeletion(path: string, removed = !existsSync(path)): Promise<void> {
+	async releaseSessionDeletion(path: string, removed = !existsSync(path)): Promise<string[]> {
 		const key = sessionPathKey(path);
 		const parent = this.deletingSideChats.get(key);
 		this.deletingSideChats.delete(key);
-		if (!this.deletingSessionPaths.delete(key)) return;
+		if (!this.deletingSessionPaths.delete(key)) return [];
 		try {
 			for (const [source, move] of this.sideChatMoves) {
 				if (key !== source && key !== sessionPathKey(move.target.path)) continue;
@@ -4940,20 +4950,26 @@ export class AgentService {
 				try {
 					if (!removed || existsSync(path)) {
 						move.journal.conflict('未能移除会话，请核对两个项目中的记录');
-						return;
+						return [];
 					}
 					// Another transcript in this project can still own these children and drafts.
+					let removedChats: string[] = [];
 					if (move.children.count && parent && !(await this.hasSessionCopy(path, parent.sessionId))) {
-						await move.children.remove(key === source ? 'source' : 'target');
+						const side = key === source ? 'source' : 'target';
+						await move.children.remove(side);
+						removedChats = move.children.paths.map(pair => pair[side]);
 					}
 					move.journal.finish();
+					return removedChats;
 				} catch (error) {
 					move.journal.conflict(errorMessage(error));
 					throw error;
 				} finally { move.children.release(); }
-				return;
 			}
-			if (removed && !existsSync(path) && parent && !(await this.hasSessionCopy(path, parent.sessionId))) await removeSideChats(parent);
+			if (removed && !existsSync(path) && parent?.paths?.length && !(await this.hasSessionCopy(path, parent.sessionId))) {
+				return await removeSideChats(parent, parent.paths);
+			}
+			return [];
 		} finally {
 			this.deletionWriters.get(key)?.();
 			this.deletionWriters.delete(key);

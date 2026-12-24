@@ -26,6 +26,29 @@ test('large draft attachments survive a store restart; ownership, versions and c
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('rollback releases only a staged draft and preserves intervening edits across a restart', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-draft-rollback-'));
+  t.after(() => rmSync(root, { recursive: true }));
+  const scope = { cwd: root, sessionPath: join(root, 'copy.jsonl') };
+  const moveId = crypto.randomUUID();
+  const store = new AttachmentStore(root);
+  store.saveDraft({ ...scope, moveId, expectedVersion: 0, text: 'staged', attachmentIds: [] });
+  const reopened = new AttachmentStore(root);
+  const cancel = reopened.reserveDraftRollback(scope, moveId);
+  const edit = { ...scope, expectedVersion: 1, text: 'new text', attachmentIds: [] };
+  try {
+    for (const writer of [reopened, store]) assert.throws(() => writer.saveDraft(edit), /回滚|正在写入/);
+  } finally { cancel(false); }
+  assert.equal(store.getDraft(scope).text, 'staged');
+  reopened.saveDraft(edit);
+  assert.throws(() => store.reserveDraftRollback(scope, moveId), /独立草稿/);
+  assert.equal(store.getDraft(scope).text, 'new text');
+  const ref = store.put(scope, { kind: 'text', name: 'notes.txt', text: 'data', mimeType: 'text/plain' });
+  store.saveDraft({ ...scope, text: '', attachmentIds: [ref.id], expectedVersion: 2 });
+  assert.throws(() => reopened.reserveDraftRollback(scope, moveId), /独立草稿/);
+  assert.equal(reopened.read(scope, ref.id).text, 'data');
+});
+
 test('permanent session deletion releases only its attachment owners and shared content survives other scopes', () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-input-scope-'));
   try {

@@ -16,6 +16,13 @@ function rememberTranscript(manager: SessionManager, path: string) {
 	persisted.set(manager, state);
 }
 
+/** A fresh conversation can have a path before its first write. Only a
+ * previously materialized transcript can have been removed by another host. */
+export function assertTranscriptPresent(manager: SessionManager): void {
+	const path = manager.getSessionFile();
+	if (path && persisted.get(manager)?.path === path && !existsSync(path)) throw new Error('此会话已被移动或删除，请重新打开会话。');
+}
+
 export function transcriptChanged(manager: SessionManager, current?: TranscriptTail): boolean {
 	const path = manager.getSessionFile();
 	if (!path) return false;
@@ -62,10 +69,9 @@ function existingDraftSetting(manager: SessionManager, name: string, args: unkno
  * No timer, PID reuse or stale-file removal: process exit drops the transaction.
  * Never unlink the lock file (another process may already have it open).
  */
-export function acquireTranscriptWrite(path: string): Release {
+export function acquireTranscriptWrite(path: string, directory = join(getAgentDir(), 'desktop-writers')): Release {
 	const canonical = existsSync(path) ? realpathSync.native(path) : join(realpathSync.native(dirname(path)), basename(path));
 	const key = createHash('sha256').update(process.platform === 'win32' ? canonical.toLowerCase() : canonical).digest('hex');
-	const directory = join(getAgentDir(), 'desktop-writers');
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
 	const db = new DatabaseSync(join(directory, key + '.sqlite'));

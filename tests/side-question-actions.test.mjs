@@ -154,6 +154,32 @@ for (const fails of [false, true]) test(`a late ${fails ? 'failed' : 'successful
 	assert.deepEqual(useChatStore.getState().sideQuestions, [], 'the authoritative deletion wins over the older RPC response');
 });
 
+for (const fails of [false, true]) test(`a late ${fails ? 'failure' : 'answer'} cannot replace a newer ask with the same card id`, async () => {
+	const first = Promise.withResolvers();
+	const host = createBridge({ ask: request => request.question === 'first' ? first.promise : storedRecord(request, { status: 'done', answer: 'new' }) });
+	useChatStore.getState().setBridge(host.bridge);
+	await settle();
+	const old = useChatStore.getState().askSideQuestion('u2', 'first', { id: 'card' });
+	await useChatStore.getState().askSideQuestion('u2', 'second', { id: 'card' });
+	if (fails) first.reject(new Error('late'));
+	else first.resolve(storedRecord(host.asks[0], { status: 'done', answer: 'old' }));
+	await old;
+	assert.equal(useChatStore.getState().sideQuestions[0].answer, 'new');
+});
+
+test('an old list response cannot hide a newer side question push', async () => {
+	const host = createBridge();
+	const initial = Promise.withResolvers();
+	host.bridge.listSideQuestions = () => initial.promise;
+	useChatStore.getState().setBridge(host.bridge);
+	await settle();
+	const record = storedRecord({ id: 'new', sessionPath: baseSnapshot.sessionPath, anchorEntryId: 'u1', question: 'new' });
+	host.emitSide(baseSnapshot.sessionPath, [record]);
+	initial.resolve([]);
+	await settle();
+	assert.deepEqual(useChatStore.getState().sideQuestions, [record]);
+});
+
 test('an old bridge cannot settle an ask into a replacement bridge at the same session path', async () => {
 	let finish;
 	const host = createBridge({ ask: request => new Promise(resolve => {

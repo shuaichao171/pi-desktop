@@ -3,7 +3,7 @@ import type { InputFeatureBridge, UiInputScope, UiStoredAttachment } from '../..
 import type { ComposerDraft } from './composerDrafts';
 import { translate } from './i18n.ts';
 
-type Entry = { version: number; refs: WeakMap<UiAttachment, string>; loading?: Promise<{ draft: ComposerDraft; missing: UiStoredAttachment[] }>; requested?: ComposerDraft; saving?: Promise<void> };
+type Entry = { version: number; refs: WeakMap<UiAttachment, string>; loading?: Promise<{ draft: ComposerDraft; missing: UiStoredAttachment[] }>; requested?: { draft: ComposerDraft; moveId?: string }; saving?: Promise<void> };
 export class PersistedComposerDrafts {
 	private readonly entries = new Map<string, Entry>();
 	private readonly bridge: InputFeatureBridge;
@@ -22,8 +22,8 @@ export class PersistedComposerDrafts {
 	}
 	/** A move must survive a fresh window. load() caches the initial snapshot, so
 	 * verify the committed owner and each immutable blob directly through IPC. */
-	async saveForMove(scope: UiInputScope, draft: ComposerDraft): Promise<void> {
-		await this.save(scope, draft);
+	async saveForMove(scope: UiInputScope, draft: ComposerDraft, moveId: string): Promise<void> {
+		await this.save(scope, draft, moveId);
 		const refs = this.entry(scope).refs;
 		for (const attachment of draft.attachments) {
 			const id = refs.get(attachment);
@@ -38,13 +38,13 @@ export class PersistedComposerDrafts {
 			throw new Error(translate('store.projectDraftFailed'));
 		}
 	}
-	save(scope: UiInputScope, draft: ComposerDraft): Promise<void> {
-		const entry = this.entry(scope); entry.requested = draft;
+	save(scope: UiInputScope, draft: ComposerDraft, moveId?: string): Promise<void> {
+		const entry = this.entry(scope); entry.requested = { draft, moveId };
 		return entry.saving ??= Promise.resolve().then(async () => {
 			try {
 				await this.load(scope);
 				while (entry.requested) {
-					const next = entry.requested; entry.requested = undefined;
+					const { draft: next, moveId } = entry.requested; entry.requested = undefined;
 					const attachmentIds: string[] = [];
 					let storedNewAttachment = false;
 					for (const attachment of next.attachments) {
@@ -52,15 +52,17 @@ export class PersistedComposerDrafts {
 						if (!id) { const ref = await this.bridge.putInputAttachment(scope, attachment); id = ref.id; entry.refs.set(attachment, id); storedNewAttachment = true; }
 						attachmentIds.push(id);
 					}
-					// Storing a new attachment advances the stored version behind our back;
-					// re-sync before saving or the write would always conflict.
-					if (storedNewAttachment) entry.version = (await this.bridge.getInputDraft(scope)).version;
+					// A staged transfer never takes ownership of an intervening edit.
+					// Uploads in the desktop store have their own version, so the
+					// draft version captured before staging must still match.
+					if (!moveId && storedNewAttachment) entry.version = (await this.bridge.getInputDraft(scope)).version;
 					try {
-						const saved = await this.bridge.saveInputDraft({ ...scope, text: next.text, attachmentIds, expectedVersion: entry.version }); entry.version = saved.version;
+						const saved = await this.bridge.saveInputDraft({ ...scope, text: next.text, attachmentIds, expectedVersion: entry.version, ...(moveId ? { moveId } : {}) });
+						entry.version = saved.version;
 					} catch (error) {
 						// Another window may have advanced the draft meanwhile. Re-sync once
 						// and retry as the last writer: this window owns the text being typed.
-						if (!(error instanceof Error) || !error.message.includes('已被其他窗口修改')) throw error;
+						if (moveId || !(error instanceof Error) || !error.message.includes('已被其他窗口修改')) throw error;
 						entry.version = (await this.bridge.getInputDraft(scope)).version;
 						const saved = await this.bridge.saveInputDraft({ ...scope, text: next.text, attachmentIds, expectedVersion: entry.version }); entry.version = saved.version;
 					}

@@ -407,6 +407,7 @@ function rememberCatalog(patch: Partial<ModelCatalogSnapshot>): void {
 let providerAuthRequest = 0;
 let unsubscribeAgentEvent: (() => void) | null = null;
 let unsubscribeSideQuestions: (() => void) | null = null;
+let sideQuestionListRequest = 0;
 let bridgeGeneration = 0;
 // The hosted-window check runs before navigation starts. A newer click can
 // supersede it even when the newer session stays in its own window.
@@ -2094,11 +2095,10 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				.sort((left, right) => left.createdAt - right.createdAt),
 		}));
 		upsert(optimistic);
-		// The host does not persist a reply after another window deletes its record.
-		// Its RPC still returns that reply, so settling may only update a surviving
-		// card belonging to the same bridge and session, never recreate one.
+		// A re-ask keeps the same id. A replacement card or a newer host push
+		// owns its own result, even when this older RPC finishes last.
 		const canSettle = (): boolean => get().bridge === bridge && get().sessionPath === sessionPath
-			&& get().sideQuestions.some((item) => item.id === id);
+			&& get().sideQuestions.includes(optimistic);
 		try {
 			const settled = await bridge.askSideQuestion({
 				id,
@@ -2908,7 +2908,8 @@ async function processPendingSessionMoves(): Promise<void> {
 	}
 }
 
-async function copyMoveDraft(bridge: AgentBridge, from: UiInputScope, to: UiInputScope): Promise<ComposerDraft | undefined> {
+async function copyMoveDraft(bridge: AgentBridge, from: UiInputScope, to: UiInputScope, moveId?: string): Promise<ComposerDraft | undefined> {
+	if (!moveId) throw new Error(translate('store.projectMoveUncertain'));
 	const persistence = new PersistedComposerDrafts(bridge);
 	let draft = await store.getState().readMoveDraft?.(from);
 	if (!draft) {
@@ -2919,7 +2920,7 @@ async function copyMoveDraft(bridge: AgentBridge, from: UiInputScope, to: UiInpu
 	}
 	for (;;) {
 		if (store.getState().bridge !== bridge) return;
-		await persistence.saveForMove(to, draft);
+		await persistence.saveForMove(to, draft, moveId);
 		// An edit or file read may have completed while IPC was in flight.
 		const latest: ComposerDraft | undefined = await store.getState().readMoveDraft?.(from, draft);
 		if (!latest || latest.text === draft.text && latest.attachments === draft.attachments) return draft;
@@ -2998,7 +2999,7 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 		const to = { cwd: moved.cwd, sessionPath: moved.path };
 		let relocatedDraft: ComposerDraft | undefined;
 		try {
-			if (canFinishSessionMove(store.getState(), latestMove)) relocatedDraft = await copyMoveDraft(bridge, from, to);
+			if (canFinishSessionMove(store.getState(), latestMove)) relocatedDraft = await copyMoveDraft(bridge, from, to, moved.moveId);
 		} catch (error) {
 			// Retire only the staged transcript, releasing its side chats for retry.
 			await finishMove(bridge, moved.path, moved.moveId, 'rollback');
@@ -3917,9 +3918,13 @@ function dropForeignSideQuestions(sessionPath: string | null): void {
 /** Restores a conversation's aside records after a ready/bootstrap; best-effort. */
 function refreshSideQuestions(bridge: AgentBridge | null, sessionPath: string | null): void {
 	if (!bridge || !sessionPath || !bridge.listSideQuestions) return;
+	const request = ++sideQuestionListRequest;
+	const initial = store.getState().sideQuestions;
 	void bridge.listSideQuestions(sessionPath)
 		.then((records) => {
-			if (store.getState().bridge !== bridge || store.getState().sessionPath !== sessionPath) return;
+			const state = store.getState();
+			if (request !== sideQuestionListRequest || state.bridge !== bridge || state.sessionPath !== sessionPath
+				|| state.sideQuestions !== initial) return;
 			store.setState({ sideQuestions: [...records].sort((left, right) => left.createdAt - right.createdAt) });
 		})
 		.catch(() => { /* A failed fetch keeps the previous records; asks still work. */ });

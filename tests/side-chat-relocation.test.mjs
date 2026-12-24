@@ -254,6 +254,44 @@ test('an original left behind by a move can be deleted later without touching th
 	});
 });
 
+test('manual cleanup after an interrupted move protects side chat writers through deletion', async t => {
+	const { cwd, project, source, parent, main, first, create, scope, store, targetDir } = await setup(t);
+	const copy = await main.relocateSession(source, cwd, project, moveId);
+	await main.dispose();
+	const viewer = create(), cleanup = create();
+	await viewer.init({ cwd, sessionPath: source });
+	await cleanup.init({ cwd: project, sessionPath: copy });
+
+	const { acquireTranscriptWrite } = await import('../packages/agent/src/sessionWriter.ts');
+	for (const reserve of [() => acquireTranscriptWrite(first.sessionPath), () => store.reserveSideInputs(scope)]) {
+		const release = reserve();
+		try { await assert.rejects(cleanup.prepareSessionDeletion(source, cwd), /正在写入/); }
+		finally { release(); }
+		assert.ok(existsSync(source) && existsSync(first.sessionPath));
+		assert.equal(store.getDraft(scope).text, 'pending');
+	}
+
+	await cleanup.prepareSessionDeletion(source, cwd);
+	await cleanup.releaseSessionDeletion(source, false);
+	const added = await viewer.createSideChat(parent, 'after cancellation');
+	const releaseDraft = store.reserveSideInputs(scope);
+	releaseDraft();
+	await cleanup.prepareSessionDeletion(source, cwd);
+	try {
+		assert.throws(() => store.saveDraft({ ...scope, text: 'late', expectedVersion: 1, attachmentIds: [] }), /正在写入/);
+		await assert.rejects(viewer.createSideChat(parent, 'late'), /正在写入/);
+		await unlink(source);
+	} finally {
+		const removed = await cleanup.releaseSessionDeletion(source);
+		assert.ok(removed.includes(first.sessionPath) && removed.includes(added.sessionPath));
+	}
+	assert.equal(existsSync(first.sessionPath), false);
+	assert.equal(existsSync(added.sessionPath), false);
+	await assert.rejects(viewer.createSideChat(parent, 'orphan'), /已被移动或删除/);
+	assert.equal(store.getDraft(scope).text, '');
+	assert.equal(store.getDraft({ cwd: project, sessionPath: join(targetDir, basename(first.sessionPath)) }).text, 'pending');
+});
+
 test('a duplicated transcript in the same project keeps the side chats', async t => {
 	const { cwd, main, source, project, first } = await setup(t);
 	await writeFile(join(dirname(source), 'copy.jsonl'), await readFile(source, 'utf8'));

@@ -17,7 +17,12 @@ export function SessionInfoPanel({ returnFocus, onClose }: { returnFocus: HTMLEl
 	const { t, locale } = useT();
 	const bridge = useChatStore((s) => s.bridge);
 	const sessionId = useChatStore((s) => s.sessionId);
-	const [stats, setStats] = useState<UiSessionStats | null>(null);
+	const navigating = useChatStore((s) => s.navigationPending || s.sessionLoading);
+	// A project move can preserve the ID, and a branch switch preserves
+	// the path too. Drop the nested trace before it can reuse the old cursor.
+	const scope = useChatStore((s) => JSON.stringify([s.cwd, s.sessionPath, s.sessionId, s.historyGeneration]));
+	const [sample, setSample] = useState<{ scope: string; value: UiSessionStats } | null>(null);
+	const stats = !navigating && sample?.scope === scope ? sample.value : null;
 	const [explore, setExplore] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const ref = useRef<HTMLDialogElement>(null);
@@ -32,15 +37,20 @@ export function SessionInfoPanel({ returnFocus, onClose }: { returnFocus: HTMLEl
 		};
 	}, [returnFocus]);
 	useEffect(() => {
-		if (!bridge) return;
-		let active = true;
-		setStats(null);
+		setExplore(false);
+		setSample(null);
 		setError(null);
+		if (!bridge || navigating || !sessionId) return;
+		let active = true;
 		void bridge.getSessionStats()
-			.then((value) => { if (active) setStats(value); })
+			.then((value) => {
+				if (!active) return;
+				if (value.sessionId !== sessionId) { setError(t('metrics.loadFailed')); return; }
+				setSample({ scope, value });
+			})
 			.catch((cause: unknown) => { if (active) setError(cause instanceof Error ? cause.message : String(cause)); });
 		return () => { active = false; };
-	}, [bridge, sessionId]);
+	}, [bridge, sessionId, scope, navigating]);
 	const row = (label: string, value: string) => <div className="pd-session-info-row"><span>{label}</span><strong>{value}</strong></div>;
 	const tokens = (n: number) => stats?.partialTokens ? (n ? '≥' + n.toLocaleString(locale) : '—') : formatTokens(n, locale);
 	return createPortal(<dialog ref={ref} className="pd-session-info" role="dialog" aria-modal="true" aria-labelledby={titleId} onCancel={(event) => { event.preventDefault(); onClose(); }} onKeyDown={(event) => event.stopPropagation()}>

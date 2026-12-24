@@ -315,6 +315,19 @@ test('a delayed poll cannot resurrect a result already delivered and pruned by i
 	assert.equal(sent.length, 1);
 });
 
+test('expired receipts do not keep a stale viewer from moving the conversation', t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-stale-move-'));
+	const viewer = new BackgroundTaskManager(), owner = new BackgroundTaskManager();
+	t.after(() => { viewer.clear(); owner.clear(); rmSync(root, { recursive: true }); });
+	const stale = task(viewer, 'test', root);
+	const file = join(root, '.pi-desktop-background-tasks', 'test.json');
+	assert.throws(() => viewer.assertMovable('test', root), /待投递/);
+	writeFileSync(file, JSON.stringify([{ ...stale, delivered: true, endedAt: 1 }]));
+	owner.prune('test', root);
+	viewer.assertMovable('test', root);
+	assert.deepEqual(viewer.currentRecords('test'), []);
+});
+
 test('a stale batch cannot block fresh results after another host expires its history', async t => {
 	const root = mkdtempSync(join(tmpdir(), 'pi-notification-stale-'));
 	const owner = new BackgroundTaskManager({ retryFirstMs: 5, retryMaxMs: 10 }), other = new BackgroundTaskManager();
@@ -333,6 +346,17 @@ test('a stale batch cannot block fresh results after another host expires its hi
 	assert.deepEqual(owner.currentRecords('test').map(item => item.taskId), [fresh.taskId]);
 });
 
+function failRegistryWrite(t, file, operation) {
+	const rename = fs.renameSync;
+	const fail = t.mock.method(fs, 'renameSync', (from, to) => {
+		if (to === file) throw new Error('temporary conflict');
+		return rename(from, to);
+	});
+	syncBuiltinESMExports();
+	try { operation(); }
+	finally { fail.mock.restore(); syncBuiltinESMExports(); }
+}
+
 test('a failed registry rewrite cannot remove a retained log or its in-memory history', t => {
 	const root = mkdtempSync(join(tmpdir(), 'pi-notification-prune-write-'));
 	const manager = new BackgroundTaskManager();
@@ -343,14 +367,7 @@ test('a failed registry rewrite cannot remove a retained log or its in-memory hi
 	writeFileSync(record.logFile, 'original');
 	writeFileSync(file, JSON.stringify([{ ...record, delivered: true, endedAt: 1 }]));
 	manager.adopt('test', root);
-	const rename = fs.renameSync;
-	const fail = t.mock.method(fs, 'renameSync', (from, to) => {
-		if (to === file) throw new Error('temporary conflict');
-		return rename(from, to);
-	});
-	syncBuiltinESMExports();
-	try { manager.prune('test', root); }
-	finally { fail.mock.restore(); syncBuiltinESMExports(); }
+	failRegistryWrite(t, file, () => manager.prune('test', root));
 	assert.equal(readFileSync(record.logFile, 'utf8'), 'original');
 	assert.equal(manager.currentRecords('test').length, 1);
 	manager.prune('test', root);
@@ -429,6 +446,72 @@ test('an unreadable registry survives settlement and a later retry retains unrel
 	await waitFor(() => disk().some(row => row.exitCode === 7));
 	assert.equal(disk().length, 2);
 	assert.equal(disk().filter(row => row.status === 'running').length, 1);
+});
+
+test('a running task retries a failed initial registration without sending a result', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-register-'));
+	const manager = new BackgroundTaskManager({ retryFirstMs: 5 });
+	t.after(() => { manager.clear(); rmSync(root, { recursive: true }); });
+	const file = join(root, '.pi-desktop-background-tasks', 'test.json');
+	const child = new EventEmitter(), sent = [];
+	manager.attach('test', { isIdle: () => true, notify() {}, prompt: async text => sent.push(text), receipt: () => 'written' });
+	failRegistryWrite(t, file, () => {
+		manager.start({ sessionId: 'test', sessionDir: root, cwd: root, command: 'fixture' }, () => ({ child, pid: process.pid }));
+		assert.equal(fs.existsSync(file), false);
+		assert.throws(() => manager.assertMovable('test', root), /待投递/);
+	});
+	await waitFor(() => fs.existsSync(file));
+	assert.equal(JSON.parse(readFileSync(file, 'utf8'))[0].status, 'running');
+	assert.deepEqual(sent, []);
+	child.emit('exit', 0);
+	await waitFor(() => JSON.parse(readFileSync(file, 'utf8'))[0].delivered);
+	assert.equal(sent.length, 1);
+});
+
+test('a brief conflict after queue removal retries only the receipt, without another wake', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-cancel-'));
+	const manager = new BackgroundTaskManager({ retryFirstMs: 5 });
+	t.after(() => { manager.clear(); rmSync(root, { recursive: true }); });
+	const sent = [], warnings = [];
+	let locked = false, state = 'queued';
+	manager.attach('test', {
+		isIdle: () => true, notify: (_, text) => warnings.push(text), prompt: async text => sent.push(text),
+		receipt: () => state, acquireWrite() { if (locked) throw new Error('busy'); return () => {}; },
+	});
+	const record = task(manager, 'test', root);
+	await waitFor(() => sent.length === 1);
+	state = 'cancelled';
+	locked = true;
+	manager.reconcile('test', record.notificationId);
+	locked = false;
+	await waitFor(() => record.notificationCancelled || warnings.length);
+	assert.deepEqual(warnings, []);
+	manager.assertMovable('test', root);
+	assert.equal(sent.length, 1);
+});
+
+test('a verification retry cannot resend a wake still waiting for its first append', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-pending-'));
+	const manager = new BackgroundTaskManager({ retryFirstMs: 5 });
+	t.after(() => { manager.clear(); rmSync(root, { recursive: true }); });
+	const sent = [], warnings = [];
+	let checks = 0, state = 'queued';
+	manager.attach('test', {
+		isIdle: () => true, notify: (_, text) => warnings.push(text), prompt: async text => sent.push(text),
+		receipt() { if (++checks === 2) throw new Error('busy'); return state; },
+	});
+	const record = task(manager, 'test', root);
+	await waitFor(() => checks === 1);
+	const id = record.notificationId;
+	state = 'missing';
+	manager.reconcile('test', id);
+	await waitFor(() => checks >= 3 || warnings.length);
+	assert.equal(record.notificationId, id);
+	state = 'written';
+	manager.reconcile('test', id);
+	assert.equal(record.delivered, true);
+	assert.deepEqual(warnings, []);
+	assert.equal(sent.length, 1);
 });
 
 test('a brief lock conflict during adoption does not strand an already written receipt', async t => {

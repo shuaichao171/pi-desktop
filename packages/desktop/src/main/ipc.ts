@@ -3023,6 +3023,20 @@ export function registerIpc(options: {
 			throw error;
 		} finally { releaseMovingParent(target); }
 	}));
+	async function releaseConversationDeletion(target: string, removed: boolean): Promise<void> {
+		const children = await agentService.releaseSessionDeletion(target, removed);
+		// A duplicate parent may still own some children. Clear desktop state
+		// only for confirmed removals, and skip any path recreated meanwhile.
+		if (!removed || !children) return;
+		for (const path of children) {
+			try { await stat(path); }
+			catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== 'ENOENT') continue;
+				conversationBranchStore().clear(path);
+				sideQuestionStore().clear(path);
+			}
+		}
+	}
 	async function deleteConversationFile(target: string, cleanup?: UiSessionMoveCleanup, move?: MovingParent): Promise<void> {
 		requireSessionNotHosted(target, '再删除');
 		const owner = await sessionDeletionOwner(target);
@@ -3033,6 +3047,7 @@ export function registerIpc(options: {
 		const sessionId = await agentService.prepareSessionDeletion(target, owner, cleanup);
 		const retiring = cleanup?.action === 'commit' ? 'source' : 'target';
 		const children = move?.sideChats.map(pair => pair[retiring]) ?? [];
+		let releaseDraft: ((removed: boolean) => void) | undefined;
 		let removed = false;
 		try {
 			// A pane can open while the agent releases its copy; opening one is not queued here.
@@ -3041,6 +3056,7 @@ export function registerIpc(options: {
 			if (move) {
 				if (!move.checkQuestions) throw new Error('会话转移尚未准备好，请稍后再试');
 				move.checkQuestions(retiring);
+				if (retiring === 'target') releaseDraft = inputFeatures?.storage.reserveDraftRollback({ cwd: owner, sessionPath: target }, move.moveId);
 				for (const path of [target, ...children]) retiringQuestions.add(workspaceKey(path));
 			}
 			// Native pi semantics: deleting a conversation unlinks its transcript directly.
@@ -3064,25 +3080,14 @@ export function registerIpc(options: {
 				catch (error) { console.error('Failed to clean up after deleting a session:', error); }
 			}
 		} finally {
-			try {
-				await agentService.releaseSessionDeletion(target, removed);
-				// A duplicate parent can still own these children. Only forget
-				// their desktop state after the agent actually removed the files.
-				if (removed) for (const path of children) {
-					try { await stat(path); }
-					catch (error) {
-						if ((error as NodeJS.ErrnoException).code !== 'ENOENT') continue;
-						conversationBranchStore().clear(path);
-						sideQuestionStore().clear(path);
-					}
-				}
-			}
+			try { await releaseConversationDeletion(target, removed); }
 			catch (error) {
 				if (!removed || cleanup) throw error;
 				// Leftover side chat files must not report the deletion as failed either.
 				console.error('Failed to remove the side chats of a deleted session:', error);
 			} finally {
 				if (move) for (const path of [target, ...children]) retiringQuestions.delete(workspaceKey(path));
+				releaseDraft?.(removed);
 			}
 		}
 	}
@@ -3144,7 +3149,7 @@ export function registerIpc(options: {
 						sideQuestionStore().clear(target);
 					} finally {
 						releaseMovingParent(target);
-						await agentService.releaseSessionDeletion(target, removed);
+						await releaseConversationDeletion(target, removed);
 					}
 				} catch (cause) {
 					if (outcomesByKey.get(key)?.ok) {
@@ -3348,8 +3353,8 @@ export function registerIpc(options: {
 		} catch (cause) {
 			settled = { ...base, status: 'error', error: cause instanceof Error ? cause.message : String(cause), finishedAt: Date.now() };
 		}
-		// A delete that raced the run wins: never resurrect a removed record.
-		if (sideQuestionStore().list(sessionPath).some((item) => item.id === ask.id)) {
+		// Re-asks reuse the card id. Only the exact pending record can settle it.
+		if (sideQuestionStore().list(sessionPath).includes(base)) {
 			sideQuestionStore().record(sessionPath, settled);
 			broadcastSideQuestions(sessionPath);
 		}

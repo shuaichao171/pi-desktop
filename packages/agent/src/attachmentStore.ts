@@ -19,7 +19,7 @@ export function atomicInputJson(path: string, value: unknown): void {
 	}
 	finally { if (existsSync(temp)) unlinkSync(temp); }
 }
-type Owner = { scope: string; refs: UiStoredAttachment[]; updated: number; version: number; text?: string; expires?: number };
+type Owner = { scope: string; refs: UiStoredAttachment[]; updated: number; version: number; text?: string; expires?: number; moveId?: string };
 export function validateStoredAttachment(value: UiAttachment): string {
 	if (!value || !['image', 'text'].includes(value.kind) || typeof value.name !== 'string' || value.name.length > 200 || typeof value.mimeType !== 'string' || value.mimeType.length > 200) throw new Error('附件信息无效');
 	if (value.kind === 'image' ? typeof value.data !== 'string' || !value.data || !/^image\/(png|jpeg|webp|gif|bmp|avif)$/.test(value.mimeType) || !/^[A-Za-z0-9+/]*={0,2}$/.test(value.data) : typeof value.text !== 'string') throw new Error('附件内容无效');
@@ -45,8 +45,14 @@ export class AttachmentStore {
 	private blob(id: string): string { if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('附件身份无效'); return join(this.blobs, `${id}.json`); }
 	/** Draft uploads live in the desktop process, independently of the SDK writer. */
 	reserveSideInputs(scope: UiInputScope): () => void {
-		if (!scope.sessionPath || basename(dirname(dirname(scope.sessionPath))) !== 'side-chats') return () => {};
-		return acquireTranscriptWrite(join(this.owners, inputScopeKey(scope) + '.draft'));
+		return this.reserveDraftWrite(scope, true);
+	}
+	/** Separate desktop processes share draft files. Keep the established
+	 * side-chat lease and key main draft leases to the attachment store. */
+	private reserveDraftWrite(scope: UiInputScope, sideOnly = false): () => void {
+		const side = scope.sessionPath && basename(dirname(dirname(scope.sessionPath))) === 'side-chats';
+		if (sideOnly && !side) return () => {};
+		return acquireTranscriptWrite(join(this.owners, inputScopeKey(scope) + '.draft'), side ? undefined : join(this.root, 'writers'));
 	}
 	scopeDigest(scope: UiInputScope): string {
 		const key = inputScopeKey(scope);
@@ -109,14 +115,39 @@ export class AttachmentStore {
 		return { version: record.version, text: record.text ?? '', attachments: record.refs, missing: record.refs.filter((ref) => !existsSync(this.blob(ref.id))).map((ref) => ref.id) };
 	}
 	saveDraft(request: UiSaveInputDraft): UiInputDraft {
-		const release = this.reserveSideInputs(request);
+		const release = this.reserveDraftWrite(request);
 		try { return this.saveOwnedDraft(request); }
 		finally { release(); }
+	}
+	/** Keep an independently edited copy accessible. While its transcript
+	 * is being removed, do not accept a deferred autosave from another pane. */
+	reserveDraftRollback(scope: UiInputScope, moveId: string): (removed: boolean) => void {
+		const unlock = this.reserveDraftWrite(scope);
+		try {
+			const key = `draft:${inputScopeKey(scope)}`;
+			const current = this.owner(key);
+			if (current && current.moveId !== moveId && (current.text || current.refs.length)) {
+				throw new Error('项目副本已有独立草稿，已保留两份会话，请核对');
+			}
+			return removed => {
+				try { if (removed && current?.moveId === moveId) this.release(key); }
+				finally { unlock(); }
+			};
+		} catch (error) { unlock(); throw error; }
 	}
 	private saveOwnedDraft(request: UiSaveInputDraft): UiInputDraft {
 		if (typeof request.text !== 'string' || request.text.length > 200_000 || !Array.isArray(request.attachmentIds) || request.attachmentIds.length > 12) throw new Error('草稿内容超过限制');
 		const owner = `draft:${inputScopeKey(request)}`, current = this.owner(owner);
 		if (request.expectedVersion !== (current?.version ?? 0)) throw new Error('草稿已被其他窗口修改，请重新读取后合并');
+		if (request.moveId !== undefined) {
+			if (typeof request.moveId !== 'string' || !request.moveId || request.moveId.length > 128) throw new Error('会话转移标识无效');
+			// A retry may encounter the identical copy from an earlier attempt.
+			if (current && current.moveId !== request.moveId && (current.text || current.refs.length)
+				&& (current.text !== request.text || current.refs.length !== request.attachmentIds.length
+					|| current.refs.some((ref, i) => ref.id !== request.attachmentIds[i]))) {
+				throw new Error('项目副本已有独立草稿，已停止覆盖');
+			}
+		}
 		// Drafts are saved while typing. Attachments this draft already owns were validated when
 		// first saved, and read() verifies them again before use: do not re-hash up to 12 blobs per save.
 		const owned = new Map(current?.refs.map((ref) => [ref.id, ref]));
@@ -125,7 +156,7 @@ export class AttachmentStore {
 			if (saved && statSync(this.blob(id), { throwIfNoEntry: false })?.size === saved.size) return saved;
 			const attachment = this.read(request, id); return { id, version: 1 as const, kind: attachment.kind, name: attachment.name, mimeType: attachment.mimeType, size: statSync(this.blob(id)).size };
 		});
-		atomicInputJson(this.ownerPath(owner), { scope: inputScopeKey(request), refs, text: request.text, updated: Date.now(), version: (current?.version ?? 0) + 1 });
+		atomicInputJson(this.ownerPath(owner), { scope: inputScopeKey(request), refs, text: request.text, moveId: request.moveId, updated: Date.now(), version: (current?.version ?? 0) + 1 });
 		return { version: (current?.version ?? 0) + 1, text: request.text, attachments: refs, missing: [] };
 	}
 	release(owner: string): void { try { unlinkSync(this.ownerPath(owner)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; } }

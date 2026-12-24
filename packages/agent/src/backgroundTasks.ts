@@ -393,7 +393,7 @@ interface TrackedTask {
 	deliverTimer?: ReturnType<typeof setTimeout>;
 	deliverStartedAt?: number;
 	deliverAttempts?: number;
-	pendingExit?: boolean;
+	pendingSave?: boolean;
 	registryFailures?: number;
 	/** Consecutive hooks.prompt rejections (busy retries excluded). */
 	promptFailures?: number;
@@ -450,8 +450,10 @@ export class BackgroundTaskManager {
 		const pending = (record: BackgroundTaskRecord) => record.sessionId === sessionId && !finished(record);
 		const saved = readRegistry(path);
 		if (!saved || saved.some(record => record.sessionId !== sessionId)) throw new Error('无法核对后台任务记录，已停止转移，请保留原会话');
+		const owner = this.forSession(sessionId, sessionDir);
+		if (existsSync(path) && owner.forgetPruned(path, saved)) owner.emitChange(sessionId);
 		const completed = new Set(saved.filter(finished).map(record => record.taskId));
-		if (saved.some(pending) || this.forSession(sessionId, sessionDir).currentRecords(sessionId).some(record => pending(record) && !completed.has(record.taskId))) {
+		if (saved.some(pending) || owner.currentRecords(sessionId).some(record => pending(record) && !completed.has(record.taskId))) {
 			throw new Error('此会话仍有后台任务或待投递结果，请等待任务结束并处理通知后再转移');
 		}
 	}
@@ -516,10 +518,10 @@ export class BackgroundTaskManager {
 		this.rearmPending(sessionId, 0);
 	}
 
-	/** Restart delivery of settled-but-undelivered tasks with a fresh retry budget. */
+	/** Retry unsaved registrations and restart delivery with a fresh retry budget. */
 	private rearmPending(sessionId: string, delayMs: number): void {
 		for (const task of this.tasks.values()) {
-			if (task.record.sessionId !== sessionId || task.record.status === 'running' || finished(task.record)) continue;
+			if (task.record.sessionId !== sessionId || (task.record.status === 'running' && task.registered) || finished(task.record)) continue;
 			task.deliverStartedAt = undefined;
 			task.deliverAttempts = 0;
 			task.promptFailures = 0;
@@ -563,6 +565,10 @@ export class BackgroundTaskManager {
 		const tracked: TrackedTask = { record, registryPath, child, registered: false };
 		this.tasks.set(taskId, tracked);
 		tracked.registered = this.persist(tracked);
+		if (!tracked.registered) {
+			tracked.pendingSave = true;
+			this.scheduleDelivery(taskId, this.timing.retryFirstMs);
+		}
 		this.emitChange(request.sessionId);
 		child.once('exit', (code, signal) => { this.settle(taskId, code, { signal: signal ?? undefined }); });
 		// 启动后才出现的 spawn 错误（通常不会再有 exit 事件）：按失败结算，settle 本身幂等。
@@ -586,32 +592,28 @@ export class BackgroundTaskManager {
 		tracked.pollTimer = undefined;
 		if (tracked.stopPollTimer) clearTimeout(tracked.stopPollTimer);
 		tracked.stopPollTimer = undefined;
-		this.saveExit(tracked);
+		tracked.registryFailures = 0;
+		this.saveTask(tracked);
 		this.emitChange(tracked.record.sessionId);
 		this.scheduleDelivery(taskId, 0);
 		return tracked.record;
 	}
 
-	// A paused or capped notification still needs a durable exit code. Retry
-	// under the same writer lease before consulting the notification policy.
-	private saveExit(tracked: TrackedTask): void {
+	// Retry registration and exit persistence under the same writer lease,
+	// even when the notification policy is paused or capped.
+	private saveTask(tracked: TrackedTask): void {
 		let release: (() => void) | undefined;
 		try {
 			release = this.hooks.get(tracked.record.sessionId)?.acquireWrite?.();
-			tracked.pendingExit = !this.persist(tracked);
-			if (!tracked.pendingExit) tracked.registered = true;
+			tracked.pendingSave = !this.persist(tracked);
+			if (!tracked.pendingSave) tracked.registered = true;
 		} catch {
-			tracked.pendingExit = true;
+			tracked.pendingSave = true;
 		} finally { release?.(); }
 	}
 
-	/** Adopt persisted tasks on session attach: re-arm running ones, deliver parked notifications. */
-	adopt(sessionId: string, sessionDir: string): void {
-		const path = registryFile(sessionDir, sessionId);
-		if (!existsSync(path)) return;
-		const records = readRegistry(path);
-		if (!records) return;
-		const pendingIds = new Set<string>();
+	/** Only a successfully registered task can have been pruned by another host. */
+	private forgetPruned(path: string, records: BackgroundTaskRecord[]): boolean {
 		let changed = false;
 		const retained = new Set(records.map(record => record.taskId));
 		for (const task of this.tasks.values()) {
@@ -621,6 +623,17 @@ export class BackgroundTaskManager {
 				changed = true;
 			}
 		}
+		return changed;
+	}
+
+	/** Adopt persisted tasks on session attach: re-arm running ones, deliver parked notifications. */
+	adopt(sessionId: string, sessionDir: string): void {
+		const path = registryFile(sessionDir, sessionId);
+		if (!existsSync(path)) return;
+		const records = readRegistry(path);
+		if (!records) return;
+		const pendingIds = new Set<string>();
+		let changed = this.forgetPruned(path, records);
 		for (const record of records) {
 			if (record.sessionId !== sessionId) continue;
 			if (record.notificationId && !finished(record)) pendingIds.add(record.notificationId);
@@ -628,7 +641,7 @@ export class BackgroundTaskManager {
 			if (existing) {
 				// A poller may finish delivery before the owner gets its exit event
 				// or retries its write. Keep the owner alive to publish the real code.
-				if (existing.child && (existing.pendingExit || existing.record.status === 'running') && record.exitedOffline) continue;
+				if (existing.child && (existing.pendingSave || existing.record.status === 'running') && record.exitedOffline) continue;
 				// The original host can record the actual exit code while this viewer is
 				// still polling. A paused result may have no notification id yet.
 				const settledElsewhere = !existing.child && existing.record.status === 'running' && record.status !== 'running';
@@ -639,7 +652,7 @@ export class BackgroundTaskManager {
 					if (existing.pollTimer) clearInterval(existing.pollTimer);
 					if (existing.stopPollTimer) clearTimeout(existing.stopPollTimer);
 					existing.record = record;
-					existing.pendingExit = false;
+					existing.pendingSave = false;
 					if (!finished(record) && !record.notificationId) this.scheduleDelivery(record.taskId, 0);
 					changed = true;
 				}
@@ -816,10 +829,15 @@ export class BackgroundTaskManager {
 		return this.saveHistory(tracked.registryPath, records, expired);
 	}
 
-	private retryRegistry(tracked: TrackedTask): boolean {
+	private retryRegistry(tracked: TrackedTask, verifyOnly?: string): boolean {
 		tracked.registryFailures = (tracked.registryFailures ?? 0) + 1;
 		if (tracked.registryFailures >= MAX_PROMPT_FAILURES) return false;
-		this.scheduleDelivery(tracked.record.taskId, this.timing.retryFirstMs);
+		if (verifyOnly) {
+			// Queue removal or append can race a writer. Retry the same check
+			// without treating a missing receipt as permission to send again.
+			if (tracked.deliverTimer) clearTimeout(tracked.deliverTimer);
+			tracked.deliverTimer = setTimeout(() => this.reconcile(tracked.record.sessionId, verifyOnly), this.timing.retryFirstMs);
+		} else this.scheduleDelivery(tracked.record.taskId, this.timing.retryFirstMs);
 		return true;
 	}
 
@@ -832,14 +850,14 @@ export class BackgroundTaskManager {
 		const tracked = this.tasks.get(taskId);
 		if (!tracked || finished(tracked.record)) return;
 		if (tracked.deliverTimer) clearTimeout(tracked.deliverTimer);
-		tracked.deliverStartedAt ??= Date.now();
+		if (tracked.record.status !== 'running') tracked.deliverStartedAt ??= Date.now();
 		tracked.deliverTimer = setTimeout(() => { void this.deliver(taskId); }, delayMs);
 	}
 
 	/** Settled, undelivered tasks of a session, oldest first; `first` leads the batch. */
 	private undeliveredBatch(sessionId: string, first: TrackedTask): TrackedTask[] {
 		const others = [...this.tasks.values()]
-			.filter((task) => task !== first && !task.pendingExit && task.record.sessionId === sessionId && task.record.status !== 'running' && !finished(task.record) && !task.record.notificationId)
+			.filter((task) => task !== first && !task.pendingSave && task.record.sessionId === sessionId && task.record.status !== 'running' && !finished(task.record) && !task.record.notificationId)
 			.sort((a, b) => (a.record.endedAt ?? 0) - (b.record.endedAt ?? 0));
 		return [first, ...others];
 	}
@@ -888,7 +906,7 @@ export class BackgroundTaskManager {
 		atomicInputJson(path, records);
 		for (const [task, record] of updates) {
 			syncRecord(task.record, record);
-			task.pendingExit = false;
+			task.pendingSave = false;
 			task.registryFailures = 0;
 			if (task.deliverTimer) clearTimeout(task.deliverTimer);
 			task.deliverTimer = undefined;
@@ -926,7 +944,7 @@ export class BackgroundTaskManager {
 			} finally { release?.(); }
 		} catch (error) {
 			// A viewer may have opened while the previous writer was still closing.
-			if (recoverMissing && this.retryRegistry(batch[0]!)) return;
+			if (this.retryRegistry(batch[0]!, recoverMissing ? undefined : id)) return;
 			hooks.notify('warning', `后台任务通知回执待核对：${String(error)}`);
 		}
 	}
@@ -936,10 +954,10 @@ export class BackgroundTaskManager {
 		if (!tracked || finished(tracked.record)) return;
 		const hooks = this.hooks.get(tracked.record.sessionId);
 		if (!hooks) return; // Session not loaded: stay pending in the registry.
-		if (tracked.pendingExit) {
-			this.saveExit(tracked);
-			if (tracked.pendingExit) {
-				if (!this.retryRegistry(tracked)) hooks.notify('warning', '后台任务结束状态未保存，请重新打开会话核对。');
+		if (tracked.pendingSave) {
+			this.saveTask(tracked);
+			if (tracked.pendingSave) {
+				if (!this.retryRegistry(tracked)) hooks.notify('warning', '后台任务状态未保存，请重新打开会话核对。');
 				return;
 			}
 			tracked.registryFailures = 0;
@@ -947,6 +965,7 @@ export class BackgroundTaskManager {
 			if (!this.tasks.has(taskId) || finished(tracked.record)) return;
 		}
 		const { record } = tracked;
+		if (record.status === 'running') return;
 		// 同会话已有一次投递在等确认：它的批次可能已含本任务，稍后再看，避免重复投递。
 		if (this.delivering.has(record.sessionId)) {
 			this.scheduleDelivery(taskId, this.timing.retryFirstMs);

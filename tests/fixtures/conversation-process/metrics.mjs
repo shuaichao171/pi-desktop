@@ -12,7 +12,8 @@ export default async function metrics(review) {
       {id:'prompt',role:'user',runId:run.id,status:'done',order:0,text:'检查构建结果。'},
       {id:'reply',role:'assistant',runId:run.id,status:'done',order:1,text:'构建通过。'}
     ],historyTotal:2,activities:[]});
-    fixture.sessionStats = { sessionId: snapshot.sessionId, tokens: {input:3000,output:120,cacheRead:500,cacheWrite:60,total:3680},
+    fixture.sessionStats = { sessionId: snapshot.sessionId, userMessages:1, assistantMessages:1, toolCalls:1, toolResults:1, totalMessages:3,
+      tokens: {input:3000,output:120,cacheRead:500,cacheWrite:60,total:3680},
       timing:{sampledAt: Date.now(), durationMs: 50000, running: false, latestRun: {
         id:run.id, durationMs:21000, running:false, outputTokens:100, toolMs:18000,
         usage:{input:1200,cacheRead:420,cacheWrite:12,cost:0.005},
@@ -115,4 +116,52 @@ export default async function metrics(review) {
   await review.assert('!document.querySelector(".pd-stats-page [role=alert]") && document.querySelector(".pd-stat-trace li").textContent.includes("step-61")', 'Retry loads the requested page and clears the error');
   await review.evaluate('document.querySelector(".pd-stat-trace nav").scrollIntoView({block:"end"})');
   await review.screenshot('metrics-page-retry');
+  await review.key('Escape');
+  await review.waitFor('!document.querySelector(".pd-stats-page")');
+
+  // The title menu owns a second entry point. A moved copy keeps the same
+  // session ID, and branch navigation keeps both ID and file path.
+  await review.viewport(1100, 860);
+  await review.click('.pd-conversation-header-menu');
+  await review.waitFor('!!document.querySelector(".pd-sidebar-popover[role=menu]")');
+  await review.clickText('.pd-sidebar-popover[role="menu"] .pd-menu-item', '统计信息');
+  const count = 'document.querySelector(".pd-session-info-row strong")?.textContent';
+  await review.waitFor(count + ' === "1"');
+  await review.click('.pd-session-info .pd-metrics-explore');
+  await review.waitFor('document.querySelectorAll(".pd-stat-summary").length === 2');
+  await review.evaluate(`(() => {
+    const f = window.__modelReview;
+    f.snapshot.sessionPath += '.copy';
+    f.sessionStats.userMessages = 2;
+    f.emitAgent({...structuredClone(f.snapshot), type:'ready'});
+  })()`);
+  await review.waitFor(count + ' === "2" && !document.querySelector(".pd-stats-page")');
+  await review.click('.pd-session-info .pd-metrics-explore');
+  await review.waitFor('document.querySelectorAll(".pd-stat-summary").length === 2');
+  await review.evaluate(`(() => {
+    const f = window.__modelReview;
+    f.emitAgent({...structuredClone(f.snapshot), type:'ready', resync:true});
+  })()`);
+  await review.settle();
+  await review.assert('document.querySelectorAll(".pd-stat-summary").length === 2', 'A settled turn on the same branch keeps the trace dialog open');
+  await review.evaluate(`(() => {
+    const f = window.__modelReview, original = window.piDesktop.getSessionStats;
+    window.piDesktop.getSessionStats = async request => {
+      const result = await original(request);
+      if (request?.trace) await new Promise(resolve => { f.releaseOldTrace = resolve; });
+      return result;
+    };
+  })()`);
+  await review.click('.pd-stat-summary');
+  await review.waitFor('!!window.__modelReview.releaseOldTrace');
+  await review.evaluate(`(() => {
+    const f = window.__modelReview;
+    f.snapshot.messages[1].id = 'sibling-reply';
+    f.emitAgent({...structuredClone(f.snapshot), type:'ready'});
+  })()`);
+  await review.waitFor('!document.querySelector(".pd-stats-page") && !!document.querySelector(".pd-session-info-body")');
+  await review.evaluate('window.__modelReview.releaseOldTrace()');
+  await review.settle();
+  await review.assert(count + ' === "2" && !document.querySelector(".pd-stats-page")', 'A late trace from the previous branch does not reopen the page');
+  await review.screenshot('metrics-refreshed-header');
 }

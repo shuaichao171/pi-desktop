@@ -22,7 +22,11 @@ export interface UiStoredAttachment {
 	id: string; version: 1; kind: 'image' | 'text'; name: string; mimeType: string; size: number;
 }
 export interface UiInputDraft { version: number; text: string; attachments: UiStoredAttachment[]; missing: string[] }
-export interface UiSaveInputDraft extends UiInputScope { expectedVersion: number; text: string; attachmentIds: string[] }
+export interface UiSaveInputDraft extends UiInputScope {
+	expectedVersion: number; text: string; attachmentIds: string[];
+	/** Only a staged copy belongs to a pending conversation move. */
+	moveId?: string;
+}
 export interface UiSubmitInput {
 	id: string; sessionId: string; text: string; behavior?: 'steer' | 'followUp'; attachments?: UiAttachment[];
 	/** Picker choices made while a new conversation was still preparing; applied to the target session before its first prompt. */

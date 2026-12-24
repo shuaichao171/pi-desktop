@@ -378,6 +378,36 @@ test('foreground handoff includes edits made while the previous draft is being v
 	assert.deepEqual(calls.at(-1), ['delete', source]);
 });
 
+for (const when of ['before the move', 'during attachment staging', 'during the save']) {
+	test(`a project move preserves an independent draft written ${when}`, async t => {
+		const { bridge, calls } = fixture();
+		const storage = attachDraftStorage(t, bridge);
+		const other = { ...note, text: 'independent attachment' };
+		const writeOther = () => {
+			const ref = storage.put(to, other);
+			storage.saveDraft({ ...to, expectedVersion: 0, text: 'Other window', attachmentIds: [ref.id] });
+		};
+		if (when === 'before the move') writeOther();
+		const method = when === 'during the save' ? 'saveInputDraft' : 'putInputAttachment';
+		const original = bridge[method];
+		bridge[method] = async (...args) => {
+			bridge[method] = original;
+			if (when !== 'before the move') writeOther();
+			return original(...args);
+		};
+		await useChatStore.getState().send(project + ' 审查项目');
+		await tick();
+		useChatStore.getState().acceptProjectOffer();
+		await tick();
+		const saved = storage.getDraft(to);
+		assert.equal(saved.text, 'Other window');
+		assert.deepEqual(saved.attachments.map(ref => storage.read(to, ref.id)), [other]);
+		assert.equal(storage.getDraft(from).text, 'Next turn');
+		assert.equal(calls.some(([kind, path]) => kind === 'delete' && path === source), false);
+		assert.equal(useChatStore.getState().projectOffer?.state, 'failed');
+	});
+}
+
 for (const problem of ['save', 'wrong text', 'lost attachment', 'unreadable attachment', 'cleared while reading']) {
 	test(`a failed draft handoff (${problem}) keeps the source and rolls back the staged copy`, async t => {
 		const { bridge, calls } = fixture();

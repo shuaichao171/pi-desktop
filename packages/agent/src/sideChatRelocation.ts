@@ -73,22 +73,39 @@ async function childFiles(parent: UiSideChatParent): Promise<string[]> {
 	}
 }
 
-/**
- * Remove the side chats of a conversation that has just been deleted for good.
- * Only verified children of this parent in this project are touched: the same
- * conversation may also exist, with its own side chats, in another project.
- */
-export async function removeSideChats(parent: UiSideChatParent): Promise<void> {
+/** Manual cleanup after an interrupted handoff has no live move to hold these leases.
+ * Reserve before the parent is unlinked, and never expand the deletion set afterwards. */
+export async function reserveSideChatDeletion(parent: UiSideChatParent) {
+	const releases = [reserveSideChatDirectory(parent)];
+	const release = () => { while (releases.length) releases.pop()!(); };
+	const paths: string[] = [];
+	try {
+		for (const sessionPath of await childFiles(parent)) {
+			try { await requireSideChatFile(parent, sessionPath); }
+			catch { continue; /* Damaged or foreign files are not ours to delete. */ }
+			releases.push(acquireTranscriptWrite(sessionPath));
+			releases.push(reserveSideChatInputs({ cwd: parent.cwd, sessionPath }));
+			paths.push(sessionPath);
+		}
+		return { paths, release };
+	} catch (error) { release(); throw error; }
+}
+
+/** Recheck the identity of each reserved child before removing it. */
+export async function removeSideChats(parent: UiSideChatParent, paths: readonly string[]): Promise<string[]> {
 	const errors: unknown[] = [];
-	for (const sessionPath of await childFiles(parent)) {
+	const removed: string[] = [];
+	for (const sessionPath of paths) {
 		try { await requireSideChatFile(parent, sessionPath); }
 		catch { continue; /* Damaged or foreign files are not ours to delete. */ }
 		try {
 			await unlink(sessionPath);
+			removed.push(sessionPath);
 			removeSideChatInputs({ cwd: parent.cwd, sessionPath });
 		} catch (error) { errors.push(error); }
 	}
 	if (errors.length) throw new AggregateError(errors, '对话已删除，但它的部分侧边聊天文件未能清理');
+	return removed;
 }
 
 export class SideChatRelocation {
