@@ -34,6 +34,7 @@ interface StoredState extends UiAutomationSnapshot { version: 1 }
 interface ActiveRun { controller: AbortController; done: Promise<void>; retryAllowed: boolean }
 interface PendingRunCompletion {
   run: UiAutomationRun;
+  notifyTask?: UiAutomation;
   restoreSchedule?: {
     expected: UiAutomation;
     previous: Pick<UiAutomation, 'lastRunAt' | 'nextRunAt' | 'enabled'>;
@@ -188,9 +189,15 @@ export class AutomationService {
     }
     this.state = next;
     this.notificationRevision = next.revision;
+    const settled = [...this.pendingFinished.values()];
     this.pendingFinished.clear();
     this.storageError = null;
     this.notify();
+    // A later tick or an unrelated edit can be the first successful write.
+    // Publish the original task's result exactly once, only after that write.
+    for (const { run, notifyTask } of settled) if (notifyTask) {
+      try { this.options.onRunFinished?.(run, notifyTask); } catch { /* notifications must never break runs */ }
+    }
   }
 
   async initialize(): Promise<UiAutomationSnapshot> {
@@ -205,8 +212,11 @@ export class AutomationService {
             if (run.dispatchState !== 'not-started') this.countScheduled(next, run);
             run.status = 'interrupted'; run.finishedAt = new Date(this.now()).toISOString();
             run.error = '应用退出时任务尚未完成，请手动重新运行';
+            this.pendingFinished.set(run.id, { run: structuredClone(run) });
           }
-          await this.commit(next);
+          // Retain interrupted completions for the same retry path as live
+          // workers. Only a failed read should prevent polling from starting.
+          await this.commit(next).catch(error => this.report(error));
         }
       })();
     }
@@ -270,9 +280,14 @@ export class AutomationService {
       const next = structuredClone(this.state);
       if (previous) next.automations[next.automations.findIndex((item) => item.id === task.id)] = task;
       else next.automations.push(task);
-      if (!task.enabled) this.cancelDeferred(next, task.id);
+      // A retry stores its occurrence, not a second copy of the command. It
+      // must never pick up a new project, prompt or schedule and run it early.
+      const replaceDispatch = previous && (!sameSchedule || previous.cwd !== task.cwd || previous.prompt !== task.prompt
+        || previous.model?.provider !== task.model?.provider || previous.model?.id !== task.model?.id
+        || previous.thinkingLevel !== task.thinkingLevel || (previous.dispatchRetryLimit ?? 2) !== (task.dispatchRetryLimit ?? 2));
+      if (!task.enabled || replaceDispatch) this.cancelDeferred(next, task.id, task.enabled ? '任务已修改，原派发重试已取消' : undefined);
       await this.commit(next);
-      if (!task.enabled) this.suppressActiveRetries(task.id);
+      if (!task.enabled || replaceDispatch) this.suppressActiveRetries(task.id);
       return this.copy();
     });
   }
@@ -354,12 +369,12 @@ export class AutomationService {
     }
   }
 
-  private cancelDeferred(state: StoredState, taskId: string): boolean {
+  private cancelDeferred(state: StoredState, taskId: string, reason = '任务已停用，派发重试已取消'): boolean {
     let changed = false;
     const pending = [...this.pendingFinished.values()].map(item => item.run);
     for (const run of [...state.runs, ...pending]) if (run.automationId === taskId && run.status === 'retrying') {
       run.status = 'cancelled'; run.finishedAt = new Date(this.now()).toISOString(); run.retryAt = null;
-      run.error = '任务已停用，派发重试已取消'; changed = true;
+      run.error = reason; changed = true;
     }
     return changed;
   }
@@ -379,7 +394,9 @@ export class AutomationService {
     const next = structuredClone(this.state);
     const storedTask = next.automations.find((item) => item.id === task.id)!;
     storedTask.lastRunAt = new Date(now).toISOString();
-    if (trigger === 'schedule' && !retry) {
+    // After sleep a persisted retry can coincide with further missed slots.
+    // Its dispatch is the catch-up. Keep a still-future slot unchanged.
+    if (trigger === 'schedule' && (!retry || (task.nextRunAt && Date.parse(task.nextRunAt) <= now))) {
       storedTask.nextRunAt = nextAutomationRun(task.schedule, task.timeZone, now);
       if (task.schedule.kind === 'once') { storedTask.enabled = false; storedTask.nextRunAt = null; }
     }
@@ -423,11 +440,20 @@ export class AutomationService {
         retryable = object(caught) && caught.retryableDispatch === true && caught.executionStarted === false;
         if (object(caught)) result = caught as Partial<AutomationExecutionResult>;
       }
-      let finishedEntry: UiAutomationRun | null = null;
       await this.serialize(async () => {
         const finished = structuredClone(this.state);
         const entry = finished.runs.find((item) => item.id === run.id)!;
-        const shouldRetry = retryable && this.active.get(run.id)?.retryAllowed !== false && entry.dispatchState === 'not-started' && !controller.signal.aborted && (entry.attempts ?? 1) <= (task.dispatchRetryLimit ?? 2);
+        const canRetry = this.active.get(run.id)?.retryAllowed !== false && !controller.signal.aborted;
+        const restoreSchedule = dispatchDeferred && canRetry && (trigger === 'schedule' || retry) ? {
+          expected: structuredClone(storedTask),
+          previous: { lastRunAt: task.lastRunAt, nextRunAt: task.nextRunAt, enabled: task.enabled },
+        } : undefined;
+        if (retry && restoreSchedule) {
+          // The gate closed during validation. No setup attempt was made.
+          this.pendingFinished.set(entry.id, { run: structuredClone(retry), restoreSchedule });
+          await this.commit(finished); return;
+        }
+        const shouldRetry = retryable && canRetry && entry.dispatchState === 'not-started' && (entry.attempts ?? 1) <= (task.dispatchRetryLimit ?? 2);
         if (shouldRetry) {
           entry.status = 'retrying'; entry.error = error; entry.retryAt = new Date(this.now() + Math.min(300000, 5000 * 2 ** ((entry.attempts ?? 1) - 1))).toISOString();
           this.pendingFinished.set(entry.id, { run: structuredClone(entry) });
@@ -441,19 +467,9 @@ export class AutomationService {
         entry.summary = typeof result.summary === 'string' ? result.summary.slice(0, 4_000) : '';
         entry.sessionId = typeof result.sessionId === 'string' ? result.sessionId.slice(0, 512) : null;
         entry.sessionPath = typeof result.sessionPath === 'string' ? result.sessionPath.slice(0, 32_768) : null;
-        this.pendingFinished.set(entry.id, {
-          run: structuredClone(entry),
-          ...(dispatchDeferred && trigger === 'schedule' && !controller.signal.aborted ? {
-            restoreSchedule: {
-              expected: structuredClone(storedTask),
-              previous: { lastRunAt: task.lastRunAt, nextRunAt: task.nextRunAt, enabled: task.enabled },
-            },
-          } : {}),
-        });
+        this.pendingFinished.set(entry.id, { run: structuredClone(entry), notifyTask: task, restoreSchedule });
         await this.commit(finished);
-        finishedEntry = structuredClone(entry);
       });
-      if (finishedEntry) { try { this.options.onRunFinished?.(finishedEntry, task); } catch { /* notifications must never break runs */ } }
     }).finally(() => { this.active.delete(run.id); });
     this.active.set(run.id, { controller, done, retryAllowed: true });
     void done.catch((error) => this.report(error));
@@ -491,9 +507,18 @@ export class AutomationService {
       if (this.pendingFinished.size || this.storageError) await this.commit(structuredClone(this.state));
       if (this.dispatchBlocker()) return;
       for (const run of this.state.runs.filter(item => item.status === 'retrying' && item.retryAt && Date.parse(item.retryAt) <= this.now())) {
-        if (this.active.size >= MAX_CONCURRENT) break;
+        if (this.active.size >= MAX_CONCURRENT || this.dispatchBlocker()) break;
         const task = this.state.automations.find(item => item.id === run.automationId);
-        if (task) await this.claim(task, run.trigger, run);
+        if (!task) continue;
+        if (run.trigger === 'schedule' && run.scheduledAt && task.misfireGraceMinutes
+          && this.now() - Date.parse(run.scheduledAt) > task.misfireGraceMinutes * 60000) {
+          const next = structuredClone(this.state), entry = next.runs.find(item => item.id === run.id)!;
+          entry.status = 'skipped'; entry.finishedAt = new Date(this.now()).toISOString();
+          entry.retryAt = null; entry.summary = '超过补跑宽限，已跳过'; entry.error = null;
+          if (task.schedule.kind === 'once') next.automations.find(item => item.id === task.id)!.completedAt = entry.finishedAt;
+          await this.commit(next); continue;
+        }
+        await this.claim(task, run.trigger, run);
       }
       const due = this.state.automations.filter((task) => task.enabled && task.nextRunAt && Date.parse(task.nextRunAt) <= this.now())
         .sort((a, b) => Date.parse(a.nextRunAt!) - Date.parse(b.nextRunAt!));

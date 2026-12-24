@@ -522,7 +522,11 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     [connectHost],
   );
 
+  // Pull-to-refresh awaits navigation and the active folders before listing
+  // other directories. Bind every continuation to the render that supplied them.
+  const listGeneration = connectionGenRef.current;
   const refreshSessionsForCwds = useCallback(async (cwds: readonly string[], options?: { onlyMissing?: boolean }) => {
+    if (listGeneration !== connectionGenRef.current) return;
     const client = clientRef.current;
     if (!client || client.getState().phase !== 'connected') return;
     const connGen = connectionGenRef.current;
@@ -585,7 +589,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         for (const target of targets) sessionLoadsRef.current.delete(target.key);
       }
     }
-  }, [fetchWorkspaceSessions]);
+  }, [fetchWorkspaceSessions, listGeneration]);
 
   const requireClient = useCallback((): RemoteConnectionClient => {
     const client = clientRef.current;
@@ -605,10 +609,12 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     }
   }, [requireClient]);
 
+  // A failed jump leaves the current timeline mounted. Cancel its pending
+  // page but retain a retryable resync until ready/reset confirms the switch.
   const switchWorkspace = useCallback(
     (cwd: string, fresh?: boolean) =>
       runAction((c) => {
-        historyPagerRef.current.invalidate();
+        historyPagerRef.current.interrupt();
         return c.call('agent.switchWorkspace', { cwd, fresh }).then(() => undefined);
       }),
     [runAction],
@@ -616,7 +622,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
 
   const switchSession = useCallback(
     (path: string) => runAction((c) => {
-      historyPagerRef.current.invalidate();
+      historyPagerRef.current.interrupt();
       return c.call('agent.switchSession', { path }).then(() => undefined);
     }),
     [runAction],
@@ -627,7 +633,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       if (!cwd || !path) return;
       const gen = connectionGenRef.current;
       await runAction(async (client) => {
-        historyPagerRef.current.invalidate();
+        historyPagerRef.current.interrupt();
         try {
           // Single-RPC cross-project jump into the desktop's dedicated remote slot (avoids loading an unwanted session in `cwd`).
           await client.call('agent.switchSession', { path, cwd });

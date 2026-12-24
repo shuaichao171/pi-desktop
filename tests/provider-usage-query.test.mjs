@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { listenForFetch } from './fixtures/loopback-http.mjs';
 
 const {
 	normalizeUsageQueryConfig, usageQueryInfo, validateUsageQueryRequest,
@@ -21,7 +22,7 @@ const loopbackServer = async (routes) => {
 		if (handler) handler(request, response);
 		else { response.statusCode = 404; response.end('{}'); }
 	});
-	await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+	await listenForFetch(server);
 	const { port } = server.address();
 	return { server, baseUrl: `http://127.0.0.1:${port}` };
 };

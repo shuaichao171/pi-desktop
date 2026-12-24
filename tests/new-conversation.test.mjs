@@ -47,6 +47,17 @@ beforeEach(() => {
   useChatStore.setState(useChatStore.getInitialState(), true);
 });
 
+test('an ordinary send and its late failure stay on the exact copy the author was viewing', async () => {
+  const host = fixture(), attempt = deferred();
+  host.bridge.submitInput = request => { host.submissions.push(request); return attempt.promise; };
+  const sending = useChatStore.getState().send('Draft', undefined, [], 'scoped-input');
+  assert.deepEqual(host.submissions[0].scope, { cwd: project, sessionId: 'source', sessionPath: `${project}/source.jsonl` });
+  useChatStore.getState().handleEvent({ ...ready(project, 'source'), sessionPath: `${project}/copy.jsonl` });
+  attempt.reject(new Error('Original is unavailable'));
+  await assert.rejects(sending, /Original is unavailable/);
+  assert.equal(useChatStore.getState().error, null);
+});
+
 test('ordinary new conversation immediately exposes an empty editable draft with an independent scope', async () => {
   const host = fixture();
   const opening = useChatStore.getState().newSession();
@@ -120,7 +131,7 @@ test('the first input waits for activation ACK, sends once with the actual ident
   assert.equal(sent,true,'waiting input must not depend on list refresh completion');
   await Promise.all([opening,sending,duplicateClick]);
   assert.equal(host.submissions.length,1);
-  assert.deepEqual(host.submissions[0],{id:'first-input',sessionId:'created',text:'First prepared input',behavior:undefined,attachments});
+  assert.deepEqual(host.submissions[0],{id:'first-input',sessionId:'created',scope:{cwd:standalone,sessionPath:`${standalone}/created.jsonl`,sessionId:'created'},text:'First prepared input',behavior:undefined,attachments});
   assert.equal(useChatStore.getState().messages.length,1);
   assert.equal(useChatStore.getState().messages[0].id,'accepted:first-input');
   assert.equal(useChatStore.getState().sessions[0].firstMessage,'First prepared input');
@@ -181,7 +192,7 @@ test('navigating away hands a waiting input to its own new conversation and late
   host.activations[0].resolve({cwd:standalone,sessionPath:`${standalone}/created.jsonl`,sessionId:'created'});
   await Promise.all([opening,navigating]);
   await tick();
-  assert.deepEqual(host.submissions,[{id:'handed-off-input',sessionId:'created',text:'Deliver after leaving',behavior:undefined,attachments:[]}]);
+  assert.deepEqual(host.submissions,[{id:'handed-off-input',sessionId:'created',scope:{cwd:standalone,sessionPath:`${standalone}/created.jsonl`,sessionId:'created'},text:'Deliver after leaving',behavior:undefined,attachments:[]}]);
   assert.equal(useChatStore.getState().sessionId,'elsewhere');
   assert.equal(useChatStore.getState().cwd,'C:/elsewhere');
   assert.deepEqual(useChatStore.getState().messages,[]);

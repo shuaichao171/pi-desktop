@@ -16,6 +16,60 @@ function removeSafeTemp(tempRoot) {
   rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
+test('branch validation in one project cannot switch another repository with matching branch names', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-checkout-race-'));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const projects = ['first', 'second'].map(name => join(root, name));
+  let cwd = projects[0];
+  const service = new WorkbenchService(() => cwd, () => {});
+  const git = (repo, ...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], { encoding: 'utf8' }).trim();
+  try {
+    for (const project of projects) {
+      mkdirSync(project);
+      git(project, 'init', '-q', '-b', 'main');
+      git(project, 'commit', '--allow-empty', '-qm', 'initial');
+      git(project, 'branch', 'topic');
+      git(project, 'tag', 'main');
+    }
+    const list = service.gitBranches.bind(service);
+    service.gitBranches = async (...args) => {
+      const result = await list(...args);
+      await service.reset();
+      cwd = projects[1];
+      return result;
+    };
+    await assert.rejects(service.gitCheckout('topic'), /工作区已切换/);
+    for (const project of projects) assert.equal(git(project, 'branch', '--show-current'), 'main');
+    assert.deepEqual((await list()).branches, ['main', 'topic'], 'a tag with the same name does not create a phantom heads/main branch');
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
+test('a confirmed discard refuses subsequent edits and a replacement directory with untracked files', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-discard-preview-'));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => root, () => {});
+  const file = join(root, 'notes.md');
+  try {
+    execFileSync('git', ['-C', root, 'init', '-q']);
+    execFileSync('git', ['-C', root, 'config', 'core.autocrlf', 'false']);
+    writeFileSync(file, 'original\n');
+    await service.gitSetStaged(['notes.md'], true);
+    writeFileSync(file, 'previewed\n');
+    const shown = await service.gitDiff('notes.md', 'unstaged');
+    writeFileSync(file, 'new edit\n');
+    await assert.rejects(service.gitDiscard(['notes.md'], shown), /差异已变化/);
+    assert.equal(readFileSync(file, 'utf8'), 'new edit\n');
+    await service.gitDiscard(['notes.md'], await service.gitDiff('notes.md', 'unstaged'));
+    assert.equal(readFileSync(file, 'utf8'), 'original\n');
+    unlinkSync(file);
+    const removed = await service.gitDiff('notes.md', 'unstaged');
+    mkdirSync(file);
+    writeFileSync(join(file, 'keep.md'), 'do not clean');
+    await assert.rejects(service.gitDiscard(['notes.md'], removed), /差异已变化/);
+    assert.equal(readFileSync(join(file, 'keep.md'), 'utf8'), 'do not clean');
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
 test('unstaging before the first commit preserves working files and unrelated index entries', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-desktop-unborn-unstage-'));
   const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');

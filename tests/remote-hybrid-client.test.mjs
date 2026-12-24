@@ -285,6 +285,23 @@ test('P2P failure activates the warm WSS backup with a fresh snapshot and never 
   assert.equal(h.relay.socket.mode, 'active');
 });
 
+test('a backup closing just after its activation hello schedules a fresh connection', async (t) => {
+  const h = await harness(t);
+  await h.promote();
+  const relay = h.relay.socket;
+  const receive = relay.receive.bind(relay);
+  relay.receive = message => {
+    receive(message);
+    if (message.type === 'hello') relay.fail();
+  };
+  h.rtc.socket.fail();
+  await flush();
+  assert.equal(h.client.getState().phase, 'reconnecting');
+  await h.tick(2_001);
+  assert.equal(h.client.getState().phase, 'connected');
+  assert.equal(h.instances.length, 3);
+});
+
 test('same-sequence P2P fallback retains loaded history and reconciles unsequenced dialogs', async (t) => {
   let visibleSnapshot;
   let visibleDialogs;

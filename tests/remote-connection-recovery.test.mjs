@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { RemoteConnectionClient } from '../packages/shared/src/remoteClient.ts';
 
-async function connectedClient(t) {
+async function connectedClient(t, { beforeLanDescriptor } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000 });
   const descriptor = { environmentId: 'desktop', protocolVersion: 1, directEndpoints: [] };
   const environment = {
@@ -18,6 +18,7 @@ async function connectedClient(t) {
   const client = new RemoteConnectionClient({
     async fetch(url) {
       if (!url.endsWith('/websocket-ticket')) probes++;
+      if (url.startsWith('https://lan.test/')) await beforeLanDescriptor?.();
       return { ok: true, status: 200, json: async () => url.endsWith('/websocket-ticket') ? { ticket: 'test-ticket' } : descriptor };
     },
     createWebSocket() {
@@ -43,8 +44,53 @@ async function connectedClient(t) {
   hello();
   await new Promise(setImmediate);
   assert.equal(client.getState().phase, 'connected');
-  return { client, environment, sockets, hello, pong, get probes() { return probes; } };
+  function advertiseLan() {
+    const directEndpoints = [{ kind: 'lan', httpBaseUrl: 'https://lan.test', isHttps: true, label: 'LAN' }];
+    sockets[0].onmessage({ data: JSON.stringify({ type: 'event', channel: 'endpoints-changed', payload: { directEndpoints } }) });
+    t.mock.timers.tick(2_000);
+  }
+  return { client, environment, sockets, hello, pong, advertiseLan, get probes() { return probes; } };
 }
+
+for (const when of ['before', 'during']) test(`a prompt sent ${when} a LAN check keeps its original connection until acknowledged`, async (t) => {
+  const gate = Promise.withResolvers();
+  const { client, sockets, pong, advertiseLan } = await connectedClient(t, { beforeLanDescriptor: () => gate.promise });
+  const socket = sockets[0];
+  advertiseLan();
+  const send = () => client.call('agent.prompt', { text: 'Only once' }).catch(error => error);
+  let result;
+  if (when === 'before') result = send();
+  const probe = client.probeOrReconnect();
+  pong(socket);
+  await new Promise(setImmediate);
+  if (when === 'during') result = send();
+  gate.resolve();
+  await probe;
+  assert.equal(socket.closed, false, 'a reachable faster route is optional while the current one is healthy');
+  const sent = socket.sent.filter(item => item.type === 'rpc');
+  assert.equal(sent.length, 1);
+  socket.onmessage({ data: JSON.stringify({ type: 'rpc-result', id: sent[0].id, ok: true, result: { ok: true } }) });
+  assert.deepEqual(await result, { ok: true });
+  t.mock.timers.tick(2_000);
+  const idleProbe = client.probeOrReconnect();
+  pong(socket);
+  await idleProbe;
+  assert.equal(socket.closed, true, 'the faster route is still selected when idle');
+});
+
+test('switching to a newly advertised LAN route waits until streaming has finished', async (t) => {
+  const { client, sockets, pong, advertiseLan } = await connectedClient(t);
+  const socket = sockets[0];
+  advertiseLan();
+  for (const [sequence, status] of [[1, 'busy'], [2, 'idle']]) {
+    socket.onmessage({ data: JSON.stringify({ type: 'event', channel: 'agent-event', payload: { sequence, event: { type: 'status', status } } }) });
+    t.mock.timers.tick(2_000);
+    const probe = client.probeOrReconnect();
+    pong(socket);
+    await probe;
+    assert.equal(socket.closed, status === 'idle');
+  }
+});
 
 test('foreground and network probes share one ping and retain a healthy connection', async (t) => {
   const { client, sockets, pong } = await connectedClient(t);

@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { seedTestModel } from './helpers/testModel.mjs';
 
 test('live temporary message ids retain on-demand attachments until persisted ready, and stay bound to their session', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-live-attachments-'));
@@ -66,6 +67,7 @@ test('bounded history previews preserve original attachments when editing and re
   const environment = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map((name) => [name, process.env[name]]));
   process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
   process.env.PI_OFFLINE = '1';
+  seedTestModel(process.env.PI_CODING_AGENT_DIR);
   let service;
   try {
     const [{ AgentService, HISTORY_ATTACHMENT_BUDGET }, { SessionManager }] = await Promise.all([

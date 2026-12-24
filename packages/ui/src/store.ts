@@ -10,6 +10,7 @@ import { createContext, useContext } from 'react';
 import { useStore, type UseBoundStore } from 'zustand';
 import { createStore, type StoreApi } from 'zustand/vanilla';
 import { sessionOpenMetrics } from './sessionOpenMetrics.ts';
+import { readSessionTree } from './sessionTree.ts';
 import { translate } from './i18n.ts';
 import { parseSlashCommand } from './composerSlash.ts';
 import type { ComposerDraft } from './composerDrafts.ts';
@@ -330,7 +331,7 @@ interface ChatState {
 	/** Fork the conversation at an assistant message (rewinds in place when idle, or opens a new forked session while running). */
 	forkMessage(entryId: string): Promise<UiForkMessageResult>;
 	/** Refetch the session entry tree so branch switchers follow the current branch state. */
-	refreshBranchTree(): Promise<void>;
+	refreshBranchTree(): Promise<UiSessionTreeNode[] | null>;
 	/** Switch the visible branch onto another entry (‹ k/n › switcher / session tree). */
 	switchConversationBranch(targetId: string): Promise<void>;
 	/** Re-applies the persisted branch selection after a session load and keeps it current. */
@@ -2223,19 +2224,22 @@ modelProviders: [...get().modelProviders],
 	},
 
 	async refreshBranchTree() {
-		const { bridge, sessionPath, navigationPending, sessionLoading } = get();
-		if (!bridge || !sessionPath || navigationPending || sessionLoading) return;
+		const { bridge, cwd, sessionId, sessionPath, navigationPending, sessionLoading } = get();
+		if (!bridge || !sessionPath || navigationPending || sessionLoading) return null;
 		try {
-			const tree = await bridge.getSessionTree();
+			const tree = await readSessionTree(bridge, { cwd, sessionId, sessionPath });
 			// A switch or navigation may have landed while the tree was in flight.
-			if (get().bridge === bridge && get().sessionPath === sessionPath) applyBranchTree(tree);
+			if (get().bridge !== bridge || get().sessionPath !== sessionPath || get().sessionId !== sessionId || get().cwd !== cwd) return null;
+			applyBranchTree(tree);
+			return tree;
 		} catch {
-			// Branch UI is decorative: a failed fetch leaves the previous tree in place.
+			// Keep the previous display, but never persist its leaf as a switch result.
+			return null;
 		}
 	},
 
 	async switchConversationBranch(targetId) {
-		const { bridge, status, cwd, sessionId, navigationPending, sessionLoading, branchSwitchPending } = get();
+		const { bridge, status, cwd, sessionId, sessionPath, navigationPending, sessionLoading, branchSwitchPending } = get();
 		if (!bridge || !targetId) return;
 		if (status !== 'idle' || navigationPending || sessionLoading || branchSwitchPending) {
 			const error = new Error(translate('store.sessionBusy'));
@@ -2246,19 +2250,22 @@ modelProviders: [...get().modelProviders],
 		// A ready-time sync already in flight fetched its tree before this switch
 		// moved the leaf; retire it so its late reply cannot repaint the old branch.
 		branchViewSyncToken += 1;
+		const current = () => get().bridge === bridge && get().cwd === cwd && get().sessionId === sessionId && get().sessionPath === sessionPath;
 		try {
-			await bridge.switchSessionBranch(targetId);
+			await bridge.switchSessionBranch(targetId, sessionId ? { cwd, sessionId, sessionPath } : undefined);
+			if (!current()) return;
 			// The host has already navigated; the tree fetch is authoritative even
 			// before the paired ready event reaches the store.
-			await get().refreshBranchTree();
-			const leafId = activeTreeLeafId(get().branchTree ?? []);
-			const path = get().sessionPath;
-			if (leafId && path) {
-				lastRecordedBranchLeaf = `${path}\0${leafId}`;
-				await bridge.setSessionBranchSelection?.(path, leafId).catch(() => {});
+			const tree = await get().refreshBranchTree();
+			if (!current() || !tree || !sessionPath) return;
+			const leafId = activeTreeLeafId(tree);
+			if (leafId) {
+				try { await bridge.setSessionBranchSelection?.(sessionPath, leafId); }
+				catch { return; } // A later ready event can retry the preference write.
+				if (current()) lastRecordedBranchLeaf = `${sessionPath}\0${leafId}`;
 			}
 		} catch (error) {
-			if (get().bridge === bridge && get().cwd === cwd && get().sessionId === sessionId) set({ error: errorMessage(error) });
+			if (current()) set({ error: errorMessage(error) });
 			throw error;
 		} finally {
 			if (get().branchSwitchPending) set({ branchSwitchPending: false });
@@ -2276,7 +2283,7 @@ modelProviders: [...get().modelProviders],
 			// branches through navigateTree + prompt without any reset, so a tree cached
 			// from the load would hide their switchers and freeze the record on the old
 			// leaf (the next load would then "restore" the pre-edit branch).
-			const tree = await bridge.getSessionTree().catch(() => null);
+			const tree = await readSessionTree(bridge, state).catch(() => null);
 			if (superseded() || !tree) return;
 			applyBranchTree(tree);
 			// First ready for this conversation in this renderer: restore the branch the
@@ -2310,8 +2317,8 @@ modelProviders: [...get().modelProviders],
 			// (reachable only after the restore above has run for this conversation).
 			const leafId = activeTreeLeafId(tree);
 			if (leafId && lastRecordedBranchLeaf !== `${sessionPath}\0${leafId}`) {
-				lastRecordedBranchLeaf = `${sessionPath}\0${leafId}`;
-				await bridge.setSessionBranchSelection?.(sessionPath, leafId).catch(() => {});
+				await bridge.setSessionBranchSelection?.(sessionPath, leafId);
+				if (!superseded()) lastRecordedBranchLeaf = `${sessionPath}\0${leafId}`;
 			}
 		} catch {
 			// Branch persistence is best-effort; the visible conversation is unaffected.
@@ -3109,7 +3116,7 @@ async function sendInput(text: string, behavior?: 'steer' | 'followUp', attachme
 		if (preparing.failed) throw new Error(store.getState().error ?? translate('store.agentNotReady'));
 		return sendAfterPreparation(preparing, text, behavior, attachments, inputId);
 	}
-	const { bridge, status, cwd, sessionId, navigationPending, sessionLoading } = store.getState();
+	const { bridge, status, cwd, sessionId, sessionPath, navigationPending, sessionLoading } = store.getState();
 	const trimmed = text.trim();
 	if (!bridge || (!trimmed && !attachments?.length)) return;
 	const command = parseSlashCommand(trimmed);
@@ -3134,7 +3141,8 @@ async function sendInput(text: string, behavior?: 'steer' | 'followUp', attachme
 				store.setState({ defaultAgentId: sentAgent.id });
 			}
 		} else if (inputId && 'submitInput' in bridge && typeof bridge.submitInput === 'function') {
-			const receipt = await bridge.submitInput({ id: inputId, sessionId: sessionId ?? '', text: trimmed, behavior: delivery, attachments });
+			if (!sessionId) throw new Error(translate('store.agentNotReady'));
+			const receipt = await bridge.submitInput({ id: inputId, sessionId, scope: { cwd, sessionId, sessionPath }, text: trimmed, behavior: delivery, attachments });
 			if (receipt.state === 'recovered' || receipt.state === 'failed' || receipt.state === 'reserved') throw new Error(receipt.message ?? translate('store.inputNeedsConfirmation'));
 			if (store.getState().bridge === bridge && sentAgent) store.setState({ defaultAgentId: sentAgent.id });
 		} else {
@@ -3143,6 +3151,7 @@ async function sendInput(text: string, behavior?: 'steer' | 'followUp', attachme
 		}
 	} catch (error) {
 		if (store.getState().bridge === bridge && store.getState().cwd === cwd && store.getState().sessionId === sessionId
+			&& store.getState().sessionPath === sessionPath
 			&& (navigationRequest === undefined || currentSessionNavigation(bridge, navigationRequest))) store.setState({ error: errorMessage(error) });
 		throw error;
 	} finally { if (navigationRequest !== undefined) { finishSessionNavigation(bridge, navigationRequest); flushPendingBranchViewSync(bridge, navigationRequest); } }
@@ -3272,6 +3281,7 @@ async function deliverHandedOffInput(preparing: SessionPreparation, input: Prepa
 		}
 		if (preparing.settingsApplied && preparing.agentRejected) throw new Error(preparing.agentRejected);
 		const result = await bridge.submitInput({ id: input.id, sessionId: receipt.sessionId, text: input.text, behavior: input.behavior,
+			scope: { cwd: receipt.cwd, sessionId: receipt.sessionId, sessionPath: receipt.sessionPath },
 			attachments: input.attachments, ...(deferred.agentId ? { agentId: deferred.agentId } : {}), ...(deferred.model ? { model: deferred.model } : {}), ...(deferred.thinkingLevel ? { thinkingLevel: deferred.thinkingLevel } : {}) });
 		if (result.state === 'recovered' || result.state === 'failed' || result.state === 'reserved') throw new Error(result.message ?? translate('store.inputNeedsConfirmation'));
 		if (generation !== bridgeGeneration || store.getState().bridge !== bridge) return;

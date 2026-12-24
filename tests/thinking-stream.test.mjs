@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { test } from 'node:test';
+import { listenForFetch } from './fixtures/loopback-http.mjs';
 
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -52,7 +53,7 @@ async function fixture(t, deltaType, { initialDeltas = ['First exposed reasoning
     response.end();
   });
   server.on('connection', socket => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)); });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await listenForFetch(server);
   let service;
   t.after(async () => {
     continueThinking.resolve();

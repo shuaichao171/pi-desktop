@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { listenForFetch } from './fixtures/loopback-http.mjs';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { ModelTestService } from '../packages/agent/src/modelTest.ts';
 
@@ -24,7 +25,7 @@ test('real SDK model tests reject auth, missing endpoint, malformed and prematur
     response.end('data: ' + JSON.stringify({ id: 'local', object: 'chat.completion.chunk', model: body.model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
   });
   server.on('connection', socket => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)); });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await listenForFetch(server);
   const service = new ModelTestService();
   t.after(async () => { service.dispose(); for (const socket of sockets) socket.destroy(); await new Promise(resolve => server.close(resolve)); await rm(root, { recursive: true, force: true }); });
   const modelsPath = join(root, 'models.json');

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { listenForFetch } from './fixtures/loopback-http.mjs';
 import { McpManager, mcpToolName } from '../packages/agent/src/mcpManager.ts';
 
 const fixturePath = fileURLToPath(new URL('./fixtures/mcp/stdio-server.mjs', import.meta.url));
@@ -73,7 +74,7 @@ test('HTTP transport discovers and invokes real tools with credential references
     else result = { content: [{ type: 'text', text: String(rpc.params.arguments.a + rpc.params.arguments.b) }] };
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }));
   });
-  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve));
+  await listenForFetch(http);
   t.after(async () => { await f.manager.dispose(); await new Promise(resolve => http.close(resolve)); delete process.env.PI_MCP_FIXTURE_AUTH; });
   process.env.PI_MCP_FIXTURE_AUTH = 'Bearer fixture-value';
   const server = { id: 'http', name: 'HTTP fixture', enabled: true, transport: 'http', url: `http://127.0.0.1:${http.address().port}/mcp`, headers: { Authorization: 'PI_MCP_FIXTURE_AUTH' }, requestTimeoutMs: 1500 };

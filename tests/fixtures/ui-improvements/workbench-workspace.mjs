@@ -28,6 +28,20 @@ export default async function workbenchWorkspaceScenario(review) {
   await openWorkbenchTool(review, 'git');
   await review.waitFor('document.querySelector(".pd-workbench-branch")?.textContent.includes("project-a")');
 
+  await review.evaluate(`(() => {
+    const state = window.__workbenchWorkspace;
+    state.originalDiff = window.piDesktop.getWorkspaceGitDiff;
+    window.piDesktop.getWorkspaceGitDiff = () => new Promise((_resolve, reject) => { state.failDiff = reject; });
+  })()`);
+  await review.click('.pd-workbench-discard');
+  await review.waitFor('Boolean(window.__workbenchWorkspace.failDiff)');
+  await review.assert('document.querySelector(".pd-workbench-discard-confirm-button")?.disabled', 'Discard cannot run before its diff has loaded');
+  await review.evaluate('window.__workbenchWorkspace.failDiff(new Error("diff unavailable"))');
+  await review.waitFor('document.querySelector(".pd-workbench-preview")?.textContent.includes("diff unavailable")');
+  await review.assert('document.querySelector(".pd-workbench-discard-confirm-button")?.disabled', 'A failed diff cannot authorize discarding edits');
+  await review.evaluate('window.piDesktop.getWorkspaceGitDiff = window.__workbenchWorkspace.originalDiff');
+  await review.click('[data-git-path="shared.ts"]');
+  await review.waitFor('!document.querySelector(".pd-workbench-discard-confirm")');
   await review.click('.pd-workbench-discard');
   await review.waitFor('Boolean(document.querySelector(".pd-workbench-discard-confirm"))');
   await review.click('.pd-workbench-branch button[aria-label="新建分支"]');
@@ -53,6 +67,7 @@ export default async function workbenchWorkspaceScenario(review) {
   await review.evaluate('window.__workbenchWorkspace.switchWorkspace("project-a")');
   await review.waitFor('document.querySelector(".pd-workbench-branch")?.textContent.includes("project-a")');
   await review.click('.pd-workbench-discard');
+  await review.waitFor('document.querySelector(".pd-workbench-discard-confirm-button")?.disabled === false');
   await review.click('.pd-workbench-discard-confirm-button');
   await review.waitFor('Boolean(window.__workbenchWorkspace.pending.discardWorkspaceGitChanges)');
   await review.evaluate('window.__workbenchWorkspace.switchWorkspace("project-b")');
@@ -79,7 +94,8 @@ export default async function workbenchWorkspaceScenario(review) {
   await review.assert('window.__workbenchWorkspace.mutations.length===3 && window.__workbenchWorkspace.mutations.every(call=>call.cwd.endsWith("/project-a"))','Every submitted Git mutation remains bound to its original project');
   await review.assert(`(() => {
     const [stage, discard, branch] = window.__workbenchWorkspace.mutations;
-    return stage.name === 'setWorkspaceGitStaged' && stage.args[0].length === 1 && stage.args[0][0] === 'shared.ts' && stage.args[1] === true
+    return stage.args[2] === stage.cwd && branch.args[2] === branch.cwd && discard.args[1] === discard.cwd && discard.args[2].includes(discard.cwd)
+      && stage.name === 'setWorkspaceGitStaged' && stage.args[0].length === 1 && stage.args[0][0] === 'shared.ts' && stage.args[1] === true
       && discard.name === 'discardWorkspaceGitChanges' && discard.args[0].length === 1 && discard.args[0][0] === 'shared.ts'
       && branch.name === 'createWorkspaceGitBranch' && branch.args[0] === 'old-a-branch' && branch.args[1] === true;
   })()`, 'Each deferred operation carries the original file or branch and intended action');

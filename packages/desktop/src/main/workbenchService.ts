@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { detectEditors, launchEditor, type DetectedEditor } from './editorCatalog.ts';
 import { createPageFile, withExclusivePageFile } from './exclusivePageFile.ts';
 import { canonicalRealpath, isBeneath, resolveBeneathRoot } from './workspaceBeneath.ts';
+import { safeGitEnv } from './gitFeatureProcess.ts';
 import type { WorkspaceBranches, WorkspaceCommandEvent, WorkspaceEntry, WorkspaceEntryPage, WorkspaceFileSnapshot, WorkspaceFileWriteOptions, WorkspaceFileWriteResult, WorkspaceGitCheckoutIssue, WorkspaceGitCheckoutResult, WorkspaceGitGraphCommit, WorkspaceGitLogEntry, WorkspaceGitPushExpectation, WorkspaceGitPushTarget, WorkspaceGitSyncResult, WorkspaceGitStatus, WorkspaceOpener, WorkspaceProjectNickname } from '@pidesktop/shared';
 
 const execFileAsync = promisify(execFile);
@@ -19,7 +20,7 @@ const MAX_COMMAND_OUTPUT_BYTES = 1024 * 1024;
 const MAX_ENTRIES = 400;
 const MAX_GIT_STATUS_BYTES = 2 * 1024 * 1024;
 const DIFF_TRUNCATED_NOTICE = '\n… 仅显示前 1 MB 的差异 / Diff preview limited to the first 1 MB.\n';
-const SAFE_GIT_ENV = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_LITERAL_PATHSPECS: '1' };
+const SAFE_GIT_ENV = safeGitEnv({ GIT_OPTIONAL_LOCKS: '0' });
 const displayGitUrl = (url: string) => url.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@]+@/gi, '$1').replace(/[?#].*$/, '');
 
 
@@ -438,7 +439,8 @@ export class WorkbenchService {
 
 	private async mutateGuard(generation: number, approvedCwd: string, root: string): Promise<void> {
 		this.assertCurrentWorkspace(generation, approvedCwd);
-		if (resolve(await this.workspaceRoot()) !== resolve(root)) throw new Error('工作区已切换，请重试');
+		if (resolve(await this.workspaceRoot(approvedCwd)) !== resolve(root)) throw new Error('工作区已切换，请重试');
+		this.assertCurrentWorkspace(generation, approvedCwd);
 	}
 
 	/** Creates an empty file or folder inside a workspace directory (4.6). */
@@ -663,7 +665,7 @@ export class WorkbenchService {
 		if (typeof cwd !== 'string' || cwd !== this.getWorkspace() || typeof branch !== 'string' || !branch || branch.length > 1024) throw new Error('工作区或分支已变化，请刷新提交窗口后重试');
 		const generation = this.commandGeneration;
 		const prefix = this.gitPrefix(await this.workspaceRoot(cwd));
-		const current = (await execFileAsync('git', [...prefix, 'symbolic-ref', '--quiet', '--short', 'HEAD'], { timeout: 8000, env: SAFE_GIT_ENV })).stdout.trim();
+		const current = (await execFileAsync('git', [...prefix, 'branch', '--show-current'], { timeout: 8000, env: SAFE_GIT_ENV })).stdout.trim();
 		if (current !== branch) throw new Error('分支已变化，请刷新提交窗口后重试');
 		const { target } = await this.gitPushDestination(prefix, branch, true);
 		if (cwd !== this.getWorkspace() || generation !== this.commandGeneration) throw new Error('工作区已切换，请重试');
@@ -676,7 +678,7 @@ export class WorkbenchService {
 		const options = { timeout: 8000, maxBuffer: 64 * 1024, windowsHide: true, env: SAFE_GIT_ENV };
 		const git = async (...args: string[]) => (await execFileAsync('git', [...prefix, ...args], options)).stdout.trim();
 		const [branch, head, approvedHead] = await Promise.all([
-			git('symbolic-ref', '--quiet', '--short', 'HEAD').catch(() => ''),
+			git('branch', '--show-current').catch(() => ''),
 			git('rev-parse', '--verify', 'HEAD').catch(() => ''),
 			git('rev-parse', '--verify', '--end-of-options', `${expected.head}^{commit}`).catch(() => ''),
 		]);
@@ -777,7 +779,7 @@ export class WorkbenchService {
 		}
 		const [currentResult, refsResult] = await Promise.all([
 			execFileAsync('git', [...prefix, 'branch', '--show-current'], { timeout: 8000, maxBuffer: 64 * 1024, env: SAFE_GIT_ENV }),
-			execFileAsync('git', [...prefix, 'for-each-ref', '--format=%(refname:short)', 'refs/heads'], { timeout: 8000, maxBuffer: 256 * 1024, env: SAFE_GIT_ENV }),
+			execFileAsync('git', [...prefix, 'for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads'], { timeout: 8000, maxBuffer: 256 * 1024, env: SAFE_GIT_ENV }),
 		]);
 		const current = currentResult.stdout.trim() || null;
 		const branches = refsResult.stdout.split('\n').map((line) => line.trim()).filter((line) => line.length > 0 && line !== current).sort((a, b) => a.localeCompare(b));
@@ -789,13 +791,15 @@ export class WorkbenchService {
 	 * the real ref list, so odd-looking names can never become git flags. */
 	async gitCheckout(branch: string): Promise<WorkspaceGitCheckoutResult> {
 		if (typeof branch !== 'string' || branch.length === 0 || branch.length > 250 || branch.includes('\0')) throw new Error('无效的分支名');
-		const listed = await this.gitBranches();
+		const generation = this.commandGeneration, approvedCwd = this.getWorkspace();
+		const root = await this.workspaceRoot(approvedCwd);
+		const listed = await this.gitBranches(root);
+		this.assertCurrentWorkspace(generation, approvedCwd);
 		if (!listed.isRepository) throw new Error('当前工作区不是 git 仓库');
 		if (!listed.branches.includes(branch)) throw new Error('分支不存在');
 		if (listed.current === branch) return { ok: true, branch, previous: listed.current, didChange: false };
-		const root = await this.workspaceRoot();
 		const prefix = this.gitPrefix(root);
-		if (resolve(root) !== resolve(await this.workspaceRoot())) throw new Error('工作区已切换，请重试');
+		await this.mutateGuard(generation, approvedCwd, root);
 		try {
 			// `git switch` has no pathspec semantics; names are whitelisted against real refs.
 			await execFileAsync('git', [...prefix, 'switch', branch], { timeout: 30000, maxBuffer: 1024 * 1024, env: SAFE_GIT_ENV });
@@ -830,7 +834,9 @@ export class WorkbenchService {
 	/** Stage or unstage specific paths (4.5). */
 	async gitSetStaged(paths: string[], staged: boolean): Promise<void> {
 		if (!Array.isArray(paths) || paths.length === 0 || paths.length > 200 || !paths.every((path) => typeof path === 'string')) throw new Error('文件列表无效');
-		const root = await this.workspaceRoot();
+		const generation = this.commandGeneration, approvedCwd = this.getWorkspace();
+		const root = await this.workspaceRoot(approvedCwd);
+		this.assertCurrentWorkspace(generation, approvedCwd);
 		const relativePaths = paths.map((path) => this.validateGitPath(path, root));
 		const prefix = this.gitPrefix(root);
 		// Path-scoped reset also handles an unborn HEAD as an empty tree; restore
@@ -844,7 +850,7 @@ export class WorkbenchService {
 	}
 
 	/** Discard worktree changes (tracked restore / untracked clean) — destructive, caller confirms with the real diff (4.5). */
-	async gitDiscard(paths: string[]): Promise<void> {
+	async gitDiscard(paths: string[], expectedDiff?: string): Promise<void> {
 		if (!Array.isArray(paths) || paths.length === 0 || paths.length > 200 || !paths.every((path) => typeof path === 'string')) throw new Error('文件列表无效');
 		const generation = this.commandGeneration;
 		const approvedCwd = this.getWorkspace();
@@ -865,6 +871,15 @@ export class WorkbenchService {
 		for (const { status, path } of changes) {
 			if (status.includes('?')) untracked.push(path);
 			else tracked.push(path);
+		}
+		// A confirmation covers one tracked file, never a replacement folder
+		// or new edits made while the user was reading the preview.
+		if (expectedDiff !== undefined) {
+			const path = relativePaths[0]!;
+			if (!expectedDiff || relativePaths.length !== 1 || tracked.length !== 1 || tracked[0] !== path
+				|| untracked.length || await this.gitDiff(path, 'unstaged', root) !== expectedDiff) {
+				throw new Error('差异已变化，请重新查看并确认');
+			}
 		}
 		if (generation !== this.commandGeneration || approvedCwd !== this.getWorkspace()) throw new Error('工作区已切换，请重试');
 		try {
@@ -920,7 +935,7 @@ export class WorkbenchService {
 			// Local branch tips and HEAD decorate the matching hashes.
 			const refs = new Map<string, string[]>();
 			const addRef = (hash: string, label: string): void => { const list = refs.get(hash) ?? []; list.push(label); refs.set(hash, list); };
-			for (const line of (await execFileAsync('git', [...prefix, 'for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads'], { timeout: 8000, maxBuffer: 256 * 1024, env: SAFE_GIT_ENV })).stdout.split('\n')) {
+			for (const line of (await execFileAsync('git', [...prefix, 'for-each-ref', '--format=%(objectname) %(refname:lstrip=2)', 'refs/heads'], { timeout: 8000, maxBuffer: 256 * 1024, env: SAFE_GIT_ENV })).stdout.split('\n')) {
 				const [hash, ...name] = line.trim().split(' ');
 				if (hash && name.length) addRef(hash, name.join(' '));
 			}
@@ -939,13 +954,15 @@ export class WorkbenchService {
 	/** Create a local branch, optionally switching to it (4.5). */
 	async gitCreateBranch(name: string, checkout: boolean): Promise<void> {
 		if (typeof name !== 'string' || name.length === 0 || name.length > 250 || name.includes('\0') || name.startsWith('-')) throw new Error('无效的分支名');
-		const root = await this.workspaceRoot();
+		const generation = this.commandGeneration, approvedCwd = this.getWorkspace();
+		const root = await this.workspaceRoot(approvedCwd);
 		const prefix = this.gitPrefix(root);
 		try {
 			await execFileAsync('git', [...prefix, 'check-ref-format', '--branch', name], { timeout: 8000, maxBuffer: 64 * 1024, env: SAFE_GIT_ENV });
 		} catch {
 			throw new Error('无效的分支名');
 		}
+		await this.mutateGuard(generation, approvedCwd, root);
 		try {
 			// Names are validated (no leading '-', check-ref-format) so they cannot become flags; `switch -c` takes no `--` separator.
 			await execFileAsync('git', checkout ? [...prefix, 'switch', '-c', name] : [...prefix, 'branch', '--', name], { timeout: 30000, maxBuffer: 1024 * 1024, env: SAFE_GIT_ENV });
@@ -1081,7 +1098,8 @@ export class WorkbenchService {
 			base = (await emptyTree).stdout.trim();
 		}
 		const sections: { title: string; args: string[] }[] = [];
-		const diffArgs = [...prefix, 'diff', '--no-ext-diff', '--no-textconv'];
+		// Include both complete object IDs even when the preview is binary or clipped.
+		const diffArgs = [...prefix, 'diff', '--full-index', '--no-ext-diff', '--no-textconv'];
 		if (source !== 'unstaged' && status.stdout[0] !== ' ') sections.push({ title: '已暂存 / Staged', args: [...diffArgs, '--cached', base, '--', safePath] });
 		if (source !== 'staged' && status.stdout[1] !== ' ') sections.push({ title: '未暂存 / Unstaged', args: [...diffArgs, '--', safePath] });
 		const maximumBytes = Math.floor(MAX_PREVIEW_BYTES / Math.max(1, sections.length));

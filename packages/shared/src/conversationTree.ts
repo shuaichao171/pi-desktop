@@ -1,5 +1,23 @@
 import type { UiMessage, UiSessionTreeNode } from './index';
 
+/** A parent precedes its children. Keep structured-clone and contextBridge depth constant. */
+export type SessionTreeRow = Omit<UiSessionTreeNode, 'children' | 'childCount'> & { parentIndex: number };
+
+export function restoreSessionTree(rows: readonly SessionTreeRow[]): UiSessionTreeNode[] {
+	const roots: UiSessionTreeNode[] = [], nodes: UiSessionTreeNode[] = [];
+	for (const { parentIndex, ...entry } of rows) {
+		const node: UiSessionTreeNode = { ...entry, children: [], childCount: 0 };
+		if (parentIndex === -1) roots.push(node);
+		else {
+			const parent = nodes[parentIndex];
+			if (!parent) throw new Error('Invalid session tree parent');
+			parent.childCount = parent.children.push(node);
+		}
+		nodes.push(node);
+	}
+	return roots;
+}
+
 /**
  * Conversation-tree branch model (Claude-desktop style) projected onto Pi's
  * native session tree.

@@ -47,6 +47,35 @@ test('cached long sessions retain their total and history reads cannot race a br
     release();
     await switching;
     assert.doesNotThrow(() => service.getHistoryPage(0, 10));
+
+    const { cwd, sessionId, sessionPath } = service.getSnapshot();
+    const copy = { cwd, sessionId, sessionPath: sessionPath + '.copy' };
+    assert.throws(() => service.getSessionTreeRows(copy), /会话已变化/);
+    await assert.rejects(async () => service.switchSessionBranch(service.getSessionTree()[0].id, copy), /会话已变化/);
+
+    const manager = SessionManager.inMemory(workspace);
+    const first = manager.appendMessage({ role: 'user', content: 'root', timestamp: 1 });
+    manager.appendCustomEntry('pi-desktop:conversation-run-v1', {});
+    for (let i = 0; i < 12000; i++) manager.appendMessage({ role: 'user', content: 'turn ' + i, timestamp: i + 2 });
+    manager.branch(first);
+    const last = manager.appendMessage({ role: 'user', content: 'alternative', timestamp: 12002 });
+    const original = session.sessionManager;
+    const previous = service.active.runtime;
+    try {
+      service.active.runtime = { ...previous, session: { sessionManager: manager } };
+      const tree = service.getSessionTree();
+      assert.equal(tree[0].childCount, 2);
+      assert.equal(tree[0].children[0].label, 'turn 0');
+      assert.equal(tree[0].children[1].id, last);
+      assert.equal(tree[0].children[1].active, true);
+      const rows = structuredClone(service.getSessionTreeRows());
+      assert.equal(rows.length, 12002);
+      assert.equal(rows.at(-1).parentIndex, 0);
+      assert.equal(rows.at(-2).label, 'turn 11999');
+    } finally {
+      service.active.runtime = previous;
+      assert.equal(service.active.runtime.session.sessionManager, original);
+    }
   } finally {
     release?.();
     await service?.dispose().catch(() => {});

@@ -257,10 +257,10 @@ function pageSaveMessage(prompt: PageSavePrompt) {
 	return prompt.revision === null ? 'workbenchTabs.pageMissing' : 'workbenchTabs.pageConflict';
 }
 
-async function readPage(bridge: AgentBridge, path: string) {
+async function readPage(bridge: AgentBridge, path: string, cwd: string) {
 	return bridge.readWorkspaceFileSnapshot
-		? bridge.readWorkspaceFileSnapshot(path)
-		: { content: await bridge.readWorkspaceFile(path), revision: undefined };
+		? bridge.readWorkspaceFileSnapshot(path, cwd)
+		: { content: await bridge.readWorkspaceFile(path, cwd), revision: undefined };
 }
 
 /** Editable Markdown draft / new-file tab with live preview, overwrite protection, and disk hydration. */
@@ -314,7 +314,7 @@ export function WorkbenchPageView({
 		let cancelled = false;
 		setLoadingDisk(true);
 		setLoadError(null);
-		void readPage(bridge, tab.path).then(
+		void readPage(bridge, tab.path, cwd).then(
 			(loaded) => {
 				if (cancelled) return;
 				onUpdateRef.current({ content: loaded.content, diskRevision: loaded.revision, dirty: false, truncated: false });
@@ -337,7 +337,7 @@ export function WorkbenchPageView({
 		setStatus(null);
 		setConfirmation(null);
 		try {
-			const loaded = await readPage(bridge, tab.path);
+			const loaded = await readPage(bridge, tab.path, cwd);
 			if (generation !== editorGeneration.current) return;
 			onUpdate({ content: loaded.content, diskRevision: loaded.revision, dirty: false, truncated: false });
 		} catch (error) {
@@ -354,7 +354,7 @@ export function WorkbenchPageView({
 		const current = tabRef.current;
 		setPending('export');
 		try {
-			const result = await bridge.exportWorkspacePage(current.title, current.content ?? '');
+			const result = await bridge.exportWorkspacePage(current.title, current.content ?? '', cwd);
 			if (result.exported) {
 				const changed = current.content !== tabRef.current.content;
 				setStatus({ kind: 'ok', text: t(changed ? 'workbenchTabs.pageExportedPendingEdits' : 'workbenchTabs.pageExported', { path: result.path }) });
@@ -390,7 +390,7 @@ export function WorkbenchPageView({
 		setStatus(null);
 		setConfirmation(null);
 		try {
-			const result = await bridge!.writeWorkspaceFile!(target, contentAtSave, { overwrite, expectedRevision });
+			const result = await bridge!.writeWorkspaceFile!(target, contentAtSave, { overwrite, expectedRevision }, cwd);
 			if (generation !== editorGeneration.current) return;
 			if (result && !result.saved) {
 				// A rename while the write was pending invalidates that target's collision.

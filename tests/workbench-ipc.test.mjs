@@ -34,6 +34,35 @@ const { registerWorkbenchIpc } = await import('../packages/desktop/src/main/work
 const { ResultFileService } = await import('../packages/desktop/src/main/resultFileService.ts');
 const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
 
+test('workbench IPC rejects actions queued in a different workspace before touching disk or Git', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'pi-desktop-workbench-owner-'));
+  const previous = join(root, 'previous'), current = join(root, 'current');
+  await mkdir(previous); await mkdir(current);
+  const service = registerWorkbenchIpc(() => current);
+  t.after(async () => { await service.dispose(); await rm(root, { recursive: true }); });
+  const mainFrame = {}, sender = { mainFrame, isDestroyed: () => false };
+  globalThis.__testWindow = { webContents: sender, isDestroyed: () => false };
+  const invoke = (key, ...args) => globalThis.__testHandlers.get(IPC_CHANNELS[key])({ sender, senderFrame: mainFrame }, ...args);
+  for (const [key, ...args] of [
+    ['workspaceWriteFile', 'notes.md', 'old draft', { overwrite: false }],
+    ['workspaceReadFile', 'notes.md', true],
+    ['workspaceRenameEntry', 'notes.md', 'copy.md'],
+    ['workspaceCreateEntry', '', 'notes.md', 'file'],
+    ['workspaceDeleteEntry', 'notes.md'],
+    ['workspaceExportPage', 'notes.md', 'old draft'],
+    ['workspaceGitSetStaged', ['notes.md'], true],
+    ['workspaceGitDiscard', ['notes.md']],
+    ['workspaceGitCreateBranch', 'topic', true],
+    ['workspaceCheckoutBranch', 'topic'],
+    ['workspaceCommit', 'old commit'],
+    ['workspaceGitSync', 'fetch', undefined],
+    ['workspaceCommandStart', 'echo previous'],
+  ]) await assert.rejects(async () => invoke(key, ...args, previous), /工作区已切换/, key);
+  assert.deepEqual(await readdir(current), []);
+  assert.equal((await invoke('workspaceWriteFile', 'notes.md', 'new draft', {}, current)).saved, true);
+  assert.equal((await invoke('workspaceReadFile', 'notes.md', true, current)).content, 'new draft');
+});
+
 test('workspace page IPC checks the read revision and serializes overlapping saves', async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'pi-desktop-workbench-ipc-'));
   const service = registerWorkbenchIpc(() => root);

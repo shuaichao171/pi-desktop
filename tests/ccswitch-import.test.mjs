@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { listenForFetch } from './fixtures/loopback-http.mjs';
 import { parseCcSwitchLink, CcSwitchImportError } from '../packages/ui/src/ccSwitchImport.ts';
 import { validateProviderRequest, mergeProvider } from '../packages/agent/src/customProviders.ts';
 import { createServer } from 'node:http';
@@ -138,7 +139,7 @@ test('host validates imported usage config and saves it atomically in provider d
 test('normalized imported endpoints produce the correct paths in all four real SDK adapters', async t => {
   const requests = [];
   const server = createServer((req, res) => { requests.push(req.url); res.writeHead(401, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { type: 'authentication_error', message: 'Local test only' } })); });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await listenForFetch(server);
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
   const base = `http://127.0.0.1:${server.address().port}`;
   const root = await mkdtemp(join(tmpdir(), 'pi-ccswitch-adapters-'));

@@ -1,10 +1,65 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { seedTestModel } from './helpers/testModel.mjs';
+
+test('desktop submissions follow the transcript path across same-id copies and never fall back to the visible copy', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-sdk-input-copy-'));
+  const cwd = join(root, 'workspace');
+  mkdirSync(cwd);
+  const previous = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map(key => [key, process.env[key]]));
+  process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+  process.env.PI_OFFLINE = '1';
+  seedTestModel(process.env.PI_CODING_AGENT_DIR);
+  let service;
+  t.after(async () => {
+    await service?.dispose();
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, maxRetries: 3 });
+  });
+  const { SessionManager } = await import('@earendil-works/pi-coding-agent');
+  const { AgentService } = await import('../packages/agent/src/index.ts');
+  const manager = SessionManager.create(cwd);
+  manager.appendMessage({ role: 'user', content: 'Original', timestamp: Date.now() });
+  const source = manager.getSessionFile();
+  const copy = join(dirname(source), 'copy.jsonl');
+  copyFileSync(source, copy);
+  service = new AgentService();
+  await service.init({ cwd, sessionPath: source });
+  const original = service.active;
+  const { sessionId, sessionPath } = service.getSnapshot();
+  const scope = { cwd, sessionId, sessionPath };
+  const delivered = [];
+  original.prompt = async text => { delivered.push(['original', text]); };
+  await service.switchSession(copy);
+  assert.equal(service.getSnapshot().sessionId, sessionId);
+  assert.equal(service.getSnapshot().sessionPath, copy);
+  service.active.prompt = async text => { delivered.push(['copy', text]); };
+  const request = { id: randomUUID(), text: 'handed off', sessionId, scope };
+  await service.submitInput(request);
+  assert.deepEqual(delivered, [['original', 'handed off']]);
+  for (const invalid of [{ ...scope, sessionPath: copy + '.gone' }, { ...scope, cwd: root }, { ...scope, sessionId: 'other' }]) {
+    await assert.rejects(service.submitInput({ ...request, id: randomUUID(), scope: invalid }), /所属会话已变化/);
+  }
+  const visible = { id: randomUUID(), text: 'in view', sessionId };
+  await service.submitInput(visible);
+  await service.submitInput({ ...visible, scope: { ...scope, sessionPath: copy } });
+  assert.deepEqual(delivered, [['original', 'handed off'], ['copy', 'in view']], 'retries also match a receipt created before the scope was added');
+  const gate = Promise.withResolvers();
+  service.awaitsProviderResync = () => true;
+  service.waitForProviderResync = () => gate.promise;
+  const pending = service.submitInput({ ...request, id: randomUUID(), text: 'stale' });
+  await original.switchSession(copy);
+  gate.resolve();
+  await assert.rejects(pending, /所属会话已变化/, 'provider sync cannot silently retarget a request to a replacement runtime');
+  assert.equal(delivered.length, 2);
+  assert.equal(service.getSnapshot().sessionPath, copy);
+});
 
 test('real pinned SDK keeps duplicate-text images and rejects consumed targets without rebuilding input handlers', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-sdk-transaction-')); const cwd = join(root, 'workspace'); mkdirSync(cwd);

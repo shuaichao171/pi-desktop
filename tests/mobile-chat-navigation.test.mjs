@@ -20,6 +20,13 @@ function hooks() {
       value.deps = deps; value.callback = callback; value.pending = true;
     }
   };
+  const memo = (factory, deps) => {
+    const value = slot();
+    if (!value.deps || deps.some((dep, index) => !Object.is(dep, value.deps[index]))) {
+      value.deps = deps; value.result = factory();
+    }
+    return value.result;
+  };
   return {
     react: {
       useState(initial) {
@@ -28,7 +35,7 @@ function hooks() {
         return [value.state, next => { value.state = typeof next === 'function' ? next(value.state) : next; }];
       },
       useRef(initial) { const value = slot(); if (!('current' in value)) value.current = initial; return value; },
-      useEffect: effect, useLayoutEffect: effect, useCallback: callback => callback,
+      useEffect: effect, useLayoutEffect: effect, useCallback: (callback, deps) => memo(() => callback, deps), useMemo: memo,
     },
     render(work) {
       cursor = 0;
@@ -87,6 +94,73 @@ test('opening and leaving the file browser retains the same mounted chat that ow
     after.node.props.onBack();
     assert.equal(find(render(), 'ChatScreen'), null, 'leaving the chat stack still unmounts it');
   } finally { runtime.dispose(); }
+});
+
+async function workspace(t, overrides = {}) {
+  const runtime = hooks(), exports = {};
+  t.after(() => runtime.dispose());
+  const remote = {
+    connection: { phase: 'connected', environmentId: 'desktop' }, conversationWorkspaces: [],
+    snapshot: { cwd: '/work', sessionId: 'shared', sessionPath: '/a.jsonl' },
+    getGitStatus: async () => ({ isRepository: true, entries: [] }),
+    getFileChangeDiffs: async () => [{ path: 'diff.txt', diff: 'first conversation' }],
+    ...overrides,
+  };
+  vm.runInNewContext(source('../apps/mobile/src/screens/WorkspaceScreen.tsx'), { exports, require(specifier) {
+    if (specifier === 'react') return { ...runtime.react, default: { Fragment: 'Row' } };
+    if (specifier === 'react/jsx-runtime') return { jsx, jsxs: jsx };
+    if (specifier === 'react-native') return {
+      StyleSheet: { create: styles => styles }, BackHandler: { addEventListener: () => ({ remove() {} }) },
+      Pressable: 'Pressable', FlatList: 'FlatList',
+    };
+    if (specifier === '@pidesktop/shared/remoteClient') return { isRemoteConversationWorkspace: () => false };
+    if (specifier === '../runtime/remoteStore') return { useRemote: () => remote };
+    if (specifier === '../theme') return { useTheme: () => ({}), space: {}, font: {}, radius: {} };
+    if (specifier === '../i18n') return { t: key => key };
+    if (specifier === '../components/ui') return { Segmented: 'Segmented' };
+    throw new Error(specifier);
+  } });
+  const render = () => runtime.render(() => exports.WorkspaceScreen({ onBack() {} }));
+  const settle = async () => { render(); await new Promise(setImmediate); return render(); };
+  const selectTab = async tab => { find(render(), 'Segmented').node.props.onChange(tab); return settle(); };
+  await settle();
+  return { remote, render, settle, selectTab };
+}
+
+test('an old file read cannot open over a newly selected tab', async t => {
+  const file = Promise.withResolvers();
+  const { selectTab, settle } = await workspace(t, {
+    listFiles: async () => [{ kind: 'file', path: 'old.txt', name: 'old.txt' }], readFile: () => file.promise,
+  });
+  find(await selectTab('files'), 'Pressable').node.props.onPress();
+  await selectTab('git');
+  file.resolve('previous tab');
+  const tree = await settle();
+  assert.equal(Boolean(find(tree, 'FlatList')), false);
+  assert.equal(find(tree, 'Segmented').node.props.value, 'git');
+});
+
+test('a failed subfolder listing never displays the parent folder under the new path', async t => {
+  const { selectTab, settle } = await workspace(t, {
+    listFiles: async (_cwd, dir) => {
+      if (dir) throw new Error('Folder unavailable');
+      return [{ kind: 'directory', name: 'sub', path: 'sub' }];
+    },
+  });
+  find(await selectTab('files'), 'Pressable').node.props.onPress();
+  const tree = await settle();
+  assert.equal(Boolean(find(tree, 'Row')), false);
+  assert.ok(find(tree, 'Pressable'), 'parent directory button stays available');
+});
+
+test('switching to a same-id transcript closes the old conversation diff viewer', async t => {
+  const { remote, selectTab, render, settle } = await workspace(t);
+  find(await selectTab('changes'), 'Pressable').node.props.onPress();
+  assert.equal(find(render(), 'FlatList').node.props.data[0], 'first conversation');
+  remote.snapshot = { ...remote.snapshot, sessionPath: '/copy.jsonl' };
+  const tree = await settle();
+  assert.equal(Boolean(find(tree, 'FlatList')), false);
+  assert.equal(find(tree, 'Segmented').node.props.value, 'changes');
 });
 
 test('hiding a retained chat aborts dictation and ignores late permission and transcript results', async () => {

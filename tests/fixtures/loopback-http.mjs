@@ -9,7 +9,7 @@ export async function listenForFetch(server) {
     try {
       server.listen(randomInt(49152, 65536), '127.0.0.1');
       await once(server, 'listening');
-      return;
+      return server.address();
     } catch (error) {
       if (error.code !== 'EADDRINUSE' || attempt >= 7) throw error;
     }

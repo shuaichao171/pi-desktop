@@ -135,8 +135,9 @@ function BranchSwitchAssist({ initial, onClose, onSwitched }: { initial: BranchS
 		if (!bridge || lock.current) return;
 		lock.current = true; setBusy(true); setError(null);
 		try {
-			if (commit) await bridge.commitWorkspace(message);
-			const result = await bridge.checkoutWorkspaceBranch(failure.branch);
+			if (commit) await bridge.commitWorkspace(message, cwd);
+			if (useChatStore.getState().bridge !== bridge || useChatStore.getState().cwd !== cwd) throw new Error(t('composer.branchWorkspaceChanged'));
+			const result = await bridge.checkoutWorkspaceBranch(failure.branch, cwd);
 			const current = useChatStore.getState();
 			if (current.bridge !== bridge || current.cwd !== cwd) throw new Error(t('composer.branchWorkspaceChanged'));
 			if (!result.ok) { setFailure(result); return; }
@@ -201,7 +202,7 @@ export function BranchChip({ openRequest, hideTrigger = false, onRequestClose }:
 		if (!bridge || !cwd) return;
 		setState((current) => ({ ...current, loading: true, error: null }));
 		try {
-			const [branches, status] = await Promise.all([bridge.getWorkspaceBranches(), bridge.getWorkspaceGitStatus()]);
+			const [branches, status] = await Promise.all([bridge.getWorkspaceBranches(cwd), bridge.getWorkspaceGitStatus(cwd)]);
 			const latest = useChatStore.getState();
 			if (!aliveRef.current || latest.bridge !== bridge || latest.cwd !== cwd) return;
 			setState({ loading: false, error: null, branches, dirtyCount: status.entries.length });
@@ -216,7 +217,7 @@ export function BranchChip({ openRequest, hideTrigger = false, onRequestClose }:
 		if (!bridge || switching) return;
 		setSwitching(name); setState((value) => ({ ...value, error: null }));
 		try {
-			const result = await bridge.checkoutWorkspaceBranch(name);
+			const result = await bridge.checkoutWorkspaceBranch(name, cwd);
 			const latest = useChatStore.getState();
 			if (!aliveRef.current || latest.bridge !== bridge || latest.cwd !== cwd) return;
 			if (!result.ok) { blockedRef.current = true; setOpen(false); setBlocked(result); return; }

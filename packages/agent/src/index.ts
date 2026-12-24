@@ -104,6 +104,7 @@ import type {
 	UiSessionPeek,
 } from '@pidesktop/shared';
 import { createAgentError, normalizeAgentError } from '../../shared/src/agentErrors.ts';
+import { restoreSessionTree, type SessionTreeRow } from '../../shared/src/conversationTree.ts';
 import { ACP_AGENT_CAPABILITIES, AGENT_APPROVAL_DEFAULT, AGENT_APPROVAL_OPTION, ANTIGRAVITY_ORCHESTRATOR_EXECUTOR_OPTION, ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION, isValidAgentId, PI_AGENT_ID, piAgentDescriptor, type UiAgentApprovalMode, type UiAgentCapabilities, type UiAgentConfig, type UiAgentDescriptor, type UiAgentModel, type UiAgentOption, type UiAgentOrchestratorConfig, type UiAgentQuota, type UiAgentSaveRequest, type UiAgentStatus } from '../../shared/src/agentRuntimes.ts';
 import { antigravitySettingsPath, buildAntigravityOrchestratorConfig, isAntigravityOrchestratorModel, orchestratorPresetForPlanner, plannerForOrchestratorPreset, readAntigravityOrchestratorSettings, writeAntigravityOrchestratorSettings } from './acp/antigravityOrchestrator.ts';
 import { AgentRegistry } from './acp/agentRegistry.ts';
@@ -1058,7 +1059,7 @@ class SingleAgentService {
 	}
 
 	/** Entry tree with the visible branch marked (3.5). */
-	getSessionTree(): UiSessionTreeNode[] {
+	getSessionTreeRows(): SessionTreeRow[] {
 		const session = this.runtime?.session;
 		if (!session) throw new Error('会话尚未初始化');
 		const manager = session.sessionManager;
@@ -1082,21 +1083,25 @@ class SingleAgentService {
 			if (message.role === 'toolResult') return { kind: 'tool', label: `tool: ${message.toolName}` };
 			return { kind: 'other', label: message.role };
 		};
-		const mapNode = (node: SessionTreeNode): UiSessionTreeNode[] => {
-			const children = node.children.flatMap(mapNode);
-			if (isConversationRunEntry(node.entry) || isSideChatEntry(node.entry)) return children;
+		const rows: SessionTreeRow[] = [];
+		const pending: { node: SessionTreeNode; parentIndex: number }[] = [];
+		function visit(nodes: SessionTreeNode[], parentIndex: number) {
+			for (let i = nodes.length - 1; i >= 0; i--) pending.push({ node: nodes[i]!, parentIndex });
+		}
+		visit(manager.getTree(), -1);
+		while (pending.length) {
+			const { node, parentIndex } = pending.pop()!;
+			// Internal entries are invisible. Promote their children in SDK order.
+			if (isConversationRunEntry(node.entry) || isSideChatEntry(node.entry)) {
+				visit(node.children, parentIndex);
+				continue;
+			}
 			const { kind, label } = describe(node.entry);
-			return [{
-				id: node.entry.id,
-				kind,
-				label: node.label ?? label,
-				childCount: children.length,
-				children,
-				active: activeIds.has(node.entry.id),
-				timestamp: node.entry.timestamp,
-			}];
-		};
-		return manager.getTree().flatMap(mapNode);
+			rows.push({ parentIndex, id: node.entry.id, kind, label: node.label ?? label,
+				active: activeIds.has(node.entry.id), timestamp: node.entry.timestamp });
+			visit(node.children, rows.length - 1);
+		}
+		return rows;
 	}
 
 	/** Move the visible branch leaf onto another entry (branch switch). */
@@ -1761,9 +1766,13 @@ class SingleAgentService {
 
 	async submitInput(request: UiSubmitInput): Promise<UiInputReceipt> {
 		if (!request || request.sessionId !== this.runtime?.session.sessionId || typeof request.text !== 'string' || request.text.length > 200_000) throw new Error('输入所属会话已变化或文字无效');
+		// Recheck the actual SDK session after any provider resync. Routing metadata
+		// is not part of the payload fingerprint of a retried, already accepted input.
+		const { scope, ...input } = request;
+		if (scope !== undefined) this.inputQueueScope(scope);
 		// Reject before the queue accepts the input, so the composer retains its draft.
 		const release = acquireSessionWrite(this.runtime!.session.sessionManager);
-		try { return await this.submitOwnedInput(request); } finally { release(); }
+		try { return await this.submitOwnedInput(input); } finally { release(); }
 	}
 
 	private async submitOwnedInput(request: UiSubmitInput): Promise<UiInputReceipt> {
@@ -1904,7 +1913,14 @@ class SingleAgentService {
 		// History previews may omit heavy attachments. Read the originals before
 		// rewinding so an edit/regenerate never silently loses those attachments.
 		const entry = runtime.session.sessionManager.getEntry(entryId);
-		const preserved = attachments ?? (entry?.type === 'message' && entry.message.role === 'user' ? userAttachments(entry.message) : undefined);
+		if (entry?.type !== 'message' || entry.message.role !== 'user') throw new Error('只能编辑已有的用户消息');
+		const preserved = attachments ?? userAttachments(entry.message) ?? [];
+		// Navigation can also restore workspace files. Reject known send failures
+		// before changing either, then recheck at dispatch after asynchronous hooks.
+		if (this.pluginReloadError || this.pluginModelError) throw new Error(this.pluginReloadError ?? this.pluginModelError!);
+		withTextAttachments(text, preserved);
+		imageAttachments(preserved);
+		this.assertPromptModelAvailable(runtime.session, preserved);
 		const tracker = fileMode === 'rewind' ? this.fileChangeTrackers.get(runtime.session) : undefined;
 		const result = await this.runTreeNavigation(runtime, () => tracker
 			? tracker.withBeforeTree(entryId, () => this.rewindEditFiles(entryId), () => runtime.session.navigateTree(entryId))
@@ -4354,14 +4370,21 @@ export class AgentService {
 
 	/** Entry tree of the active context (3.5). */
 	getSessionTree(): UiSessionTreeNode[] {
+		return restoreSessionTree(this.getSessionTreeRows());
+	}
+
+	getSessionTreeRows(scope?: UiInputQueueScope): SessionTreeRow[] {
 		if (!this.active) throw new Error('会话尚未初始化');
-		return this.active.getSessionTree();
+		if (scope && !this.active.matchesSession(scope)) throw new Error('当前会话已变化，请确认后重试');
+		return this.active.getSessionTreeRows();
 	}
 
 	/** Branch switch with the plugin guard and cache trim (3.5). */
-	switchSessionBranch(entryId: string): Promise<void> {
+	switchSessionBranch(entryId: string, scope?: UiInputQueueScope): Promise<void> {
 		if (this.pluginOperation) return Promise.reject(new Error('插件设置正在更新，请稍后再试'));
-		return this.requireActive().switchSessionBranch(entryId).finally(() => { void this.trimContexts(); });
+		const active = this.requireActive();
+		if (scope && !active.matchesSession(scope)) return Promise.reject(new Error('当前会话已变化，请确认后重试'));
+		return active.switchSessionBranch(entryId).finally(() => { void this.trimContexts(); });
 	}
 
 	async listSessions(cwd = this.cwd): Promise<UiSessionSummary[]> {
@@ -5302,10 +5325,13 @@ export class AgentService {
 		const active = this.requireActive();
 		// Input belongs to the conversation it was written for. A first message handed
 		// off while the user already switched away still reaches its own (now background)
-		// context; anything unknown keeps the active context's ownership rejection.
+		// context. A copied transcript's identical session ID is not a match by itself.
 		const sessionId = typeof request?.sessionId === 'string' ? request.sessionId : '';
-		const service = !sessionId || active.ownsSession(sessionId) ? active
-			: [...this.contexts.values()].find((context) => context.ownsSession(sessionId)) ?? active;
+		const scope = request?.scope === undefined ? undefined : requireInputQueueScope(request.scope);
+		const ownsInput = (context: SingleAgentService) => scope ? context.matchesSession(scope) : context.ownsSession(sessionId);
+		const matched = ownsInput(active) ? active : [...this.contexts.values()].find(ownsInput);
+		if (scope && (!matched || scope.sessionId !== sessionId)) return Promise.reject(new Error('输入所属会话已变化，请返回原会话后重试'));
+		const service = matched ?? active;
 		const provider = service.getSnapshot().modelProvider;
 		if (!this.awaitsProviderResync(service, provider)) return service.submitInput(request).finally(() => { void this.trimContexts(); });
 		return this.waitForProviderResync(service, provider).then(() => service.submitInput(request)).finally(() => { void this.trimContexts(); });

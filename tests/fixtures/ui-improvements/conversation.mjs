@@ -34,13 +34,13 @@ export default async function conversationScenarios(review) {
     bridge.searchProjectFiles = async () => ({ ...(await bridge.searchWorkspaceFiles()), total: 0, nextCursor: null, skipReasons: { binary: 0, large: 0, unreadable: 0 } });
     bridge.cancelDataSearch = async () => {};
     bridge.switchSession = async path => { state.ready(path, state.searchLatest ?? messages, state.history?.length ?? messages.length); };
-    let leaf = { id: 'tree20', label: 'Current answer', kind: 'assistant', active: true, childCount: 0, children: [], timestamp: new Date().toISOString() };
-    for (let i = 19; i >= 0; i--) leaf = { id: 'tree' + i, label: 'Path node ' + i, kind: 'user', active: true, childCount: 1, children: [leaf] };
-    state.tree = [leaf, { id: 'other', label: 'Other branch summary', kind: 'assistant', active: false, childCount: 0, children: [] }];
-    bridge.getSessionTree = async () => structuredClone(state.tree);
+    state.tree = Array.from({ length: 20 }, (_, i) => ({ id: 'tree' + i, label: 'Path node ' + i, kind: 'user', active: true, parentIndex: i - 1 }));
+    state.tree.push({ id: 'tree20', label: 'Current answer', kind: 'assistant', active: true, parentIndex: 19, timestamp: new Date().toISOString() },
+      { id: 'other', label: 'Other branch summary', kind: 'assistant', active: false, parentIndex: -1 });
+    bridge.getSessionTreeRows = async () => structuredClone(state.tree);
     // A confirmed switch records the viewed branch leaf (branch memory); accept the write.
     bridge.setSessionBranchSelection = async () => {};
-    bridge.switchSessionBranch = async id => { state.switches.push(id); if (state.failTreeSwitch) { state.failTreeSwitch = false; throw new Error('Branch temporarily unavailable'); } const visit = nodes => nodes.forEach(node => { node.active = node.id === id; visit(node.children); }); visit(state.tree); };
+    bridge.switchSessionBranch = async id => { state.switches.push(id); if (state.failTreeSwitch) { state.failTreeSwitch = false; throw new Error('Branch temporarily unavailable'); } for (const node of state.tree) node.active = node.id === id; };
   })()`);
   await review.waitFor('document.querySelector("[data-message-id=a29]") !== null');
 

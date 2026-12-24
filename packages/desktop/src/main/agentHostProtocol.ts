@@ -40,7 +40,7 @@ export const AGENT_HOST_METHODS = [
 	'getToolResultThumbnail',
 	'getSessionStats',
 	'exportSession',
-	'getSessionTree',
+	'getSessionTreeRows',
 	'switchSessionBranch',
 	'listSessions',
 	'searchSessions',

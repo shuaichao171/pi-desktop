@@ -1468,7 +1468,10 @@ export class RemoteConnectionClient {
     this.setState({ ...this.state, phase: 'reconnecting', activeRoute: null, error: null });
     try {
       const hello = await peer.activate();
-      if (!this.desired || epoch !== this.handoffEpoch || peer.closed) return;
+      if (!this.desired || epoch !== this.handoffEpoch) return;
+      // The backup can close after resolving its hello but before we own it.
+      // No live socket or timers remain here, so restart normal reconnection.
+      if (peer.closed) throw new Error('Backup closed during activation');
       this.auxiliary = null;
       this.primaryPeer = peer;
       this.socket = peer.socket;
@@ -1493,13 +1496,20 @@ export class RemoteConnectionClient {
     const env = this.env;
     const active = this.state.activeRoute;
     const gen = this.connectGeneration;
-    if (!this.desired || !env || !active || this.state.phase !== 'connected') return;
-    if (this.isWebRtcRecovering()) return;
+    const source = this.socket;
+    const activity = this.activityVersion;
+    // Unlike a standby promotion, switching to a direct route tears down the
+    // current socket. Never interrupt an RPC or a stream to optimize a healthy route.
+    const canSwitch = () => this.desired && gen === this.connectGeneration && source === this.socket
+      && this.state.phase === 'connected' && activity === this.activityVersion
+      && !this.isWebRtcRecovering() && this.handoffIsIdle();
+    if (!env || !active || !source || !canSwitch()) return;
     this.checkingBetterRoute = true;
     try {
       const sorted = env.directory ? directoryRemoteRoutes(env) : sortRemoteRoutes(env.routes);
       const activeRank = ROUTE_PRIORITY[active.kind];
       for (const candidate of sorted) {
+        if (!canSwitch()) return;
         if (candidate.kind === 'webrtc' || candidate.kind === 'relay') continue;
         if (ROUTE_PRIORITY[candidate.kind] >= activeRank) break;
         if (env.pairedOverHttps && !candidate.httpBaseUrl.startsWith('https://')) continue;
@@ -1512,20 +1522,11 @@ export class RemoteConnectionClient {
           })().finally(() => {
             if (transport !== this.transport) transport.dispose?.();
           });
-          if (
-            !this.desired ||
-            gen !== this.connectGeneration ||
-            this.env?.environmentId !== env.environmentId ||
-            this.state.phase !== 'connected' ||
-            this.isWebRtcRecovering()
-          ) {
-            return;
-          }
+          if (!canSwitch()) return;
           if (descriptor.environmentId === env.environmentId) {
             // Faster route is reachable (e.g. phone returned to home Wi-Fi) — switch over!
             this.clearTimers();
             this.teardownSocket(1000, 'switching to faster route');
-            this.rejectAllPending(new Error('Switching to faster route'));
             this.setState({
               ...this.state,
               phase: 'reconnecting',

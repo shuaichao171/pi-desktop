@@ -288,6 +288,7 @@ export function installModelSettingsFixture(options = {}) {
     getResidentSessionSnapshot: () => null,
     getHistoryPage: (offset, limit) => ({ offset, limit, total: state.snapshot.historyTotal, messages: [], activities: [], runs: [] }),
     getSessionTree: () => [],
+    getSessionTreeRows: () => [],
     stopBackgroundTask: () => false,
     backgroundTaskPolicy: (_scope, change) => change ?? { mode: 'auto', maxWakes: 20 },
     readBackgroundTaskLog: () => ({ text: '', bytes: 0, truncated: false }),

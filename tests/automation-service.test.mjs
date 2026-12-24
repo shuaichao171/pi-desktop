@@ -57,6 +57,94 @@ test('pre-dispatch retry keeps occurrence identity and durable backoff across re
   assert.ok(final.automations[0].completedAt);
 });
 
+function transientFailure() {
+  return Object.assign(new Error('worker unavailable'), { retryableDispatch: true, executionStarted: false });
+}
+
+test('a scheduled retry after sleep coalesces later missed intervals into a single catch-up', async t => {
+  let calls = 0;
+  const f = await fixture(t, { execute: async () => {
+    if (++calls === 1) throw transientFailure();
+    return { summary: 'done' };
+  } });
+  await f.service.save(f.input());
+  f.advance(3600000); await f.service.tick();
+  const pending = await f.waitFor(s => s.runs[0]?.status === 'retrying');
+  await f.service.dispose();
+  f.advance(4 * 3600000);
+  const restarted = f.create();
+  await restarted.tick();
+  await Promise.all([...restarted.active.values()].map(run => run.done));
+  await restarted.tick();
+  assert.equal(calls, 2, 'one setup failure followed by only one successful dispatch');
+  const final = await restarted.snapshot();
+  assert.deepEqual(final.runs.map(run => run.id), [pending.runs[0].id]);
+  assert.equal(final.automations[0].scheduledRunCount, 1);
+  assert.ok(Date.parse(final.automations[0].nextRunAt) > f.now());
+});
+
+test('expired one-shot retries respect catch-up grace without consuming quota', async t => {
+  let calls = 0;
+  const f = await fixture(t, { execute: async () => { calls++; throw transientFailure(); } });
+  await f.service.save(f.input({ schedule: { kind: 'once', at: '2026-09-24T01:00:00Z' }, misfireGraceMinutes: 1 }));
+  f.advance(3600000); await f.service.tick();
+  const pending = await f.waitFor(s => s.runs[0]?.status === 'retrying');
+  f.advance(60001); await f.service.tick();
+  const final = await f.service.snapshot();
+  assert.equal(calls, 1);
+  assert.equal(final.runs[0].id, pending.runs[0].id);
+  assert.equal(final.runs[0].status, 'skipped');
+  assert.equal(final.runs[0].retryAt, null);
+  assert.equal(final.automations[0].scheduledRunCount ?? 0, 0);
+  assert.ok(final.automations[0].completedAt);
+});
+
+test('rescheduling during initial setup or backoff cannot dispatch the new command early', async t => {
+  for (const inSetup of [true, false]) {
+    const commands = [], setup = deferred(), entered = deferred();
+    const f = await fixture(t, { execute: async task => {
+      commands.push(task.prompt);
+      if (commands.length === 1) { entered.resolve(); await setup.promise; throw transientFailure(); }
+      return { summary: 'done' };
+    } });
+    const [task] = (await f.service.save(f.input())).automations;
+    f.advance(3600000); await f.service.tick(); await entered.promise;
+    if (!inSetup) { setup.resolve(); await f.waitFor(s => s.runs[0]?.status === 'retrying'); }
+    await f.service.save({ ...task, prompt: 'only tomorrow', schedule: { kind: 'once', at: '2026-09-25T01:00:00Z' } });
+    setup.resolve(); await f.waitFor(s => s.runs[0]?.status !== 'running');
+    f.advance(6000); await f.service.tick();
+    assert.deepEqual(commands, [task.prompt]);
+    f.advance(86400000); await f.service.tick();
+    await f.waitFor(s => s.runs[0]?.status === 'succeeded');
+    assert.deepEqual(commands, [task.prompt, 'only tomorrow']);
+  }
+});
+
+test('a maintenance gate closing during retry setup preserves the same attempt across restart', async t => {
+  let blocked = false, blockDuringValidation = false, calls = 0;
+  const f = await fixture(t, {
+    canRun: () => !blocked,
+    validateWorkspace: async () => { if (blockDuringValidation) blocked = true; },
+    execute: async () => { if (++calls === 1) throw transientFailure(); return { summary: 'done' }; },
+  });
+  await f.service.save(f.input({ schedule: { kind: 'once', at: '2026-09-24T01:00:00Z' }, dispatchRetryLimit: 1 }));
+  f.advance(3600000); await f.service.tick();
+  const pending = await f.waitFor(s => s.runs[0]?.status === 'retrying');
+  blockDuringValidation = true; f.advance(5001); await f.service.tick();
+  const held = await f.waitFor(s => s.runs[0]?.status !== 'running');
+  assert.deepEqual(held.runs, pending.runs);
+  assert.deepEqual(held.automations, pending.automations);
+  await f.service.dispose();
+  blocked = blockDuringValidation = false;
+  const restarted = f.create(); await restarted.tick();
+  await Promise.all([...restarted.active.values()].map(run => run.done));
+  const final = await restarted.snapshot();
+  assert.equal(calls, 2);
+  assert.equal(final.runs[0].id, pending.runs[0].id);
+  assert.equal(final.runs[0].attempts, 2);
+  assert.equal(final.runs[0].status, 'succeeded');
+});
+
 test('three accepted scheduled runs exhaust quota; manual runs do not consume it', async t => {
   const f = await fixture(t, { execute: async (_task, _signal, dispatch) => {
     await dispatch('dispatching'); await dispatch('accepted');
@@ -93,8 +181,9 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-test('scheduled completion write failure preserves exactly one count when a later edit flushes it', async t => {
-  const f = await fixture(t);
+test('scheduled completion write failure preserves exactly one count and notification when a later edit flushes it', async t => {
+  const notifications = [];
+  const f = await fixture(t, { onRunFinished: (run, task) => notifications.push([run.id, task.name]) });
   const task = (await f.service.save(f.input({ maxScheduledRuns: 1 }))).automations[0];
   f.advance(3600000); await f.service.tick();
   const durable = await readFile(f.filePath, 'utf8'); await rm(f.filePath); await mkdir(f.filePath);
@@ -109,6 +198,7 @@ test('scheduled completion write failure preserves exactly one count when a late
   assert.equal(f.calls.length, 1); assert.equal((await f.service.snapshot()).automations[0].scheduledRunCount, 1);
   const disk = JSON.parse(await readFile(f.filePath, 'utf8'));
   assert.equal(disk.automations[0].scheduledRunCount, 1); assert.equal(disk.runs[0].counted, true);
+  assert.deepEqual(notifications, [[disk.runs[0].id, task.name]]);
 });
 
 test('pausing during setup suppresses a subsequent transient retry for recurring and already-claimed one-shot tasks', async t => {
@@ -310,7 +400,7 @@ test('a dispatch gate changed when a claim reaches disk stops execution before w
 });
 
 test('a late dispatch gate preserves a due one-shot schedule but respects intervening user edits', async (t) => {
-  for (const editWhileWaiting of [false, true]) {
+  for (const editWhileWaiting of [false, 'save', 'pause']) {
     const validation = deferred();
     const started = deferred();
     let checking = false;
@@ -325,7 +415,8 @@ test('a late dispatch gate preserves a due one-shot schedule but respects interv
     await f.service.tick();
     await started.promise;
     checking = false;
-    if (editWhileWaiting) await f.service.save({ ...task, name: '保持停用的任务', enabled: false });
+    if (editWhileWaiting === 'save') await f.service.save({ ...task, name: '保持停用的任务', enabled: false });
+    if (editWhileWaiting === 'pause') await f.service.setEnabled(task.id, false);
     permission = 'worker exit not confirmed';
     validation.resolve();
     const failed = await f.waitFor((snapshot) => snapshot.runs[0]?.status === 'failed');
@@ -470,6 +561,32 @@ test('restart records interrupted executions without replaying already claimed s
   await restarted.tick();
   assert.equal(f.calls.length, 1);
   assert.equal(JSON.parse(await readFile(f.filePath, 'utf8')).runs[0].status, 'interrupted');
+});
+
+test('a transient write failure when marking interrupted runs does not permanently disable polling', async t => {
+  const f = await fixture(t);
+  await f.service.save(f.input({ maxScheduledRuns: 1 }));
+  f.advance(3600000); await f.service.tick();
+  const state = JSON.parse(await readFile(f.filePath, 'utf8'));
+  await f.service.dispose();
+  state.runs[0].dispatchState = 'dispatching';
+  await writeFile(f.filePath, JSON.stringify(state));
+  // Allow the real startup read, then point only the writes at a directory.
+  const blocked = join(f.root, 'blocked'); await mkdir(blocked);
+  const restarted = f.create();
+  let first = true, down = true;
+  Object.defineProperty(restarted.options, 'filePath', { get() {
+    if (first) { first = false; return f.filePath; }
+    return down ? blocked : f.filePath;
+  } });
+  await assert.rejects(restarted.start());
+  down = false; f.advance(3600000);
+  await restarted.tick(); await restarted.tick();
+  const durable = JSON.parse(await readFile(f.filePath, 'utf8'));
+  assert.equal(durable.runs[0].status, 'interrupted');
+  assert.equal(durable.automations[0].scheduledRunCount, 1);
+  assert.equal(durable.automations[0].enabled, false);
+  assert.equal(f.calls.length, 1);
 });
 
 test('malformed state is preserved and a failed durable claim never starts execution', async (t) => {

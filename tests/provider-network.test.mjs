@@ -5,6 +5,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { test } from 'node:test';
+import { listenForFetch } from './fixtures/loopback-http.mjs';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { discoverProviderModels } from '../packages/agent/src/providerDiscovery.ts';
 import { bindProviderNetwork, configureProviderNetwork, runWithProviderNetwork } from '../packages/agent/src/providerNetwork.ts';
@@ -25,7 +26,7 @@ async function fixture(t, respond = (_request, response) => response.end('ok')) 
     respond(request, response);
   });
   target.on('connection', track);
-  await new Promise(resolve => target.listen(0, '127.0.0.1', resolve));
+  await listenForFetch(target);
   const targetPort = target.address().port;
   const proxy = createServer((_request, response) => { response.writeHead(405); response.end(); });
   proxy.on('connection', track);

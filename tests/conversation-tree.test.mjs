@@ -153,6 +153,53 @@ beforeEach(() => {
 	useChatStore.setState(useChatStore.getInitialState(), true);
 });
 
+test('a branch switch finishing after a same-ID session change cannot record a leaf for that copy', async () => {
+	const host = bridgeWithTree({ a2: editBranchTree() });
+	const first = { cwd: '/work', sessionId: 'same', sessionPath: '/sessions/original.jsonl' };
+	const pending = Promise.withResolvers();
+	let target;
+	host.bridge.switchSessionBranch = async (_id, scope) => { target = scope; await pending.promise; };
+	useChatStore.setState({ bridge: host.bridge, status: 'idle', ...first });
+	const switching = useChatStore.getState().switchConversationBranch('a1');
+	useChatStore.setState({ sessionPath: '/sessions/copy.jsonl', branchTree: null });
+	pending.resolve();
+	await switching;
+	assert.deepEqual(host.calls.selections, []);
+	assert.equal(useChatStore.getState().branchTree, null);
+	assert.deepEqual(target, first);
+});
+
+test('a failed branch refresh does not persist the previous leaf after a switch', async () => {
+	const old = editBranchTree();
+	const host = bridgeWithTree({ a2: old });
+	host.bridge.getSessionTree = async () => { throw new Error('host restarting'); };
+	useChatStore.setState({ bridge: host.bridge, status: 'idle', cwd: '/work', sessionId: 's', sessionPath: '/session.jsonl', branchTree: old });
+	await useChatStore.getState().switchConversationBranch('a1');
+	assert.deepEqual(host.calls.selections, []);
+	assert.equal(useChatStore.getState().branchSwitchPending, false);
+});
+
+test('a failed selection write retries on the next ready and the renderer decodes a flat host tree', async () => {
+	const host = bridgeWithTree({});
+	const scope = { cwd: '/work', sessionId: 'tree', sessionPath: '/sessions/flat.jsonl' };
+	host.bridge.getSessionTreeRows = async requested => {
+		assert.deepEqual(requested, scope);
+		return [
+			{ id: 'root', kind: 'user', active: true, label: 'prompt', parentIndex: -1 },
+			{ id: 'leaf', kind: 'assistant', active: true, label: 'reply', parentIndex: 0 },
+		];
+	};
+	let attempts = 0;
+	host.bridge.setSessionBranchSelection = async (path, leaf) => {
+		if (++attempts === 1) throw new Error('temporary write failure');
+		host.calls.selections.push([path, leaf]);
+	};
+	useChatStore.setState({ bridge: host.bridge, status: 'idle', ...scope });
+	for (let i = 0; i < 3; i++) await useChatStore.getState().syncBranchView(scope.sessionPath);
+	assert.equal(useChatStore.getState().branchTree[0].children[0].id, 'leaf');
+	assert.deepEqual(host.calls.selections, [[scope.sessionPath, 'leaf']]);
+});
+
 test('switchConversationBranch navigates and records the new visible leaf', async () => {
 	const treeA = editBranchTree(); // active leaf: a2 (edited branch)
 	const treeB = editBranchTree(); // rebuild and activate the original branch

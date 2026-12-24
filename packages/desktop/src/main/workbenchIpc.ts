@@ -19,6 +19,13 @@ function rethrowPageWriteError(error: unknown): never {
 
 export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?: ProjectNicknameStore): WorkbenchService {
 	const resultFiles = new ResultFileService(getWorkspace);
+	// The main process can switch projects before the renderer receives its
+	// ready event. An old relative path must never resolve in the new project.
+	function requireWorkspace(expectedCwd: unknown): void {
+		if (expectedCwd !== undefined && expectedCwd !== getWorkspace()) {
+			throw new Error(getAppLocale() === 'en-US' ? 'Workspace changed. Try again.' : '工作区已切换，请重试');
+		}
+	}
 	// A hosted pai window previews files in the folder it was opened for, so its
 	// link guards compare against that folder instead of the main window's one.
 	const filesFor = (event: IpcMainInvokeEvent): ResultFileService => {
@@ -96,19 +103,26 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 		await service.setProjectNickname(cwd, nickname);
 	});
 	handleRendererInvoke(IPC_CHANNELS.workspaceCommitContext, () => service.gitCommitContext());
-	handleRendererInvoke(IPC_CHANNELS.workspaceCommit, (_event, message: string) => service.gitCommit(message));
+	handleRendererInvoke(IPC_CHANNELS.workspaceCommit, (_event, message: string, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
+		return service.gitCommit(message);
+	});
 	handleRendererInvoke(IPC_CHANNELS.workspaceListEntries, (event, relativePath?: string) => service.listEntries(relativePath, hostedSenderWorkspace(event)));
 	handleRendererInvoke(IPC_CHANNELS.workspaceListEntriesPage, (event, relativePath: unknown, offset: unknown) => {
 		if ((relativePath !== undefined && typeof relativePath !== 'string') || typeof offset !== 'number') throw new Error('列表参数无效');
 		return service.listEntriesPage(relativePath, hostedSenderWorkspace(event), offset);
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceReadFile, (_event, relativePath: string, snapshot?: boolean) =>
-		snapshot === true ? service.readFileSnapshot(relativePath) : service.readFile(relativePath));
-	handleRendererInvoke(IPC_CHANNELS.workspaceCreateEntry, (_event, parentPath: unknown, name: unknown, kind: unknown) => {
+	handleRendererInvoke(IPC_CHANNELS.workspaceReadFile, (_event, relativePath: string, snapshot?: boolean, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
+		return snapshot === true ? service.readFileSnapshot(relativePath) : service.readFile(relativePath);
+	});
+	handleRendererInvoke(IPC_CHANNELS.workspaceCreateEntry, (_event, parentPath: unknown, name: unknown, kind: unknown, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
 		if (typeof parentPath !== 'string' || typeof name !== 'string' || (kind !== 'file' && kind !== 'directory')) throw new Error('新建参数无效');
 		return service.createEntry(parentPath, name, kind);
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceWriteFile, (_event, relativePath: unknown, content: unknown, options?: unknown) => {
+	handleRendererInvoke(IPC_CHANNELS.workspaceWriteFile, (_event, relativePath: unknown, content: unknown, options?: unknown, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
 		if (typeof relativePath !== 'string' || typeof content !== 'string') throw new Error('写入参数无效');
 		if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
 			throw new Error('写入参数无效');
@@ -119,7 +133,8 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 			&& (typeof expectedRevision !== 'string' || !/^[a-f0-9]{64}$/.test(expectedRevision))) throw new Error('文件版本无效');
 		return service.writeWorkspaceFile(relativePath, content, { overwrite, expectedRevision }).catch(rethrowPageWriteError);
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceExportPage, async (event, title: unknown, content: unknown): Promise<WorkspacePageExportResult> => {
+	handleRendererInvoke(IPC_CHANNELS.workspaceExportPage, async (event, title: unknown, content: unknown, expectedCwd?: unknown): Promise<WorkspacePageExportResult> => {
+		requireWorkspace(expectedCwd);
 		if (typeof title !== 'string') throw new Error('页面标题无效');
 		WorkbenchService.validatePageContent(content);
 		const win = requireRendererSender(event);
@@ -152,45 +167,65 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 		}
 		return { exported: true, path };
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceRenameEntry, (_event, path: unknown, newName: unknown) => {
+	handleRendererInvoke(IPC_CHANNELS.workspaceRenameEntry, (_event, path: unknown, newName: unknown, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
 		if (typeof path !== 'string' || typeof newName !== 'string') throw new Error('重命名参数无效');
 		return service.renameEntry(path, newName);
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceDeleteEntry, (_event, path: unknown) => {
+	handleRendererInvoke(IPC_CHANNELS.workspaceDeleteEntry, (_event, path: unknown, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
 		if (typeof path !== 'string') throw new Error('删除参数无效');
 		// Trash semantics keep every delete recoverable from the OS recycle bin.
 		return service.deleteEntry(path, (target) => shell.trashItem(target));
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceGitStatus, () => service.gitStatus());
-	handleRendererInvoke(IPC_CHANNELS.workspaceGitDiff, (_event, relativePath: string, source?: 'staged' | 'unstaged' | 'all') => service.gitDiff(relativePath, source));
-	handleRendererInvoke(IPC_CHANNELS.workspaceBranches, () => service.gitBranches());
-	handleRendererInvoke(IPC_CHANNELS.workspaceCheckoutBranch, (_event, branch: string) => service.gitCheckout(branch));
-	handleRendererInvoke(IPC_CHANNELS.workspaceGitSetStaged, (_event, paths: unknown, staged: unknown) => {
+	handleRendererInvoke(IPC_CHANNELS.workspaceGitStatus, (_event, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
+		return service.gitStatus();
+	});
+	handleRendererInvoke(IPC_CHANNELS.workspaceGitDiff, (_event, relativePath: string, source?: 'staged' | 'unstaged' | 'all', expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
+		return service.gitDiff(relativePath, source);
+	});
+	handleRendererInvoke(IPC_CHANNELS.workspaceBranches, (_event, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
+		return service.gitBranches();
+	});
+	handleRendererInvoke(IPC_CHANNELS.workspaceCheckoutBranch, (_event, branch: string, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
+		return service.gitCheckout(branch);
+	});
+	handleRendererInvoke(IPC_CHANNELS.workspaceGitSetStaged, (_event, paths: unknown, staged: unknown, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
 		if (!Array.isArray(paths) || typeof staged !== 'boolean') throw new Error('暂存参数无效');
 		return service.gitSetStaged(paths, staged);
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceGitDiscard, (_event, paths: unknown) => {
-		if (!Array.isArray(paths)) throw new Error('丢弃参数无效');
-		return service.gitDiscard(paths);
+	handleRendererInvoke(IPC_CHANNELS.workspaceGitDiscard, (_event, paths: unknown, expectedCwd?: unknown, expectedDiff?: unknown) => {
+		requireWorkspace(expectedCwd);
+		if (!Array.isArray(paths) || typeof expectedDiff !== 'string' || !expectedDiff) throw new Error('请先查看待丢弃的差异');
+		return service.gitDiscard(paths, expectedDiff);
 	});
 	handleRendererInvoke(IPC_CHANNELS.workspaceGitLog, (_event, limit: unknown) => {
 		const count = typeof limit === 'number' ? limit : 30;
 		return service.gitLog(count);
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceGitSync, (_event, action: unknown, expected?: WorkspaceGitPushExpectation) => {
+	handleRendererInvoke(IPC_CHANNELS.workspaceGitSync, (_event, action: unknown, expected?: WorkspaceGitPushExpectation, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
 		if (action !== 'fetch' && action !== 'pull' && action !== 'push') throw new Error('Git 同步操作无效');
 		return service.gitSync(action, expected);
 	});
 	handleRendererInvoke(IPC_CHANNELS.workspaceGitPushTarget, (_event, cwd: string, branch: string) => service.gitPushTarget(cwd, branch));
-	handleRendererInvoke(IPC_CHANNELS.workspaceGitGraph, (_event, limit: unknown) => {
+	handleRendererInvoke(IPC_CHANNELS.workspaceGitGraph, (_event, limit: unknown, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
 		const count = typeof limit === 'number' ? limit : 60;
 		return service.gitGraph(count);
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceGitCreateBranch, (_event, name: unknown, checkout: unknown) => {
+	handleRendererInvoke(IPC_CHANNELS.workspaceGitCreateBranch, (_event, name: unknown, checkout: unknown, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
 		if (typeof name !== 'string' || typeof checkout !== 'boolean') throw new Error('分支参数无效');
 		return service.gitCreateBranch(name, checkout);
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceCommandStart, async (event, command: string) => {
+	handleRendererInvoke(IPC_CHANNELS.workspaceCommandStart, async (event, command: string, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
 		if (typeof command !== 'string' || !command.trim() || command.length > 4000) throw new Error('命令无效或过长');
 		const win = requireRendererSender(event);
 		const cwd = getWorkspace();

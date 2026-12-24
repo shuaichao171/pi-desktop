@@ -29,6 +29,8 @@ export interface UiSaveInputDraft extends UiInputScope {
 }
 export interface UiSubmitInput {
 	id: string; sessionId: string; text: string; behavior?: 'steer' | 'followUp'; attachments?: UiAttachment[];
+	/** A moved transcript and its source can share an ID. Desktop submissions name the exact copy. */
+	scope?: UiInputQueueScope;
 	/** Picker choices made while a new conversation was still preparing; applied to the target session before its first prompt. */
 	model?: { provider: string; id: string }; thinkingLevel?: UiThinkingLevel;
 	/** Agent chosen while the new conversation was preparing; bound before its first prompt. */

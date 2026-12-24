@@ -303,7 +303,7 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onNewChat, on
   useEffect(() => {
     setActionError(null);
     requestedCwdsRef.current.clear();
-  }, [connection.environmentId]);
+  }, [connection.environmentId, refreshSessionsForCwds]);
 
   useEffect(() => {
     if (!disconnectedFallback) return;

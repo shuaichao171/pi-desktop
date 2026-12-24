@@ -5,7 +5,7 @@ import { useT } from '../i18n';
 import { selectBusy, useChatStore } from '../store';
 import { Icon } from './Icons';
 import { useConversationCopy } from '../conversationCopy';
-import { currentTreeLeaf, flattenTree } from '../sessionTree';
+import { currentTreeLeaf, flattenTree, readSessionTree } from '../sessionTree';
 import { formatDate } from '../dateFormat';
 
 const KIND_ICON: Record<UiSessionTreeNode['kind'], Parameters<typeof Icon>[0]['name']> = { user: 'message', assistant: 'file', tool: 'terminal', compaction: 'archive', 'branch-summary': 'gitBranch', custom: 'hash', other: 'more' };
@@ -16,6 +16,7 @@ type TreeError = { kind: 'load'; message: string } | { kind: 'switch'; message: 
 export function SessionTreePanel({ returnFocus, onClose }: { returnFocus: HTMLElement | null; onClose(): void }) {
 	const { t, locale } = useT(); const c = useConversationCopy();
 	const bridge = useChatStore((s) => s.bridge), sessionId = useChatStore((s) => s.sessionId), busy = useChatStore(selectBusy);
+	const sessionPath = useChatStore((s) => s.sessionPath), cwd = useChatStore((s) => s.cwd);
 	const [nodes, setNodes] = useState<UiSessionTreeNode[] | null>(null);
 	const [expanded, setExpanded] = useState<Set<string>>(new Set());
 	const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -24,18 +25,24 @@ export function SessionTreePanel({ returnFocus, onClose }: { returnFocus: HTMLEl
 	const ref = useRef<HTMLDialogElement>(null), request = useRef(0), pending = useRef(false); const titleId = useId();
 	const all = useMemo(() => flattenTree(nodes ?? []), [nodes]);
 	const visible = useMemo(() => flattenTree(nodes ?? [], expanded), [nodes, expanded]);
-	const leaf = currentTreeLeaf(nodes ?? []), selected = all.find(({ node }) => node.id === selectedId)?.node;
+	const leaf = useMemo(() => currentTreeLeaf(nodes ?? []), [nodes]), selected = all.find(({ node }) => node.id === selectedId)?.node;
 	const select = useCallback((id: string | null) => { selectedRef.current = id; setSelectedId(id); setError((current) => current?.kind === 'switch' && current.targetId !== id ? null : current); }, []);
 	const load = useCallback(async () => {
 		if (!bridge) return; const token = ++request.current; setError(null);
-		try { const value = await bridge.getSessionTree(); if (token !== request.current) return; setNodes(value); setExpanded((old) => new Set([...old, ...flattenTree(value).filter(({ node }) => node.active).map(({ node }) => node.id)])); select(currentTreeLeaf(value)?.id ?? value[0]?.id ?? null); }
+		try {
+			const value = await readSessionTree(bridge, { cwd, sessionId, sessionPath });
+			if (token !== request.current) return;
+			setNodes(value);
+			setExpanded((old) => new Set([...old, ...flattenTree(value).filter(({ node }) => node.active).map(({ node }) => node.id)]));
+			select(currentTreeLeaf(value)?.id ?? value[0]?.id ?? null);
+		}
 		catch (cause) { if (token === request.current) setError({ kind: 'load', message: cause instanceof Error ? cause.message : String(cause) }); }
-	}, [bridge, select]);
+	}, [bridge, cwd, sessionId, sessionPath, select]);
 	useEffect(() => {
 		const dialog = ref.current; dialog?.showModal();
 		return () => { request.current++; dialog?.close(); if (returnFocus?.isConnected && !returnFocus.closest('[inert]')) returnFocus.focus({ preventScroll: true }); };
 	}, [returnFocus]);
-	useEffect(() => { setNodes(null); setExpanded(new Set()); void load(); return () => { request.current++; }; }, [load, sessionId]);
+	useEffect(() => { setNodes(null); setExpanded(new Set()); void load(); return () => { request.current++; }; }, [load]);
 	const focus = (id: string | undefined) => { if (!id) return; select(id); requestAnimationFrame(() => { const row = ref.current?.querySelector<HTMLElement>(`[data-tree-id="${CSS.escape(id)}"]`); row?.focus(); row?.scrollIntoView({ block: 'nearest' }); }); };
 	const toggle = (id: string, open: boolean) => setExpanded((old) => { const next = new Set(old); if (open) next.add(id); else next.delete(id); return next; });
 	const locate = () => { setExpanded((old) => new Set([...old, ...all.filter(({ node }) => node.active).map(({ node }) => node.id)])); focus(leaf?.id); };

@@ -611,13 +611,13 @@ export function WorkbenchSidePane({
 		quietGitRef.current = false;
 		if (!quiet) setGitLoading(true);
 		if (tab === 'git') setGitError(null);
-		void bridge.getWorkspaceGitStatus().then((status) => {
+		void bridge.getWorkspaceGitStatus(cwd).then((status) => {
 			if (request === gitRequest.current) setGitStatus(status);
 		}).catch((cause: unknown) => {
 			if (request === gitRequest.current && tab === 'git') setGitError(cause instanceof Error ? cause.message : String(cause));
 		}).finally(() => { if (request === gitRequest.current) setGitLoading(false); });
 		if (tab === 'git') {
-			void bridge.getWorkspaceGitGraph(60).then((commits) => {
+			void bridge.getWorkspaceGitGraph(60, cwd).then((commits) => {
 				if (request === gitRequest.current) setGitLog(commits);
 			}).catch(() => { /* history stays empty when unavailable */ });
 		}
@@ -671,6 +671,7 @@ export function WorkbenchSidePane({
 	}
 
 	function openDiff(path: string, source: DiffSource = 'unstaged') {
+		setDiscardTarget(null);
 		setDiffLoading(true); setDiffError(null); setDiffText('');
 		setDiffPath(path);
 		setDiffSource(source);
@@ -686,7 +687,7 @@ export function WorkbenchSidePane({
 		// markdown renders as conversation markdown; everything else stays text.
 		const load = /\.(?:docx|xlsx|pptx|png|jpe?g|gif|webp|bmp|ico|avif|pdf)$/i.test(previewFilePath)
 			? bridge.previewResultFile({ cwd, path: previewFilePath }).then(preview => { if (current()) setOfficePreview(preview); })
-			: bridge.readWorkspaceFile(previewFilePath).then(text => { if (current()) setFileText(text); });
+			: bridge.readWorkspaceFile(previewFilePath, cwd).then(text => { if (current()) setFileText(text); });
 		void load
 			.catch((cause: unknown) => { if (current()) setFileError(cause instanceof Error ? cause.message : String(cause)); })
 			.finally(() => { if (current()) setFileLoading(false); });
@@ -698,7 +699,7 @@ export function WorkbenchSidePane({
 		const request = ++diffRequest.current;
 		const current = () => request === diffRequest.current && currentCwdRef.current === cwd;
 		setDiffText(''); setDiffError(null); setDiffLoading(true);
-		void bridge.getWorkspaceGitDiff(diffPath, diffSource).then(text => { if (current()) setDiffText(text); })
+		void bridge.getWorkspaceGitDiff(diffPath, diffSource, cwd).then(text => { if (current()) setDiffText(text); })
 			.catch((cause: unknown) => { if (current()) setDiffError(cause instanceof Error ? cause.message : String(cause)); })
 			.finally(() => { if (current()) setDiffLoading(false); });
 		return () => { diffRequest.current++; };
@@ -724,7 +725,7 @@ export function WorkbenchSidePane({
 		setGitActionBusy(true);
 		setGitActionError(null);
 		try {
-			await bridge.setWorkspaceGitStaged([path], staged);
+			await bridge.setWorkspaceGitStaged([path], staged, cwd);
 			if (!currentGitOperation(token)) return;
 			setGitRevision((value) => value + 1);
 			if (diffPath === path && diffRequest.current === previousDiffRequest) void openDiff(path, diffSource);
@@ -738,26 +739,32 @@ export function WorkbenchSidePane({
 	/** Shows the real diff and asks for confirmation before discarding (4.5). */
 	function requestDiscard(path: string) {
 		if (navigationPending || gitOperation.current || useChatStore.getState().cwd !== cwd) return;
-		setDiscardTarget({ cwd, path });
 		void openDiff(path);
+		setDiscardTarget({ cwd, path });
 	}
 
+	const discardReady = discardTarget?.cwd === cwd && discardTarget.path === diffPath
+		&& diffSource === 'unstaged' && !diffLoading && !diffError && Boolean(diffText);
 	async function confirmDiscard() {
-		if (!bridge || !discardTarget || discardTarget.cwd !== cwd) return;
+		if (!bridge || !discardTarget || !discardReady) return;
 		const token = beginGitOperation();
 		if (!token) return;
 		const target = discardTarget;
 		setGitActionBusy(true);
 		setGitActionError(null);
 		try {
-			await bridge.discardWorkspaceGitChanges([target.path]);
+			await bridge.discardWorkspaceGitChanges([target.path], target.cwd, diffText);
 			if (!currentGitOperation(token)) return;
 			setDiscardTarget(null);
 			setDiffPath(null);
 			setDiffText('');
 			setGitRevision((value) => value + 1);
 		} catch (cause) {
-			if (currentGitOperation(token)) setGitActionError(cause instanceof Error ? cause.message : String(cause));
+			if (currentGitOperation(token)) {
+				setGitActionError(cause instanceof Error ? cause.message : String(cause));
+				setDiscardTarget(null);
+				setGitRevision(value => value + 1);
+			}
 		} finally {
 			if (currentGitOperation(token)) { gitOperation.current = null; setGitActionBusy(false); }
 		}
@@ -774,7 +781,7 @@ export function WorkbenchSidePane({
 		setGitActionBusy(true);
 		setGitActionError(null);
 		try {
-			await bridge.createWorkspaceGitBranch(name, true);
+			await bridge.createWorkspaceGitBranch(name, true, cwd);
 			if (!currentGitOperation(token)) return;
 			setBranchCreateOpen(false);
 			setBranchName('');
@@ -795,7 +802,7 @@ export function WorkbenchSidePane({
 		setGitActionBusy(true);
 		setGitActionError(null);
 		try {
-			const result = await bridge.syncWorkspaceGit(action);
+			const result = await bridge.syncWorkspaceGit(action, undefined, cwd);
 			if (!currentGitOperation(token)) return;
 			if (result?.upstreamWarning) setGitActionError(t('chat.pushUpstreamWarning', { message: result.upstreamWarning }));
 			setGitRevision((value) => value + 1);
@@ -830,8 +837,8 @@ export function WorkbenchSidePane({
 		setEntryOpError(null);
 		const workspace = cwd;
 		try {
-			if (entryForm.mode === 'rename' && entryForm.originalPath) await bridge.renameWorkspaceEntry(entryForm.originalPath, name);
-			else await bridge.createWorkspaceEntry(entryForm.parentPath, name, entryForm.mode === 'create-folder' ? 'directory' : 'file');
+			if (entryForm.mode === 'rename' && entryForm.originalPath) await bridge.renameWorkspaceEntry(entryForm.originalPath, name, workspace);
+			else await bridge.createWorkspaceEntry(entryForm.parentPath, name, entryForm.mode === 'create-folder' ? 'directory' : 'file', workspace);
 			if (currentCwdRef.current !== workspace) return;
 			// Keep selection coherent when the renamed path was being previewed.
 			if (entryForm.mode === 'rename' && entryForm.originalPath) {
@@ -860,7 +867,7 @@ export function WorkbenchSidePane({
 		setEntryOpBusy(true);
 		setEntryOpError(null);
 		try {
-			await bridge.deleteWorkspaceEntry(target.path);
+			await bridge.deleteWorkspaceEntry(target.path, workspace);
 			if (currentCwdRef.current !== workspace) return;
 			setDeleteEntryTarget(null);
 			// Leaving a deleted directory or preview open would show ghosts.
@@ -881,7 +888,7 @@ export function WorkbenchSidePane({
 		setCommandStarting(true);
 		setCommandError(null);
 		try {
-			const id = await bridge.startWorkspaceCommand(text);
+			const id = await bridge.startWorkspaceCommand(text, cwd);
 			if (!id) return;
 			if (currentCwdRef.current !== cwd) {
 				ignoredCommandIdsRef.current.add(id);
@@ -1254,13 +1261,13 @@ export function WorkbenchSidePane({
 						{discardTarget?.cwd === cwd && (<div className="pd-workbench-discard-confirm" role="alertdialog" aria-label={t('workbench.discardTitle')}>
 							<p><strong>{t('workbench.discardTitle')}</strong><span>{t('workbench.discardHint', { path: discardTarget.path })}</span></p>
 							<div className="pd-workbench-discard-actions">
-								<button type="button" className="pd-workbench-discard-confirm-button" disabled={gitActionBusy || navigationPending} onClick={() => void confirmDiscard()}>{t('workbench.discard')}</button>
+								<button type="button" className="pd-workbench-discard-confirm-button" disabled={gitActionBusy || navigationPending || !discardReady} onClick={() => void confirmDiscard()}>{t('workbench.discard')}</button>
 								<button type="button" disabled={gitActionBusy} onClick={() => setDiscardTarget(null)}>{t('workbench.cancel')}</button>
 							</div>
 						</div>)}
 						{diffPath && <section className="pd-workbench-preview" aria-label={t('workbench.diff')}>
 							{previewControls}
-							<div className="pd-workbench-preview-head"><span className="pd-workbench-preview-title"><span className={`pd-workbench-diff-source is-${diffSource}`}>{diffSource === 'staged' ? t('workbenchPane.staged') : t('workbenchPane.unstaged')}</span><strong title={diffPath}>{diffPath}</strong></span><span className="pd-workbench-preview-actions">{expandButton}<HoverTooltip title={t('workbench.openInEditor')}><button type="button" className="pd-icon-button" onClick={() => void openInEditor(diffPath, diffTopLine)} aria-label={t('workbench.openInEditor')}><Icon name="code" width="14" height="14" /></button></HoverTooltip><HoverTooltip title={t('workbench.revealInFolder')}><button type="button" className="pd-icon-button" onClick={() => void revealPath(diffPath)} aria-label={t('workbench.revealInFolder')}><Icon name="folder" width="14" height="14" /></button></HoverTooltip><button type="button" className="pd-icon-button" onClick={() => setDiffPath(null)} aria-label={t('workbench.closeDiff')}><Icon name="close" width="14" height="14" /></button></span></div>
+							<div className="pd-workbench-preview-head"><span className="pd-workbench-preview-title"><span className={`pd-workbench-diff-source is-${diffSource}`}>{diffSource === 'staged' ? t('workbenchPane.staged') : t('workbenchPane.unstaged')}</span><strong title={diffPath}>{diffPath}</strong></span><span className="pd-workbench-preview-actions">{expandButton}<HoverTooltip title={t('workbench.openInEditor')}><button type="button" className="pd-icon-button" onClick={() => void openInEditor(diffPath, diffTopLine)} aria-label={t('workbench.openInEditor')}><Icon name="code" width="14" height="14" /></button></HoverTooltip><HoverTooltip title={t('workbench.revealInFolder')}><button type="button" className="pd-icon-button" onClick={() => void revealPath(diffPath)} aria-label={t('workbench.revealInFolder')}><Icon name="folder" width="14" height="14" /></button></HoverTooltip><button type="button" className="pd-icon-button" onClick={() => { setDiscardTarget(null); setDiffPath(null); }} aria-label={t('workbench.closeDiff')}><Icon name="close" width="14" height="14" /></button></span></div>
 							{diffLoading ? <div className="pd-workbench-empty">{t('workbench.loadingDiff')}</div> : diffError ? <div className="pd-workbench-error" role="alert">{diffError}</div> : <ScopedErrorBoundary scope="preview" resetKeys={[cwd, diffPath, diffSource]}><WorkbenchTextView key={`${diffSource}:${diffPath}`} diff text={diffText || t('workbench.noDiff')} path={diffPath} onTopLineChange={setDiffTopLine} onQuote={cwd && diffText ? (quote) => requestCodeQuote({ cwd, path: diffPath, diff: true, ...quote }) : undefined} /></ScopedErrorBoundary>}
 						</section>}
 						</>}

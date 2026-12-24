@@ -65,6 +65,18 @@ test('quoting preserves draft, source, code whitespace, and an exactly removable
   assert.equal(quote.text.replace(quote.block, ''), 'existing draft\n\n');
 });
 
+test('the tree panel visits a deep active branch without recursion and preserves sibling positions', () => {
+  const tail = { id: 'tail', active: true, children: [] };
+  let root = tail;
+  for (let i = 14999; i >= 0; i--) root = { id: String(i), active: true, children: [root] };
+  const flat = flattenTree([root, { id: 'other', children: [] }]);
+  assert.equal(flat.length, 15002);
+  assert.equal(flat.at(-2).depth, 15000);
+  assert.equal(flat.at(-1).position, 2);
+  assert.equal(flat.at(-1).siblings, 2);
+  assert.equal(currentTreeLeaf([root]), tail);
+});
+
 test('tree collapse respects visibility and distinguishes the active leaf from its path', () => {
   const leaf = { id: 'n20', active: true, children: [] }; let root = leaf;
   for (let depth = 19; depth >= 0; depth--) root = { id: `n${depth}`, active: true, children: [root] };

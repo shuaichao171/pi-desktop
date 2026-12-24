@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { seedTestModel } from './helpers/testModel.mjs';
 
 async function fixture(t, veto = false) {
   const root = await mkdtemp(join(tmpdir(), 'pi-edit-navigation-review-'));
@@ -20,6 +21,7 @@ async function fixture(t, veto = false) {
   const environment = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map(name => [name, process.env[name]]));
   process.env.PI_CODING_AGENT_DIR = agentDir;
   process.env.PI_OFFLINE = '1';
+  seedTestModel(agentDir);
   let service;
   t.after(async () => {
     await service?.dispose();
@@ -53,6 +55,34 @@ async function fixture(t, veto = false) {
   active.prompt = async text => { prompts.push(text); };
   return { service, manager, tracker, user, file, leaf, prompts };
 }
+
+for (const invalid of ['unavailable model', 'unsupported image', 'invalid attachment']) {
+  test(`edit preflight protects the current branch and files from an ${invalid}`, async t => {
+    const f = await fixture(t);
+    const active = f.service.active;
+    delete active.prompt; // Exercise the real host gate, with no network-capable SDK call.
+    const session = active.runtime.session;
+    session.prompt = async () => { throw new Error('Unexpected send'); };
+    const available = session.modelRuntime.getAvailableSnapshot();
+    const image = { kind: 'image', name: 'test.png', mimeType: 'image/png', data: 'YQ==' };
+    if (invalid === 'unavailable model') session.modelRuntime.getAvailableSnapshot = () => [];
+    if (invalid === 'unsupported image') session.modelRuntime.getAvailableSnapshot = () => available.map(model => ({ ...model, input: ['text'] }));
+    if (invalid === 'invalid attachment') image.data = '';
+    const error = invalid === 'unavailable model' ? /当前模型不可用/ : invalid === 'unsupported image' ? /不支持图片/ : /图片附件格式/;
+    await assert.rejects(f.service.editUserMessage(f.user, 'Changed', [image], 'rewind'), error);
+    assert.equal(await readFile(f.file, 'utf8'), 'after');
+    assert.equal(f.manager.getLeafId(), f.leaf);
+    assert.equal(f.service.getSnapshot().status, 'idle');
+  });
+}
+
+test('editing a non-user entry cannot move the branch or send a prompt', async t => {
+  const f = await fixture(t);
+  const assistant = f.manager.getBranch().find(entry => entry.message?.role === 'assistant');
+  await assert.rejects(f.service.editUserMessage(assistant.id, 'Changed', [], 'rewind'), /用户消息/);
+  assert.equal(f.manager.getLeafId(), f.leaf);
+  assert.deepEqual(f.prompts, []);
+});
 
 test('extension cancellation leaves both the edit branch and workspace files unchanged', async t => {
   const f = await fixture(t, true);

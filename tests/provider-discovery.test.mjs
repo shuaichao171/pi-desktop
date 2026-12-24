@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
+import { listenForFetch } from './fixtures/loopback-http.mjs';
 import { discoverProviderModels, ProviderDiscoveryError } from '../packages/agent/src/providerDiscovery.ts';
 
 async function server(t, handler) {
@@ -12,7 +13,7 @@ async function server(t, handler) {
       response.end();
     });
   });
-  await new Promise((resolve) => instance.listen(0, '127.0.0.1', resolve));
+  await listenForFetch(instance);
   t.after(() => new Promise((resolve) => {
     instance.closeAllConnections();
     instance.close(resolve);

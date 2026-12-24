@@ -84,7 +84,7 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	useEffect(() => {
 		let alive = true;
 		setBranches([]);
-		if (typeof api?.getWorkspaceBranches === 'function') void api.getWorkspaceBranches().then(result => {
+		if (typeof api?.getWorkspaceBranches === 'function') void api.getWorkspaceBranches(cwd).then(result => {
 			if (alive) setBranches(result.branches);
 		}).catch(() => { /* The preview still supplies the current branch. */ });
 		return () => { alive = false; };
@@ -108,7 +108,7 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 		const token = generation.current;
 		actionLock.current = true; setWorking('branch'); setNotice(null);
 		try {
-			const result = await api.checkoutWorkspaceBranch(branch);
+			const result = await api.checkoutWorkspaceBranch(branch, cwd);
 			if (!isCurrent(token)) return;
 			if (!result.ok) { setNotice({ tone: 'error', text: result.issue.message }); return; }
 			setPreview(null); setLoading(true); setRevision(value => value + 1);

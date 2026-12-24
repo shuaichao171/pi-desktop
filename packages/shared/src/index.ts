@@ -24,7 +24,7 @@ export * from './backgroundTasks.ts';
 import type { UiBackgroundTask, UiBackgroundTaskLog, UiBackgroundTaskLogRequest, UiBackgroundTaskPolicy, UiBackgroundTaskScope } from './backgroundTasks';
 export * from './managementFeatures.ts';
 export * from './usageTemplates.ts';
-import type { InputFeatureBridge, UiNewSessionReceipt } from './inputFeatures';
+import type { InputFeatureBridge, UiInputQueueScope, UiNewSessionReceipt } from './inputFeatures';
 import type { SideQuestionFeatureBridge } from './sideQuestions';
 export * from './sideQuestions.ts';
 import type { DataFeaturesBridge } from './dataFeatures';
@@ -1554,42 +1554,43 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   /** Paged listing for large folders; older bridges only have listWorkspaceEntries (first page). */
   listWorkspaceEntriesPage?(relativePath: string, offset: number): Promise<WorkspaceEntryPage>;
   searchWorkspaceFiles(query: string, options?: { includeDirectories?: boolean }): Promise<{ files: WorkspaceEntry[]; truncated: boolean; skipped?: number; ignoredDirectories?: string[] }>;
-  readWorkspaceFile(relativePath: string): Promise<string>;
-  readWorkspaceFileSnapshot?(relativePath: string): Promise<WorkspaceFileSnapshot>;
+  readWorkspaceFile(relativePath: string, expectedCwd?: string): Promise<string>;
+  readWorkspaceFileSnapshot?(relativePath: string, expectedCwd?: string): Promise<WorkspaceFileSnapshot>;
   /** Creates an empty file or folder inside a workspace directory (4.6). */
-  createWorkspaceEntry(parentPath: string, name: string, kind: 'file' | 'directory'): Promise<void>;
+  createWorkspaceEntry(parentPath: string, name: string, kind: 'file' | 'directory', expectedCwd?: string): Promise<void>;
   /** Saves a UTF-8 page. Keep the draft and choose a new path if the host returns 'save-as'. */
   writeWorkspaceFile?(
     relativePath: string,
     content: string,
     options?: WorkspaceFileWriteOptions,
+    expectedCwd?: string,
   ): Promise<WorkspaceFileWriteResult | void>;
   /** Export a separate copy. Only the native save dialog can choose its destination. */
-  exportWorkspacePage?(title: string, content: string): Promise<WorkspacePageExportResult>;
+  exportWorkspacePage?(title: string, content: string, expectedCwd?: string): Promise<WorkspacePageExportResult>;
   /** Renames a file or folder within its directory (4.6). */
-  renameWorkspaceEntry(path: string, newName: string): Promise<void>;
+  renameWorkspaceEntry(path: string, newName: string, expectedCwd?: string): Promise<void>;
   /** Moves a file or folder to the OS trash (4.6). */
-  deleteWorkspaceEntry(path: string): Promise<void>;
-  getWorkspaceGitStatus(): Promise<WorkspaceGitStatus>;
-  getWorkspaceGitDiff(relativePath: string, source?: 'staged' | 'unstaged' | 'all'): Promise<string>;
+  deleteWorkspaceEntry(path: string, expectedCwd?: string): Promise<void>;
+  getWorkspaceGitStatus(expectedCwd?: string): Promise<WorkspaceGitStatus>;
+  getWorkspaceGitDiff(relativePath: string, source?: 'staged' | 'unstaged' | 'all', expectedCwd?: string): Promise<string>;
   /** Local branch list and current ref for the composer branch picker. */
-  getWorkspaceBranches(): Promise<WorkspaceBranches>;
+  getWorkspaceBranches(expectedCwd?: string): Promise<WorkspaceBranches>;
   /** Checks out an existing local branch in the active workspace. */
-  checkoutWorkspaceBranch(branch: string): Promise<WorkspaceGitCheckoutResult>;
+  checkoutWorkspaceBranch(branch: string, expectedCwd?: string): Promise<WorkspaceGitCheckoutResult>;
   /** Stages or unstages specific paths (4.5). */
-  setWorkspaceGitStaged(paths: string[], staged: boolean): Promise<void>;
+  setWorkspaceGitStaged(paths: string[], staged: boolean, expectedCwd?: string): Promise<void>;
   /** Discards worktree changes; the caller confirms with the real diff first (4.5). */
-  discardWorkspaceGitChanges(paths: string[]): Promise<void>;
+  discardWorkspaceGitChanges(paths: string[], expectedCwd?: string, expectedDiff?: string): Promise<void>;
   /** Recent commit history for the git pane (4.5). */
   getWorkspaceGitLog(limit?: number): Promise<WorkspaceGitLogEntry[]>;
   /** Commit history with parents and refs for the git graph (4.5). */
-  getWorkspaceGitGraph(limit?: number): Promise<WorkspaceGitGraphCommit[]>;
+  getWorkspaceGitGraph(limit?: number, expectedCwd?: string): Promise<WorkspaceGitGraphCommit[]>;
   /** Resolve the local push configuration without contacting a remote. */
   getWorkspaceGitPushTarget(cwd: string, branch: string): Promise<WorkspaceGitPushTarget>;
   /** Fetch, fast-forward pull or push the current branch (sets the upstream on a first push). */
-  syncWorkspaceGit(action: WorkspaceGitSyncAction, expected?: WorkspaceGitPushExpectation): Promise<WorkspaceGitSyncResult | void>;
+  syncWorkspaceGit(action: WorkspaceGitSyncAction, expected?: WorkspaceGitPushExpectation, expectedCwd?: string): Promise<WorkspaceGitSyncResult | void>;
   /** Creates a local branch, optionally switching to it (4.5). */
-  createWorkspaceGitBranch(name: string, checkout: boolean): Promise<void>;
+  createWorkspaceGitBranch(name: string, checkout: boolean, expectedCwd?: string): Promise<void>;
   /** Opens a workspace file in VS Code, optionally at a line (4.7). */
   /** Opens a workspace file at an optional line in `editorId` (an opener id), falling back to VS Code. */
   openWorkspacePathInEditor(path: string, line?: number, column?: number, editorId?: string): Promise<void>;
@@ -1612,10 +1613,10 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   /** Assembles the diff/status context used to generate a commit message. */
   getWorkspaceCommitContext(): Promise<string>;
   /** Stages all changes and commits them; returns the short commit hash. */
-  commitWorkspace(message: string): Promise<string>;
+  commitWorkspace(message: string, expectedCwd?: string): Promise<string>;
   /** Asks the current model to write a commit message for the given context. */
   generateCommitMessage(context: string): Promise<string>;
-  startWorkspaceCommand(command: string): Promise<string>;
+  startWorkspaceCommand(command: string, expectedCwd?: string): Promise<string>;
   stopWorkspaceCommand(id: string): Promise<void>;
   onWorkspaceCommandEvent(listener: (event: WorkspaceCommandEvent) => void): () => void;
   /** Watches the active workspace for file/Git changes (null stops); events arrive via onWorkspaceChanged. */
@@ -1661,8 +1662,10 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   exportSession(format: 'html' | 'jsonl'): Promise<string | null>;
   /** Entry tree of the active session with branch structure and the current path. */
   getSessionTree(): Promise<UiSessionTreeNode[]>;
+  /** Flat transport avoids passing a recursive object graph across isolated worlds. */
+  getSessionTreeRows?(scope?: UiInputQueueScope): Promise<import('./conversationTree').SessionTreeRow[]>;
   /** Moves the visible branch leaf onto another entry (zcode-style branch switch). */
-  switchSessionBranch(entryId: string): Promise<void>;
+  switchSessionBranch(entryId: string, scope?: UiInputQueueScope): Promise<void>;
   /** Last-viewed branch leaf of a session file (pi-desktop-side persistence; Pi itself
    *  always reloads the last-appended branch). Optional for older bridges and harnesses. */
   getSessionBranchSelection?(sessionPath: string): Promise<string | null>;

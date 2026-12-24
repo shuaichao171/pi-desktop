@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { listenForFetch } from './fixtures/loopback-http.mjs';
 import { fileURLToPath } from 'node:url';
 import { seedTestModel, TEST_MODEL_ID, TEST_MODEL_PROVIDER } from './helpers/testModel.mjs';
 import { AGENT_APPROVAL_OPTION } from '../packages/shared/src/agentRuntimes.ts';
@@ -231,7 +232,7 @@ test('Pi delivers the saved image and file to a local model on reopen, skips ima
 			model: body.model, choices: [{ index: 0, delta, finish_reason }] }) + '\n\n';
 		response.end(frame({ role: 'assistant', content: 'OK' }, null) + frame({}, 'stop') + 'data: [DONE]\n\n');
 	});
-	await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+	await listenForFetch(server);
 	t.after(() => { server.closeAllConnections(); server.close(); });
 	const { cwd, main, create } = await setup(t, 'http://127.0.0.1:' + server.address().port + '/v1');
 	const send = async (service, text, files) => {

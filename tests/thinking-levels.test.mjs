@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
+import { listenForFetch } from './fixtures/loopback-http.mjs';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { bindProviderNetwork } from '../packages/agent/src/providerNetwork.ts';
 import { applyCanonicalThinkingLevel, normalizeThinkingLevel, sanitizeReasoningRequest } from '../packages/agent/src/thinkingLevels.ts';
@@ -90,7 +91,7 @@ test('compaction summarization on a low…max model no longer sends reasoning_ef
     response.writeHead(400, { 'content-type': 'application/json' });
     response.end(JSON.stringify({ message: 'gpt-6.1-sol does not support reasoning effort "none"' }));
   });
-  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  await listenForFetch(server);
   const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
   const root = await mkdtemp(join(tmpdir(), 'pi-thinking-levels-'));
   const modelsPath = join(root, 'models.json');

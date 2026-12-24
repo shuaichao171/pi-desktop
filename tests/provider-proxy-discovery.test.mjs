@@ -3,8 +3,7 @@
 // - undici ProxyAgent tunnel timeouts: `connect:{timeout}` is ignored by
 //   ProxyAgent (it reads the top-level `connectTimeout`), so lazy proxies that
 //   take >10s to establish the tunnel killed every proxied discovery.
-// - unconfigured providers must follow the system proxy by default (previously
-//   "unset" meant a direct connection, which is unreachable for blocked hosts).
+// - unconfigured providers retain the inherited route. A draft may opt into the system proxy.
 // - discovery failures must name the route (system proxy vs direct) so users
 //   can tell a broken proxy exit from a blocked direct connection.
 import assert from 'node:assert/strict';
@@ -14,8 +13,7 @@ import { join, resolve, sep } from 'node:path';
 import net from 'node:net';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
-
-const listen = (server, host = '127.0.0.1') => new Promise((resolveListen) => server.listen(0, host, () => resolveListen(server.address())));
+import { listenForFetch as listen } from './fixtures/loopback-http.mjs';
 
 function modelsServer() {
 	const requests = [];
@@ -133,7 +131,7 @@ test('a SOCKS system proxy is rejected with an explicit message instead of silen
 	);
 });
 
-test('agent discovery defaults unconfigured providers to the system proxy and names the failing route', async (t) => {
+test('agent discovery keeps the inherited route by default and names the failing route', async (t) => {
 	const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'pi-desktop-proxy-discovery-'));
 	const cwd = join(root, 'workspace');
 	const agentDir = join(root, 'agent');

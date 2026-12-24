@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { BackHandler, FlatList, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import type { UiFileDiff, WorkspaceEntry, WorkspaceGitStatus } from '@pidesktop/shared';
 import { isRemoteConversationWorkspace } from '@pidesktop/shared/remoteClient';
@@ -63,28 +63,32 @@ export function WorkspaceScreen({ onBack }: WorkspaceScreenProps) {
 
   const loadReqIdRef = useRef(0);
   const viewerReqIdRef = useRef(0);
-  const lastCwdRef = useRef(snapshotCwd);
+  const workspaceKey = JSON.stringify([connection.environmentId, snapshotCwd]);
+  const lastWorkspaceRef = useRef(workspaceKey);
 
   // Immediately treat directory as root when workspace changes so loadCurrent never fetches a stale subdir.
-  const effectiveDir = lastCwdRef.current === snapshotCwd ? currentDir : '';
+  const effectiveDir = lastWorkspaceRef.current === workspaceKey ? currentDir : '';
 
-  useEffect(() => {
-    loadReqIdRef.current += 1;
-    viewerReqIdRef.current += 1;
-    lastCwdRef.current = snapshotCwd;
+  useLayoutEffect(() => {
+    lastWorkspaceRef.current = workspaceKey;
     setCurrentDir('');
     setTab('git');
-    setEntries([]);
     setGitStatus(null);
+    setLoading(false);
+  }, [workspaceKey]);
+
+  // Failed reads must not leave a different folder or conversation on screen.
+  useLayoutEffect(() => { setEntries([]); }, [workspaceKey, effectiveDir]);
+  useLayoutEffect(() => {
     setChangeDiffs([]);
+  }, [workspaceKey, sessionId, sessionPath]);
+
+  useLayoutEffect(() => {
+    loadReqIdRef.current += 1;
+    viewerReqIdRef.current += 1;
     setViewer(null);
     setError(null);
-    setLoading(false);
-  }, [snapshotCwd]);
-
-  useEffect(() => {
-    setChangeDiffs([]);
-  }, [sessionId, sessionPath]);
+  }, [workspaceKey, tab, effectiveDir, diffSessionId, diffSessionPath]);
 
   useEffect(() => {
     if (connection.phase !== 'connected') {
@@ -125,7 +129,7 @@ export function WorkspaceScreen({ onBack }: WorkspaceScreenProps) {
         setLoading(false);
       }
     }
-  }, [connection.phase, snapshotCwd, tab, effectiveDir, diffSessionId, diffSessionPath, listFiles, getGitStatus, getFileChangeDiffs]);
+  }, [connection.phase, workspaceKey, snapshotCwd, tab, effectiveDir, diffSessionId, diffSessionPath, listFiles, getGitStatus, getFileChangeDiffs]);
 
   // Only react to session / fileChanges updates while viewing the Thread Diffs tab.
   const changesFileTrigger = tab === 'changes' ? fileChanges : null;

@@ -2583,10 +2583,11 @@ export function registerIpc(options: {
 		if (choice.canceled || !choice.filePath) return null;
 		return agentFor(event).exportSession(choice.filePath, kind);
 	});
-	handleRendererInvoke(IPC_CHANNELS.agentSessionTree, (event) => agentFor(event).getSessionTree());
-	handleRendererInvoke(IPC_CHANNELS.agentSwitchBranch, (event, entryId: unknown) => {
+	handleRendererInvoke(IPC_CHANNELS.agentSessionTree, (event, scope?: unknown) =>
+		agentFor(event).getSessionTreeRows(scope === undefined ? undefined : requireInputQueueScope(scope)));
+	handleRendererInvoke(IPC_CHANNELS.agentSwitchBranch, (event, entryId: unknown, scope?: unknown) => {
 		if (typeof entryId !== 'string' || !entryId.trim()) throw new Error('目标条目无效');
-		return agentFor(event).switchSessionBranch(entryId);
+		return agentFor(event).switchSessionBranch(entryId, scope === undefined ? undefined : requireInputQueueScope(scope));
 	});
 	// Branch-view persistence lives on the desktop side: Pi always reloads the
 	// last-appended branch, so the viewed-leaf preference is pi-desktop's own state.
