@@ -6,6 +6,64 @@ import { test } from 'node:test';
 
 const settle = () => new Promise((done) => setImmediate(done));
 
+test('edited and recovered queue images are normalized by Pi once, at delivery', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-queue-normalize-'));
+  const cwd = join(root, 'workspace');
+  mkdirSync(cwd);
+  const environment = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map(name => [name, process.env[name]]));
+  process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+  process.env.PI_OFFLINE = '1';
+  let service, session;
+  t.after(async () => {
+    if (session) delete session.isIdle;
+    await service?.dispose();
+    for (const [name, value] of environment) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(root, { recursive: true });
+  });
+  const { AgentService } = await import('../packages/agent/src/index.ts');
+  const normalized = [];
+  async function open(sessionPath) {
+    service = new AgentService();
+    await service.init({ cwd, sessionPath });
+    session = service.active.runtime.session;
+    session.agent.streamFunction = () => { throw new Error('Unexpected inference'); };
+    Object.defineProperty(session, 'isIdle', { configurable: true, get: () => false });
+    session._normalizePromptImages = async images => {
+      normalized.push(images[0].data);
+      return { images: [{ ...images[0], data: 'Yw==' }], hints: [] };
+    };
+  }
+  await open();
+  const manager = session.sessionManager;
+  manager.appendMessage({ role: 'user', content: 'seed', timestamp: Date.now() });
+  const image = { type: 'image', mimeType: 'image/png', data: 'YQ==' };
+  await session.followUp('edit this', [image]);
+  await session.followUp('recover this', [{ ...image, data: 'Yg==' }]);
+  const [first, second] = service.getInputQueue().items;
+  const mutate = (id, action, text) => service.mutateInputQueue({
+    id, action, text, expectedVersion: service.getInputQueue().version, requestId: 'queue-test-' + action,
+  });
+  mutate(first.id, 'edit', 'edited');
+  const deliver = async () => {
+    const [message] = session.agent.followUpQueue.drain();
+    await session._handleAgentEvent({ type: 'message_start', message });
+    await session._handleAgentEvent({ type: 'message_end', message });
+    return message.content[1].data;
+  };
+  assert.deepEqual(normalized, []);
+  const edited = await deliver();
+  delete session.isIdle;
+  await service.dispose();
+  await open(manager.getSessionFile());
+  mutate(second.id, 'confirm');
+  const recovered = await deliver();
+  assert.deepEqual(normalized, ['YQ==', 'Yg==']);
+  assert.deepEqual([edited, recovered], ['Yw==', 'Yw==']);
+});
+
 test('SDK queues project accepted instructions, duplicates, attachments and session restoration without a model call', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-desktop-queue-'));
   const workspace = join(root, 'workspace');

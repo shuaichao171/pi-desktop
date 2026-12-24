@@ -12,6 +12,7 @@ import { SidebarPopover } from './SidebarPopover';
 
 /** Codex-style "新标签页" launcher: file/URL omnibox and quick-open pages. */
 export function WorkbenchLauncherView({
+	moreMenuId,
 	cwd,
 	gitChangeCount,
 	onOpenFile,
@@ -24,6 +25,7 @@ export function WorkbenchLauncherView({
 	onOpenCommand,
 	onOpenSubagents,
 }: {
+	moreMenuId: string;
 	cwd: string;
 	gitChangeCount: number;
 	onOpenFile(path: string): void;
@@ -184,7 +186,8 @@ export function WorkbenchLauncherView({
 							aria-label={t('workbenchTabs.moreTools')}
 							aria-haspopup="menu"
 							aria-expanded={Boolean(moreAnchor)}
-							onClick={(event) => setMoreAnchor((current) => (current ? null : event.currentTarget))}
+							aria-controls={moreAnchor ? moreMenuId : undefined}
+							onClick={(event) => setMoreAnchor(moreAnchor ? null : event.currentTarget)}
 						>
 							<Icon name="more" width="15" height="15" />
 						</button>
@@ -230,7 +233,7 @@ export function WorkbenchLauncherView({
 
 			<ExitPresence show={Boolean(moreAnchor)} surface="pd-sidebar-popover">
 				{moreAnchor && (
-					<SidebarPopover anchor={moreAnchor} align="end" className="pd-context-menu" label={t('workbenchTabs.moreTools')} onClose={() => setMoreAnchor(null)}>
+					<SidebarPopover id={moreMenuId} anchor={moreAnchor} align="end" className="pd-context-menu" label={t('workbenchTabs.moreTools')} onClose={() => setMoreAnchor(null)}>
 						<button type="button" role="menuitem" className="pd-menu-item" disabled={!cwd} onClick={() => { setMoreAnchor(null); onOpenFilesBrowser(); }}>
 							<Icon name="folder" width="15" height="15" />
 							<span>{t('workbenchTabs.fileBrowser')}</span>

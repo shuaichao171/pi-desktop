@@ -8,7 +8,7 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/app-update.test.mjs tests/webrtc-identity.test.mjs tests/webrtc-trickle.test.mjs tests/relay-transport.test.mjs"
+    "test": "node --test tests/app-update.test.mjs tests/remote-store.test.mjs tests/webrtc-identity.test.mjs tests/webrtc-trickle.test.mjs tests/relay-transport.test.mjs"
   },
   "dependencies": {
     "@config-plugins/react-native-webrtc": "12.0.0",

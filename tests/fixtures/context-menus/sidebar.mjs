@@ -102,7 +102,13 @@ export default async function sidebarContextMenus(review) {
   const expandedBefore = await review.evaluate(`document.querySelector(${q(groupToggle)}).getAttribute('aria-expanded')`);
   point = await right(groupToggle);
   await assertPosition(point, 'Project group menu begins at the right-click point');
-  await review.assert(`(() => { const items = [...document.querySelectorAll(${q(menu + ' [role="menuitem"]')})]; return items.length === 1 && items[0].textContent.trim() === '解散分组'; })()`, 'The project group menu offers dissolving the group');
+  await review.assert(`(() => {
+    const items = [...document.querySelectorAll(${q(menu + ' [role="menuitem"]')})];
+    return items.length === 3 && items.every(item => !item.disabled)
+      && items[0].textContent.trim() === '重命名分组' && items[0].dataset.shortcut === 'R'
+      && items[1].textContent.trim() === '解散分组' && items[1].dataset.shortcut === 'D'
+      && items[2].textContent.trim() === '视图' && items[2].getAttribute('aria-haspopup') === 'menu';
+  })()`, 'The project group menu offers rename and dissolve shortcuts and the views submenu');
   await review.mouseMove(point.x + 12, point.y);
   await review.assert(`document.querySelector(${q(groupToggle)}).getAttribute('aria-expanded') === ${q(expandedBefore)} && !document.querySelector('.pd-sidebar-drag-ghost')`, 'Right-clicking a project group neither toggles it nor starts dragging');
   await review.screenshot('project-group-menu-at-pointer');

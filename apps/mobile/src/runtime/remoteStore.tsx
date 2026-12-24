@@ -10,6 +10,7 @@ import type {
   UiExtensionDialogResponse,
   UiFileDiff,
   UiFileDiffScope,
+  UiInputQueueScope,
   UiModelSummary,
   UiPdfInputRequest,
   UiPdfInputResult,
@@ -92,7 +93,7 @@ interface RemoteContextValue {
   readonly switchSession: (path: string) => Promise<void>;
   readonly selectSession: (cwd: string, path: string) => Promise<void>;
   readonly sendFirstPrompt: (input: FirstPrompt, rememberSession: (receipt: UiNewSessionReceipt) => void) => Promise<void>;
-  readonly sendPrompt: (text: string, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[], sessionId?: string) => Promise<void>;
+  readonly sendPrompt: (text: string, scope: UiInputQueueScope, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[]) => Promise<void>;
   readonly processPdfInput: (request: UiPdfInputRequest) => Promise<UiPdfInputResult>;
   readonly abortTurn: (sessionId: string) => Promise<void>;
   readonly interruptShellTools: (sessionId: string, toolCallId?: string) => Promise<void>;
@@ -662,41 +663,55 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       const sessionId = receipt?.sessionId;
       if (!receipt || !sessionId) throw new Error(t('chat.newSessionUnavailable'));
       rememberSession(receipt);
+      // Project moves retain the runtime id. Match the actual transcript before
+      // applying any settings or text, including after reselecting a failed send.
+      const matchesReceipt = (snapshot: AgentSnapshot) => snapshot.sessionId === sessionId
+        && remoteWorkspaceKey(snapshot.cwd) === remoteWorkspaceKey(receipt.cwd)
+        && (!receipt.sessionPath || remoteWorkspaceKey(snapshot.sessionPath ?? '') === remoteWorkspaceKey(receipt.sessionPath));
+      let displayed = snapshotRef.current;
       let current = await client.call('agent.getSnapshot');
       checkHost();
-      if (current.sessionId !== sessionId && input.receipt && receipt.sessionPath) {
+      if (!matchesReceipt(current) && input.receipt && receipt.sessionPath) {
         // A failed first send may be retried after another client has changed focus.
         await client.call('agent.switchSession', { cwd: receipt.cwd, path: receipt.sessionPath });
         checkHost();
+        displayed = snapshotRef.current;
         current = await client.call('agent.getSnapshot');
         checkHost();
       }
-      if (current.sessionId !== sessionId) throw new Error(t('chat.sessionChanged'));
+      if (!matchesReceipt(current)) throw new Error(t('chat.sessionChanged'));
+      const checkFocus = () => {
+        checkHost();
+        const latest = snapshotRef.current;
+        if (latest !== displayed && (!latest || !matchesReceipt(latest))) throw new Error(t('chat.sessionChanged'));
+      };
+      checkFocus();
       if (settings.agentId && (current.agent?.id ?? PI_AGENT_ID) !== settings.agentId) {
         await client.call('agent.setSessionAgent', { agentId: settings.agentId, sessionId });
-        checkHost();
+        checkFocus();
       }
       if (settings.model) {
         await client.call('agent.setModel', { ...settings.model, sessionId });
-        checkHost();
+        checkFocus();
       }
       if (settings.thinkingLevel) {
         await client.call('agent.setThinkingLevel', { level: settings.thinkingLevel, sessionId });
-        checkHost();
+        checkFocus();
       }
       for (const [optionId, value] of Object.entries(settings.agentOptions ?? {})) {
         await client.call('agent.setAgentOption', { optionId, value, sessionId });
-        checkHost();
+        checkFocus();
       }
-      await client.call('agent.prompt', { text, attachments, sessionId });
+      const scope = { cwd: current.cwd, sessionPath: current.sessionPath, sessionId };
+      await client.call('agent.prompt', { text, attachments, sessionId, scope });
       checkHost();
     }),
     [runAction],
   );
 
   const sendPrompt = useCallback(
-    (text: string, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[], sessionId?: string) =>
-      runAction((c) => c.call('agent.prompt', { text, behavior, attachments, sessionId }).then(() => undefined)),
+    (text: string, scope: UiInputQueueScope, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[]) =>
+      runAction((c) => c.call('agent.prompt', { text, behavior, attachments, sessionId: scope.sessionId, scope }).then(() => undefined)),
     [runAction],
   );
 

@@ -283,7 +283,10 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
   const isNew = newConversation !== null;
   const sessionId = snapshot?.sessionId ?? '';
   const environmentId = activeEnvironment?.environmentId ?? null;
-  const sessionKey = JSON.stringify([environmentId, isNew, isNew ? newConversation.cwd : sessionId]);
+  // Distinct copies can retain one id. A new conversation keeps its draft while
+  // creation changes the underlying snapshot, until its first send succeeds.
+  const sessionKey = JSON.stringify(isNew ? [environmentId, true, newConversation.cwd]
+    : [environmentId, false, sessionId, snapshot?.cwd, snapshot?.sessionPath]);
   const snapshotError = isNew ? null : snapshot?.error ?? null;
 
   useLayoutEffect(() => {
@@ -356,9 +359,9 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
       );
       onFirstPromptSent(newConversation);
     } else {
-      if (!sessionId) throw new Error(t('chat.sessionChanged'));
+      if (!snapshot || !sessionId) throw new Error(t('chat.sessionChanged'));
       const list = listRef.current;
-      await sendPrompt(text, effectiveBehavior, attachments.length ? attachments : undefined, sessionId);
+      await sendPrompt(text, { cwd: snapshot.cwd, sessionPath: snapshot.sessionPath, sessionId }, effectiveBehavior, attachments.length ? attachments : undefined);
       if (list && list === listRef.current) {
         timelineOffset.current = 0;
         list.scrollToOffset({ offset: 0, animated: false });

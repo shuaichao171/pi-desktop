@@ -1876,7 +1876,10 @@ export function registerIpc(options: {
 			const text = params.text;
 			const behavior = params.behavior === 'steer' || params.behavior === 'followUp' ? params.behavior : undefined;
 			const attachments = Array.isArray(params.attachments) ? params.attachments : undefined;
-			await agentService.remotePrompt(text, behavior, attachments, requireRemoteSessionId(params.sessionId));
+			const sessionId = requireRemoteSessionId(params.sessionId);
+			const scope = params.scope === undefined ? undefined : requireInputQueueScope(params.scope);
+			if (scope && scope.sessionId !== sessionId) throw new Error('会话标识不一致');
+			await agentService.remotePrompt(text, behavior, attachments, sessionId, scope);
 			return { ok: true as const };
 		},
 		'agent.processPdfInput': (params) => {

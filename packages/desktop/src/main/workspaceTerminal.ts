@@ -6,13 +6,18 @@ import type { WorkspaceTerminalEvent, WorkspaceTerminalSnapshot } from '@pideskt
 import { workspaceKey } from './workspaceKey.ts';
 type Terminal = { pty: IPty; snapshot: WorkspaceTerminalSnapshot; pending: Map<number, number>; pendingBytes: number; paused: boolean; buffer: string; released?: boolean; timer?: ReturnType<typeof setTimeout> };
 type PtyAgentSocket = { on?(event: 'error', listener: (error: Error) => void): unknown; destroy?(): void };
-// node-pty's Windows ConPTY agent exposes its pipes only through private fields.
-/** The ConPTY output worker thread (node-pty private field), when present. */
-function conoutWorker(pty: IPty): { on?(event: 'error', listener: (error: Error) => void): unknown; unref?(): void } | undefined {
-  return (pty as unknown as { _agent?: { _conoutSocketWorker?: { _worker?: { on?(event: 'error', listener: (error: Error) => void): unknown; unref?(): void } } } })._agent?._conoutSocketWorker?._worker;
+// node-pty exposes no handle-only cleanup API for an already exited ConPTY.
+type PtyAgent = {
+  inSocket?: PtyAgentSocket; outSocket?: PtyAgentSocket;
+  _useConpty?: boolean; _useConptyDll?: boolean; exitCode?: number; pty?: number;
+  _ptyNative?: { kill(id: number, useConptyDll: boolean): void };
+  _conoutSocketWorker?: { dispose?(): void; _worker?: { on?(event: 'error', listener: (error: Error) => void): unknown; unref?(): void } };
+};
+function ptyAgent(pty: IPty): PtyAgent | undefined {
+  return (pty as unknown as { _agent?: PtyAgent })._agent;
 }
 function agentSockets(pty: IPty): PtyAgentSocket[] {
-  const agent = (pty as unknown as { _agent?: { inSocket?: PtyAgentSocket, outSocket?: PtyAgentSocket, _conoutSocketWorker?: { _worker?: { unref(): void } } } })._agent;
+  const agent = ptyAgent(pty);
   const sockets = agent ? [agent.inSocket, agent.outSocket] : [];
   return sockets.filter((socket): socket is PtyAgentSocket => Boolean(socket));
 }
@@ -21,12 +26,28 @@ export class WorkspaceTerminalService {
   private currentCwd: () => string; private emit: (event: WorkspaceTerminalEvent) => void;
   constructor(currentCwd: () => string, emit: (event: WorkspaceTerminalEvent) => void) { this.currentCwd = currentCwd; this.emit = emit; }
   private dimensions(cols: number, rows: number) { if (!Number.isInteger(cols) || cols < 10 || cols > 500 || !Number.isInteger(rows) || rows < 2 || rows > 300) throw new Error('终端尺寸无效'); }
-  async get(cwd: string): Promise<WorkspaceTerminalSnapshot | null> { if (cwd !== this.currentCwd()) throw new Error('工作区已切换'); if (this.terminal?.snapshot.cwd !== cwd) return null; this.flush(this.terminal); return structuredClone(this.terminal.snapshot); }
+  private terminalFor(cwd: string) {
+    const terminal = this.terminal;
+    if (!terminal || workspaceKey(terminal.snapshot.cwd) !== workspaceKey(cwd)) return null;
+    // The renderer subscribes by the active spelling, including trailing separators.
+    terminal.snapshot.cwd = cwd;
+    return terminal;
+  }
+  async get(cwd: string): Promise<WorkspaceTerminalSnapshot | null> {
+    if (cwd !== this.currentCwd()) throw new Error('工作区已切换');
+    const terminal = this.terminalFor(cwd);
+    if (!terminal) return null;
+    this.flush(terminal);
+    return structuredClone(terminal.snapshot);
+  }
   async open(request: { cwd: string; cols: number; rows: number }): Promise<WorkspaceTerminalSnapshot> {
     this.dimensions(request.cols, request.rows);
     if (this.disposed) throw new Error('终端服务已关闭');
     if (request.cwd !== this.currentCwd() || this.opening) throw new Error('工作区已切换或终端正在启动');
-    if (this.terminal?.snapshot.running) { if (this.terminal.snapshot.cwd !== request.cwd) throw new Error(`已有终端位于 ${this.terminal.snapshot.cwd}，请返回该项目关闭后再启动另一个终端`); return structuredClone(this.terminal.snapshot); }
+    if (this.terminal?.snapshot.running) {
+      if (!this.terminalFor(request.cwd)) throw new Error(`已有终端位于 ${this.terminal.snapshot.cwd}，请返回该项目关闭后再启动另一个终端`);
+      return structuredClone(this.terminal.snapshot);
+    }
     this.opening = true;
     try {
       const cwd = await realpath(request.cwd); if (!(await stat(cwd)).isDirectory()) throw new Error('工作区不是目录');
@@ -47,7 +68,7 @@ export class WorkspaceTerminalService {
       // (EPIPE / "ended by the other party"), the worker throws, and the Worker
       // re-emits 'error' on this thread with no listener — an uncaughtException
       // that failed Windows CI. The worker is disposable at that point.
-      try { conoutWorker(processPty)?.on?.('error', () => {}); } catch {}
+      try { ptyAgent(processPty)?._conoutSocketWorker?._worker?.on?.('error', () => {}); } catch {}
       processPty.onData(data => {
         terminal.snapshot.output += data; if (terminal.snapshot.output.length > 256 * 1024) { terminal.snapshot.output = terminal.snapshot.output.slice(-256 * 1024); terminal.snapshot.truncated = true; }
         terminal.buffer += data;
@@ -82,27 +103,39 @@ export class WorkspaceTerminalService {
     await this.stop(terminal);
     return true;
   }
-  private release(terminal: Terminal) {
+  private release(terminal: Terminal, treeStopped = false) {
     if (terminal.released) return;
     terminal.released = true;
-    // node-pty's Windows natural-exit callback closes the pipe but does not dispose
-    // its ConPTY output worker. Always invoke the public cleanup API exactly once.
-    try { terminal.pty.kill(); } catch {}
+    const agent = ptyAgent(terminal.pty);
+    // On system ConPTY, node-pty 1.1's kill() forks a console enumerator.
+    // After exit that helper fails and retries killing the old PID five
+    // seconds later, when it may belong to another process. Release only
+    // the pseudoconsole handle and its worker once exit is confirmed.
+    if (agent?._useConpty === true && agent._useConptyDll === false && (treeStopped || typeof agent.exitCode === 'number')
+      && typeof agent.pty === 'number' && typeof agent._ptyNative?.kill === 'function'
+      && typeof agent._conoutSocketWorker?.dispose === 'function') {
+      try { agent._ptyNative.kill(agent.pty, false); } catch {}
+      try { agent._conoutSocketWorker.dispose(); } catch {}
+    } else {
+      try { terminal.pty.kill(); } catch {}
+    }
     // The non-DLL ConPTY kill path only marks the agent sockets unreadable and
     // its conout worker thread can stay blocked on the console pipe after the
     // shell tree died; both keep a short-lived host process's event loop alive
     // forever (test runners hang on exit). Destroy the pipes and unref the
     // blocked worker so the host may exit.
     for (const socket of agentSockets(terminal.pty)) try { socket.destroy?.(); } catch {}
-    try { conoutWorker(terminal.pty)?.unref?.(); } catch {}
+    try { agent?._conoutSocketWorker?._worker?.unref?.(); } catch {}
   }
   private async stop(terminal: Terminal) {
+    let treeStopped = false;
     if (terminal.snapshot.running) {
       if (process.platform === 'win32') {
-        await new Promise<void>(resolve => execFile('taskkill.exe', ['/PID', String(terminal.pty.pid), '/T', '/F'], { windowsHide: true, timeout: 8000 }, () => resolve()));
+        treeStopped = typeof ptyAgent(terminal.pty)?.exitCode === 'number'
+          || await new Promise<boolean>(resolve => execFile('taskkill.exe', ['/PID', String(terminal.pty.pid), '/T', '/F'], { windowsHide: true, timeout: 8000 }, error => resolve(!error)));
       } else { try { process.kill(-terminal.pty.pid, 'SIGTERM'); } catch {} }
     }
-    this.release(terminal);
+    this.release(terminal, treeStopped);
     if (terminal.timer) clearTimeout(terminal.timer); terminal.snapshot.running = false;
     if (this.terminal === terminal) this.terminal = null;
   }

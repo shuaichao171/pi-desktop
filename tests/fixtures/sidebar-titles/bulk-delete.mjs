@@ -45,6 +45,12 @@ function installBulkDeleteFixture() {
     state.deletes.push(path);
     source.splice(source.findIndex(item => item.path === path), 1);
   };
+  state.batches = [];
+  bridge.deleteSessionsBatch = async paths => {
+    state.batches.push([...paths]);
+    for (const path of paths) await bridge.deleteSession(path);
+    return { deleted: [...paths], failed: {} };
+  };
   bridge.switchSession = async () => {};
   Object.assign(fixture.snapshot, { cwd, sessionId: rows[0].id, sessionPath: rows[0].path,
     status: 'idle', messages: [], activities: [], runs: [], error: null });
@@ -85,20 +91,20 @@ export default async function bulkDeleteScenarios(review) {
   // batch costs exactly one pre-flight + one refresh listSessions call.
   await review.click('.pd-session-bulk-trash-dialog footer .is-danger');
   await review.waitFor(`!${present('arch-a')}`);
-  await review.waitFor('document.querySelectorAll(".pd-session-bulk-trash-list li").length === 1');
-  await review.waitFor('Boolean(document.querySelector(".pd-session-delete-skip"))');
-  await review.assert(`(() => { const skip = document.querySelector('.pd-session-delete-skip'); const failures = document.querySelectorAll('.pd-session-delete-error'); return skip && skip.textContent.includes('已跳过') && failures.length === 0 && document.querySelector(".pd-session-bulk-trash-dialog").open === true; })()`, 'A stale selection item is skipped with a note while the dialog stays open for review');
+  const warning = '.pd-operation-notice.is-warning[data-operation-id^="session-bulk-delete:"]';
+  await review.waitFor(`!document.querySelector(".pd-session-bulk-trash-dialog") && Boolean(document.querySelector(${q(warning)}))`);
+  await review.assert(`(() => { const skip = document.querySelector(${q(warning)}); return skip.textContent.includes('已删除 1 个，跳过 1 个') && skip.textContent.includes('归档乙') && skip.textContent.includes('会话已移出归档') && !document.querySelector('.pd-operation-notice.is-error') && !skip.querySelector('.pd-operation-notice-retry'); })()`, 'A stale selection item is skipped with a warning, without a failed deletion or retry action');
   await review.assert(`${state}.deletes.length === 1 && ${state}.deletes[0].endsWith('arch-a.jsonl') && ${state}.writes.length === 0 && ${present('arch-c')} && ${state}.listCalls - ${baseline} === 2`, 'The batch deletes only the still-archived path with one pre-flight plus one refresh refetch');
   await review.screenshot('bulk-delete-skipped');
 
-  // Close the dialog: the unarchived conversation has left the archive view
+  // Dismiss the notice: the unarchived conversation has left the archive view
   // via the single batch refresh and is back among active conversations.
-  await review.click('.pd-session-bulk-trash-dialog footer button:not(.is-danger)');
-  await review.waitFor('document.querySelector(".pd-session-bulk-trash-dialog") === null');
+  await review.click(warning + ' .pd-operation-notice-close');
+  await review.waitFor(`!document.querySelector(${q(warning)})`);
   await review.assert(`!${present('arch-b')} && ${present('arch-c')}`, 'After the batch the archive view reflects the refreshed state');
   await review.click('.pd-sidebar-organize-toolbar button[aria-label="返回对话列表"]');
   await review.waitFor(`${present('current')} && ${present('arch-b')} && !${present('arch-a')}`);
-  await review.assert(`${state}.rows.length === 3 && ${state}.rows.every(item => item.id !== 'arch-a')`, 'Closing the review dialog keeps the deletion and the unarchived restore');
+  await review.assert(`${state}.rows.length === 3 && ${state}.rows.every(item => item.id !== 'arch-a')`, 'Dismissing the note keeps the deletion and the unarchived restore');
 
   // Cross-workspace selection: both remaining archived conversations belong to
   // the second workspace while the active cwd stays on the first one. The
@@ -113,7 +119,8 @@ export default async function bulkDeleteScenarios(review) {
   await review.waitFor('document.querySelector(".pd-session-bulk-trash-dialog")?.open === true');
   await review.screenshot('bulk-delete-cross-workspace-confirm');
   await review.click('.pd-session-bulk-trash-dialog footer .is-danger');
-  await review.waitFor('document.querySelector(".pd-session-bulk-trash-dialog") === null');
+  await review.waitFor(`!document.querySelector(".pd-session-bulk-trash-dialog") && ${state}.deletes.length === 3 && Boolean(document.querySelector('.pd-operation-notice.is-success[data-operation-id^="session-bulk-delete:"]'))`);
+  await review.assert(`${state}.batches.length === 2 && ${state}.batches[0].length === 1 && ${state}.batches[1].length === 2`, 'Each confirmation submits one batch of revalidated conversations');
   await review.assert(`(() => { const deletes = ${state}.deletes; return deletes.length === 3 && deletes.filter(path => path.startsWith(${state}.other)).length === 2; })()`, 'A selection owned by another workspace deletes completely instead of being skipped as stale');
   await review.waitFor(`!${present('arch-d')} && !${present('arch-e')} && ${present('arch-c')}`);
   await review.screenshot('bulk-delete-cross-workspace-deleted');

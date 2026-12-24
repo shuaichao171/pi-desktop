@@ -5278,16 +5278,21 @@ export class AgentService {
 			.then(() => service.prompt(text, behavior, attachments))
 			.finally(() => { void this.trimContexts(); });
 	}
-	remotePrompt(text: string, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[], sessionId?: string): Promise<void> {
+	remotePrompt(text: string, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[], sessionId?: string, scope?: UiInputQueueScope): Promise<void> {
 		const service = this.requireRemote(sessionId);
+		if (scope && !service.matchesSession(scope)) throw new Error('当前会话已变化，请确认后重试');
 		const snapshot = service.getSnapshot();
 		if (!this.awaitsProviderResync(service, snapshot.modelProvider)) return service.prompt(text, behavior, attachments).finally(() => { void this.trimContexts(); });
 		const expected = sessionId ?? snapshot.sessionId ?? undefined;
+		const target = scope ?? (expected ? { sessionId: expected, cwd: snapshot.cwd, sessionPath: snapshot.sessionPath } : undefined);
 		const generation = this.remoteFocusGeneration;
 		return this.waitForProviderResync(service, snapshot.modelProvider)
 			.then(() => {
 				this.checkRemoteFocus(generation);
-				return this.requireRemote(expected).prompt(text, behavior, attachments);
+				const current = this.requireRemote(expected);
+				// A second phone can select a different copy while provider settings sync.
+				if (target && !current.matchesSession(target)) throw new Error('当前会话已变化，请确认后重试');
+				return current.prompt(text, behavior, attachments);
 			})
 			.finally(() => { void this.trimContexts(); });
 	}

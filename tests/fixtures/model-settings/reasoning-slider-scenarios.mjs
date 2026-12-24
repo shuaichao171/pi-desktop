@@ -202,10 +202,15 @@ export default async function reasoningSliderScenarios(review) {
   await review.assert(`Boolean(document.querySelector('${panel} [data-model-model]'))`, 'A model with one effort remains selectable');
   await review.evaluate(`${helper}.setChoices([], '')`);
   await review.assert(`!document.querySelector('${slider}') || document.querySelector('${slider}').getAttribute('aria-disabled') === 'true'`, 'An empty effort list cannot manufacture selectable values');
+  // Removing the focused slider leaves focus on the document. Return focus to
+  // a surviving panel control so Escape is handled by this picker.
+  await review.evaluate(`document.querySelector('${panel} [data-model-model]').focus()`);
   await review.key('Escape');
+  await review.waitFor(`!document.querySelector('${panel}') && document.activeElement === document.querySelector('${trigger}')`);
 
   // Planner and executor variants configure inside the unified model panel with sliders and executor prev/next buttons.
   await review.evaluate(`${helper}.installOrchestrator()`);
+  await review.waitFor(`Boolean(document.querySelector('${trigger} .pd-composer-model-orchestrator'))`);
   await review.click('.pd-composer-model-trigger');
   const planner = '.is-model-controls [data-orchestrator-role=planner] .pd-reasoning-slider';
   const executor = '.is-model-controls [data-orchestrator-role=executor] .pd-reasoning-slider';

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, sep } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { test } from 'node:test';
 
 function persistConversation(manager, prompt, reply) {
@@ -182,6 +182,55 @@ test('desktop and remote maintain independent conversation views while sharing w
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     cleanupTempDir(tempRoot);
+  }
+});
+
+test('a mobile prompt cannot follow a same-id transcript copy, even while provider refresh is pending', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-remote-prompt-copy-'));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+  const cwd = join(root, 'project');
+  mkdirSync(cwd);
+  let service;
+  try {
+    const [{ AgentService }, { SessionManager }] = await Promise.all([
+      import('../packages/agent/src/index.ts'), import('@earendil-works/pi-coding-agent'),
+    ]);
+    const manager = SessionManager.create(cwd);
+    persistConversation(manager, 'Original', 'Reply');
+    const source = manager.getSessionFile();
+    const copy = join(dirname(source), 'copy.jsonl');
+    copyFileSync(source, copy);
+    service = new AgentService();
+    await service.init({ cwd, sessionPath: source });
+    const { sessionId, sessionPath } = service.getRemoteSnapshot();
+    const scope = { cwd, sessionId, sessionPath };
+    const deliveries = [];
+    service.remote.prompt = async () => deliveries.push('original');
+    await service.remotePrompt('current', undefined, undefined, sessionId, scope);
+
+    const gate = Promise.withResolvers();
+    service.awaitsProviderResync = () => true;
+    service.waitForProviderResync = () => gate.promise;
+    const pending = service.remotePrompt('delayed', undefined, undefined, sessionId, scope);
+    service.awaitsProviderResync = () => false;
+    await service.remoteSwitchSession(copy, cwd);
+    assert.equal(service.getRemoteSnapshot().sessionId, sessionId);
+    assert.equal(service.getRemoteSnapshot().sessionPath, copy);
+    service.remote.prompt = async () => deliveries.push('copy');
+    gate.resolve();
+    await assert.rejects(pending, /当前会话已变化/);
+    assert.throws(() => service.remotePrompt('stale', undefined, undefined, sessionId, scope), /当前会话已变化/);
+    assert.throws(() => service.remotePrompt('stale project', undefined, undefined, sessionId,
+      { ...scope, sessionPath: copy, cwd: join(root, 'another') }), /当前会话已变化/);
+    assert.deepEqual(deliveries, ['original']);
+    await service.remotePrompt('legacy', undefined, undefined, sessionId);
+    assert.deepEqual(deliveries, ['original', 'copy']);
+  } finally {
+    await service?.dispose();
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    cleanupTempDir(root);
   }
 });
 

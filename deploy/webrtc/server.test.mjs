@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { get } from 'node:http';
 import { test } from 'node:test';
 import { WebSocket } from 'ws';
 import { createSignalingServer } from './server.mjs';
@@ -92,8 +93,12 @@ test('signaling requires host registration, scopes answers to one attempt, and p
   const { token, turnSecret, port, connect } = await fixture(t);
   const room = randomBytes(16).toString('hex');
   const joinToken = randomBytes(32).toString('hex');
-  const health = await fetch(`http://127.0.0.1:${port}/healthz`);
-  assert.deepEqual(await health.json(), { ok: true });
+  // The OS assigns the fixture a random port, including ports fetch rejects.
+  const [health] = await once(get({ host: '127.0.0.1', port, path: '/healthz', agent: false }), 'response');
+  assert.equal(health.statusCode, 200);
+  let body = '';
+  for await (const chunk of health.setEncoding('utf8')) body += chunk;
+  assert.deepEqual(JSON.parse(body), { ok: true });
 
   const bad = await connect();
   bad.send(JSON.stringify({ type: 'host', room, token: 'bad' }));

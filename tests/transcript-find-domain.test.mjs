@@ -22,6 +22,14 @@ function fixtures() {
 	return { messages, activities, timeline: buildConversationTimeline(messages, activities, []) };
 }
 
+test('a frequent term in one long message can be counted and navigated past the argument limit', () => {
+	const messages = [msg('large', 0, 'user', '甲'.repeat(160_000)), msg('next', 1, 'user', '甲')];
+	const matches = transcriptFindMatches(buildConversationTimeline(messages, [], []), messages, [], '甲');
+	assert.equal(matches.length, 160_001);
+	assert.equal(matches.at(-2).ordinal, 159_999);
+	assert.equal(matches.at(-1).messageId, 'next');
+});
+
 test('tool find text joins the tool kind and title line without bridging phrases', () => {
 	assert.equal(toolFindText({ id: 'x', order: 0, tool: 'bash', title: 'bash(pnpm test)', status: 'done', command: 'pnpm test' }), 'bash\npnpm test');
 	assert.equal(toolFindText({ id: 'x', order: 0, tool: 'read', title: 'read(src/a.ts)', status: 'done' }), 'read\nsrc/a.ts');

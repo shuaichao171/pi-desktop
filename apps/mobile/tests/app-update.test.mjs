@@ -130,6 +130,7 @@ function updateRuntime() {
   const dir = 'file:///cache/app-update/';
   const files = new Map(); // Cache URI → bytes on disk.
   const downloads = [];
+  const installs = [];
   const replies = []; // GitHub requests waiting for the test's answer.
   const fileSystem = {
     cacheDirectory: 'file:///cache/',
@@ -157,12 +158,12 @@ function updateRuntime() {
       if (specifier === 'react-native') return { Platform: { OS: 'android' }, AppState: { addEventListener: () => ({ remove() {} }) } };
       if (specifier === 'expo-constants') return { default: { expoConfig: { version: '0.5.34' } } };
       if (specifier === 'expo-file-system') return fileSystem;
-      if (specifier === 'expo-intent-launcher') return { startActivityAsync: async () => {} };
+      if (specifier === 'expo-intent-launcher') return { startActivityAsync: async (_, intent) => { installs.push(intent.data); } };
       if (specifier === './appUpdateModel') return appUpdateModel;
       throw new Error(`unexpected import: ${specifier}`);
     },
   });
-  return { api: exports, dir, files, downloads, replies, state: () => exports.useAppUpdate() };
+  return { api: exports, dir, files, fileSystem, downloads, installs, replies, state: () => exports.useAppUpdate() };
 }
 
 /** Runs one check: its GitHub request is in flight for a moment, then it is answered with `payload`. */
@@ -178,6 +179,84 @@ function finishDownload(runtime, entry, bytes) {
   runtime.files.set(entry.task.destination, bytes);
   entry.resolve({ status: 200, uri: entry.task.destination });
 }
+
+test('late progress cannot revive a failed download or block installation after a retry', async () => {
+  const runtime = updateRuntime();
+  await check(runtime, apkRelease('0.5.35', 1000));
+  const first = runtime.api.downloadAppUpdate();
+  const entry = runtime.downloads.at(-1);
+  entry.resolve({ status: 503 });
+  await first;
+  entry.task.progress({ totalBytesWritten: 100, totalBytesExpectedToWrite: 1000 });
+  assert.equal(runtime.state().phase, 'failed');
+  const retry = runtime.api.retryAppUpdate();
+  await flush();
+  const fresh = runtime.downloads.at(-1);
+  entry.task.progress({ totalBytesWritten: 1000, totalBytesExpectedToWrite: 1000 });
+  assert.equal(runtime.state().received, 0);
+  finishDownload(runtime, fresh, 1000);
+  await retry;
+  fresh.task.progress({ totalBytesWritten: 1000, totalBytesExpectedToWrite: 1000 });
+  assert.equal(runtime.state().phase, 'ready');
+});
+
+test('double tapping install opens just one installer and a later tap still works', async () => {
+  const runtime = updateRuntime();
+  await check(runtime, apkRelease('0.5.35', 1000));
+  const download = runtime.api.downloadAppUpdate();
+  await flush();
+  finishDownload(runtime, runtime.downloads.at(-1), 1000);
+  await download;
+  await Promise.all([runtime.api.installAppUpdate(), runtime.api.installAppUpdate()]);
+  assert.equal(runtime.installs.length, 1);
+  await runtime.api.installAppUpdate();
+  assert.equal(runtime.installs.length, 2);
+});
+
+test('an installer retry cannot use an old size check to launch a newly announced, absent APK', async () => {
+  const runtime = updateRuntime();
+  await check(runtime, apkRelease('0.5.35', 1000));
+  const download = runtime.api.downloadAppUpdate();
+  await flush();
+  finishDownload(runtime, runtime.downloads.at(-1), 1000);
+  await download;
+  const { getContentUriAsync, getInfoAsync } = runtime.fileSystem;
+  runtime.fileSystem.getContentUriAsync = async () => { throw new Error('Installer unavailable'); };
+  await runtime.api.installAppUpdate();
+  assert.equal(runtime.state().phase, 'failed');
+  runtime.fileSystem.getContentUriAsync = getContentUriAsync;
+  const deferred = Promise.withResolvers();
+  runtime.fileSystem.getInfoAsync = () => deferred.promise;
+  const retry = runtime.api.retryAppUpdate();
+  runtime.fileSystem.getInfoAsync = getInfoAsync;
+  await check(runtime, apkRelease('0.5.36', 2000));
+  deferred.resolve({ exists: true, size: 1000 });
+  await retry;
+  assert.deepEqual(runtime.installs, []);
+  assert.equal(runtime.state().version, '0.5.36');
+  assert.equal(runtime.state().phase, 'available');
+});
+
+test('tapping the visible version during a cache check downloads that version', async () => {
+  const runtime = updateRuntime();
+  await check(runtime, apkRelease('0.5.35', 1000));
+  const started = Promise.withResolvers(), inspected = Promise.withResolvers();
+  const original = runtime.fileSystem.getInfoAsync;
+  runtime.fileSystem.getInfoAsync = () => { started.resolve(); return inspected.promise; };
+  const checkAgain = check(runtime, apkRelease('0.5.36', 2000));
+  await started.promise;
+  assert.equal(runtime.state().version, '0.5.35');
+  const download = runtime.api.downloadAppUpdate();
+  const entry = runtime.downloads.at(-1);
+  runtime.fileSystem.getInfoAsync = original;
+  inspected.resolve({ exists: false });
+  await checkAgain;
+  assert.equal(entry.task.destination, runtime.dir + androidApkFileName('0.5.35'));
+  finishDownload(runtime, entry, 1000);
+  await download;
+  assert.equal(runtime.state().phase, 'ready');
+  assert.equal(runtime.state().version, '0.5.35');
+});
 
 test('a check that returns while the announced APK is downloading keeps that download as the target', async () => {
   const runtime = updateRuntime();

@@ -151,6 +151,7 @@ export function WorkbenchSidePane({
 	const pane = useRef<HTMLElement>(null);
 	const tabstrip = useRef<HTMLDivElement>(null);
 	const tabPanelId = useId();
+	const launcherMenuId = useId();
 	const fileList = useRef<HTMLDivElement>(null);
 	const menu = useRef<HTMLDivElement>(null);
 	const widthDrag = useRef<{ x: number; width: number } | null>(null);
@@ -351,13 +352,16 @@ export function WorkbenchSidePane({
 		const focus = () => pane.current?.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled), [tabindex="0"]')?.focus();
 		const higherDialog = () => [...document.querySelectorAll('[aria-modal="true"]')].some(element => element !== pane.current);
 		if (!higherDialog()) focus();
-		const containsFocus = (target: Node | null) => Boolean(target && (pane.current?.contains(target) || menu.current?.contains(target)));
+		// The launcher's menu is portaled to document.body. Only this
+		// workbench's own popups belong inside its modal focus boundary.
+		const containsFocus = (target: Node | null) => Boolean(target && (pane.current?.contains(target)
+			|| menu.current?.contains(target) || document.getElementById(launcherMenuId)?.contains(target)));
 		const contain = (event: FocusEvent) => { if (!higherDialog() && event.target instanceof Node && !containsFocus(event.target)) focus(); };
 		const observer = new MutationObserver(() => { if (!higherDialog() && !containsFocus(document.activeElement)) focus(); });
 		if (pane.current) observer.observe(pane.current, { childList: true, subtree: true });
 		document.addEventListener('focusin', contain);
 		return () => { observer.disconnect(); document.removeEventListener('focusin', contain); };
-	}, [open, modal, suspended]);
+	}, [open, modal, suspended, launcherMenuId]);
 	useEffect(() => { setMenuTarget(null); setFocusedPath(null); setPreviewExpanded(false); }, [cwd, directory, tab]);
 	useEffect(() => { setFileSearch(''); }, [cwd, tab]);
 	useEffect(() => { if (!open || suspended) setMenuTarget(null); }, [open, suspended]);
@@ -1041,6 +1045,7 @@ export function WorkbenchSidePane({
 			<div id={tabPanelId} role="tabpanel" aria-labelledby={`${tabPanelId}-${activeTab.id}`} className={`pd-workbench-body${previewExpanded && (tab === 'files' && selectedFile || tab === 'git' && diffPath) ? ' is-preview-expanded' : ''}`}>
 				{tab === 'launcher' && (
 					<WorkbenchLauncherView
+						moreMenuId={launcherMenuId}
 						cwd={cwd}
 						gitChangeCount={gitStatus?.isRepository ? gitStatus.entries.length : 0}
 						onOpenFile={(path) => {

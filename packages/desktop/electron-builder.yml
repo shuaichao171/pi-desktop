@@ -25,6 +25,8 @@ asarUnpack:
   - '**/node-pty/**'
   # PDF workers import their module by file URL, which Node cannot resolve inside ASAR.
   - '**/pdfjs-dist/**'
+  # Keep the JS loader beside its native binding for the unpacked PDF worker.
+  - '**/@napi-rs/canvas/**'
   - '**/*.node'
   - '**/*.wasm'
   - '**/@esbuild/**'

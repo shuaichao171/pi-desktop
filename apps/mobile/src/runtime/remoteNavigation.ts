@@ -82,6 +82,8 @@ export class RemoteSessionListRequests<T> {
     this.loaded.delete(key);
     const entry: PendingSessionList<T> = { dirty: false, promise: null! };
     entry.promise = Promise.resolve().then(async () => {
+      // The same client may already be attached to a different host.
+      if (generation !== this.generation) throw new Error('Connection changed');
       const list = await fetch();
       if (generation !== this.generation) throw new Error('Connection changed');
       this.completed.set(key, version);

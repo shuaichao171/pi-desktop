@@ -105,6 +105,26 @@ test('a saved placement only survives while enough of it is on a display', () =>
 	assert.equal(isVisibleOnDisplays({ x: 1800, y: 100, width: 1280, height: 820 }, [{ x: 0, y: 0, width: 1920, height: 1080 }]), true, 'a visible strip of the title bar keeps the placement');
 });
 
+test('small work areas keep the startup window and its title bar in reach', () => {
+	const small = { x: -1024, y: 32, width: 1024, height: 688 };
+	assert.deepEqual(defaultWindowState(small).bounds, small);
+	assert.deepEqual(defaultWindowState({ x: 0, y: 0, width: 1366, height: 720 }).bounds,
+		{ x: 43, y: 0, width: 1280, height: 720 });
+	assert.deepEqual(defaultWindowState({ x: 10, y: 32, width: 640, height: 480 }).bounds,
+		{ x: 10, y: 32, width: 680, height: 520 }, 'anchor at the top left when even the minimum size does not fit');
+});
+
+test('only a reachable title bar can restore a window after a display change', () => {
+	const saved = { bounds: { x: 128, y: -230, width: 1000, height: 760 }, maximized: false };
+	assert.equal(isVisibleOnDisplays(saved.bounds, displays), false, 'visible content below a missing title bar is insufficient');
+	assert.deepEqual(resolveStartupWindowState('', { displays, primaryWorkArea }, saved), defaultWindowState(primaryWorkArea));
+	const upper = { x: 0, y: -720, width: 1280, height: 720 };
+	assert.equal(isVisibleOnDisplays(saved.bounds, [upper, ...displays]), true, 'a connected upper display still owns the title bar');
+	const malformed = { bounds: { x: -5000, y: 20, width: 50000, height: 700 }, maximized: false };
+	assert.deepEqual(resolveStartupWindowState('', { displays, primaryWorkArea }, malformed), defaultWindowState(primaryWorkArea),
+		'check visibility after limiting an oversized window to desktop dimensions');
+});
+
 test('startup resolves the saved placement, else a centered default', () => {
 	const root = tempRoot('resolve');
 	try {
@@ -183,6 +203,22 @@ test('the tracker persists moves debounced and once more on close', async () => 
 		assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), readWindowState(path));
 	} finally {
 		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test('an idle window must not schedule a second write that replaces a later window placement', async () => {
+	const root = tempRoot('close-once');
+	try {
+		const path = windowStatePath(root);
+		const win = fakeWindow({ x: 10, y: 10, width: 900, height: 700 });
+		trackWindowState(win, path);
+		win.emit('close');
+		const replacement = { bounds: { x: 400, y: 200, width: 920, height: 720 }, maximized: false };
+		writeWindowState(path, replacement);
+		await delay(200);
+		assert.deepEqual(readWindowState(path), replacement);
+	} finally {
+		rmSync(root, { recursive: true });
 	}
 });
 

@@ -78,7 +78,9 @@ export default async function agentsGoalScenarios(review) {
   await review.screenshot(`agents-02-goal-open-${theme}`);
   await review.click('.pd-goal-strip');
 
-  await review.click('.pd-conversation-summary-btn');
+  if (!await review.evaluate('document.querySelector(".pd-conversation-summary-btn").getAttribute("aria-expanded")==="true"')) {
+    await review.click('.pd-conversation-summary-btn');
+  }
   await review.click('.pd-summary-subagents-trigger');
   await review.waitFor('Boolean(document.querySelector(".pd-fleet-sidepanel .pd-fleet-node"))');
   await review.screenshot(`agents-03-fleet-open-${theme}`);

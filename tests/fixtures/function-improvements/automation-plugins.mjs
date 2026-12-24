@@ -52,12 +52,21 @@ export default async function automationPluginScenarios(review) {
   await review.assert('document.querySelector(".pd-plugin-update-preview").scrollWidth<=document.querySelector(".pd-plugin-update-preview").clientWidth+1 && document.documentElement.scrollWidth<=innerWidth','Exact target preview has no horizontal overflow at 680px');
   await review.evaluate('window.__automationPlugins.failMutation=true');
   await review.clickText('.pd-plugin-update-preview button','确认安装 2.1.0');
-  await review.waitFor('document.querySelector(".pd-plugin-alert.is-error")?.textContent.includes("模拟安装失败") && !document.querySelector(".pd-plugin-update-preview button.is-primary").disabled');
+  await review.waitFor(`document.querySelector('.pd-operation-notice.is-error[role=alert][data-operation-id="plugin:update-target:preview-5"]:not([inert])')?.textContent.includes("模拟安装失败") && document.querySelector(".pd-plugin-update-preview button.is-primary")?.disabled === false`);
   await review.assert('document.querySelector(".pd-plugin-update-preview code").textContent==="npm:fixture-review@2.1.0" && window.__automationPlugins.catalog.packages[0].version==="1.0.0"','Failed installation preserves its exact target for retry without reporting it as installed');
   await review.evaluate('window.__automationPlugins.failMutation=false');
   await review.clickText('.pd-plugin-update-preview button','确认安装 2.1.0');
-  await review.waitFor('document.querySelector(".pd-plugin-card-meta")?.textContent.includes("2.1.0")');
+  // Upgrading changes the source key, returning to the package list. The
+  // installed version is displayed in the refreshed package's detail view.
+  await review.waitFor('document.querySelector(".pd-plugin-card-main")?.textContent.includes("版本验证插件")');
+  await review.click('.pd-plugin-card-main');
+  await review.waitFor('document.querySelector(".pd-plugin-detail-version")?.textContent === "2.1.0"');
   await review.assert('window.__automationPlugins.mutations[1].previewId==="preview-5" && window.__automationPlugins.mutations[2].previewId==="preview-5" && window.__automationPlugins.catalog.packages[0].source==="npm:fixture-review@2.1.0"','Upgrade confirmation and retry carry the exact preview identity and refreshed catalog shows its installed version');
+  // Dismiss the two background results before working in the narrow task editor.
+  for (let i = 0; i < 2; i++) {
+    if (!await review.evaluate('Boolean(document.querySelector(".pd-operation-notice:not([inert]) .pd-operation-notice-close"))')) break;
+    await review.click('.pd-operation-notice:not([inert]) .pd-operation-notice-close');
+  }
   await review.viewport(1440,1000);
   await review.click('.pd-activity-automations');
   await review.waitFor('Boolean(document.querySelector("[data-automation-group=completed]"))');
@@ -99,11 +108,17 @@ export default async function automationPluginScenarios(review) {
   await review.fill('.pd-automation-history-filter select','skipped');
   await review.assert('document.querySelector("[data-run-id=skipped-record]")?.textContent.includes("超过补跑宽限，已跳过")','Grace-expired occurrences have a distinct skipped history entry');
   await review.click('.pd-automation-history-dialog > header button');
+  await review.waitFor('!document.querySelector(".pd-automation-history-dialog")');
+  await review.click('.pd-top-bar-sidebar-toggle');
+  await review.waitFor('document.querySelector(".pd-top-bar-sidebar-toggle").getAttribute("aria-expanded") === "true"');
   await review.click('.pd-automation-task[data-automation-id=completed-plan]');
   await review.click('.pd-automation-card .pd-automation-card-title');
   await review.waitFor('Boolean(document.querySelector("[data-run-id=completed-record]"))');
   await review.assert('document.querySelector("[data-run-id=completed-record] .pd-automation-run-duration")?.textContent.includes("1 分钟") && document.querySelector("[data-run-id=completed-record] .pd-automation-run-summary.pd-markdown h2")?.textContent.includes("第三次检查")', 'Run history displays duration and renders markdown summaries');
   await review.click('.pd-automation-history-dialog > header button');
+  await review.waitFor('!document.querySelector(".pd-automation-history-dialog")');
+  await review.click('.pd-top-bar-sidebar-toggle');
+  await review.waitFor('document.querySelector(".pd-top-bar-sidebar-toggle").getAttribute("aria-expanded") === "true"');
   await review.click('.pd-automation-task[data-automation-id=completed-plan]');
   await review.click('.pd-automation-card .pd-automation-card-heading button');
   await review.fill('.pd-automation-schedule-fields input[max="100000"]','4');

@@ -76,7 +76,10 @@ export default async function relayScenarios(review) {
   await review.assert(`(() => { const calls=window.__relayReview.calls.filter(call => call.action==='config'); return calls.length===1 && calls[0].patch.relayUrl===${JSON.stringify(address)} && calls[0].patch.relayRegistrationToken===${JSON.stringify(credential)}; })()`, 'Apply saves exactly the entered relay address and registration credential');
   await review.assert("document.querySelector('[data-setting=remote-relay] input[type=password]').value === '' && !('relayRegistrationToken' in window.__relayReview.state.config)", 'The credential draft is cleared and never returned in public state');
   await review.assert("window.__relayReview.state.webRtc.status === 'online' && document.querySelector('[data-setting=remote-webrtc] input[type=url]').value === 'wss://legacy.example.invalid/webrtc'", 'Connecting relay retains the active legacy route and its controls');
-  await review.assert(`document.querySelector('[data-setting=remote-webrtc]').closest('.pd-settings-row').textContent.includes(${JSON.stringify(english ? 'Verify the WSS relay from your phone' : '请先用手机验证 WSS 中继可连接')})`, 'Migration guidance asks the user to verify the new route before disabling the old one');
+  const guidance = english
+    ? ['Keep signaling enabled for background P2P', 'When relay and signaling are online, generate a new WSS pairing QR', 'Clearing the signaling URL disables P2P']
+    : ['保留信令连接以支持后台 P2P', '中继和信令都在线后，生成新的 WSS 二维码配对', '清空信令地址会关闭 P2P'];
+  await review.assert(`${JSON.stringify(guidance)}.every(text => document.querySelector('[data-setting=remote-webrtc]').closest('.pd-settings-row').textContent.includes(text))`, 'Migration guidance explains when to pair over WSS and why signaling stays enabled for background P2P');
   await review.evaluate("window.__relayReview.state.relay = { status: 'error', error: 'Fixture relay unavailable' }; window.__relayReview.publish()");
   await review.settle();
   await review.assert("Boolean(document.querySelector('[data-setting=remote-webrtc]')) && window.__relayReview.state.webRtc.status === 'online' && document.querySelector('.pd-remote-pair-field.is-endpoint select').selectedOptions[0].textContent === 'WebRTC'", 'A failed relay keeps legacy controls and the WebRTC pairing route available');

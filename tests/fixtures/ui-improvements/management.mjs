@@ -118,6 +118,9 @@ export default async function managementScenarios(review) {
   await review.waitFor("document.querySelector('.pd-plugin-preview-text')?.textContent.includes('# Resource preview')");
   await review.key('Escape');
   await review.waitFor("!document.querySelector('.pd-plugin-preview-dialog')");
+  // Large groups start collapsed. Exercise both manual transitions before search forces expansion.
+  await review.click('.pd-plugin-resource-group:first-child h3 button');
+  await review.assert("!document.querySelector('.pd-plugin-resource-group:first-child .pd-plugin-resources').hidden", 'Normal capability group can expand');
   await review.click('.pd-plugin-resource-group:first-child h3 button');
   await review.assert("document.querySelector('.pd-plugin-resource-group:first-child .pd-plugin-resources').hidden", 'Normal capability group can collapse');
   await review.fill('.pd-plugin-detail-search input', 'resource-00');

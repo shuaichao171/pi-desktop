@@ -29,6 +29,8 @@ async function main() {
   console.log('PASS packaged renderer assets:', assets.join(', '));
   const pdfModule = pathToFileURL(requirePackaged.resolve('pdfjs-dist/legacy/build/pdf.mjs').replace(/app\.asar([\\/])/, 'app.asar.unpacked$1')).href;
   const worker = new Worker(`const {parentPort,workerData}=require('node:worker_threads');
+    const requireFromPdf = require('node:module').createRequire(workerData.module);
+    if (typeof requireFromPdf('@napi-rs/canvas').createCanvas !== 'function') throw new Error('Packaged PDF canvas unavailable');
     (async()=>{const {getDocument}=await import(workerData.module);const task=getDocument({data:workerData.data,isEvalSupported:false,useSystemFonts:false,disableFontFace:true,verbosity:0});
     try{const pdf=await task.promise;const content=await(await pdf.getPage(1)).getTextContent();parentPort.postMessage(content.items.map(i=>i.str||'').join(' '));}finally{await task.destroy();}})().catch(e=>{throw e;});`,
     { eval: true, workerData: { module: pdfModule, data: samplePdf() } });
@@ -43,15 +45,26 @@ async function main() {
 
   const pty = requirePackaged('node-pty').spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-Command', "Write-Output 'PACKAGED-PTY-中文'"],
     { name: 'xterm-256color', cwd: process.cwd(), cols: 100, rows: 30, env: process.env, useConpty: true });
-  let output = '';
+  let output = '', exited = false;
   try {
     await new Promise((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error('Packaged PTY timed out')), 15000);
       pty.onData(data => { output += data; });
-      pty.onExit(({ exitCode }) => { clearTimeout(timeout); exitCode === 0 ? resolve() : reject(new Error(`PTY exit ${exitCode}`)); });
+      pty.onExit(({ exitCode }) => { exited = true; clearTimeout(timeout); exitCode === 0 ? resolve() : reject(new Error(`PTY exit ${exitCode}`)); });
     });
     assert.match(output, /PACKAGED-PTY-中文/); console.log('PASS packaged ConPTY process and UTF-8');
-  } finally { pty.kill(); }
+  } finally {
+    // Mirror WorkspaceTerminalService for node-pty 1.1. After a natural
+    // exit its public kill() still tries to kill the retired PID again.
+    const agent = pty._agent;
+    if (exited && agent?._useConpty && agent._useConptyDll === false) {
+      agent._ptyNative.kill(agent.pty, false);
+      agent._conoutSocketWorker.dispose();
+      agent.inSocket.destroy();
+      agent.outSocket.destroy();
+      agent._conoutSocketWorker._worker?.unref();
+    } else pty.kill();
+  }
 
   const mcp = await import(pathToFileURL(requirePackaged.resolve('@modelcontextprotocol/sdk/client/index.js')).href);
   assert.equal(typeof mcp.Client, 'function');

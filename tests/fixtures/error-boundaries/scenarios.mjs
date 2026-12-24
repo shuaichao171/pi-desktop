@@ -12,11 +12,11 @@ export default async function errorBoundaryScenarios(review) {
 
   await review.evaluate("Object.assign(window.piDesktop, { getPluginCatalog: async () => ({}), newSession: async () => undefined })");
   await review.click('.pd-activity-plugins');
-  await review.waitFor('Boolean(document.querySelector(".pd-main-view > .pd-scoped-error"))');
+  await review.waitFor('Boolean(document.querySelector(".pd-main-view > .pd-page-host:not([hidden]) > .pd-scoped-error"))');
   await review.assert(alive, 'A plugins page failure keeps the sidebar and window usable');
   await review.screenshot('error-boundary-plugins');
   await review.click('.pd-activity-new-session');
-  await review.waitFor('!document.querySelector(".pd-main-view > .pd-scoped-error") && Boolean(document.querySelector(".pd-composer-shell"))');
+  await review.waitFor('!document.querySelector(".pd-main-view > .pd-page-host:not([hidden]) > .pd-scoped-error") && Boolean(document.querySelector(".pd-chat-view-host:not([hidden]) .pd-composer-shell"))');
 
   // A malformed search response breaks the dialog while it renders.
   await review.evaluate("Object.assign(window.piDesktop, { searchSessionsPage: async () => ({}), cancelDataSearch: async () => undefined })");

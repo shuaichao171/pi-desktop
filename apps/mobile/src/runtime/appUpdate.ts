@@ -44,6 +44,7 @@ const listeners = new Set<() => void>();
 let release: AndroidRelease | null = null;
 let fileUri: string | null = null;
 let downloader: DownloadResumable | null = null;
+let installing = false;
 let lastCheckedAt = 0;
 
 function setState(next: AppUpdateState): void {
@@ -80,11 +81,6 @@ async function apkIsComplete(target: AndroidRelease, uri: string): Promise<boole
   } catch {
     return false;
   }
-}
-
-/** True when the APK of the announced release is complete on disk. */
-async function downloadedApk(): Promise<boolean> {
-  return release && fileUri ? apkIsComplete(release, fileUri) : false;
 }
 
 /** A download is running or its APK is waiting for the installer: the announced release must not change now. */
@@ -152,12 +148,15 @@ export async function checkForAppUpdate(now = Date.now()): Promise<void> {
   // A download or an install prompt that started while the check was waiting for GitHub keeps its release:
   // its file is not deleted, and its completion is judged against its own version, path and size.
   if (updateInFlight()) return;
+  const previous = state;
+  const destination = `${cacheDirectory}${UPDATE_DIR}${found.asset.name}`;
+  const complete = await apkIsComplete(found, destination);
+  // Keep the announced version and the tap target in sync while inspecting the cache.
+  if (state !== previous || updateInFlight()) return;
   release = found;
-  fileUri = `${cacheDirectory}${UPDATE_DIR}${found.asset.name}`;
+  fileUri = destination;
+  setState(complete ? { phase: 'ready', version: found.version } : { phase: 'available', version: found.version });
   await removeSupersededDownloads(found.asset.name);
-  const complete = await downloadedApk();
-  // A tap on the earlier announcement may have started a download meanwhile; it reports its own progress.
-  if (!updateInFlight()) setState(complete ? { phase: 'ready', version: found.version } : { phase: 'available', version: found.version });
 }
 
 /** Re-checks when the app comes back after a long stay in the background. */
@@ -183,6 +182,7 @@ export async function downloadAppUpdate(): Promise<void> {
   setState({ phase: 'downloading', version: target.version, received: 0, total: target.asset.size || null });
   let lastProgress = 0;
   const task = createDownloadResumable(target.asset.url, destination, {}, ({ totalBytesWritten, totalBytesExpectedToWrite }) => {
+    if (downloader !== task || state.phase !== 'downloading') return;
     const now = Date.now();
     const complete = totalBytesExpectedToWrite > 0 && totalBytesWritten >= totalBytesExpectedToWrite;
     if (!complete && now - lastProgress < PROGRESS_INTERVAL_MS) return;
@@ -219,20 +219,26 @@ export async function downloadAppUpdate(): Promise<void> {
 export async function installAppUpdate(): Promise<void> {
   const target = release;
   const downloaded = fileUri;
-  if (!target || !downloaded || state.phase !== 'ready') return;
+  if (!target || !downloaded || state.phase !== 'ready' || installing) return;
+  installing = true;
   try {
     const contentUri = await getContentUriAsync(downloaded);
     await IntentLauncher.startActivityAsync(INTENT_ACTION_VIEW, { data: contentUri, type: APK_MIME_TYPE, flags: FLAG_GRANT_READ_URI_PERMISSION });
   } catch (err) {
     setState({ phase: 'failed', version: target.version, message: err instanceof Error ? err.message : String(err) });
+  } finally {
+    installing = false;
   }
 }
 
 /** One tap retries whatever failed: a complete APK goes back to the installer, anything else downloads again. */
 export async function retryAppUpdate(): Promise<void> {
   const target = release;
-  if (state.phase !== 'failed' || !target) return;
-  if (await downloadedApk()) {
+  const failure = state;
+  if (failure.phase !== 'failed' || !target || !fileUri) return;
+  const complete = await apkIsComplete(target, fileUri);
+  if (state !== failure || release !== target) return;
+  if (complete) {
     setState({ phase: 'ready', version: target.version });
     return installAppUpdate();
   }

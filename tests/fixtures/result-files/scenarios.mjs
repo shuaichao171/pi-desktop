@@ -3,6 +3,9 @@
 // Run after build: node tests/fixtures/model-settings/run.mjs --run --scenario=../result-files/scenarios.mjs
 function installResultFilesFixture() {
   const fixture = window.__modelReview, bridge = window.piDesktop;
+  // The main window now uses file tabs. Split panes keep the modal reader.
+  const getInfo = bridge.getAppInfo.bind(bridge);
+  bridge.getAppInfo = async () => ({ ...await getInfo(), windowMode: 'pane' });
   const state = window.__resultFilesReview = { calls: [], cwd: fixture.snapshot.cwd };
   const markdown = [
     '已生成文件：[报告](<C:/renderer-review/project/报告 final.md>)。',
@@ -63,6 +66,11 @@ export default async function resultFilesScenarios(review) {
   const missingPath = 'C:/renderer-review/project/missing.txt';
   const menu = '[role="menu"][aria-label="文件操作"]';
   const dialog = 'dialog.pd-result-file-preview[open]';
+  async function viewReportSource() {
+    await review.waitFor(`document.querySelector(${q(dialog + ' .pd-result-file-preview-markdown')})?.textContent.includes('preview-file-content-ready')`);
+    await review.clickText(dialog + ' .pd-result-file-preview-mode button', '源码');
+    await review.waitFor(`document.querySelector(${q(dialog + ' .is-source:not([hidden]) .pd-workbench-reader')})?.textContent.includes('preview-file-content-ready')`);
+  }
   await review.waitFor('window.__modelReview?.ready === true');
   await review.viewport(1440, 1000);
   await review.reducedMotion(true);
@@ -78,7 +86,7 @@ export default async function resultFilesScenarios(review) {
 
   // A plain click previews the file inside the app; opening externally lives in the context menu.
   await review.click(link(reportPath));
-  await review.waitFor(`document.querySelector(${q(dialog + ' .pd-workbench-reader')})?.textContent.includes('preview-file-content-ready')`);
+  await viewReportSource();
   await review.assert(`(() => { const s = window.__resultFilesReview, call = s.calls.find(call => call.name === 'preview'); return call.target.cwd === s.cwd && call.target.path === ${q(reportPath)} && call.target.line === undefined && !s.calls.some(call => call.name === 'open'); })()`, 'Clicking a generated file previews its complete local path in the conversation directory without launching external software');
   await review.key('Escape');
   await review.waitFor(`!document.querySelector(${q(dialog)})`);
@@ -103,7 +111,7 @@ export default async function resultFilesScenarios(review) {
   await review.assert(`(() => { const s = window.__resultFilesReview, call = s.calls.find(call => call.name === 'open'); return call.target.cwd === s.cwd && call.target.path === ${q(reportPath)} && call.target.line === undefined && !document.querySelector(${q(menu)}); })()`, 'Open in default app sends the complete local path and closes the menu');
   await contextMenu(reportPath);
   await review.clickText(menu + ' button', '打开预览');
-  await review.waitFor(`document.querySelector(${q(dialog + ' .pd-workbench-reader')})?.textContent.includes('preview-file-content-ready')`);
+  await viewReportSource();
   await review.assert(`document.querySelector(${q(dialog + ' h2')})?.textContent === '报告 final.md' && !document.querySelector(${q(menu)})`, 'Preview opens a readable in-app file dialog and closes the context menu');
   // Markdown is colored in a background worker; wait for its tokens before reading colors.
   const md = dialog + ' .pd-result-file-preview-body.is-markdown';
@@ -169,7 +177,7 @@ export default async function resultFilesScenarios(review) {
   await review.screenshot('result-files-narrow-answer');
   await contextMenu(reportPath);
   await review.clickText(menu + ' button', '打开预览');
-  await review.waitFor(`document.querySelector(${q(dialog + ' .pd-workbench-reader')})?.textContent.includes('preview-file-content-ready')`);
+  await viewReportSource();
   await review.assert(`(() => { const box = document.querySelector(${q(dialog)}).getBoundingClientRect(); return document.documentElement.scrollWidth <= innerWidth && box.left >= -1 && box.right <= innerWidth + 1 && box.top >= -1 && box.bottom <= innerHeight + 1; })()`, 'The file preview fits inside a narrow application window');
   await review.screenshot('result-files-narrow-preview');
   await review.key('Escape');

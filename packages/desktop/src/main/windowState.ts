@@ -39,6 +39,8 @@ const DEFAULT_WINDOW_HEIGHT = 820;
 /** Enough of the window must stay on a display to see and drag it back. */
 const MIN_VISIBLE_WIDTH = 120;
 const MIN_VISIBLE_HEIGHT = 40;
+/** Allow the hidden resize border of a snapped window, but keep the title bar draggable. */
+const MAX_HIDDEN_TOP = 12;
 /** Windows fires 'move'/'resize' continuously while dragging; coalesce writes. */
 const SAVE_DEBOUNCE_MS = 500;
 
@@ -101,18 +103,21 @@ export function isVisibleOnDisplays(bounds: WindowBounds, displays: readonly Dis
 	return displays.some((display) => {
 		const overlapWidth = Math.min(bounds.x + bounds.width, display.x + display.width) - Math.max(bounds.x, display.x);
 		const overlapHeight = Math.min(bounds.y + bounds.height, display.y + display.height) - Math.max(bounds.y, display.y);
-		return overlapWidth >= MIN_VISIBLE_WIDTH && overlapHeight >= MIN_VISIBLE_HEIGHT;
+		return bounds.y >= display.y - MAX_HIDDEN_TOP
+			&& overlapWidth >= MIN_VISIBLE_WIDTH && overlapHeight >= MIN_VISIBLE_HEIGHT;
 	});
 }
 
 /** Centered fallback used until the user moves or resizes the window. */
 export function defaultWindowState(workArea: DisplayArea): WindowState {
+	const width = Math.min(workArea.width, DEFAULT_WINDOW_WIDTH);
+	const height = Math.min(workArea.height, DEFAULT_WINDOW_HEIGHT);
 	return {
 		bounds: clampWindowBounds({
-			x: workArea.x + Math.floor((workArea.width - DEFAULT_WINDOW_WIDTH) / 2),
-			y: workArea.y + Math.floor((workArea.height - DEFAULT_WINDOW_HEIGHT) / 2),
-			width: DEFAULT_WINDOW_WIDTH,
-			height: DEFAULT_WINDOW_HEIGHT,
+			x: workArea.x + Math.floor((workArea.width - width) / 2),
+			y: workArea.y + Math.floor((workArea.height - height) / 2),
+			width,
+			height,
 		}),
 		maximized: false,
 	};
@@ -137,14 +142,10 @@ export function resolveStartupWindowState(
 		const maxWidth = Math.max(...displays.map((display) => display.x + display.width)) - Math.min(...displays.map((display) => display.x));
 		const maxHeight = Math.max(...displays.map((display) => display.y + display.height)) - Math.min(...displays.map((display) => display.y));
 		const clamped = clampWindowBounds(saved.bounds);
-		return {
-			bounds: {
-				...clamped,
-				width: Math.min(clamped.width, maxWidth),
-				height: Math.min(clamped.height, maxHeight),
-			},
-			maximized: saved.maximized,
-		};
+		clamped.width = Math.min(clamped.width, maxWidth);
+		clamped.height = Math.min(clamped.height, maxHeight);
+		// A damaged window may only touch the display before the size cap.
+		if (isVisibleOnDisplays(clamped, displays)) return { bounds: clamped, maximized: saved.maximized };
 	}
 	return defaultWindowState(environment?.primaryWorkArea ?? screen.getPrimaryDisplay().workArea);
 }
@@ -226,11 +227,13 @@ export function trackWindowState(win: TrackedWindow, path: string): void {
 	/** Newest placement yet to reach disk; async saves keep writing until they land it. */
 	let latest: WindowState | null = null;
 	let saving = false;
-	const saveNow = (state: WindowState): void => {
+	const saveNow = (state: WindowState): boolean => {
 		try {
 			writeWindowState(path, state);
+			return true;
 		} catch (error) {
 			console.error('Failed to save window placement:', error);
+			return false;
 		}
 	};
 	const saveAsync = (): void => {
@@ -280,7 +283,9 @@ export function trackWindowState(win: TrackedWindow, path: string): void {
 		const state = windowStateFromWindow(win);
 		// The sync write survives an immediate quit; repointing `latest` at it stops
 		// an in-flight earlier save from leaving a stale placement behind.
-		saveNow(state);
+		// An idle, successful close is final. Queuing it again can overwrite
+		// a different window's subsequent placement or recreate removed state.
+		if (saveNow(state) && !saving) return;
 		latest = state;
 		saveAsync();
 	});

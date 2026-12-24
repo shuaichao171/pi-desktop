@@ -1955,7 +1955,7 @@ test('remote access IPC routes mobile traffic to the independent remote focus wi
       remoteSnapshot = { ...remoteSnapshot, sequence: remoteSnapshot.sequence + 1, cwd, sessionId: 'sess-b-new', sessionPath: join(cwd, 'new.jsonl') };
       remoteListener?.({ sequence: remoteSnapshot.sequence, event: { type: 'ready', cwd, sessionId: 'sess-b-new', sessionPath: remoteSnapshot.sessionPath, model: 'claude-sonnet-4', modelName: 'Claude Sonnet 4', modelProvider: 'anthropic', thinkingLevel: 'off', availableThinkingLevels: ['off'], contextUsage: null, messages: [], activities: [], fileChanges: [] } });
     },
-    async remotePrompt(text, _behavior, _attachments, sessionId) { calls.push(['remote.prompt', text, sessionId]); },
+    async remotePrompt(text, _behavior, _attachments, sessionId, scope) { calls.push(['remote.prompt', text, sessionId, scope]); },
     async remoteAbort(sessionId) { calls.push(['remote.abort', sessionId]); },
     async clearRemoteFocus() { remoteCleared += 1; },
     async listSessions() { return []; },
@@ -2027,12 +2027,18 @@ test('remote access IPC routes mobile traffic to the independent remote focus wi
   const receipt = await client.call('agent.newSession', { cwd: wsB });
   assert.equal(receipt.sessionId, 'sess-b-new');
   await client.call('agent.prompt', { text: 'Hello from phone', sessionId: 'sess-b-new' });
+  await client.call('agent.prompt', { text: 'Scoped', sessionId: receipt.sessionId, scope: receipt });
+  await assert.rejects(client.call('agent.prompt', { text: 'Invalid', sessionId: receipt.sessionId, scope: { ...receipt, sessionPath: '' } }), /会话信息无效/);
+  await assert.rejects(client.call('agent.prompt', { text: 'Mismatch', sessionId: 'other', scope: receipt }), /会话标识/);
   await client.call('agent.abort', { sessionId: 'sess-b-new' });
   await assert.rejects(client.call('agent.abort', { sessionId: '' }), /会话标识无效/);
 
   assert.equal(calls.some(([name]) => name.startsWith('desktop.')), false, 'remote RPCs never invoke desktop foreground methods');
   assert.equal(wbCalls.includes('reset'), false, 'remote navigation never resets desktop workbench');
-  assert.deepEqual(calls.find(([name]) => name === 'remote.prompt'), ['remote.prompt', 'Hello from phone', 'sess-b-new']);
+  assert.deepEqual(calls.filter(([name]) => name === 'remote.prompt'), [
+    ['remote.prompt', 'Hello from phone', 'sess-b-new', undefined],
+    ['remote.prompt', 'Scoped', 'sess-b-new', receipt],
+  ]);
   assert.deepEqual(calls.filter(([name]) => name === 'remote.abort'), [['remote.abort', 'sess-b-new']]);
 
   // Disabling remote access clears the remote focus.

@@ -330,7 +330,8 @@ export interface RemoteRpcMethodMap {
   'agent.getToolResultImage': { params: { sessionPath: string; toolCallId: string; index: number }; result: UiAttachment };
   'agent.getToolResultThumbnail': { params: { sessionPath: string; toolCallId: string; index: number }; result: UiAttachment };
 
-  'agent.prompt': { params: { text: string; behavior?: 'steer' | 'followUp'; attachments?: UiAttachment[]; sessionId?: string }; result: { ok: true } };
+  // Keep the top-level id for older desktops. A moved transcript can share that id with its original.
+  'agent.prompt': { params: { text: string; behavior?: 'steer' | 'followUp'; attachments?: UiAttachment[]; sessionId?: string; scope?: UiInputQueueScope }; result: { ok: true } };
   'agent.processPdfInput': { params: UiPdfInputRequest; result: UiPdfInputResult };
   'agent.abort': { params: { sessionId?: string } | void; result: { ok: true } };
   'agent.newSession': { params: { cwd?: string } | void; result: UiNewSessionReceipt | null };

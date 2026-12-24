@@ -11,7 +11,7 @@ type Queue = { messages: Message[]; enqueue(message: Message): void; drain(): Me
 type ImagePart = { type: 'image'; data: string; mimeType: string };
 /** Pi ≤1.3 starts a run from a prepared message list; Pi 1.4+ builds it from a trigger. */
 type RunTrigger = { messageType: 'user'; prompt: string; images?: ImagePart[] } | { messageType: 'custom'; message: Message };
-type SessionPort = { isIdle: boolean; agent: { steeringQueue: Queue; followUpQueue: Queue }; _steeringMessages: string[]; _followUpMessages: string[]; _emitQueueUpdate(): void; _runAgentPrompt?(messages: Message[]): Promise<void>; _startRun?(trigger: RunTrigger, onStarted?: () => void): Promise<void> };
+type SessionPort = { isIdle: boolean; agent: { steeringQueue: Queue; followUpQueue: Queue }; _steeringMessages: string[]; _followUpMessages: string[]; _queuedMessagesWithImages?: WeakSet<Message>; _emitQueueUpdate(): void; _runAgentPrompt?(messages: Message[]): Promise<void>; _startRun?(trigger: RunTrigger, onStarted?: () => void): Promise<void> };
 type Row = { id: string; fingerprint?: string; behavior: 'steer' | 'followUp'; state: UiInputQueueItem['state']; version: number; text: string; attachments: UiQueuedAttachment[]; message?: Message; enqueued?: boolean; reason?: string; retryable?: boolean };
 type DiskState = { version: number; paused: boolean; rows: Row[]; mutations: Record<string, { fingerprint: string }> };
 const rawText = (message: Message) => typeof message.content === 'string' ? message.content : message.content.filter((part) => part.type === 'text').map((part) => part.text ?? '').join('');
@@ -103,9 +103,33 @@ export class DurableInputQueue {
 	private transaction(change: (next: DiskState) => void, apply?: () => void): void {
 		const next = structuredClone(this.state); change(next); next.version++; this.save(next); apply?.(); this.state = next; this.options.changed();
 	}
-	private storeMessage(id: string, message: Message, attachments = this.options.currentInput()?.attachments as UiQueuedAttachment[] | undefined): Message {
+	/** Queue attachment owners have no expiry. Roll back a partial upload or
+	 * failed ledger write, but never drop references held by an existing row. */
+	private saveInput(row: Row, message: Message, apply?: () => void): void {
+		const previous = this.state.rows.find(item => item.id === row.id);
+		const freshImages = !previous?.message && imageParts(message).length > 0;
+		const version = this.diskVersion;
+		try {
+			row.message = this.storeMessage(row.id, message, row.attachments);
+			this.transaction(next => {
+				const index = next.rows.findIndex(item => item.id === row.id);
+				if (index >= 0 && row.enqueued) next.rows[index] = row;
+				else {
+					if (index >= 0) next.rows.splice(index, 1);
+					next.rows.push(row);
+				}
+			}, apply);
+		} catch (error) {
+			// The ledger may already be durable if an SDK callback threw.
+			if (freshImages && this.diskVersion === version && !this.outdated) this.storage.release(`queue:${inputScopeKey(this.scope)}:${row.id}`);
+			throw error;
+		}
+	}
+	private storeMessage(id: string, message: Message, attachments: UiQueuedAttachment[]): Message {
 		const copy = structuredClone(message);
-		const names = attachments?.filter((item) => item.kind === 'image') ?? []; let imageIndex = 0;
+		const names = attachments.filter((item) => item.kind === 'image'); let imageIndex = 0;
+		// A stale editor must not recreate another window's released owner.
+		if (imageParts(copy).length) this.assertCurrent();
 		if (Array.isArray(copy.content)) copy.content = copy.content.map((part) => {
 			if (part.type !== 'image' || typeof part.data !== 'string' || typeof part.mimeType !== 'string') return part;
 			const name = names[imageIndex]?.name ?? `Image ${imageIndex + 1}`; imageIndex++;
@@ -135,13 +159,9 @@ export class DurableInputQueue {
 			const input = this.options.currentInput(), id = input?.id ?? randomUUID();
 			const previous = this.state.rows.find((row) => row.id === id);
 			if (previous && (this.messages.has(id) || previous.state === 'consumed')) return;
-			const preview = this.options.preview(message), stored = this.storeMessage(id, message, input?.attachments ?? preview.attachments);
 			try {
-				this.transaction((next) => {
-					const index = next.rows.findIndex((row) => row.id === id);
-					const row: Row = { ...previous, id, behavior, state: 'accepted', version: (previous?.version ?? 0) + 1, ...preview, message: stored, enqueued: true };
-					if (index >= 0) next.rows[index] = row; else next.rows.push(row);
-				}, () => { enqueue.call(queue, message); this.messages.set(id, message); this.identities.set(message, id); this.mirror(); });
+				const row: Row = { ...previous, id, behavior, state: 'accepted', version: (previous?.version ?? 0) + 1, ...this.options.preview(message), enqueued: true };
+				this.saveInput(row, message, () => { enqueue.call(queue, message); this.messages.set(id, message); this.identities.set(message, id); this.mirror(); });
 			} catch (error) { this.mirror(); throw error; }
 		};
 		queue.drain = () => {
@@ -207,8 +227,11 @@ export class DurableInputQueue {
 		const fingerprint = hash(request), previous = this.state.rows.find((row) => row.id === request.id);
 		if (previous) { if (previous.fingerprint !== fingerprint) throw new Error('相同输入 ID 的内容已改变，请创建新请求'); if (!previous.retryable || previous.state !== 'failed') return this.receipt(request.id); }
 		if (!previous && this.state.rows.length >= 5000 || this.snapshot().items.length >= 100) throw new Error('会话输入账本已满，请创建新会话');
-		const stored = this.storeMessage(request.id, { role: 'user', content: [{ type: 'text', text: preparedText }, ...(request.attachments ?? []).filter((item) => item.kind === 'image').map((item) => ({ type: 'image', data: item.data, mimeType: item.mimeType }))] }, request.attachments);
-		this.transaction((next) => { next.rows = next.rows.filter((row) => row.id !== request.id); next.rows.push({ id: request.id, fingerprint, behavior: request.behavior ?? 'followUp', state: 'reserved', version: (previous?.version ?? 0) + 1, text: request.text, attachments: (request.attachments ?? []).map(({ kind, name, mimeType }) => ({ kind, name, mimeType })), message: stored }); });
+		const attachments = request.attachments ?? [];
+		this.saveInput({
+			id: request.id, fingerprint, behavior: request.behavior ?? 'followUp', state: 'reserved', version: (previous?.version ?? 0) + 1,
+			text: request.text, attachments: attachments.map(({ kind, name, mimeType }) => ({ kind, name, mimeType })),
+		}, { role: 'user', content: [{ type: 'text', text: preparedText }, ...attachments.filter(item => item.kind === 'image').map(item => ({ type: 'image', data: item.data, mimeType: item.mimeType }))] });
 		return undefined;
 	}
 	acknowledge(id: string): void { const row = this.state.rows.find((item) => item.id === id); if (row?.state === 'reserved' && !this.messages.has(id)) this.transaction((next) => { next.rows.find((item) => item.id === id)!.state = 'accepted'; }); }
@@ -298,7 +321,11 @@ export class DurableInputQueue {
 		}
 		next.version++;
 		const priorState = this.state; this.state = next; const result = this.snapshot(); this.state = priorState;
-		next.mutations[request.requestId] = { fingerprint }; this.save(next); apply(); this.state = next; this.mirror(); this.options.changed();
+		next.mutations[request.requestId] = { fingerprint }; this.save(next); apply();
+		// Pi tracks queued images by object identity and resizes them at delivery
+		// for the then-current model. Editing and recovery both create new objects.
+		if (replacement && imageParts(replacement).length) this.port._queuedMessagesWithImages?.add(replacement);
+		this.state = next; this.mirror(); this.options.changed();
 		if (row && (request.action === 'remove' || request.action === 'confirm' && row.state === 'consumed')) {
 			this.options.reconcileNotification?.(row.id);
 			this.storage.release(`queue:${inputScopeKey(this.scope)}:${row.id}`);

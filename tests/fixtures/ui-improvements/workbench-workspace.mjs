@@ -1,3 +1,4 @@
+import { openWorkbenchTool } from './open-workbench-tool.mjs';
 // Root runs this isolated renderer scenario; all Git operations are deferred mocks.
 export default async function workbenchWorkspaceScenario(review) {
   await review.reducedMotion(true);
@@ -14,7 +15,7 @@ export default async function workbenchWorkspaceScenario(review) {
     };
     mock('listWorkspaceEntries',()=>[]);
     mock('getWorkspaceGitStatus',()=>{const cwd=fixture.snapshot.cwd;state.statuses.push(cwd);return {isRepository:true,branch:cwd.split('/').at(-1),entries:[{path:'shared.ts',status:' M'}],truncated:false};});
-    mock('getWorkspaceGitLog',()=>[]);
+    mock('getWorkspaceGitGraph',()=>[]);
     mock('getWorkspaceGitDiff',(path,source)=>{const cwd=fixture.snapshot.cwd;state.diffs.push({cwd,path,source});return '--- a/'+path+'\\n+++ b/'+path+'\\n@@ -1 +1 @@\\n-old\\n+'+cwd+'\\n';});
     for(const name of ['setWorkspaceGitStaged','discardWorkspaceGitChanges','createWorkspaceGitBranch']) mock(name,(...args)=>{
       state.mutations.push({name,cwd:fixture.snapshot.cwd,args});
@@ -24,16 +25,15 @@ export default async function workbenchWorkspaceScenario(review) {
     window.__workbenchWorkspace=state;
     state.switchWorkspace('project-a');
   })()`);
-  await review.click('.pd-top-bar-workspace-button');
-  await review.click('[data-segment-key=git]');
+  await openWorkbenchTool(review, 'git');
   await review.waitFor('document.querySelector(".pd-workbench-branch")?.textContent.includes("project-a")');
 
   await review.click('.pd-workbench-discard');
   await review.waitFor('Boolean(document.querySelector(".pd-workbench-discard-confirm"))');
-  await review.click('.pd-workbench-branch button');
+  await review.click('.pd-workbench-branch button[aria-label="新建分支"]');
   await review.fill('.pd-workbench-branch-form input','a-draft');
   await review.evaluate('window.__workbenchWorkspace.switchWorkspace("project-b")');
-  await review.click('[data-segment-key=git]');
+  await openWorkbenchTool(review, 'git');
   await review.waitFor('document.querySelector(".pd-workbench-branch")?.textContent.includes("project-b")');
   await review.assert('!document.querySelector(".pd-workbench-discard-confirm") && !document.querySelector(".pd-workbench-branch-form") && window.__workbenchWorkspace.mutations.length===0','Switching projects removes A discard confirmation and branch draft without discarding B');
 
@@ -65,18 +65,24 @@ export default async function workbenchWorkspaceScenario(review) {
 
   await review.evaluate('window.__workbenchWorkspace.switchWorkspace("project-a")');
   await review.waitFor('document.querySelector(".pd-workbench-branch")?.textContent.includes("project-a")');
-  await review.click('.pd-workbench-branch button');
+  await review.click('.pd-workbench-branch button[aria-label="新建分支"]');
   await review.fill('.pd-workbench-branch-form input','old-a-branch');
   await review.click('.pd-workbench-branch-form button');
   await review.waitFor('Boolean(window.__workbenchWorkspace.pending.createWorkspaceGitBranch)');
   await review.evaluate('window.__workbenchWorkspace.switchWorkspace("project-b")');
   await review.waitFor('document.querySelector(".pd-workbench-branch")?.textContent.includes("project-b")');
-  await review.click('.pd-workbench-branch button');
+  await review.click('.pd-workbench-branch button[aria-label="新建分支"]');
   await review.fill('.pd-workbench-branch-form input','new-b-draft');
   await review.evaluate('window.__workbenchWorkspace.before=window.__workbenchWorkspace.baseline();window.__workbenchWorkspace.pending.createWorkspaceGitBranch.resolve()');
   await review.settle();
   await review.assert('document.querySelector(".pd-workbench-branch-form input")?.value==="new-b-draft" && JSON.stringify(window.__workbenchWorkspace.baseline())===JSON.stringify(window.__workbenchWorkspace.before)','A branch creation completion cannot close B editor, erase its draft or refresh its status');
   await review.assert('window.__workbenchWorkspace.mutations.length===3 && window.__workbenchWorkspace.mutations.every(call=>call.cwd.endsWith("/project-a"))','Every submitted Git mutation remains bound to its original project');
+  await review.assert(`(() => {
+    const [stage, discard, branch] = window.__workbenchWorkspace.mutations;
+    return stage.name === 'setWorkspaceGitStaged' && stage.args[0].length === 1 && stage.args[0][0] === 'shared.ts' && stage.args[1] === true
+      && discard.name === 'discardWorkspaceGitChanges' && discard.args[0].length === 1 && discard.args[0][0] === 'shared.ts'
+      && branch.name === 'createWorkspaceGitBranch' && branch.args[0] === 'old-a-branch' && branch.args[1] === true;
+  })()`, 'Each deferred operation carries the original file or branch and intended action');
   await review.record('workspace-mutation-calls','window.__workbenchWorkspace.mutations');
   await review.screenshot('workbench-workspace-isolation');
 }
@@ -84,6 +90,6 @@ export default async function workbenchWorkspaceScenario(review) {
 if(process.argv.includes('--check')) {
   let count=0;
   const compile=expression=>{new Function(expression);count++;};
-  await workbenchWorkspaceScenario({evaluate:async x=>compile(x),waitFor:async x=>compile(x),assert:async x=>compile(x),record:async(_n,x)=>compile(x),click:async()=>{},settle:async()=>{},screenshot:async()=>{},viewport:async()=>{},fill:async()=>{},reducedMotion:async()=>{}});
+  await workbenchWorkspaceScenario({evaluate:async x=>compile(x),waitFor:async x=>compile(x),assert:async x=>compile(x),record:async(_n,x)=>compile(x),click:async()=>{},clickText:async()=>{},settle:async()=>{},screenshot:async()=>{},viewport:async()=>{},fill:async()=>{},reducedMotion:async()=>{}});
   console.log(`Prepared ${count} workspace-isolation expressions; no browser launched.`);
 }

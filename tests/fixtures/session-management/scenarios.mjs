@@ -16,6 +16,12 @@ function installSessionManagementFixture() {
   bridge.listMachineSessions = async () => { if (state.failListing) throw new Error('模拟列表断连'); return clone(state.rows); };
   bridge.updateSessionMeta = async (path, patch) => { state.meta.push([path, clone(patch)]); if (state.failMetaNext) { state.failMetaNext = false; throw new Error('模拟归档断连'); } const row = state.rows.find(item => item.path === path); if (row) Object.assign(row, patch); };
   bridge.deleteSession = async path => { state.deletes.push(path); state.rows = state.rows.filter(item => item.path !== path); };
+  state.batches = [];
+  bridge.deleteSessionsBatch = async paths => {
+    state.batches.push([...paths]);
+    for (const path of paths) await bridge.deleteSession(path);
+    return { deleted: [...paths], failed: {} };
+  };
   window.__sessionManagementReview = state;
 }
 
@@ -91,7 +97,8 @@ export default async function sessionManagementScenarios(review) {
   await review.waitFor("Boolean(document.querySelector('.pd-session-delete-dialog[open]'))");
   await review.evaluate(`(() => { [...document.querySelectorAll('.pd-session-delete-dialog button')].find(item => item.textContent === '永久删除').click(); })()`);
   await review.waitFor('window.__sessionManagementReview.deletes.some(path => path.endsWith("manage-alpha.jsonl"))');
-  await review.assert("!document.querySelector('.pd-session-management-row[data-session-path$=\"manage-alpha.jsonl\"]')", 'Bulk deletion removes the selected conversation');
+  await review.waitFor("!document.querySelector('.pd-session-delete-dialog[open]') && !document.querySelector('.pd-session-management-row[data-session-path$=\"manage-alpha.jsonl\"]') && Boolean(document.querySelector('.pd-session-management .pd-operation-notice.is-success[data-operation-id^=\"session-bulk-delete:\"]'))");
+  await review.assert('(() => { const { batches, deletes } = window.__sessionManagementReview; return batches.length === 1 && batches[0].length === 1 && batches[0][0].endsWith("manage-alpha.jsonl") && deletes.length === 2; })()', 'Single and bulk operations delete each confirmed conversation once and only once');
   await review.screenshot('session-management-03-after-bulk');
 
   await review.clickText('.pd-settings-nav button', '外观');

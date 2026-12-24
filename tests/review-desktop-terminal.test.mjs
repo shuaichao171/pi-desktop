@@ -11,13 +11,65 @@ registerHooks({ resolve(specifier, context, nextResolve) {
     `);
     if (specifier === 'node-pty') return stub(`
       export function spawn() { globalThis.__reviewTerminalSpawns++;
-        return {onData(){},onExit(){},kill(){},pause(){},resume(){}};
+        return globalThis.__reviewPty ?? {onData(){},onExit(){},kill(){},pause(){},resume(){}};
       }
     `);
   }
   return nextResolve(specifier, context);
 } });
 const { WorkspaceTerminalService } = await import('../packages/desktop/src/main/workspaceTerminal.ts');
+
+test('an exited ConPTY shell releases its own handles without scheduling another process kill', async t => {
+  const calls = [];
+  let exit;
+  globalThis.__reviewTerminalSpawns = 0;
+  globalThis.__reviewPty = {
+    _agent: {
+      _useConpty: true, _useConptyDll: false, exitCode: 0, pty: 42,
+      _ptyNative: { kill(id, dll) { calls.push(['release', id, dll]); } },
+      _conoutSocketWorker: { dispose() { calls.push(['dispose']); } },
+    },
+    onData() {}, onExit(callback) { exit = callback; },
+    kill() { calls.push(['kill old pid']); },
+  };
+  const service = new WorkspaceTerminalService(() => '/fixture', () => {});
+  t.after(async () => {
+    delete globalThis.__reviewPty;
+    delete globalThis.__reviewTerminalSpawns;
+    await service.dispose();
+  });
+  await service.open({ cwd: '/fixture', cols: 80, rows: 24 });
+  exit({ exitCode: 0 });
+  await service.dispose();
+  assert.deepEqual(calls, [['release', 42, false], ['dispose']]);
+});
+
+test('returning to the same workspace with a trailing separator reattaches to its shell', async t => {
+  let current = '/fixture', onData, exit;
+  const events = [];
+  globalThis.__reviewTerminalSpawns = 0;
+  globalThis.__reviewPty = {
+    onData(callback) { onData = callback; }, onExit(callback) { exit = callback; }, kill() {},
+  };
+  const service = new WorkspaceTerminalService(() => current, event => events.push(event));
+  t.after(async () => {
+    delete globalThis.__reviewPty;
+    delete globalThis.__reviewTerminalSpawns;
+    exit?.({ exitCode: 0 });
+    await service.dispose();
+  });
+  const original = await service.open({ cwd: current, cols: 80, rows: 24 });
+  current = '/fixture/';
+  const restored = await service.get(current);
+  assert.equal(restored?.id, original.id);
+  assert.equal(restored.cwd, current);
+  onData('same shell');
+  assert.equal((await service.open({ cwd: current, cols: 80, rows: 24 })).id, original.id);
+  await service.get(current);
+  assert.equal(events[0].cwd, current);
+  service.acknowledge({ id: original.id, sequence: events[0].sequence });
+  assert.equal(globalThis.__reviewTerminalSpawns, 1);
+});
 
 test('a terminal still resolving its workspace cannot spawn a shell after disposal', async () => {
   let release;

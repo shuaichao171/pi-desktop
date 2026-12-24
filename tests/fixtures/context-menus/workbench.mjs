@@ -1,3 +1,4 @@
+import { openWorkbenchTool } from '../ui-improvements/open-workbench-tool.mjs';
 // Dedicated renderer fixture: no real project reads or external editor launches.
 export default async function workbenchContextMenus(review) {
   await review.reducedMotion(true);
@@ -10,7 +11,7 @@ export default async function workbenchContextMenus(review) {
     ];
     window.piDesktop.openWorkspacePathInEditor = async path => { window.__workbenchMenuReview.editorPaths.push(path); };
   })()`);
-  await review.click('.pd-top-bar-workspace-button');
+  await openWorkbenchTool(review, 'files');
   await review.waitFor('document.querySelectorAll(".pd-workbench [data-file-path]").length === 41');
 
   const openAt = async (path, edge = false) => {

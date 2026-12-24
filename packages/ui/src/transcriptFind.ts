@@ -42,7 +42,8 @@ export function transcriptFindMatches(timeline: readonly ConversationTimelineEnt
 	const visitMessage = (index: number) => {
 		const message = messages[index];
 		if (!message || message.systemKind === 'extension-notice') return;
-		matches.push(...findOccurrences([message], query));
+		// A single pasted log can contain more hits than a JS call can take as arguments.
+		for (const hit of findOccurrences([message], query)) matches.push(hit);
 	};
 	for (const entry of timeline) {
 		if (entry.kind === 'message') { visitMessage(entry.index); continue; }
@@ -50,7 +51,7 @@ export function transcriptFindMatches(timeline: readonly ConversationTimelineEnt
 			if (item.kind === 'message') visitMessage(item.index);
 			else for (const index of item.indices) {
 				const activity = activities[index];
-				if (activity) matches.push(...toolFindOccurrences(activity, query, entry.id));
+				if (activity) for (const hit of toolFindOccurrences(activity, query, entry.id)) matches.push(hit);
 			}
 		}
 	}

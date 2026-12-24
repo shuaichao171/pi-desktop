@@ -10,12 +10,14 @@ export default async function linkRepro(review) {
   // Install bridge methods the fixture lacks (previewResultFile/openResultFile/revealResultFile).
   await review.reloadWithFixture(`
     const real = window.piDesktop;
+    const getInfo = real.getAppInfo.bind(real);
+    real.getAppInfo = async () => ({ ...await getInfo(), windowMode: 'pane' });
     const previews = window.__linkPreviews = { calls: [] };
     window.piDesktop = new Proxy(real, {
       get(target, key) {
         if (key === 'previewResultFile') return async (t) => {
           previews.calls.push({ path: t.path, line: t.line, cwd: t.cwd });
-          return { kind: 'text', path: 'C:\\\\renderer-review\\\\project\\\\' + t.path.replace(/\\\\/g, '/'), name: (t.path.split('/').at(-1) ?? t.path), size: 128, text: Array.from({ length: 40 }, (_, i) => 'line ' + (i + 1)).join('\\n'), truncated: false };
+          return { kind: 'text', path: 'C:\\\\renderer-review\\\\project\\\\' + t.path.replace(/\\\\/g, '/'), name: (t.path.split('/').at(-1) ?? t.path), size: 128, text: Array.from({ length: 80 }, (_, i) => 'line ' + (i + 1)).join('\\n'), truncated: false };
         };
         if (key === 'openResultFile' || key === 'revealResultFile') return async () => {};
         const value = target[key];
@@ -47,7 +49,7 @@ export default async function linkRepro(review) {
         sessionPath: 'C:\\\\renderer-review\\\\link-session.jsonl', status: 'idle',
         messages: [
           { id: 'u1', order: 0, runId: run.id, role: 'user', status: 'done', text: '帮我看看这些文件' },
-          { id: 'a1', order: 1, runId: run.id, role: 'assistant', status: 'done', text: '我查看了 src/engine.ts:42 和 \\\`lib/utils.js\\\` 的内容，问题在函数入口。' },
+          { id: 'a1-persisted', order: 1, runId: run.id, role: 'assistant', status: 'done', text: '我查看了 src/engine.ts:42 和 \\\`lib/utils.js\\\` 的内容，问题在函数入口。' },
         ],
         runs: [run], fileChangeActiveRunId: null,
       });
@@ -57,56 +59,51 @@ export default async function linkRepro(review) {
     fixture.snapshot.sessionPath = null; // brand-new conversation: no session file yet
     state.startRun();
   })()`);
-  await review.waitFor('Boolean(document.querySelector(".pd-result-file-link"))');
+  const link = '.pd-result-file-link[data-result-file="src/engine.ts"]';
+  const preview = 'dialog.pd-result-file-preview[open]';
+  const ready = `Boolean(document.querySelector('${preview} [data-location-line="42"]'))`;
+  const close = async () => {
+    await review.key('Escape');
+    await review.waitFor(`!document.querySelector('${preview}')`);
+  };
+  await review.waitFor(`Boolean(document.querySelector('${link}'))`);
 
   // 1) Open the preview DURING the run, then the run settles (sessionPath appears for the first time).
-  await review.click('.pd-result-file-link');
-  await review.waitFor('document.querySelector(".pd-result-file-preview")?.open === true');
-  await review.record('preview-open-during-run', 'true');
-  await review.evaluate('window.__repro.settle()');
-  await review.evaluate('new Promise(r => setTimeout(r, 300))');
-  const afterSettle = await review.evaluate(`({ open: document.querySelector('.pd-result-file-preview')?.open === true, linkStillThere: Boolean(document.querySelector('.pd-result-file-link')), focus: document.activeElement ? (document.activeElement.className || document.activeElement.tagName) : null })`);
-  await review.record('preview-after-first-settle', `JSON.parse(${JSON.stringify(JSON.stringify(afterSettle))})`);
+  await review.click(link);
+  await review.waitFor(ready);
+  await review.evaluate(`window.__repro.first = document.querySelector('${preview}'); window.__repro.settle()`);
+  await review.settle();
+  await review.assert(`${ready} && document.querySelector('${preview}') === window.__repro.first && window.__repro.first.contains(document.activeElement) && window.__linkPreviews.calls.length === 1`, 'The first session file assignment keeps the active dialog, focused control and line 42 without rereading');
+  await review.screenshot('result-file-link-first-settle');
 
-  // 2) After the settle the preview stays open; Escape must still close it,
-  //    and a fresh click must reopen it.
-  if (afterSettle.open) {
-    await review.key('Escape');
-    await review.waitFor('!document.querySelector(".pd-result-file-preview")');
-    await review.click('.pd-result-file-link');
-    await review.evaluate('new Promise(r => setTimeout(r, 250))');
-    const reopen = await review.evaluate(`document.querySelector('.pd-result-file-preview')?.open === true`);
-    await review.record('reopen-after-settle', String(reopen));
-    if (reopen) await review.key('Escape');
-  } else {
-    await review.click('.pd-result-file-link');
-    await review.evaluate('new Promise(r => setTimeout(r, 250))');
-    const reopen = await review.evaluate(`document.querySelector('.pd-result-file-preview')?.open === true`);
-    await review.record('reopen-after-settle', String(reopen));
-    if (reopen) await review.key('Escape');
-  }
+  // 2) Escape still closes the preview and a fresh click reopens it.
+  await close();
+  await review.click(link);
+  await review.waitFor(ready);
+  await review.assert('window.__linkPreviews.calls.length === 2', 'Reopening the settled link reads the file again');
+  await close();
 
   // 3) Click racing the settle itself: mousedown on the link, settle fires, mouseup.
-  await review.evaluate('window.__repro.startRun()');
-  await review.waitFor('document.querySelector(".pd-result-file-link") !== null');
-  const point = await review.evaluate(`(() => { const e = document.querySelector('.pd-result-file-link'); const b = e.getBoundingClientRect(); return { x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height / 2) }; })()`);
+  await review.evaluate('window.__modelReview.snapshot.sessionPath = null; window.__repro.startRun()');
+  await review.settle();
+  await review.waitFor(`Boolean(document.querySelector('${link}'))`);
+  const point = await review.evaluate(`(() => { const e = document.querySelector('${link}'); window.__repro.pressed = e; const b = e.getBoundingClientRect(); return { x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height / 2) }; })()`);
   await review.mouseDown(point.x, point.y);
   await review.evaluate('window.__repro.settle()');
+  await review.settle();
+  await review.assert(`!window.__repro.pressed.isConnected && Boolean(document.querySelector('${link}'))`, 'Settlement replaces the pressed anchor before pointer release');
   await review.mouseUp();
-  await review.evaluate('new Promise(r => setTimeout(r, 300))');
-  const raced = await review.evaluate(`({ open: document.querySelector('.pd-result-file-preview')?.open === true, previewCalls: window.__linkPreviews.calls.length })`);
-  await review.record('click-racing-settle', `JSON.parse(${JSON.stringify(JSON.stringify(raced))})`);
-  if (raced.open) { await review.key('Escape'); await review.waitFor('!document.querySelector(".pd-result-file-preview")'); }
+  await review.waitFor(ready);
+  await review.assert('window.__linkPreviews.calls.length === 3', 'A press split across first settlement opens exactly one preview');
+  await close();
 
-  // 4) Second run in the SAME session (sessionPath already known): settle must not disturb the preview.
+  // 4) Later settlement in the same session must not disturb the preview either.
   await review.evaluate('window.__repro.startRun()');
-  await review.click('.pd-result-file-link');
-  await review.waitFor('document.querySelector(".pd-result-file-preview")?.open === true');
-  // This settle keeps sessionPath (it already existed in the snapshot from step 3's settle).
-  await review.evaluate('window.__repro.settle()');
-  await review.evaluate('new Promise(r => setTimeout(r, 300))');
-  const stable = await review.evaluate(`document.querySelector('.pd-result-file-preview')?.open === true`);
-  await review.record('preview-survives-later-settle', String(stable));
-  if (stable) { await review.key('Escape'); await review.waitFor('!document.querySelector(".pd-result-file-preview")'); }
-  await review.assert('true', 'link repro finished');
+  await review.settle();
+  await review.click(link);
+  await review.waitFor(ready);
+  await review.evaluate(`window.__repro.last = document.querySelector('${preview}'); window.__repro.settle()`);
+  await review.settle();
+  await review.assert(`${ready} && document.querySelector('${preview}') === window.__repro.last && window.__linkPreviews.calls.length === 4 && window.__linkPreviews.calls.every(call => call.path === 'src/engine.ts' && call.line === 42 && call.cwd === window.__modelReview.snapshot.cwd)`, 'The later settle preserves the same file, workspace and location without extra calls');
+  await close();
 }

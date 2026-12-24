@@ -23,6 +23,16 @@ function installArchiveSelectionFixture() {
     for (const cwd of workspaces) state.rows[cwd] = state.rows[cwd].filter(entry => entry.path !== path);
     if (state.injectLate) { state.injectLate = false; state.rows[workspaces[0]].push(clone(late)); }
   };
+  state.batches = [];
+  bridge.deleteSessionsBatch = async paths => {
+    state.batches.push([...paths]);
+    const deleted = [], failed = {};
+    for (const path of paths) {
+      try { await bridge.deleteSession(path); deleted.push(path); }
+      catch (error) { failed[path] = error.message; }
+    }
+    return { deleted, failed };
+  };
   fixture.sessionStats = { sessionId: active.id, userMessages: 1, assistantMessages: 1, toolCalls: 0, toolResults: 0, totalMessages: 2, tokens: { input: 1234, output: 432, cacheRead: 876, cacheWrite: 54, total: 2596 }, cost: 0, timing: { sampledAt: Date.now(), durationMs: 54000, running: false, latestRun: { id: 'archive-review-run', durationMs: 12000, outputTokens: 432, running: false } } };
   // The snapshot matches fixture.sessionStats: one finished run with a user message and its reply.
   const runAt = Date.now();
@@ -40,6 +50,8 @@ export default async function archiveSelectionScenarios(review) {
   const all = `${toolbar} input[aria-label="全选归档会话"]`;
   const remove = `${toolbar} button[data-action="delete-selected-archived"]`;
   const dialog = 'dialog.pd-session-bulk-trash-dialog';
+  const notice = '.pd-operation-notice[data-operation-id^="session-bulk-delete:"]';
+  const failure = notice + '.is-error[role="alert"]';
   const selected = 'document.querySelectorAll("input.pd-archive-session-checkbox:checked").length';
   const checkboxes = 'document.querySelectorAll("input.pd-archive-session-checkbox").length';
   await review.waitFor('window.__modelReview?.ready === true && Boolean(document.querySelector(".pd-activity-bar"))');
@@ -124,14 +136,17 @@ export default async function archiveSelectionScenarios(review) {
   await review.clickText(`${dialog} footer button`, '永久删除');
   await review.waitFor(`Boolean(${state}.pending)`);
   await review.key('Escape');
-  await review.assert(`Boolean(document.querySelector(${q(dialog)})) && Array.from(document.querySelectorAll(${q(dialog + ' footer button')})).every(button => button.disabled) && ${state}.deletes.length === 1`, 'An in-flight deletion cannot be dismissed or submitted twice');
+  await review.assert(`!document.querySelector(${q(dialog)}) && document.querySelector(${q(notice + '.is-pending')})?.textContent.includes('0/4') && ${state}.batches.length === 1 && ${state}.deletes.length === 1 && ${checkboxes} === 0 && document.querySelector(${q(remove)}).disabled`, 'The modal closes immediately and Escape cannot cancel or duplicate the background deletion');
   await review.evaluate(`${state}.pending()`);
-  await review.waitFor(`${state}.deletes.length === 4 && Boolean(document.querySelector(${q(dialog + ' [role="alert"]')})) && Array.from(document.querySelectorAll(${q(dialog + ' footer button')})).some(button => !button.disabled)`);
-  await review.assert(`document.querySelector(${q(dialog)}).textContent.includes(${q(data.entries[1].name)}) && !document.querySelector(${q(dialog)}).textContent.includes(${q(data.entries[0].name)}) && !document.querySelector(${q(dialog)}).textContent.includes(${q(data.entries[2].name)}) && !document.querySelector(${q(dialog)}).textContent.includes(${q(data.entries[3].name)})`, 'A partially failed operation retains only the failed title in its retry list');
+  await review.waitFor(`${state}.deletes.length === 4 && Boolean(document.querySelector(${q(failure + ' .pd-operation-notice-retry')})) && ${checkboxes} === 2`);
+  await review.click(failure + ' details summary');
+  await review.assert(`document.querySelector(${q(failure)}).textContent.includes('已删除 3 个，1 个失败') && Boolean(document.querySelector(${q(row(data.entries[1].path))}))`, 'The error reports partial success and the failed conversation is restored');
+  await review.assert(`(() => { const detail = document.querySelector(${q(failure + ' details[open]')}).textContent; return ${state}.entries.every((entry, index) => detail.includes(entry.name) === (index === 1)); })()`, 'Only the failed conversation is named in the retry details');
   await review.assert(`${state}.deletes.every(path => ${state}.entries.some(entry => entry.path === path)) && !${state}.deletes.includes(${q(data.late.path)}) && !${state}.deletes.includes(${q(data.active.path)})`, 'Only the confirmed snapshot is deleted despite a newly arriving archived conversation');
   await review.screenshot('archive-selection-partial-failure');
-  await review.clickText(`${dialog} footer button`, '重试');
-  await review.waitFor(`!document.querySelector(${q(dialog)}) && ${state}.deletes.length === 5 && ${checkboxes} === 1`);
+  await review.clickText(failure + ' .pd-operation-notice-retry', '重试');
+  await review.waitFor(`!document.querySelector(${q(dialog)}) && ${state}.deletes.length === 5 && ${checkboxes} === 1 && Boolean(document.querySelector(${q(notice + '.is-success')}))`);
+  await review.assert(`${state}.batches.length === 2 && ${state}.batches[1].length === 1 && ${state}.batches[1][0] === ${q(data.entries[1].path)}`, 'The retry sends one batch containing only the failed conversation');
   await review.assert(`${state}.entries.every(entry => ${state}.deletes.filter(path => path === entry.path).length === (entry.path === ${q(data.entries[1].path)} ? 2 : 1)) && Boolean(document.querySelector(${q(row(data.late.path))})) && ${selected} === 0 && document.querySelector(${q(remove)}).disabled && !document.querySelector(${q(all)}).checked && !document.querySelector(${q(all)}).indeterminate`, 'Retry deletes only the failed entry once more, leaves new entries intact, and clears successful selection');
   await review.click(all);
   await review.click(remove);

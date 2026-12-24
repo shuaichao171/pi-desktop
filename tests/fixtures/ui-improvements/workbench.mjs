@@ -1,3 +1,4 @@
+import { openWorkbenchTool } from '../ui-improvements/open-workbench-tool.mjs';
 // Prepared only; root owns the dedicated headless run and screenshot review.
 export default async function workbenchScenario(review) {
   await review.reducedMotion(true);
@@ -7,7 +8,7 @@ export default async function workbenchScenario(review) {
     const state={diffs:[],stops:[],sessionSearches:0,fileSearches:0,entries:[{path:'staged.ts',status:'M '},{path:'work.ts',status:' M'},{path:'mixed.ts',status:'MM'},{path:'new.ts',status:'??'}]};
     const mock=(name,fn)=>{window.piDesktop[name]=async(...args)=>{fixture.calls.push({name,args:structuredClone(args)});return fn(...args);};};
     mock('listWorkspaceEntries',path=>path==='src'?[{path:'src/文件.ts',name:'文件.ts',kind:'file',size:140}]:[{path:'src',name:'src',kind:'directory'},{path:'readme.ts',name:'readme.ts',kind:'file',size:120}]);
-    mock('readWorkspaceFile',()=> 'const value = "needle";\\n// needle 中文\\nconsole.log(value);\\n');
+    mock('previewResultFile',target=>({kind:'text',path:target.path,name:'readme.ts',size:120,text:'const value = "needle";\\n// needle 中文\\nconsole.log(value);\\n',truncated:false}));
     mock('getWorkspaceGitStatus',()=>({isRepository:true,branch:'review',entries:state.entries,truncated:false}));
     mock('getWorkspaceGitLog',()=>[]);
     mock('getWorkspaceGitDiff',(path,source)=>{state.diffs.push({path,source});return (source==='staged'?'已暂存 / Staged':'未暂存 / Unstaged')+'\\n--- a/'+path+'\\n+++ b/'+path+'\\n@@ -1,2 +1,2 @@\\n const first = 1;\\n-old needle\\n+new needle '+source+'\\n';});
@@ -20,7 +21,7 @@ export default async function workbenchScenario(review) {
     window.__workbenchReview=state;
   })()`);
   await review.viewport(1440,1000);
-  await review.click('.pd-top-bar-workspace-button');
+  await openWorkbenchTool(review, 'files');
   await review.waitFor('document.querySelectorAll(".pd-workbench [data-file-path]").length===2');
   await review.assert('document.querySelector(".pd-workbench").getAttribute("role")==="complementary"','Wide layout remains a nonmodal pane');
   await review.evaluate('document.querySelector(".pd-composer-shell textarea").focus()');
@@ -50,11 +51,9 @@ export default async function workbenchScenario(review) {
   await review.assert('document.querySelectorAll(".pd-workbench-reader mark").length===2','File find highlights every occurrence');
   await review.key('Enter');
   await review.assert('document.querySelector("[data-current-match]").closest(".pd-workbench-code-line").textContent.includes("中文")','Enter moves to the next exact occurrence');
-  await review.evaluate('document.querySelector(".pd-workbench-preview-resize").focus();window.__workbenchReview.ratio=Number(document.activeElement.getAttribute("aria-valuenow"))');
-  await review.key('ArrowUp');
-  await review.assert('Number(document.querySelector(".pd-workbench-preview-resize").getAttribute("aria-valuenow"))===window.__workbenchReview.ratio+5','Preview ratio supports keyboard resizing');
   await review.screenshot('workbench-1440-file');
-  await review.click('[data-segment-key=git]');
+  await review.click('.pd-workbench-tab.is-active .pd-workbench-tab-close:not(.pd-workbench-tab-pin)');
+  await openWorkbenchTool(review, 'git');
   await review.waitFor(`document.querySelectorAll('[data-git-path="mixed.ts"]').length===2`);
   await review.assert('document.querySelectorAll("[data-git-source=staged]").length===2 && document.querySelectorAll("[data-git-source=unstaged]").length===3','Git XY groups distinguish M-space, space-M, MM and untracked');
   await review.click('[data-git-path="mixed.ts"][data-git-source=staged]');
@@ -63,6 +62,9 @@ export default async function workbenchScenario(review) {
   await review.waitFor('document.querySelector(".pd-workbench-reader").textContent.includes("new needle unstaged")');
   await review.assert('window.__workbenchReview.diffs.map(item=>item.source).join(",")==="staged,unstaged"','Selecting a Git group forwards its actual source to IPC');
   await review.assert('document.querySelectorAll(".pd-workbench-code-line.is-added").length===1 && document.querySelectorAll(".pd-workbench-code-line.is-removed").length===1','Unified diff identifies additions and removals');
+  await review.evaluate('document.querySelector(".pd-workbench-preview-resize").focus();window.__workbenchReview.ratio=Number(document.activeElement.getAttribute("aria-valuenow"))');
+  await review.key('ArrowUp');
+  await review.assert('Number(document.querySelector(".pd-workbench-preview-resize").getAttribute("aria-valuenow"))===window.__workbenchReview.ratio+5','Preview ratio supports keyboard resizing');
   await review.viewport(900,1000);
   await review.assert('document.querySelector(".pd-workbench").getAttribute("aria-modal")==="true"','900px layout uses the modal boundary');
   await review.evaluate(`(() => {const pane=document.querySelector('.pd-workbench');window.__workbenchReview.focusables=()=>[...pane.querySelectorAll('button:not(:disabled),input:not(:disabled),[tabindex="0"],summary')].filter(e=>e.getClientRects().length);window.__workbenchReview.focusables().at(-1).focus();})()`);
@@ -72,14 +74,37 @@ export default async function workbenchScenario(review) {
   await review.assert('document.activeElement===window.__workbenchReview.focusables().at(-1)','Overlay Shift+Tab wraps to its last control');
   await review.screenshot('workbench-900-git');
   await review.key('Escape');
-  await review.assert('!document.querySelector(".pd-workbench").classList.contains("is-open") && document.activeElement.matches(".pd-top-bar-workspace-button")','Escape closes the overlay and restores the trigger');
+  await review.assert('!document.querySelector(".pd-workbench").classList.contains("is-open") && document.activeElement.matches(".pd-conversation-tabs-btn")','Escape closes the overlay and restores the trigger');
   await review.viewport(680,1000);
-  await review.click('.pd-top-bar-workspace-button');
+  await review.click('.pd-conversation-tabs-btn');
   await review.click('.pd-workbench-preview-expand');
   await review.assert('document.querySelector(".pd-workbench-body").classList.contains("is-preview-expanded")','Narrow preview expands without discarding list state');
   await review.screenshot('workbench-680-expanded-diff');
   await review.click('.pd-workbench-preview-expand');
-  await review.click('[data-segment-key=command]');
+  await review.click('.pd-workbench-tab-add');
+  const moreTools = '.pd-workbench [aria-label="更多工具"]';
+  await review.click(moreTools);
+  await review.assert(`(() => {
+    const trigger = document.querySelector('${moreTools}');
+    const menu = document.getElementById(trigger.getAttribute('aria-controls'));
+    return trigger.getAttribute('aria-expanded') === 'true' && menu?.querySelector('[role=menuitem]') === document.activeElement
+      && document.activeElement.textContent.trim() === '文件浏览器';
+  })()`, 'The modal workbench lets its More Tools menu focus the first command');
+  await review.key('ArrowDown');
+  await review.assert('document.activeElement.matches(".pd-context-menu [role=menuitem]") && document.activeElement.textContent.trim()==="运行命令"', 'Keyboard navigation reaches Run Command without leaving the modal');
+  await review.screenshot('workbench-680-more-tools');
+  await review.key('Escape');
+  await review.assert(`document.activeElement === document.querySelector('${moreTools}') && document.activeElement.getAttribute("aria-expanded")==="false" && document.querySelector(".pd-workbench").getAttribute("aria-modal")==="true"`, 'Escape closes only the tools menu and returns focus to its trigger');
+  await review.evaluate(`(() => {
+    const unrelated = document.createElement('button');
+    unrelated.className = 'pd-sidebar-popover pd-context-menu';
+    document.body.append(unrelated);
+    unrelated.focus();
+    window.__workbenchReview.trapped = document.activeElement.closest('.pd-workbench') !== null;
+    unrelated.remove();
+  })()`);
+  await review.assert('window.__workbenchReview.trapped', 'A different popup outside the workbench still cannot take modal focus');
+  await openWorkbenchTool(review, 'command');
   await review.fill('#pd-workbench-command','review command');
   await review.click('.pd-workbench-command-form button[type=submit]');
   await review.waitFor('Boolean(document.querySelector(".pd-workbench-command-result"))');

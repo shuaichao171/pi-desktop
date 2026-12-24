@@ -43,6 +43,19 @@ test('diff parses run in the worker and reuse the same bounded workers', withFak
   assert.ok(workers.every(worker => worker.terminated), 'idle workers are disposed');
 }));
 
+test('a completion callback can start a long follow-up parse without inheriting an idle timeout', withFakeWorkers((t, workers) => {
+  const request = { type: 'unified', text: '@@ -1 +1 @@\n+next' };
+  const response = { type: 'unified', lines: parseUnifiedDiff(request.text) };
+  const received = [];
+  requestDiffParse(request, () => requestDiffParse(request, result => received.push(result)));
+  workers[0].complete(response);
+  t.mock.timers.tick(5_001);
+  assert.equal(workers[0].terminated, false);
+  workers[0].complete(response);
+  t.mock.timers.tick(10_001);
+  assert.deepEqual(received, [response]);
+}));
+
 test('cancelling a running parse terminates its worker and drops the late answer', withFakeWorkers((t, workers) => {
   const received = [];
   const cancel = requestDiffParse({ type: 'unified', text: '@@ -1 +1 @@\n+big' }, value => received.push(value));

@@ -40,6 +40,11 @@ export default async function htmlSourceNavigation(review) {
   await review.evaluate(`window.__htmlSource.reader=document.querySelector('${active} .pd-workbench-reader-body');void(window.__htmlSource.sourceTab=document.querySelector('.pd-workbench-tab.is-active'));`);
   await review.screenshot('html-source-line-120-column-5');
 
+  // The wide summary follows the file tab into a popover over the links.
+  if (await review.evaluate('Boolean(document.querySelector(".pd-summary-popover"))')) {
+    await review.click('.pd-conversation-summary-btn');
+    await review.waitFor('!document.querySelector(".pd-summary-popover")');
+  }
   await link('HTML preview');
   await review.waitFor('document.querySelector(".pd-workbench-tab.is-active")?.dataset.tabKind === "html" && window.__htmlSource.frames === 1');
   await review.assert('document.querySelector(".pd-workbench-html iframe")?.getAttribute("sandbox") === "allow-scripts"', 'A plain HTML link retains the isolated interactive preview');
@@ -61,6 +66,6 @@ if (process.argv.includes('--check')) {
   let count = 0;
   const compile = value => { new Function(value); count++; };
   const noop = async () => {};
-  await htmlSourceNavigation({ evaluate: compile, reloadWithFixture: compile, waitFor: compile, assert: compile, clickText: noop, viewport: noop, reducedMotion: noop, screenshot: noop });
+  await htmlSourceNavigation({ evaluate: compile, reloadWithFixture: compile, waitFor: compile, assert: compile, clickText: noop, click: noop, viewport: noop, reducedMotion: noop, screenshot: noop });
   console.log(`Prepared ${count} HTML source navigation expressions; no browser launched.`);
 }

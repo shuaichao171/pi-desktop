@@ -1,3 +1,4 @@
+import { openWorkbenchTool } from './open-workbench-tool.mjs';
 // Prepared without launching UI. The root runs this in its isolated renderer.
 export default async function workbenchFeatures(review) {
   await review.reducedMotion(true);
@@ -5,18 +6,18 @@ export default async function workbenchFeatures(review) {
   await review.viewport(1440, 1000);
   await review.evaluate(`(() => {
     const fixture=window.__modelReview, cwd=fixture.snapshot.cwd;
-    const state={scopes:[],generated:[],commits:[],pushes:0,prs:0,acks:[],terminal:null};
+    const state={scopes:[],generated:[],commits:[],previews:0,pushes:0,prs:0,acks:[],terminal:null};
     const mock=(name,fn)=>{window.piDesktop[name]=async(...args)=>{fixture.calls.push({name,args:structuredClone(args)});return fn(...args);};};
     mock('listWorkspaceEntries',()=>[]);
     mock('getWorkspaceGitStatus',()=>({isRepository:true,branch:'codex/review',entries:[{path:'partial.ts',status:'MM'}],truncated:false}));
-    mock('getWorkspaceGitLog',()=>[]);
+    mock('getWorkspaceGitGraph',()=>[]);
     mock('getWorkspaceCommitPreview',request=>{state.scopes.push(request.scope);return {id:'preview-'+request.scope,cwd,scope:request.scope,branch:'codex/review',head:'a'.repeat(40),files:[{path:request.scope==='stagedOnly'?'partial-index.ts':'full-worktree.ts',status:'M'}],additions:request.scope==='stagedOnly'?12:51,deletions:request.scope==='stagedOnly'?3:14,context:request.scope==='stagedOnly'?'INDEX_CONTENT_ONLY':'ALL_CONTENT',createdAt:new Date().toISOString(),truncated:false};});
     mock('generateCommitMessage',context=>{state.generated.push(context);return 'Commit approved index';});
     mock('commitWorkspacePreview',request=>{state.commits.push(request);return 'abcdef123456';});
     mock('getFileCheckpoint',()=>({id:'checkpoint',version:'v1',cwd,sessionId:fixture.snapshot.sessionId,completedAt:new Date().toISOString(),restored:false,files:[{path:'manual.txt',kind:'modified',status:'conflict',reason:'回合后文件已改变，不能覆盖当前内容'},{path:'image.png',kind:'modified',status:'uncovered',reason:'二进制文件未覆盖'}]}));
     mock('rewindFileCheckpoint',()=>{throw new Error('Conflicting checkpoint must never submit');});
     mock('listTaskWorktrees',()=>[{id:'tree-1',project:cwd,cwd:'C:/fixture/worktrees/task-one',branch:'codex/task-one',ref:'HEAD',commit:'b'.repeat(40),createdAt:new Date().toISOString(),sessionPath:'C:/fixture/task-one.jsonl'}]);
-    mock('getGitDeliveryPreview',()=>({id:'delivery-1',cwd,branch:'codex/review',head:'c'.repeat(40),upstream:null,ghAvailable:true,remotes:[{name:'origin',url:'https://github.com/example/review.git',github:true}]}));
+    mock('getGitDeliveryPreview',()=>({id:'delivery-'+(++state.previews),cwd,savedPr:state.prs ? 'https://github.com/example/review/pull/17' : undefined,branch:'codex/review',head:'c'.repeat(40),upstream:null,ghAvailable:true,remotes:[{name:'origin',url:'https://github.com/example/review.git',github:true}]}));
     mock('pushWorkspaceBranch',()=>{if(++state.pushes===1)throw new Error('Mock non-fast-forward; fetch and inspect');return {branch:'codex/review',head:'c'.repeat(40),remote:'origin'};});
     mock('createWorkspaceDraftPr',()=>{state.prs++;return {branch:'codex/review',head:'c'.repeat(40),remote:'origin',url:'https://github.com/example/review/pull/17',existing:true};});
     mock('getWorkspaceTerminal',()=>state.terminal);
@@ -41,8 +42,7 @@ export default async function workbenchFeatures(review) {
   await review.assert('window.__workbenchFeatures.commits[0].id==="preview-stagedOnly"','Commit consumes the exact preview identity');
   await review.waitFor('!document.querySelector(".pd-commit-dialog")');
 
-  await review.click('.pd-top-bar-workspace-button');
-  await review.click('[data-segment-key=git]');
+  await openWorkbenchTool(review, 'git');
   await review.click('[data-feature=checkpoint]');
   await review.waitFor('document.querySelector(".pd-feature-dialog")?.textContent.includes("manual.txt")');
   await review.assert('[...document.querySelectorAll(".pd-feature-dialog button")].find(button=>button.textContent.includes("确认撤销")).disabled','External edits block destructive checkpoint rewind');
@@ -54,27 +54,43 @@ export default async function workbenchFeatures(review) {
   await review.waitFor('document.querySelector(".pd-feature-worktree")?.textContent.includes("codex/task-one")');
   await review.screenshot('managed-worktree-list');
   await review.key('Escape');
-  await review.click('[data-feature=delivery]');
-  await review.waitFor('Boolean(document.querySelector(".pd-feature-dialog select"))');
-  await review.evaluate(`[...document.querySelectorAll('.pd-feature-dialog button')].find(button=>button.textContent.includes('普通推送')).click()`);
-  await review.waitFor('document.querySelector(".pd-feature-dialog [role=alert]")?.textContent.includes("non-fast-forward")');
-  await review.assert('!document.querySelector(".pd-feature-dialog").textContent.includes("已将")','Failed push never shows success');
-  await review.evaluate(`[...document.querySelectorAll('.pd-feature-dialog button')].find(button=>button.textContent.includes('普通推送')).click()`);
-  await review.waitFor('document.querySelector(".pd-feature-dialog")?.textContent.includes("已将")');
+  const delivery = async () => {
+    await review.click('[data-feature=delivery]');
+    await review.waitFor('Boolean(document.querySelector(".pd-feature-dialog select"))');
+  };
+  const push = '.pd-operation-notice[data-operation-id^="git-delivery-push:"]';
+  const pr = '.pd-operation-notice[data-operation-id^="git-delivery-pr:"]';
+  await delivery();
+  await review.clickText('.pd-feature-dialog button', '普通推送并设置上游');
+  await review.waitFor(`!document.querySelector(".pd-feature-dialog") && document.querySelector('${push}.is-error[role=alert]')?.textContent.includes("non-fast-forward")`);
+  await review.assert(`!document.querySelector('${push}.is-success') && window.__workbenchFeatures.pushes===1 && window.__workbenchFeatures.prs===0`, 'Failed background push never shows success or creates a PR');
+  await review.click(push + ' .pd-operation-notice-retry');
+  await review.waitFor(`document.querySelector('${push}.is-success')?.textContent.includes("已将 cccccccccccc 推送至 origin/codex/review")`);
+  await delivery();
   await review.fill('.pd-feature-dialog form label:nth-child(2) input','Review approved changes');
   await review.click('.pd-feature-dialog form button[type=submit]');
+  await review.waitFor(`!document.querySelector(".pd-feature-dialog") && document.querySelector('${pr}.is-success')?.textContent.includes("https://github.com/example/review/pull/17")`);
+  await review.assert(`document.querySelector('${pr}').textContent.includes('现有 PR') && document.querySelector('${pr} .pd-operation-notice-retry')?.textContent === '打开 PR'`, 'A background draft request exposes the existing PR and an explicit open action');
+  await delivery();
   await review.waitFor('document.querySelector(".pd-feature-dialog a")?.href==="https://github.com/example/review/pull/17"');
   await review.assert('window.__workbenchFeatures.pushes===2 && window.__workbenchFeatures.prs===1','Push and draft PR remain separate explicit mock actions');
+  await review.assert(`(() => {
+    const calls = window.__modelReview.calls;
+    const pushes = calls.filter(call => call.name === 'pushWorkspaceBranch').map(call => call.args[0]);
+    const draft = calls.find(call => call.name === 'createWorkspaceDraftPr').args[0];
+    return pushes.length === 2 && pushes.every(request => request.id === 'delivery-1' && request.remote === 'origin')
+      && draft.id === 'delivery-2' && draft.remote === 'origin' && draft.base === 'main' && draft.title === 'Review approved changes';
+  })()`, 'Retry preserves the original delivery preview while the separate PR uses the newly opened preview and chosen title');
   await review.screenshot('delivery-existing-pr');
   await review.viewport(760,900);
   await review.screenshot('delivery-compact');
   await review.viewport(1440,1000);
   await review.key('Escape');
-  await review.click('[data-segment-key=terminal]');
+  await openWorkbenchTool(review, 'terminal');
   await review.click('.pd-terminal-pane .pd-feature-toolbar button:first-of-type');
   await review.waitFor('document.querySelector(".pd-terminal-pane")?.textContent.includes("mock interactive shell") && window.__workbenchFeatures.acks.length>0');
-  await review.click('[data-segment-key=git]');
-  await review.click('[data-segment-key=terminal]');
+  await openWorkbenchTool(review, 'git');
+  await openWorkbenchTool(review, 'terminal');
   await review.assert('window.__modelReview.calls.filter(call=>call.name==="openWorkspaceTerminal").length===1 && Boolean(document.querySelector(".xterm"))','Tab switch retains terminal without starting another process');
   await review.screenshot('interactive-terminal-retained');
   await review.click('.pd-terminal-pane .pd-feature-toolbar button:first-of-type');
@@ -83,6 +99,6 @@ export default async function workbenchFeatures(review) {
 
 if(process.argv.includes('--check')) {
   let count=0;const compile=expression=>{new Function(expression);count++;};
-  await workbenchFeatures({evaluate:async x=>compile(x),waitFor:async x=>compile(x),assert:async x=>compile(x),click:async()=>{},screenshot:async()=>{},viewport:async()=>{},fill:async()=>{},key:async()=>{},reducedMotion:async()=>{}});
+  await workbenchFeatures({evaluate:async x=>compile(x),waitFor:async x=>compile(x),assert:async x=>compile(x),click:async()=>{},clickText:async()=>{},screenshot:async()=>{},viewport:async()=>{},fill:async()=>{},key:async()=>{},reducedMotion:async()=>{}});
   console.log(`Prepared ${count} feature expressions; no browser launched.`);
 }

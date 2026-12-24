@@ -54,9 +54,11 @@ export function createWorkerTaskPool<I, O>(options: WorkerTaskPoolOptions<I, O>)
 						clearTimeout(currentSlot.timer);
 						const job = currentSlot.job;
 						currentSlot.job = null;
-						if (job && !job.cancelled) job.done(event.data);
+						// A callback can immediately reuse this slot. Arm the idle
+						// timer first so the new job clears it and owns its timeout.
 						currentSlot.timer = setTimeout(() => dispose(currentSlot), idleMs);
-						pump();
+						try { if (job && !job.cancelled) job.done(event.data); }
+						finally { pump(); }
 					};
 					slot.worker.onerror = () => {
 						if (!slots.has(currentSlot)) return;

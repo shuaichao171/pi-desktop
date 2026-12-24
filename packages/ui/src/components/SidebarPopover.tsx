@@ -8,7 +8,8 @@ import { contextMenuPosition, type ContextMenuPoint } from '../contextMenuPositi
 let openPopoverCount = 0;
 
 /** A measured, keyboard-accessible menu shared by the sidebar controls. */
-export function SidebarPopover({ anchor, trigger = anchor, point, label, dialog = false, placement = 'bottom', align = 'end', container, autoFocus = true, className, children, onClose }: {
+export function SidebarPopover({ id, anchor, trigger = anchor, point, label, dialog = false, placement = 'bottom', align = 'end', container, autoFocus = true, className, children, onClose }: {
+	id?: string;
 	anchor: HTMLElement; trigger?: HTMLElement; point?: ContextMenuPoint; label: string; dialog?: boolean; placement?: 'bottom' | 'top';
 	/** A pane-local surface uses CSS positioning so it follows splitters without remeasuring the viewport. */
 	container?: HTMLElement | null;
@@ -91,7 +92,7 @@ export function SidebarPopover({ anchor, trigger = anchor, point, label, dialog 
 			});
 		};
 	}, [trigger, autoFocus]);
-	return createPortal(<div ref={ref} className={`pd-sidebar-popover${dialog ? ' is-form' : ''}${className ? ` ${className}` : ''}`} role={dialog ? 'dialog' : 'menu'} aria-label={label}
+	return createPortal(<div id={id} ref={ref} className={`pd-sidebar-popover${dialog ? ' is-form' : ''}${className ? ` ${className}` : ''}`} role={dialog ? 'dialog' : 'menu'} aria-label={label}
 		style={container ? undefined : { top: position?.top, left: position?.left, transformOrigin: position?.origin, visibility: positioned ? 'visible' : 'hidden' }} onKeyDown={(event) => {
 			if (event.nativeEvent.isComposing) return;
 			if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose(); trigger.focus(); return; }

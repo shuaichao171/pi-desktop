@@ -31,6 +31,50 @@ function setup(root) {
   return { queue, session, submit, submitContent, mutate, storage, scope };
 }
 
+for (const route of ['begin', 'enqueue']) test(`a rejected ${route} releases partial image ownership and leaves no phantom SDK prompt`, () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-input-partial-'));
+  try {
+    const { queue, session, storage } = setup(root);
+    const attachments = ['YQ==', 'Yg=='].map(data => ({ kind: 'image', name: 'image.png', mimeType: 'image/png', data }));
+    storage.maxBytes = Buffer.byteLength(JSON.stringify(attachments[0]));
+    const text = 'not accepted';
+    if (route === 'begin') {
+      assert.throws(() => queue.begin({ id: randomUUID(), sessionId: 'session', text, attachments }), /附件存储已满/);
+    } else {
+      session._followUpMessages.push(text); // Pi updates its display before enqueue.
+      const content = [{ type: 'text', text }, ...attachments.map(({ mimeType, data }) => ({ type: 'image', mimeType, data }))];
+      assert.throws(() => session.agent.followUpQueue.enqueue({ role: 'user', content }), /附件存储已满/);
+    }
+    assert.deepEqual(queue.snapshot().items, []);
+    assert.deepEqual(session._followUpMessages, []);
+    assert.equal(storage.collect(Date.now() + 2 * 86400000).removed, 1);
+  } finally { rmSync(root, { recursive: true }); }
+});
+
+test('a rejected ledger write never leaks a new image or releases an earlier queued image', () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-input-storage-'));
+  try {
+    const { queue, submit, storage } = setup(root);
+    const first = submit('saved', 'YQ==');
+    queue.save = () => { throw new Error('ledger unavailable'); };
+    assert.throws(() => submit('rejected', 'Yg=='), /ledger unavailable/);
+    assert.equal(storage.collect(Date.now() + 2 * 86400000).removed, 1);
+    const restarted = setup(root);
+    restarted.mutate({ action: 'confirm', id: first.id });
+    assert.equal(restarted.session.agent.followUpQueue.peek()[0].content[1].data, 'YQ==');
+  } finally { rmSync(root, { recursive: true }); }
+});
+
+test('a stale edit cannot resurrect a queue image removed by another window', () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-input-stale-image-'));
+  try {
+    const original = setup(root), first = original.submit('pending', 'YQ==');
+    setup(root).mutate({ action: 'remove', id: first.id });
+    assert.throws(() => original.mutate({ action: 'edit', id: first.id, text: 'outdated' }), /其他窗口已更新输入队列/);
+    assert.equal(original.storage.collect(Date.now() + 2 * 86400000).removed, 1);
+  } finally { rmSync(root, { recursive: true }); }
+});
+
 test('another viewer recovers only in memory and cannot overwrite a newer queue', () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-input-view-'));
   try {
