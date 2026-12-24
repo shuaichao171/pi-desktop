@@ -23,13 +23,13 @@ export function useInterruptedRunResume(enabled: boolean): void {
 			if (!runs.length) return;
 			rememberInterrupted(runs);
 			const state = useChatStore.getState();
-			if (state.bridge !== bridge || state.navigationRequestId !== navigation) return;
+			if (state.bridge !== bridge || state.navigationRequestId !== navigation || state.checkingHostedSelection()) return;
 			if (!autoResumeEnabled()) { showRecords({ tab: 'recovery' }); return; }
 			operationFeedback.show({ id: 'interrupted-runs', kind: 'pending', title: translate('resume.pending', { count: runs.length }) });
 			const result = await resumeInterruptedRuns(runs, {
 				current: () => {
 					const s = useChatStore.getState();
-					return { cwd: s.cwd || null, path: s.sessionPath, switching: s.bridge !== bridge || s.navigationPending || s.sessionLoading };
+					return { cwd: s.cwd || null, path: s.sessionPath, switching: s.bridge !== bridge || s.navigationPending || s.sessionLoading || s.checkingHostedSelection() };
 				},
 				select: (cwd, path) => useChatStore.getState().selectSession(cwd, path),
 				send: async (text) => {

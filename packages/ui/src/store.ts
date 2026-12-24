@@ -294,6 +294,7 @@ interface ChatState {
 	setProviderApiKey(provider: string, key: string): Promise<void>;
 	removeProviderCredential(provider: string): Promise<void>;
 	switchSession(path: string): Promise<void>;
+	checkingHostedSelection(): boolean;
 	selectSession(cwd: string, path: string): Promise<boolean>;
 	selectResidentSession(cwd: string, sessionId: string, sessionPath: string | null): Promise<boolean>;
 	/** Move the offered conversation into its project once the current turn has finished. */
@@ -393,6 +394,9 @@ let providerAuthRequest = 0;
 let unsubscribeAgentEvent: (() => void) | null = null;
 let unsubscribeSideQuestions: (() => void) | null = null;
 let bridgeGeneration = 0;
+// The hosted-window check runs before navigation starts. A newer click can
+// supersede it even when the newer session stays in its own window.
+let hostedSelection: { bridge: AgentBridge; request: number } | undefined;
 let historyLoadRequest = 0;
 let pendingMoveSequence = 0;
 let relocateDraftTransferSequence = 0;
@@ -1958,6 +1962,10 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 		} finally { finishSessionNavigation(bridge, request); finishSessionLoadIndicator(set, generation); flushPendingBranchViewSync(bridge, request); }
 	},
 
+	checkingHostedSelection() {
+		return !!hostedSelection && currentSessionNavigation(hostedSelection.bridge, hostedSelection.request);
+	},
+
 	async selectSession(cwd, path) {
 		const bridge = get().bridge;
 		if (!bridge || !cwd || !path) return false;
@@ -1965,7 +1973,14 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 		// focus its host instead and leave the main window untouched (2026-11-02
 		// 用户拍板: hosted activation must not error inside the main window).
 		if (bridge.focusHostedSession) {
-			const hosted = await bridge.focusHostedSession(path).catch(() => false);
+			const check = { bridge, request: get().navigationRequestId };
+			hostedSelection = check;
+			let hosted = false;
+			try { hosted = await bridge.focusHostedSession(path); }
+			catch { /* Fall back to opening the conversation in this window. */ }
+			if (hostedSelection !== check) return false;
+			hostedSelection = undefined;
+			if (!currentSessionNavigation(bridge, check.request)) return false;
 			if (hosted) {
 				operationFeedback.show({ id: 'select-hosted-session', kind: 'warning', title: translate('store.hostedSessionInPane') });
 				return false;

@@ -233,6 +233,94 @@ test('a paused task retries saving its exit status without sending a notificatio
 	assert.equal(sent, 0);
 });
 
+test('an owner retry corrects an offline exit without replaying the other viewer’s notification', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-owner-'));
+	const owner = new BackgroundTaskManager({ retryFirstMs: 100 });
+	const viewer = new BackgroundTaskManager();
+	t.after(() => { owner.clear(); viewer.clear(); rmSync(root, { recursive: true }); });
+	let busy = true, sent = 0;
+	const hooks = {
+		isIdle: () => true, notify() {}, prompt: async () => { sent++; }, receipt: () => 'written',
+	};
+	owner.attach('test', { ...hooks, acquireWrite() { if (busy) throw new Error('busy'); return () => {}; } });
+	const child = new EventEmitter();
+	const record = owner.start({ sessionId: 'test', sessionDir: root, cwd: root, command: 'fixture' }, () => ({ child, pid: process.pid }));
+	viewer.attach('test', hooks);
+	viewer.adopt('test', root);
+	child.emit('exit', 7);
+	viewer.settle(record.taskId, null, { offline: true });
+	const disk = () => JSON.parse(readFileSync(join(root, '.pi-desktop-background-tasks', 'test.json'), 'utf8'))[0];
+	await waitFor(() => disk().delivered);
+	const receipt = disk().notificationId;
+	assert.equal(disk().exitedOffline, true);
+	busy = false;
+	owner.adopt('test', root);
+	owner.policyChanged('test');
+	await waitFor(() => owner.currentRecords('test')[0].delivered);
+	assert.equal(disk().exitCode, 7);
+	assert.equal(disk().status, 'failed');
+	assert.equal(disk().exitedOffline, undefined);
+	assert.equal(disk().notificationId, receipt);
+	viewer.adopt('test', root);
+	assert.equal(viewer.currentRecords('test')[0].exitCode, 7);
+	assert.equal(sent, 1);
+});
+
+test('another delivery cannot absorb a pending exit before the owner saves its result', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-batch-exit-'));
+	const manager = new BackgroundTaskManager({ retryFirstMs: 5000 });
+	t.after(() => { manager.clear(); rmSync(root, { recursive: true }); });
+	let conflicts = 0;
+	const sent = [];
+	manager.attach('test', {
+		isIdle: () => true, notify() {}, prompt: async text => sent.push(text), receipt: () => 'written',
+		acquireWrite() { if (++conflicts <= 2) throw new Error('busy'); return () => {}; },
+	});
+	const child = new EventEmitter();
+	const record = manager.start({ sessionId: 'test', sessionDir: root, cwd: root, command: 'fixture' }, () => ({ child, pid: process.pid }));
+	child.emit('exit', 7);
+	await waitFor(() => conflicts >= 2);
+	const file = join(root, '.pi-desktop-background-tasks', 'test.json');
+	writeFileSync(file, JSON.stringify([{ ...record, exitedOffline: true, exitCode: null, status: 'completed', notifiedOnly: true }]));
+	const other = task(manager, 'test', root);
+	await waitFor(() => other.delivered || manager.currentRecords('test').some(row => row.exitedOffline));
+	assert.equal(manager.currentRecords('test').find(row => row.taskId === record.taskId).exitCode, 7);
+	assert.equal(sent.length, 1);
+	assert.ok(!sent[0].includes(record.taskId));
+});
+
+test('an unreadable registry survives settlement and a later retry retains unrelated tasks', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-read-'));
+	const manager = new BackgroundTaskManager({ retryFirstMs: 5 });
+	t.after(() => { manager.clear(); rmSync(root, { recursive: true }); });
+	manager.attach('test', {
+		isIdle: () => true, notify() {}, prompt: async () => {}, receipt: () => 'written',
+		policy: () => ({ mode: 'paused', maxWakes: 1 }),
+	});
+	const start = () => {
+		const child = new EventEmitter();
+		manager.start({ sessionId: 'test', sessionDir: root, cwd: root, command: 'fixture' }, () => ({ child, pid: process.pid }));
+		return child;
+	};
+	const child = start();
+	start();
+	const file = join(root, '.pi-desktop-background-tasks', 'test.json');
+	const original = readFileSync(file, 'utf8');
+	writeFileSync(file, '[{');
+	child.emit('exit', 7);
+	assert.equal(readFileSync(file, 'utf8'), '[{');
+	assert.throws(start, /后台任务/);
+	const viewer = new BackgroundTaskManager();
+	writeFileSync(file, '[{}]');
+	assert.throws(() => viewer.assertMovable('test', root), /后台任务/, 'a transfer must not assume unreadable records are finished');
+	assert.equal(readFileSync(file, 'utf8'), '[{}]');
+	writeFileSync(file, original);
+	const disk = () => JSON.parse(readFileSync(file, 'utf8'));
+	await waitFor(() => disk().some(row => row.exitCode === 7));
+	assert.equal(disk().length, 2);
+	assert.equal(disk().filter(row => row.status === 'running').length, 1);
+});
+
 test('a brief lock conflict during adoption does not strand an already written receipt', async t => {
 	const root = mkdtempSync(join(tmpdir(), 'pi-notification-locked-'));
 	const manager = new BackgroundTaskManager({ retryFirstMs: 5, retryMaxMs: 10 });

@@ -4752,18 +4752,27 @@ export class AgentService {
 			&& sessionPathKey(service.getSnapshot().sessionPath!) === sessionPathKey(path));
 		if (loaded && (loaded.getSnapshot().status !== 'idle' || !loaded.canEvict)) throw new Error('会话正在运行，请结束后再转移');
 		const release = acquireTranscriptWrite(path);
-		try { return await this.copyForMove(path, cwd, targetCwd, assertAvailable, moveId); } finally { release(); }
+		try {
+			if (!readSessionTail(path)?.terminated) throw new Error('会话文件末尾不完整或无法读取，已停止转移，请先检查原会话');
+			const directory = SessionManager.create(targetCwd).getSessionDir();
+			await mkdir(directory, { recursive: true });
+			const target = join(directory, basename(path));
+			if (existsSync(target)) throw Object.assign(new Error('EEXIST: 目标会话已存在，未覆盖原记录'), { code: 'EEXIST' });
+			// The target can still have a writer or pending inputs after its old
+			// transcript disappeared. Reserve both paths through publication.
+			const releaseTarget = acquireTranscriptWrite(target);
+			try { return await this.copyForMove(path, cwd, targetCwd, target, assertAvailable, moveId); }
+			finally { releaseTarget(); }
+		} finally { release(); }
 	}
 
-	private async copyForMove(path: string, cwd: string, targetCwd: string, assertAvailable: () => void, moveId: string): Promise<string> {
+	private async copyForMove(path: string, cwd: string, targetCwd: string, target: string, assertAvailable: () => void, moveId: string): Promise<string> {
 		const text = await readFile(path, 'utf8');
 		const { id: sessionId, contents: copy } = relocatedTranscript(text, cwd, resolve(targetCwd));
-		backgroundTaskManager.assertMovable(sessionId, dirname(path));
-		assertMovableInputQueue(join(getAgentDir(), 'desktop-inputs', 'queues'), { cwd, sessionPath: path });
-		const directory = SessionManager.create(targetCwd).getSessionDir();
-		await mkdir(directory, { recursive: true });
-		const target = join(directory, basename(path));
-		if (existsSync(target)) throw Object.assign(new Error('EEXIST: 目标会话已存在，未覆盖原记录'), { code: 'EEXIST' });
+		for (const scope of [{ cwd, sessionPath: path }, { cwd: targetCwd, sessionPath: target }]) {
+			backgroundTaskManager.assertMovable(sessionId, dirname(scope.sessionPath));
+			assertMovableInputQueue(join(getAgentDir(), 'desktop-inputs', 'queues'), scope);
+		}
 		if ([...this.sideChatMoves.values()].some(move => [move.source.path, move.target.path].some(item => sessionPathKey(item) === sessionPathKey(path)))) {
 			throw new Error('会话正在转移，请稍后重试');
 		}

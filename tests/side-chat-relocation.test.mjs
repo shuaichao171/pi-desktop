@@ -271,16 +271,54 @@ test('a pending input in a different window stops the move before publishing any
 	assert.equal(await main.relocateSession(source, cwd, project, moveId), target);
 });
 
-async function leavePendingSideTask(path) {
+async function leavePendingTask(path, sessionId = basename(path, '.jsonl')) {
 	const dir = join(dirname(path), '.pi-desktop-background-tasks');
 	await mkdir(dir, { recursive: true });
-	const sessionId = basename(path, '.jsonl');
 	await writeFile(join(dir, sessionId + '.json'), JSON.stringify([{ sessionId, taskId: 'bg-12345678', status: 'completed', delivered: false }]));
 }
 
+for (const side of [false, true]) {
+	test(`a torn ${side ? 'side' : 'main'} transcript cannot leave a broken copy at the destination`, async t => {
+		const { cwd, project, main, source, target, first, second, targetDir } = await setup(t);
+		const path = side ? first.sessionPath : source;
+		const broken = await readFile(path, 'utf8') + '{"type":"message",';
+		await writeFile(path, broken);
+		await assert.rejects(main.relocateSession(source, cwd, project, moveId), /末尾/);
+		assert.equal(await readFile(path, 'utf8'), broken);
+		assert.equal(existsSync(target), false);
+		for (const child of [first, second]) assert.equal(existsSync(join(targetDir, basename(child.sessionPath))), false);
+	});
+
+	test(`a moved ${side ? 'side' : 'main'} chat cannot adopt a pending task left at the destination`, async t => {
+		const { cwd, project, main, source, target, first, second, targetDir, parent } = await setup(t);
+		const staged = join(targetDir, basename(first.sessionPath));
+		await leavePendingTask(side ? staged : target, side ? first.id : parent.sessionId);
+		await assert.rejects(main.relocateSession(source, cwd, project, moveId), /后台任务/);
+		assert.equal(existsSync(target), false);
+		for (const child of [first, second]) assert.equal(existsSync(join(targetDir, basename(child.sessionPath))), false);
+	});
+}
+
+test('the destination writer and its pending input remain untouched before publishing a move', async t => {
+	const { cwd, project, main, source, target, first, targetDir } = await setup(t);
+	const { acquireTranscriptWrite } = await import('../packages/agent/src/sessionWriter.ts');
+	const { inputScopeKey } = await import('../packages/agent/src/attachmentStore.ts');
+	const release = acquireTranscriptWrite(target);
+	try { await assert.rejects(main.relocateSession(source, cwd, project), /正在写入/); }
+	finally { release(); }
+	const key = inputScopeKey({cwd: project, sessionPath: target});
+	const ledger = join(process.env.PI_CODING_AGENT_DIR, 'desktop-inputs', 'queues', key + '.json');
+	const original = JSON.stringify({version: 1, paused: false, rows: [{id:'older-request',state:'reserved',text:'pending'}], mutations:{}});
+	await writeFile(ledger, original, {flag:'wx'});
+	await assert.rejects(main.relocateSession(source, cwd, project), /输入队列/);
+	assert.equal(await readFile(ledger, 'utf8'), original);
+	assert.equal(existsSync(target), false);
+	assert.equal(existsSync(join(targetDir, basename(first.sessionPath))), false);
+});
+
 test('unread background results in a closed side chat block a move before the copy', async t => {
 	const { cwd, project, main, source, target, first } = await setup(t);
-	await leavePendingSideTask(first.sessionPath);
+	await leavePendingTask(first.sessionPath);
 	await assert.rejects(main.relocateSession(source, cwd, project, moveId), /后台任务/);
 	assert.ok(existsSync(first.sessionPath) && !existsSync(target));
 });
@@ -292,7 +330,7 @@ for (const action of ['commit', 'rollback']) {
 		const retiring = action === 'commit';
 		if (retiring) await main.init({ cwd: project, sessionPath: target });
 		const side = retiring ? first.sessionPath : join(targetDir, basename(first.sessionPath));
-		await leavePendingSideTask(side);
+		await leavePendingTask(side);
 		await assert.rejects(main.prepareSessionDeletion(retiring ? source : target, retiring ? cwd : project, { moveId, action }), /后台任务/);
 		assert.ok(existsSync(source) && existsSync(target) && existsSync(side));
 	});

@@ -58,6 +58,8 @@ export default async function metrics(review) {
   await review.evaluate(`(() => {
     const fixture = window.__modelReview;
     Object.assign(fixture.sessionStats, {partialTokens:true, partialCost:true, cost:0.006});
+    Object.assign(fixture.sessionStats.details.turns[0], {partialTokens:true, partialCost:true});
+    fixture.sessionStats.details.turns[0].steps[1].partialTokens = true;
     fixture.emitAgent({...structuredClone(fixture.snapshot), type:'ready'});
     fixture.emitAgent({type:'status',status:'idle'});
   })()`);
@@ -66,4 +68,10 @@ export default async function metrics(review) {
   await review.waitFor('document.querySelector(".pd-metrics-panel")?.textContent.includes("已知小计")');
   await review.assert('document.querySelector(".pd-metrics-panel").textContent.includes("≥3,000")', 'Missing measurements never turn the current run into the session total');
   await review.screenshot('metrics-partial');
+  await review.click('.pd-metrics-panel .pd-metrics-explore');
+  await review.waitFor('document.querySelector(".pd-stat-summary")?.textContent.includes("≥1,632")');
+  await review.assert('!document.querySelector(".pd-stat-summary").textContent.includes("%")', 'Incomplete inputs have no measured cache hit rate');
+  await review.click('.pd-stat-summary');
+  await review.waitFor('document.querySelector(".pd-stat-trace li:nth-child(2)")?.textContent.includes("≥1,632")');
+  await review.screenshot('metrics-partial-trace');
 }

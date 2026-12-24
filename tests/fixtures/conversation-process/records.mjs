@@ -13,7 +13,7 @@ export default async function records(review) {
     const tool = { id:'tool-1', order:1, title:'bash', tool:'bash', command:'pnpm build', status:'done', detail:'Done.' };
     const output = '按照计划运行测试。\\npackages/ui/src/index.ts (23, 3)   TS2322  类型不匹配\\n' + '检查编译文件…\\n'.repeat(8);
     const stamp = '2026-12-24T09:31:00.000Z';
-    const row = {entryId:'first',tool:'bash',timestamp:stamp,snippet:output,match:output.indexOf('TS2322'),failed:true};
+    const row = {entryId:'first',tool:'bash',timestamp:stamp,snippet:output,match:output.indexOf('TS2322'),failed:true,partial:false,revision:'a'.repeat(64)};
     bridge.getSessionRecords = async ({kind,query,before}) => {
       if (kind === 'deliveries') return { partialCount:0, rows:[
         { ...row, turn:5, files:[{path:'out/report.md',description:'测试报告'},{path:'out/timing.csv',missing:true}] },
@@ -23,10 +23,12 @@ export default async function records(review) {
         await new Promise(resolve => { test.finishPage = resolve; });
         return { rows:[{...row,entryId:'older',tool:'powershell',partial:true}],partialCount:1 };
       }
+      if (test.replaced) return {rows:[{...row,revision:'b'.repeat(64),snippet:'updated TS2322'}],partialCount:0};
       return {rows:[row, {...row,entryId:'second',tool:'read',snippet:'src/index.ts · TS2322',failed:false}],before:'second',partialCount:0};
     };
     bridge.getSessionOutput = async ({ entryId, before, expectedRevision }) => {
-      const source = {entryId, tool:'bash', partial:false, revision:'a'.repeat(64)};
+      const source = {entryId, tool:'bash', partial:false, revision:(test.replaced ? 'b' : 'a').repeat(64)};
+      if (source.revision !== expectedRevision) throw new Error('日志副本已变化，请返回列表重新打开');
       if (before !== undefined) {
         test.previous = {before, expectedRevision};
         return {...source, offset:0, text:'earlier', next:7};
@@ -76,6 +78,15 @@ export default async function records(review) {
   await review.assert('window.__records.previous.before === 7 && window.__records.previous.expectedRevision === "a".repeat(64)', 'Previous page uses the exact left edge of this result and the same archive revision');
   await review.click('.pd-record-reader > .pd-record-controls:last-child button:last-child');
   await review.waitFor('document.querySelector(".pd-record-reader pre")?.textContent.includes("TS2322")');
+  await review.click('.pd-record-reader > .pd-record-controls:first-child button:first-child');
+  await review.evaluate('window.__records.replaced = true');
+  await review.click('.pd-record-row');
+  await review.waitFor('document.querySelector(".pd-record-reader [role=status]")?.textContent.includes("日志副本已变化")');
+  await review.assert('document.querySelector(".pd-record-reader > .pd-record-controls:first-child button:last-child").disabled', 'A stale result cannot be exported');
+  await review.click('.pd-record-reader > .pd-record-controls:first-child button:first-child');
+  await review.waitFor('document.querySelector(".pd-record-row code")?.textContent === "updated TS2322"');
+  await review.click('.pd-record-row');
+  await review.waitFor('!!document.querySelector(".pd-record-reader mark")');
   await review.click('.pd-records nav button:nth-child(2)');
   await review.waitFor('document.querySelectorAll(".pd-record-delivery .pd-presented-preview:disabled").length === 2');
   await review.viewport(405,720);

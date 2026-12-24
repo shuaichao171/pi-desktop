@@ -109,6 +109,36 @@ test('partial historical usage preserves known subtotals and trace steps on cold
   assert.equal(compare().tokens.total,138);
 });
 
+test('missing fields never turn known per-step usage into zero or exact totals after reopening', () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  const session = { sessionManager:manager, sessionId:manager.getSessionId(), getContextUsage() {},
+    getSessionStats() { return AgentSession.prototype.getSessionStats.call(this); } };
+  const cache = new SessionMetricsCache(), live = run('partial');
+  mark(manager,live);
+  manager.appendMessage(reply());
+  cache.read(session,live,1500);
+  manager.appendMessage({...reply(), usage:{...usage,cacheRead:null,cost:{total:null}}});
+  const warm = cache.read(session,live,1600);
+  assert.deepEqual(new SessionMetricsCache().read(session,live,1600),warm);
+  assert.equal(warm.partialTokens,true);
+  assert.equal(warm.partialCost,true);
+  manager.appendMessage({...reply(),usage:{...usage,cacheWrite:undefined}});
+  manager.appendMessage({role:'toolResult',toolName:'read',toolCallId:'t',content:[],timestamp:1700});
+  const turn = statsPage(manager.getBranch(),live,{trace:live.id}).turns[0];
+  const totals = cache.read(session,live,1700);
+  assert.deepEqual(turn.tokens,totals.tokens);
+  assert.equal(turn.tokens.total,108);
+  assert.equal(turn.cost,0.008);
+  assert.equal(turn.partialTokens,true);
+  assert.equal(turn.partialCost,true);
+  assert.equal(turn.steps[1].tokens.total,33);
+  assert.equal(turn.steps[1].partialTokens,true);
+  assert.equal(turn.steps[1].partialCost,true);
+  assert.equal(turn.steps[2].cost,0.004);
+  assert.equal(turn.steps[2].partialCost,undefined);
+  assert.equal(turn.steps[3].partialTokens,undefined, 'ordinary tool results need not have usage');
+});
+
 test('unrelated SDK statistics errors still surface', () => {
   const manager = SessionManager.inMemory(process.cwd());
   const error = new TypeError('SDK failed');

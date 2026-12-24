@@ -1,7 +1,7 @@
 import type { AgentSession, SessionEntry, SessionManager } from '@earendil-works/pi-coding-agent';
 import type { UiConversationRun, UiSessionStats } from '@pidesktop/shared';
 import { storedRun } from './conversationRuns.ts';
-import { sessionTiming, TurnUsage } from './sessionMetrics.ts';
+import { addMeasuredUsage, incompleteUsage, sessionTiming, TurnUsage } from './sessionMetrics.ts';
 
 type Timing = NonNullable<UiSessionStats['timing']>;
 type Sample = { count: number; leaf: string | null; existingChildren?: Set<string>; stats: UiSessionStats; timing: Timing; liveId?: string };
@@ -20,29 +20,18 @@ function addEntry(stats: UiSessionStats, entry: SessionEntry): void {
 		}
 		if (message.role === 'toolResult') stats.toolResults++;
 	}
-	const usage = entry.type === 'usage' || entry.type === 'branch_summary' || entry.type === 'compaction'
-		? entry.usage : message?.role === 'assistant' || message?.role === 'toolResult' ? message.usage : undefined;
-	if (!usage) {
-		if (message?.role === 'assistant' || entry.type === 'usage') stats.partialTokens = stats.partialCost = true;
-		return;
-	}
-	const tokens = stats.tokens;
-	for (const key of ['input', 'output', 'cacheRead', 'cacheWrite'] as const) {
-		if (measured(usage[key])) tokens[key] += usage[key];
-		else stats.partialTokens = true;
-	}
-	tokens.total = tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite;
-	if (measured(usage.cost?.total)) stats.cost += usage.cost.total;
-	else stats.partialCost = true;
+	addMeasuredUsage(stats, entry);
 }
 
 /** Some older transcripts predate usage or price fields required by Pi. Only
  * fall back for incomplete measurements, never for unrelated SDK failures. */
-function totals(session: Session): UiSessionStats {
+function totals(session: Session, entries: SessionEntry[]): UiSessionStats {
 	let failure: TypeError | undefined;
 	try {
 		const { sessionId, userMessages, assistantMessages, toolCalls, toolResults, totalMessages, tokens, cost } = session.getSessionStats();
-		if (measured(cost) && Object.values(tokens).every(measured)) {
+		// A finite SDK sum may still include null (coerced to zero) or a
+		// negative count hidden by the other samples.
+		if (measured(cost) && Object.values(tokens).every(measured) && !entries.some(incompleteUsage)) {
 			return { sessionId, userMessages, assistantMessages, toolCalls, toolResults, totalMessages, tokens: { ...tokens }, cost };
 		}
 	} catch (error) {
@@ -51,7 +40,7 @@ function totals(session: Session): UiSessionStats {
 	}
 	const stats: UiSessionStats = { sessionId: session.sessionId, userMessages: 0, assistantMessages: 0, toolCalls: 0, toolResults: 0,
 		totalMessages: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 };
-	for (const entry of session.sessionManager.getEntries()) addEntry(stats, entry);
+	for (const entry of entries) addEntry(stats, entry);
 	if (failure && !stats.partialCost && !stats.partialTokens) throw failure;
 	return stats;
 }
@@ -92,10 +81,11 @@ export class SessionMetricsCache {
 		const delta = sample && this.manager === manager && sample.stats.sessionId === session.sessionId
 			? additions(manager, sample, count, leaf) : null;
 		if (!sample || !delta) {
-			const stats = totals(session);
 			const branch = manager.getBranch();
+			const entries = branch.length < count ? manager.getEntries() : branch;
+			const stats = totals(session, entries);
 			const existingChildren = branch.length < count
-				? new Set(manager.getEntries().filter(entry => entry.parentId === leaf).map(entry => entry.id)) : undefined;
+				? new Set(entries.filter(entry => entry.parentId === leaf).map(entry => entry.id)) : undefined;
 			const start = live ? branch.findLastIndex(entry => storedRun(entry)?.id === live.id) : -1;
 			this.pending = start < 0 ? [] : branch.splice(start);
 			this.preceding = branch.at(-1);

@@ -52,12 +52,16 @@ function dismissedIds(): string[] {
 	} catch { /* Storage is optional. */ }
 	return [];
 }
-export function interruptionDismissed(id: string) {
-	return dismissedIds().includes(id);
+export function interruptionDismissed(id: string, path: string) {
+	const saved = dismissedIds();
+	// Recovery copies retain the original run IDs. Older installations
+	// recorded just the ID, so continue respecting those dismissals.
+	return saved.includes(JSON.stringify([path, id])) || saved.includes(id);
 }
 export function dismissInterruption(run: UiInterruptedRun, id?: string) {
 	if (id) {
-		dismissedFallback = [...dismissedIds().filter(value => value !== id), id].slice(-100);
+		const key = JSON.stringify([run.path, id]);
+		dismissedFallback = [...dismissedIds().filter(value => value !== key), key].slice(-100);
 		try { localStorage.setItem(DISMISSED, JSON.stringify(dismissedFallback)); dismissedFallback = undefined; } catch { /* in memory */ }
 	}
 	rememberInterrupted([], [run]);

@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { beforeEach, test } from 'node:test';
 import vm from 'node:vm';
 import { useChatStore } from '../packages/ui/src/store.ts';
+import { resumeInterruptedRuns } from '../packages/ui/src/interruptedRunResume.ts';
 import * as workbenchReading from '../packages/ui/src/workbenchReading.ts';
 import * as shortcutBindings from '../packages/ui/src/shortcuts/bindings.ts';
 
@@ -87,6 +88,54 @@ function fixture() {
 }
 
 beforeEach(() => useChatStore.setState(useChatStore.getInitialState(), true));
+
+test('a late hosted-window lookup cannot resume an interrupted run over a newer selection', async () => {
+  const host = fixture();
+  const pending = deferred();
+  const sent = [];
+  host.bridge.focusHostedSession = async path => path.endsWith('resume.jsonl') ? pending.promise : false;
+  const state = useChatStore.getState;
+  const recovering = resumeInterruptedRuns([{cwd:'C:/original', path:'C:/original/resume.jsonl'}], {
+    current: () => ({cwd:state().cwd, path:state().sessionPath, switching:state().checkingHostedSelection()}),
+    select: state().selectSession,
+    send: async () => { sent.push(state().sessionPath); },
+  });
+  assert.equal(state().checkingHostedSelection(), true);
+  await state().selectSession('C:/original', 'C:/original/user.jsonl');
+  assert.equal(state().checkingHostedSelection(), false);
+  pending.resolve(false);
+  const result = await recovering;
+  assert.deepEqual(sent, []);
+  assert.equal(result.failed.length, 1);
+  assert.deepEqual(host.calls, [['session', 'C:/original/user.jsonl']]);
+  assert.equal(state().sessionPath, 'C:/original/user.jsonl');
+});
+
+test('hosted-window probes respect the latest intent even if the new selection stays hosted', async () => {
+  const host = fixture();
+  const pending = deferred();
+  host.bridge.focusHostedSession = async path => path === 'older' ? pending.promise : true;
+  const older = useChatStore.getState().selectSession('D:/other', 'older');
+  assert.equal(await useChatStore.getState().selectSession('D:/other', 'hosted'), false);
+  pending.resolve(false);
+  assert.equal(await older, false);
+  assert.deepEqual(host.calls, []);
+});
+
+test('a hosted lookup cannot switch an obsolete bridge or undo direct navigation', async () => {
+  for (const action of ['replace', 'direct']) {
+    const host = fixture();
+    const pending = deferred();
+    host.bridge.focusHostedSession = () => pending.promise;
+    const older = useChatStore.getState().selectSession('D:/other', 'older');
+    if (action === 'replace') fixture();
+    else await useChatStore.getState().switchSession('direct');
+    pending.resolve(false);
+    assert.equal(await older, false);
+    assert.deepEqual(host.calls, action === 'replace' ? [] : [['session', 'direct']]);
+    assert.equal(useChatStore.getState().sessionPath, action === 'replace' ? 'C:/original/one.jsonl' : 'direct');
+  }
+});
 
 test('a superseded search selection cannot open its session after an older workspace switch completes', async () => {
   const host = fixture();

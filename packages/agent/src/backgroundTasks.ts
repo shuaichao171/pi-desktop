@@ -146,13 +146,13 @@ function registryFile(sessionDir: string, sessionId: string): string {
 	return join(sessionDir, '.pi-desktop-background-tasks', `${sessionId}.json`);
 }
 
-function readRegistry(path: string): BackgroundTaskRecord[] {
+/** Only a missing file is an empty registry. Never overwrite unreadable records. */
+function readRegistry(path: string): BackgroundTaskRecord[] | undefined {
 	try {
 		const raw = JSON.parse(readFileSync(path, 'utf8'));
-		if (!Array.isArray(raw)) return [];
-		return raw.filter((item): item is BackgroundTaskRecord => !!item && typeof item.taskId === 'string');
-	} catch {
-		return [];
+		if (Array.isArray(raw) && raw.every(item => item && typeof item.taskId === 'string')) return raw;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
 	}
 }
 
@@ -438,7 +438,8 @@ export class BackgroundTaskManager {
 	assertMovable(sessionId: string, sessionDir: string): void {
 		const path = registryFile(sessionDir, sessionId);
 		const pending = (record: BackgroundTaskRecord) => record.sessionId === sessionId && !finished(record);
-		const saved: BackgroundTaskRecord[] = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : [];
+		const saved = readRegistry(path);
+		if (!saved || saved.some(record => record.sessionId !== sessionId)) throw new Error('无法核对后台任务记录，已停止转移，请保留原会话');
 		const completed = new Set(saved.filter(finished).map(record => record.taskId));
 		if (saved.some(pending) || this.forSession(sessionId, sessionDir).currentRecords(sessionId).some(record => pending(record) && !completed.has(record.taskId))) {
 			throw new Error('此会话仍有后台任务或待投递结果，请等待任务结束并处理通知后再转移');
@@ -537,6 +538,8 @@ export class BackgroundTaskManager {
 		if (owner !== this) return owner.start(request, spawnTask);
 		const dir = join(request.sessionDir, '.pi-desktop-background-tasks');
 		mkdirSync(dir, { recursive: true });
+		const registryPath = registryFile(request.sessionDir, request.sessionId);
+		if (!readRegistry(registryPath)) throw new Error('无法读取后台任务记录，已停止启动新任务');
 		const taskId = `bg-${randomUUID().slice(0, 8)}`;
 		const logFile = join(dir, `${taskId}.log`);
 		const { child, pid } = spawnTask(logFile);
@@ -547,7 +550,6 @@ export class BackgroundTaskManager {
 			taskId, sessionId: request.sessionId, command: request.command, cwd: request.cwd,
 			note: request.note, pid, logFile, startedAt: Date.now(), ...(bootId ? { bootId } : {}), status: 'running',
 		};
-		const registryPath = registryFile(request.sessionDir, request.sessionId);
 		const tracked: TrackedTask = { record, registryPath, child };
 		this.tasks.set(taskId, tracked);
 		this.persist(tracked);
@@ -597,6 +599,7 @@ export class BackgroundTaskManager {
 		const path = registryFile(sessionDir, sessionId);
 		if (!existsSync(path)) return;
 		const records = readRegistry(path);
+		if (!records) return;
 		const pendingIds = new Set<string>();
 		let added = false;
 		for (const record of records) {
@@ -604,11 +607,15 @@ export class BackgroundTaskManager {
 			if (record.notificationId && !finished(record)) pendingIds.add(record.notificationId);
 			const existing = this.tasks.get(record.taskId);
 			if (existing) {
+				// A poller may finish delivery before the owner gets its exit event
+				// or retries its write. Keep the owner alive to publish the real code.
+				if (existing.child && (existing.pendingExit || existing.record.status === 'running') && record.exitedOffline) continue;
 				// The original host can record the actual exit code while this viewer is
 				// still polling. A paused result may have no notification id yet.
 				const settledElsewhere = !existing.child && existing.record.status === 'running' && record.status !== 'running';
 				const receiptChanged = existing.record.notificationId !== record.notificationId && !this.delivering.has(sessionId);
-				if (existing.registryPath === path && !finished(existing.record) && (finished(record) || settledElsewhere || receiptChanged)) {
+				const correctedExit = existing.record.exitedOffline && !record.exitedOffline && record.status !== 'running';
+				if (existing.registryPath === path && (correctedExit || !finished(existing.record) && (finished(record) || settledElsewhere || receiptChanged))) {
 					if (existing.deliverTimer) clearTimeout(existing.deliverTimer);
 					if (existing.pollTimer) clearInterval(existing.pollTimer);
 					if (existing.stopPollTimer) clearTimeout(existing.stopPollTimer);
@@ -652,16 +659,18 @@ export class BackgroundTaskManager {
 		const path = registryFile(sessionDir, sessionId);
 		if (!existsSync(path)) return;
 		const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-		if (!readRegistry(path).some(record => finished(record) && (record.endedAt ?? 0) < cutoff)) return;
+		if (!readRegistry(path)?.some(record => finished(record) && (record.endedAt ?? 0) < cutoff)) return;
 		let release: (() => void) | undefined;
 		try { release = this.hooks.get(sessionId)?.acquireWrite?.(); } catch { return; }
 		try { this.pruneHistory(path, cutoff, sessionId); } finally { release?.(); }
 	}
 
 	private pruneHistory(path: string, cutoff: number, sessionId: string): void {
+		const records = readRegistry(path);
+		if (!records) return;
 		const kept: BackgroundTaskRecord[] = [];
 		let pruned = false;
-		for (const record of readRegistry(path)) {
+		for (const record of records) {
 			if (record.status === 'running' || !finished(record) || (record.endedAt ?? 0) >= cutoff) kept.push(record);
 			else {
 				removeTaskLog(path, record);
@@ -744,9 +753,20 @@ export class BackgroundTaskManager {
 	private persist(tracked: TrackedTask): boolean {
 		// 只去重同 taskId 的旧记录，其他 running/未投递记录必须保留。
 		const records = readRegistry(tracked.registryPath);
+		if (!records) return false;
 		const index = records.findIndex(record => record.taskId === tracked.record.taskId);
 		if (index >= 0) {
 			const previous = records[index]!;
+			if (previous.exitedOffline && tracked.child && tracked.record.status !== 'running' && !tracked.record.exitedOffline) {
+				// Upgrade only the exit fields. Another host may already have
+				// delivered or cancelled this task as part of a merged batch.
+				const { status, exitCode, endedAt, signal } = tracked.record;
+				Object.assign(previous, { status, exitCode, endedAt, signal });
+				delete previous.exitedOffline;
+				if (!writeRegistry(tracked.registryPath, records)) return false;
+				tracked.record = previous;
+				return true;
+			}
 			if (finished(previous) || previous.notificationId || (previous.status !== 'running' && tracked.record.exitedOffline)) {
 				// Never replace a saved failure with a later viewer's unknown exit code.
 				tracked.record = previous;
@@ -790,7 +810,7 @@ export class BackgroundTaskManager {
 	/** Settled, undelivered tasks of a session, oldest first; `first` leads the batch. */
 	private undeliveredBatch(sessionId: string, first: TrackedTask): TrackedTask[] {
 		const others = [...this.tasks.values()]
-			.filter((task) => task !== first && task.record.sessionId === sessionId && task.record.status !== 'running' && !finished(task.record) && !task.record.notificationId)
+			.filter((task) => task !== first && !task.pendingExit && task.record.sessionId === sessionId && task.record.status !== 'running' && !finished(task.record) && !task.record.notificationId)
 			.sort((a, b) => (a.record.endedAt ?? 0) - (b.record.endedAt ?? 0));
 		return [first, ...others];
 	}
@@ -799,6 +819,7 @@ export class BackgroundTaskManager {
 	private updateBatch(batch: TrackedTask[], id: string | undefined, state: 'queued' | 'written' | 'cancelled' | 'pending' | 'notified'): void {
 		const path = batch[0]!.registryPath;
 		const records = readRegistry(path);
+		if (!records) throw new Error('无法读取后台任务记录，未更新通知回执');
 		const pending = new Map(batch.map(task => [task.record.taskId, task]));
 		const updates: [TrackedTask, BackgroundTaskRecord][] = [];
 		for (const record of records) {

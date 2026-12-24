@@ -28,7 +28,7 @@ export function RecoveryList() {
 	const recovered = queue?.items.filter(row => row.state === 'recovered') ?? [];
 	const parked = tasks.filter(task => task.status !== 'running' && !task.delivered && task.notification !== 'cancelled' && task.notification !== 'notified');
 	const interrupted = !hosted ? [...runs] : [];
-	if (last?.status === 'interrupted' && path && !interrupted.some(run => run.path === path) && !interruptionDismissed(last.id)) interrupted.unshift({ cwd, path });
+	if (last?.status === 'interrupted' && path && !interrupted.some(run => run.path === path) && !interruptionDismissed(last.id, path)) interrupted.unshift({ cwd, path });
 
 	useEffect(() => watchInterrupted(() => setRuns(pendingInterrupted())), []);
 	useEffect(() => {
@@ -50,7 +50,7 @@ export function RecoveryList() {
 	async function resume(target: UiInterruptedRun) {
 		const state = useChatStore.getState();
 		if (state.cwd !== target.cwd || state.sessionPath !== target.path || state.status !== 'idle' || !state.sessionId
-			|| state.sessionPreparation || state.navigationPending || state.sessionLoading || !state.bridge) throw new Error(t('store.sessionBusy'));
+			|| state.sessionPreparation || state.navigationPending || state.sessionLoading || state.checkingHostedSelection() || !state.bridge) throw new Error(t('store.sessionBusy'));
 		await state.send(INTERRUPTED_RUN_RESUME_PROMPT, undefined, undefined, crypto.randomUUID());
 		rememberInterrupted([], [target]);
 		closeRecords();

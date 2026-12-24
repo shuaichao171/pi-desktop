@@ -12,9 +12,10 @@ function useFormats() {
 	const { t, locale } = useT();
 	const number = (n?: number) => n === undefined ? '—' : n.toLocaleString(locale, { maximumFractionDigits: 1 });
 	const time = (n?: number) => n === undefined ? '—' : n < 1000 ? number(Math.round(n)) + ' ms' : number(n / 1000) + ' s';
-	const currency = (cost?: number) => !cost ? '—' : cost.toLocaleString(locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
-	const tokens = (counts?: UiSessionStats['tokens']) => counts ? '↑ ' + number(counts.input + counts.cacheWrite + counts.cacheRead) + '   ↓ ' + number(counts.output) : '—';
-	return { t, locale, number, time, currency, tokens };
+	const subtotal = (value?: number, partial?: boolean) => partial ? (value ? '≥' + number(value) : '—') : number(value);
+	const currency = (cost?: number, partial?: boolean) => !cost ? '—' : (partial ? '≥' : '') + cost.toLocaleString(locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
+	const tokens = (counts?: UiSessionStats['tokens'], partial?: boolean) => counts ? '↑ ' + subtotal(counts.input + counts.cacheWrite + counts.cacheRead, partial) + '   ↓ ' + subtotal(counts.output, partial) : '—';
+	return { t, locale, number, time, currency, tokens, subtotal };
 }
 
 function ContextBreakdown({ data }: { data: NonNullable<UiStatsDetails['context']> }) {
@@ -43,8 +44,8 @@ function TraceStep({ step, index }: { step: UiStatsStep; index: number }) {
 		<span>{index}</span>
 		<div>
 			<strong>{t('metrics.' + step.kind)}</strong> {step.label} {step.error && t('metrics.failed')}
-			{(step.tokens || step.firstTokenMs !== undefined) && <small>
-				{step.tokens && tokens(step.tokens)} {step.firstTokenMs !== undefined && ' · ' + t('metrics.ttft') + ' ' + time(step.firstTokenMs)}
+			{(step.tokens || step.firstTokenMs !== undefined || !!step.cost) && <small>
+				{tokens(step.tokens, step.partialTokens)} {step.firstTokenMs !== undefined && ' · ' + t('metrics.ttft') + ' ' + time(step.firstTokenMs)}
 				{!!step.cost && ' · ' + currency(step.cost)}
 			</small>}
 		</div>
@@ -55,7 +56,7 @@ function TraceStep({ step, index }: { step: UiStatsStep; index: number }) {
 function Turn({ turn, expanded, toggle, offset, page }: {
 	turn: UiStatsTurn; expanded: boolean; toggle(): void; offset: number; page(value: number): void;
 }) {
-	const { t, locale, time, currency, tokens, number } = useFormats();
+	const { t, locale, time, currency, tokens, number, subtotal } = useFormats();
 	const { run, tokens: counts } = turn;
 	const generation = run.generation;
 	const input = counts && counts.input + counts.cacheRead + counts.cacheWrite;
@@ -66,8 +67,8 @@ function Turn({ turn, expanded, toggle, offset, page }: {
 			<span>#{turn.ordinal}　{turn.trigger && t('metrics.' + turn.trigger)} <small>{t('metrics.' + run.status)}</small>
 				<small>{new Date(run.startedAt).toLocaleString(locale)}</small>
 			</span>
-			<span>{tokens(counts)}<small>{t('metrics.cache')} {input && counts ? number(counts.cacheRead / input * 100) + '%' : '—'}</small></span>
-			<span>{time(run.finishedAt === null ? undefined : run.finishedAt - run.startedAt)}<small>{currency(turn.cost)}</small></span>
+			<span>{tokens(counts, turn.partialTokens)}<small>{t('metrics.cache')} {!turn.partialTokens && input && counts ? number(counts.cacheRead / input * 100) + '%' : '—'}</small></span>
+			<span>{time(run.finishedAt === null ? undefined : run.finishedAt - run.startedAt)}<small>{currency(turn.cost, turn.partialCost)}</small></span>
 			<Icon name={expanded ? 'chevronDown' : 'chevronRight'} width="14" height="14" />
 		</button>
 		{expanded && <section id={id} className="pd-stat-trace">
@@ -76,8 +77,8 @@ function Turn({ turn, expanded, toggle, offset, page }: {
 				{row('metrics.decodeTime', time(generation?.decodeMs))}
 				{row('metrics.decodeRate', generation ? number(generation.decodedTokens * 1000 / generation.decodeMs) + ' t/s' : '—')}
 				{row('metrics.tools', time(turn.toolMs))}
-				{row('chat.stats.tokensCacheRead', number(counts?.cacheRead))}
-				{row('chat.stats.tokensCacheWrite', number(counts?.cacheWrite))}
+				{row('chat.stats.tokensCacheRead', subtotal(counts?.cacheRead, turn.partialTokens))}
+				{row('chat.stats.tokensCacheWrite', subtotal(counts?.cacheWrite, turn.partialTokens))}
 			</dl>
 			<h3>{t('metrics.trace', { count: turn.stepCount })}</h3>
 			<ol>{turn.steps?.map((step, index) => <TraceStep key={index} index={offset + index + 1} step={step} />)}</ol>
@@ -139,6 +140,7 @@ export function SessionMetricsDialog({ onClose }: { onClose(): void }) {
 			{details?.context && <ContextBreakdown data={details.context} />}
 			{details && <>
 				<h3>{t('metrics.scope', { count: details.total })}</h3>
+				{details.turns.some(turn => turn.partialTokens || turn.partialCost) && <p>{t('metrics.partialUsage')}</p>}
 				{!details.total && <p>{t('metrics.empty')}</p>}
 				{details.turns.map(turn => <Turn key={turn.run.id} turn={turn}
 					expanded={selection.trace === turn.run.id} offset={selection.stepOffset ?? 0}

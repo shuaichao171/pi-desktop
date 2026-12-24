@@ -137,12 +137,17 @@ test('an equally sized replacement cannot be spliced into an open log or exporte
   try { result = await retainShellOutput({details:{fullOutputPath:file}}, root); }
   finally { await unlink(file); }
   const entryId = append('replace', 'tail', result.details);
+  const [listed] = (await sessionRecords(manager, root, {...outputs, query:'aaa'}, current)).rows;
   const first = await sessionOutput(manager, root, {entryId}, current);
   const request = {entryId, expectedPartial:first.partial, expectedRevision:first.revision};
   const saved = join(root, 'desktop-tool-outputs', result.details.desktopLog.id + '.log');
   const destination = join(root, 'mixed.txt');
   await writeFile(saved, 'b'.repeat(40000));
   await utimes(saved, 100, 100); // Deterministic even on filesystems with coarse timestamps.
+  await assert.rejects(sessionOutput(manager, root, {
+    entryId:listed.entryId, expectedRevision:listed.revision, expectedPartial:listed.partial,
+    offset:listed.match, query:'aaa',
+  }, current), /副本已变化/);
   await assert.rejects(sessionOutput(manager, root, {...request, offset:first.next}, current), /副本已变化/);
   await assert.rejects(exportOutput(manager, root, request, destination), /副本已变化/);
   await assert.rejects(lstat(destination), {code:'ENOENT'});
@@ -234,6 +239,9 @@ test('manual recovery keeps unresolved conversations without automatically repla
   assert.deepEqual(pendingInterrupted(), [entry]);
   dismissInterruption(entry, 'run-1');
   assert.deepEqual(pendingInterrupted(), []);
-  assert.equal(interruptionDismissed('run-1'), true);
-  assert.equal(interruptionDismissed('run-2'), false);
+  assert.equal(interruptionDismissed('run-1', entry.path), true);
+  assert.equal(interruptionDismissed('run-2', entry.path), false);
+  assert.equal(interruptionDismissed('run-1', entry.path + '.copy'), false, 'closing a reminder in a recovery copy cannot hide the original interruption');
+  data.set('pi.desktop.dismissedInterrupted.v1', JSON.stringify(['older']));
+  assert.equal(interruptionDismissed('older', entry.path), true, 'existing dismissals survive the upgrade');
 });

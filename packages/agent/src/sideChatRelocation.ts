@@ -102,12 +102,13 @@ export class SideChatRelocation {
 		this.releases.push(reserveSideChatDirectory(this.parents.target));
 	}
 
-	private lockChild(child: Child, retiring: boolean): void {
+	private lockChild(child: Child, checkTasks: boolean): void {
 		this.releases.push(acquireTranscriptWrite(child.sessionPath));
 		this.releases.push(reserveSideChatInputs(child));
 		// A closed pane can still own a running task or a paused result on disk.
-		// Its registry stays in this project and cannot follow a deleted child.
-		if (retiring) backgroundTaskManager.assertMovable(basename(child.sessionPath, '.jsonl'), dirname(child.sessionPath));
+		// Check both locations before copying so a staged chat won't adopt an
+		// old task. During cleanup only the retiring location must stay idle.
+		if (checkTasks) backgroundTaskManager.assertMovable(basename(child.sessionPath, '.jsonl'), dirname(child.sessionPath));
 	}
 
 	release(): void {
@@ -129,7 +130,8 @@ export class SideChatRelocation {
 				const source = { cwd: parent.cwd, sessionPath };
 				const target = { cwd: destination.cwd, sessionPath: join(directory, basename(sessionPath)) };
 				move.lockChild(source, true);
-				move.lockChild(target, false);
+				move.lockChild(target, true);
+				if (!readSessionTail(sessionPath)?.terminated) throw new Error('侧边聊天文件末尾不完整或无法读取，已停止转移，请先检查原会话');
 				const original = await readFile(sessionPath, 'utf8');
 				const { contents: text } = relocatedTranscript(original, source.cwd, target.cwd);
 				const inputs = sideChatInputDigest(source);

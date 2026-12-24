@@ -1,31 +1,20 @@
 import { getCurrentSystemMessage } from '@earendil-works/pi-ai';
 import { estimateTokens, type AgentSession, type SessionEntry } from '@earendil-works/pi-coding-agent';
-import type { UiContextUsage, UiConversationRun, UiSessionStats, UiStatsDetails, UiStatsRequest, UiStatsStep, UiStatsTurn } from '@pidesktop/shared';
+import type { UiContextUsage, UiConversationRun, UiStatsDetails, UiStatsRequest, UiStatsStep, UiStatsTurn } from '@pidesktop/shared';
 import { readConversationRuns, storedRun } from './conversationRuns.ts';
+import { addMeasuredUsage } from './sessionMetrics.ts';
 
 const PAGE_SIZE = 16;
 const STEP_PAGE = 60;
 const label = (value: unknown) => typeof value === 'string' ? value.slice(0, 120) : undefined;
-const zero = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
-type Tokens = UiSessionStats['tokens'];
-type Usage = Omit<Tokens, 'total'> & { cost?: { total?: number } };
 
 function measured(value: unknown): value is number {
 	return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
-function charge(turn: UiStatsTurn, step: UiStatsStep, usage?: Usage) {
-	if (!usage) return;
-	const { input, output, cacheRead, cacheWrite } = usage;
-	if (![input, output, cacheRead, cacheWrite].every(measured)) return;
-	step.tokens = { input, output, cacheRead, cacheWrite, total: input + output + cacheRead + cacheWrite };
-	const totals = turn.tokens ??= zero();
-	for (const key of Object.keys(totals) as Array<keyof Tokens>) totals[key] += step.tokens[key];
-	const cost = usage.cost?.total;
-	if (measured(cost)) {
-		step.cost = cost;
-		turn.cost = (turn.cost ?? 0) + cost;
-	}
+function charge(turn: UiStatsTurn, step: UiStatsStep, entry: SessionEntry) {
+	addMeasuredUsage(turn, entry);
+	addMeasuredUsage(step, entry);
 }
 
 /** Only return aggregate counts. Never send prompts, file bytes, tool arguments, or logs. */
@@ -89,7 +78,7 @@ export function statsPage(entries: SessionEntry[], live: UiConversationRun | nul
 		if (entry.type === 'compaction' || entry.type === 'usage' || entry.type === 'branch_summary') {
 			const step: UiStatsStep = entry.type === 'compaction' ? { kind: 'compaction' } :
 				{ kind: 'assistant', label: entry.type === 'usage' ? label(entry.model) : undefined };
-			charge(turn, step, entry.usage);
+			charge(turn, step, entry);
 			append(turn, step);
 		} else if (entry.type === 'message') {
 			const message = entry.message;
@@ -107,7 +96,7 @@ export function statsPage(entries: SessionEntry[], live: UiConversationRun | nul
 					if (measured(clock.durationMs)) step.durationMs = clock.durationMs;
 					if (measured(clock.firstTokenMs)) step.firstTokenMs = clock.firstTokenMs;
 				}
-				if (message.api !== 'acp') charge(turn, step, message.usage);
+				if (message.api !== 'acp') charge(turn, step, entry);
 				append(turn, step);
 			} else if (message.role === 'toolResult') {
 				const step: UiStatsStep = { kind: 'tool', label: label(message.toolName), error: message.isError };
@@ -115,7 +104,7 @@ export function statsPage(entries: SessionEntry[], live: UiConversationRun | nul
 					step.durationMs = message.durationMs;
 					turn.toolMs = (turn.toolMs ?? 0) + message.durationMs;
 				} else missingToolTime.add(turn.run.id);
-				charge(turn, step, message.usage);
+				charge(turn, step, entry);
 				append(turn, step);
 			}
 		}

@@ -1,6 +1,40 @@
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
-import type { UiConversationRun, UiSessionStats } from '@pidesktop/shared';
+import type { UiConversationRun, UiSessionStats, UiStatsStep } from '@pidesktop/shared';
 import { readConversationRuns } from './conversationRuns.ts';
+
+const measured = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const fields = ['input', 'output', 'cacheRead', 'cacheWrite'] as const;
+// Only assistant and standalone usage records require measurements. A tool
+// without billed usage is normal and must not taint the enclosing total.
+function usageOf(entry: SessionEntry) {
+	if (entry.type === 'usage') return entry.usage ?? null;
+	if (entry.type === 'compaction' || entry.type === 'branch_summary') return entry.usage ?? undefined;
+	if (entry.type === 'message') {
+		if (entry.message.role === 'assistant') return entry.message.usage ?? null;
+		if (entry.message.role === 'toolResult') return entry.message.usage ?? undefined;
+	}
+}
+
+export function incompleteUsage(entry: SessionEntry): boolean {
+	const usage = usageOf(entry);
+	return usage !== undefined && (!usage || !measured(usage.cost?.total) || fields.some(key => !measured(usage[key])));
+}
+
+/** Preserve each measured field independently for session, turn and step totals. */
+export function addMeasuredUsage(target: Pick<UiStatsStep, 'tokens' | 'cost' | 'partialTokens' | 'partialCost'>, entry: SessionEntry): void {
+	const usage = usageOf(entry);
+	if (usage === undefined) return;
+	for (const key of fields) {
+		const value = usage?.[key];
+		if (!measured(value)) { target.partialTokens = true; continue; }
+		const totals = target.tokens ??= { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+		totals[key] += value;
+		totals.total += value;
+	}
+	const cost = usage?.cost?.total;
+	if (measured(cost)) target.cost = (target.cost ?? 0) + cost;
+	else target.partialCost = true;
+}
 
 /** Shared by replay and live polling. Missing timings must stay unknown even
  * if another tool later in the turn reports a duration. */

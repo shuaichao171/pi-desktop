@@ -168,7 +168,7 @@ export async function sessionRecords(manager: SessionManager, agentDir: string, 
 			if (source.partial) partialCount++;
 			const part = await readWindow(source, 0, pattern, 380, current);
 			if (!part.text || (pattern && part.match === undefined)) continue;
-			rows.push({ ...row, partial: source.partial, snippet: part.text, match: part.match });
+			rows.push({ ...row, partial: source.partial, revision: source.revision, snippet: part.text, match: part.match });
 		}
 		if (rows.length === LIMIT && i > 0) return { rows, partialCount, before: entry.id };
 	}

@@ -18,7 +18,7 @@ function highlighted(text: string, query: string, position?: number) {
 	return index < 0 ? text : <>{text.slice(0, index)}<mark>{text.slice(index, index + query.length)}</mark>{text.slice(index + query.length)}</>;
 }
 
-function OutputReader({ request, initialQuery, back }: { request: UiOutputRequest; initialQuery: string; back(): void }) {
+function OutputReader({ request, initialQuery, back }: { request: UiOutputRequest; initialQuery: string; back(refresh: boolean): void }) {
 	const bridge = useChatStore(s => s.bridge);
 	const en = useT().locale === 'en-US';
 	const [page, setPage] = useState<UiOutputPage>();
@@ -27,12 +27,18 @@ function OutputReader({ request, initialQuery, back }: { request: UiOutputReques
 	const [busy, setBusy] = useState(false);
 	const [notice, setNotice] = useState('');
 	const generation = useRef(0);
+	const refreshList = useRef(false);
 	const pre = useRef<HTMLPreElement>(null);
 	async function run(action: () => Promise<void>) {
 		const seq = ++generation.current;
 		setBusy(true); setNotice('');
 		try { await action(); }
-		catch (error) { if (generation.current === seq) setNotice(errorText(error)); }
+		catch (error) {
+			if (generation.current === seq) {
+				refreshList.current = true;
+				setNotice(errorText(error));
+			}
+		}
 		finally { if (generation.current === seq) setBusy(false); }
 	}
 	const source = page ? { sessionPath: request.sessionPath, entryId: page.entryId, expectedPartial: page.partial, expectedRevision: page.revision } : request;
@@ -84,7 +90,7 @@ function OutputReader({ request, initialQuery, back }: { request: UiOutputReques
 	}
 	return <div className="pd-record-reader">
 		<div className="pd-record-controls">
-			<button onClick={back}>← {en ? 'Logs' : '日志列表'}</button>
+			<button onClick={() => back(refreshList.current)}>← {en ? 'Logs' : '日志列表'}</button>
 			<strong>{page?.tool}</strong>
 			<span className="pd-record-spacer" />
 			<button disabled={!page || busy} onClick={() => void run(copy)}>{en ? 'Copy all' : '复制全文'}</button>
@@ -143,9 +149,9 @@ function RecordList({ tab, path, initial }: { tab: 'outputs' | 'deliveries'; pat
 		return () => { generation.current++; };
 	}, [bridge, path]);
 	if (!path || !bridge?.getSessionRecords) return <p>{en ? 'No saved records yet.' : '此会话暂无已保存的记录。'}</p>;
-	if (request) return <OutputReader request={request} initialQuery={query} back={() => {
+	if (request) return <OutputReader request={request} initialQuery={query} back={refresh => {
 		setRequest(null);
-		if (!data && !busy) void load(query);
+		if (refresh || !data && !busy) void load(query);
 	}} />;
 	const placeholder = files ? (en ? 'File name, extension or description' : '按文件名、扩展名或说明筛选') : (en ? 'Search all saved output in this branch' : '搜索当前分支的全部工具日志');
 	return <>
@@ -165,7 +171,9 @@ function RecordList({ tab, path, initial }: { tab: 'outputs' | 'deliveries'; pat
 				return row.files ? <section className="pd-record-delivery" key={row.entryId}>
 					<div className="pd-record-meta">{row.turn ? (en ? 'Turn ' + row.turn : '第 ' + row.turn + ' 轮') : (en ? 'Earlier delivery' : '历史交付')} · {date}</div>
 					<PresentedFiles files={row.files} onOpen={closeRecords} />
-				</section> : <button key={row.entryId} className="pd-record-row" onClick={() => setRequest({ sessionPath: path, entryId: row.entryId, offset: row.match })}>
+				</section> : <button key={row.entryId} className="pd-record-row" onClick={() => setRequest({
+					sessionPath: path, entryId: row.entryId, offset: row.match, expectedPartial: row.partial, expectedRevision: row.revision,
+				})}>
 					<span><b>{row.tool}</b>{row.failed && <em>{en ? 'Failed' : '失败'}</em>}{row.partial && <em>{en ? 'Partial' : '片段'}</em>}<time>{date}</time></span>
 					<code>{highlighted(row.snippet, query)}</code>
 				</button>;

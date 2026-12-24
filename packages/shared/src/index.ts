@@ -712,6 +712,8 @@ export interface UiSessionRecord {
   failed: boolean;
   snippet: string;
   partial?: boolean;
+  /** Archive revision used to calculate this search result and its offset. */
+  revision?: string;
   match?: number;
   files?: (UiPresentedFile & { missing?: boolean })[];
   turn?: number;
@@ -938,6 +940,8 @@ export interface UiStatsStep {
   error?: boolean;
   tokens?: UiSessionStats['tokens'];
   cost?: number;
+  partialTokens?: boolean;
+  partialCost?: boolean;
 }
 
 export interface UiStatsTurn {
@@ -946,6 +950,8 @@ export interface UiStatsTurn {
   trigger?: 'user' | 'background';
   tokens?: UiSessionStats['tokens'];
   cost?: number;
+  partialTokens?: boolean;
+  partialCost?: boolean;
   toolMs?: number;
   stepCount: number;
   steps?: UiStatsStep[];
