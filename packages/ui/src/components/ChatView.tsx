@@ -29,12 +29,13 @@ import { ProjectOfferBar } from './ProjectOfferBar';
 import { Icon } from './Icons';
 import { MessageItem } from './MessageItem';
 import { ConversationTurn } from './ConversationTurn';
+import { presentedFilesByRun } from './PresentedFiles';
 import { BranchSwitcher } from './BranchSwitcher';
 import { ActivityLabel } from './ActivityDisclosure';
 import { TranscriptFind } from './TranscriptFind';
 import { useConversationCopy } from '../conversationCopy';
 import { readReading, recentReading, readingKey, saveReading, type ReadingPosition } from '../conversationState';
-import { transcriptFindMatches, stepFindIndex } from '../transcriptFind';
+import { createToolOutputIndex, transcriptFindMatches, stepFindIndex, type TranscriptFindScope } from '../transcriptFind';
 import { resolveFollowsBottom } from '../scrollFollow';
 import { locateHistoryMessage } from '../conversationNavigation';
 import { TranscriptSearchContext, paintTranscriptMatches, revealTranscriptRange } from '../transcriptSearch';
@@ -127,6 +128,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	const fallbackChanges = useMemo(() => fallbackTurnChanges(contentCwd, activities, trackedRunIds), [contentCwd, activities, trackedRunIds]);
 	const mergedTurns = useMemo(() => mergeTurnFileChanges(fileChangeTurns, fallbackChanges), [fileChangeTurns, fallbackChanges]);
 	const changesByRun = useMemo(() => new Map(mergedTurns.map(turn => [turn.runId, turn.items])), [mergedTurns]);
+	const deliveries = useMemo(() => presentedFilesByRun(activities), [activities]);
 	// Session-scope rows are the tracker's session-level net records (same source
 	// as the conversation-scope diff body; net-zero paths stay out), plus paths
 	// only the pre-tracker fallback knows, with the union approximation.
@@ -268,11 +270,12 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	const [findFocusTick, setFindFocusTick] = useState(0);
 	const findOpenRef = useRef(findOpen);
 	findOpenRef.current = findOpen;
-	// The domain is the loaded transcript window in timeline order: message text
-	// plus tool activity titles. Folded turns keep their hits via the turn id.
-	const findMatches = useMemo(() => transcriptFindMatches(timeline, messages, activities, findQuery), [timeline, messages, activities, findQuery]);
-	// Changes find scope (12): matches inside recorded diffs, stepping opens the review pane.
-	const [findScope, setFindScope] = useState<'conversation' | 'changes'>('conversation');
+	const [findScope, setFindScope] = useState<TranscriptFindScope>('conversation');
+	const conversationQuery = findOpen && findScope === 'conversation' ? findQuery : '';
+	const findMatches = useMemo(() => transcriptFindMatches(timeline, messages, activities, conversationQuery), [timeline, messages, activities, conversationQuery]);
+	const searchOutputs = useMemo(() => findOpen && findScope === 'output' ? createToolOutputIndex(findQuery) : null, [findOpen, findScope, findQuery]);
+	const outputMatches = useMemo(() => searchOutputs?.(timeline, activities), [searchOutputs, timeline, activities]);
+	const matchCount = outputMatches?.length ?? findMatches.length;
 	// -1: no file opened yet, so the first step lands on the first (or last) match.
 	const [changesFindFile, setChangesFindFile] = useState(-1);
 	// Keep a single pane mounted across file/turn selections, scoped to its transcript.
@@ -316,20 +319,21 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		if (!findDiffs || !findOpen || findScope !== 'changes' || changesFindFile >= 0) return;
 		if (changesFind?.files.length) stepChangesFind(1);
 	}, [findDiffs]);
-	const findIndex = Math.max(0, findMatches.findIndex((item) => item.key === findKey));
-	const activeFind = findOpen ? findMatches[findIndex] : undefined;
+	const findIndex = Math.max(0, outputMatches ? outputMatches.indexOf(findKey) : findMatches.findIndex((item) => item.key === findKey));
+	const outputHit = useMemo(() => outputMatches?.at(findIndex), [outputMatches, findIndex]);
+	const activeFind = findOpen ? outputHit ?? findMatches[findIndex] : undefined;
 	const activeFindId = activeFind?.kind === 'message' ? activeFind.messageId : null;
 	const activeFindTurnId = activeFind?.kind === 'tool' ? activeFind.turnId : null;
 	const findMatchSet = useMemo(() => new Set(findMatches.flatMap((item) => item.kind === 'message' ? [item.messageId] : [])), [findMatches]);
-	const findTurnIds = useMemo(() => new Set(findMatches.flatMap((item) => item.kind === 'tool' ? [item.turnId] : [])), [findMatches]);
-	useEffect(() => { if (findOpen && findMatches.length && !findMatches.some((item) => item.key === findKey)) setFindKey(findMatches[0]!.key); }, [findOpen, findMatches, findKey]);
+	const findTurnIds = useMemo(() => outputMatches?.turnIds ?? new Set(findMatches.flatMap((item) => item.kind === 'tool' ? [item.turnId] : [])), [findMatches, outputMatches]);
+	useEffect(() => { if (activeFind && activeFind.key !== findKey) setFindKey(activeFind.key); }, [activeFind, findKey]);
 	// Session switches reset find (sideQuestionTarget semantics): the next
 	// conversation starts with a clean bar instead of another session's matches.
-	useEffect(() => { setFindOpen(false); setFindQuery(''); setFindKey(null); }, [cwd, sessionId, sessionPath]);
+	useEffect(() => { setFindOpen(false); setFindQuery(''); setFindKey(null); setFindScope('conversation'); }, [cwd, sessionId, sessionPath]);
 	// Mark the user turns (rail markers) that contain a find hit — tool-title hits
 	// light the user turn whose segment owns their turn.
 	const railMarkedIds = useMemo(() => {
-		if (!findOpen || findMatches.length === 0) return null;
+		if (!findOpen || matchCount === 0) return null;
 		const marked = new Set<string>();
 		let currentUser: string | null = null;
 		let segmentHit = false;
@@ -349,7 +353,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		}
 		if (currentUser && segmentHit) marked.add(currentUser);
 		return marked;
-	}, [findOpen, findMatches.length, findMatchSet, findTurnIds, timeline, messages]);
+	}, [findOpen, matchCount, findMatchSet, findTurnIds, timeline, messages]);
 
 	const closeFind = useCallback(() => {
 		setFindOpen(false);
@@ -521,11 +525,20 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		if (rowId) jumpToMessage(rowId);
 		let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => {
 			const node = scrollRef.current; if (!node) return;
+			if (outputHit) {
+				const mark = node.querySelector('[data-find-output-active]');
+				if (mark) {
+					const range = document.createRange();
+					range.selectNodeContents(mark);
+					revealTranscriptRange(range, node);
+				}
+				return;
+			}
 			const range = paintTranscriptMatches(node, findOpen && findScope === 'conversation' ? findQuery : '', activeFindId, activeFind?.kind === 'message' ? activeFind.ordinal : 0);
 			if (range) revealTranscriptRange(range, node);
 		}); });
 		return () => cancelAnimationFrame(frame);
-	}, [activeFind?.key, findQuery, findOpen, findScope]);
+	}, [activeFind?.key, activeFindTurnId, findQuery, findOpen, findScope]);
 	const findClearedRef = useRef(true);
 	useLayoutEffect(() => {
 		const query = findOpen && findScope === 'conversation' ? findQuery : '';
@@ -787,9 +800,11 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 			canRegenerate={canRegenerateLatest && entry.id === lastReplyId}
 		/>)
 		: <ConversationTurn entry={entry} messages={messages} activities={activities}
+			presentedFiles={!keepOverConversation && entry.lastForRun && entry.runId ? deliveries.get(entry.runId) : undefined}
 			run={run} changes={entry.runId && entry.lastForRun ? changesByRun.get(entry.runId) : undefined} changesReview={openChangesReview} legacyRunning={!run && agentStatus === 'busy' && entry === timeline.at(-1)}
 			highlightedId={highlightedId}
-			findIds={findOpen ? findMatchSet : EMPTY_FIND_IDS} query={findOpen ? findQuery : ''} reveal={revealMessage?.visit === disclosureVisit ? revealMessage : null}
+			findIds={findOpen ? findMatchSet : EMPTY_FIND_IDS} query={conversationQuery} reveal={revealMessage?.visit === disclosureVisit ? revealMessage : null}
+			outputHit={outputHit?.turnId === entry.id ? outputHit : undefined}
 			findTurnIds={findOpen ? findTurnIds : undefined} activeFindTurnId={activeFindTurnId}
 			canRegenerateId={canRegenerateLatest && lastReplyId !== null && entryContainsMessage(entry, lastReplyId) ? lastReplyId : null} />;
 		const leading = entry === timeline[0] ? leadingSwitchers : null;
@@ -816,20 +831,23 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 							query={findQuery}
 							onQueryChange={(query) => { setFindQuery(query); setFindKey(null); }}
 							focusRequest={findFocusTick}
-							index={findMatches.length > 0 ? Math.min(findIndex, findMatches.length - 1) : null}
-							total={findMatches.length}
+							index={matchCount > 0 ? Math.min(findIndex, matchCount - 1) : null}
+							total={matchCount}
+							outputTruncated={outputMatches?.truncated}
 							loadedMessages={messages.length}
 							hasOlder={hasOlderHistory}
 							loadingOlder={loadingOlder}
 							onLoadOlder={() => { void loadOlderMessages(); }}
 							onStep={(delta) => {
 								if (findScope === 'changes') { stepChangesFind(delta); return; }
-								if (findMatches.length === 0) return;
-								setFindKey(findMatches[stepFindIndex(findIndex, findMatches.length, delta)]!.key);
+								if (!matchCount) return;
+								const next = stepFindIndex(findIndex, matchCount, delta);
+								setFindKey((outputMatches?.at(next) ?? findMatches[next])!.key);
 							}}
 							scope={findScope}
 							onScopeChange={(next) => {
 								setFindScope(next);
+								setFindKey(null);
 								setChangesFindFile(-1);
 							}}
 							hasChanges={changesFindable}

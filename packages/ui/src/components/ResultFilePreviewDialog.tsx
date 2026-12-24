@@ -60,7 +60,7 @@ export function ResultFilePreviewDialog({ target, resolvedPath, onResolved, onCl
 	const [sourceVisitedKey, setSourceVisitedKey] = useState<string | null>(null);
 	const previewFailed = useCallback(() => setMediaError(true), []);
 	// Navigation within the same file must not refetch it or reset its reader.
-	const readKey = JSON.stringify([target.cwd, target.path, target.candidates]);
+	const readKey = JSON.stringify([target.cwd, target.path, target.candidates, target.presented]);
 	const resolvedRead = useRef<{ key: string; path: string } | null>(null);
 	const resolveCallback = useRef(onResolved);
 	resolveCallback.current = onResolved;

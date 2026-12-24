@@ -32,6 +32,9 @@ test('the transcript find bar counts matches and exposes keyboard stepping', asy
     assert.ok(partial.includes(translate('chat.find.loadOlder')));
     assert.match(partial, /pd-transcript-find-scope.*role="status"/);
     assert.ok(!empty.includes('pd-transcript-find-scope'), 'complete histories do not show a scope warning');
+    const output = renderToStaticMarkup(createElement(TranscriptFind, { query: 'TS2322', scope: 'output', onScopeChange() {}, onQueryChange() {}, index: 0, total: 1, onStep() {}, onClose() {}, outputTruncated: true }));
+    assert.ok(output.includes(translate('chat.find.scopeOutput')));
+    assert.ok(output.includes(translate('chat.find.outputTruncated')));
   } finally {
     await server.close();
   }
@@ -71,6 +74,24 @@ test('a folded turn keeps an sr-only data-find-omitted placeholder that disappea
     assert.ok(!expanded.includes('data-find-omitted'), 'an expanded turn drops the placeholder');
     assert.match(expanded, /aria-expanded="true"/, 'a tool-title hit expands the fold so the original is visible');
     assert.ok(expanded.includes('pd-turn-steps'), 'the process content mounts once expanded');
+    const { createToolOutputIndex } = await server.ssrLoadModule('/src/transcriptFind.ts');
+    activities[0].detail = 'a'.repeat(13000) + 'TS2322 details TS2322';
+    const hit = createToolOutputIndex('TS2322')(timeline, activities).at(1);
+    const match = renderToStaticMarkup(createElement(ConversationTurn, { ...props(''), outputHit: hit }));
+    assert.match(match, /TS2322 details <mark data-find-output-active="true">TS2322<\/mark>/);
+    assert.equal(match.match(/aria-expanded="true"/g).length, 2, 'only the matched turn and tool expand');
+
+    const { presentedFilesByRun } = await server.ssrLoadModule('/src/components/PresentedFiles.tsx');
+    const call = { runId: 'r1', tool: 'present', status: 'done', presentedFiles: [{ path: 'slides/report.pdf' }] };
+    const cards = presentedFilesByRun([call, { ...call, status: 'error', presentedFiles: [{ path: 'failed.txt' }] }, { ...call, runId: 'r2' },
+      { ...call, presentedFiles: [{ path: 'slides/report.pdf', description: 'Updated report' }, { path: 'chart.svg' }] }]);
+    assert.equal(cards.get('r1').length, 2);
+    assert.equal(cards.get('r2').length, 1);
+    const rendered = status => renderToStaticMarkup(createElement(ConversationTurn, { ...props(''), run: { ...runs[0], status }, presentedFiles: cards.get('r1') }));
+    assert.doesNotMatch(rendered('running'), /pd-presented-files/);
+    const settled = rendered('completed');
+    assert.match(settled, /pd-turn-answer.*pd-presented-files.*Updated report.*chart\.svg/s);
+    assert.doesNotMatch(settled, /failed\.txt|pd-turn-changes/);
   } finally {
     await server.close();
   }

@@ -502,6 +502,14 @@ export interface UiPluginDiscoveryItem {
 export interface UiPluginDiscovery { items: UiPluginDiscoveryItem[]; total: number }
 
 /** One complete user request, including preflight, model/tool turns and retries. */
+/** Observed Pi response streams only. Parallel tool time is reported separately. */
+export interface UiRunGeneration {
+  samples: number;
+  firstTokenTotalMs: number;
+  decodeMs: number;
+  decodedTokens: number;
+}
+
 export interface UiConversationRun {
   id: string;
   /** Recorded lifecycle boundaries in epoch milliseconds; never inferred from message timestamps. */
@@ -509,6 +517,7 @@ export interface UiConversationRun {
   /** Null while running or when a crash/legacy record has no observed completion. */
   finishedAt: number | null;
   status: 'running' | 'completed' | 'cancelled' | 'failed' | 'interrupted';
+  generation?: UiRunGeneration;
 }
 
 /** Disk-level read-only preview of a session the host has not loaded yet: the exact
@@ -669,6 +678,13 @@ export interface UiExtensionDialogRequest {
   scope?: { cwd: string; sessionPath: string | null; sessionId: string | null };
 }
 
+/** Explicit final files, never inferred from tool arguments or chat text. */
+export interface UiPresentedFile {
+  /** Resolved relative to the conversation directory. */
+  path: string;
+  description?: string;
+}
+
 export interface UiToolActivity {
   /** pi toolCallId. */
   id: string;
@@ -702,6 +718,8 @@ export interface UiToolActivity {
    * index addresses the persisted toolResult image blocks in order (claude.ai keeps the
    * same split: tool_result images travel as file_uuid references, bytes load on demand). */
   images?: UiToolResultImage[] | null;
+  /** Verified declarations on a successful native present tool result. */
+  presentedFiles?: UiPresentedFile[];
 }
 
 /** Metadata for one image inside a tool result; no base64 payload crosses IPC with it. */
@@ -860,7 +878,13 @@ export interface UiSessionStats {
     /** Sum of task time, excluding idle gaps; null if any history lacks timing. */
     durationMs: number | null;
     running: boolean;
-    latestRun: { id: string; durationMs: number | null; outputTokens: number; running: boolean } | null;
+    latestRun: {
+      id: string; durationMs: number | null; outputTokens: number; running: boolean;
+      generation?: UiRunGeneration;
+      /** Sum of timed tool executions, including overlapping intervals. */
+      toolMs?: number;
+      usage?: { input: number; cacheRead: number; cacheWrite: number; cost: number };
+    } | null;
   };
 }
 

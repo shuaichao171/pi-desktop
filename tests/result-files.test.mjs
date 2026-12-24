@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createPresentTool, presentedFilesFromResult } from '../packages/agent/src/presentFiles.ts';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { test } from 'node:test';
@@ -36,6 +37,44 @@ test('result files resolve relative, absolute external and home paths without in
   assert.equal((await service.previewResultFile({ cwd, path: '.' })).kind, 'directory');
   await assert.rejects(service.openResultFile({ cwd, path: inside }, async () => 'No default application'), /No default application/);
   await assert.rejects(service.revealResultFile({ cwd, path: inside }, () => { throw new Error('Unavailable'); }), /Unavailable/);
+});
+
+test('explicit deliveries are workspace files, revalidated at preview, open and reveal', async t => {
+  const { cwd, root, service } = fixture(t);
+  const tool = createPresentTool();
+  const present = files => tool.execute('test', { files }, undefined, undefined, { cwd });
+  const output = join(cwd, '报告 final.md');
+  writeFileSync(output, 'ready');
+  writeFileSync(join(root, 'other.md'), 'outside');
+  const result = await present([{ path: output }, { path: './报告 final.md', description: '  Final  ' }]);
+  assert.deepEqual(result.details, { presentedFiles: [{ path: '报告 final.md', description: 'Final' }] });
+  assert.deepEqual(presentedFilesFromResult('present', false, result), result.details);
+  assert.deepEqual(presentedFilesFromResult('present', true, result), {});
+  assert.deepEqual(presentedFilesFromResult('other', false, result), {});
+  assert.deepEqual(presentedFilesFromResult('present', false, { details: { presentedFiles: [{ path: '../other.md' }] } }), {});
+  for (const path of ['.', '../other.md', 'not-created.txt', 'https://example.com/invalid', '']) {
+    await assert.rejects(present([{ path: output }, { path }]));
+  }
+  await assert.rejects(present([]));
+  await assert.rejects(present(Array.from({ length: 13 }, () => ({ path: output }))));
+  const target = { cwd, presented: true, path: '报告 final.md', candidates: [join(root, 'other.md')] };
+  assert.equal((await service.previewResultFile(target)).text, 'ready');
+  renameSync(output, join(cwd, 'old.md'));
+  await assert.rejects(service.previewResultFile(target), /ENOENT/);
+  mkdirSync(output);
+  await assert.rejects(service.previewResultFile(target), /普通文件/);
+  const outside = join(root, 'other');
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'report.md'), 'outside');
+  const alias = join(cwd, 'alias');
+  symlinkSync(outside, alias, 'junction');
+  try {
+    const escaped = { cwd, presented: true, path: 'alias/report.md' };
+    await assert.rejects(present([{ path: escaped.path }]), /目录内/);
+    await assert.rejects(service.previewResultFile(escaped), /目录内/);
+    await assert.rejects(service.openResultFile(escaped, () => assert.fail()), /目录内/);
+    await assert.rejects(service.revealResultFile(escaped, () => assert.fail()), /目录内/);
+  } finally { unlinkSync(alias); }
 });
 
 test('opening never launches executables or scripts, while preview and reveal still work', async t => {

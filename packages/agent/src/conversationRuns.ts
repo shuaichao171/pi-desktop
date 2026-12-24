@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, writeFileSync } from 'node:fs';
 import type { SessionEntry, SessionManager } from '@earendil-works/pi-coding-agent';
-import type { UiConversationRun, UiMessage, UiToolActivity } from '@pidesktop/shared';
+import type { UiConversationRun, UiMessage, UiRunGeneration, UiToolActivity } from '@pidesktop/shared';
 
 export const CONVERSATION_RUN_ENTRY = 'pi-desktop:conversation-run-v1';
 type Outcome = Exclude<UiConversationRun['status'], 'running'>;
@@ -15,7 +15,17 @@ function storedRun(entry: SessionEntry): UiConversationRun | undefined {
     !Number.isFinite(run.startedAt) || run.startedAt < 0 || !['running', 'completed', 'cancelled', 'failed', 'interrupted'].includes(run.status) ||
     run.finishedAt !== null && (!Number.isFinite(run.finishedAt) || run.finishedAt < run.startedAt) ||
     run.status === 'running' && run.finishedAt !== null) return;
-  return { id: run.id, startedAt: run.startedAt, finishedAt: run.finishedAt, status: run.status };
+  const generation = readGeneration(run.generation);
+  return { id: run.id, startedAt: run.startedAt, finishedAt: run.finishedAt, status: run.status, ...(generation && { generation }) };
+}
+
+function readGeneration(value?: UiRunGeneration): UiRunGeneration | undefined {
+  if (!value) return;
+  const { samples, firstTokenTotalMs, decodeMs, decodedTokens } = value;
+  if (Number.isSafeInteger(samples) && samples > 0 && Number.isFinite(firstTokenTotalMs) && firstTokenTotalMs >= 0
+    && Number.isFinite(decodeMs) && decodeMs > 0 && Number.isSafeInteger(decodedTokens) && decodedTokens > 0) {
+    return { samples, firstTokenTotalMs, decodeMs, decodedTokens };
+  }
 }
 
 /** Old Codex ACP adapters recorded background child notifications as generic
@@ -90,6 +100,8 @@ export class ConversationRunTracker {
   private outcome: Outcome = 'completed';
   private cancelled = false;
   private cancelledRunId: string | null = null;
+  private stepStarted: number | null = null;
+  private firstDelta: number | null = null;
   hasMessages = false;
   readonly manager: SessionManager;
   private publish: (run: UiConversationRun) => void;
@@ -104,8 +116,28 @@ export class ConversationRunTracker {
     this.active = { id: randomUUID(), startedAt: Date.now(), finishedAt: null, status: 'running' };
     this.record(this.active); return this.active;
   }
-  assistantEnd(stopReason: string): void {
+  /** Pi's turn_start precedes request assembly, including waiting for the provider.
+   * ACP streams without that boundary do not produce a synthetic measurement. */
+  stepStart(now = performance.now()): void {
+    this.stepStarted = now;
+    this.firstDelta = null;
+  }
+  token(now = performance.now()): void {
+    if (this.stepStarted !== null) this.firstDelta ??= now;
+  }
+  assistantEnd(stopReason: string, output = 0, now = performance.now()): void {
     this.outcome = stopReason === 'aborted' ? 'cancelled' : stopReason === 'error' ? 'failed' : 'completed';
+    const start = this.stepStarted, first = this.firstDelta;
+    this.stepStarted = this.firstDelta = null;
+    if (!this.active || this.outcome !== 'completed' || start === null || first === null || first < start || now <= first
+      || !Number.isSafeInteger(output) || output <= 0) return;
+    const prior = this.active.generation;
+    this.active = { ...this.active, generation: {
+      samples: (prior?.samples ?? 0) + 1,
+      firstTokenTotalMs: (prior?.firstTokenTotalMs ?? 0) + first - start,
+      decodeMs: (prior?.decodeMs ?? 0) + now - first,
+      decodedTokens: (prior?.decodedTokens ?? 0) + output,
+    } };
   }
   requestCancel(): void { if (this.active) { this.cancelled = true; this.cancelledRunId = this.active.id; } }
   wasCancelled(id: string): boolean { return this.cancelledRunId === id; }

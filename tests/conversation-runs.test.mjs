@@ -60,6 +60,37 @@ test('real SDK preserves whole runs across token waits, tool turns, follow-up co
   assert.deepEqual(f.service.getSnapshot().runs, finished.runs); assert.deepEqual(f.service.getSnapshot().messages.map(message => message.runId), finished.messages.map(message => message.runId));
 });
 
+test('native present tool retains only successful declarations across JSONL restart', async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.cwd, 'report.txt'), 'fixture');
+  const files = [{ path: 'report.txt', description: 'Report' }];
+  const responses = [
+    assistant([{ type: 'toolCall', id: 'missing', name: 'present', arguments: { files: [{ path: 'missing.txt' }] } }], 'toolUse'),
+    assistant([{ type: 'toolCall', id: 'delivery', name: 'present', arguments: { files } }], 'toolUse'),
+    assistant([{ type: 'text', text: 'Delivered.' }]),
+  ];
+  const tools = [];
+  f.service.onEvent(({ event }) => { if (event.type === 'tool') tools.push(event.activity); });
+  f.session.agent.streamFunction = async () => {
+    const message = responses.shift();
+    assert.ok(message);
+    return { async *[Symbol.asyncIterator]() { yield { type: 'done', reason: message.stopReason, message }; }, async result() { return message; } };
+  };
+  await f.service.prompt('Create report'); await f.session.waitForIdle(); await tick();
+  const snapshot = f.service.getSnapshot();
+  assert.deepEqual(tools.find(tool => tool.id === 'delivery' && tool.status === 'done')?.presentedFiles, files);
+  assert.equal(snapshot.activities[0].status, 'error');
+  assert.equal(snapshot.activities[0].presentedFiles, undefined);
+  assert.deepEqual(snapshot.activities[1].presentedFiles, files);
+  await f.service.dispose();
+  f.service = new f.AgentService();
+  await f.service.init({ cwd: f.cwd, sessionPath: snapshot.sessionPath });
+  const restored = f.service.getSnapshot();
+  assert.deepEqual(restored.activities[1].presentedFiles, files);
+  assert.equal(restored.activities[1].runId, restored.runs[0].id);
+  assert.equal(restored.activities[0].presentedFiles, undefined);
+});
+
 test('SDK cancellation and failed requests finish accurately; handled commands never leave a running timer', async t => {
   const f = await fixture(t, `export default pi => {
     pi.registerCommand('handled', { handler: async () => {} });

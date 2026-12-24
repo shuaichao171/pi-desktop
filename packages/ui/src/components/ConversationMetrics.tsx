@@ -4,7 +4,8 @@ import { useChatStore } from '../store';
 import { useT } from '../i18n';
 import { useFocusAwarePoll } from '../focusStore';
 import { useConversationMetricsPreferences } from '../conversationMetricsPreferences';
-import { conversationMetricsAt, formatMetricDuration, formatMetricTokens } from '../conversationMetrics';
+import { conversationMetricsAt, formatMetricDuration, formatMetricTokens, generationRate } from '../conversationMetrics';
+import { SidebarPopover } from './SidebarPopover';
 import { formatUsageBalance, usageBalanceTooltip } from '../usageDisplay';
 import { agentQuotaTooltip, mainAgentQuotaWindows } from '../agentQuotaDisplay';
 import { AgentQuotaBars } from './AgentQuotaBars';
@@ -34,6 +35,9 @@ export function ConversationMetrics() {
 	const scope = JSON.stringify([cwd, sessionPath, sessionId, generation]);
 	const [sample, setSample] = useState<{ scope: string; stats: UiSessionStats } | null>(null);
 	const [now, setNow] = useState(Date.now);
+	const trigger = useRef<HTMLButtonElement>(null);
+	const [open, setOpen] = useState(false);
+	useEffect(() => { setOpen(false); }, [scope, navigating, enabled]);
 	// Hooks 规则：轮询 hook 必须在组件顶层（effect 内调用会在 React 19.3 抛 Invalid hook call）。
 	// 经 ref 间接调用当前 effect 的 refresh，每次 effect 运行刷新闭包。
 	const refreshRef = useRef(() => {});
@@ -62,7 +66,10 @@ export function ConversationMetrics() {
 	const stats = !navigating && sample?.scope === scope ? sample.stats : null;
 	const metrics = conversationMetricsAt(stats, now, status === 'busy');
 	const latestRun = runs.at(-1);
-	const speed = latestRun && stats?.timing?.latestRun?.id !== latestRun.id ? null : metrics.tokensPerSecond;
+	const current = latestRun && stats?.timing?.latestRun?.id !== latestRun.id ? null : stats;
+	const decoded = generationRate(current);
+	const speed = current && (decoded ?? metrics.tokensPerSecond);
+	const speedLabel = t(decoded === null ? 'metrics.wholeRate' : 'metrics.decodeRate');
 	const tokens = (value: number | undefined) => formatMetricTokens(value, locale);
 	const exact = (value: number | undefined) => value?.toLocaleString(locale) ?? '—';
 	// Only measured values earn a slot: placeholder dashes and zero counts read as noise.
@@ -76,12 +83,57 @@ export function ConversationMetrics() {
 	if (!showSpeed && !showTokens && !showDuration && !providerBalance) return quota ?? <div className="pd-conversation-metrics is-empty" aria-hidden="true" />;
 	return <>
 		<div className="pd-conversation-metrics" role="group" aria-label={t('settings.conversationMetrics')}>
-			{showSpeed && <span className="pd-metric-group pd-metric-speed" aria-label={`${t('settings.metrics.speed')}: ${speed?.toFixed(1)} t/s`}>{speed?.toLocaleString(locale, { maximumFractionDigits: 1 })} t/s</span>}
+			{(showSpeed || showTokens || showDuration) && <button type="button" className="pd-metrics-trigger" ref={trigger}
+				aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+			{showSpeed && <span className="pd-metric-group pd-metric-speed" aria-label={`${speedLabel}: ${speed?.toFixed(1)} t/s`}>{decoded === null && t('metrics.wholeShort')}{speed?.toLocaleString(locale, { maximumFractionDigits: 1 })} t/s</span>}
 			{showTokens && <span className="pd-metric-group" aria-label={t('metrics.tokensDescription', { input: exact(stats?.tokens.input), output: exact(stats?.tokens.output), total: exact(stats?.tokens.total) })}><span className="pd-metric-input">↑{tokens(stats?.tokens.input)}</span><span className="pd-metric-output">↓{tokens(stats?.tokens.output)}</span><span>Σ {tokens(stats?.tokens.total)}</span></span>}
 			{showDuration && <span className="pd-metric-group pd-metric-duration" aria-label={`${t('settings.metrics.duration')}: ${formatMetricDuration(metrics.durationMs)}`}><Icon name="clock" width="12" height="12" />{formatMetricDuration(metrics.durationMs)}</span>}
+			<Icon name="chevronUp" width="12" height="12" />
+			</button>}
+			{open && trigger.current && stats && <SidebarPopover anchor={trigger.current} dialog placement="top" align="start" className="pd-metrics-panel"
+				label={t('metrics.details')} onClose={() => setOpen(false)}>
+				<MetricsDetails stats={stats} now={now} running={status === 'busy'} showLatest={!!current} />
+				<button type="button" className="pd-metrics-close" aria-label={t('settings.close')} onClick={() => setOpen(false)}><Icon name="close" width="14" height="14" /></button>
+			</SidebarPopover>}
 			{providerBalance && <ProviderBalance pending={balancePending} />}
 		</div>
 		{quota}
+	</>;
+}
+
+function MetricsDetails({ stats, now, running, showLatest }: { stats: UiSessionStats; now: number; running: boolean; showLatest: boolean }) {
+	const { t, locale } = useT();
+	const timing = stats.timing;
+	const run = showLatest && timing ? timing.latestRun : null;
+	const generation = run?.generation;
+	const extra = timing && running && run?.running ? Math.max(0, now - timing.sampledAt) : 0;
+	const ms = (n: number | null | undefined) => n == null ? '—' : n < 1_000 ? `${Math.round(n)} ms` : `${(n / 1_000).toLocaleString(locale, { maximumFractionDigits: 2 })} s`;
+	const speed = (n: number | null) => n === null ? '—' : `${n.toLocaleString(locale, { maximumFractionDigits: 1 })} t/s`;
+	const tokens = (n: number) => n.toLocaleString(locale);
+	const row = (label: string, text: string) => <div><dt>{t(label)}</dt><dd>{text}</dd></div>;
+	const usage = run?.usage ?? stats.tokens;
+	const cost = run?.usage?.cost ?? stats.cost;
+	return <>
+		{run && <>
+			<h3>{t('metrics.latest')}</h3>
+			<dl>
+				{row('metrics.decodeRate', speed(generationRate(stats)))}
+				{row('metrics.firstToken', ms(generation && generation.firstTokenTotalMs / generation.samples))}
+				{row('metrics.decodeTime', ms(generation?.decodeMs))}
+				{row('metrics.tools', ms(run.toolMs))}
+				{row('metrics.wholeRate', speed(conversationMetricsAt(stats, now, running).tokensPerSecond))}
+				{row('metrics.wallTime', ms(run.durationMs === null ? null : run.durationMs + extra))}
+			</dl>
+			{generation && <p>{t('metrics.samples', { count: generation.samples })}</p>}
+		</>}
+		<h3>{t(run?.usage ? 'metrics.runTokens' : 'metrics.sessionTokens')}</h3>
+		<dl>
+			{row('chat.stats.tokensInput', tokens(usage.input))}
+			{row('chat.stats.tokensOutput', tokens(run?.usage ? run.outputTokens : stats.tokens.output))}
+			{row('chat.stats.tokensCacheRead', tokens(usage.cacheRead))}
+			{row('chat.stats.tokensCacheWrite', tokens(usage.cacheWrite))}
+			{cost > 0 && row('metrics.estimatedCost', cost.toLocaleString(locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }))}
+		</dl>
 	</>;
 }
 

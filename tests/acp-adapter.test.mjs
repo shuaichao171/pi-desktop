@@ -182,16 +182,34 @@ test('late Codex child completion receipts after a manual stop do not run the pa
 });
 
 test('an ACP update in the same stdout write as the prompt result starts separate work', async () => {
-	const r = unpromptedRecorder();
+	let held = false;
+	const r = unpromptedRecorder({ acquireDetachedWrite: () => {
+		held = true;
+		return () => { held = false; };
+	} });
 	const conversation = new AcpConversation(fakeConfig(), process.cwd(), null, r.hooks, QUICK_QUIET);
 	try {
 		assert.equal((await conversation.prompt({ text: 'wake in same write' })).stopReason, 'end_turn');
 		await until(() => r.work.ends.length === 1, 'the detached reply settles');
 		assert.equal(r.work.starts.length, 1);
+		assert.equal(held, false, 'the detached write ends with its own turn');
 		assert.deepEqual(r.persisted.filter((message) => message.role === 'assistant').map(textOf), ['Prompt reply.', 'Detached reply.']);
 	} finally {
 		await conversation.dispose();
 	}
+});
+
+test('another writer prevents an unprompted ACP response from appending to an older branch', async () => {
+	let declined = false;
+	const r = unpromptedRecorder({ acquireDetachedWrite: () => { declined = true; return null; } });
+	const conversation = new AcpConversation(fakeConfig(), process.cwd(), null, r.hooks, QUICK_QUIET);
+	try {
+		await conversation.prompt({ text: 'wake in same write' });
+		await until(() => declined, 'detached output attempted to acquire write access');
+		assert.equal(conversation.busy, false);
+		assert.equal(r.work.starts.length, 0);
+		assert.deepEqual(r.persisted.filter(message => message.role === 'assistant').map(textOf), ['Prompt reply.']);
+	} finally { await conversation.dispose(); }
 });
 
 test('work the agent starts with no prompt open is a turn: busy until it goes quiet, its last reply saved', async () => {

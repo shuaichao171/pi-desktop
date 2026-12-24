@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
-import type { ExtensionFactory, SessionManager } from '@earendil-works/pi-coding-agent';
+import type { ExtensionFactory, SessionEntry, SessionManager } from '@earendil-works/pi-coding-agent';
 import type { UiFileChange, UiFileChangesView, UiFileCheckpoint, UiFileDiff, UiFileDiffScope } from '@pidesktop/shared';
 import { FileCheckpoint, editRewindSuffix, type CheckpointRecord } from './fileCheckpoint.ts';
 import { activeRunIdFromEntries, readConversationRuns } from './conversationRuns.ts';
@@ -28,6 +28,7 @@ type SavedFile = { path: string; before: FileState; after: FileState };
 /** What a file held while its metadata had `signature`. `complete` is false when only the text budget hid its text. */
 type ObservedFile = { signature: string; size: number; state: FileState; complete: boolean };
 type ToolBaseline = { sessionId: string; broad: boolean; complete: boolean; candidates: Set<string>; files: Map<string, FileState> };
+type BranchSnapshot = { branch: SessionEntry[]; entryRuns: ReadonlyMap<string, string> };
 const missing = (): FileState => ({ exists: false, fingerprint: 'missing', text: '' });
 
 const signatureOf = (info: BigIntStats): string => [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(':');
@@ -66,12 +67,12 @@ export class SessionFileChanges {
 	private readonly checkpoint: FileCheckpoint;
 	private pendingTreeAction: { targetId: string; apply(): Promise<void>; failed: boolean; error?: unknown } | null = null;
 
-	constructor(cwd: string, manager: SessionManager, changed: (view: UiFileChangesView) => void) {
+	constructor(cwd: string, manager: SessionManager, changed: (view: UiFileChangesView) => void, snapshot?: BranchSnapshot) {
 		this.cwd = cwd;
 		this.manager = manager;
 		this.changed = changed;
 		this.checkpoint = new FileCheckpoint(cwd, manager);
-		this.restore();
+		this.load(snapshot);
 	}
 
 	readonly extension: ExtensionFactory = (pi) => {
@@ -174,14 +175,19 @@ export class SessionFileChanges {
 		return { files, ...(touched.size > 500 ? { warning: '超过 500 个文件，仅列出前 500 个；未列出的改动不在回退范围内。' } : {}) };
 	}
 
-	restore(): UiFileChangesView {
+	/** Share the branch and run membership used to construct the history window. */
+	restore(snapshot?: BranchSnapshot): UiFileChangesView {
+		return this.view(this.load(snapshot));
+	}
+
+	private load(snapshot?: BranchSnapshot): SessionEntry[] {
 		this.pending.clear();
 		this.files.clear();
 		this.turns.length = 0;
 		this.turnsByRun.clear();
 		this.savedText = 0;
-		const branch = this.manager.getBranch();
-		const { entryRuns } = readConversationRuns(branch);
+		const branch = snapshot?.branch ?? this.manager.getBranch();
+		const entryRuns = snapshot?.entryRuns ?? readConversationRuns(branch).entryRuns;
 		for (const entry of branch) {
 			if (entry.type !== 'custom' || entry.customType !== ENTRY_TYPE) continue;
 			const runId = entryRuns.get(entry.id) ?? null;
@@ -195,7 +201,7 @@ export class SessionFileChanges {
 				this.applyTurn(this.saveRecord(record), rawBefore, runId);
 			}
 		}
-		return this.view();
+		return branch;
 	}
 
 	snapshot(): UiFileChange[] {
@@ -203,13 +209,13 @@ export class SessionFileChanges {
 	}
 
 	/** Conversation summary plus per-turn groups for turn-level settlement cards. */
-	view(): UiFileChangesView {
+	view(branch = this.manager.getBranch()): UiFileChangesView {
 		return {
 			items: this.itemsOf(this.files),
 			turns: this.turns
 				.map((bucket) => ({ runId: bucket.runId, items: this.itemsOf(bucket.files) }))
 				.filter((turn) => turn.items.length > 0),
-			activeRunId: activeRunIdFromEntries(this.manager.getBranch()),
+			activeRunId: activeRunIdFromEntries(branch),
 		};
 	}
 

@@ -25,4 +25,6 @@ export interface UiBackgroundTask {
   status: UiBackgroundTaskStatus;
   /** True once the completion notification has been delivered back into the conversation. */
   delivered?: boolean;
+  /** An accepted notification can still be waiting in the input queue, or explicitly removed. */
+  notification?: 'queued' | 'cancelled';
 }

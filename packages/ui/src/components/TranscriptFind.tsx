@@ -1,12 +1,13 @@
 import { useEffect, useRef } from 'react';
 import { useT } from '../i18n';
 import { Icon } from './Icons';
+import type { TranscriptFindScope } from '../transcriptFind';
 
 /**
  * In-conversation find bar (Ctrl+F): counts matches across visible messages,
  * steps through them with Enter/Shift+Enter and returns focus on Escape.
  */
-export function TranscriptFind({ query, onQueryChange, index, total, onStep, onClose, loadedMessages, hasOlder = false, loadingOlder = false, onLoadOlder, focusRequest, scope = 'conversation', onScopeChange, hasChanges = false, changesSummary }: {
+export function TranscriptFind({ query, onQueryChange, index, total, onStep, onClose, loadedMessages, hasOlder = false, loadingOlder = false, onLoadOlder, focusRequest, scope = 'conversation', onScopeChange, hasChanges = false, changesSummary, outputTruncated }: {
 	query: string;
 	onQueryChange(query: string): void;
 	/** Zero-based active match; null when there is no active match. */
@@ -20,9 +21,9 @@ export function TranscriptFind({ query, onQueryChange, index, total, onStep, onC
 	onLoadOlder?(): void;
 	/** Increments on every Ctrl+F; a rising edge re-focuses and re-selects the input (bar already open). */
 	focusRequest?: number;
-	/** Find scope: visible conversation text or recorded file changes (12). */
-	scope?: 'conversation' | 'changes';
-	onScopeChange?(scope: 'conversation' | 'changes'): void;
+	scope?: TranscriptFindScope;
+	onScopeChange?(scope: TranscriptFindScope): void;
+	outputTruncated?: boolean;
 	/** Whether any conversation change carries a diff worth searching. */
 	hasChanges?: boolean;
 	/** Match summary for the changes scope: files with hits and total hits. */
@@ -65,17 +66,19 @@ export function TranscriptFind({ query, onQueryChange, index, total, onStep, onC
 					else if (event.key === 'Escape') { event.preventDefault(); onClose(); }
 				}}
 			/>
-			{onScopeChange && hasChanges && <span className="pd-transcript-find-scopes" role="group" aria-label={t('chat.find.scopeLabel')}>
-				<button type="button" className={scope === 'conversation' ? 'is-active' : ''} aria-pressed={scope === 'conversation'} onClick={() => onScopeChange('conversation')}>{t('chat.find.scopeConversation')}</button>
-				<button type="button" className={scope === 'changes' ? 'is-active' : ''} aria-pressed={scope === 'changes'} onClick={() => onScopeChange('changes')}>{t('chat.find.scopeChanges')}</button>
+			{onScopeChange && <span className="pd-transcript-find-scopes" role="group" aria-label={t('chat.find.scopeLabel')}>
+				{(['conversation', 'output', 'changes'] as const).map(value => value === 'changes' && !hasChanges ? null :
+					<button type="button" key={value} className={scope === value ? 'is-active' : ''} aria-pressed={scope === value} onClick={() => { onScopeChange(value); inputRef.current?.focus(); }}>
+						{t(value === 'conversation' ? 'chat.find.scopeConversation' : value === 'output' ? 'chat.find.scopeOutput' : 'chat.find.scopeChanges')}
+					</button>)}
 			</span>}
 			<span className={'pd-transcript-find-count' + (query.trim() && (scope === 'changes' ? !changesSummary || changesSummary.total === 0 : total === 0) ? ' is-empty' : '')} aria-live="polite">{count}</span>
 			<button type="button" className="pd-transcript-find-step" onClick={() => onStep(-1)} disabled={scope === 'changes' ? !changesSummary || changesSummary.total === 0 : total === 0} aria-label={t('chat.find.previous')}><Icon name="chevronUp" width="14" height="14" /></button>
 			<button type="button" className="pd-transcript-find-step" onClick={() => onStep(1)} disabled={scope === 'changes' ? !changesSummary || changesSummary.total === 0 : total === 0} aria-label={t('chat.find.next')}><Icon name="chevronDown" width="14" height="14" /></button>
 			<button type="button" className="pd-transcript-find-close" onClick={onClose} aria-label={t('chat.find.close')}><Icon name="close" width="14" height="14" /></button>
-			{hasOlder && <div className="pd-transcript-find-scope" role="status">
-				<span>{t('chat.find.loadedOnly', { count: String(loadedMessages ?? 0) })}</span>
-				{onLoadOlder && <button type="button" className="pd-transcript-find-load" disabled={loadingOlder} onClick={onLoadOlder}>{t(loadingOlder ? 'chat.loadingOlder' : 'chat.find.loadOlder')}</button>}
+			{(hasOlder || scope === 'output') && <div className="pd-transcript-find-scope" role="status">
+				<span>{scope === 'output' ? t(outputTruncated ? 'chat.find.outputTruncated' : 'chat.find.outputLoaded') : t('chat.find.loadedOnly', { count: String(loadedMessages ?? 0) })}</span>
+				{hasOlder && onLoadOlder && <button type="button" className="pd-transcript-find-load" disabled={loadingOlder} onClick={onLoadOlder}>{t(loadingOlder ? 'chat.loadingOlder' : 'chat.find.loadOlder')}</button>}
 			</div>}
 		</div>
 	);

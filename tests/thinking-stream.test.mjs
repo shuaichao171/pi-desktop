@@ -139,6 +139,10 @@ for (const deltaType of ['response.reasoning_summary_text.delta', 'response.reas
     assert.equal(f.requests[0].body.stream, true);
     assert.equal(f.requests[0].body.reasoning.summary, 'auto');
     assert.equal(f.requests[0].body.reasoning.effort, 'high');
+    const generation = f.service.getSessionStats().timing.latestRun.generation;
+    assert.equal(generation.samples, 1);
+    assert.equal(generation.decodedTokens, 20);
+    assert.ok(generation.decodeMs > 0 && generation.firstTokenTotalMs >= 0);
     assert.equal(f.service.getSnapshot().messages.at(-1).thinking, f.reasoningText, 'final history retains exposed reasoning');
     assert.equal(f.service.getSnapshot().messages.at(-1).text, f.finalText);
     assert.equal(before.snapshot.status, 'busy');

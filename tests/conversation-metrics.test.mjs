@@ -1,11 +1,62 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { sessionTiming } from '../packages/agent/src/sessionMetrics.ts';
-import { conversationMetricsAt, formatMetricDuration, formatMetricTokens } from '../packages/ui/src/conversationMetrics.ts';
+import { conversationMetricsAt, formatMetricDuration, formatMetricTokens, generationRate } from '../packages/ui/src/conversationMetrics.ts';
+import { ConversationRunTracker } from '../packages/agent/src/conversationRuns.ts';
 
 const run = (id, startedAt, finishedAt = null, status = finishedAt === null ? 'running' : 'completed') => ({ id, startedAt, finishedAt, status });
 const boundary = value => ({ type: 'custom', customType: 'pi-desktop:conversation-run-v1', id: `${value.id}-${value.status}`, data: { version: 1, run: value } });
 const message = (id, output = 10, role = 'assistant') => ({ type: 'message', id, message: { role, usage: { output } } });
+
+test('generation speed combines measured streams without tool time and survives a reload', () => {
+  const entries = [];
+  const tracker = new ConversationRunTracker({
+    appendCustomEntry(customType, data) { entries.push({ type: 'custom', customType, data: structuredClone(data), id: 'mark-' + entries.length }); },
+    getSessionFile() {}, getHeader() {}, isPersisted: () => false,
+  }, () => {}, assert.fail);
+  tracker.begin();
+  tracker.stepStart(0);
+  tracker.token(100);
+  tracker.token(300);
+  tracker.assistantEnd('toolUse', 100, 2100);
+  const first = message('first', 100);
+  Object.assign(first.message.usage, { input: 300, cacheRead: 20, cacheWrite: 10, cost: { total: 0.005 } });
+  entries.push(first);
+  const tool = message('build', 0, 'toolResult');
+  tool.message.durationMs = 18000;
+  entries.push(tool);
+  assert.equal(generationRate({ timing: sessionTiming(entries, tracker.active) }), 50);
+  tracker.stepStart(20100);
+  tracker.token(20400);
+  tracker.assistantEnd('stop', 20, 21400);
+  entries.push(message('last', 20));
+  tracker.finish();
+  const timing = sessionTiming(JSON.parse(JSON.stringify(entries)), null);
+  assert.equal(generationRate({ timing }), 40);
+  assert.deepEqual(timing.latestRun.generation, { samples: 2, firstTokenTotalMs: 400, decodeMs: 3000, decodedTokens: 120 });
+  assert.equal(timing.latestRun.toolMs, 18000);
+  assert.deepEqual(timing.latestRun.usage, { input: 300, cacheRead: 20, cacheWrite: 10, cost: 0.005 });
+  delete tool.message.durationMs;
+  entries.at(-1).data.run.generation.decodeMs = -1;
+  const unknown = sessionTiming(entries, null);
+  assert.equal(unknown.latestRun.toolMs, undefined);
+  assert.equal(generationRate({ timing: unknown }), null);
+});
+
+test('no generation rates are invented for unstreamed turns, cancelled attempts or ACP', () => {
+  const tracker = new ConversationRunTracker({
+    appendCustomEntry() {}, getSessionFile() {}, getHeader() {}, isPersisted: () => false,
+  }, () => {}, assert.fail);
+  tracker.begin();
+  tracker.stepStart(10);
+  tracker.assistantEnd('stop', 100, 20);
+  tracker.stepStart(30);
+  tracker.token(40);
+  tracker.assistantEnd('aborted', 30, 50);
+  tracker.token(60);
+  tracker.assistantEnd('stop', 60, 80);
+  assert.equal(tracker.active.generation, undefined);
+});
 
 test('full branch timing sums observed tasks and excludes idle gaps; speed uses only the latest task output', () => {
   const entries = [boundary(run('first', 1000)), message('one', 70), boundary(run('first', 1000, 3000)), boundary(run('second', 9000)), message('two', 20), message('tool', 999, 'toolResult'), message('three', 40), boundary(run('second', 9000, 12000))];

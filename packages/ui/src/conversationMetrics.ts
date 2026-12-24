@@ -1,5 +1,13 @@
 import type { UiSessionStats } from '@pidesktop/shared';
 
+/** Aggregate streamed tokens over their actual decode intervals. Never average rates. */
+export function generationRate(stats: UiSessionStats | null): number | null {
+	const sample = stats?.timing?.latestRun?.generation;
+	if (!sample || sample.samples <= 0 || sample.decodeMs <= 0 || sample.decodedTokens <= 0) return null;
+	const rate = sample.decodedTokens * 1_000 / sample.decodeMs;
+	return Number.isFinite(rate) ? rate : null;
+}
+
 export function conversationMetricsAt(stats: UiSessionStats | null, now: number, running = true): { durationMs: number | null; tokensPerSecond: number | null } {
 	const timing = stats?.timing;
 	if (!timing) return { durationMs: null, tokensPerSecond: null };

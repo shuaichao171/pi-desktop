@@ -20,10 +20,18 @@ const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(valu
 const pending = (row: Row) => row.state === 'accepted' || row.state === 'recovered' || row.state === 'editing';
 const validId = (id: string) => typeof id === 'string' && /^[a-zA-Z0-9_-]{8,128}$/.test(id);
 
-/** Restore the ledger only. Nothing enters an SDK queue before an explicit confirmation. */
-export function readRecoveredInputQueue(file: string): DiskState {
+function readInputQueue(file: string): DiskState {
 	const saved = JSON.parse(readFileSync(file, 'utf8')) as DiskState;
 	if (!Array.isArray(saved.rows) || !Number.isSafeInteger(saved.version) || typeof saved.paused !== 'boolean') throw new Error('输入账本损坏；已停止恢复以避免重复执行');
+	return saved;
+}
+
+/** Restore the ledger only. Nothing enters an SDK queue before an explicit confirmation. */
+export function readRecoveredInputQueue(file: string): DiskState {
+	return recoverInputQueue(readInputQueue(file));
+}
+
+function recoverInputQueue(saved: DiskState): DiskState {
 	for (const row of saved.rows) if (row.state === 'accepted' || row.state === 'reserved' || row.state === 'editing') {
 		row.reason = row.state === 'editing' ? '上次编辑尚未保存；确认后恢复原始输入' : '上次运行的接收或消费状态不确定；确认后才重新发送';
 		row.state = 'recovered'; row.version++;
@@ -41,6 +49,7 @@ export class DurableInputQueue {
 	/** Raw SDK queue inserts captured before the ledger wrapper replaced `enqueue`. */
 	private readonly rawEnqueue: Record<'steer' | 'followUp', ((message: Message) => void) | undefined> = { steer: undefined, followUp: undefined };
 	private readonly file: string;
+	private diskVersion: number | undefined;
 	private readonly port: SessionPort;
 	private readonly restore: (() => void)[] = [];
 	readonly scope: UiInputScope; readonly storage: AttachmentStore;
@@ -48,6 +57,7 @@ export class DurableInputQueue {
 		currentInput(): UiSubmitInput | undefined;
 		preview(message: Message): { text: string; attachments: UiQueuedAttachment[] };
 		changed(): void; resume(): void; error(message: string): void;
+		discarded?(id: string): void;
 	};
 	constructor(session: unknown, scope: UiInputScope, root: string, storage: AttachmentStore, options: DurableInputQueue['options']) {
 		this.scope = scope; this.storage = storage; this.options = options;
@@ -56,12 +66,25 @@ export class DurableInputQueue {
 		if (!Array.isArray(this.port._steeringMessages) || !Array.isArray(this.port._followUpMessages) || typeof this.port._emitQueueUpdate !== 'function' || (typeof this.port._runAgentPrompt !== 'function' && typeof this.port._startRun !== 'function')) throw new Error('Pi SDK 队列显示协议不兼容');
 		mkdirSync(root, { recursive: true }); this.file = join(root, `${inputScopeKey(scope)}.json`);
 		if (existsSync(this.file)) {
-			this.state = readRecoveredInputQueue(this.file);
-			this.save(this.state);
+			// Recovery is a local preview. Opening a second view must not overwrite a live queue.
+			const saved = readInputQueue(this.file);
+			this.diskVersion = saved.version;
+			this.state = recoverInputQueue(saved);
 		}
 		this.wrap('steer', this.port.agent.steeringQueue); this.wrap('followUp', this.port.agent.followUpQueue);
 	}
-	private save(state: DiskState): void { atomicInputJson(this.file, state); }
+	get outdated(): boolean {
+		const version = existsSync(this.file) ? readInputQueue(this.file).version : undefined;
+		return version !== this.diskVersion;
+	}
+	assertCurrent(): void {
+		if (this.outdated) throw new Error('其他窗口已更新输入队列，请重新打开会话后再试');
+	}
+	private save(state: DiskState): void {
+		this.assertCurrent();
+		atomicInputJson(this.file, state);
+		this.diskVersion = state.version;
+	}
 	private transaction(change: (next: DiskState) => void, apply?: () => void): void {
 		const next = structuredClone(this.state); change(next); next.version++; this.save(next); apply?.(); this.state = next; this.options.changed();
 	}
@@ -120,8 +143,9 @@ export class DurableInputQueue {
 		};
 		queue.clear = () => {
 			const ids = new Set(queue.messages.map((message) => this.identities.get(message)).filter(Boolean));
+			if (!ids.size) { clear.call(queue); this.mirror(); return; }
 			this.transaction((next) => { for (const row of next.rows) if (ids.has(row.id)) { row.state = 'failed'; row.reason = '已清除未执行输入'; row.message = undefined; row.text = ''; row.attachments = []; row.version++; } }, () => { clear.call(queue); for (const id of ids) this.messages.delete(id!); this.mirror(); });
-			for (const id of ids) this.storage.release(`queue:${inputScopeKey(this.scope)}:${id}`);
+			for (const id of ids) if (id) { this.options.discarded?.(id); this.storage.release(`queue:${inputScopeKey(this.scope)}:${id}`); }
 		};
 		this.restore.push(() => { queue.enqueue = enqueue; queue.drain = drain; queue.clear = clear; queue.hasItems = hasItems; });
 	}
@@ -227,7 +251,10 @@ export class DurableInputQueue {
 		next.version++;
 		const priorState = this.state; this.state = next; const result = this.snapshot(); this.state = priorState;
 		next.mutations[request.requestId] = { fingerprint }; this.save(next); apply(); this.state = next; this.mirror(); this.options.changed();
-		if (request.action === 'remove') this.storage.release(`queue:${inputScopeKey(this.scope)}:${row!.id}`);
+		if (request.action === 'remove') {
+			this.options.discarded?.(row!.id);
+			this.storage.release(`queue:${inputScopeKey(this.scope)}:${row!.id}`);
+		}
 		if (request.action === 'resume' || request.action === 'confirm' || request.action === 'steer' || request.action === 'edit' || request.action === 'cancelEdit') this.options.resume();
 		return result;
 	}

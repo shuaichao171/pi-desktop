@@ -44,6 +44,7 @@ function recorder({ idle = true, fail = false } = {}) {
 		calls,
 		hooks: {
 			prompt: async (text) => { if (fail) throw new Error('model unavailable'); calls.prompts.push(text); },
+			receipt: () => fail ? 'missing' : 'written',
 			isIdle: () => idle,
 			notify: (kind, text) => calls.notifies.push({ kind, text }),
 		},
@@ -91,6 +92,7 @@ test('busy session defers delivery and retries until idle', async () => {
 	const calls = { prompts: [], notifies: [] };
 	manager.attach('session-b', {
 		prompt: async (text) => { calls.prompts.push(text); idle = false; },
+		receipt: () => 'written',
 		isIdle: () => idle,
 		notify: (kind, text) => calls.notifies.push({ kind, text }),
 	});
@@ -232,7 +234,7 @@ test('exhausted delivery budget re-arms with a fresh budget on user activity', a
 	const dir = mkdtempSync(join(tmpdir(), 'bgtask-'));
 	let idle = false;
 	const calls = { prompts: [], notifies: [] };
-	manager.attach('session-h', { prompt: async (text) => { calls.prompts.push(text); }, isIdle: () => idle, notify: (kind, text) => calls.notifies.push({ kind, text }) });
+	manager.attach('session-h', { prompt: async (text) => { calls.prompts.push(text); }, receipt: () => 'written', isIdle: () => idle, notify: (kind, text) => calls.notifies.push({ kind, text }) });
 	const child = fakeChild();
 	manager.start({ sessionId: 'session-h', sessionDir: dir, cwd: dir, command: 'slow' }, () => ({ child, pid: child.pid }));
 	child.emit('exit', 0);
@@ -269,9 +271,11 @@ test('failed prompts do not consume the wake chain; repeated failures park until
 	const { manager } = await makeManager({ retryFirstMs: 5, retryMaxMs: 5 });
 	const dir = mkdtempSync(join(tmpdir(), 'bgtask-'));
 	let failures = 2;
+	const receipts = new Set();
 	const calls = { prompts: [], notifies: [] };
 	const hooks = {
-		prompt: async (text) => { if (failures > 0) { failures -= 1; throw new Error('model unavailable'); } calls.prompts.push(text); },
+		prompt: async (text, id) => { if (failures > 0) { failures -= 1; throw new Error('model unavailable'); } calls.prompts.push(text); receipts.add(id); },
+		receipt: id => receipts.has(id) ? 'written' : 'missing',
 		isIdle: () => true,
 		notify: (kind, text) => calls.notifies.push({ kind, text }),
 	};
@@ -469,6 +473,7 @@ test('task ending mid-run is steered into that run, with no wake after the reply
 	manager.attach('session-s', {
 		prompt: async (text) => { calls.prompts.push(text); },
 		steer: async (text) => { calls.steers.push(text); },
+		receipt: () => 'written',
 		isIdle: () => !running,
 		isRunning: () => running,
 		notify: (kind, text) => calls.notifies.push({ kind, text }),
@@ -499,6 +504,7 @@ test('tasks settled while busy and not steerable go out together in one wake', a
 	// No steer hook (or a run that cannot take steering): wait for idle.
 	manager.attach('session-m', {
 		prompt: async (text) => { calls.prompts.push(text); },
+		receipt: () => 'written',
 		isIdle: () => idle,
 		notify: (kind, text) => calls.notifies.push({ kind, text }),
 	});
@@ -527,6 +533,7 @@ test('concurrent deliveries in one session never send a task twice', async () =>
 	manager.attach('session-r', {
 		// Slow acknowledgement: the second task's timer fires while the first delivery is in flight.
 		prompt: async (text) => { await sleep(40); calls.prompts.push(text); },
+		receipt: () => 'written',
 		isIdle: () => true,
 		notify: () => {},
 	});
@@ -552,6 +559,7 @@ test('onChange hook tracks start, settle, delivery, adopt and prune in stable ch
 	const snapshots = [];
 	manager.attach('session-obs', {
 		prompt: async () => {},
+		receipt: () => 'written',
 		isIdle: () => true,
 		notify: () => {},
 		onChange: (records) => snapshots.push(records.map((r) => ({ taskId: r.taskId, status: r.status, delivered: Boolean(r.delivered), note: r.note }))),

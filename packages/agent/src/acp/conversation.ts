@@ -46,6 +46,7 @@ const STOPPED_WORK_GRACE_MS = 3_000;
 
 /** Work the agent runs with no prompt of ours open (see `AcpConversation.onNotification`). */
 interface UnpromptedWork {
+	releaseWrite?: () => void;
 	/** Answers its open permission questions as cancelled when the work ends. */
 	permission: AbortController;
 	timer: ReturnType<typeof setTimeout> | null;
@@ -56,6 +57,8 @@ interface UnpromptedWork {
 }
 
 export interface AcpConversationHooks {
+	/** Return null to decline detached work while another host owns the transcript. */
+	acquireDetachedWrite?(): (() => void) | null;
 	/** Pi-shaped events for the desktop's session event handler. */
 	emit(event: PiShapedEvent): void;
 	/** Transcript messages to append to the session file. */
@@ -282,6 +285,7 @@ export class AcpConversation {
 		const work = this.unprompted;
 		this.unprompted = null;
 		if (work?.timer) clearTimeout(work.timer);
+		work?.releaseWrite?.();
 		this.permissionAbort?.abort();
 		const connection = this.connection;
 		this.connection = null;
@@ -446,11 +450,18 @@ export class AcpConversation {
 	 * Output (or a question) arrived with no prompt of ours open: the agent works on
 	 * its own. The work counts as a turn until it ends (see `scheduleUnpromptedEnd`).
 	 */
-	private beginUnprompted(): void {
+	private beginUnprompted(): boolean {
+		const releaseWrite = this.hooks.acquireDetachedWrite?.();
+		if (releaseWrite === null) {
+			this.stoppedUntil = Date.now() + STOPPED_WORK_GRACE_MS;
+			if (this.sessionId) this.connection?.notify('session/cancel', { sessionId: this.sessionId });
+			return false;
+		}
 		const permission = new AbortController();
-		this.unprompted = { permission, timer: null, last: 'reply', requests: 0 };
+		this.unprompted = { permission, timer: null, last: 'reply', requests: 0, releaseWrite };
 		this.permissionAbort = permission;
 		this.hooks.onUnpromptedStart?.();
+		return true;
 	}
 
 	/**
@@ -477,8 +488,10 @@ export class AcpConversation {
 		if (work.timer) clearTimeout(work.timer);
 		work.permission.abort();
 		if (this.permissionAbort === work.permission) this.permissionAbort = null;
-		this.finish(stopReason, message);
-		this.hooks.onUnpromptedEnd?.({ stopReason, ...(stopReason === 'error' ? { error: new Error(message || `${this.config.displayName} 调用失败`) } : {}) });
+		try {
+			this.finish(stopReason, message);
+			this.hooks.onUnpromptedEnd?.({ stopReason, ...(stopReason === 'error' ? { error: new Error(message || `${this.config.displayName} 调用失败`) } : {}) });
+		} finally { work.releaseWrite?.(); }
 	}
 
 	/**
@@ -492,8 +505,10 @@ export class AcpConversation {
 		if (work.timer) clearTimeout(work.timer);
 		work.permission.abort();
 		if (this.permissionAbort === work.permission) this.permissionAbort = null;
-		this.apply(this.assembler.split());
-		this.hooks.onUnpromptedEnd?.({ stopReason: 'end_turn', superseded: true });
+		try {
+			this.apply(this.assembler.split());
+			this.hooks.onUnpromptedEnd?.({ stopReason: 'end_turn', superseded: true });
+		} finally { work.releaseWrite?.(); }
 	}
 
 	private apply(output: ReturnType<AcpTurnAssembler['update']>): void {
@@ -717,7 +732,7 @@ export class AcpConversation {
 		if (output && this.activeTurns === 0 && !this.unprompted) {
 			// Output of work a stop just ended: the stop already closed that work.
 			if (Date.now() < this.stoppedUntil) return;
-			if (output.starts) this.beginUnprompted();
+			if (output.starts && !this.beginUnprompted()) return;
 		}
 		this.apply(this.assembler.update(notification.update));
 		if (output && this.unprompted) {
@@ -787,7 +802,7 @@ export class AcpConversation {
 	 */
 	private questionWork(): UnpromptedWork | null {
 		if (this.activeTurns === 0 && !this.unprompted && !this.disposed && Date.now() >= this.stoppedUntil) {
-			this.beginUnprompted();
+			if (!this.beginUnprompted()) return null;
 			// The question is its first sign (bypass may answer it at once): the work
 			// still ends if no output follows; the tool it asks for normally does.
 			this.unprompted!.last = 'waiting';

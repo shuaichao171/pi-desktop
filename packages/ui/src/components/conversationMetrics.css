@@ -1,6 +1,18 @@
 .pd-conversation-metrics { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 5px 0; min-height: 21px; margin-top: 7px; color: var(--pd-text-subtle); font-family: var(--pd-font-mono, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: var(--pd-font-xs); line-height: 1.4; font-variant-numeric: tabular-nums; }
 .pd-conversation-metrics .pd-metric-group { display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border-inline-start: 1px solid var(--pd-border-strong); white-space: nowrap; border-radius: 0; }
-.pd-conversation-metrics > :first-child .pd-metric-group, .pd-conversation-metrics > .pd-metric-group:first-child { border-inline-start: 0; }
+.pd-conversation-metrics .pd-metric-group:first-child { border-inline-start: 0; }
+.pd-metrics-trigger { display: inline-flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 5px 0; padding: 2px 6px 2px 0; border: 0; background: none; font: inherit; color: inherit; border-radius: var(--pd-radius-sm); cursor: pointer; }
+.pd-metrics-trigger:hover, .pd-metrics-trigger[aria-expanded=true] { background: var(--pd-surface-hover); }
+.pd-metrics-trigger:focus-visible { outline: 2px solid var(--pd-focus-border); }
+.pd-sidebar-popover.is-form.pd-metrics-panel { width: min(310px, calc(100vw - 16px)); padding: 14px 16px; font-size: var(--pd-font-sm); }
+.pd-metrics-panel h3 { font-size: inherit; font-weight: 600; margin: 0 0 9px; }
+.pd-metrics-panel button.pd-metrics-close { position: absolute; top: 8px; right: 9px; width: 26px; min-height: 26px; padding: 6px; justify-content: center; }
+.pd-metrics-panel h3:not(:first-child) { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--pd-border-soft); }
+.pd-metrics-panel dl { display: grid; gap: 5px; margin: 0; }
+.pd-metrics-panel dl > div { display: flex; justify-content: space-between; gap: 8px; }
+.pd-metrics-panel dt, .pd-metrics-panel p { color: var(--pd-text-subtle); }
+.pd-metrics-panel dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.pd-metrics-panel p { margin: 9px 0 0; font-size: var(--pd-font-xs); line-height: 1.5; }
 .pd-metric-speed { color: light-dark(#366da5, #9dc7f5); }
 .pd-metric-input { color: light-dark(#16768f, #7ccee7); }
 .pd-metric-output { color: light-dark(#8c50a6, #c799e8); }

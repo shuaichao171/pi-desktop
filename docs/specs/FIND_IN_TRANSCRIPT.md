@@ -8,11 +8,11 @@
 - 输入即搜：实时显示「当前第 n / 共 m」（`chat.find.count`）。`Enter` 下一个、`Shift+Enter` 上一个，循环切换（`stepFindIndex` 的环形步进，空结果与陈旧索引钳制到首个命中）；工具栏按钮同效。
 - `Esc` 关闭：焦点在查找输入框内时由输入框处理；焦点在查找栏与可编辑区域（输入框 composer、设置字段等）之外时由全局 keydown 兜底关闭，不干扰 composer 自身的 Esc 语义（取消召回 / 停止生成）。关闭后焦点回到 composer。
 - 命中定位：跳转（虚拟化时先 `scrollToIndex`）到所属行并高亮——当前命中 `is-search-match`（实线描边 + CSS Custom Highlight `pd-find-current`），普通命中 `is-find-match`（虚线描边 + `pd-find-all`）。消息正文内命中用 `::highlight` 精确到词；轮次级命中（工具标题）高亮落在轮次摘要行。
-- 双范围：`对话` / `变更`（变更范围在本次对话记录的文件差异中检索，见既有实现）；本文档只描述对话范围。
+- 查找栏可切换「对话」「工具输出」和「变更」。默认查找对话，存在已记录的变更时才显示「变更」按钮。
 - 未加载的更早历史不在域内：查找栏显示「仅搜索已加载的 N 条消息」并提供「加载更早内容」按钮（分页加载后命中自动并入）。
 - 会话切换 / 重置清空查找状态（`ChatView` 内以 `[cwd, sessionId, sessionPath]` 为键的 effect，语义同 store 的 `sideQuestionTarget` 清理）。
 
-## 搜索域（v1）
+## 对话范围
 
 域 = 当前会话**已加载转录窗口**内、按时间线顺序（`buildConversationTimeline`）枚举的：
 
@@ -21,12 +21,15 @@
 
 匹配规则：大小写不敏感（Unicode case folding，`giu`）、**纯子串**（查询按正则元字符转义，不支持正则语法）。
 
-**不在域内（v1 限制，明确记录）：**
+「对话」不计助手思考文本、插件临时通知和工具返回的正文。需要查找文件差异时切换到「变更」。
 
-- 工具**完整输出**（`detail` / `diff` / 长输出的「显示全部」尾部）不进搜索域——体量大、截断策略与传输上限（IPC 前裁剪）使其不适合作为可靠搜索域；用户可在命中工具标题后展开查看原文。
-- 助手**思考文本**（`message.thinking`）v1 不进搜索域（`searchExpands` 的展开判断仍会考虑 thinking，但计数域不含它）。
-- 排除项：插件通知（`systemKind: 'extension-notice'`，瞬态弹卡，不是转录行）；工具活动输出的「最近输出」滑窗。
-- 变更范围只检索记录的文件差异，与本文对话范围互补。
+## 工具输出范围
+
+按 `Ctrl+F` 选择「工具输出」，输入报错片段或命令结果中的文字。查找只覆盖已加载的 `UiToolActivity.detail`。Pi 最多向界面传递每条结果的前 48,000 个字符，查找栏会提示是否有输出被截断。搜索不会发起额外的文件读取。点击「加载更早内容」后，较早轮次中已保留的输出也会纳入查找。
+
+选中命中项时，界面会展开对应轮次和具体工具，定位到高亮文字。长输出中超出 12,000 字符预览的部分也能定位。用 `Enter` 和 `Shift+Enter` 可以逐处查看同一条输出里的多个命中。退出查找后恢复原先的折叠选择。
+
+`createToolOutputIndex` 按工具记录缓存命中数。流式更新不重复匹配未变的输出，只为当前命中计算精确字符位置。通过工具调用 ID 和出现次序记住位置，避免加载更早的历史后跳到其他工具。
 
 ## 折叠内容与占位机制（data-find-omitted）
 
@@ -51,7 +54,8 @@
 | --- | --- |
 | 纯逻辑：域枚举 / 工具标题 / 环形步进 / 占位文本 | `packages/ui/src/transcriptFind.ts` |
 | 消息文本归一化与匹配 | `packages/ui/src/conversationState.ts`（`findOccurrences` / `searchableMessageText`） |
-| 查找栏 UI（计数、步进、加载更早、双范围） | `packages/ui/src/components/TranscriptFind.tsx` |
+| 查找栏 UI（计数、步进、加载更早、切换范围） | `packages/ui/src/components/TranscriptFind.tsx` |
+| 工具输出展开与高亮 | `packages/ui/src/components/ToolActivity.tsx` |
 | 接线（Ctrl+F / Esc、跳转、高亮、会话切换重置、轨道标记） | `packages/ui/src/components/ChatView.tsx` |
 | 轮次折叠 / 占位渲染 / 自动展开 | `packages/ui/src/components/ConversationTurn.tsx` |
 | DOM 高亮（CSS Custom Highlight API） | `packages/ui/src/transcriptSearch.ts` |
@@ -61,7 +65,7 @@
 
 ## 限制与已知问题
 
-- 工具完整输出、思考文本不进搜索域（见上）；后续版本可把思考并入域（需同时处理 `ThinkingActivity` 折叠展开与 ordinal 涂色）。
+- 工具输出只包含当前传给界面的部分。查找不到原始日志中超出截断范围的内容。
 - 工具标题命中在轮次级高亮（摘要行描边），不做工具行内逐词 `::highlight`（标题位于 `<button>` 内，与消息正文的涂色管线不同）。
 - 子代理任务（`subagent.task`）命中存在「双重折叠」：轮次会自动展开，但任务文本位于子代理活动项自身的内层折叠里，需用户再展开一次才能看到原文（与 Claude 桌面版行为一致的内层披露语义，非缺陷；后续可把查询下传至 `SubagentActivityItem` 命中默认展开）。
 - 虚拟化窗口外的命中依赖 `scrollToIndex` 挂载后定位（与消息跳转同路径）；`webContents.findInPage`（Electron 原生）未使用，避免与自绘高亮冲突。

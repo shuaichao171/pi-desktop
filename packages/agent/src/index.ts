@@ -12,7 +12,7 @@
  * SessionManager APIs; no checked-out Pi source tree is required.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createReadStream, existsSync, writeFileSync } from 'node:fs';
 import { mkdir, readdir, readFile } from 'node:fs/promises';
@@ -129,13 +129,16 @@ import { AttachmentStore } from './attachmentStore.ts';
 import { removeSideChats, SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
 import { defaultForkTitle, forkSessionFileFromDisk, selectMessageForkBranch, selectSafeRunningForkBranch, writeForkedSessionFile } from './sessionFork.ts';
 import { SessionListing } from './sessionListing.ts';
+import { HistoryIndex, type HistoryRow } from './historyIndex.ts';
 import { lastSessionEntryId } from './sessionTail.ts';
+import { acquireSessionWrite, acquireTranscriptWrite, guardSessionWrites } from './sessionWriter.ts';
 import { DurableInputQueue } from './inputQueue.ts';
 import { ConversationRunTracker, isConversationRunEntry, latestUnassociatedRunId, readConversationRuns, selectConversationRuns } from './conversationRuns.ts';
 import { sessionTiming } from './sessionMetrics.ts';
 import { requestDesktopConfirmation } from './extensionApproval.ts';
 import { ExtensionWidgets } from './extensionWidgets.ts';
 import { toolResultThumbnail } from './toolResultThumbnail.ts';
+import { createPresentTool, presentedFilesFromResult } from './presentFiles.ts';
 export type { DesktopApprovalOptions } from './extensionApproval.ts';
 import { requireInputQueueScope, type UiInputQueue, type UiInputQueueScope, type UiInputQueueMutation, type UiInputReceipt, type UiNextInputRequest, type UiSubmitInput } from '../../shared/src/inputFeatures.ts';
 import type { UiSideQuestionAskRequest, UiSideQuestionAnswer } from '../../shared/src/sideQuestions.ts';
@@ -150,7 +153,7 @@ import { InitPhaseTimer, initTimingContext, markInitPhase, type UiInitTiming } f
 export type { UiInitTiming } from './initTiming.ts';
 import { antigravityCommandApproval, ANTIGRAVITY_COMMAND_APPROVALS, LocalScopeStore } from './acp/commandApproval.ts';
 import { createInterruptibleShellTools, shellRunRegistry } from './shellInterrupt.ts';
-import { backgroundTaskManager, createBackgroundTaskTool, toUiBackgroundTask, type BackgroundTaskRecord } from './backgroundTasks.ts';
+import { backgroundNotificationId, backgroundTaskManager, createBackgroundTaskTool, toUiBackgroundTask, type BackgroundTaskRecord } from './backgroundTasks.ts';
 import type { UiMcpSaveRequest, UiMcpTarget } from '../../shared/src/mcpFeatures.ts';
 import type { PluginUpdateCheck } from '../../shared/src/pluginUpdates.ts';
 import { checkPluginUpdate } from './pluginUpdates.ts';
@@ -469,6 +472,7 @@ function createRuntimeFactory(
 	mcp: McpManager,
 ): CreateAgentSessionRuntimeFactory {
 	return async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
+		const finishWriterSetup = guardSessionWrites(sessionManager);
 		const nativeNeedsTrust = hasTrustRequiringProjectResources(cwd);
 		const needsTrust = nativeNeedsTrust || existsSync(join(cwd, '.pi', 'mcp-servers.json'));
 		const trustStore = new ProjectTrustStore(agentDir);
@@ -522,7 +526,7 @@ function createRuntimeFactory(
 					try { return sdkExports.getShellConfig(settingsManager.getShellPath() ?? undefined); } catch { return null; }
 				}, () => settingsManager.getShellCommandPrefix())
 			: null;
-		const customTools = [...shellToolOverrides, ...(backgroundTool ? [backgroundTool] : [])];
+		const customTools = [...shellToolOverrides, ...(backgroundTool ? [backgroundTool] : []), createPresentTool()];
 		markInitPhase('shellTools');
 		const created = await createAgentSessionFromServices({
 			services,
@@ -530,6 +534,7 @@ function createRuntimeFactory(
 			sessionStartEvent,
 			customTools: customTools.length ? customTools : undefined,
 		});
+		finishWriterSetup();
 		markInitPhase('session');
 		trackFileChanges(created.session, fileChanges);
 		return {
@@ -551,6 +556,7 @@ class SingleAgentService {
 	private textTimer: ReturnType<typeof setTimeout> | null = null;
 	private idCounter = 0;
 	private timelineOrder = 0;
+	private history = new HistoryIndex();
 	private readonly toolTitles = new Map<string, string>();
 	private readonly toolUpdateAt = new Map<string, number>();
 	private sequence = 0;
@@ -693,9 +699,20 @@ class SingleAgentService {
 		return last !== null && !session!.sessionManager.getEntry(last);
 	}
 
-	get canEvict(): boolean {
+	private get idleRuntime(): boolean {
 		return this.activePromptCalls === 0 && this.activeConfigurationCalls === 0 && !this.lifecycleOperation &&
-			this.state.queuedCount === 0 && (this.runtime?.session.isIdle ?? true) && !this.acp?.busy && !this.acp?.hasSubagentWork;
+			(this.runtime?.session.isIdle ?? true) && !this.acp?.busy && !this.acp?.hasSubagentWork;
+	}
+
+	get canEvict(): boolean {
+		return this.state.queuedCount === 0 && this.idleRuntime;
+	}
+
+	/** Another process may have changed a queue without appending any conversation entries. */
+	get needsReload(): boolean {
+		if (!this.idleRuntime || this.inputPending.size) return false;
+		if (this.state.queuedCount && !this.inputQueue?.snapshot().items.every(item => item.state === 'recovered')) return false;
+		return this.transcriptExtendedElsewhere || this.inputQueue?.outdated === true;
 	}
 
 	/** Lightweight status projection; never copies transcript or attachment data. */
@@ -882,22 +899,9 @@ class SingleAgentService {
 		if (!Number.isInteger(offset) || !Number.isInteger(limit) || offset < 0 || limit < 1 || limit > HISTORY_PAGE_MAX) {
 			throw new Error('历史分页参数无效');
 		}
-		const persisted = historyTimeline(session.sessionManager.getBranch(), this.conversationRuns?.active);
-		// The ready window and subsequent live events use one timeline until the next
-		// ready resync. Rebuilding its tail from disk would drop tool-only assistant
-		// placeholders, replace temporary ids, and shift the mobile paging cursor.
-		// Only the older prefix is absent from state; live additions increment both
-		// historyTotal and the loaded count, keeping this boundary fixed.
-		const loaded = this.state.messages.length + this.state.activities.length;
-		const prefixLength = Math.max(0, (this.state.historyTotal ?? loaded) - loaded);
-		const prefix = timelineEntries(persisted).slice(0, prefixLength);
-		const runs = new Map(persisted.runs.map(run => [run.id, run]));
-		for (const run of this.state.runs ?? []) runs.set(run.id, run);
-		return historyPageSlice({
-			messages: [...prefix.flatMap(entry => entry.message ? [entry.message] : []), ...this.state.messages],
-			activities: [...prefix.flatMap(entry => entry.activity ? [entry.activity] : []), ...this.state.activities],
-			runs: [...runs.values()],
-		}, offset, limit);
+		const page = this.history.page(offset, limit);
+		page.messages = limitHistoryAttachments(page.messages);
+		return page;
 	}
 
 	/** Aggregate usage of the loaded session, matching Pi CLI /session. */
@@ -1086,6 +1090,11 @@ class SingleAgentService {
 		const session = this.runtime?.session;
 		if (!session) throw new Error('会话尚未初始化');
 		if (session.sessionFile !== path) throw new Error('目标会话已变化，请重试');
+		const release = acquireSessionWrite(session.sessionManager);
+		try { this.saveName(session, path, name); } finally { release(); }
+	}
+
+	private saveName(session: PiRuntime['session'], path: string, name: string): void {
 		session.setSessionName(name);
 		// Pi normally waits for an assistant message before flushing a new file.
 		// An explicit name should survive restarts even for an empty conversation.
@@ -1194,6 +1203,7 @@ class SingleAgentService {
 			return;
 		}
 		if (command.name !== 'compact' && command.name !== 'reload') throw new Error('不支持的指令');
+		const release = acquireSessionWrite(session.sessionManager);
 		this.activeConfigurationCalls += 1;
 		this.fire({ type: 'status', status: 'busy' });
 		try {
@@ -1206,6 +1216,7 @@ class SingleAgentService {
 			this.fireReady();
 			this.fire({ type: 'sessions-changed', cwd: this.cwd });
 		} finally {
+			release();
 			this.activeConfigurationCalls -= 1;
 			if (this.runtime?.session === session) this.fire({ type: 'status', status: session.isIdle ? 'idle' : 'busy' });
 		}
@@ -1484,17 +1495,22 @@ class SingleAgentService {
 
 	/** Select the session model, optionally retaining the user's existing default. */
 	async setModel(provider: string, id: string, persist = true): Promise<void> {
-		if (this.agentBinding) return this.setAgentModel(provider, id);
 		const session = this.requireSessionForModelSettings();
+		if (this.agentBinding) {
+			const release = acquireSessionWrite(session.sessionManager);
+			try { return await this.setAgentModel(provider, id); } finally { release(); }
+		}
 		if (typeof provider !== 'string' || typeof id !== 'string') throw new Error('模型参数无效');
 		const model = session.modelRuntime.getAvailableSnapshot().find((item) => item.provider === provider && item.id === id);
 		if (!model) throw new Error(`模型不可用：${provider}/${id}`);
+		const release = acquireSessionWrite(session.sessionManager);
 		this.activeConfigurationCalls += 1;
 		try {
 			await session.setModel(model, { persist: persist && !this.isSideChat });
 			this.pluginModelError = null;
 			this.fire({ type: 'model', ...this.selection(session) });
 		} finally {
+			release();
 			this.activeConfigurationCalls -= 1;
 		}
 	}
@@ -1526,7 +1542,8 @@ class SingleAgentService {
 		// 保证 persist 写入设置文件的只能是规范集。
 		const normalized = normalizeThinkingLevel(level);
 		if (!normalized) throw new Error('思考级别无效');
-		session.setThinkingLevel(normalized, { persist: persist && !this.isSideChat });
+		const release = acquireSessionWrite(session.sessionManager);
+		try { session.setThinkingLevel(normalized, { persist: persist && !this.isSideChat }); } finally { release(); }
 		if (this.state.thinkingLevel !== session.thinkingLevel) {
 			this.fire({ type: 'thinking-level', level: session.thinkingLevel });
 		}
@@ -1709,11 +1726,18 @@ class SingleAgentService {
 		if (this.lifecycleOperation || this.closing) throw new Error('会话正在切换，请稍后修改队列');
 		if (!this.inputQueue) throw new Error('输入队列尚未初始化');
 		const scope = this.inputQueueScope(request?.scope);
-		return { ...this.inputQueue.mutate(request), scope };
+		const release = acquireSessionWrite(this.runtime!.session.sessionManager);
+		try { return { ...this.inputQueue.mutate(request), scope }; } finally { release(); }
 	}
 
 	async submitInput(request: UiSubmitInput): Promise<UiInputReceipt> {
 		if (!request || request.sessionId !== this.runtime?.session.sessionId || typeof request.text !== 'string' || request.text.length > 200_000) throw new Error('输入所属会话已变化或文字无效');
+		// Reject before the queue accepts the input, so the composer retains its draft.
+		const release = acquireSessionWrite(this.runtime!.session.sessionManager);
+		try { return await this.submitOwnedInput(request); } finally { release(); }
+	}
+
+	private async submitOwnedInput(request: UiSubmitInput): Promise<UiInputReceipt> {
 		const queue = this.inputQueue; if (!queue) throw new Error('输入队列尚未初始化');
 		const raw = withTextAttachments(request.text, request.attachments ?? []); imageAttachments(request.attachments ?? []);
 		const previous = queue.begin(request, raw);
@@ -1787,6 +1811,8 @@ class SingleAgentService {
 		// a blocked send never consumes the draft. Queueing onto a running session
 		// defers model use to delivery and must stay available meanwhile.
 		if (startsRun) this.assertPromptModelAvailable(session, attachments);
+		// The composer gets its ACK early. Keep ownership until the SDK actually settles.
+		const release = acquireSessionWrite(session.sessionManager);
 		const startedRun = startsRun ? tracker?.begin() : undefined;
 		if (this.state.status === 'idle') this.fire({ type: 'status', status: 'busy' });
 		this.activePromptCalls += 1;
@@ -1809,6 +1835,7 @@ class SingleAgentService {
 					// release the run flags it already set, or the session stays busy forever.
 					if (stage === 'started' && this.closing) { abandonStartedRun(session); throw new Error('会话已关闭，输入未发送'); }
 					if (stage === 'started' && startedRun && tracker?.wasCancelled(startedRun.id)) { abandonStartedRun(session); throw new Error('请求已取消'); }
+					if (stage === 'handled' && inputId?.startsWith('bg-notice-')) throw new Error('后台任务通知被扩展拦截，尚未写入会话');
 					if (stage && !acknowledged) {
 						acknowledged = true;
 						resolve();
@@ -1833,7 +1860,7 @@ class SingleAgentService {
 					this.finishInterruptedAssistant();
 					this.fire({ type: 'status', status: 'idle' });
 				}
-			});
+			}).finally(release);
 		});
 	}
 
@@ -2474,7 +2501,12 @@ class SingleAgentService {
 		const owned = (): boolean => this.runtime?.session === session && this.acp === conversation;
 		const conversation: AcpConversation = new AcpConversation(config, this.cwd, binding.nativeSessionId, {
 			emit: (event) => { if (owned()) this.onAgentEvent(session, event); },
-			persist: (message) => { if (owned()) manager.appendMessage(message as Parameters<SessionManager['appendMessage']>[0]); },
+			persist: (message) => {
+				if (!owned()) return;
+				// ACP persists before emitting message_start, unlike Pi.
+				if (message.role === 'user') backgroundTaskManager.tagNotification(session.sessionId, this.inputRequest.getStore()?.id, message);
+				manager.appendMessage(message as Parameters<SessionManager['appendMessage']>[0]);
+			},
 			onSubagentWorkChange: () => { if (owned()) this.fire({ type: 'model', ...this.selection(session) }); },
 			onSubagentsChange: (history) => { if (owned()) this.publishNativeSubagents(history, session); },
 			onSubagentNotice: (text) => {
@@ -2517,6 +2549,11 @@ class SingleAgentService {
 			onExit: (message) => { if (owned()) this.fire({ type: 'system-message', id: this.nextId('system'), order: this.timelineOrder++, text: message, systemKind: 'extension-notice' }); },
 			// Work the agent started on its own (Claude Code after a background command ends)
 			// is a run like a prompted turn: busy while it lasts, settled when it ends.
+			acquireDetachedWrite: () => {
+				if (!owned()) return null;
+				try { return acquireSessionWrite(manager); }
+				catch (error) { this.fireError(error); return null; }
+			},
 			onUnpromptedStart: () => {
 				if (!owned()) return;
 				this.conversationRuns?.begin();
@@ -2700,6 +2737,11 @@ class SingleAgentService {
 	async setAgentOption(optionId: string, value: string): Promise<void> {
 		const session = this.runtime?.session;
 		if (!session || this.lifecycleOperation) throw new Error('会话正在切换，请稍后再试');
+		const release = acquireSessionWrite(session.sessionManager);
+		try { await this.applyAgentOption(session, optionId, value); } finally { release(); }
+	}
+
+	private async applyAgentOption(session: PiRuntime['session'], optionId: string, value: string): Promise<void> {
 		if (!this.agentBinding) throw new Error('此会话由 Pi 处理，没有 Agent 选项');
 		if (optionId === AGENT_APPROVAL_OPTION) {
 			if (value !== 'bypass' && value !== 'agent') throw new Error('选项值不可用：' + value);
@@ -2780,6 +2822,7 @@ class SingleAgentService {
 		const entries = session.sessionManager.getEntries();
 		// The running turn already carries a pending handoff's context.
 		const incoming = steering ? null : pendingIncomingHandoff(entries);
+		const release = acquireSessionWrite(session.sessionManager);
 		const tracker = this.conversationRuns;
 		const inputQueue = this.inputQueue, inputId = this.inputRequest.getStore()?.id;
 		if (this.state.status === 'idle') this.fire({ type: 'status', status: 'busy' });
@@ -2816,7 +2859,7 @@ class SingleAgentService {
 				// one that failed before starting is reported by submitInput as not received.
 				if (inputId && started) inputQueue?.completePrompt(inputId);
 				this.settleAgentTurn(session, conversation);
-			});
+			}).finally(release);
 		});
 	}
 
@@ -2982,6 +3025,7 @@ class SingleAgentService {
 				changed: () => { const snapshot = this.inputQueue?.snapshot(); if (snapshot) this.fire({ type: 'queue', count: snapshot.items.length, items: snapshot.items }); },
 				error: (message) => this.fire({ type: 'error', message, error: normalizeAgentError(message) }),
 				resume: () => this.scheduleQueueResume(),
+				discarded: (id) => backgroundTaskManager.reconcile(runtime.session.sessionId, id),
 			});
 		}
 		this.unsubscribe = runtime.session.subscribe((event) => this.onSessionEvent(event));
@@ -2999,10 +3043,28 @@ class SingleAgentService {
 		this.attachedBackgroundSessionId = sessionId;
 		this.backgroundTasks = [];
 		const sessionDir = session.sessionManager.getSessionDir();
+		const queue = this.inputQueue;
 		backgroundTaskManager.attach(sessionId, {
-			prompt: (text) => this.deliverSyntheticPrompt(text),
+			prompt: (text, id) => this.deliverSyntheticPrompt(text, sessionId, id),
 			isIdle: () => this.backgroundWakeReady(),
-			steer: (text) => this.sendPrompt(text, 'steer', [], false),
+			steer: (text, id) => this.deliverSyntheticPrompt(text, sessionId, id, 'steer'),
+			acquireWrite: () => {
+				if (this.runtime?.session !== session || session.sessionId !== sessionId || this.inputQueue !== queue) throw new Error('后台任务所属会话已切换');
+				const release = acquireSessionWrite(session.sessionManager);
+				try { queue?.assertCurrent(); } catch (error) { release(); throw error; }
+				return release;
+			},
+			receipt: (id) => {
+				const entries = session.sessionManager.getEntries();
+				if (entries.some(entry => entry.type === 'message' && backgroundNotificationId(entry.message) === id)) {
+					// A crash may have left a recoverable queue row even though the message was written.
+					queue?.consumed(undefined, id);
+					return 'written';
+				}
+				const receipt = queue?.receipt(id);
+				if (receipt?.state === 'failed') return 'cancelled';
+				return receipt && receipt.state !== 'consumed' ? 'queued' : 'missing';
+			},
 			isRunning: () => this.backgroundSteerReady(),
 			notify: (_kind, text) => this.fire({ type: 'system-message', id: this.nextId('system'), order: this.timelineOrder++, text, systemKind: 'background-task' }),
 			onChange: (records) => this.publishBackgroundTasks(records),
@@ -3038,8 +3100,9 @@ class SingleAgentService {
 	}
 
 	/** Inject the background-task notification as a user turn (self-invoked; bypasses prompt() so the wake chain guard stays armed, and skips template expansion). */
-	private async deliverSyntheticPrompt(text: string): Promise<void> {
-		return this.sendPrompt(text, undefined, [], false);
+	private async deliverSyntheticPrompt(text: string, sessionId: string, id: string, behavior?: 'steer'): Promise<void> {
+		// A detached command can inherit the initiating user's AsyncLocalStorage context.
+		return this.inputRequest.run({ id, sessionId, text, behavior }, () => this.sendPrompt(text, behavior, [], false));
 	}
 
 	private scheduleQueueResume(): void {
@@ -3047,7 +3110,12 @@ class SingleAgentService {
 		queueMicrotask(() => {
 			this.queueResumePending = false;
 			if (this.closing || this.lifecycleOperation || this.activePromptCalls || !this.runtime?.session.isIdle) return;
-			void this.inputQueue?.resumeIdle().catch((error: unknown) => this.fireError(error));
+			const queue = this.inputQueue;
+			if (!queue) return;
+			try {
+				const release = acquireSessionWrite(this.runtime.session.sessionManager);
+				void queue.resumeIdle().finally(release).catch((error: unknown) => this.fireError(error));
+			} catch (error) { this.fireError(error); }
 		});
 	}
 
@@ -3055,9 +3123,12 @@ class SingleAgentService {
 	private runTreeNavigation<T>(runtime: PiRuntime, action: () => Promise<T>): Promise<T> {
 		return this.runExtensionSessionAction(runtime, async () => {
 			if (this.agentBinding && !this.agentSupportsBranching()) throw new Error('当前外部代理不支持切换或编辑对话分支');
-			const result = await action();
-			if (this.agentBinding) await this.syncAgentBranch(runtime.session);
-			return result;
+			const release = acquireSessionWrite(runtime.session.sessionManager);
+			try {
+				const result = await action();
+				if (this.agentBinding) await this.syncAgentBranch(runtime.session);
+				return result;
+			} finally { release(); }
 		});
 	}
 
@@ -3239,6 +3310,7 @@ class SingleAgentService {
 		this.toolTitles.clear();
 		this.toolUpdateAt.clear();
 		this.timelineOrder = 0;
+		this.history = new HistoryIndex();
 		await this.releaseAgent();
 		const runtime = this.runtime;
 		this.runtime = null;
@@ -3269,7 +3341,9 @@ class SingleAgentService {
 		const session = this.runtime?.session;
 		if (!session) return;
 		this.flushNativeSubagents(session);
-		const changes = this.fileChangeTrackers.get(session)?.restore();
+		const branch = session.sessionManager.getBranch();
+		const { index, recent, nextOrder, entryRuns } = historyTimeline(branch, this.conversationRuns?.active);
+		const changes = this.fileChangeTrackers.get(session)?.restore({ branch, entryRuns });
 		// Keep the snapshot's change view in lockstep with what the ready publishes:
 		// warm re-activations rebuild their ready from this snapshot, and a stale
 		// empty list would wipe the renderer's changes card when the user returns
@@ -3281,10 +3355,9 @@ class SingleAgentService {
 		this.assistantId = null;
 		this.toolTitles.clear();
 		this.toolUpdateAt.clear();
-		const timeline = historyTimeline(session.sessionManager.getBranch(), this.conversationRuns?.active);
-		// Long branches stream only the newest window; older entries load page-by-page.
-		const recent = trimRecentTimeline(timeline, READY_HISTORY_LIMIT);
-		this.timelineOrder = timeline.nextOrder;
+		index.bindLive(recent);
+		this.history = index;
+		this.timelineOrder = nextOrder;
 		// The plugin restored this session's async runs during load, so the fleet now
 		// reflects exactly this session: re-anchor its liveness memory before the ready
 		// publish carries the runtime summary (stale memory from a previous visit dies here).
@@ -3306,7 +3379,7 @@ class SingleAgentService {
 			fileChanges: changes?.items ?? [],
 			fileChangeTurns: changes?.turns ?? [],
 			fileChangeActiveRunId: changes?.activeRunId ?? null,
-			historyTotal: recent.historyTotal,
+			historyTotal: recent.total,
 		});
 		this.publishQueue({ steering: session.getSteeringMessages(), followUp: session.getFollowUpMessages() });
 		this.backgroundTasks = backgroundTaskManager.currentRecords(session.sessionId).map(toUiBackgroundTask);
@@ -3404,6 +3477,7 @@ class SingleAgentService {
 	private reduce(event: AgentUiEvent): void {
 		switch (event.type) {
 			case 'reset':
+				this.history = new HistoryIndex();
 				this.liveMessageAttachments.clear();
 				this.liveAssistantMessages.clear();
 				this.queuedMessages = [];
@@ -3482,18 +3556,22 @@ class SingleAgentService {
 				break;
 			case 'user-message':
 				this.state.messages.push({ id: event.id, order: event.order, runId: event.runId, timestamp: event.timestamp, role: 'user', text: event.text, attachments: event.attachments, attachmentsOmitted: event.attachmentsOmitted, attachmentReferences: event.attachmentReferences, status: 'done' });
-				this.state.historyTotal = (this.state.historyTotal ?? this.state.messages.length - 1) + 1;
+				this.history.appendMessage(this.state.messages.at(-1)!);
+				this.state.historyTotal = this.history.total;
 				break;
 			case 'system-message':
 				this.state.messages.push({ id: event.id, order: event.order, runId: event.runId, role: 'system', systemKind: event.systemKind, text: event.text, status: 'done' });
-				this.state.historyTotal = (this.state.historyTotal ?? this.state.messages.length - 1) + 1;
+				this.history.appendMessage(this.state.messages.at(-1)!);
+				this.state.historyTotal = this.history.total;
 				break;
 			case 'assistant-start':
 				this.state.messages.push({ id: event.id, order: event.order, runId: event.runId, timestamp: event.timestamp, role: 'assistant', text: '', status: 'streaming' });
-				this.state.historyTotal = (this.state.historyTotal ?? this.state.messages.length - 1) + 1;
+				this.history.appendMessage(this.state.messages.at(-1)!);
+				this.state.historyTotal = this.history.total;
 				this.state.error = null;
 				break;
 			case 'run': {
+				this.history.setRun(event.run);
 				const runs = this.state.runs ??= [];
 				const index = runs.findIndex(run => run.id === event.run.id);
 				if (index < 0) runs.push({ ...event.run }); else runs[index] = { ...event.run };
@@ -3532,10 +3610,9 @@ class SingleAgentService {
 			case 'tool': {
 				const index = this.state.activities.findIndex((item) => item.id === event.activity.id);
 				if (index >= 0) this.state.activities[index] = event.activity;
-				else {
-					this.state.activities.push(event.activity);
-					this.state.historyTotal = (this.state.historyTotal ?? this.state.activities.length - 1) + 1;
-				}
+				else this.state.activities.push(event.activity);
+				this.history.setActivity(event.activity);
+				this.state.historyTotal = this.history.total;
 				break;
 			}
 			case 'queue':
@@ -3701,14 +3778,21 @@ class SingleAgentService {
 				this.fire({ type: 'thinking-level', level: event.level });
 				return;
 			}
+			case 'turn_start':
+				this.conversationRuns?.stepStart();
+				return;
 			case 'message_start': {
 				const message = event.message;
 				if (message.role === 'user') {
 					const input = this.inputQueue?.describeInput(message, this.inputRequest.getStore()?.id);
+					backgroundTaskManager.tagNotification(this.attachedBackgroundSessionId ?? '', input?.id ?? this.inputRequest.getStore()?.id, message);
 					if (input?.queued && input.behavior === 'followUp' && this.conversationRuns?.active && this.conversationRuns.hasMessages) this.conversationRuns.finish();
 					const run = this.conversationRuns?.begin();
 					if (this.conversationRuns) this.conversationRuns.hasMessages = true;
-					try { this.inputQueue?.consumed(message, this.inputRequest.getStore()?.id); } catch (error) { this.fireError(`输入消费回执无法保存：${errorMessage(error)}。重启后需核对再恢复。`); }
+					// The notification's queue row stays reserved until the user entry has actually been appended.
+					if (!backgroundNotificationId(message)) {
+						try { this.inputQueue?.consumed(message, this.inputRequest.getStore()?.id); } catch (error) { this.fireError(`输入消费回执无法保存：${errorMessage(error)}。重启后需核对再恢复。`); }
+					}
 					if (queuedMessageText(message) === '') {
 						const deliveredId = this.queuedPreviewIds.get(message);
 						const delivered = this.queuedMessages.find((record) => record.item.id === deliveredId);
@@ -3732,6 +3816,7 @@ class SingleAgentService {
 			}
 			case 'message_update': {
 				const sub = event.assistantMessageEvent;
+				if ((sub.type === 'text_delta' || sub.type === 'thinking_delta' || sub.type === 'toolcall_delta') && sub.delta) this.conversationRuns?.token();
 				if (sub.type === 'text_delta' && this.assistantId) {
 					this.publishText(this.assistantId, sub.delta);
 				} else if ((sub.type === 'thinking_start' || sub.type === 'thinking_delta' || sub.type === 'thinking_end') && this.assistantId) {
@@ -3749,7 +3834,11 @@ class SingleAgentService {
 				return;
 			}
 			case 'message_end': {
-				if (event.message.role === 'assistant') this.conversationRuns?.assistantEnd(event.message.stopReason);
+				const id = backgroundNotificationId(event.message);
+				const sessionId = this.attachedBackgroundSessionId;
+				// Pi appends synchronously after this listener returns. Verify the actual entry.
+				if (id && sessionId) queueMicrotask(() => backgroundTaskManager.reconcile(sessionId, id));
+				if (event.message.role === 'assistant') this.conversationRuns?.assistantEnd(event.message.stopReason, event.message.usage?.output);
 				if (event.message.role === 'assistant' && this.assistantId) {
 					const id = this.assistantId;
 					this.liveAssistantMessages.set(id, event.message);
@@ -3809,9 +3898,9 @@ class SingleAgentService {
 					startedAt: previous?.startedAt ?? null,
 					files: previous?.files ?? null,
 					command: previous?.command ?? null,
-				...toolResultText(event.partialResult),
-				...toolResultImages(event.partialResult),
-				...toolSubagentMeta(event.toolName, undefined, event.partialResult, previous?.subagent),
+					...toolResultText(toolResultRawText(event.partialResult)),
+					...toolResultImages(event.partialResult),
+					...toolSubagentMeta(event.toolName, undefined, event.partialResult, previous?.subagent),
 				} });
 				return;
 			}
@@ -3835,8 +3924,9 @@ class SingleAgentService {
 						endedAt: Date.now(),
 						files: previous?.files ?? null,
 						command: previous?.command ?? null,
-						...toolResultText(event.result),
+						...toolResultText(rawText),
 						...toolResultImages(event.result),
+						...presentedFilesFromResult(event.toolName, event.isError, event.result),
 						...toolResultMeta(event.toolName, event.isError, rawText),
 						...toolSubagentMeta(event.toolName, undefined, event.result, previous?.subagent),
 					},
@@ -3867,10 +3957,11 @@ export class AgentService {
 	private readonly reservedSessionPaths = new Map<string, SingleAgentService>();
 	/** Held across the main-process trash move, including cross-volume copies. */
 	private readonly deletingSessionPaths = new Map<string, string>();
+	private readonly deletionWriters = new Map<string, () => void>();
 	/** Side chats to remove once the reserved deletion has gone through. */
 	private readonly deletingSideChats = new Map<string, { cwd: string; sessionId: string }>();
 	/** Retire only the side of a two-phase move the desktop actually deletes. */
-	private readonly sideChatMoves = new Map<string, { target: string; children: SideChatRelocation }>();
+	private readonly sideChatMoves = new Map<string, { target: string; children: SideChatRelocation; sourceDigest: string }>();
 	private readonly projectTrustByCwd = new Map<string, boolean>();
 	private readonly lastContextByCwd = new Map<string, string>();
 	/** Sessions the user loaded ("已加载会话"): their contexts stay warm and are never evicted. */
@@ -4451,8 +4542,9 @@ export class AgentService {
 		if (!(await sessionBelongsToWorkspace(path, cwd))) return null;
 		try {
 			const manager = SessionManager.open(path, undefined, cwd);
-			const recent = trimRecentTimeline(historyTimeline(manager.getBranch(), null), READY_HISTORY_LIMIT);
-			const changes = new SessionFileChanges(cwd, manager, () => {}).restore();
+			const branch = manager.getBranch();
+			const { recent, entryRuns } = historyTimeline(branch);
+			const changes = new SessionFileChanges(cwd, manager, () => {}, { branch, entryRuns }).view(branch);
 			return {
 				messages: recent.messages,
 				activities: recent.activities,
@@ -4460,7 +4552,7 @@ export class AgentService {
 				fileChanges: changes.items,
 				...(changes.turns ? { fileChangeTurns: changes.turns } : {}),
 				fileChangeActiveRunId: changes.activeRunId,
-				historyTotal: recent.historyTotal,
+				historyTotal: recent.total,
 			};
 		} catch {
 			return null;
@@ -4492,7 +4584,10 @@ export class AgentService {
 		}
 		// Appending from an outdated copy would branch off before the turns another host added.
 		if (loaded && !this.isStaleContext(loaded)) loaded.renameSession(path, name);
-		else SessionManager.open(path, undefined, cwd).appendSessionInfo(name);
+		else {
+			const release = acquireTranscriptWrite(path);
+			try { SessionManager.open(path, undefined, cwd).appendSessionInfo(name); } finally { release(); }
+		}
 		this.fireGlobal({ type: 'sessions-changed', cwd });
 	}
 
@@ -4540,6 +4635,11 @@ export class AgentService {
 			&& service.getSnapshot().sessionPath !== null
 			&& sessionPathKey(service.getSnapshot().sessionPath!) === sessionPathKey(path));
 		if (loaded && (loaded.getSnapshot().status !== 'idle' || !loaded.canEvict)) throw new Error('会话正在运行，请结束后再转移');
+		const release = acquireTranscriptWrite(path);
+		try { return await this.copyForMove(path, cwd, targetCwd, assertAvailable); } finally { release(); }
+	}
+
+	private async copyForMove(path: string, cwd: string, targetCwd: string, assertAvailable: () => void): Promise<string> {
 		const text = await readFile(path, 'utf8');
 		const newline = text.indexOf('\n');
 		const header = JSON.parse(newline < 0 ? text : text.slice(0, newline)) as Record<string, unknown>;
@@ -4556,7 +4656,9 @@ export class AgentService {
 			await children.remove('target');
 			throw error;
 		}
-		if (children.hasChildren) this.sideChatMoves.set(sessionPathKey(path), { target: sessionPathKey(target), children });
+		this.sideChatMoves.set(sessionPathKey(path), {
+			target: sessionPathKey(target), children, sourceDigest: createHash('sha256').update(text).digest('hex'),
+		});
 		this.fireGlobal({ type: 'sessions-changed', cwd });
 		this.fireGlobal({ type: 'sessions-changed', cwd: targetCwd });
 		return target;
@@ -4595,7 +4697,6 @@ export class AgentService {
 				if (!sessions.some((session) => sessionPathKey(session.path) === key)) throw new Error('会话不属于指定工作区');
 			}
 			const move = this.sideChatMoves.get(key);
-			if (move) await move.children.verifyBeforeRetiringSource();
 			const entries = [...this.contexts.entries()].filter(([, context]) => {
 				const loadedPath = context.getSnapshot().sessionPath;
 				return loadedPath != null && sessionPathKey(loadedPath) === key;
@@ -4606,9 +4707,18 @@ export class AgentService {
 			// The id is gone with the file, so note now whose side chats go with it.
 			const id = (await readSessionHeader(path))?.id ?? entries[0]?.[1].getSnapshot().sessionId;
 			sessionId = typeof id === 'string' && id ? id : null;
+			this.deletionWriters.set(key, acquireTranscriptWrite(path));
 			this.deletingSessionPaths.set(key, cwd);
 			if (sessionId) this.deletingSideChats.set(key, { cwd, sessionId });
 			try {
+				// Another instance can finish a turn while the renderer transfers the draft.
+				// Re-check the exact source under the same lock held through the trash move.
+				if (move) {
+					if (createHash('sha256').update(await readFile(path)).digest('hex') !== move.sourceDigest) {
+						throw new Error('转移期间原会话已更新，已保留原会话和副本，请核对后再试。');
+					}
+					await move.children.verifyBeforeRetiringSource();
+				}
 				if (detachedRemote) {
 					this.remote = null;
 					this.remoteKey = null;
@@ -4625,6 +4735,8 @@ export class AgentService {
 				}
 			} catch (error) {
 				this.deletingSessionPaths.delete(key);
+				this.deletionWriters.get(key)?.();
+				this.deletionWriters.delete(key);
 				this.deletingSideChats.delete(key);
 				throw error;
 			}
@@ -4638,6 +4750,8 @@ export class AgentService {
 		const parent = this.deletingSideChats.get(key);
 		this.deletingSideChats.delete(key);
 		if (!this.deletingSessionPaths.delete(key)) return;
+		this.deletionWriters.get(key)?.();
+		this.deletionWriters.delete(key);
 		if (!removed || existsSync(path)) { this.forgetSideChatMove(path); return; }
 		for (const [source, move] of this.sideChatMoves) {
 			if (key !== source && key !== move.target) continue;
@@ -5063,6 +5177,8 @@ export class AgentService {
 		await this.mcp.dispose();
 		this.contexts.clear();
 		this.deletingSessionPaths.clear();
+		for (const release of this.deletionWriters.values()) release();
+		this.deletionWriters.clear();
 		this.deletingSideChats.clear();
 		this.active = null;
 		this.activeKey = null;
@@ -5162,7 +5278,11 @@ export class AgentService {
 				const loaded = [...this.contexts.values()].find((service) => service.getSnapshot().sessionPath === origin.sessionPath);
 				try {
 					if (loaded) loaded.recordHandoff(record);
-					else SessionManager.open(origin.sessionPath, undefined, cwd).appendCustomEntry(HANDOFF_CUSTOM_TYPE, record);
+					else {
+						const release = acquireTranscriptWrite(origin.sessionPath);
+						try { SessionManager.open(origin.sessionPath, undefined, cwd).appendCustomEntry(HANDOFF_CUSTOM_TYPE, record); }
+						finally { release(); }
+					}
 				} catch (error) {
 					console.warn('[pi-desktop] handoff link was not recorded in the source conversation:', errorMessage(error));
 				}
@@ -5665,7 +5785,7 @@ export class AgentService {
 
 	/** An idle warm copy that no longer matches the transcript because another host kept writing it. */
 	private isStaleContext(service: SingleAgentService): boolean {
-		return service.canEvict && !this.waitingContexts.has(service) && service.transcriptExtendedElsewhere;
+		return !this.waitingContexts.has(service) && service.needsReload;
 	}
 
 	/**
@@ -6133,18 +6253,28 @@ function assistantThinking(message: MessageLike, thinkingStatus: UiThinkingStatu
 	return found ? { thinking, thinkingStatus, thinkingTruncated } : undefined;
 }
 
-function historyTimeline(entries: SessionEntry[], liveRun?: UiConversationRun | null): { messages: UiMessage[]; activities: UiToolActivity[]; nextOrder: number; runs: UiConversationRun[] } {
+/** Index one selected branch, resolving visibility and call/result pairs before
+ * cutting pages. Only the initial window needs display text, images and tool data. */
+function historyTimeline(entries: SessionEntry[], liveRun?: UiConversationRun | null) {
 	const { runs, entryRuns, receiptRuns } = readConversationRuns(entries, liveRun);
-	const messages: UiMessage[] = [];
-	const activities = new Map<string, UiToolActivity>();
+	const rows: HistoryRow[] = [];
+	const activities = new Map<string, { order: number; call?: () => UiToolActivity }>();
 	const children = new Map(readCodexSubagentHistory(entries).records.map(record => [record.id, record]));
-	let nextOrder = 0;
+	const superseded = new Set<number>();
 	for (const entry of entries) {
 		const runId = entryRuns.get(entry.id);
 		if (entry.type === 'custom' && entry.customType === CODEX_SUBAGENT_ENTRY) {
 			const id = (entry.data as { id?: string } | null)?.id;
 			const child = id ? children.get(id) : undefined;
-			if (child && !activities.has(`codex-subagent:${child.id}`)) activities.set(`codex-subagent:${child.id}`, codexSubagentActivity(child, nextOrder++, runId && !receiptRuns.has(runId) ? runId : undefined));
+			if (child && !activities.has(`codex-subagent:${child.id}`)) {
+				const order = rows.length, owner = runId && !receiptRuns.has(runId) ? runId : undefined;
+				const call = (): UiToolActivity => {
+					const activity = codexSubagentActivity(child, order, owner);
+					return activity.status === 'running' ? { ...activity, status: 'interrupted' } : activity;
+				};
+				activities.set(`codex-subagent:${child.id}`, { order, call });
+				rows.push({ runId: owner, activity: call });
+			}
 			continue;
 		}
 		if (runId && receiptRuns.has(runId)) continue;
@@ -6156,26 +6286,28 @@ function historyTimeline(entries: SessionEntry[], liveRun?: UiConversationRun | 
 			const text = entry.type === 'custom_message'
 				? (typeof entry.content === 'string' ? entry.content : '')
 				: entry.summary;
-			if (text.trim()) messages.push({
+			const order = rows.length;
+			if (text.trim()) rows.push({ runId, message: () => ({
 				id: entry.id,
 				runId,
-				order: nextOrder++,
+				order,
 				role: 'system',
 				systemKind: entry.type === 'compaction' ? 'compaction' : entry.type === 'branch_summary' ? 'branch-summary' : (entry.type === 'custom_message' && entry.customType === 'subagent-notify') ? 'subagent-notify' : (entry.type === 'custom_message' && entry.customType === 'pi-goal-audit-event') ? 'goal-audit' : 'custom',
 				text,
 				status: 'done',
-			});
+			}) });
 			continue;
 		}
 		if (entry.type === 'custom' && entry.customType === HANDOFF_CUSTOM_TYPE) {
 			const data = entry.data as Partial<HandoffRecord> | undefined;
 			if (data && (data.direction === 'from' || data.direction === 'to') && typeof data.sessionPath === 'string') {
+				const { direction, sessionPath } = data, order = rows.length;
 				const fromAgent = String(data.fromAgent ?? ''), toAgent = String(data.toAgent ?? '');
-				messages.push({
-					id: entry.id, runId, order: nextOrder++, role: 'system', systemKind: 'handoff', status: 'done',
+				rows.push({ runId, message: () => ({
+					id: entry.id, runId, order, role: 'system', systemKind: 'handoff', status: 'done',
 					text: data.direction === 'from' ? `上下文交接：${fromAgent} → ${toAgent}` : `已交接到 ${toAgent} 继续`,
-					handoff: { direction: data.direction, sessionPath: data.sessionPath, fromAgent, toAgent },
-				});
+					handoff: { direction, sessionPath, fromAgent, toAgent },
+				}) });
 			}
 			continue;
 		}
@@ -6184,84 +6316,97 @@ function historyTimeline(entries: SessionEntry[], liveRun?: UiConversationRun | 
 		if (entry.type === 'custom' && entry.customType === EXTENSION_NOTICE_CUSTOM_TYPE) {
 			const data = entry.data as { message?: unknown; notificationType?: unknown } | undefined;
 			const text = typeof data?.message === 'string' ? data.message.trim() : '';
-			if (text) messages.push({
+			const order = rows.length;
+			if (text) rows.push({ runId, message: () => ({
 				id: entry.id,
 				runId,
-				order: nextOrder++,
+				order,
 				role: 'system',
 				systemKind: 'extension-notice',
 				notificationType: data?.notificationType === 'warning' || data?.notificationType === 'error' ? data.notificationType : 'info',
 				text,
 				status: 'done',
-			});
+			}) });
 			continue;
 		}
 		if (entry.type !== 'message') continue;
 		const message = entry.message;
-		const timestamp = timestampOf(message.timestamp) ?? timestampOf(entry.timestamp) ?? undefined;
 		if (message.role === 'user') {
-			messages.push({ id: entry.id, order: nextOrder++, runId, timestamp, role: 'user', text: userText(message), attachments: userAttachments(message), status: 'done' });
+			const order = rows.length;
+			rows.push({ runId, message: () => ({
+				id: entry.id, order, runId, role: 'user', status: 'done',
+				timestamp: timestampOf(message.timestamp) ?? timestampOf(entry.timestamp) ?? undefined,
+				text: userText(message), attachments: userAttachments(message),
+			}) });
 		} else if (message.role === 'assistant') {
-			const text = assistantText(message);
 			const errorMessage = message.stopReason === 'error' ? message.errorMessage || '模型调用失败' : undefined;
-			const thinking = assistantThinking(message, errorMessage ? 'error' : message.stopReason === 'aborted' ? 'interrupted' : 'done');
-			if (text || thinking?.thinking || errorMessage) {
-				messages.push({
+			const visible = Array.isArray(message.content) && message.content.some(part =>
+				(part.type === 'text' && part.text) ||
+				(part.type === 'thinking' && !part.redacted && typeof part.thinking === 'string' && part.thinking));
+			if (visible || errorMessage) {
+				const order = rows.length;
+				rows.push({ runId, message: () => ({
 					id: entry.id,
 					runId,
-					order: nextOrder++,
+					order,
 					role: 'assistant',
-					timestamp,
-					text,
-					...thinking,
+					timestamp: timestampOf(message.timestamp) ?? timestampOf(entry.timestamp) ?? undefined,
+					text: assistantText(message),
+					...assistantThinking(message, errorMessage ? 'error' : message.stopReason === 'aborted' ? 'interrupted' : 'done'),
 					status: message.stopReason === 'aborted' || errorMessage ? 'error' : 'done',
 					errorMessage,
 					...(errorMessage ? { error: normalizeAgentError(errorMessage, 'provider') } : {}),
-				});
+				}) });
 			}
-			const startedAt = timestampOf(entry.timestamp);
 			if (Array.isArray(message.content)) for (const part of message.content) {
 				if (part.type !== 'toolCall') continue;
-				activities.set(part.id, {
+				const duplicate = activities.get(part.id);
+				if (duplicate) superseded.add(duplicate.order);
+				const order = rows.length;
+				const call = (): UiToolActivity => ({
 					id: part.id,
 					runId,
-					order: nextOrder++,
+					order,
 					tool: part.name,
 					title: describeToolUse(part.name, part.arguments),
-					status: 'running',
-					startedAt,
+					status: 'interrupted',
+					startedAt: timestampOf(entry.timestamp),
 					...toolCallMeta(part.arguments),
 					...toolSubagentMeta(part.name, part.arguments, undefined, undefined),
 				});
+				activities.set(part.id, { order, call });
+				rows.push({ runId, activity: call });
 			}
 		} else if (message.role === 'toolResult') {
-			const previous = activities.get(message.toolCallId);
-			const rawText = toolResultRawText(message);
-			activities.set(message.toolCallId, {
-				id: message.toolCallId,
-				runId: previous?.runId ?? runId,
-				order: previous?.order ?? nextOrder++,
-				tool: message.toolName,
-				title: previous?.title ?? message.toolName,
-				status: message.isError ? 'error' : 'done',
-				startedAt: previous?.startedAt ?? null,
-				endedAt: timestampOf(entry.timestamp),
-				files: previous?.files ?? null,
-				command: previous?.command ?? null,
-				...toolResultText(message),
-				...toolResultImages(message),
-				...toolResultMeta(message.toolName, message.isError, rawText),
-				...toolSubagentMeta(message.toolName, undefined, message, previous?.subagent),
-			});
+			// A repeated result replaces the previous one without chaining its payload.
+			const { order, call } = activities.get(message.toolCallId) ?? { order: rows.length };
+			const owner = rows[order]?.runId ?? runId;
+			if (!call) activities.set(message.toolCallId, { order });
+			rows[order] = { runId: owner, activity: () => {
+				const previous = call?.();
+				const rawText = toolResultRawText(message);
+				return {
+					id: message.toolCallId, runId: owner, order,
+					tool: message.toolName,
+					title: previous?.title ?? message.toolName,
+					status: message.isError ? 'error' : 'done',
+					startedAt: previous?.startedAt ?? null,
+					endedAt: timestampOf(entry.timestamp),
+					files: previous?.files ?? null,
+					command: previous?.command ?? null,
+					...toolResultText(rawText),
+					...toolResultImages(message),
+					...presentedFilesFromResult(message.toolName, message.isError, message),
+					...toolResultMeta(message.toolName, message.isError, rawText),
+					...toolSubagentMeta(message.toolName, undefined, message, previous?.subagent),
+				};
+			} };
 		}
 	}
-	return {
-		messages,
-		runs,
-		activities: [...activities.values()].map((activity) =>
-			activity.status === 'running' ? { ...activity, status: 'interrupted' } : activity),
-		nextOrder,
-	};
+	const index = new HistoryIndex(superseded.size ? rows.filter((_, i) => !superseded.has(i)) : rows, runs);
+	const recent = index.page(Math.max(0, index.total - READY_HISTORY_LIMIT), READY_HISTORY_LIMIT);
+	recent.messages = limitHistoryAttachments(recent.messages);
+	return { index, recent, nextOrder: rows.length, entryRuns };
 }
 
 /** Combined timeline entries (messages plus activities) sorted by order. */
@@ -6342,8 +6487,7 @@ function toolResultRawText(value: unknown): string {
 		.join('\n');
 }
 
-function toolResultText(value: unknown): Pick<UiToolActivity, 'detail' | 'detailTruncated'> {
-	const text = toolResultRawText(value);
+function toolResultText(text: string): Pick<UiToolActivity, 'detail' | 'detailTruncated'> {
 	return text ? {
 		detail: text.slice(0, MAX_TOOL_DETAIL_CHARS),
 		detailTruncated: text.length > MAX_TOOL_DETAIL_CHARS,

@@ -159,6 +159,12 @@ export default async function backgroundTasksScenarios(review) {
 	assert.ok(multiSettledText.includes('结果待投递'));
 	assert.ok(multiSettledText.includes('1 个已完成 · 1 个失败'), 'the heading summarises the settled mix');
 	await review.screenshot(`bgtasks-05-multi-settled-${theme}`);
+	await review.evaluate(emitTasks((now) => [
+		{ taskId: 'bg-t1', command: 'pnpm build', pid: 30001, startedAt: now - 30000, endedAt: now, status: 'completed', delivered: false, notification: 'queued' },
+		{ taskId: 'bg-t2', command: 'pnpm test', pid: 30002, startedAt: now - 15000, endedAt: now, status: 'failed', delivered: false, notification: 'cancelled' },
+	], 'idle'));
+	await review.waitFor(`(${sectionText}).includes("结果已排队，等待写入会话") && (${sectionText}).includes("已取消结果通知")`);
+	await review.screenshot(`bgtasks-receipts-${theme}`);
 
 	// 6. Narrow pane: the rail is gone, so the trigger carries a dot until the popover lists the tasks.
 	await review.evaluate(emitTasks(twoRunningTasks, 'idle'));

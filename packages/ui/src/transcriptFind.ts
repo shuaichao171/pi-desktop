@@ -6,6 +6,8 @@ import { activityTitleSummary } from './activityCopy.ts';
 /** A hit inside a tool activity title; the row it reveals is the owning turn. */
 export interface ToolFindOccurrence { kind: 'tool'; key: string; turnId: string; activityId: string; ordinal: number }
 export type TranscriptFindMatch = FindOccurrence | ToolFindOccurrence;
+export type TranscriptFindScope = 'conversation' | 'output' | 'changes';
+export interface ToolOutputHit extends ToolFindOccurrence { start: number; end: number }
 
 /** Searchable text of one tool activity head: tool kind plus title line, newline-separated so phrases never bridge the two. */
 export function toolFindText(activity: UiToolActivity): string {
@@ -53,6 +55,69 @@ export function transcriptFindMatches(timeline: readonly ConversationTimelineEnt
 		}
 	}
 	return matches;
+}
+
+/**
+ * A short query can match every character of dozens of 48K outputs. Cache only
+ * the count for each unchanged activity, materializing the selected hit lazily.
+ * A new query gets a fresh index and removed activities can be garbage-collected.
+ */
+export function createToolOutputIndex(query: string) {
+	const expression = findRegExp(query);
+	const counts = new WeakMap<UiToolActivity, { detail: string; count: number }>();
+	return (timeline: readonly ConversationTimelineEntry[], activities: readonly UiToolActivity[]) => {
+		let length = 0;
+		let truncated = false;
+		const groups: { turnId: string; activityId: string; detail: string; first: number; count: number }[] = [];
+		const turnIds = new Set<string>();
+		for (const entry of timeline) {
+			if (entry.kind !== 'turn') continue;
+			for (const item of entry.entries) {
+				if (item.kind !== 'tools') continue;
+				for (const index of item.indices) {
+					const activity = activities[index];
+					if (activity?.detailTruncated) truncated = true;
+					if (!expression || !activity?.detail) continue;
+					const detail = activity.detail;
+					const cached = counts.get(activity);
+					let count = 0;
+					if (cached?.detail === detail) count = cached.count;
+					else {
+						expression.lastIndex = 0;
+						while (expression.test(detail)) count++;
+						counts.set(activity, { detail, count });
+					}
+					if (!count) continue;
+					groups.push({ turnId: entry.id, activityId: activity.id, detail, first: length, count });
+					turnIds.add(entry.id);
+					length += count;
+				}
+			}
+		}
+		return {
+			length, turnIds, truncated,
+			indexOf(key: string | null): number {
+				if (!key) return -1;
+				const split = key.lastIndexOf(':');
+				const id = key.slice('output:'.length, split);
+				const ordinal = Number(key.slice(split + 1));
+				const group = groups.find(item => item.activityId === id);
+				return group && ordinal >= 0 && ordinal < group.count ? group.first + ordinal : -1;
+			},
+			at(index: number): ToolOutputHit | undefined {
+				if (!expression || index < 0 || index >= length) return;
+				const group = groups.find(item => index < item.first + item.count);
+				if (!group) return;
+				const { activityId, turnId, detail } = group;
+				const ordinal = index - group.first;
+				expression.lastIndex = 0;
+				for (let i = 0; i < ordinal; i++) expression.test(detail);
+				const hit = expression.exec(detail);
+				if (!hit) return;
+				return { kind: 'tool', key: 'output:' + activityId + ':' + ordinal, turnId, activityId, ordinal, start: hit.index, end: expression.lastIndex };
+			},
+		};
+	};
 }
 
 /** Wrap-around stepping over the ordered match list; empty sets and stale indexes clamp to the first match. */

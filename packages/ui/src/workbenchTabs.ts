@@ -259,7 +259,7 @@ function sanitizeFileTarget(value: unknown): ResultFileTarget | null {
 	const candidates = Array.isArray(target.candidates) ? target.candidates.filter((path): path is string => localResultPath(path) && /^(?:[a-z]:[\\/]|\/)/i.test(path)).slice(0, 8) : [];
 	const line = Number.isSafeInteger(target.line) && Number(target.line) > 0 ? Number(target.line) : undefined;
 	const column = Number.isSafeInteger(target.column) && Number(target.column) > 0 ? Number(target.column) : undefined;
-	return { cwd: target.cwd, path: target.path, ...(line ? { line } : {}), ...(column ? { column } : {}), ...(candidates.length ? { candidates } : {}) };
+	return { cwd: target.cwd, path: target.path, ...(line ? { line } : {}), ...(column ? { column } : {}), ...(target.presented === true ? { presented: true } : candidates.length ? { candidates } : {}) };
 }
 
 /** Before resolution, hints are part of the identity: the same basename may name different files. */
@@ -274,7 +274,7 @@ export function openResultFileWorkbenchTab(state: WorkbenchTabsState, input: Res
 	const key = fileTargetKey(target);
 	const existing = state.tabs.find(item => item.kind === 'file' && (item.target || item.path) && (
 		fileTargetKey(item.target ?? { cwd: target.cwd, path: item.path! }) === key
-		|| (item.resolvedPath && htmlTargetKey({ cwd: target.cwd, path: item.resolvedPath }) === htmlTargetKey(target))
+		|| (item.resolvedPath && htmlTargetKey({ cwd: target.cwd, path: item.resolvedPath, presented: item.target?.presented }) === htmlTargetKey(target))
 	));
 	if (existing) {
 		// Only navigation changes. Never replace the resolution hints of a retained file.
@@ -295,9 +295,9 @@ export function resolveFileWorkbenchTab(state: WorkbenchTabsState, id: string, i
 	const target = tab.target ?? { cwd: input.cwd, path: tab.path! };
 	// Preview slots are reused. A late read must not bind the next file in that slot.
 	if (fileTargetKey(target) !== fileTargetKey(input) || tab.resolvedPath) return state;
-	const key = htmlTargetKey({ cwd: input.cwd, path });
+	const key = htmlTargetKey({ cwd: input.cwd, path, presented: input.presented });
 	const existing = state.tabs.find(item => item.id !== id && item.kind === 'file' && item.resolvedPath
-		&& htmlTargetKey({ cwd: input.cwd, path: item.resolvedPath }) === key);
+		&& htmlTargetKey({ cwd: input.cwd, path: item.resolvedPath, presented: item.target?.presented }) === key);
 	if (existing) {
 		const navigate = state.activeId === id;
 		return {
@@ -332,10 +332,12 @@ function sanitizeHtmlTarget(value: unknown): ResultFileTarget | null {
 	const candidates = Array.isArray(target.candidates) ? target.candidates.filter((path): path is string => localResultPath(path) && /^(?:[a-z]:[\\/]|\/)/i.test(path)).slice(0, 8) : [];
 	const line = Number.isSafeInteger(target.line) && Number(target.line) > 0 ? Number(target.line) : undefined;
 	const column = line && Number.isSafeInteger(target.column) && Number(target.column) > 0 ? Number(target.column) : undefined;
-	return { cwd: target.cwd, path: target.path, ...(line ? { line } : {}), ...(column ? { column } : {}), ...(candidates.length ? { candidates } : {}) };
+	return { cwd: target.cwd, path: target.path, ...(line ? { line } : {}), ...(column ? { column } : {}), ...(target.presented === true ? { presented: true } : candidates.length ? { candidates } : {}) };
 }
 
 function htmlTargetKey(target: ResultFileTarget): string {
+	// A cached Markdown reference can point at a fallback outside the project.
+	const scope = target.presented ? 'presented\0' : '';
 	const path = target.path.replace(/\\/g, '/');
 	const absolute = /^(?:[a-z]:\/|\/|~\/)/i.test(path) ? path : `${target.cwd.replace(/\\/g, '/')}/${path}`;
 	const parts: string[] = [];
@@ -344,7 +346,7 @@ function htmlTargetKey(target: ResultFileTarget): string {
 		if (part === '..' && parts.length > 1) parts.pop();
 		else parts.push(part);
 	}
-	return `${workspaceMemoryKey(target.cwd)}\0${workspaceMemoryKey(parts.join('/'))}`;
+	return `${scope}${workspaceMemoryKey(target.cwd)}\0${workspaceMemoryKey(parts.join('/'))}`;
 }
 
 export function openHtmlWorkbenchTab(state: WorkbenchTabsState, input: ResultFileTarget): WorkbenchTabsState {

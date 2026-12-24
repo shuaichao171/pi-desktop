@@ -1,6 +1,6 @@
 import { open, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, extname, isAbsolute, resolve } from 'node:path';
+import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import type { ResultFilePreview, ResultFileTarget } from '@pidesktop/shared';
 
 export const RESULT_FILE_LIMITS = { text: 1024 * 1024, html: 1024 * 1024, image: 16 * 1024 * 1024, pdf: 20 * 1024 * 1024, office: 10 * 1024 * 1024 } as const;
@@ -48,10 +48,15 @@ function validateTarget(value: unknown): ResultFileTarget {
   }
   // Fallback mentions are hints, not authority: malformed entries are dropped,
   // and each survivor is still localPath- and realpath-checked before use.
-  const candidates = Array.isArray(target.candidates)
+  const candidates = !target.presented && Array.isArray(target.candidates)
     ? target.candidates.filter((candidate): candidate is string => localPath(candidate) && isAbsolute(candidate)).slice(0, 8)
     : undefined;
-  return { cwd: target.cwd, path: target.path, line: target.line, column: target.column, ...(candidates?.length ? { candidates } : {}) };
+  return { cwd: target.cwd, path: target.path, line: target.line, column: target.column, ...(target.presented === true ? { presented: true } : {}), ...(candidates?.length ? { candidates } : {}) };
+}
+
+function checkPresentedPath(directory: string, path: string): void {
+  const local = relative(directory, path);
+  if (!local || isAbsolute(local) || local === '..' || local.startsWith('..' + sep)) throw new Error('交付文件不在当前对话目录内');
 }
 
 function imageMime(bytes: Buffer): string | undefined {
@@ -92,7 +97,8 @@ export class ResultFileService {
     this.assertCurrent(target.cwd);
     const directory = await realpath(target.cwd);
     if (!(await stat(directory)).isDirectory()) throw new Error('对话文件夹无效');
-    const expanded = target.path === '~' ? homedir() : /^~[\\/]/.test(target.path) ? resolve(homedir(), target.path.slice(2)) : target.path;
+    const expanded = target.presented ? target.path : target.path === '~' ? homedir() : /^~[\\/]/.test(target.path) ? resolve(homedir(), target.path.slice(2)) : target.path;
+    if (target.presented) checkPresentedPath(directory, resolve(directory, expanded));
     // A model that searched another directory often names just the file, so the
     // relative join misses; retry the absolute paths the conversation mentioned
     // (newest first) before surfacing the original error.
@@ -108,7 +114,10 @@ export class ResultFileService {
     }
     const path = resolved;
     if (!localPath(path)) throw new Error('文件路径无效');
+    // A directory component may have become a symlink since the tool ran.
+    if (target.presented) checkPresentedPath(directory, path);
     const info = await stat(path);
+    if (target.presented && !info.isFile()) throw new Error('交付文件已不再是普通文件');
     if (!info.isFile() && !info.isDirectory()) throw new Error('此路径不是普通文件或文件夹');
     this.assertCurrent(target.cwd);
     return { cwd: target.cwd, path, systemOpenBlocked: isExecutableResultFile(target.path) || isExecutableResultFile(path) };

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -30,6 +30,20 @@ function setup(root) {
   const mutate = patch => queue.mutate({ requestId: randomUUID(), expectedVersion: queue.snapshot().version, ...patch });
   return { queue, session, submit, submitContent, mutate, storage, scope };
 }
+
+test('another viewer recovers only in memory and cannot overwrite a newer queue', () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-input-view-'));
+  try {
+    const live = setup(root), first = live.submitContent('still waiting');
+    const raw = readFileSync(live.queue.file, 'utf8');
+    const viewer = setup(root);
+    assert.equal(viewer.queue.receipt(first.id).state, 'recovered');
+    assert.equal(readFileSync(live.queue.file, 'utf8'), raw);
+    const second = live.submitContent('new message');
+    assert.throws(() => viewer.mutate({ action: 'remove', id: first.id }), /其他窗口已更新输入队列/);
+    assert.deepEqual(setup(root).queue.snapshot().items.map(row => row.id), [first.id, second.id]);
+  } finally { rmSync(root, { recursive: true }); }
+});
 
 test('stable IDs preserve all image payloads across edit, remove, order and consumption', () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-input-queue-'));

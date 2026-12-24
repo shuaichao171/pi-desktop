@@ -266,7 +266,8 @@ export function SummaryBackgroundTasks() {
 								</span>
 							</div>
 							{task.status !== 'running' && !task.delivered && (
-								<div className="pd-summary-task-pending">{t('bgTasks.pendingDelivery')}</div>
+								<div className="pd-summary-task-pending">{t(task.notification === 'queued' ? 'bgTasks.queuedDelivery'
+									: task.notification === 'cancelled' ? 'bgTasks.cancelledDelivery' : 'bgTasks.pendingDelivery')}</div>
 							)}
 							{open && (
 								<div id={detailId} className="pd-summary-task-detail">

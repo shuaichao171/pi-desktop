@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { transcriptFindMatches, toolFindText, toolFindOccurrences, stepFindIndex, omittedFindText, OMITTED_FIND_TEXT_LIMIT } from '../packages/ui/src/transcriptFind.ts';
+import { createToolOutputIndex, transcriptFindMatches, toolFindText, toolFindOccurrences, stepFindIndex, omittedFindText, OMITTED_FIND_TEXT_LIMIT } from '../packages/ui/src/transcriptFind.ts';
 import { buildConversationTimeline } from '../packages/ui/src/conversationTimeline.ts';
 
 const msg = (id, order, role, text, extra = {}) => ({ id, order, role, text, status: 'done', ...extra });
@@ -68,6 +68,42 @@ test('tool occurrences count every hit inside one activity title', () => {
 	assert.deepEqual(hits.map((h) => h.turnId), ['turn:1', 'turn:1']);
 });
 
+test('output search is explicit, follows each occurrence past the preview and keeps selection across paging', () => {
+	const { messages, activities } = fixtures();
+	const marker = '[TS2322]';
+	activities[0].detail = 'x'.repeat(14000) + marker + ' another ' + marker.toLowerCase();
+	activities[0].detailTruncated = true;
+	activities[2].detail = '🔍' + marker;
+	const timeline = buildConversationTimeline(messages, activities, []);
+	assert.equal(transcriptFindMatches(timeline, messages, activities, marker).length, 0);
+	const search = createToolOutputIndex(marker);
+	const found = search(timeline, activities);
+	assert.equal(found.length, 3);
+	assert.equal(found.truncated, true);
+	assert.equal(found.at(0).start, 14000);
+	assert.equal(found.at(1).ordinal, 1);
+	assert.equal(found.at(2).activityId, 't3');
+	assert.equal(found.at(2).start, 2);
+	assert.equal(found.at(3), undefined);
+	assert.equal(found.turnIds.size, 1);
+	const older = [{ ...activities[0], id: 'prior:id', order: -1, detail: marker }, ...activities];
+	const reloaded = search(buildConversationTimeline(messages, older, []), older);
+	assert.equal(reloaded.indexOf(found.at(1).key), 2);
+	assert.equal(reloaded.indexOf(reloaded.at(0).key), 0);
+	assert.equal(createToolOutputIndex('   ')(timeline, activities).length, 0);
+	activities[0] = { ...activities[0], detail: 'new' };
+	assert.equal(search(timeline, activities).length, 1);
+});
+
+test('common tool output queries retain exact counts without allocating a record per match', () => {
+	const { messages, activities, timeline } = fixtures();
+	activities[0].detail = 'a'.repeat(48000);
+	const found = createToolOutputIndex('a')(timeline, activities);
+	assert.equal(found.length, 48000);
+	assert.equal(found.at(found.length - 1).start, 47999);
+	assert.equal(found.at(found.length - 1).end, 48000);
+});
+
 test('stepping wraps in both directions and clamps degenerate cases', () => {
 	assert.equal(stepFindIndex(0, 5, 1), 1);
 	assert.equal(stepFindIndex(4, 5, 1), 0, 'forward wraps to the first match');
@@ -101,7 +137,7 @@ test('find wiring keeps folded turns findable: placeholders, turn rows and reset
 	assert.ok(chatView.includes('setFindFocusTick'), 'repeated Ctrl+F re-focuses the open bar');
 	assert.ok(chatView.includes('entryContainsRow'), 'virtualized jumps resolve turn rows too');
 	assert.ok(chatView.includes('activeFindTurnId'), 'tool-title hits own the current-match state');
-	assert.ok(/useEffect\(\(\) => \{ setFindOpen\(false\); setFindQuery\(''\); setFindKey\(null\); \}, \[cwd, sessionId, sessionPath\]\)/.test(chatView), 'session switches clear find state');
+	assert.ok(/useEffect\(\(\) => \{ setFindOpen\(false\); setFindQuery\(''\); setFindKey\(null\); setFindScope\('conversation'\); \}, \[cwd, sessionId, sessionPath\]\)/.test(chatView), 'session switches clear find state and reset the output scope');
 	const turn = readFileSync(new URL('../packages/ui/src/components/ConversationTurn.tsx', import.meta.url), 'utf8');
 	assert.ok(turn.includes('data-find-omitted'), 'folded turns render the sr-only omitted placeholder');
 	assert.ok(turn.includes('omittedFindText('), 'placeholder text comes from the shared pure helper');

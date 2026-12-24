@@ -313,6 +313,11 @@ test('SummaryBackgroundTasks SSR renders running rows with status, hint and stop
 		assert.ok(multiHtml.includes('运行单元测试'));
 		assert.ok(multiHtml.includes(translate('bgTasks.status.failedExitCode', { code: '1' })));
 		assert.ok(multiHtml.includes(translate('bgTasks.pendingDelivery')));
+		const queuedHtml = renderWithState({
+			backgroundTasks: [makeTask({ status: 'completed', delivered: false, notification: 'queued' })],
+		});
+		assert.ok(queuedHtml.includes(translate('bgTasks.queuedDelivery')));
+		assert.ok(!queuedHtml.includes(translate('bgTasks.pendingDelivery')));
 		assert.match(multiHtml, /class="pd-summary-tasks-list"/);
 		assert.equal((multiHtml.match(/class="pd-summary-task-row"/g) ?? []).length, 2);
 		assert.equal((multiHtml.match(/class="pd-summary-task-stop"/g) ?? []).length, 1, 'only the running row offers a stop action');

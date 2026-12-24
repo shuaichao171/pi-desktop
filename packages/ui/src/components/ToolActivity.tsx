@@ -11,6 +11,7 @@ import { SubagentAvatar } from './SubagentAvatar';
 import { Icon } from './Icons';
 import { ToolDiffView } from './toolRenderers/ToolDiffView';
 import { countToolGroup, isExplorationGroup, toolGroupSummaryParts } from '../toolGroupSummary';
+import type { ToolOutputHit } from '../transcriptFind';
 
 function formatDuration(ms: number): string {
 	if (ms < 0) ms = 0;
@@ -61,7 +62,11 @@ function ActivityFiles({ files }: { files: string[] }) {
 	))}</div>;
 }
 
-export function ToolActivityItem({ activity, onInteract }: { activity: UiToolActivity; onInteract?(): void }) {
+function outputText(text: string, hit?: ToolOutputHit) {
+	return hit ? <>{text.slice(0, hit.start)}<mark data-find-output-active>{text.slice(hit.start, hit.end)}</mark>{text.slice(hit.end)}</> : text;
+}
+
+export function ToolActivityItem({ activity, onInteract, outputHit }: { activity: UiToolActivity; onInteract?(): void; outputHit?: ToolOutputHit }) {
 	const { t, locale } = useT();
 	const interruptShellTools = useChatStore((s) => s.interruptShellTools);
 	const [interruptPending, setInterruptPending] = useState(false);
@@ -77,7 +82,7 @@ export function ToolActivityItem({ activity, onInteract }: { activity: UiToolAct
 	const [userExpanded, setUserExpanded] = useDisclosureChoice(`tool:${activity.id}`);
 	// Failures stay collapsed like any finished tool (zcode): the head already
 	// flags the error via icon, exit code and status; the detail opens on demand.
-	const expanded = userExpanded ?? false;
+	const expanded = Boolean(outputHit) || (userExpanded ?? false);
 	const toolImages = useToolResultImages(activity, expanded);
 	const [showAll, setShowAll] = useState(false);
 	const [wrapLines, setWrapLines] = useState(true);
@@ -93,17 +98,18 @@ export function ToolActivityItem({ activity, onInteract }: { activity: UiToolAct
 	const isLong = detail.length > previewLength;
 	const duration = useDurationLabel(activity);
 	// Keep the newest output visible during execution; allow access to all retained content.
-	const showingTail = !showAll && isLong && activity.status === 'running';
-	const visibleDetail = showAll ? detail : showingTail ? detail.slice(-previewLength) : detail.slice(0, previewLength);
+	const showingTail = !outputHit && !showAll && isLong && activity.status === 'running';
+	const visibleDetail = outputHit || showAll ? detail : showingTail ? detail.slice(-previewLength) : detail.slice(0, previewLength);
+	const diff = outputHit ? null : activity.diff;
 	useLayoutEffect(() => {
-		if (expanded && activity.status === 'running' && followsOutput.current && outputRef.current) {
+		if (!outputHit && expanded && activity.status === 'running' && followsOutput.current && outputRef.current) {
 			outputRef.current.scrollTop = outputRef.current.scrollHeight;
 		}
-	}, [expanded, visibleDetail, activity.status]);
+	}, [expanded, visibleDetail, activity.status, outputHit]);
 
 	async function copyDetail() {
 		try {
-			await navigator.clipboard.writeText(activity.diff ?? visibleDetail);
+			await navigator.clipboard.writeText(diff ?? visibleDetail);
 			setCopyStatus(t('chat.tool.copied'));
 		} catch {
 			setCopyStatus(t('chat.tool.copyFailed'));
@@ -143,14 +149,14 @@ export function ToolActivityItem({ activity, onInteract }: { activity: UiToolAct
 					</div>}
 					{files.length > 0 && <ActivityFiles files={files} />}
 					{toolImages.gallery}
-					{activity.diff ? <>
+					{diff ? <>
 						<div className="pd-activity-output-heading">
 							<span>{t('chat.tool.diffOutput')}</span>
 							<div className="pd-activity-output-actions">
 								<button type="button" onClick={() => void copyDetail()} aria-label={t('chat.tool.copyLabel', { tool: activity.tool })}>{t('chat.tool.copy')}</button>
 							</div>
 						</div>
-						<ToolDiffView diff={activity.diff} />
+						<ToolDiffView diff={diff} />
 						{copyStatus && <span className="pd-activity-copy-status" role="status">{copyStatus}</span>}
 					</> : detail ? <>
 						<div className="pd-activity-output-heading">
@@ -164,8 +170,8 @@ export function ToolActivityItem({ activity, onInteract }: { activity: UiToolAct
 						<pre ref={outputRef} className={'pd-activity-output' + (wrapLines ? ' is-wrapped' : '')} onScroll={() => {
 							const node = outputRef.current;
 							if (node) followsOutput.current = node.scrollHeight - node.scrollTop - node.clientHeight < 32;
-						}}>{visibleDetail}</pre>
-						{isLong && <button type="button" className="pd-activity-show-all" onClick={() => setShowAll((value) => !value)}>{showAll ? t('chat.tool.collapseOutput') : t('chat.tool.expandOutput', { count: detail.length.toLocaleString(locale) })}</button>}
+						}}>{outputText(visibleDetail, outputHit)}</pre>
+						{isLong && !outputHit && <button type="button" className="pd-activity-show-all" onClick={() => setShowAll((value) => !value)}>{showAll ? t('chat.tool.collapseOutput') : t('chat.tool.expandOutput', { count: detail.length.toLocaleString(locale) })}</button>}
 						{activity.detailTruncated && <p className="pd-activity-note is-warning">{t('chat.tool.truncated')}</p>}
 						{copyStatus && <span className="pd-activity-copy-status" role="status">{copyStatus}</span>}
 					</> : <p className="pd-activity-no-output">{t(activity.status === 'running' ? 'chat.tool.waiting' : 'chat.tool.noOutput')}</p>}
@@ -177,11 +183,11 @@ export function ToolActivityItem({ activity, onInteract }: { activity: UiToolAct
 }
 
 /** Compact delegation record; the side panel owns the full agent preview. */
-const SubagentActivityItem = memo(function SubagentActivityItem({ activity }: { activity: UiToolActivity }) {
+const SubagentActivityItem = memo(function SubagentActivityItem({ activity, outputHit }: { activity: UiToolActivity; outputHit?: ToolOutputHit }) {
 	const { t } = useT();
 	const detailId = useId();
 	const [userExpanded, setUserExpanded] = useDisclosureChoice(`tool:${activity.id}`);
-	const expanded = userExpanded ?? false;
+	const expanded = Boolean(outputHit) || (userExpanded ?? false);
 	const sub = activity.subagent!;
 	const agentLink = useSubagentLink(sub.runId);
 	// The dispatch tool can finish while the delegated agent is still working.
@@ -215,11 +221,11 @@ const SubagentActivityItem = memo(function SubagentActivityItem({ activity }: { 
 						<li key={index} className="pd-subagent-recent-item" title={item.args ? `${item.tool} ${item.args}` : item.tool}><Icon name="terminal" width="16" height="16" /><code>{item.tool}</code>{item.args && <span>{item.args}</span>}</li>
 					))}</ol>}
 					{running && <p className="pd-subagent-current"><Icon name={currentTool ? 'terminal' : 'clock'} width="16" height="16" />{currentTool ? <><span>{t('chat.subagent.currentTool')}</span><code>{currentTool}</code></> : <span>{t('chat.subagent.waiting')}</span>}</p>}
-					{!agentLink?.canInspect && <>
+					{(!agentLink?.canInspect || outputHit) && <>
 						{sub.task && <p className="pd-subagent-task">{sub.task}</p>}
 						{meta && <p className="pd-subagent-meta">{meta}</p>}
 						{sub.outputReference && <span className="pd-subagent-output"><Icon name="file" width="12" height="12" />{t('chat.subagent.output')}<code title={sub.outputReference}>{sub.outputReference}</code></span>}
-						{detail ? <pre className="pd-activity-output is-wrapped">{detail}</pre> : !running && <p className="pd-activity-no-output">{t('chat.tool.noOutput')}</p>}
+						{detail ? <pre className="pd-activity-output is-wrapped">{outputText(detail, outputHit)}</pre> : !running && <p className="pd-activity-no-output">{t('chat.tool.noOutput')}</p>}
 					</>}
 				</div>
 			</ActivityDisclosure>
@@ -227,7 +233,7 @@ const SubagentActivityItem = memo(function SubagentActivityItem({ activity }: { 
 	);
 });
 
-export const ToolActivityPanel = memo(function ToolActivityPanel({ sourceActivities, indices, inline = false }: { sourceActivities: UiToolActivity[]; indices: number[]; inline?: boolean }) {
+export const ToolActivityPanel = memo(function ToolActivityPanel({ sourceActivities, indices, inline = false, outputHit }: { sourceActivities: UiToolActivity[]; indices: number[]; inline?: boolean; outputHit?: ToolOutputHit }) {
 	const { t, locale } = useT();
 	const detailId = useId();
 	const activities = indices.map((index) => sourceActivities[index]).filter((activity): activity is UiToolActivity => Boolean(activity));
@@ -247,7 +253,10 @@ export const ToolActivityPanel = memo(function ToolActivityPanel({ sourceActivit
 		interruptedCount > 0 ? t('chat.tool.interruptedCount', { count: interruptedCount }) : null,
 	].filter(Boolean).join(' · ');
 	if (activities.length === 0) return null;
-	if (inline) return <div className="pd-activity-list is-inline" aria-label={t('chat.tool.activity')}>{activities.map(activity => activity.subagent ? <SubagentActivityItem key={activity.id} activity={activity} /> : <ToolActivityItem key={activity.id} activity={activity} />)}</div>;
+	if (inline) return <div className="pd-activity-list is-inline" aria-label={t('chat.tool.activity')}>{activities.map(activity => {
+		const hit = activity.id === outputHit?.activityId ? outputHit : undefined;
+		return activity.subagent ? <SubagentActivityItem key={activity.id} activity={activity} outputHit={hit} /> : <ToolActivityItem key={activity.id} activity={activity} outputHit={hit} />;
+	})}</div>;
 	return (
 		<section className="pd-activity-group" aria-label={t('chat.tool.activity')}>
 			<button type="button" className="pd-activity-summary" onClick={() => setUserExpanded(!expanded)} aria-expanded={expanded} aria-controls={detailId}>

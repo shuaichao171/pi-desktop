@@ -1,5 +1,6 @@
 import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import type { UiConversationRun, UiFileChange, UiMessage, UiToolActivity } from '@pidesktop/shared';
+import type { UiConversationRun, UiFileChange, UiMessage, UiPresentedFile, UiToolActivity } from '@pidesktop/shared';
+import { PresentedFiles } from './PresentedFiles';
 import { useT } from '../i18n';
 import { useMessageStreamShowReasoning } from '../messageStreamShowReasoning';
 import { formatRunDuration } from '../conversationRuns';
@@ -13,7 +14,7 @@ import { Icon } from './Icons';
 import './conversationTurn.css';
 import { ChangesCard, type ChangesReviewApi } from './ComposerChanges';
 import { countToolGroup, isExplorationGroup, toolGroupSummaryParts } from '../toolGroupSummary';
-import { omittedFindText, toolFindText } from '../transcriptFind';
+import { omittedFindText, toolFindText, type ToolOutputHit } from '../transcriptFind';
 
 /** Stable default so standalone renders (tests) skip turn-level find wiring. */
 const EMPTY_FIND_SET: ReadonlySet<string> = new Set();
@@ -35,10 +36,11 @@ function RunDuration({ run }: { run: UiConversationRun }) {
   return <span className="pd-turn-duration" data-elapsed-ms={elapsed}>{formatRunDuration(elapsed, locale)}</span>;
 }
 
-export const ConversationTurn = memo(function ConversationTurn({ entry, messages, activities, run, changes, changesReview, legacyRunning, highlightedId, findIds, query, reveal, canRegenerateId, findTurnIds = EMPTY_FIND_SET, activeFindTurnId = null }: {
+export const ConversationTurn = memo(function ConversationTurn({ entry, messages, activities, run, changes, presentedFiles, changesReview, legacyRunning, highlightedId, findIds, query, outputHit, reveal, canRegenerateId, findTurnIds = EMPTY_FIND_SET, activeFindTurnId = null }: {
   entry: ConversationTurnEntry; messages: UiMessage[]; activities: UiToolActivity[]; run?: UiConversationRun;
   /** This run's recorded file changes; rendered as the turn's settlement card. */
   changes?: UiFileChange[];
+  presentedFiles?: UiPresentedFile[];
   /** Shared review pane API (owned by ChatView). */
   changesReview: ChangesReviewApi;
   legacyRunning: boolean; highlightedId: string | null; findIds: Set<string>; query: string;
@@ -47,6 +49,7 @@ export const ConversationTurn = memo(function ConversationTurn({ entry, messages
   findTurnIds?: ReadonlySet<string>;
   /** The turn owning the current find hit, when that hit is a tool title. */
   activeFindTurnId?: string | null;
+  outputHit?: ToolOutputHit;
 }) {
   const { t, locale } = useT();
   const detailId = useId();
@@ -66,7 +69,7 @@ export const ConversationTurn = memo(function ConversationTurn({ entry, messages
   const hasProcess = ownTools.length > 0 || processMessages.some(message => message.text || (showReasoning && (message.thinking || message.thinkingStatus)) || message.status === 'error') || Boolean(showReasoning && (answer?.thinking || answer?.thinkingStatus));
   const searchExpands = Boolean(query && (foldMessages.some(message => `${message.text}\n${message.thinking ?? ''}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))
     || ownTools.some(tool => toolFindText(tool).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))));
-  const expanded = hasProcess && (searchExpands || (choice ?? running));
+  const expanded = hasProcess && (Boolean(outputHit) || searchExpands || (choice ?? running));
   const mountedProcess = useRef(false);
   if (expanded) mountedProcess.current = true;
   useLayoutEffect(() => {
@@ -105,7 +108,7 @@ export const ConversationTurn = memo(function ConversationTurn({ entry, messages
       {omitted !== null && <span className="pd-find-omitted">{t('chat.find.omittedLabel')}<span data-find-omitted>{omitted}</span></span>}
       {hasProcess && <div className="pd-turn-process"><ActivityDisclosure id={detailId} expanded={expanded}>
         {(running || mountedProcess.current) && <div className="pd-turn-steps">{entry.entries.map(item => {
-          if (item.kind === 'tools') return <ToolActivityPanel key={`tools:${item.id}`} sourceActivities={activities} indices={item.indices} inline />;
+          if (item.kind === 'tools') return <ToolActivityPanel key={`tools:${item.id}`} sourceActivities={activities} indices={item.indices} outputHit={outputHit} inline />;
           const message = messages[item.index]!;
           // Plugin notices are transient popups: they are never transcript rows.
           if (message.systemKind === 'extension-notice') return null;
@@ -119,6 +122,7 @@ export const ConversationTurn = memo(function ConversationTurn({ entry, messages
         })}</div>}
       </ActivityDisclosure></div>}
       {answer && <div className="pd-turn-answer"><MessageItem message={answer} hideThinking hidePending showHeading={false} highlighted={highlightedId === answer.id} findMatch={findIds.has(answer.id)} canRegenerate={canRegenerateId === answer.id} /></div>}
+      {!running && presentedFiles?.length ? <PresentedFiles files={presentedFiles} /> : null}
       {!running && changes && changes.length > 0 && entry.runId && <div className="pd-turn-changes"><ChangesCard items={changes} scope={{ kind: 'turn', runId: entry.runId }} variant="turn" review={changesReview} /></div>}
     </div>
   </section>;

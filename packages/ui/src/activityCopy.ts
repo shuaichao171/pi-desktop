@@ -11,6 +11,7 @@ const ACTIONS: Record<string, readonly [string, string]> = {
   ls: ['列出', 'List'],
   subagent: ['子代理', 'Subagent'],
   run_in_background: ['后台运行', 'Background'],
+  present: ['交付文件', 'Present files'],
 };
 
 /** Stable, locale-free title line of a tool call: command, raw title or touched files. */
@@ -19,7 +20,7 @@ export function activityTitleSummary(activity: UiToolActivity): string {
   const title = activity.title.startsWith(prefix) && activity.title.endsWith(')')
     ? activity.title.slice(prefix.length, -1)
     : activity.title === activity.tool ? '' : activity.title;
-  return (activity.command || title || activity.files?.join(', ') || '').replace(/\s+/g, ' ').trim();
+  return (activity.command || title || activity.files?.join(', ') || activity.presentedFiles?.map(file => file.path).join(', ') || '').replace(/\s+/g, ' ').trim();
 }
 
 export function activityPresentation(activity: UiToolActivity, locale: Locale) {

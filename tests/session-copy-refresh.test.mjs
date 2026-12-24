@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -105,6 +105,45 @@ test('renaming from an outdated copy keeps the turns another window added', asyn
   await service.renameSession(path, 'Renamed', cwd);
   assert.deepEqual(branchOnDisk(), ['Q1', 'A1', 'Q2', 'A2']);
   assert.equal((await service.listSessions(cwd)).find((session) => session.path === path).name, 'Renamed');
+});
+
+test('a turn written after a move snapshot prevents retiring the source even without side chats', async t => {
+  const { service, cwd, path, elsewhere, otherHostWrites, branchOnDisk } = await harness(t);
+  await service.init({ cwd, sessionPath: path });
+  const target = await service.relocateSession(path, cwd, elsewhere);
+  await service.init({ cwd: elsewhere, sessionPath: target });
+  otherHostWrites(2);
+  await assert.rejects(service.prepareSessionDeletion(path, cwd), /原会话已更新/);
+  assert.deepEqual(branchOnDisk(), ['Q1', 'A1', 'Q2', 'A2']);
+  assert.ok(existsSync(target));
+});
+
+test('an empty draft saved by naming it cannot recreate a deleted file without its header', async t => {
+  const { service, cwd } = await harness(t);
+  await service.init({ cwd, fresh: true });
+  const path = service.getSnapshot().sessionPath;
+  await service.renameSession(path, 'Empty', cwd);
+  unlinkSync(path);
+  await assert.rejects(service.renameSession(path, 'No resurrection', cwd), /移动或删除/);
+  assert.equal(existsSync(path), false);
+});
+
+test('reopening refreshes a read-only queue preview even when the transcript never changed', async t => {
+  const { service, cwd, path } = await harness(t);
+  await service.init({ cwd, sessionPath: path });
+  const first = service.active;
+  const other = new (service.constructor)();
+  t.after(() => other.dispose());
+  await other.init({ cwd, sessionPath: path });
+  const id = 'other-window-input';
+  other.active.inputQueue.begin({ id, sessionId: service.getSnapshot().sessionId, text: 'pending' });
+  await service.switchSession(path);
+  assert.notEqual(service.active, first);
+  assert.equal(service.active.inputQueue.receipt(id).state, 'recovered');
+  other.active.inputQueue.fail(id, new Error('not sent'));
+  await service.switchSession(path);
+  assert.equal(service.active.inputQueue.receipt(id).state, 'failed');
+  assert.equal(service.getSnapshot().queuedCount, 0);
 });
 
 test('the last entry is found behind a large line and unusable tails are ignored', (t) => {

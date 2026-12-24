@@ -26,6 +26,16 @@ import {
 } from '../packages/ui/src/workbenchTabs.ts';
 import * as workbenchTabsModule from '../packages/ui/src/workbenchTabs.ts';
 
+test('presented files and HTML tabs stay distinct from same-name links with external fallback candidates', () => {
+	for (const [open, path] of [[openHtmlWorkbenchTab, 'index.html'], [openResultFileWorkbenchTab, 'report.md']]) {
+		const target = { cwd: '/demo', path, candidates: ['/elsewhere/' + path] };
+		const original = open(createInitialWorkbenchTabs(), target);
+		const delivered = open(original, { ...target, presented: true });
+		assert.notEqual(getActiveWorkbenchTab(original).target.presented, true);
+		assert.deepEqual(getActiveWorkbenchTab(delivered).target, { cwd: target.cwd, path, presented: true });
+	}
+});
+
 test('normalizeWebUrlInput distinguishes web addresses from source file names and unsafe schemes', () => {
 	assert.equal(normalizeWebUrlInput('https://example.com/docs'), 'https://example.com/docs');
 	assert.equal(normalizeWebUrlInput('http://localhost:5173/app'), 'http://localhost:5173/app');

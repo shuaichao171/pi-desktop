@@ -26,13 +26,14 @@
  */
 
 import { execFileSync, spawn, type ChildProcess, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process';
-import { openSync, closeSync, readFileSync, readSync, existsSync, mkdirSync, renameSync, writeFileSync, statSync, unlinkSync } from 'node:fs';
+import { openSync, closeSync, readFileSync, readSync, existsSync, mkdirSync, statSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { uptime } from 'node:os';
 import { join, dirname } from 'node:path';
 import { Type, type Static } from 'typebox';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { UiBackgroundTask } from '@pidesktop/shared';
+import { atomicInputJson } from './attachmentStore.ts';
 
 /** Per-session concurrent background task cap. */
 export const MAX_BACKGROUND_TASKS_PER_SESSION = 8;
@@ -83,8 +84,11 @@ export interface BackgroundTaskRecord {
 	/** True when the exit was detected by pid polling after a host restart (exit code unknowable). */
 	exitedOffline?: boolean;
 	status: BackgroundTaskStatus;
-	/** Set once the completion notification has been prompted into the session. */
+	/** True only once a user entry for this batch is in the session log. */
 	delivered?: boolean;
+	/** Also the durable input queue id. Legacy delivered records have no id. */
+	notificationId?: string;
+	notificationCancelled?: boolean;
 	/** Guard marker: task was already settled; used to keep records idempotent. */
 	settled?: boolean;
 }
@@ -92,11 +96,15 @@ export interface BackgroundTaskRecord {
 /** Hooks into the owning session service; installed on session attach. */
 export interface BackgroundSessionHooks {
 	/** Inject the synthetic user message (self-invoked turn). */
-	prompt(text: string): Promise<void>;
+	prompt(text: string, notificationId: string): Promise<void>;
 	/** True when the session can start a new run now. */
 	isIdle(): boolean;
 	/** Queue the notification into the run in progress as a steering message (same turn, no extra wake). */
-	steer?(text: string): Promise<void>;
+	steer?(text: string, notificationId: string): Promise<void>;
+	/** Asynchronous senders confirm an append separately from accepting an input. */
+	receipt(notificationId: string): 'written' | 'queued' | 'cancelled' | 'missing';
+	/** Exclude stale views while claiming a batch or reconciling its receipt. */
+	acquireWrite?(): () => void;
 	/** True when a run is in progress and can take a steering message now. */
 	isRunning?(): boolean;
 	/** Live UI system notice (does not persist in the transcript). */
@@ -120,6 +128,7 @@ export function toUiBackgroundTask(record: BackgroundTaskRecord): UiBackgroundTa
 		...(record.exitedOffline ? { exitedOffline: record.exitedOffline } : {}),
 		status: record.status,
 		...(record.delivered !== undefined ? { delivered: record.delivered } : {}),
+		...(record.notificationCancelled ? { notification: 'cancelled' } : record.notificationId && !record.delivered ? { notification: 'queued' } : {}),
 	};
 }
 
@@ -148,12 +157,20 @@ function readRegistry(path: string): BackgroundTaskRecord[] {
 function writeRegistry(path: string, records: BackgroundTaskRecord[]): void {
 	try {
 		mkdirSync(dirname(path), { recursive: true });
-		const tmp = `${path}.tmp`;
-		writeFileSync(tmp, JSON.stringify(records, null, '\t'), 'utf8');
-		renameSync(tmp, path);
+		atomicInputJson(path, records);
 	} catch {
 		// Registry persistence is best-effort; in-memory state stays authoritative.
 	}
+}
+
+function finished(record: BackgroundTaskRecord): boolean {
+	return !!(record.delivered || record.notificationCancelled);
+}
+
+/** The batch id lives on the local user message, outside provider-visible text. */
+export function backgroundNotificationId(message: unknown): string | undefined {
+	if (!message || typeof message !== 'object' || !('role' in message) || message.role !== 'user') return;
+	if ('desktopBackgroundNotificationId' in message && typeof message.desktopBackgroundNotificationId === 'string') return message.desktopBackgroundNotificationId;
 }
 
 export function isPidAlive(pid: number): boolean {
@@ -397,7 +414,7 @@ export class BackgroundTaskManager {
 	/** Restart delivery of settled-but-undelivered tasks with a fresh retry budget. */
 	private rearmPending(sessionId: string, delayMs: number): void {
 		for (const task of this.tasks.values()) {
-			if (task.record.sessionId !== sessionId || task.record.status === 'running' || task.record.delivered) continue;
+			if (task.record.sessionId !== sessionId || task.record.status === 'running' || finished(task.record)) continue;
 			task.deliverStartedAt = undefined;
 			task.deliverAttempts = 0;
 			task.promptFailures = 0;
@@ -460,7 +477,15 @@ export class BackgroundTaskManager {
 		tracked.pollTimer = undefined;
 		if (tracked.stopPollTimer) clearTimeout(tracked.stopPollTimer);
 		tracked.stopPollTimer = undefined;
-		this.persist(tracked);
+		// Another host may already have observed this PID's exit and claimed its result.
+		// If it owns the writer, let the delivery retry reconcile the terminal state.
+		let release: (() => void) | undefined;
+		try {
+			release = this.hooks.get(tracked.record.sessionId)?.acquireWrite?.();
+			this.persist(tracked);
+		} catch {
+			// The ordinary delivery attempt below also checks ownership and reports persistent failures.
+		} finally { release?.(); }
 		this.emitChange(tracked.record.sessionId);
 		this.scheduleDelivery(taskId, 0);
 		return tracked.record;
@@ -471,8 +496,11 @@ export class BackgroundTaskManager {
 		const path = registryFile(sessionDir, sessionId);
 		if (!existsSync(path)) return;
 		const records = readRegistry(path);
+		const pendingIds = new Set<string>();
 		let added = false;
 		for (const record of records) {
+			if (record.sessionId !== sessionId) continue;
+			if (record.notificationId && !finished(record)) pendingIds.add(record.notificationId);
 			if (this.tasks.has(record.taskId)) continue;
 			added = true;
 			const tracked: TrackedTask = { record, registryPath: path };
@@ -492,11 +520,13 @@ export class BackgroundTaskManager {
 				} else {
 					void this.settle(record.taskId, null, { offline: true });
 				}
-			} else if (!record.delivered) {
+			} else if (!finished(record) && !record.notificationId) {
 				// Finished while the session was away: deliver now that hooks exist.
 				this.scheduleDelivery(record.taskId, 1000);
 			}
 		}
+		// Reconcile before exposing recovery controls for an input already in the transcript.
+		if (!this.delivering.has(sessionId)) for (const id of pendingIds) this.reconcile(sessionId, id, true);
 		if (added) this.emitChange(sessionId);
 	}
 
@@ -505,14 +535,21 @@ export class BackgroundTaskManager {
 		const path = registryFile(sessionDir, sessionId);
 		if (!existsSync(path)) return;
 		const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+		if (!readRegistry(path).some(record => finished(record) && (record.endedAt ?? 0) < cutoff)) return;
+		let release: (() => void) | undefined;
+		try { release = this.hooks.get(sessionId)?.acquireWrite?.(); } catch { return; }
+		try { this.pruneHistory(path, cutoff, sessionId); } finally { release?.(); }
+	}
+
+	private pruneHistory(path: string, cutoff: number, sessionId: string): void {
 		const kept: BackgroundTaskRecord[] = [];
 		let pruned = false;
 		for (const record of readRegistry(path)) {
-			if (record.status === 'running' || !record.delivered || (record.endedAt ?? 0) >= cutoff) kept.push(record);
+			if (record.status === 'running' || !finished(record) || (record.endedAt ?? 0) >= cutoff) kept.push(record);
 			else {
 				removeTaskLog(path, record);
 				const tracked = this.tasks.get(record.taskId);
-				if (tracked?.record.delivered) {
+				if (tracked && finished(tracked.record)) {
 					this.tasks.delete(record.taskId);
 					pruned = true;
 				}
@@ -585,11 +622,20 @@ export class BackgroundTaskManager {
 
 	private persist(tracked: TrackedTask): void {
 		// 只去重同 taskId 的旧记录，其他 running/未投递记录必须保留。
-		const records = readRegistry(tracked.registryPath).filter((record) => record.taskId !== tracked.record.taskId);
+		const records = readRegistry(tracked.registryPath);
+		const index = records.findIndex(record => record.taskId === tracked.record.taskId);
+		if (index >= 0) {
+			const previous = records[index]!;
+			if (finished(previous) || previous.notificationId) {
+				Object.assign(tracked.record, previous);
+				return;
+			}
+			records.splice(index, 1);
+		}
 		records.push({ ...tracked.record });
 		// 超额时优先淘汰最早的历史记录（running/未投递的永不淘汰）。
 		while (records.length > 30) {
-			const index = records.findIndex((record) => record.status !== 'running' && record.delivered && record.taskId !== tracked.record.taskId);
+			const index = records.findIndex((record) => record.status !== 'running' && finished(record) && record.taskId !== tracked.record.taskId);
 			if (index === -1) break;
 			const [removed] = records.splice(index, 1);
 			removeTaskLog(tracked.registryPath, removed);
@@ -604,7 +650,7 @@ export class BackgroundTaskManager {
 	 */
 	private scheduleDelivery(taskId: string, delayMs: number): void {
 		const tracked = this.tasks.get(taskId);
-		if (!tracked || tracked.record.delivered) return;
+		if (!tracked || finished(tracked.record)) return;
 		if (tracked.deliverTimer) clearTimeout(tracked.deliverTimer);
 		tracked.deliverStartedAt ??= Date.now();
 		tracked.deliverTimer = setTimeout(() => { void this.deliver(taskId); }, delayMs);
@@ -613,31 +659,85 @@ export class BackgroundTaskManager {
 	/** Settled, undelivered tasks of a session, oldest first; `first` leads the batch. */
 	private undeliveredBatch(sessionId: string, first: TrackedTask): TrackedTask[] {
 		const others = [...this.tasks.values()]
-			.filter((task) => task !== first && task.record.sessionId === sessionId && task.record.status !== 'running' && !task.record.delivered)
+			.filter((task) => task !== first && task.record.sessionId === sessionId && task.record.status !== 'running' && !finished(task.record) && !task.record.notificationId)
 			.sort((a, b) => (a.record.endedAt ?? 0) - (b.record.endedAt ?? 0));
 		return [first, ...others];
 	}
 
-	private markDelivered(batch: TrackedTask[]): void {
-		for (const task of batch) {
+	/** Claim or conclude the entire batch with one atomic write, before changing any in-memory flags. */
+	private updateBatch(batch: TrackedTask[], id: string | undefined, state: 'queued' | 'written' | 'cancelled' | 'pending'): void {
+		const path = batch[0]!.registryPath;
+		const records = readRegistry(path);
+		const pending = new Map(batch.map(task => [task.record.taskId, task]));
+		const updates: [TrackedTask, BackgroundTaskRecord][] = [];
+		for (const record of records) {
+			const task = pending.get(record.taskId);
+			if (!task || record.sessionId !== task.record.sessionId) continue;
+			if (finished(record) || record.notificationId !== task.record.notificationId) {
+				Object.assign(task.record, record);
+				throw new Error('后台任务回执已变化，请重新打开会话');
+			}
+			if (record.status === 'running') Object.assign(record, task.record);
+			record.notificationId = id;
+			record.delivered = state === 'written';
+			if (state === 'cancelled') record.notificationCancelled = true;
+			updates.push([task, record]);
+		}
+		if (updates.length !== batch.length) throw new Error('后台任务记录不完整，未发送通知');
+		atomicInputJson(path, records);
+		for (const [task, record] of updates) {
+			Object.assign(task.record, record);
 			if (task.deliverTimer) clearTimeout(task.deliverTimer);
 			task.deliverTimer = undefined;
-			task.promptFailures = 0;
-			task.record.delivered = true;
-			this.persist(task);
 		}
-		if (batch.length > 0) this.emitChange(batch[0]!.record.sessionId);
+		this.emitChange(batch[0]!.record.sessionId);
+	}
+
+	/** Tag only synthetic input, before Pi appends the user message to the session. */
+	tagNotification(sessionId: string, id: string | undefined, message: object): void {
+		if (id?.startsWith('bg-notice-') && this.notificationBatch(sessionId, id).length) {
+			Object.assign(message, { desktopBackgroundNotificationId: id });
+		}
+	}
+
+	private notificationBatch(sessionId: string, id: string): TrackedTask[] {
+		return [...this.tasks.values()].filter(({ record }) => record.sessionId === sessionId && record.notificationId === id && !finished(record));
+	}
+
+	/** Called after append, queue removal or startup. Queue acceptance alone is not a receipt. */
+	reconcile(sessionId: string, id: string, recoverMissing = false): void {
+		if (!id.startsWith('bg-notice-')) return;
+		const batch = this.notificationBatch(sessionId, id);
+		const hooks = this.hooks.get(sessionId);
+		if (!batch.length || !hooks) return;
+		try {
+			const release = hooks.acquireWrite?.();
+			try {
+				const state = hooks.receipt(id);
+				if (state === 'written' || state === 'cancelled') this.updateBatch(batch, id, state);
+				else if (state === 'missing' && recoverMissing) {
+					this.updateBatch(batch, undefined, 'pending');
+					this.scheduleDelivery(batch[0]!.record.taskId, 0);
+				}
+			} finally { release?.(); }
+		} catch (error) {
+			hooks.notify('warning', `后台任务通知回执待核对：${String(error)}`);
+		}
 	}
 
 	private async deliver(taskId: string): Promise<void> {
 		const tracked = this.tasks.get(taskId);
-		if (!tracked || tracked.record.delivered) return;
+		if (!tracked || finished(tracked.record)) return;
 		const { record } = tracked;
 		const hooks = this.hooks.get(record.sessionId);
 		if (!hooks) return; // Session not loaded: stay pending in the registry.
 		// 同会话已有一次投递在等确认：它的批次可能已含本任务，稍后再看，避免重复投递。
 		if (this.delivering.has(record.sessionId)) {
 			this.scheduleDelivery(taskId, this.timing.retryFirstMs);
+			return;
+		}
+		if (record.notificationId) {
+			this.reconcile(record.sessionId, record.notificationId, true);
 			return;
 		}
 		this.delivering.add(record.sessionId);
@@ -667,23 +767,38 @@ export class BackgroundTaskManager {
 			// 注入当前轮时助手可能已读过日志，尾部给短一些；合并多个任务时总长度有上限。
 			const tailChars = notificationTailChars(steering ? 'steer' : 'wake', batch.length);
 			const entries = batch.map((task) => ({ record: task.record, tail: readOutputTail(task.record.logFile, tailChars) }));
+			const id = `bg-notice-${randomUUID()}`;
+			let release: (() => void) | undefined;
 			try {
-				if (steering) await hooks.steer!(buildNotificationMessage(entries, 'steer'));
+				release = hooks.acquireWrite?.();
+				this.updateBatch(batch, id, 'queued');
+				if (steering) await hooks.steer!(buildNotificationMessage(entries, 'steer'), id);
 				else {
-					await hooks.prompt(buildNotificationMessage(entries, 'wake'));
+					await hooks.prompt(buildNotificationMessage(entries, 'wake'), id);
 					// 只有真正唤醒成功才计入连续唤醒链；失败的尝试和注入当前轮都不消耗守卫额度。
 					this.wakeChain.set(record.sessionId, (this.wakeChain.get(record.sessionId) ?? 0) + 1);
 				}
-				this.markDelivered(batch);
+				this.reconcile(record.sessionId, id);
 				return;
 			} catch (error) {
+				if (record.notificationId === id && !finished(record)) {
+					// A rejection can follow a successful enqueue or append. Only an absent input can retry.
+					try {
+						if (hooks.receipt(id) !== 'missing') {
+							this.reconcile(record.sessionId, id);
+							return;
+						}
+						this.updateBatch(batch, undefined, 'pending');
+					}
+					catch (writeError) { hooks.notify('warning', `后台任务通知待核对：${String(writeError)}`); return; }
+				}
 				tracked.promptFailures = (tracked.promptFailures ?? 0) + 1;
 				if (tracked.promptFailures >= MAX_PROMPT_FAILURES) {
 					const reason = error instanceof Error ? error.message : String(error);
 					hooks.notify('warning', `后台任务 ${record.taskId} 的结果投递连续失败（${reason}），已保留，用户下次发消息时会自动补投。`);
 					return;
 				}
-			}
+			} finally { release?.(); }
 		} else if ((Date.now() - (tracked.deliverStartedAt ?? Date.now())) > this.timing.deliverBudgetMs) {
 			// 既不空闲也无法注入（切换会话、更新设置等）太久：搁置，等用户回来再补投。
 			hooks.notify('warning', `后台任务 ${record.taskId} 的结果长时间无法投递，已保留，用户下次发消息时会自动补投。`);

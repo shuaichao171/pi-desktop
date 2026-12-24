@@ -161,6 +161,9 @@
 }
 .pd-activity-disclosure.is-expanded { grid-template-rows: 1fr; opacity: 1; visibility: visible; pointer-events: auto; transition-delay: 0s; }
 .pd-activity-disclosure-inner { min-width: 0; min-height: 0; overflow: hidden; }
+.pd-activity-output mark[data-find-output-active] { color:var(--pd-brand-ink); background:var(--pd-brand); text-decoration:underline; }
+/* The jump measures the selected word once both disclosures are open. */
+.pd-conversation-turn.is-search-match .pd-activity-disclosure:has([data-find-output-active]) { transition:none; }
 .pd-thinking-activity { min-width: 0; margin-bottom: 4px; }
 .pd-thinking-content { margin: 3px 0 8px 23px; padding: 1px 0; }
 .pd-thinking-content .pd-thinking-markdown { max-height: 260px; overflow: auto; overscroll-behavior: auto; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); line-height: 1.8; }
@@ -221,6 +224,7 @@
 .pd-transcript-find-scopes { display: inline-flex; flex: 0 0 auto; gap: 2px; padding: 2px; border: 1px solid var(--pd-border-soft, var(--pd-border)); border-radius: var(--pd-radius-sm); }
 .pd-transcript-find-scopes button { padding: 1px 8px; border: 0; border-radius: var(--pd-radius-xs); background: transparent; color: var(--pd-text-weak); font-size: var(--pd-font-xs); cursor: pointer; }
 .pd-transcript-find-scopes button.is-active { background: var(--pd-selected); color: var(--pd-text); }
+.pd-transcript-find:has(.pd-transcript-find-scopes) { width:540px; }
 .pd-transcript-find-step:disabled { opacity: .35; cursor: default; }
 
 /* Delegations belong to the conversation: one quiet row and an indented activity rail. */
