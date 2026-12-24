@@ -719,6 +719,8 @@ export interface UiSessionRecord {
 export interface UiSessionRecords { rows: UiSessionRecord[]; before?: string; partialCount: number }
 export interface UiOutputRequest {
   sessionPath: string;
+  /** Do not substitute a preview for a full file that disappeared during paging or export. */
+  expectedPartial?: boolean;
   entryId?: string;
   toolCallId?: string;
   offset?: number;

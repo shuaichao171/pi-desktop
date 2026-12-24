@@ -32,7 +32,7 @@ export async function retainShellOutput(result: unknown, agentDir: string): Prom
 	} catch { return result; } // A failed secondary copy must never repeat a command.
 }
 
-type Output = { text: string; path?: string; partial: boolean };
+type Output = { text: string; path?: string; revision?: string; partial: boolean };
 async function output(message: { content: unknown; details?: unknown }, agentDir: string): Promise<Output> {
 	const details = object(message.details) ? message.details : {};
 	const record = details.desktopLog;
@@ -41,7 +41,7 @@ async function output(message: { content: unknown; details?: unknown }, agentDir
 		try {
 			const info = await lstat(path);
 			if (info.isFile() && info.size === record.bytes && info.size <= MAX_ARCHIVE && (await lstat(root)).isDirectory()) {
-				return { text: '', path, partial: false };
+				return { text: '', path, revision: [path, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(':'), partial: false };
 			}
 		} catch { /* Imported sessions may contain only the SDK preview. */ }
 	}
@@ -53,40 +53,65 @@ async function output(message: { content: unknown; details?: unknown }, agentDir
 function literal(query?: string) {
 	if (query === undefined || query === '') return;
 	if (typeof query !== 'string' || query.length > 256) throw new Error('查找内容限 256 个字符');
-	return new RegExp(query.replace(/[.*+?^$()|[\]\\]/g, '\\$&'), 'iu');
+	return new RegExp(query.replace(/[{}.*+?^$()|[\]\\]/g, '\\$&'), 'iu');
 }
 
+// Page offsets count UTF-16 units. Retain decoded boundaries only, so the
+// next page or clipboard chunk doesn't have to reread the entire log.
+type Checkpoint = { chars: number; bytes: number };
+const offsets = new Map<string, Checkpoint[]>();
 async function* chunks(source: Output, offset: number) {
-	if (source.path) {
-		let skipped = 0;
-		for await (const chunk of createReadStream(source.path, { encoding: 'utf8' })) {
-			const text = String(chunk);
-			if (skipped + text.length > offset) yield text.slice(Math.max(0, offset - skipped));
-			skipped += text.length;
+	if (!source.path || !source.revision) { yield source.text.slice(offset); return; }
+	const points = offsets.get(source.revision) ?? [{ chars: 0, bytes: 0 }];
+	offsets.delete(source.revision);
+	offsets.set(source.revision, points);
+	if (offsets.size > 16) offsets.delete(offsets.keys().next().value!);
+	let { chars, bytes } = points.findLast(point => point.chars <= offset)!;
+	for await (const chunk of createReadStream(source.path, { start: bytes, encoding: 'utf8', highWaterMark: 65536 })) {
+		const text = String(chunk);
+		const from = Math.max(0, offset - chars);
+		chars += text.length;
+		// Re-encoding a decoder replacement would give an unreliable byte position.
+		if (bytes >= 0) {
+			bytes = text.includes('\ufffd') ? -1 : bytes + Buffer.byteLength(text);
+			if (bytes > 0 && chars > points.at(-1)!.chars) points.push({ chars, bytes });
 		}
-	} else yield source.text.slice(offset);
+		if (from < text.length) yield text.slice(from);
+	}
+}
+
+function safeStart(text: string, index: number) {
+	return index > 0 && /[\uDC00-\uDFFF]/.test(text.charAt(index)) ? index - 1 : index;
 }
 
 /** UTF-16 offsets match renderer ranges. Keep the overlap when a match spans stream chunks. */
 async function readWindow(source: Output, offset: number, pattern: RegExp | undefined, size: number, current: () => boolean) {
-	let buffer = '', start = offset, hit: number | undefined;
-	for await (const piece of chunks(source, offset)) {
+	// Read one preceding code unit to preserve a surrogate pair on backwards paging.
+	let buffer = '', start = Math.max(0, offset - (pattern ? 65 : 1)), hit: number | undefined;
+	for await (const piece of chunks(source, start)) {
 		if (!current()) throw new Error('会话已切换');
 		buffer += piece;
 		if (pattern && hit === undefined) {
-			const found = pattern.exec(buffer);
+			const from = Math.max(0, offset - start);
+			const found = pattern.exec(buffer.slice(from));
 			if (!found) {
-				const discard = Math.max(0, buffer.length - 360);
+				const discard = safeStart(buffer, Math.max(0, buffer.length - 360));
 				start += discard;
 				buffer = buffer.slice(discard);
 				continue;
 			}
-			hit = start + found.index;
-			const discard = Math.max(0, found.index - 64);
+			hit = start + from + found.index;
+			const discard = safeStart(buffer, Math.max(0, hit - start - 64));
 			start += discard;
 			buffer = buffer.slice(discard);
 		}
-		if (buffer.length > size) break;
+		if (buffer.length > size + Math.max(0, offset - start)) break;
+	}
+	if (pattern && hit === undefined) return { text: '', offset, match: undefined, next: undefined };
+	if (!pattern && start < offset) {
+		const discard = safeStart(buffer, offset - start);
+		buffer = buffer.slice(discard);
+		start += discard;
 	}
 	const end = buffer.length > size && /[\uD800-\uDBFF]/.test(buffer.charAt(size - 1)) ? size - 1 : size;
 	return { text: buffer.slice(0, end), offset: start, match: hit, next: buffer.length > end ? start + end : undefined };
@@ -150,18 +175,27 @@ function selectOutput(entries: SessionEntry[], request: UiOutputRequest) {
 	return { id: entry.id, message: entry.message };
 }
 
+function verifySource(request: UiOutputRequest, source: Output, current: () => boolean) {
+	if (!current()) throw new Error('会话已切换');
+	if (request.expectedPartial !== undefined && source.partial !== request.expectedPartial) {
+		throw new Error('日志副本已变化，请返回列表重新打开');
+	}
+}
+
 export async function sessionOutput(manager: SessionManager, agentDir: string, request: UiOutputRequest, current: () => boolean): Promise<UiOutputPage> {
 	const { id, message } = selectOutput(manager.getBranch(), request);
 	const source = await output(message, agentDir);
+	verifySource(request, source, current);
 	const offset = request.offset ?? 0;
 	if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('日志位置无效');
 	const part = await readWindow(source, offset, literal(request.query), PAGE, current);
 	return { ...part, entryId: id, tool: message.toolName, partial: source.partial };
 }
 
-export async function exportOutput(manager: SessionManager, agentDir: string, request: UiOutputRequest, destination: string): Promise<void> {
+export async function exportOutput(manager: SessionManager, agentDir: string, request: UiOutputRequest, destination: string, current = () => true): Promise<void> {
 	const { message } = selectOutput(manager.getBranch(), request);
 	const source = await output(message, agentDir);
+	verifySource(request, source, current);
 	if (source.path) await copyFile(source.path, destination, constants.COPYFILE_EXCL);
 	else await writeFile(destination, source.text, { flag: 'wx', mode: 0o600 });
 }

@@ -177,6 +177,12 @@ test('an ACP conversation runs through AgentService: binding, transcript, lock, 
 		assert.equal(tool.status, 'done');
 		assert.ok(snapshot.messages.some((message) => message.systemKind === 'extension-notice' && /Run tests/.test(message.text)), 'the plan is kept as a notice');
 		assert.equal(snapshot.runs.at(-1).status, 'completed');
+		const run = snapshot.runs.at(-1);
+		const stats = service.getSessionStats({ sessionId: snapshot.sessionId, sessionPath: path, trace: run.id });
+		assert.equal(stats.details.turns[0].trigger, 'user');
+		assert.equal(stats.details.turns[0].steps[0].kind, 'user');
+		assert.equal(stats.timing.durationMs, run.finishedAt - run.startedAt);
+		assert.equal(stats.details.context, undefined);
 		assert.equal(dialogs.length, 1);
 		assert.equal(dialogs[0].approval.command, 'npm test');
 		assert.deepEqual(dialogs[0].approval.scopes, ['once', 'session']);

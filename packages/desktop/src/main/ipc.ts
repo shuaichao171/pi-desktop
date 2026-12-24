@@ -2518,6 +2518,7 @@ export function registerIpc(options: {
 	function validateOutputRequest(request: UiOutputRequest) {
 		validateRecordRequest(request);
 		if (!(request.entryId ? validLogKey(request.entryId) : validLogKey(request.toolCallId)) ||
+			request.expectedPartial !== undefined && typeof request.expectedPartial !== 'boolean' ||
 			request.offset !== undefined && (!Number.isSafeInteger(request.offset) || request.offset < 0)) throw new Error('工具输出参数无效');
 	}
 	handleRendererInvoke(IPC_CHANNELS.sessionRecords, (event, request: UiSessionRecordQuery) => {
@@ -2681,8 +2682,10 @@ export function registerIpc(options: {
 		const pending = await prepareSideChatsForMove({ cwd: owner, sessionId });
 		if (pending) return pending;
 		const moveId = randomUUID();
-		const moved = await agentService.relocateSession(source, owner, project, moveId);
+		// A reload keeps WebContents alive but discards the renderer awaiting the copy.
+		let interrupted = false;
 		const abandon = () => {
+			interrupted = true;
 			if (movingParents.get(sessionId)?.moveId !== moveId) return;
 			releaseMovingParent(source);
 			void agentService.abandonSessionMove(moveId).catch(error => console.error('Failed to close the interrupted move:', error));
@@ -2692,15 +2695,18 @@ export function registerIpc(options: {
 			event.sender.removeListener?.('render-process-gone', abandon);
 			event.sender.removeListener?.('did-start-loading', abandon);
 		};
-		movingParents.set(sessionId, { source, target: moved, cwd: owner, moveId, detach });
 		event.sender.once?.('destroyed', abandon);
 		event.sender.once?.('render-process-gone', abandon);
 		event.sender.once?.('did-start-loading', abandon);
 		try {
-			if (event.sender.isDestroyed()) throw new Error('会话转移时窗口已关闭');
+			if (event.sender.isDestroyed() || event.senderFrame !== win.webContents.mainFrame) throw new Error('会话转移时窗口已关闭或刷新');
+			const moved = await agentService.relocateSession(source, owner, project, moveId);
+			movingParents.set(sessionId, { source, target: moved, cwd: owner, moveId, detach });
+			if (interrupted || event.sender.isDestroyed()) throw new Error('会话转移时窗口已关闭或刷新');
 			await registerMovedSession(source, owner, moved, project);
+			if (interrupted) throw new Error('会话转移时窗口已关闭或刷新');
 			return { path: moved, cwd: project, moveId };
-		} catch (error) { abandon(); throw error; }
+		} catch (error) { detach(); abandon(); throw error; }
 	}));
 	async function registerMovedSession(source: string, owner: string, moved: string, project: string) {
 		const activePath = (await agentService.getSnapshot()).sessionPath;

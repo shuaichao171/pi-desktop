@@ -8,7 +8,7 @@ import { SessionManager, createBashToolDefinition } from '@earendil-works/pi-cod
 import { withShellRunTracking } from '../packages/agent/src/shellInterrupt.ts';
 import { exportOutput, retainShellOutput, sessionOutput, sessionRecords } from '../packages/agent/src/sessionRecords.ts';
 import { presentationWorkspace } from '../packages/agent/src/presentFiles.ts';
-import { autoResumeEnabled, pendingInterrupted, rememberInterrupted, storeAutoResume } from '../packages/ui/src/recordPanel.ts';
+import { autoResumeEnabled, dismissInterruption, interruptionDismissed, pendingInterrupted, rememberInterrupted, storeAutoResume } from '../packages/ui/src/recordPanel.ts';
 
 async function workspace(t) {
   const temp = await realpath(tmpdir());
@@ -83,6 +83,11 @@ test('full shell output survives temp cleanup and searchable chunks do not lose 
   assert.equal(await readFile(destination, 'utf8'), text);
   await assert.rejects(exportOutput(manager, root, {entryId}, destination), {code:'EEXIST'});
   await unlink(join(root, 'desktop-tool-outputs', result.details.desktopLog.id + '.log'));
+  const stillFull = {entryId, expectedPartial:false};
+  await assert.rejects(sessionOutput(manager, root, stillFull, current), /副本已变化/);
+  const partialPath = join(root, 'incomplete.txt');
+  await assert.rejects(exportOutput(manager, root, stillFull, partialPath), /副本已变化/);
+  await assert.rejects(lstat(partialPath), {code:'ENOENT'});
   const fallback = await sessionOutput(manager, root, {entryId}, current);
   assert.equal(fallback.partial, true);
   assert.equal(fallback.text, 'SDK tail');
@@ -124,6 +129,58 @@ test('delivery list preserves turn, flags missing or moved files and supports li
   assert.equal((await sessionRecords(manager, root, {kind:'deliveries', turn:1}, current)).rows.length, 2);
 });
 
+test('search context and backwards navigation never start with half a UTF-16 character', async t => {
+  const { manager, root, append } = await workspace(t);
+  const entryId = append('unicode', '😀' + 'a'.repeat(63) + 'needle' + '字'.repeat(40000));
+  const { rows } = await sessionRecords(manager, root, { ...outputs, query:'needle' }, current);
+  assert.equal(rows[0].snippet.isWellFormed(), true);
+  const hit = await sessionOutput(manager, root, {entryId, query:'needle'}, current);
+  assert.equal(hit.text.isWellFormed(), true);
+  assert.equal(hit.offset + hit.text.indexOf('needle'), hit.match);
+  const previous = await sessionOutput(manager, root, {entryId, offset:1}, current);
+  assert.equal(previous.text.isWellFormed(), true);
+  assert.equal(previous.offset, 0);
+});
+
+test('log search treats braces literally and continues at the requested occurrence with context', async t => {
+  const { manager, root, append } = await workspace(t);
+  const query = 'a{2}';
+  const text = 'aa … ' + query + ' … ' + query;
+  const entryId = append('literal', text);
+  const first = await sessionOutput(manager, root, {entryId, query}, current);
+  assert.equal(first.match, text.indexOf(query));
+  const second = await sessionOutput(manager, root, {entryId, query, offset:first.match + query.length}, current);
+  assert.equal(second.match, text.lastIndexOf(query));
+  assert.equal(second.text, text);
+  const brace = await sessionRecords(manager, root, { ...outputs, query:'{' }, current);
+  assert.equal(brace.rows[0].match, text.indexOf('{'));
+});
+
+test('reading sequential archived pages preserves the last character and backwards jumps across UTF-8 blocks', async t => {
+  const { manager, root, append } = await workspace(t);
+  const text = 'a'.repeat(65535) + '🔥' + '中文😺'.repeat(65000) + 'tail';
+  const file = join(tmpdir(), 'pi-bash-' + randomBytes(8).toString('hex') + '.log');
+  await writeFile(file, text, {flag:'wx'});
+  let result;
+  try { result = await retainShellOutput({details:{fullOutputPath:file}}, root); }
+  finally { await unlink(file); }
+  const entryId = append('many', 'tail', result.details);
+  let offset = 0;
+  do {
+    const part = await sessionOutput(manager, root, { entryId, offset }, current);
+    assert.equal(part.text.isWellFormed(), true);
+    assert.equal(part.offset, offset);
+    assert.ok(part.text === text.slice(offset, offset + part.text.length));
+    if (!part.next) assert.equal(offset + part.text.length, text.length);
+    offset = part.next;
+  } while (offset !== undefined);
+  for (const start of [text.length - 100, 65536, 40000, 0]) {
+    const page = await sessionOutput(manager, root, {entryId,offset:start}, current);
+    assert.equal(page.text.isWellFormed(), true);
+    assert.ok(page.text === text.slice(page.offset, page.offset + page.text.length));
+  }
+});
+
 test('manual recovery keeps unresolved conversations without automatically replaying or duplicating them', t => {
   const data = new Map();
   Object.defineProperty(globalThis, 'localStorage', { configurable:true, value: { getItem: key=>data.get(key), setItem: (k,v)=>data.set(k,v) } });
@@ -134,6 +191,8 @@ test('manual recovery keeps unresolved conversations without automatically repla
   assert.equal(autoResumeEnabled(), false);
   rememberInterrupted([entry,entry]);
   assert.deepEqual(pendingInterrupted(), [entry]);
-  rememberInterrupted([], [entry]);
+  dismissInterruption(entry, 'run-1');
   assert.deepEqual(pendingInterrupted(), []);
+  assert.equal(interruptionDismissed('run-1'), true);
+  assert.equal(interruptionDismissed('run-2'), false);
 });

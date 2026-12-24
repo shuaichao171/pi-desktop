@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { backgroundTaskManager as bg, toUiBackgroundTask } from '../packages/agent/src/backgroundTasks.ts';
+import { BackgroundTaskManager, backgroundTaskManager as bg, toUiBackgroundTask } from '../packages/agent/src/backgroundTasks.ts';
 import { LOG_WINDOW_BYTES } from '../packages/agent/src/backgroundTaskDetails.ts';
 
 async function waitFor(predicate) {
@@ -60,8 +60,95 @@ async function fixture(t) {
 			logFile => { writeFileSync(logFile, ''); return { child, pid: process.pid }; });
 		return { record, finish: () => child.emit('exit', 0) };
 	};
-	return { cwd, target, id, session, service, path, scope, start, idle, stream };
+	const restart = async () => {
+		await service.dispose();
+		bg.clear();
+		service = new AgentService();
+		await service.init({ cwd, sessionPath: path });
+		service.active.runtime.session.agent.streamFunction = stream;
+		return service;
+	};
+	return { cwd, target, id, session, service, path, scope, start, idle, stream, restart };
 }
+
+test('restart preserves the consecutive automatic wake limit until a real user message', async t => {
+	const { service, scope, start, id, idle, restart } = await fixture(t);
+	service.backgroundTaskPolicy(scope, { mode: 'auto', maxWakes: 1 });
+	const first = start();
+	first.finish();
+	await waitFor(() => first.record.delivered && idle());
+	const reopened = await restart();
+	assert.equal(bg.wakeChainCount(id), 1);
+	const second = start();
+	second.finish();
+	await sleep(60);
+	assert.equal(second.record.notificationId, undefined);
+	await reopened.submitInput({ id: 'reset-after-restart', sessionId: id, text: 'continue' });
+	await waitFor(() => second.record.delivered && idle());
+});
+
+test('changing the policy also processes results left by another host while paused', async t => {
+	const { service, scope, id, cwd, session } = await fixture(t);
+	service.backgroundTaskPolicy(scope, { mode: 'paused', maxWakes: 1 });
+	const other = new BackgroundTaskManager();
+	const child = new EventEmitter();
+	const task = other.start({ sessionId: id, sessionDir: session.sessionManager.getSessionDir(), cwd, command: 'test' },
+		() => ({ child, pid: process.pid }));
+	bg.adopt(id, session.sessionManager.getSessionDir());
+	assert.equal(service.getSnapshot().backgroundTasks[0].status, 'running');
+	child.emit('exit', 7);
+	other.clear();
+	service.backgroundTaskPolicy(scope, { mode: 'notify', maxWakes: 1 });
+	await waitFor(() => service.getSnapshot().backgroundTasks[0]?.notification === 'notified');
+	const current = service.getSnapshot().backgroundTasks.find(row => row.taskId === task.taskId);
+	assert.equal(current?.exitCode, 7);
+});
+
+test('a late offline poll preserves a known failure saved by the original host', t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-bg-owners-'));
+	const owner = new BackgroundTaskManager(), viewer = new BackgroundTaskManager();
+	t.after(() => { owner.clear(); viewer.clear(); rmSync(root, { recursive: true }); });
+	const child = new EventEmitter();
+	const task = owner.start({ sessionId: 'test', sessionDir: root, cwd: root, command: 'test' }, () => ({ child, pid: process.pid }));
+	viewer.adopt('test', root);
+	child.emit('exit', 7);
+	viewer.settle(task.taskId, null, { offline: true });
+	viewer.clear();
+	viewer.adopt('test', root);
+	const [result] = viewer.currentRecords('test');
+	assert.equal(result.exitCode, 7);
+	assert.equal(result.status, 'failed');
+	assert.equal(result.exitedOffline, undefined);
+});
+
+test('a brief writer conflict retries a notification and capped history forgets deleted logs', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-bg-rotation-'));
+	const manager = new BackgroundTaskManager({ retryFirstMs: 5, retryMaxMs: 10 });
+	t.after(() => { manager.clear(); rmSync(root, { recursive: true }); });
+	const sessionId = 'test';
+	const dir = join(root, '.pi-desktop-background-tasks');
+	mkdirSync(dir);
+	const saved = Array.from({ length: 30 }, (_, i) => {
+		const taskId = 'bg-' + i.toString(16).padStart(8, '0');
+		const logFile = join(dir, taskId + '.log');
+		writeFileSync(logFile, '');
+		return { sessionId, taskId, startedAt: i, endedAt: i + 1, status: 'completed', delivered: true, logFile };
+	});
+	writeFileSync(join(dir, 'test.json'), JSON.stringify(saved));
+	let lockAttempts = 0;
+	manager.attach(sessionId, {
+		isIdle: () => true, notify() {}, receipt: () => 'missing', policy: () => ({ mode: 'notify', maxWakes: 1 }),
+		acquireWrite() { if (++lockAttempts === 2) throw new Error('busy'); return () => {}; },
+		prompt: async () => assert.fail('notification must not start a request'),
+	});
+	manager.adopt(sessionId, root);
+	const child = new EventEmitter();
+	const record = manager.start({ sessionId, sessionDir: root, cwd: root, command: 'test' }, () => ({ child, pid: process.pid }));
+	child.emit('exit', 0);
+	assert.equal(existsSync(saved[0].logFile), false);
+	assert.equal(manager.currentRecords(sessionId).length, 30);
+	await waitFor(() => record.notifiedOnly);
+});
 
 test('relocating rejects a running task and leaves the new copy subscribed after retiring the source', async t => {
 	const { service, path, cwd, target, start, stream, scope } = await fixture(t);

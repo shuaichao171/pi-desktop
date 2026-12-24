@@ -47,6 +47,20 @@ test('stats reads fold the exact SDK suffix, reuse idle and running samples, and
   check(next, 3300);
   finish(manager, next);
   manager.appendUsage('test', 'example', 'model', usage);
+  // One sample can span several ends, retries and a new live follow-up.
+  const failed = run('failed', 3700);
+  mark(manager, failed);
+  manager.appendMessage({ ...reply(), stopReason:'error' });
+  mark(manager, { ...failed, status:'failed', finishedAt:3850 });
+  const followUp = run('followUp', 4000);
+  mark(manager, followUp);
+  manager.appendMessage(user());
+  manager.appendMessage({ ...reply(), stopReason:'error' });
+  manager.appendCompaction('summary', null, 100, undefined, false, usage);
+  manager.appendMessage(reply());
+  check(followUp, 4150);
+  manager.appendMessage({ role:'toolResult', toolName:'read',toolCallId:'tool',content:[],isError:true,timestamp:4200 });
+  mark(manager, { ...followUp, status:'cancelled', finishedAt:4300 });
   check();
   for (let i = 0; i < 10; ++i) check();
   assert.deepEqual([scans,branches], [1,1]);
@@ -59,6 +73,38 @@ test('stats reads fold the exact SDK suffix, reuse idle and running samples, and
   manager.appendMessage(user());
   check();
   assert.deepEqual([scans,branches], [3,3]);
+});
+
+test('a previously billed descendant cannot stand in for a new sibling between polls', () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  const root = manager.appendMessage(user());
+  const old = manager.appendMessage(reply());
+  manager.branch(root);
+  const session = { sessionManager:manager, sessionId:manager.getSessionId(), getContextUsage() {},
+    getSessionStats() { return AgentSession.prototype.getSessionStats.call(this); } };
+  const cache = new SessionMetricsCache();
+  cache.read(session, null);
+  manager.appendMessage(user());
+  manager.branch(old);
+  const { contextUsage, sessionFile, ...expected } = session.getSessionStats();
+  assert.deepEqual(cache.read(session, null, 6000), { ...expected, timing:sessionTiming(manager.getBranch(), null, 6000) });
+});
+
+test('missing start records never charge the previous run to a new live request', () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  const session = { sessionManager:manager, sessionId:manager.getSessionId(), getContextUsage() {},
+    getSessionStats() { return AgentSession.prototype.getSessionStats.call(this); } };
+  const cache = new SessionMetricsCache();
+  const first = run('first'), next = run('missing', 3000);
+  mark(manager, first);
+  manager.appendMessage(reply());
+  cache.read(session, first, 1300);
+  finish(manager, first);
+  // The tracker reports a live request even if writing its marker failed.
+  manager.appendMessage(user());
+  assert.deepEqual(cache.read(session, next, 3200).timing, sessionTiming(manager.getBranch(), next, 3200));
+  manager.appendMessage(reply());
+  assert.deepEqual(cache.read(session, next, 3300).timing, sessionTiming(manager.getBranch(), next, 3300));
 });
 
 test('statistics page older turns and steps by stable turn id without returning input, logs or tool arguments', () => {
@@ -90,12 +136,16 @@ test('detailed context counts only selected input, splits user attachments and r
   manager.appendCompaction('summary', null, 1600);
   const session = {
     sessionManager:manager, sessionId:manager.getSessionId(), sessionFile:undefined, systemPrompt:'abcdefghi',
-    messages:[{ ...user(),content:'abcd----attachment' }, { role:'toolResult',content:[{type:'text',text:'tool output'}] }],
+    messages:[{ ...user(),content:'abcd----attachment' }, { role:'toolResult',content:[{type:'text',text:'tool output'}] },
+      { role:'bashExecution',command:'echo hidden',output:'hidden',excludeFromContext:true }],
   };
   const request = { sessionId:session.sessionId, sessionPath:null };
   const usage = { tokens:null, percent:null, contextWindow:12000 };
   const read = () => statsDetails(session,null,request,usage,'----').context;
   assert.deepEqual(read().estimate, { system:3, messages:1, attachments:4, tools:3 });
+  session.messages.unshift({ role:'system',content:'',timestamp:1,sections:{ task:'old task',note:'obsolete' } });
+  session.messages.push({ role:'system',content:'',timestamp:2,sections:{ task:'now',note:null } });
+  assert.equal(read().estimate.system, 1, 'overwritten and removed sections no longer count');
   assert.deepEqual(read().compaction, { before:1600 });
   manager.appendMessage({...reply(),stopReason:'error'});
   assert.deepEqual(read().compaction, { before:1600 });

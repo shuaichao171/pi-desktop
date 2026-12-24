@@ -12,9 +12,9 @@ import './sessionRecords.css';
 const errorText = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
 const CHUNK = 32768;
 
-function highlighted(text: string, query: string) {
+function highlighted(text: string, query: string, position?: number) {
 	if (!query) return text;
-	const index = text.search(new RegExp(query.replace(/[.*+?^$()|[\]\\]/g, '\\$&'), 'iu'));
+	const index = position ?? text.search(new RegExp(query.replace(/[{}.*+?^$()|[\]\\]/g, '\\$&'), 'iu'));
 	return index < 0 ? text : <>{text.slice(0, index)}<mark>{text.slice(index, index + query.length)}</mark>{text.slice(index + query.length)}</>;
 }
 
@@ -39,7 +39,7 @@ function OutputReader({ request, initialQuery, back }: { request: UiOutputReques
 		void run(async () => {
 			if (!bridge?.getSessionOutput) throw new Error(en ? 'Log unavailable' : '无法读取日志');
 			const seq = generation.current;
-			const key = page ? { sessionPath: request.sessionPath, entryId: page.entryId } : request;
+			const key = page ? { sessionPath: request.sessionPath, entryId: page.entryId, expectedPartial: page.partial } : request;
 			let result = await bridge.getSessionOutput({ ...key, offset, query: needle });
 			if (seq !== generation.current) return;
 			if (needle && result.match === undefined && offset > 0) {
@@ -72,7 +72,7 @@ function OutputReader({ request, initialQuery, back }: { request: UiOutputReques
 		const seq = generation.current;
 		while (offset !== undefined) {
 			if (offset >= 8 * 1024 * 1024) throw new Error(en ? 'Use Export for logs over 8M characters.' : '日志超过 800 万字符，请使用导出。');
-			const part: UiOutputPage = await bridge.getSessionOutput({ sessionPath: request.sessionPath, entryId: page.entryId, offset });
+			const part: UiOutputPage = await bridge.getSessionOutput({ sessionPath: request.sessionPath, entryId: page.entryId, offset, expectedPartial: page.partial });
 			if (generation.current !== seq) return;
 			parts.push(part.text);
 			offset = part.next;
@@ -87,7 +87,7 @@ function OutputReader({ request, initialQuery, back }: { request: UiOutputReques
 			<span className="pd-record-spacer" />
 			<button disabled={!page || busy} onClick={() => void run(copy)}>{en ? 'Copy all' : '复制全文'}</button>
 			<button disabled={!page || busy || !bridge?.exportSessionOutput} onClick={() => void run(async () => {
-				if (page && await bridge?.exportSessionOutput?.({ sessionPath: request.sessionPath, entryId: page.entryId })) setNotice(en ? 'Exported' : '已导出');
+				if (page && await bridge?.exportSessionOutput?.({ sessionPath: request.sessionPath, entryId: page.entryId, expectedPartial: page.partial })) setNotice(en ? 'Exported' : '已导出');
 			})}>{en ? 'Export' : '导出'}</button>
 		</div>
 		<form className="pd-record-controls" onSubmit={event => {
@@ -98,7 +98,7 @@ function OutputReader({ request, initialQuery, back }: { request: UiOutputReques
 			<button disabled={busy || !query}>{en ? 'Find next' : '查找下一处'}</button>
 		</form>
 		{page?.partial && <p className="pd-record-warning">{en ? 'Only the saved portion is available.' : '完整副本不可用，查看、复制和导出仅包含已保存片段。'}</p>}
-		<pre tabIndex={0} ref={pre}>{page ? highlighted(page.text, selected) : ''}</pre>
+		<pre tabIndex={0} ref={pre}>{page ? highlighted(page.text, selected, page.match === undefined ? undefined : page.match - page.offset) : ''}</pre>
 		<div className="pd-record-controls">
 			<span role="status">{busy ? (en ? 'Reading…' : '处理中…') : notice || (page ? (page.offset + 1).toLocaleString() + '–' + (page.offset + page.text.length).toLocaleString() : '')}</span>
 			<span className="pd-record-spacer" />
@@ -135,11 +135,16 @@ function RecordList({ tab, path, initial }: { tab: 'outputs' | 'deliveries'; pat
 		finally { if (id === generation.current) setBusy(false); }
 	}
 	useEffect(() => {
-		if (!request && !data) void load(query);
+		// The reader only hides this list. Keep an earlier-page request alive
+		// until it completes or the list itself leaves the session.
+		if (!request) void load(query);
 		return () => { generation.current++; };
-	}, [bridge, path, request]);
+	}, [bridge, path]);
 	if (!path || !bridge?.getSessionRecords) return <p>{en ? 'No saved records yet.' : '此会话暂无已保存的记录。'}</p>;
-	if (request) return <OutputReader request={request} initialQuery={query} back={() => setRequest(null)} />;
+	if (request) return <OutputReader request={request} initialQuery={query} back={() => {
+		setRequest(null);
+		if (!data && !busy) void load(query);
+	}} />;
 	const placeholder = files ? (en ? 'File name, extension or description' : '按文件名、扩展名或说明筛选') : (en ? 'Search all saved output in this branch' : '搜索当前分支的全部工具日志');
 	return <>
 		<form className="pd-record-controls" onSubmit={event => { event.preventDefault(); void load(input.trim()); }}>

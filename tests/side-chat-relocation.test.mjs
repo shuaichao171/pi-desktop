@@ -222,7 +222,53 @@ test('a duplicated transcript in the same project keeps the side chats', async t
 	assert.equal(existsSync(first.sessionPath), true);
 });
 
+test('a pending input in a different window stops the move before publishing any copies', async t => {
+	const { cwd, project, main, source, target, first, targetDir, create } = await setup(t);
+	const other = create();
+	await other.init({ cwd, sessionPath: source });
+	const id = 'reserved-before-move';
+	other.active.inputQueue.begin({ id, sessionId: other.getSnapshot().sessionId, text: 'pending' });
+	await assert.rejects(main.relocateSession(source, cwd, project, moveId), /输入队列/);
+	assert.equal(existsSync(target), false);
+	assert.equal(existsSync(join(targetDir, basename(first.sessionPath))), false);
+	assert.deepEqual(await main.listSessionMoveIssues(), []);
+	other.active.inputQueue.fail(id, new Error('not sent'));
+	assert.equal(await main.relocateSession(source, cwd, project, moveId), target);
+});
+
 for (const action of ['commit', 'rollback']) {
+	test(`${action} preserves side chats and drafts shared by a second parent in that project`, async t => {
+		const { cwd, project, main, source, first, targetDir, store } = await setup(t);
+		const target = await main.relocateSession(source, cwd, project, moveId);
+		const retiring = action === 'commit';
+		const path = retiring ? source : target;
+		const owner = retiring ? cwd : project;
+		const child = retiring ? first.sessionPath : join(targetDir, basename(first.sessionPath));
+		if (retiring) await main.init({ cwd: project, sessionPath: target });
+		await writeFile(join(dirname(path), 'second-parent.jsonl'), await readFile(path), { flag: 'wx' });
+		await removeParent(main, path, owner, { moveId, action });
+		assert.ok(existsSync(child));
+		assert.equal(store.getDraft({ cwd: owner, sessionPath: child }).text, 'pending');
+		assert.deepEqual(await main.listSessionMoveIssues(), []);
+	});
+
+	test(`${action} refuses to orphan an input recorded by another window without a transcript append`, async t => {
+		const { cwd, project, main, source, create } = await setup(t);
+		const target = await main.relocateSession(source, cwd, project, moveId);
+		const retiring = action === 'commit';
+		const path = retiring ? source : target;
+		const owner = retiring ? cwd : project;
+		if (retiring) await main.init({ cwd: project, sessionPath: target });
+		const other = create();
+		await other.init({ cwd: owner, sessionPath: path });
+		const id = 'queued-during-move';
+		other.active.inputQueue.begin({ id, sessionId: other.getSnapshot().sessionId, text: 'pending' });
+		await assert.rejects(main.prepareSessionDeletion(path, owner, { moveId, action }), /输入队列/);
+		assert.ok(existsSync(source) && existsSync(target));
+		assert.equal(other.active.inputQueue.receipt(id).state, 'reserved');
+		assert.equal((await main.listSessionMoveIssues())[0].phase, 'conflict');
+	});
+
 	for (const change of ['edited child', 'truncated counterpart', 'draft', 'new child']) {
 		test(`${action} keeps both conversations on a child conflict (${change})`, async t => {
 			const { cwd, project, main, source, first, targetDir, store, parent, destination, SessionManager } = await setup(t);

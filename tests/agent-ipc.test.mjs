@@ -802,6 +802,55 @@ test('moving a conversation waits for its own side chats without blocking naviga
   assert.deepEqual(operations.slice(-2), [unrelatedChat.id, [pathOf(other), true]]);
 });
 
+test('a renderer reload during the copy releases the handoff and leaves both transcripts for review', async t => {
+  const temp = await realpath(tmpdir());
+  const root = await mkdtemp(join(temp, 'pi-move-reload-'));
+  const cwd = join(root, 'temporary'), project = join(root, 'project');
+  const main = createIpcWindow();
+  main.webContents = Object.assign(new EventEmitter(), main.webContents);
+  const source = join(cwd, 'session.jsonl'), copy = join(project, 'session.jsonl');
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+  const header = cwd => JSON.stringify({ type: 'session', id: 'shared', cwd }) + '\n';
+  await Promise.all([mkdir(cwd), mkdir(project)]);
+  await writeFile(join(root, 'workspace.json'), JSON.stringify({ cwd, workspaces: [cwd] }));
+  await writeFile(source, header(cwd));
+  const started = [], abandoned = [];
+  globalThis.__ipcUserData = root;
+  globalThis.__ipcWindows = [main];
+  globalThis.__ipcHandlers = new Map();
+  globalThis.__ipcAgent = {
+    onEvent() {}, onBackgroundActivity() {}, async dispose() {},
+    async getSnapshot() { return { cwd, sessionPath: source, status: 'idle' }; },
+    async listSessions() { return [{ path: source, id: 'shared' }]; },
+    async relocateSession(_path, _from, _to, moveId) {
+      started.push(moveId);
+      await writeFile(copy, header(project), { flag: 'wx' });
+      main.webContents.emit('did-start-loading');
+      return copy;
+    },
+    async abandonSessionMove(moveId) { abandoned.push(moveId); },
+  };
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?move-reload');
+  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  t.after(async () => {
+    await ipc.disposeServices();
+    delete globalThis.__ipcWindows;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    assert.equal(dirname(await realpath(root)), temp);
+    await rm(root, { recursive: true });
+  });
+  ipc.registerIpc({ getDialogWindow: () => main });
+  const event = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
+  const listeners = main.webContents.listenerCount('did-start-loading');
+  await assert.rejects(globalThis.__ipcHandlers.get(IPC_CHANNELS.sessionMoveToWorkspace)(event, source, project), /窗口/);
+  assert.equal(started.length, 1);
+  assert.deepEqual(abandoned, started);
+  assert.equal(main.webContents.listenerCount('did-start-loading'), listeners);
+  assert.ok(existsSync(source) && existsSync(copy));
+});
+
 test('composer workspace selection creates a fresh session, including the first detach to home, while normal selection restores history', async (t) => {
   const temp = await realpath(tmpdir());
   const root = await mkdtemp(join(temp, 'pi-desktop-fresh-workspace-'));

@@ -1,3 +1,4 @@
+import { getCurrentSystemMessage } from '@earendil-works/pi-ai';
 import { estimateTokens, type AgentSession, type SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { UiContextUsage, UiConversationRun, UiSessionStats, UiStatsDetails, UiStatsRequest, UiStatsStep, UiStatsTurn } from '@pidesktop/shared';
 import { readConversationRuns, storedRun } from './conversationRuns.ts';
@@ -28,14 +29,14 @@ function charge(turn: UiStatsTurn, step: UiStatsStep, usage?: Usage) {
 
 /** Only return aggregate counts. Never send prompts, file bytes, tool arguments, or logs. */
 function contextBreakdown(session: AgentSession, entries: SessionEntry[], usage: UiContextUsage | null, marker: string): UiStatsDetails['context'] {
-	const estimate = { system: Math.ceil(session.systemPrompt.length / 4), messages: 0, tools: 0, attachments: 0 };
 	const messages = session.messages;
-	if (messages.some(m => m.role === 'system')) estimate.system = 0;
+	const system = getCurrentSystemMessage(messages);
+	const estimate = { system: system ? estimateTokens(system) : Math.ceil(session.systemPrompt.length / 4), messages: 0, tools: 0, attachments: 0 };
 	for (const message of messages) {
+		if (message.role === 'system' || (message.role === 'bashExecution' && message.excludeFromContext)) continue;
 		const tokens = estimateTokens(message);
 		if (!measured(tokens)) continue;
-		if (message.role === 'system') estimate.system += tokens;
-		else if (message.role === 'toolResult' || message.role === 'bashExecution') estimate.tools += tokens;
+		if (message.role === 'toolResult' || message.role === 'bashExecution') estimate.tools += tokens;
 		else if (message.role === 'user') {
 			const content = typeof message.content === 'string' ? message.content :
 				message.content.filter(b => b.type === 'text').map(b => b.text).join('');

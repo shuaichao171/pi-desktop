@@ -19,7 +19,10 @@ export default async function records(review) {
         { ...row, turn:5, files:[{path:'out/report.md',description:'测试报告'},{path:'out/timing.csv',missing:true}] },
         { ...row, entryId:'archive',turn:3, files:[{path:'out/traces.txt',moved:true}] }
       ] };
-      if (before) return { rows:[{...row,entryId:'older',tool:'powershell',partial:true}],partialCount:1 };
+      if (before) {
+        await new Promise(resolve => { test.finishPage = resolve; });
+        return { rows:[{...row,entryId:'older',tool:'powershell',partial:true}],partialCount:1 };
+      }
       return {rows:[row, {...row,entryId:'second',tool:'read',snippet:'src/index.ts · TS2322',failed:false}],before:'second',partialCount:0};
     };
     bridge.getSessionOutput = async ({ entryId,offset }) => ({entryId, tool:'bash',offset:0,text:output,match:output.indexOf('TS2322'),partial:false});
@@ -30,7 +33,9 @@ export default async function records(review) {
     bridge.resolveSessionMoveIssue = async id => test.reviewed.push(id);
     bridge.scanDamagedSessions = async () => [{path:'test.jsonl',reason:'末行损坏，可将此前的完整记录恢复为新会话',recoverable:true}];
     bridge.recoverDamagedSession = async (cwd,path) => { test.recovered.push(path); return 'new.jsonl'; };
-    Object.assign(snapshot,{ messages:[message,result],activities:[tool],runs:[],status:'idle',historyTotal:3 });
+    localStorage.setItem('pi.desktop.pendingInterrupted.v1', JSON.stringify([{cwd, path:sessionPath}]));
+    const interrupted = { id:'interrupted-review', startedAt:123, finishedAt:null, status:'interrupted' };
+    Object.assign(snapshot,{ messages:[message,result],activities:[tool],runs:[interrupted],status:'idle',historyTotal:3 });
     fixture.emitAgent({ ...structuredClone(snapshot),type:'ready' });
     fixture.emitAgent({ type:'status',status:'idle' });
   })()`);
@@ -42,6 +47,14 @@ export default async function records(review) {
   await review.click('.pd-transcript-find-scope button');
   await review.waitFor('document.querySelectorAll(".pd-record-row").length === 2');
   await review.click('.pd-record-more');
+  await review.waitFor('typeof window.__records.finishPage === "function"');
+  await review.click('.pd-record-row');
+  await review.waitFor('!!document.querySelector(".pd-record-reader mark")');
+  await review.click('.pd-record-reader > .pd-record-controls:first-child button:first-child');
+  await review.waitFor('!!document.querySelector(".pd-record-more")');
+  await review.evaluate('window.__records.finishPage()');
+  await review.settle();
+  await review.assert('!document.querySelector(".pd-record-controls .is-primary").disabled', 'A page completing while the reader was open must not leave search disabled');
   await review.waitFor('document.querySelectorAll(".pd-record-row").length === 3');
   await review.assert('document.querySelector(".pd-records input").value === "TS2322"', 'Full search retains the quick-find query');
   await review.screenshot('session-logs');
@@ -56,6 +69,12 @@ export default async function records(review) {
   await review.assert('document.querySelector(".pd-records").scrollWidth <= document.querySelector(".pd-records").clientWidth', 'Narrow deliveries stay within the dialog');
   await review.screenshot('session-files-narrow');
   await review.click('.pd-records nav button:nth-child(3)');
+  await review.clickText('.pd-recovery article button', '移除提醒');
+  await review.settle();
+  await review.assert('!document.querySelector(".pd-recovery").textContent.includes("发送继续请求")', 'Dismissing an interrupted run hides the matching automatic suggestion too');
+  await review.click('.pd-records nav button:nth-child(2)');
+  await review.click('.pd-records nav button:nth-child(3)');
+  await review.assert('!document.querySelector(".pd-recovery").textContent.includes("发送继续请求")', 'A dismissed interruption does not come back on the next view');
   await review.waitFor('document.querySelectorAll(".pd-recovery article").length >= 2');
   await review.click('.pd-recovery section > button');
   await review.waitFor('!!document.querySelector(".pd-recovery section article")');

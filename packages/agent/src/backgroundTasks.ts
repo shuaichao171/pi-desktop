@@ -175,6 +175,22 @@ export function backgroundNotificationId(message: unknown): string | undefined {
 	if ('desktopBackgroundNotificationId' in message && typeof message.desktopBackgroundNotificationId === 'string') return message.desktopBackgroundNotificationId;
 }
 
+// A steered result shares its running turn. Only a fresh automatic turn costs
+// a wake, even if several tasks were merged into the same notification.
+const WAKE_ID_PREFIX = 'bg-notice-wake-';
+type HistoryEntry = { type: string; message?: unknown };
+function recentWakes(entries: readonly HistoryEntry[]): number {
+	let count = 0;
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const { type, message } = entries[index]!;
+		if (type !== 'message' || !message || typeof message !== 'object' || !('role' in message) || message.role !== 'user') continue;
+		const id = backgroundNotificationId(message);
+		if (!id) break;
+		if (id.startsWith(WAKE_ID_PREFIX)) count++;
+	}
+	return count;
+}
+
 export function isPidAlive(pid: number): boolean {
 	// pid <= 0 addresses process groups / every process (POSIX `kill -1`): never a real task.
 	if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -425,8 +441,13 @@ export class BackgroundTaskManager {
 		}
 	}
 
-	attach(sessionId: string, hooks: BackgroundSessionHooks): () => void {
+	attach(sessionId: string, hooks: BackgroundSessionHooks, history?: readonly HistoryEntry[]): () => void {
 		const registrations = this.registrations.get(sessionId) ?? new Set<BackgroundSessionHooks>();
+		if (history && !registrations.size) {
+			const count = recentWakes(history);
+			if (count) this.wakeChain.set(sessionId, count);
+			else this.wakeChain.delete(sessionId);
+		}
 		registrations.add(hooks);
 		this.registrations.set(sessionId, registrations);
 		this.hooks.set(sessionId, hooks);
@@ -574,12 +595,16 @@ export class BackgroundTaskManager {
 			if (record.notificationId && !finished(record)) pendingIds.add(record.notificationId);
 			const existing = this.tasks.get(record.taskId);
 			if (existing) {
-				// Another instance may have acknowledged a task while this copy was detached.
-				if (existing.registryPath === path && finished(record) && !finished(existing.record)) {
+				// The original host can record the actual exit code while this viewer is
+				// still polling. A paused result may have no notification id yet.
+				const settledElsewhere = !existing.child && existing.record.status === 'running' && record.status !== 'running';
+				const receiptChanged = existing.record.notificationId !== record.notificationId && !this.delivering.has(sessionId);
+				if (existing.registryPath === path && !finished(existing.record) && (finished(record) || settledElsewhere || receiptChanged)) {
 					if (existing.deliverTimer) clearTimeout(existing.deliverTimer);
 					if (existing.pollTimer) clearInterval(existing.pollTimer);
 					if (existing.stopPollTimer) clearTimeout(existing.stopPollTimer);
 					existing.record = record;
+					if (!finished(record) && !record.notificationId) this.scheduleDelivery(record.taskId, 0);
 					added = true;
 				}
 				continue;
@@ -712,8 +737,9 @@ export class BackgroundTaskManager {
 		const index = records.findIndex(record => record.taskId === tracked.record.taskId);
 		if (index >= 0) {
 			const previous = records[index]!;
-			if (finished(previous) || previous.notificationId) {
-				Object.assign(tracked.record, previous);
+			if (finished(previous) || previous.notificationId || (previous.status !== 'running' && tracked.record.exitedOffline)) {
+				// Never replace a saved failure with a later viewer's unknown exit code.
+				tracked.record = previous;
 				return;
 			}
 			records.splice(index, 1);
@@ -725,6 +751,8 @@ export class BackgroundTaskManager {
 			if (index === -1) break;
 			const [removed] = records.splice(index, 1);
 			removeTaskLog(tracked.registryPath, removed);
+			const old = this.tasks.get(removed.taskId);
+			if (old?.registryPath === tracked.registryPath && finished(old.record)) this.tasks.delete(removed.taskId);
 		}
 		writeRegistry(tracked.registryPath, records);
 	}
@@ -840,36 +868,33 @@ export class BackgroundTaskManager {
 		const taskId = record.taskId;
 		const policy = hooks.policy?.();
 		if (policy?.mode === 'paused') return;
-		if (policy?.mode === 'notify') {
-			let release: (() => void) | undefined;
-			try {
-				release = hooks.acquireWrite?.();
-				this.updateBatch(this.undeliveredBatch(record.sessionId, tracked), undefined, 'notified');
-				hooks.notify('info', '后台任务已结束，请在会话摘要中查看结果。');
-			} catch (error) { hooks.notify('warning', `后台任务通知待核对：${String(error)}`); }
-			finally { release?.(); }
-			return;
-		}
 		const idle = hooks.isIdle();
 		// 运行中结束的任务注入当前轮（steer），助手在同一轮里看到结果，不会在回复后再被唤醒一次。
 		const steering = !idle && !!hooks.steer && !!hooks.isRunning?.();
-		if (idle) {
-			const chain = this.wakeChain.get(record.sessionId) ?? 0;
-			if (chain >= (policy?.maxWakes ?? MAX_AUTO_WAKE_CHAIN)) {
-				hooks.notify('warning', `后台任务 ${record.taskId} 已结束，但连续自动唤醒次数达到上限（${chain}），等待用户下次发消息后再投递结果。`);
-				return;
-			}
-		}
-		if (idle || steering) {
+		if (idle || steering || policy?.mode === 'notify') {
 			// 同一会话里所有已结束未投递的任务合并成一条消息：N 个任务只唤醒一次。
 			const batch = this.undeliveredBatch(record.sessionId, tracked);
-			// 注入当前轮时助手可能已读过日志，尾部给短一些；合并多个任务时总长度有上限。
-			const tailChars = notificationTailChars(steering ? 'steer' : 'wake', batch.length);
-			const entries = batch.map((task) => ({ record: task.record, tail: readOutputTail(task.record.logFile, tailChars) }));
-			const id = `bg-notice-${randomUUID()}`;
+			const id = (steering ? 'bg-notice-' : WAKE_ID_PREFIX) + randomUUID();
 			let release: (() => void) | undefined;
 			try {
 				release = hooks.acquireWrite?.();
+				// A different host may have paused delivery while we were waiting for the writer.
+				const current = hooks.policy?.();
+				if (current?.mode === 'paused') return;
+				if (current?.mode === 'notify') {
+					this.updateBatch(batch, undefined, 'notified');
+					hooks.notify('info', '后台任务已结束，请在会话摘要中查看结果。');
+					return;
+				}
+				if (!idle && !steering) return this.scheduleDelivery(taskId, this.timing.retryFirstMs);
+				const chain = this.wakeChainCount(record.sessionId);
+				if (idle && chain >= (current?.maxWakes ?? MAX_AUTO_WAKE_CHAIN)) {
+					hooks.notify('warning', `后台任务 ${record.taskId} 已结束，但连续自动唤醒次数达到上限（${chain}），等待用户下次发消息后再投递结果。`);
+					return;
+				}
+				// 注入当前轮时助手可能已读过日志，尾部给短一些；合并多个任务时总长度有上限。
+				const tailChars = notificationTailChars(steering ? 'steer' : 'wake', batch.length);
+				const entries = batch.map((task) => ({ record: task.record, tail: readOutputTail(task.record.logFile, tailChars) }));
 				this.updateBatch(batch, id, 'queued');
 				if (steering) await hooks.steer!(buildNotificationMessage(entries, 'steer'), id);
 				else {

@@ -21,6 +21,7 @@ export function closeRecords() {
 // A renderer restart may lose the one-shot startup handoff. Retain unresolved
 // paths for explicit review only. Never auto-send from this list.
 const PENDING = 'pi.desktop.pendingInterrupted.v1';
+const DISMISSED = 'pi.desktop.dismissedInterrupted.v1';
 const AUTO = 'pi.desktop.resumeInterrupted';
 const changes = new Set<() => void>();
 let fallback: UiInterruptedRun[] | undefined;
@@ -38,6 +39,28 @@ export function rememberInterrupted(add: UiInterruptedRun[], remove: UiInterrupt
 	fallback = [...items.values()];
 	try { localStorage.setItem(PENDING, JSON.stringify(fallback)); fallback = undefined; } catch { /* in memory */ }
 	changes.forEach(fn => fn());
+}
+
+// A startup reminder and the last persisted run can describe the same
+// interruption. Dismissing it must not hide a future run in this session.
+let dismissedFallback: string[] | undefined;
+function dismissedIds(): string[] {
+	if (dismissedFallback) return dismissedFallback;
+	try {
+		const saved = JSON.parse(localStorage.getItem(DISMISSED) ?? '[]');
+		if (Array.isArray(saved)) return saved.filter(id => typeof id === 'string');
+	} catch { /* Storage is optional. */ }
+	return [];
+}
+export function interruptionDismissed(id: string) {
+	return dismissedIds().includes(id);
+}
+export function dismissInterruption(run: UiInterruptedRun, id?: string) {
+	if (id) {
+		dismissedFallback = [...dismissedIds().filter(value => value !== id), id].slice(-100);
+		try { localStorage.setItem(DISMISSED, JSON.stringify(dismissedFallback)); dismissedFallback = undefined; } catch { /* in memory */ }
+	}
+	rememberInterrupted([], [run]);
 }
 export function watchInterrupted(fn: () => void) {
 	changes.add(fn);

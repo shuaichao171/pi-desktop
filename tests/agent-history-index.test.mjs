@@ -26,6 +26,22 @@ async function fixture(t) {
 }
 
 const ordered = page => [...page.messages, ...page.activities].sort((a, b) => a.order - b.order);
+
+test('in-flight full log reads follow the active branch and allow ordinary live appends', async t => {
+  const { service, manager } = await fixture(t);
+  const root = manager.appendMessage({role:'user', content:'Inspect', timestamp:Date.now()});
+  const entryId = manager.appendMessage({role:'toolResult', toolName:'read', toolCallId:'r',
+    content:[{type:'text',text:'older branch result'}], isError:false, timestamp:Date.now()});
+  const sessionPath = manager.getSessionFile();
+  const request = {sessionPath, entryId};
+  const read = service.getSessionOutput(request);
+  manager.appendSessionInfo('Still the same branch');
+  assert.equal((await read).text, 'older branch result');
+  const page = service.getSessionRecords({sessionPath, kind:'outputs'});
+  const detail = service.getSessionOutput(request);
+  manager.branch(root);
+  await Promise.all([assert.rejects(page, /切换|分支/), assert.rejects(detail, /切换|分支/)]);
+});
 const entry = (id, message) => ({ type: 'message', id, timestamp: '2026-01-01T00:00:00Z', message });
 const mark = (i, status) => ({
   type: 'custom', customType: 'pi-desktop:conversation-run-v1', id: status + i,

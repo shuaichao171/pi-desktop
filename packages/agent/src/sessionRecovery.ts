@@ -8,8 +8,19 @@ import { acquireTranscriptWrite } from './sessionWriter.ts';
 // The fork writer serializes the copy in memory. Scanning only retains IDs and the current line.
 const MAX_FORK_BYTES = 128 * 1024 * 1024;
 const validText = (value: unknown): value is string => typeof value === 'string' && !!value.trim();
-const validContent = (value: unknown) => typeof value === 'string' ||
-	Array.isArray(value) && value.every(part => part && validText(part.type) && (part.type !== 'text' || typeof part.text === 'string'));
+function validContent(value: unknown): boolean {
+	if (typeof value === 'string') return true;
+	return Array.isArray(value) && value.every(part => {
+		switch (part?.type) {
+			case 'text': return typeof part.text === 'string';
+			case 'thinking': return typeof part.thinking === 'string';
+			case 'image': return typeof part.data === 'string' && validText(part.mimeType);
+			case 'toolCall': return validText(part.id) && validText(part.name)
+				&& part.arguments !== null && typeof part.arguments === 'object' && !Array.isArray(part.arguments);
+			default: return false;
+		}
+	});
+}
 
 function knownEntry(entry: SessionEntry, ids: Set<string>): boolean {
 	if (!entry || !validText(entry.id) || ids.has(entry.id) || !Number.isFinite(Date.parse(entry.timestamp))

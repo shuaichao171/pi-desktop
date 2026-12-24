@@ -4,7 +4,7 @@ import { storedRun } from './conversationRuns.ts';
 import { sessionTiming, TurnUsage } from './sessionMetrics.ts';
 
 type Timing = NonNullable<UiSessionStats['timing']>;
-type Sample = { count: number; leaf: string | null; stats: UiSessionStats; timing: Timing; liveId?: string };
+type Sample = { count: number; leaf: string | null; existingChildren?: Set<string>; stats: UiSessionStats; timing: Timing; liveId?: string };
 
 /** Count all branches like Pi, including separate usage entries and summary costs. */
 function addEntry(stats: UiSessionStats, entry: SessionEntry): void {
@@ -40,7 +40,10 @@ function additions(manager: SessionManager, old: Sample, count: number, leaf: st
 		entries.push(entry);
 		leaf = entry.parentId;
 	}
-	return leaf === old.leaf ? entries.reverse() : null;
+	// A sibling may have been appended before navigating back to an old
+	// descendant at exactly the same depth. Its usage is already in the total.
+	if (leaf !== old.leaf || (entries.length && old.existingChildren?.has(entries.at(-1)!.id))) return null;
+	return entries.reverse();
 }
 
 /**
@@ -65,13 +68,15 @@ export class SessionMetricsCache {
 		if (!sample || !delta) {
 			const { sessionId, userMessages, assistantMessages, toolCalls, toolResults, totalMessages, tokens, cost } = session.getSessionStats();
 			const branch = manager.getBranch();
+			const existingChildren = branch.length < count
+				? new Set(manager.getEntries().filter(entry => entry.parentId === leaf).map(entry => entry.id)) : undefined;
 			const start = live ? branch.findLastIndex(entry => storedRun(entry)?.id === live.id) : -1;
 			this.pending = start < 0 ? [] : branch.splice(start);
 			this.preceding = branch.at(-1);
 			this.last = this.pending.at(-1) ?? this.preceding;
 			this.manager = manager;
 			this.current = undefined;
-			sample = this.sample = { count, leaf, stats: { sessionId, userMessages, assistantMessages, toolCalls, toolResults,
+			sample = this.sample = { count, leaf, existingChildren, stats: { sessionId, userMessages, assistantMessages, toolCalls, toolResults,
 				totalMessages, tokens: { ...tokens }, cost }, timing: sessionTiming(branch, null, now) };
 		} else {
 			for (const entry of delta) {
@@ -82,6 +87,7 @@ export class SessionMetricsCache {
 			}
 			sample.count = count;
 			sample.leaf = leaf;
+			if (delta.length) sample.existingChildren = undefined;
 		}
 		const timing = sample.timing;
 		// A follow-up can already be active when we next sample. Keep only
@@ -89,6 +95,12 @@ export class SessionMetricsCache {
 		const changed = sample.liveId !== live?.id || !delta;
 		const end = !live ? this.pending.length : changed
 			? this.pending.findLastIndex(entry => storedRun(entry)?.id === live.id) : 0;
+		if (end < 0) {
+			// The tracker can publish a start even if its marker failed to
+			// persist. Without a boundary the pending entries may span runs.
+			this.sample = undefined;
+			return { ...sample.stats, timing: sessionTiming(manager.getBranch(), live, now) };
+		}
 		if (end > 0) {
 			const closed = this.pending.splice(0, end);
 			const suffix = sessionTiming(closed, null, now, this.preceding);

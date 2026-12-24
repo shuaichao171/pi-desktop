@@ -143,7 +143,7 @@ import {
 	acquireSessionWrite, acquireTranscriptWrite, guardSessionWrites, matchesTranscript,
 	transcriptChanged, transcriptSnapshot, type TranscriptSnapshot,
 } from './sessionWriter.ts';
-import { DurableInputQueue } from './inputQueue.ts';
+import { assertMovableInputQueue, DurableInputQueue } from './inputQueue.ts';
 import { ConversationRunTracker, isConversationRunEntry, latestUnassociatedRunId, readConversationRuns, selectConversationRuns } from './conversationRuns.ts';
 import { SessionMetricsCache } from './metricsCache.ts';
 import { statsDetails } from './metricsDetails.ts';
@@ -2155,6 +2155,8 @@ class SingleAgentService {
 		const release = acquireSessionWrite(session.sessionManager);
 		try {
 			const policy = taskPolicy(this.agentDirectory, session.sessionId, change);
+			// A paused result may have been recorded in another window since this view opened.
+			this.backgroundManager.adopt(session.sessionId, session.sessionManager.getSessionDir());
 			this.backgroundManager.policyChanged(session.sessionId);
 			return policy;
 		} finally { release(); }
@@ -2556,8 +2558,13 @@ class SingleAgentService {
 			emit: (event) => { if (owned()) this.onAgentEvent(session, event); },
 			persist: (message) => {
 				if (!owned()) return;
-				// ACP persists before emitting message_start, unlike Pi.
-				if (message.role === 'user') this.backgroundManager.tagNotification(session.sessionId, this.inputRequest.getStore()?.id, message);
+				// ACP persists before message_start. Bracket the input with its run
+				// marker now so replay and the trace retain the trigger. Steering
+				// reuses the active run.
+				if (message.role === 'user') {
+					this.conversationRuns?.begin();
+					this.backgroundManager.tagNotification(session.sessionId, this.inputRequest.getStore()?.id, message);
+				}
 				manager.appendMessage(message as Parameters<SessionManager['appendMessage']>[0]);
 			},
 			onSubagentWorkChange: () => { if (owned()) this.fire({ type: 'model', ...this.selection(session) }); },
@@ -3126,7 +3133,7 @@ class SingleAgentService {
 			isRunning: () => this.backgroundSteerReady(),
 			notify: (_kind, text) => this.fire({ type: 'system-message', id: this.nextId('system'), order: this.timelineOrder++, text, systemKind: 'background-task' }),
 			onChange: (records) => this.publishBackgroundTasks(records),
-		});
+		}, session.sessionManager.getEntries());
 		manager.adopt(sessionId, sessionDir);
 		manager.prune(sessionId, sessionDir);
 		this.backgroundTasks = manager.currentRecords(sessionId).map(toUiBackgroundTask);
@@ -4248,7 +4255,17 @@ export class AgentService {
 
 	private recordsScope(path: string) {
 		const active = this.requireActive(), manager = active.recordManager(path);
-		const current = () => !this.closing && !this.transition && this.active === active && active.recordManager(path) === manager;
+		// Navigation can replace the selected branch without replacing the manager.
+		// Appending a new message to this branch does not invalidate an older read.
+		const origin = manager.getLeafId();
+		let verified = origin;
+		const current = () => {
+			if (this.closing || this.transition || this.active !== active || active.recordManager(path) !== manager) return false;
+			const leaf = manager.getLeafId();
+			if (origin && leaf !== verified && !manager.getBranch().some(entry => entry.id === origin)) return false;
+			verified = leaf;
+			return true;
+		};
 		return { manager, current };
 	}
 
@@ -4267,8 +4284,8 @@ export class AgentService {
 	}
 
 	async exportSessionOutput(request: UiOutputRequest, destination: string): Promise<void> {
-		const { manager } = this.recordsScope(request.sessionPath);
-		await exportOutput(manager, getAgentDir(), request, destination);
+		const { manager, current } = this.recordsScope(request.sessionPath);
+		await exportOutput(manager, getAgentDir(), request, destination, current);
 	}
 
 	getRemoteToolResultImage(sessionPath: string, toolCallId: string, index: number): UiAttachment {
@@ -4744,6 +4761,7 @@ export class AgentService {
 		const header = JSON.parse(newline < 0 ? text : text.slice(0, newline)) as Record<string, unknown>;
 		if (header.type !== 'session' || typeof header.id !== 'string' || !header.id) throw new Error('会话文件缺少头信息');
 		backgroundTaskManager.assertMovable(header.id, dirname(path));
+		assertMovableInputQueue(join(getAgentDir(), 'desktop-inputs', 'queues'), { cwd, sessionPath: path });
 		const directory = SessionManager.create(targetCwd).getSessionDir();
 		await mkdir(directory, { recursive: true });
 		const target = join(directory, basename(path));
@@ -4858,6 +4876,7 @@ export class AgentService {
 				if (move) {
 					const retiringSource = sessionPathKey(move.source.path) === key;
 					if (sessionId) backgroundTaskManager.assertMovable(sessionId, dirname(path));
+					assertMovableInputQueue(join(getAgentDir(), 'desktop-inputs', 'queues'), { cwd, sessionPath: path });
 					const kept = retiringSource ? move.target : move.source;
 					const removed = retiringSource ? move.source : move.target;
 					const releaseKept = acquireTranscriptWrite(kept.path);
@@ -4912,7 +4931,10 @@ export class AgentService {
 						move.journal.conflict('未能移除会话，请核对两个项目中的记录');
 						return;
 					}
-					await move.children.remove(key === source ? 'source' : 'target');
+					// Another transcript in this project can still own these children and drafts.
+					if (move.children.count && parent && !(await this.hasSessionCopy(path, parent.sessionId))) {
+						await move.children.remove(key === source ? 'source' : 'target');
+					}
 					move.journal.finish();
 				} catch (error) {
 					move.journal.conflict(errorMessage(error));
@@ -4930,7 +4952,7 @@ export class AgentService {
 	/** A duplicated transcript in the same project still owns the side chats. */
 	private async hasSessionCopy(path: string, sessionId: string): Promise<boolean> {
 		const directory = dirname(path);
-		for (const name of await readdir(directory).catch(() => [])) {
+		for (const name of await readdir(directory)) {
 			if (name.endsWith('.jsonl') && name !== basename(path) && (await readSessionHeader(join(directory, name)))?.id === sessionId) return true;
 		}
 		return false;

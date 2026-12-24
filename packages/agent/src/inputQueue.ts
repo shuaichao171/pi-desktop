@@ -31,6 +31,20 @@ export function readRecoveredInputQueue(file: string): DiskState {
 	return recoverInputQueue(readInputQueue(file));
 }
 
+/** Check the persisted ledger under the transcript lease, even when this host has no live queue. */
+export function assertMovableInputQueue(root: string, scope: UiInputScope): void {
+	const file = join(root, inputScopeKey(scope) + '.json');
+	let saved: DiskState;
+	try { saved = readInputQueue(file); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+		throw new Error('无法核对输入队列，已停止转移，请保留原会话');
+	}
+	if (saved.rows.some(row => row?.state !== 'consumed' && row?.state !== 'failed')) {
+		throw new Error('输入队列仍有待处理的消息，请重新打开会话并核对后再转移');
+	}
+}
+
 function recoverInputQueue(saved: DiskState): DiskState {
 	for (const row of saved.rows) if (row.state === 'accepted' || row.state === 'reserved' || row.state === 'editing') {
 		row.reason = row.state === 'editing' ? '上次编辑尚未保存；确认后恢复原始输入' : '上次运行的接收或消费状态不确定；确认后才重新发送';
@@ -155,17 +169,20 @@ export class DurableInputQueue {
 	}
 	/** A drained input ceases to be runnable if Pi exits before its append succeeds. */
 	recoverUnwrittenNotifications(): void {
-		const rows = this.state.rows.filter(row => row.state === 'reserved' && row.id.startsWith('bg-notice-'));
+		this.recoverReservations(row => row.id.startsWith('bg-notice-'));
+	}
+	private recoverReservations(matches: (row: Row) => boolean): void {
+		const rows = this.state.rows.filter(row => row.state === 'reserved' && matches(row));
 		if (!rows.length) return;
 		const missing = new Set(rows.filter(row => !this.notificationWritten(row.id)).map(row => row.id));
 		if (missing.size) this.transaction(next => {
 			for (const row of next.rows) if (missing.has(row.id)) {
 				row.state = 'recovered';
-				row.reason = '通知未写入会话，请确认恢复或移除';
+				row.reason = row.id.startsWith('bg-notice-') ? '通知未写入会话，请确认恢复或移除' : '排队消息启动失败，请确认恢复或移除';
 				row.version++;
 			}
 		}, () => { for (const id of missing) this.messages.delete(id); });
-		for (const row of rows) this.options.reconcileNotification?.(row.id);
+		for (const row of rows) if (row.id.startsWith('bg-notice-')) this.options.reconcileNotification?.(row.id);
 	}
 	snapshot(): UiInputQueue {
 		// A second viewer may lack the writer lock to repair a stale receipt. Never offer a replay.
@@ -294,6 +311,16 @@ export class DurableInputQueue {
 		const behavior: 'steer' | 'followUp' = messages.length ? 'steer' : 'followUp';
 		if (!messages.length) { queue = this.port.agent.followUpQueue; messages = queue.drain(); }
 		if (!messages.length) return;
+		try { await this.runResumed(messages, behavior); }
+		catch (error) {
+			// _prepareRun can reject before agent_start or agent_settled. Only
+			// recover this drain's still-reserved rows, never messages already consumed or requeued.
+			const ids = new Set(messages.map(message => this.identities.get(message)));
+			this.recoverReservations(row => ids.has(row.id));
+			throw error;
+		}
+	}
+	private async runResumed(messages: Message[], behavior: 'steer' | 'followUp'): Promise<void> {
 		if (typeof this.port._runAgentPrompt === 'function') { await this.port._runAgentPrompt(messages); return; }
 		// Pi 1.4 removed `_runAgentPrompt`: a run starts from a trigger and its loop drains whatever
 		// stays queued, so only the first runnable message starts the run and the rest keep their place.

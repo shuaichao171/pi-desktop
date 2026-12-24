@@ -4,7 +4,7 @@ import { useChatStore } from '../store';
 import { useInputQueue } from '../useInputQueue';
 import { useT } from '../i18n';
 import { INTERRUPTED_RUN_RESUME_PROMPT } from '../interruptedRunResume';
-import { autoResumeEnabled, closeRecords, pendingInterrupted, rememberInterrupted, storeAutoResume, watchInterrupted } from '../recordPanel';
+import { autoResumeEnabled, closeRecords, dismissInterruption, interruptionDismissed, pendingInterrupted, rememberInterrupted, storeAutoResume, watchInterrupted } from '../recordPanel';
 
 export function RecoveryList() {
 	const { t, locale } = useT(), en = locale === 'en-US';
@@ -28,7 +28,7 @@ export function RecoveryList() {
 	const recovered = queue?.items.filter(row => row.state === 'recovered') ?? [];
 	const parked = tasks.filter(task => task.status !== 'running' && !task.delivered && task.notification !== 'cancelled' && task.notification !== 'notified');
 	const interrupted = !hosted ? [...runs] : [];
-	if (last?.status === 'interrupted' && path && !interrupted.some(run => run.path === path)) interrupted.unshift({ cwd, path });
+	if (last?.status === 'interrupted' && path && !interrupted.some(run => run.path === path) && !interruptionDismissed(last.id)) interrupted.unshift({ cwd, path });
 
 	useEffect(() => watchInterrupted(() => setRuns(pendingInterrupted())), []);
 	useEffect(() => {
@@ -67,7 +67,7 @@ export function RecoveryList() {
 			<div className="pd-record-controls">
 				{item.path !== path ? <button disabled={working} onClick={() => void run(() => open(item))}>{en ? 'Review' : '打开核对'}</button>
 					: <button disabled={working || status !== 'idle'} onClick={() => void run(() => resume(item))}>{en ? 'Send continuation request' : '发送继续请求'}</button>}
-				{runs.some(x => x.path === item.path) && <button disabled={working} onClick={() => rememberInterrupted([], [item])}>{en ? 'Dismiss reminder' : '移除提醒'}</button>}
+				<button disabled={working} onClick={() => dismissInterruption(item, item.path === path && last?.status === 'interrupted' ? last.id : undefined)}>{en ? 'Dismiss reminder' : '移除提醒'}</button>
 			</div>
 		</article>)}
 		<h3>{en ? 'Unconfirmed inputs in this session' : '当前会话待确认输入'} · {recovered.length}</h3>

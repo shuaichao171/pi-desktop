@@ -349,6 +349,25 @@ test('resumeIdle keeps the legacy message-list protocol when the SDK exposes it'
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('resuming a paused queue restores a failed startup for confirmation without duplicating later messages', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-input-resume-failed-'));
+  try {
+    const { queue, session, enqueue } = setupResume(root, 'trigger');
+    const mutate = action => queue.mutate({ action, expectedVersion: queue.snapshot().version, requestId: 'request-' + action });
+    mutate('pause');
+    enqueue('blocked at startup');
+    enqueue('next');
+    mutate('resume');
+    session._startRun = async () => { throw new Error('prepare failed'); };
+    await assert.rejects(queue.resumeIdle(), /prepare failed/);
+    assert.deepEqual(queue.snapshot().items.map(item => [item.text, item.state]), [['blocked at startup', 'recovered'], ['next', 'accepted']]);
+    assert.deepEqual(session.agent.followUpQueue.messages.map(rawOf), ['next']);
+    const { items, version } = queue.snapshot();
+    queue.mutate({ action: 'confirm', expectedVersion: version, requestId: 'confirm-startup', id: items[0].id });
+    assert.deepEqual(session.agent.followUpQueue.messages.map(rawOf), ['blocked at startup', 'next']);
+  } finally { rmSync(root, { recursive: true }); }
+});
+
 test('resumeIdle starts a custom run and refuses engines with no resume protocol', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-input-resume-custom-'));
   try {

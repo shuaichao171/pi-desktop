@@ -43,13 +43,34 @@ test('valid native SDK conversations with system instructions, tools and branche
 	manager.appendThinkingLevelChange('off');
 	manager.appendMessage({ role: 'system', content: 'system message', timestamp });
 	const request = manager.appendMessage({ role: 'user', content: '查看文件', timestamp });
-	manager.appendMessage({ role: 'assistant', content: [{ type: 'toolCall', id: 'read-1', name: 'read', arguments: {} }], stopReason: 'toolUse', timestamp });
+	manager.appendMessage({ role: 'assistant', content: [{ type: 'thinking', thinking: '', redacted: true, thinkingSignature: 'opaque' },
+		{ type: 'toolCall', id: 'read-1', name: 'read', arguments: {} }], stopReason: 'toolUse', timestamp });
 	manager.appendMessage({ role: 'toolResult', toolCallId: 'read-1', toolName: 'read', content: [{ type: 'text', text: 'abc' }], isError: false, timestamp });
 	manager.appendMessage({ role: 'assistant', content: [{ type: 'text', text: '已读取' }], stopReason: 'stop', timestamp });
 	manager.appendLabelChange(request, '标记');
 	manager.branchWithSummary(request, '新的分支');
 	manager.appendCompaction('摘要', request, 12);
+	manager.appendMessage({ role: 'user', content: [{ type: 'image', data: 'YQ==', mimeType: 'image/png' }], timestamp });
 	assert.deepEqual(await service.scanDamagedSessions(cwd), []);
+});
+
+test('a torn tail cannot hide an incomplete image, thought or tool call in the recovery prefix', async t => {
+	const { cwd, service, manager, path, original } = await fixture(t);
+	const parts = [
+		{ type: 'image', mimeType: 'image/png' },
+		{ type: 'thinking', thinking: 1 },
+		{ type: 'toolCall', id: 'call', name: 'read', arguments: [] },
+	];
+	for (const part of parts) {
+		const message = { role: part.type === 'image' ? 'user' : 'assistant', content: [part], timestamp: Date.now() };
+		const entry = { id: 'broken', type: 'message', parentId: manager.getLeafId(), timestamp: new Date().toISOString(), message };
+		const damaged = original + JSON.stringify(entry) + '\n{"type":';
+		await writeFile(path, damaged);
+		const [issue] = await service.scanDamagedSessions(cwd);
+		assert.equal(issue.recoverable, false, part.type);
+		await assert.rejects(service.recoverDamagedSession(cwd, path), /请选择/);
+		assert.equal(await readFile(path, 'utf8'), damaged);
+	}
 });
 
 test('manual recovery forks a validated prefix without opening, repairing or resuming its source', async t => {
