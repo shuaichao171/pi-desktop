@@ -167,6 +167,20 @@ for (const fails of [false, true]) test(`a late ${fails ? 'failure' : 'answer'} 
 	assert.equal(useChatStore.getState().sideQuestions[0].answer, 'new');
 });
 
+test('a buffered ready for another conversation wins over the bootstrap side question read', async () => {
+	const initial = Promise.withResolvers();
+	const host = createBridge({ snapshot: initial.promise });
+	const path = baseSnapshot.sessionPath + '.copy';
+	const record = storedRecord({ id: 'copy', sessionPath: path, anchorEntryId: 'u1', question: 'new' });
+	host.bridge.listSideQuestions = async target => target === path ? [record] : [];
+	useChatStore.getState().setBridge(host.bridge);
+	host.emitAgent({ ...baseSnapshot, type: 'ready', sessionPath: path });
+	initial.resolve(baseSnapshot);
+	await settle();
+	assert.equal(useChatStore.getState().sessionPath, path);
+	assert.deepEqual(useChatStore.getState().sideQuestions, [record]);
+});
+
 test('an old list response cannot hide a newer side question push', async () => {
 	const host = createBridge();
 	const initial = Promise.withResolvers();

@@ -18,13 +18,16 @@ export function SessionInfoPanel({ returnFocus, onClose }: { returnFocus: HTMLEl
 	const bridge = useChatStore((s) => s.bridge);
 	const sessionId = useChatStore((s) => s.sessionId);
 	const navigating = useChatStore((s) => s.navigationPending || s.sessionLoading);
+	const failedToStart = useChatStore((s) => !s.sessionId && s.status === 'error');
 	// A project move can preserve the ID, and a branch switch preserves
 	// the path too. Drop the nested trace before it can reuse the old cursor.
 	const scope = useChatStore((s) => JSON.stringify([s.cwd, s.sessionPath, s.sessionId, s.historyGeneration]));
-	const [sample, setSample] = useState<{ scope: string; value: UiSessionStats } | null>(null);
-	const stats = !navigating && sample?.scope === scope ? sample.value : null;
+	const [sample, setSample] = useState<{ scope: string; value: UiSessionStats } | { scope: string; error: string } | null>(null);
+	const current = !navigating && sample?.scope === scope ? sample : null;
+	const stats = current && 'value' in current ? current.value : null;
+	const error = !navigating && (!bridge?.getSessionStats || failedToStart) ? t('store.agentNotReady')
+		: current && 'error' in current ? current.error || t('metrics.loadFailed') : null;
 	const [explore, setExplore] = useState(false);
-	const [error, setError] = useState<string | null>(null);
 	const ref = useRef<HTMLDialogElement>(null);
 	const titleId = useId();
 	useEffect(() => {
@@ -39,16 +42,14 @@ export function SessionInfoPanel({ returnFocus, onClose }: { returnFocus: HTMLEl
 	useEffect(() => {
 		setExplore(false);
 		setSample(null);
-		setError(null);
-		if (!bridge || navigating || !sessionId) return;
+		if (!bridge?.getSessionStats || navigating || !sessionId) return;
 		let active = true;
 		void bridge.getSessionStats()
 			.then((value) => {
 				if (!active) return;
-				if (value.sessionId !== sessionId) { setError(t('metrics.loadFailed')); return; }
-				setSample({ scope, value });
+				setSample(value.sessionId === sessionId ? { scope, value } : { scope, error: '' });
 			})
-			.catch((cause: unknown) => { if (active) setError(cause instanceof Error ? cause.message : String(cause)); });
+			.catch((cause: unknown) => { if (active) setSample({ scope, error: cause instanceof Error ? cause.message : String(cause) }); });
 		return () => { active = false; };
 	}, [bridge, sessionId, scope, navigating]);
 	const row = (label: string, value: string) => <div className="pd-session-info-row"><span>{label}</span><strong>{value}</strong></div>;

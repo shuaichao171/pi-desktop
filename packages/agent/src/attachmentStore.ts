@@ -119,6 +119,24 @@ export class AttachmentStore {
 		try { return this.saveOwnedDraft(request); }
 		finally { release(); }
 	}
+	/** The composer can copy a newer in-memory edit. If another writer also
+	 * saved the original during handoff, its text and ordered files must
+	 * already be present in the copy before the transcript is unlinked. */
+	reserveDraftCommit(from: UiInputScope, to: UiInputScope, initialVersion: number): (removed: boolean) => void {
+		const unlock = this.reserveDraftWrite(from);
+		try {
+			const source = this.getDraft(from), target = this.getDraft(to);
+			const copied = source.text === target.text && source.attachments.length === target.attachments.length
+				&& source.attachments.every((ref, i) => ref.id === target.attachments[i]?.id);
+			if (target.missing.length || (!copied && (source.version !== initialVersion || !target.version))) {
+				throw new Error('原会话草稿已变化或项目副本不完整，已保留两份会话，请核对');
+			}
+			return removed => {
+				try { if (removed && copied && source.version) this.release(`draft:${inputScopeKey(from)}`); }
+				finally { unlock(); }
+			};
+		} catch (error) { unlock(); throw error; }
+	}
 	/** Keep an independently edited copy accessible. While its transcript
 	 * is being removed, do not accept a deferred autosave from another pane. */
 	reserveDraftRollback(scope: UiInputScope, moveId: string): (removed: boolean) => void {
@@ -141,9 +159,10 @@ export class AttachmentStore {
 		if (request.expectedVersion !== (current?.version ?? 0)) throw new Error('草稿已被其他窗口修改，请重新读取后合并');
 		if (request.moveId !== undefined) {
 			if (typeof request.moveId !== 'string' || !request.moveId || request.moveId.length > 128) throw new Error('会话转移标识无效');
-			// A retry may encounter the identical copy from an earlier attempt.
+			// A retry may reuse an identical staged copy. Matching content alone
+			// never authorizes rollback to erase an independently saved draft.
 			if (current && current.moveId !== request.moveId && (current.text || current.refs.length)
-				&& (current.text !== request.text || current.refs.length !== request.attachmentIds.length
+				&& (!current.moveId || current.text !== request.text || current.refs.length !== request.attachmentIds.length
 					|| current.refs.some((ref, i) => ref.id !== request.attachmentIds[i]))) {
 				throw new Error('项目副本已有独立草稿，已停止覆盖');
 			}

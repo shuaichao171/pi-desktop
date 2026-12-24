@@ -229,6 +229,20 @@ test('the selected model display name is present before catalog loading and foll
   assert.equal(useChatStore.getState().modelName, null, 'older events without the field must not retain another model name');
 });
 
+for (const replayReady of [false, true]) test(`bootstrap loads the active provider settings once (replayed ready: ${replayReady})`, async () => {
+  const host = createBridge();
+  let reads = 0;
+  host.bridge.listModelProviders = async () => {
+    reads++;
+    return [{ provider: baseSnapshot.modelProvider, usageQuery: { enabled: true } }];
+  };
+  useChatStore.getState().setBridge(host.bridge);
+  if (replayReady) host.emit(2, { ...baseSnapshot, type: 'ready' });
+  await settle();
+  assert.equal(reads, 1);
+  assert.equal(useChatStore.getState().modelProviders[0].usageQuery.enabled, true);
+});
+
 test('model display names respect bootstrap event order and replacement bridge isolation', async () => {
   const pending = deferred(); const host = createBridge({ snapshot: pending.promise });
   useChatStore.getState().setBridge(host.bridge);

@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
+import fs, { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, open, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { seedTestModel } from './helpers/testModel.mjs';
 import { AttachmentStore } from '../packages/agent/src/attachmentStore.ts';
@@ -205,6 +207,22 @@ test('copy failure rolls back new children and never overwrites an existing dest
 	assert.equal(await readFile(childPath, 'utf8'), 'other conversation');
 });
 
+test('a side draft readback failure rolls back the unpublished child and permits retry', async t => {
+	const { cwd, project, main, source, first, target, targetDir, store, scope } = await setup(t);
+	const staged = { cwd: project, sessionPath: join(targetDir, basename(first.sessionPath)) };
+	const digest = AttachmentStore.prototype.scopeDigest;
+	const fault = t.mock.method(AttachmentStore.prototype, 'scopeDigest', function (candidate) {
+		if (candidate.sessionPath === staged.sessionPath) throw new Error('readback interrupted');
+		return digest.call(this, candidate);
+	});
+	try { await assert.rejects(main.relocateSession(source, cwd, project), /readback interrupted/); }
+	finally { fault.mock.restore(); }
+	assert.ok(!existsSync(target) && !existsSync(staged.sessionPath));
+	assert.equal(store.getDraft(staged).text, '');
+	assert.equal(store.getDraft(scope).text, 'pending');
+	assert.equal(await main.relocateSession(source, cwd, project), target);
+});
+
 test('deleting a conversation removes its side chats, drafts and attachments but nothing else', async t => {
 	const { cwd, main, source, parent, first, second, scope, store, attachment, SessionManager } = await setup(t);
 	const directory = dirname(first.sessionPath);
@@ -298,6 +316,44 @@ test('a duplicated transcript in the same project keeps the side chats', async t
 	await main.switchWorkspace(project);
 	await removeParent(main, source, cwd);
 	assert.equal(existsSync(first.sessionPath), true);
+});
+
+test('an unreadable duplicate parent cannot lose its shared side chats and drafts', async t => {
+	const { cwd, main, source, project, first, store, scope } = await setup(t);
+	const sibling = join(dirname(source), 'copy.jsonl');
+	await writeFile(sibling, await readFile(source), { flag: 'wx' });
+	await main.switchWorkspace(project);
+	await main.prepareSessionDeletion(source, cwd);
+	await unlink(source);
+	const openStream = fs.createReadStream;
+	const fault = t.mock.method(fs, 'createReadStream', (path, options) => path === sibling
+		? new Readable({ read() { this.destroy(Object.assign(new Error('temporarily unavailable'), { code: 'EBUSY' })); } })
+		: openStream(path, options));
+	syncBuiltinESMExports();
+	try {
+		await assert.rejects(main.releaseSessionDeletion(source, true), { code: 'EBUSY' });
+	} finally { fault.mock.restore(); syncBuiltinESMExports(); }
+	assert.ok(existsSync(first.sessionPath));
+	assert.equal(store.getDraft(scope).text, 'pending');
+	await removeParent(main, sibling, cwd);
+	assert.equal(existsSync(first.sessionPath), false);
+});
+
+test('shutdown cannot release a draft writer while manual side chat cleanup is in progress', async t => {
+	const { cwd, main, source, project, first, store, scope } = await setup(t);
+	await main.switchWorkspace(project);
+	await main.prepareSessionDeletion(source, cwd);
+	await unlink(source);
+	const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+	t.mock.method(main, 'hasSessionCopy', async () => { entered.resolve(); return resume.promise; });
+	const cleanup = main.releaseSessionDeletion(source, true);
+	try {
+		await entered.promise;
+		await main.dispose();
+		assert.throws(() => store.saveDraft({ ...scope, text: 'late', expectedVersion: 1, attachmentIds: [] }), /正在写入/);
+	} finally { resume.resolve(false); await cleanup; }
+	assert.equal(existsSync(first.sessionPath), false);
+	store.reserveSideInputs(scope)();
 });
 
 test('a pending input in a different window stops the move before publishing any copies', async t => {

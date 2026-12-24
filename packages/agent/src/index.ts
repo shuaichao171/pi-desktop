@@ -434,7 +434,7 @@ async function workspaceSessions(cwd: string): Promise<UiSessionSummary[]> {
 }
 
 /** Read only the session header line instead of parsing every conversation. */
-async function readSessionHeader(path: string): Promise<{ id?: unknown; cwd?: unknown } | null> {
+async function readSessionHeader(path: string, options?: { failOnReadError?: boolean }): Promise<{ id?: unknown; cwd?: unknown } | null> {
 	const stream = createReadStream(path, { encoding: 'utf8' });
 	const lines = createInterface({ input: stream, crlfDelay: Infinity });
 	try {
@@ -444,7 +444,9 @@ async function readSessionHeader(path: string): Promise<{ id?: unknown; cwd?: un
 			return entry?.type === 'session' ? entry : null;
 		}
 		return null;
-	} catch {
+	} catch (error) {
+		// A transient read error cannot prove a sibling does not own shared children.
+		if (options?.failOnReadError && !(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
 		return null;
 	} finally {
 		lines.close();
@@ -4943,6 +4945,10 @@ export class AgentService {
 		const parent = this.deletingSideChats.get(key);
 		this.deletingSideChats.delete(key);
 		if (!this.deletingSessionPaths.delete(key)) return [];
+		// From here on cleanup owns its leases. Concurrent shutdown may cancel
+		// outstanding reservations, but cannot unlock a removal already in flight.
+		const release = this.deletionWriters.get(key);
+		this.deletionWriters.delete(key);
 		try {
 			for (const [source, move] of this.sideChatMoves) {
 				if (key !== source && key !== sessionPathKey(move.target.path)) continue;
@@ -4970,17 +4976,15 @@ export class AgentService {
 				return await removeSideChats(parent, parent.paths);
 			}
 			return [];
-		} finally {
-			this.deletionWriters.get(key)?.();
-			this.deletionWriters.delete(key);
-		}
+		} finally { release?.(); }
 	}
 
 	/** A duplicated transcript in the same project still owns the side chats. */
 	private async hasSessionCopy(path: string, sessionId: string): Promise<boolean> {
 		const directory = dirname(path);
 		for (const name of await readdir(directory)) {
-			if (name.endsWith('.jsonl') && name !== basename(path) && (await readSessionHeader(join(directory, name)))?.id === sessionId) return true;
+			if (!name.endsWith('.jsonl') || name === basename(path)) continue;
+			if ((await readSessionHeader(join(directory, name), { failOnReadError: true }))?.id === sessionId) return true;
 		}
 		return false;
 	}

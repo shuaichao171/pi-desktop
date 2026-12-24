@@ -725,12 +725,24 @@ const store = createStore<ChatState>((set, get) => ({
 					errorInfo: snapshot.errorInfo ?? null,
 				});
 				bootstrapping = false;
+				let replayedReady = false;
 				for (const envelope of buffered) {
-					if (envelope.sequence > snapshot.sequence) get().handleEvent(envelope.event);
+					if (envelope.sequence <= snapshot.sequence) continue;
+					if (envelope.event.type === 'ready') replayedReady = true;
+					get().handleEvent(envelope.event);
 				}
 				buffered.length = 0;
 				captureSettledConversation();
-				refreshSideQuestions(bridge, snapshot.sessionPath);
+				// A replayed ready already requested both lists for its own file.
+				// Re-reading the older snapshot here would cancel the newer result.
+				if (!replayedReady) {
+					const current = get();
+					refreshSideQuestions(bridge, current.sessionPath);
+					if (current.sessionId && (current.status === 'idle' || current.status === 'busy')
+						&& !current.modelProviders.length && typeof bridge.listModelProviders === 'function') {
+						void current.refreshModelProviders().catch(() => {});
+					}
+				}
 				void get().refreshSessions();
 				void get().refreshWorkspaces();
 				return;
@@ -746,7 +758,6 @@ const store = createStore<ChatState>((set, get) => ({
 					if (get().status === 'idle' || get().status === 'busy') {
 						void get().refreshSessions();
 						void get().refreshWorkspaces();
-void get().refreshModelProviders().catch(() => {});
 						return;
 					}
 				}
@@ -1006,9 +1017,8 @@ modelProviders: [...get().modelProviders],
 				// later failed navigation can put the renderer back on the session the
 				// host still shows.
 				captureSettledConversation();
-// The balance segment reads usage-query config from the provider list; the
-// picker only loads it on open, so eager-load it once the session is live.
-if (!get().modelProviders.length) void get().refreshModelProviders().catch(() => {});
+				// The balance segment needs the provider settings before the picker opens.
+				if (!get().modelProviders.length) void get().refreshModelProviders().catch(() => {});
 				return;
 			}
 			case 'model':

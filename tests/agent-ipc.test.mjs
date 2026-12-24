@@ -866,7 +866,7 @@ test('moving a conversation waits for its own side chats without blocking naviga
   assert.deepEqual((await bridge.listSessionGroups())[0].sessionPaths, [moved.path]);
 });
 
-for (const reason of ['renderer reload', 'conflicting draft']) test(`a ${reason} releases the handoff and leaves both transcripts for review`, async t => {
+for (const reason of ['renderer reload', 'conflicting draft', 'late source edit']) test(`a ${reason} releases the handoff and leaves both transcripts for review`, async t => {
   const temp = await realpath(tmpdir());
   const root = await mkdtemp(join(temp, 'pi-move-reload-'));
   const cwd = join(root, 'temporary'), project = join(root, 'project');
@@ -885,7 +885,10 @@ for (const reason of ['renderer reload', 'conflicting draft']) test(`a ${reason}
   globalThis.__ipcHandlers = new Map();
   globalThis.__ipcAgent = {
     onEvent() {}, onBackgroundActivity() {}, async dispose() {},
-    async getSnapshot() { return { cwd, sessionPath: source, status: 'idle' }; },
+    async getSnapshot() {
+      return reason === 'late source edit' && started.length ? { cwd: project, sessionPath: copy, status: 'idle' }
+        : { cwd, sessionPath: source, status: 'idle' };
+    },
     async listSessions() { return [{ path: source, id: 'shared' }]; },
     async stageSessionMove(_path, _from, _to, moveId) {
       started.push(moveId);
@@ -917,10 +920,13 @@ for (const reason of ['renderer reload', 'conflicting draft']) test(`a ${reason}
     const { moveId } = await moving;
     const scope = { cwd: project, sessionPath: copy };
     await call(INPUT_FEATURE_CHANNELS.saveInputDraft, { ...scope, moveId, expectedVersion: 0, text: 'copied', attachmentIds: [] });
-    await call(INPUT_FEATURE_CHANNELS.saveInputDraft, { ...scope, expectedVersion: 1, text: 'new edit', attachmentIds: [] });
-    await assert.rejects(call(IPC_CHANNELS.sessionDelete, copy, { moveId, action: 'rollback' }), /独立草稿/);
-    assert.deepEqual(released, [[copy, false]]);
-    assert.equal((await call(INPUT_FEATURE_CHANNELS.getInputDraft, scope)).text, 'new edit');
+    const commit = reason === 'late source edit';
+    const edited = commit ? { cwd, sessionPath: source } : scope;
+    await call(INPUT_FEATURE_CHANNELS.saveInputDraft, { ...edited, expectedVersion: commit ? 0 : 1, text: 'new edit', attachmentIds: [] });
+    await assert.rejects(call(IPC_CHANNELS.sessionDelete, edited.sessionPath, { moveId, action: commit ? 'commit' : 'rollback' }),
+      commit ? /原会话草稿/ : /独立草稿/);
+    assert.deepEqual(released, [[edited.sessionPath, false]]);
+    assert.equal((await call(INPUT_FEATURE_CHANNELS.getInputDraft, edited)).text, 'new edit');
   }
   assert.equal(started.length, 1);
   assert.deepEqual(abandoned, started);

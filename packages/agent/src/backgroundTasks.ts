@@ -496,19 +496,34 @@ export class BackgroundTaskManager {
 
 	/** A preflight ACK is not durable. Retry only after the run has actually ended. */
 	finishWake(sessionId: string, id: string): void {
+		this.checkFailedAppend(sessionId, id, true);
+	}
+
+	private checkFailedAppend(sessionId: string, id: string, counted: boolean): void {
 		const batch = this.notificationBatch(sessionId, id);
 		const hooks = this.hooks.get(sessionId);
 		if (!batch.length || !hooks) return;
+		const first = batch[0]!;
+		let release: (() => void) | undefined;
 		try {
-			if (hooks.receipt(id) !== 'missing') return this.reconcile(sessionId, id);
+			release = hooks.acquireWrite?.();
+			const state = hooks.receipt(id);
+			if (state === 'queued') return;
+			if (state !== 'missing') {
+				this.updateBatch(batch, id, state);
+				return;
+			}
 			this.updateBatch(batch, undefined, 'pending');
-			// A failed append never started a model request, so allow a retry even with maxWakes=1.
-			this.wakeChain.set(sessionId, Math.max(0, this.wakeChainCount(sessionId) - 1));
-			const first = batch[0]!;
+			// Only an acknowledged prompt charged the wake budget. A rejected
+			// prompt or steer must never refund another batch's wake.
+			if (counted) this.wakeChain.set(sessionId, Math.max(0, this.wakeChainCount(sessionId) - 1));
 			first.promptFailures = (first.promptFailures ?? 0) + 1;
 			if (first.promptFailures < MAX_PROMPT_FAILURES) this.scheduleDelivery(first.record.taskId, this.timing.retryFirstMs);
 			else hooks.notify('warning', '后台通知多次写入失败，已保留结果，下次发消息时会重试。');
-		} catch (error) { hooks.notify('warning', `后台任务通知回执待核对：${String(error)}`); }
+		} catch (error) {
+			if (this.retryRegistry(first, () => this.checkFailedAppend(sessionId, id, counted))) return;
+			hooks.notify('warning', `后台任务通知回执待核对：${String(error)}`);
+		} finally { release?.(); }
 	}
 
 	/** Real user activity resets the auto-wake chain guard and re-arms parked notifications. */
@@ -679,6 +694,10 @@ export class BackgroundTaskManager {
 			} else if (!finished(record) && !record.notificationId) {
 				// Finished while the session was away: deliver now that hooks exist.
 				this.scheduleDelivery(record.taskId, 1000);
+			} else if (!finished(record) && this.delivering.has(sessionId)) {
+				// The immediate reconciliation below must skip the active wake.
+				// Recheck this newly discovered batch once that wake completes.
+				this.scheduleDelivery(record.taskId, this.timing.retryFirstMs);
 			}
 		}
 		// Reconcile before exposing recovery controls for an input already in the transcript.
@@ -829,14 +848,14 @@ export class BackgroundTaskManager {
 		return this.saveHistory(tracked.registryPath, records, expired);
 	}
 
-	private retryRegistry(tracked: TrackedTask, verifyOnly?: string): boolean {
+	private retryRegistry(tracked: TrackedTask, recheck?: () => void): boolean {
 		tracked.registryFailures = (tracked.registryFailures ?? 0) + 1;
 		if (tracked.registryFailures >= MAX_PROMPT_FAILURES) return false;
-		if (verifyOnly) {
+		if (recheck) {
 			// Queue removal or append can race a writer. Retry the same check
 			// without treating a missing receipt as permission to send again.
 			if (tracked.deliverTimer) clearTimeout(tracked.deliverTimer);
-			tracked.deliverTimer = setTimeout(() => this.reconcile(tracked.record.sessionId, verifyOnly), this.timing.retryFirstMs);
+			tracked.deliverTimer = setTimeout(recheck, this.timing.retryFirstMs);
 		} else this.scheduleDelivery(tracked.record.taskId, this.timing.retryFirstMs);
 		return true;
 	}
@@ -944,7 +963,7 @@ export class BackgroundTaskManager {
 			} finally { release?.(); }
 		} catch (error) {
 			// A viewer may have opened while the previous writer was still closing.
-			if (this.retryRegistry(batch[0]!, recoverMissing ? undefined : id)) return;
+			if (this.retryRegistry(batch[0]!, recoverMissing ? undefined : () => this.reconcile(sessionId, id))) return;
 			hooks.notify('warning', `后台任务通知回执待核对：${String(error)}`);
 		}
 	}
@@ -1034,7 +1053,11 @@ export class BackgroundTaskManager {
 						}
 						this.updateBatch(batch, undefined, 'pending');
 					}
-					catch (writeError) { hooks.notify('warning', `后台任务通知待核对：${String(writeError)}`); return; }
+					catch (writeError) {
+						if (this.retryRegistry(tracked, () => this.checkFailedAppend(record.sessionId, id, false))) return;
+						hooks.notify('warning', `后台任务通知待核对：${String(writeError)}`);
+						return;
+					}
 				}
 				tracked.promptFailures = (tracked.promptFailures ?? 0) + 1;
 				if (tracked.promptFailures >= MAX_PROMPT_FAILURES) {

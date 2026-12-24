@@ -101,7 +101,7 @@ export function ConversationMetrics() {
 				</button>
 				<button type="button" className="pd-metrics-close" aria-label={t('settings.close')} onClick={() => setOpen(false)}><Icon name="close" width="14" height="14" /></button>
 			</SidebarPopover>}
-			{providerBalance && <ProviderBalance pending={balancePending} />}
+			{providerBalance && <ProviderBalance key={providerId} pending={balancePending} />}
 		</div>
 		{explore && <SessionMetricsDialog onClose={() => setExplore(false)} />}
 		{quota}

@@ -164,4 +164,38 @@ export default async function metrics(review) {
   await review.settle();
   await review.assert(count + ' === "2" && !document.querySelector(".pd-stats-page")', 'A late trace from the previous branch does not reopen the page');
   await review.screenshot('metrics-refreshed-header');
+  // A failed initialization emits reset and error without a new session ID.
+  // The title menu stays mounted so the panel must stop showing its spinner.
+  await review.evaluate(`(() => {
+    const f = window.__modelReview;
+    f.emitAgent({type:'reset', cwd:f.snapshot.cwd});
+    f.emitAgent({type:'status', status:'error', message:'Initialization failed'});
+  })()`);
+  await review.waitFor('!!document.querySelector(".pd-session-info [role=alert]")');
+  await review.assert('!document.querySelector(".pd-session-info [role=status], .pd-session-info-body")', 'A failed session does not leave a loading message or the previous totals');
+  await review.screenshot('metrics-header-unavailable');
+  await review.evaluate(`(() => {
+    const f = window.__modelReview;
+    f.emitAgent({...structuredClone(f.snapshot), type:'ready'});
+    f.emitAgent({type:'status', status:'idle'});
+  })()`);
+  await review.waitFor(count + ' === "2" && !document.querySelector(".pd-session-info [role=alert]")');
+
+  // Keep the second provider's request pending while checking both label and tooltip.
+  await review.reloadWithFixture(`(() => {
+    const f = window.__modelReview;
+    for (const provider of f.providers) provider.usageQuery = {enabled:true, intervalMinutes:10};
+    window.piDesktop.queryProviderUsage = async provider => {
+      if (provider === 'review-gateway') await new Promise(resolve => { f.finishBalance = resolve; });
+      return {ok:true, queriedAt:Date.now(), data:[{remaining:provider === 'openai' ? 42 : 17, unit:'USD'}]};
+    };
+  })()`);
+  const balance = 'document.querySelector(".pd-metric-balance")';
+  await review.waitFor(balance + '?.textContent === "$42.00"');
+  await review.evaluate('window.piDesktop.setModel("review-gateway", "review-fast")');
+  await review.waitFor('!!window.__modelReview.finishBalance');
+  await review.assert('![' + balance + '.textContent, ' + balance + '.title].some(text => text.includes("$42.00"))', 'A pending query never exposes the previous provider balance');
+  await review.evaluate('window.__modelReview.finishBalance()');
+  await review.waitFor(balance + '?.textContent === "$17.00"');
+  await review.screenshot('metrics-provider-change');
 }

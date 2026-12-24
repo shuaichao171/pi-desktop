@@ -2657,6 +2657,7 @@ export function registerIpc(options: {
 	// would be invisible in the destination. Retire the guard on commit or rollback.
 	type MovingParent = {
 		source: string; target: string; cwd: string; moveId: string; detach(): void;
+		project: string; sourceDraftVersion: number;
 		sideChats: { source: string; target: string }[];
 		checkQuestions?: (retiring: 'source' | 'target') => void;
 	};
@@ -2697,6 +2698,8 @@ export function registerIpc(options: {
 		}
 		const pending = await prepareSideChatsForMove({ cwd: owner, sessionId });
 		if (pending) return pending;
+		if (!inputFeatures) throw new Error('草稿服务不可用，已停止转移');
+		const sourceDraftVersion = inputFeatures.storage.getDraft({ cwd: owner, sessionPath: source }).version;
 		const moveId = randomUUID();
 		// A reload keeps WebContents alive but discards the renderer awaiting the copy.
 		let interrupted = false;
@@ -2717,7 +2720,7 @@ export function registerIpc(options: {
 		try {
 			if (event.sender.isDestroyed() || event.senderFrame !== win.webContents.mainFrame) throw new Error('会话转移时窗口已关闭或刷新');
 			const { path: moved, sideChats } = await agentService.stageSessionMove(source, owner, project, moveId);
-			const move: MovingParent = { source, target: moved, cwd: owner, moveId, detach, sideChats };
+			const move: MovingParent = { source, target: moved, cwd: owner, project, moveId, detach, sideChats, sourceDraftVersion };
 			movingParents.set(sessionId, move);
 			if (interrupted || event.sender.isDestroyed()) throw new Error('会话转移时窗口已关闭或刷新');
 			const copies = [{ source, target: moved }, ...sideChats];
@@ -3056,7 +3059,11 @@ export function registerIpc(options: {
 			if (move) {
 				if (!move.checkQuestions) throw new Error('会话转移尚未准备好，请稍后再试');
 				move.checkQuestions(retiring);
-				if (retiring === 'target') releaseDraft = inputFeatures?.storage.reserveDraftRollback({ cwd: owner, sessionPath: target }, move.moveId);
+				if (!inputFeatures) throw new Error('草稿服务不可用，已停止删除');
+				const copy = { cwd: move.project, sessionPath: move.target };
+				releaseDraft = retiring === 'target'
+					? inputFeatures.storage.reserveDraftRollback(copy, move.moveId)
+					: inputFeatures.storage.reserveDraftCommit({ cwd: move.cwd, sessionPath: move.source }, copy, move.sourceDraftVersion);
 				for (const path of [target, ...children]) retiringQuestions.add(workspaceKey(path));
 			}
 			// Native pi semantics: deleting a conversation unlinks its transcript directly.

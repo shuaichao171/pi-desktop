@@ -49,6 +49,42 @@ test('rollback releases only a staged draft and preserves intervening edits acro
   assert.equal(reopened.read(scope, ref.id).text, 'data');
 });
 
+test('commit checks the original draft under its writer lock and retires only a verified copy', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-draft-commit-'));
+  t.after(() => rmSync(root, { recursive: true }));
+  const store = new AttachmentStore(root), other = new AttachmentStore(root);
+  const from = { cwd: root, sessionPath: join(root, 'source.jsonl') };
+  const to = { cwd: root, sessionPath: join(root, 'target.jsonl') };
+  const files = ['one', 'two'].map(text => ({ kind: 'text', name: text + '.txt', mimeType: 'text/plain', text }));
+  const ids = files.map(file => store.put(from, file).id);
+  for (const file of files) store.put(to, file);
+  const moveId = crypto.randomUUID();
+  const draft = { text: 'same', expectedVersion: 0, attachmentIds: ids };
+  store.saveDraft({ ...to, ...draft, moveId });
+  other.saveDraft({ ...from, ...draft, attachmentIds: [...ids].reverse() });
+  assert.throws(() => store.reserveDraftCommit(from, to, 0), /原会话草稿/);
+  other.saveDraft({ ...from, ...draft, expectedVersion: 1 });
+  const cancel = store.reserveDraftCommit(from, to, 0);
+  try { assert.throws(() => other.saveDraft({ ...from, ...draft, expectedVersion: 2 }), /正在写入/); }
+  finally { cancel(false); }
+  assert.equal(store.getDraft(from).text, 'same');
+  store.reserveDraftCommit(from, to, 0)(true);
+  assert.equal(other.getDraft(from).text, '');
+  assert.deepEqual(other.getDraft(to).attachments.map(ref => other.read(to, ref.id)), files);
+});
+
+test('a matching independent draft cannot be claimed by a move and erased on rollback', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-draft-existing-'));
+  t.after(() => rmSync(root, { recursive: true }));
+  const store = new AttachmentStore(root);
+  const draft = { cwd: root, sessionPath: join(root, 'copy.jsonl'), text: 'same text', attachmentIds: [] };
+  store.saveDraft({ ...draft, expectedVersion: 0 });
+  const moveId = crypto.randomUUID();
+  assert.throws(() => store.saveDraft({ ...draft, moveId, expectedVersion: 1 }), /独立草稿/);
+  assert.throws(() => store.reserveDraftRollback(draft, moveId), /独立草稿/);
+  assert.equal(store.getDraft(draft).version, 1);
+});
+
 test('permanent session deletion releases only its attachment owners and shared content survives other scopes', () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-input-scope-'));
   try {

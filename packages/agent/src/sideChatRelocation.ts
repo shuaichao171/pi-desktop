@@ -153,12 +153,21 @@ export class SideChatRelocation {
 				const { contents: text } = relocatedTranscript(original, source.cwd, target.cwd);
 				const inputs = sideChatInputDigest(source);
 				await writeNewTranscript(target.sessionPath, text);
-				try { copySideChatInputs(source, target); }
-				catch (error) { await unlink(target.sessionPath); throw error; }
-				move.copies.push({
-					source: { ...source, transcript: transcriptSnapshot(sessionPath, original), inputs },
-					target: { ...target, transcript: transcriptSnapshot(target.sessionPath, text), inputs: sideChatInputDigest(target) },
-				});
+				let copiedInputs = false;
+				try {
+					copySideChatInputs(source, target);
+					copiedInputs = true;
+					move.copies.push({
+						source: { ...source, transcript: transcriptSnapshot(sessionPath, original), inputs },
+						target: { ...target, transcript: transcriptSnapshot(target.sessionPath, text), inputs: sideChatInputDigest(target) },
+					});
+				} catch (error) {
+					// A failed readback leaves this child outside the batch rollback.
+					// Never release pre-existing inputs that prevented the copy.
+					await unlink(target.sessionPath);
+					if (copiedInputs) removeSideChatInputs(target);
+					throw error;
+				}
 			}
 			return move;
 		} catch (error) {
