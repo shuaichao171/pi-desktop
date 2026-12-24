@@ -26,7 +26,7 @@ export function PresentedFiles({ files }: { files: UiPresentedFile[] }) {
 	function act(file: UiPresentedFile, action: 'preview' | 'reveal') {
 		const state = useChatStore.getState();
 		const { bridge, cwd } = state;
-		if (!bridge || !cwd || state.navigationPending || state.sessionLoading) return;
+		if (file.moved || !bridge || !cwd || state.navigationPending || state.sessionLoading) return;
 		const target = { cwd, path: file.path, presented: true } as const;
 		if (action === 'preview') return useResultFilePreviewStore.getState().open(target);
 		const origin = resultFileSessionSnapshot(state);
@@ -42,12 +42,14 @@ export function PresentedFiles({ files }: { files: UiPresentedFile[] }) {
 		<div className="pd-presented-grid">
 			{(expanded ? files : files.slice(0, 4)).map(file => {
 				const name = file.path.split('/').at(-1);
+				const disabled = !enabled || file.moved;
+				const notice = file.moved ? t('resultFile.notTransferred') : undefined;
 				return <div className="pd-presented-item" key={file.path}>
-					<button type="button" className="pd-presented-preview" disabled={!enabled} title={file.path} onClick={() => act(file, 'preview')}>
+					<button type="button" className="pd-presented-preview" disabled={disabled} title={file.path} onClick={() => act(file, 'preview')}>
 						<Icon name="file" width="18" height="18" />
-						<span><b dir="auto">{name}</b><small>{file.description || (name === file.path ? t('resultFile.preview') : file.path)}</small></span>
+						<span><b dir="auto">{name}</b><small>{notice || file.description || (name === file.path ? t('resultFile.preview') : file.path)}</small></span>
 					</button>
-					<button type="button" className="pd-icon-button" disabled={!enabled} title={t('resultFile.reveal')} aria-label={t('resultFile.reveal') + ' ' + file.path} onClick={() => act(file, 'reveal')}><Icon name="folder" width="16" height="16" /></button>
+					<button type="button" className="pd-icon-button" disabled={disabled} title={notice || t('resultFile.reveal')} aria-label={t('resultFile.reveal') + ' ' + file.path} onClick={() => act(file, 'reveal')}><Icon name="folder" width="16" height="16" /></button>
 				</div>;
 			})}
 		</div>

@@ -169,8 +169,18 @@ test('accepting during a reply dismisses the bar and moves the UI immediately, t
 	assert.equal(useChatStore.getState().sessionsByWorkspace[temporary].some(s => s.path === source), false);
 	assert.equal(useChatStore.getState().sessionsByWorkspace[project].some(s => s.path === source), true);
 	// Once the reply ends, backend relocates, opens the copy, transfers draft scope and deletes the source.
+	const delivery = { id: 'delivery', tool: 'present', order: 1, runId: 'turn', status: 'done', presentedFiles: [{ path: 'report.md' }] };
+	useChatStore.setState({ activities: [delivery] });
+	const switchSession = host.bridge.switchSession;
+	let preview;
+	host.bridge.switchSession = async path => {
+		preview = useChatStore.getState().activities[0]?.presentedFiles;
+		return switchSession(path);
+	};
 	useChatStore.getState().handleEvent({ type: 'status', status: 'idle' });
 	await tick();
+	assert.deepEqual(preview, [{ path: 'report.md', moved: true }], 'the temporary preview cannot open a same-named file in the target');
+	assert.equal(delivery.presentedFiles[0].moved, undefined, 'a failed switch can still restore the original card');
 	assert.deepEqual(host.calls.map(call => call[0]), ['move', 'switchWorkspace', 'switchSession', 'delete']);
 	assert.deepEqual(host.calls[0], ['move', source, project]);
 	assert.deepEqual(host.calls.at(-1), ['delete', source]);

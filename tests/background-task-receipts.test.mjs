@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { BackgroundTaskManager, backgroundTaskManager, toUiBackgroundTask } from '../packages/agent/src/backgroundTasks.ts';
+import { acquireTranscriptWrite } from '../packages/agent/src/sessionWriter.ts';
 
 async function waitFor(condition) {
 	const deadline = Date.now() + 8000;
@@ -56,10 +57,28 @@ test('Pi SDK queue and transcript acknowledge a merged batch only after append, 
 		};
 		return { async *[Symbol.asyncIterator]() { yield { type: 'done', reason: 'stop', message }; }, async result() { return message; } };
 	};
-	const idle = start();
-	await waitFor(() => idle.delivered && service.getSnapshot().status === 'idle');
-	assert.ok(session.sessionManager.getEntries().some(entry => entry.message?.desktopBackgroundNotificationId === idle.notificationId));
-	assert.equal(backgroundTaskManager.wakeChainCount(id), 1);
+	await t.test('user steering during an asynchronous agent_start cannot resend the acknowledged wake', async () => {
+		const runner = session._extensionRunner, emit = runner.emit;
+		const gate = Promise.withResolvers();
+		let starting = false;
+		runner.emit = async function (event, ...args) {
+			if (event.type === 'agent_start') { starting = true; await gate.promise; }
+			return emit.call(this, event, ...args);
+		};
+		const idle = start();
+		try {
+			await waitFor(() => starting && backgroundTaskManager.wakeChainCount(id) === 1);
+			const initial = idle.notificationId;
+			assert.equal(idle.delivered, false);
+			await service.active.submitInput({ id: 'interleaved-user', sessionId: id, behavior: 'steer', text: 'independent user request' });
+			await sleep(30); // Let noteUserActivity's immediate delivery timer run before the first append.
+			assert.equal(idle.notificationId, initial);
+			assert.deepEqual(service.active.inputQueue.snapshot().items.map(item => item.id), ['interleaved-user']);
+		} finally { runner.emit = emit; gate.resolve(); }
+		await waitFor(() => idle.delivered && service.getSnapshot().status === 'idle');
+		const messages = session.sessionManager.getEntries().filter(entry => entry.message?.role === 'user' && entry.message.content[0].text.includes(idle.taskId));
+		assert.deepEqual(messages.map(entry => entry.message.desktopBackgroundNotificationId), [idle.notificationId]);
+	});
 	session.agent.streamFunction = () => { throw new Error('No model should be contacted'); };
 	Object.defineProperties(session, {
 		isStreaming: { configurable: true, get: () => true },
@@ -87,6 +106,15 @@ test('Pi SDK queue and transcript acknowledge a merged batch only after append, 
 	assert.equal(transcript.filter(entry => entry.message?.desktopBackgroundNotificationId === a.notificationId).length, 1);
 	const removed = start();
 	await waitFor(() => queued().length === 1);
+	const beforeEdit = service.active.inputQueue.snapshot();
+	for (const action of ['beginEdit', 'edit']) {
+		assert.throws(() => service.active.mutateInputQueue({
+			action, id: removed.notificationId, requestId: 'change-notice-' + action,
+			expectedVersion: beforeEdit.version, text: 'unrelated user request',
+		}), /后台任务通知不能编辑/);
+	}
+	assert.deepEqual(service.active.inputQueue.snapshot(), beforeEdit);
+	assert.ok(session.agent.steeringQueue.peek()[0].content[0].text.includes(removed.taskId));
 	service.active.mutateInputQueue({ action: 'remove', id: removed.notificationId, requestId: 'remove-notice', expectedVersion: service.active.inputQueue.snapshot().version });
 	assert.equal(removed.notificationCancelled, true);
 	assert.equal(removed.delivered, false);
@@ -103,6 +131,31 @@ test('Pi SDK queue and transcript acknowledge a merged batch only after append, 
 	delete session.isStreaming; delete session.isIdle;
 	await service.dispose();
 	backgroundTaskManager.clear();
+	// A second viewer can read the transcript before it has permission to reconcile the receipts.
+	writeFileSync(queueFile, queuedSnapshot);
+	writeFileSync(taskFile, taskSnapshot);
+	const release = acquireTranscriptWrite(sessionPath);
+	try {
+		service = new AgentService();
+		await service.init({ cwd, sessionPath });
+		session = service.active.runtime.session;
+		assert.equal(queued().length, 0, 'an unavailable writer must not expose an already logged notification');
+		assert.deepEqual(readFileSync(queueFile), queuedSnapshot);
+		assert.deepEqual(readFileSync(taskFile), taskSnapshot);
+	} finally { release(); }
+	session.agent.streamFunction = () => { throw new Error('No model should be contacted'); };
+	const confirm = { action: 'confirm', id: a.notificationId, requestId: 'stale-confirm', expectedVersion: service.active.inputQueue.snapshot().version };
+	const repaired = service.active.mutateInputQueue(confirm);
+	assert.deepEqual(service.active.mutateInputQueue(confirm), repaired);
+	assert.equal(repaired.items.length, 0);
+	assert.equal(service.active.inputQueue.receipt(a.notificationId).state, 'consumed');
+	assert.equal(session.agent.steeringQueue.hasItems(), false);
+	assert.equal(backgroundTaskManager.currentRecords(id).filter(record => record.delivered).length, 3);
+	assert.equal(session.sessionManager.getEntries().filter(entry => entry.message?.desktopBackgroundNotificationId === a.notificationId).length, 1);
+	await service.dispose();
+	backgroundTaskManager.clear();
+
+	// With the writer available, adoption repairs the same snapshots immediately.
 	writeFileSync(queueFile, queuedSnapshot);
 	writeFileSync(taskFile, taskSnapshot);
 	service = new AgentService();

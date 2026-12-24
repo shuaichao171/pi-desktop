@@ -2082,6 +2082,7 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'resultFile.reveal': { 'zh-CN': '打开所在位置', 'en-US': 'Show in folder' },
   'resultFile.actions': { 'zh-CN': '文件操作', 'en-US': 'File actions' },
   'resultFile.deliveries': { 'zh-CN': '交付文件', 'en-US': 'Deliverables' },
+  'resultFile.notTransferred': { 'zh-CN': '文件未随对话转移', 'en-US': 'File stayed in the original workspace' },
   'resultFile.more': { 'zh-CN': '另有 {count} 个文件', 'en-US': 'Show {count} more' },
   'resultFile.collapse': { 'zh-CN': '收起文件', 'en-US': 'Show fewer files' },
   'resultFile.preview': { 'zh-CN': '打开预览', 'en-US': 'Preview' },

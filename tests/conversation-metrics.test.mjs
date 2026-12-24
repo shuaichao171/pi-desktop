@@ -56,6 +56,13 @@ test('no generation rates are invented for unstreamed turns, cancelled attempts 
   tracker.token(60);
   tracker.assistantEnd('stop', 60, 80);
   assert.equal(tracker.active.generation, undefined);
+  // A transport can settle while a stream is open, without message_end.
+  tracker.stepStart(90);
+  tracker.token(100);
+  tracker.finish('interrupted');
+  tracker.begin();
+  tracker.assistantEnd('stop', 40, 1000);
+  assert.equal(tracker.active.generation, undefined, 'a new run must not inherit the interrupted stream');
 });
 
 test('full branch timing sums observed tasks and excludes idle gaps; speed uses only the latest task output', () => {

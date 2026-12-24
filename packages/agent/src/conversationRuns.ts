@@ -112,6 +112,8 @@ export class ConversationRunTracker {
 
   begin(): UiConversationRun {
     if (this.active) return this.active;
+    // An interrupted stream may never emit message_end.
+    this.stepStarted = this.firstDelta = null;
     this.outcome = 'completed'; this.cancelled = false; this.hasMessages = false;
     this.active = { id: randomUUID(), startedAt: Date.now(), finishedAt: null, status: 'running' };
     this.record(this.active); return this.active;

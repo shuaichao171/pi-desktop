@@ -1,14 +1,46 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { getAgentDir, type SessionManager } from '@earendil-works/pi-coding-agent';
-import { lastSessionEntryId } from './sessionTail.ts';
+import { readSessionTail, type TranscriptTail } from './sessionTail.ts';
 
 type Release = () => void;
 const noop = () => {};
 const leases = new WeakMap<SessionManager, { path: string; count: number; close: Release }>();
 const guarded = new WeakSet<SessionManager>();
-const persisted = new WeakMap<SessionManager, string>();
+const persisted = new WeakMap<SessionManager, { path: string; lastId: string | null }>();
+
+// The SDK leaf follows navigation. The physical last entry only changes on append.
+function rememberTranscript(manager: SessionManager, path: string) {
+	const state = { path, lastId: manager.getEntries().at(-1)?.id ?? null };
+	persisted.set(manager, state);
+}
+
+export function transcriptChanged(manager: SessionManager, current?: TranscriptTail): boolean {
+	const path = manager.getSessionFile();
+	if (!path) return false;
+	const tail = current ?? readSessionTail(path);
+	if (!tail) return false;
+	const known = persisted.get(manager);
+	if (known?.path !== path) return !tail.header && !manager.getEntry(tail.id);
+	return tail.header ? known.lastId !== null || tail.id !== manager.getSessionId() : known.lastId !== tail.id;
+}
+
+export type TranscriptSnapshot = { path: string; bytes: number; digest: string };
+
+export function transcriptSnapshot(path: string, contents: string): TranscriptSnapshot {
+	return { path, bytes: Buffer.byteLength(contents), digest: createHash('sha256').update(contents).digest('hex') };
+}
+
+/** The retained file may have gained more turns. The removed file must be unchanged. */
+export async function matchesTranscript(snapshot: TranscriptSnapshot, allowAppends: boolean): Promise<boolean> {
+	const digest = createHash('sha256');
+	try {
+		const options = allowAppends ? { end: snapshot.bytes - 1 } : {};
+		for await (const chunk of createReadStream(snapshot.path, options)) digest.update(chunk);
+		return digest.digest('hex') === snapshot.digest;
+	} catch { return false; }
+}
 
 /** Pi re-emits initial settings even when a named, empty draft already has them.
  * Avoid changing another open copy's parent just by viewing the draft. */
@@ -57,13 +89,15 @@ export function acquireSessionWrite(manager: SessionManager): Release {
 	if (!lease) {
 		const close = acquireTranscriptWrite(path);
 		try {
-			// A deliberate branch choice need not be the last entry. An unknown
-			// entry, however, was appended by another host since this copy opened.
+			const known = persisted.get(manager);
 			if (existsSync(path)) {
-				persisted.set(manager, path);
-				const last = lastSessionEntryId(path);
-				if (last && !manager.getEntry(last)) throw new Error('其他窗口已更新此会话，请重新打开会话后再试。');
-			} else if (persisted.get(manager) === path) {
+				const tail = readSessionTail(path);
+				if (!tail?.terminated) throw new Error('会话文件末尾不完整或无法读取，已停止写入，请检查文件后重新打开会话。');
+				if (known?.path !== path) rememberTranscript(manager, path);
+				if (transcriptChanged(manager, tail)) {
+					throw new Error('其他窗口已更新此会话，请重新打开会话后再试。');
+				}
+			} else if (known?.path === path) {
 				throw new Error('此会话已被移动或删除，请重新打开会话。');
 			}
 		} catch (error) { close(); throw error; }
@@ -81,8 +115,9 @@ export function acquireSessionWrite(manager: SessionManager): Release {
 			leases.delete(manager);
 			// Naming an empty draft and starting a run can materialize a file
 			// after the SDK append itself, but before the enclosing write ends.
-			if (!persisted.has(manager) && existsSync(path)) persisted.set(manager, path);
-			lease.close();
+			try {
+				if (persisted.get(manager)?.path !== path && existsSync(path)) rememberTranscript(manager, path);
+			} finally { lease.close(); }
 		}
 	};
 }
@@ -92,7 +127,7 @@ export function guardSessionWrites(manager: SessionManager): () => void {
 	if (guarded.has(manager) || !manager.isPersisted()) return noop;
 	guarded.add(manager);
 	const path = manager.getSessionFile();
-	if (path && existsSync(path)) persisted.set(manager, path);
+	if (path && existsSync(path)) rememberTranscript(manager, path);
 	let initializing = persisted.has(manager);
 	for (const name of [
 		'appendMessage', 'appendThinkingLevelChange', 'appendModelChange', 'appendUsage',
@@ -107,7 +142,12 @@ export function guardSessionWrites(manager: SessionManager): () => void {
 				const previous = initializing && existingDraftSetting(manager, name, args);
 				if (previous) return previous;
 				const release = acquireSessionWrite(manager);
-				try { return Reflect.apply(append, manager, args); } finally { release(); }
+				try {
+					const result = Reflect.apply(append, manager, args);
+					const known = persisted.get(manager);
+					if (known) known.lastId = manager.getLeafId();
+					return result;
+				} finally { release(); }
 			},
 		});
 	}

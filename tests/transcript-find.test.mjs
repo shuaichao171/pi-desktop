@@ -92,6 +92,9 @@ test('a folded turn keeps an sr-only data-find-omitted placeholder that disappea
     const settled = rendered('completed');
     assert.match(settled, /pd-turn-answer.*pd-presented-files.*Updated report.*chart\.svg/s);
     assert.doesNotMatch(settled, /failed\.txt|pd-turn-changes/);
+    const moved = renderToStaticMarkup(createElement(ConversationTurn, { ...props(''), presentedFiles: [{ path: 'slides/report.pdf', moved: true }] }));
+    assert.ok(moved.includes(translate('resultFile.notTransferred')));
+    assert.equal(moved.slice(moved.indexOf('pd-presented-files')).match(/disabled=""/g)?.length, 2, 'both preview and reveal are disabled outside the original workspace');
   } finally {
     await server.close();
   }

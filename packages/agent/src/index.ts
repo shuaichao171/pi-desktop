@@ -12,7 +12,7 @@
  * SessionManager APIs; no checked-out Pi source tree is required.
  */
 
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createReadStream, existsSync, writeFileSync } from 'node:fs';
 import { mkdir, readdir, readFile } from 'node:fs/promises';
@@ -130,15 +130,17 @@ import { removeSideChats, SideChatRelocation, writeNewTranscript } from './sideC
 import { defaultForkTitle, forkSessionFileFromDisk, selectMessageForkBranch, selectSafeRunningForkBranch, writeForkedSessionFile } from './sessionFork.ts';
 import { SessionListing } from './sessionListing.ts';
 import { HistoryIndex, type HistoryRow } from './historyIndex.ts';
-import { lastSessionEntryId } from './sessionTail.ts';
-import { acquireSessionWrite, acquireTranscriptWrite, guardSessionWrites } from './sessionWriter.ts';
+import {
+	acquireSessionWrite, acquireTranscriptWrite, guardSessionWrites, matchesTranscript,
+	transcriptChanged, transcriptSnapshot, type TranscriptSnapshot,
+} from './sessionWriter.ts';
 import { DurableInputQueue } from './inputQueue.ts';
 import { ConversationRunTracker, isConversationRunEntry, latestUnassociatedRunId, readConversationRuns, selectConversationRuns } from './conversationRuns.ts';
 import { sessionTiming } from './sessionMetrics.ts';
 import { requestDesktopConfirmation } from './extensionApproval.ts';
 import { ExtensionWidgets } from './extensionWidgets.ts';
 import { toolResultThumbnail } from './toolResultThumbnail.ts';
-import { createPresentTool, presentedFilesFromResult } from './presentFiles.ts';
+import { createPresentTool, presentationWorkspace, presentedFilesFromResult } from './presentFiles.ts';
 export type { DesktopApprovalOptions } from './extensionApproval.ts';
 import { requireInputQueueScope, type UiInputQueue, type UiInputQueueScope, type UiInputQueueMutation, type UiInputReceipt, type UiNextInputRequest, type UiSubmitInput } from '../../shared/src/inputFeatures.ts';
 import type { UiSideQuestionAskRequest, UiSideQuestionAnswer } from '../../shared/src/sideQuestions.ts';
@@ -585,6 +587,8 @@ class SingleAgentService {
 	private inputQueueSession: PiRuntime['session'] | null = null;
 	private readonly inputRequest = new AsyncLocalStorage<UiSubmitInput>();
 	private readonly inputPending = new Map<string, Promise<UiInputReceipt>>();
+	/** Idle wakes can be acknowledged before an async agent_start hook permits the first append. */
+	private readonly startingNotifications = new Set<string>();
 	private queueResumePending = false;
 	private readonly modelTests = new ModelTestService();
 	private readonly projectDefaults = new ProjectDefaultsService();
@@ -695,8 +699,7 @@ class SingleAgentService {
 	/** Another host (split pane, pai window, Pi CLI) appended turns this in-memory copy has never seen. */
 	get transcriptExtendedElsewhere(): boolean {
 		const session = this.runtime?.session;
-		const last = session?.sessionFile ? lastSessionEntryId(session.sessionFile) : null;
-		return last !== null && !session!.sessionManager.getEntry(last);
+		return !!session?.sessionFile && transcriptChanged(session.sessionManager);
 	}
 
 	private get idleRuntime(): boolean {
@@ -931,7 +934,15 @@ class SingleAgentService {
 	getToolResultImage(sessionPath: string, toolCallId: string, index: number): UiAttachment {
 		if (this.lifecycleOperation || this.state.sessionPath !== sessionPath) throw new Error('会话已切换，请重新打开图片');
 		if (!Number.isInteger(index) || index < 0 || index > 99) throw new Error('图片索引无效');
-		const entry = this.runtime?.session.sessionManager.getBranch().find((item) => item.type === 'message' && item.message.role === 'toolResult' && item.message.toolCallId === toolCallId);
+		// Match the timeline's last result. A newer call with the same id also
+		// supersedes the old images while it is pending or interrupted.
+		const entry = this.runtime?.session.sessionManager.getBranch().findLast(item => {
+			if (item.type !== 'message') return false;
+			const message = item.message;
+			if (message.role === 'toolResult') return message.toolCallId === toolCallId;
+			return message.role === 'assistant' && Array.isArray(message.content)
+				&& message.content.some(part => part?.type === 'toolCall' && part.id === toolCallId);
+		});
 		if (!entry || entry.type !== 'message' || entry.message.role !== 'toolResult') throw new Error('当前分支未找到该工具结果');
 		const content = Array.isArray(entry.message.content) ? entry.message.content : [];
 		const image = content.filter(isToolResultImageBlock)[index];
@@ -1836,6 +1847,7 @@ class SingleAgentService {
 					if (stage === 'started' && this.closing) { abandonStartedRun(session); throw new Error('会话已关闭，输入未发送'); }
 					if (stage === 'started' && startedRun && tracker?.wasCancelled(startedRun.id)) { abandonStartedRun(session); throw new Error('请求已取消'); }
 					if (stage === 'handled' && inputId?.startsWith('bg-notice-')) throw new Error('后台任务通知被扩展拦截，尚未写入会话');
+					if (stage === 'started' && inputId?.startsWith('bg-notice-')) this.startingNotifications.add(inputId);
 					if (stage && !acknowledged) {
 						acknowledged = true;
 						resolve();
@@ -1853,6 +1865,7 @@ class SingleAgentService {
 					reject(error);
 				}
 			}).finally(() => {
+				if (inputId) this.startingNotifications.delete(inputId);
 				this.activePromptCalls -= 1;
 				// Handled extension/input commands may never emit agent_start/settled.
 				if (startedRun && tracker?.active?.id === startedRun.id && session.isIdle) tracker.finish(this.assistantId ? 'interrupted' : undefined);
@@ -3014,9 +3027,10 @@ class SingleAgentService {
 			},
 		});
 		if (this.inputQueueSession !== runtime.session) {
+			const session = runtime.session;
 			this.inputQueue?.dispose();
-			this.inputQueueSession = runtime.session;
-			this.inputQueue = new DurableInputQueue(runtime.session, { cwd: this.cwd, sessionPath: runtime.session.sessionFile ?? null }, join(runtime.services.agentDir, 'desktop-inputs', 'queues'), new AttachmentStore(join(runtime.services.agentDir, 'desktop-inputs', 'attachments')), {
+			this.inputQueueSession = session;
+			this.inputQueue = new DurableInputQueue(session, { cwd: this.cwd, sessionPath: session.sessionFile ?? null }, join(runtime.services.agentDir, 'desktop-inputs', 'queues'), new AttachmentStore(join(runtime.services.agentDir, 'desktop-inputs', 'attachments')), {
 				currentInput: () => this.inputRequest.getStore(),
 				preview: (message) => {
 					const names = this.inputRequest.getStore()?.attachments?.filter((item) => item.kind === 'image') ?? this.queuedPrompt.getStore()?.images ?? [];
@@ -3025,7 +3039,8 @@ class SingleAgentService {
 				changed: () => { const snapshot = this.inputQueue?.snapshot(); if (snapshot) this.fire({ type: 'queue', count: snapshot.items.length, items: snapshot.items }); },
 				error: (message) => this.fire({ type: 'error', message, error: normalizeAgentError(message) }),
 				resume: () => this.scheduleQueueResume(),
-				discarded: (id) => backgroundTaskManager.reconcile(runtime.session.sessionId, id),
+				notificationWritten: (id) => session.sessionManager.getEntries().some(entry => entry.type === 'message' && backgroundNotificationId(entry.message) === id),
+				reconcileNotification: (id) => backgroundTaskManager.reconcile(session.sessionId, id),
 			});
 		}
 		this.unsubscribe = runtime.session.subscribe((event) => this.onSessionEvent(event));
@@ -3055,14 +3070,14 @@ class SingleAgentService {
 				return release;
 			},
 			receipt: (id) => {
-				const entries = session.sessionManager.getEntries();
-				if (entries.some(entry => entry.type === 'message' && backgroundNotificationId(entry.message) === id)) {
+				if (queue?.notificationWritten(id)) {
 					// A crash may have left a recoverable queue row even though the message was written.
-					queue?.consumed(undefined, id);
+					queue.consumed(undefined, id);
 					return 'written';
 				}
 				const receipt = queue?.receipt(id);
 				if (receipt?.state === 'failed') return 'cancelled';
+				if (this.startingNotifications.has(id)) return 'queued';
 				return receipt && receipt.state !== 'consumed' ? 'queued' : 'missing';
 			},
 			isRunning: () => this.backgroundSteerReady(),
@@ -3342,7 +3357,7 @@ class SingleAgentService {
 		if (!session) return;
 		this.flushNativeSubagents(session);
 		const branch = session.sessionManager.getBranch();
-		const { index, recent, nextOrder, entryRuns } = historyTimeline(branch, this.conversationRuns?.active);
+		const { index, recent, nextOrder, entryRuns } = historyTimeline(branch, session.sessionManager, this.conversationRuns?.active);
 		const changes = this.fileChangeTrackers.get(session)?.restore({ branch, entryRuns });
 		// Keep the snapshot's change view in lockstep with what the ready publishes:
 		// warm re-activations rebuild their ready from this snapshot, and a stale
@@ -3609,9 +3624,13 @@ class SingleAgentService {
 			}
 			case 'tool': {
 				const index = this.state.activities.findIndex((item) => item.id === event.activity.id);
-				if (index >= 0) this.state.activities[index] = event.activity;
-				else this.state.activities.push(event.activity);
-				this.history.setActivity(event.activity);
+				const replacedPosition = this.history.setActivity(event.activity);
+				if (replacedPosition !== undefined) event.replacedPosition = replacedPosition;
+				if (index >= 0 && replacedPosition === undefined) this.state.activities[index] = event.activity;
+				else {
+					if (index >= 0) this.state.activities.splice(index, 1);
+					this.state.activities.push(event.activity);
+				}
 				this.state.historyTotal = this.history.total;
 				break;
 			}
@@ -3926,7 +3945,7 @@ class SingleAgentService {
 						command: previous?.command ?? null,
 						...toolResultText(rawText),
 						...toolResultImages(event.result),
-						...presentedFilesFromResult(event.toolName, event.isError, event.result),
+						...presentedFilesFromResult(event.toolName, event.isError, event.result, this.cwd),
 						...toolResultMeta(event.toolName, event.isError, rawText),
 						...toolSubagentMeta(event.toolName, undefined, event.result, previous?.subagent),
 					},
@@ -3961,7 +3980,9 @@ export class AgentService {
 	/** Side chats to remove once the reserved deletion has gone through. */
 	private readonly deletingSideChats = new Map<string, { cwd: string; sessionId: string }>();
 	/** Retire only the side of a two-phase move the desktop actually deletes. */
-	private readonly sideChatMoves = new Map<string, { target: string; children: SideChatRelocation; sourceDigest: string }>();
+	private readonly sideChatMoves = new Map<string, {
+		source: TranscriptSnapshot; target: TranscriptSnapshot; children: SideChatRelocation;
+	}>();
 	private readonly projectTrustByCwd = new Map<string, boolean>();
 	private readonly lastContextByCwd = new Map<string, string>();
 	/** Sessions the user loaded ("已加载会话"): their contexts stay warm and are never evicted. */
@@ -4543,7 +4564,7 @@ export class AgentService {
 		try {
 			const manager = SessionManager.open(path, undefined, cwd);
 			const branch = manager.getBranch();
-			const { recent, entryRuns } = historyTimeline(branch);
+			const { recent, entryRuns } = historyTimeline(branch, manager);
 			const changes = new SessionFileChanges(cwd, manager, () => {}, { branch, entryRuns }).view(branch);
 			return {
 				messages: recent.messages,
@@ -4619,7 +4640,7 @@ export class AgentService {
 	/**
 	 * Move a conversation into another project: the transcript is copied into the
 	 * target project's session directory with the same file name, id and history;
-	 * only the header cwd changes. The source is left for the desktop to delete once
+	 * only the header changes. The source is left for the desktop to delete once
 	 * the renderer has switched to the copy. A running conversation is refused.
 	 */
 	async relocateSession(path: string, cwd: string, targetCwd: string): Promise<string> {
@@ -4648,16 +4669,20 @@ export class AgentService {
 		await mkdir(directory, { recursive: true });
 		const target = join(directory, basename(path));
 		const body = newline < 0 ? '' : text.slice(newline + 1);
+		// Keep the original workspace for older deliveries without per-result metadata.
+		// The history itself stays byte-for-byte intact across repeated moves.
+		if (body.includes('"presentedFiles"')) header.legacyPresentedWorkspace ??= presentationWorkspace(cwd);
+		const copy = `${JSON.stringify({ ...header, cwd: resolve(targetCwd) })}\n${body}`;
 		const children = await SideChatRelocation.prepare({ cwd, sessionId: header.id }, targetCwd);
 		try {
 			assertAvailable();
-			await writeNewTranscript(target, `${JSON.stringify({ ...header, cwd: resolve(targetCwd) })}\n${body}`);
+			await writeNewTranscript(target, copy);
 		} catch (error) {
 			await children.remove('target');
 			throw error;
 		}
 		this.sideChatMoves.set(sessionPathKey(path), {
-			target: sessionPathKey(target), children, sourceDigest: createHash('sha256').update(text).digest('hex'),
+			source: transcriptSnapshot(path, text), target: transcriptSnapshot(target, copy), children,
 		});
 		this.fireGlobal({ type: 'sessions-changed', cwd });
 		this.fireGlobal({ type: 'sessions-changed', cwd: targetCwd });
@@ -4679,7 +4704,7 @@ export class AgentService {
 	/** A copy that was not retired stays behind as an ordinary conversation with its own side chats. */
 	private forgetSideChatMove(path: string): void {
 		const key = sessionPathKey(path);
-		for (const [source, move] of this.sideChatMoves) if (key === source || key === move.target) this.sideChatMoves.delete(source);
+		for (const [source, move] of this.sideChatMoves) if (key === source || key === sessionPathKey(move.target.path)) this.sideChatMoves.delete(source);
 	}
 
 	private async reserveSessionDeletion(path: string, cwd: string): Promise<string | null> {
@@ -4696,7 +4721,7 @@ export class AgentService {
 				const sessions = await this.listSessions(cwd);
 				if (!sessions.some((session) => sessionPathKey(session.path) === key)) throw new Error('会话不属于指定工作区');
 			}
-			const move = this.sideChatMoves.get(key);
+			const move = this.sideChatMoves.get(key) ?? [...this.sideChatMoves.values()].find(item => sessionPathKey(item.target.path) === key);
 			const entries = [...this.contexts.entries()].filter(([, context]) => {
 				const loadedPath = context.getSnapshot().sessionPath;
 				return loadedPath != null && sessionPathKey(loadedPath) === key;
@@ -4707,17 +4732,26 @@ export class AgentService {
 			// The id is gone with the file, so note now whose side chats go with it.
 			const id = (await readSessionHeader(path))?.id ?? entries[0]?.[1].getSnapshot().sessionId;
 			sessionId = typeof id === 'string' && id ? id : null;
-			this.deletionWriters.set(key, acquireTranscriptWrite(path));
+			const release = acquireTranscriptWrite(path);
+			this.deletionWriters.set(key, release);
 			this.deletingSessionPaths.set(key, cwd);
 			if (sessionId) this.deletingSideChats.set(key, { cwd, sessionId });
 			try {
-				// Another instance can finish a turn while the renderer transfers the draft.
-				// Re-check the exact source under the same lock held through the trash move.
+				// Either committing the move or rolling it back may race a second
+				// window. Verify both copies and reserve them through the trash move.
 				if (move) {
-					if (createHash('sha256').update(await readFile(path)).digest('hex') !== move.sourceDigest) {
-						throw new Error('转移期间原会话已更新，已保留原会话和副本，请核对后再试。');
-					}
-					await move.children.verifyBeforeRetiringSource();
+					const retiringSource = sessionPathKey(move.source.path) === key;
+					const kept = retiringSource ? move.target : move.source;
+					const removed = retiringSource ? move.source : move.target;
+					const releaseKept = acquireTranscriptWrite(kept.path);
+					this.deletionWriters.set(key, () => { try { releaseKept(); } finally { release(); } });
+					if (!await matchesTranscript(removed, false)) throw new Error(retiringSource
+						? '转移期间原会话已更新或无法读取，已停止删除原会话。'
+						: '转移期间会话副本已更新或无法读取，已停止删除副本。');
+					if (!await matchesTranscript(kept, true)) throw new Error(retiringSource
+						? '转移后的会话副本不完整或无法读取，已保留原会话。'
+						: '原会话不完整或无法读取，已保留副本。');
+					if (retiringSource) await move.children.verifyBeforeRetiringSource();
 				}
 				if (detachedRemote) {
 					this.remote = null;
@@ -4754,7 +4788,7 @@ export class AgentService {
 		this.deletionWriters.delete(key);
 		if (!removed || existsSync(path)) { this.forgetSideChatMove(path); return; }
 		for (const [source, move] of this.sideChatMoves) {
-			if (key !== source && key !== move.target) continue;
+			if (key !== source && key !== sessionPathKey(move.target.path)) continue;
 			this.sideChatMoves.delete(source);
 			await move.children.remove(key === source ? 'source' : 'target');
 			return;
@@ -6255,7 +6289,9 @@ function assistantThinking(message: MessageLike, thinkingStatus: UiThinkingStatu
 
 /** Index one selected branch, resolving visibility and call/result pairs before
  * cutting pages. Only the initial window needs display text, images and tool data. */
-function historyTimeline(entries: SessionEntry[], liveRun?: UiConversationRun | null) {
+function historyTimeline(entries: SessionEntry[], manager: SessionManager, liveRun?: UiConversationRun | null) {
+	const cwd = manager.getCwd(), header = manager.getHeader();
+	const legacyWorkspace = header && 'legacyPresentedWorkspace' in header ? header.legacyPresentedWorkspace : undefined;
 	const { runs, entryRuns, receiptRuns } = readConversationRuns(entries, liveRun);
 	const rows: HistoryRow[] = [];
 	const activities = new Map<string, { order: number; call?: () => UiToolActivity }>();
@@ -6273,7 +6309,7 @@ function historyTimeline(entries: SessionEntry[], liveRun?: UiConversationRun | 
 					return activity.status === 'running' ? { ...activity, status: 'interrupted' } : activity;
 				};
 				activities.set(`codex-subagent:${child.id}`, { order, call });
-				rows.push({ runId: owner, activity: call });
+				rows.push({ runId: owner, id: `codex-subagent:${child.id}`, order, activity: call });
 			}
 			continue;
 		}
@@ -6375,14 +6411,14 @@ function historyTimeline(entries: SessionEntry[], liveRun?: UiConversationRun | 
 					...toolSubagentMeta(part.name, part.arguments, undefined, undefined),
 				});
 				activities.set(part.id, { order, call });
-				rows.push({ runId, activity: call });
+				rows.push({ runId, id: part.id, order, activity: call });
 			}
 		} else if (message.role === 'toolResult') {
 			// A repeated result replaces the previous one without chaining its payload.
 			const { order, call } = activities.get(message.toolCallId) ?? { order: rows.length };
 			const owner = rows[order]?.runId ?? runId;
 			if (!call) activities.set(message.toolCallId, { order });
-			rows[order] = { runId: owner, activity: () => {
+			rows[order] = { runId: owner, id: message.toolCallId, order, activity: () => {
 				const previous = call?.();
 				const rawText = toolResultRawText(message);
 				return {
@@ -6396,7 +6432,7 @@ function historyTimeline(entries: SessionEntry[], liveRun?: UiConversationRun | 
 					command: previous?.command ?? null,
 					...toolResultText(rawText),
 					...toolResultImages(message),
-					...presentedFilesFromResult(message.toolName, message.isError, message),
+					...presentedFilesFromResult(message.toolName, message.isError, message, cwd, legacyWorkspace),
 					...toolResultMeta(message.toolName, message.isError, rawText),
 					...toolSubagentMeta(message.toolName, undefined, message, previous?.subagent),
 				};

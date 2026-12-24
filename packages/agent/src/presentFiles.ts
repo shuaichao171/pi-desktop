@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
@@ -26,7 +27,12 @@ function pathInside(root: string, path: string): string {
 	return normalized;
 }
 
-/** Save the canonical workspace-relative path so a moved project can still open its files. */
+/** The directory itself stays out of tool output and renderer metadata. */
+export function presentationWorkspace(cwd: string): string {
+	const path = resolve(cwd);
+	return createHash('sha256').update(process.platform === 'win32' ? path.toLowerCase() : path).digest('hex');
+}
+
 export function createPresentTool() {
 	return {
 		name: 'present',
@@ -58,25 +64,27 @@ export function createPresentTool() {
 			signal?.throwIfAborted();
 			return {
 				content: [{ type: 'text', text: '已登记交付文件：\n' + [...files.keys()].join('\n') }],
-				details: { presentedFiles: [...files.values()] },
+				details: { presentedFiles: [...files.values()], presentedWorkspace: presentationWorkspace(ctx.cwd) },
 			};
 		},
-	} satisfies ToolDefinition<typeof parameters, { presentedFiles: UiPresentedFile[] }>;
+	} satisfies ToolDefinition<typeof parameters, { presentedFiles: UiPresentedFile[]; presentedWorkspace: string }>;
 }
 
 /** Project both SDK events and persisted JSONL without trusting arbitrary tool metadata. */
-export function presentedFilesFromResult(tool: string, isError: boolean, result: unknown): Pick<UiToolActivity, 'presentedFiles'> {
+export function presentedFilesFromResult(tool: string, isError: boolean, result: unknown, cwd: string, legacyWorkspace?: unknown): Pick<UiToolActivity, 'presentedFiles'> {
 	if (tool !== 'present' || isError || !result || typeof result !== 'object' || !('details' in result)) return {};
 	const details = result.details;
 	if (!details || typeof details !== 'object' || !('presentedFiles' in details)) return {};
 	const items = details.presentedFiles;
 	if (!Array.isArray(items) || !items.length || items.length > MAX_FILES) return {};
+	const workspace = 'presentedWorkspace' in details ? details.presentedWorkspace : legacyWorkspace;
+	const moved = workspace !== undefined && workspace !== presentationWorkspace(cwd);
 	const presentedFiles: UiPresentedFile[] = [];
 	for (const item of items) {
 		if (typeof item?.path !== 'string' || !validRelativePath(item.path)) return {};
 		const description = item.description;
 		if (description !== undefined && (typeof description !== 'string' || description.length > MAX_DESCRIPTION)) return {};
-		presentedFiles.push({ path: item.path, ...(description ? { description } : {}) });
+		presentedFiles.push({ path: item.path, ...(description ? { description } : {}), ...(moved && { moved: true as const }) });
 	}
 	return { presentedFiles };
 }

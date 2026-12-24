@@ -179,6 +179,117 @@ const ready = (value, sequence = 2, extra = {}) => ({
   sequence, event: { ...value, type: 'ready', resync: true, fileChanges: [], ...extra },
 });
 
+function moveToolToTail(rows, id, sequence) {
+  const replacedPosition = rows.findIndex(row => row.id === id);
+  assert.ok(replacedPosition >= 0);
+  const [old] = rows.splice(replacedPosition, 1);
+  const activity = { ...old, order: rows.at(-1).order + 1, title: 'New call', status: 'running' };
+  rows.push(activity);
+  return { sequence, event: { type: 'tool', activity, replacedPosition } };
+}
+
+function pageOf(rows, { offset, limit }) {
+  const selected = rows.slice(offset, offset + limit);
+  return { offset, limit, total: rows.length, messages: selected.filter(row => row.role), activities: selected.filter(row => row.tool) };
+}
+
+test('tool reuse shifts only the unseen prefix, including pinned rows, and moves the activity to the tail once', () => {
+  const rows = entries(snapshot(0));
+  let current = snapshot(81);
+  current.activities.unshift({ ...rows[5], status: 'running' });
+  const updated = applyRemoteAgentEvent(current, { sequence: 2, event: { type: 'tool', activity: rows[5] } });
+  assert.equal(updated.historyOffset, 81, 'ordinary updates do not move the cursor');
+  const pinned = moveToolToTail(rows, 'tool-5', 3);
+  current = applyRemoteAgentEvent(updated, pinned);
+  assert.equal(current.historyOffset, 80);
+  assert.equal(current.activities.at(-1).id, 'tool-5');
+  assert.equal(applyRemoteAgentEvent(current, pinned), current, 'a replayed envelope cannot shift twice');
+  const boundary = moveToolToTail(rows, 'tool-81', 4);
+  assert.equal(boundary.event.replacedPosition, 80);
+  current = applyRemoteAgentEvent(current, boundary);
+  assert.equal(current.historyOffset, 80, 'the first loaded row is not part of the prefix');
+  assert.equal(current.historyTotal, 100);
+  assert.deepEqual(entries(current), rows.slice(80));
+});
+
+test('a tool moving out of the requested page restarts it at the adjusted cursor and rejects the stale reply', async () => {
+  const rows = entries(snapshot(0)), stale = deferred(), fresh = deferred(), loading = [];
+  let current = snapshot(), oldSignal;
+  const pager = new RemoteHistoryPager(value => loading.push(value));
+  const publish = next => { current = next; };
+  const original = pager.load(() => current, (params, signal) => {
+    oldSignal = signal;
+    assert.deepEqual(params, { offset: 60, limit: 20 });
+    return stale.promise;
+  }, publish);
+  await Promise.resolve();
+  const retry = pager.applyEvent(() => current, moveToolToTail(rows, 'tool-61', 2), async params => {
+    assert.deepEqual(params, { offset: 59, limit: 20 });
+    await fresh.promise;
+    return pageOf(rows, params);
+  }, publish);
+  assert.equal(oldSignal.aborted, true);
+  stale.resolve(page(60, 20));
+  assert.equal(await original, false);
+  assert.equal(current.historyOffset, 79);
+  assert.equal(loading.at(-1), true);
+  fresh.resolve();
+  assert.equal(await retry, true);
+  assert.equal(current.historyOffset, 59);
+  assert.deepEqual(entries(current), rows.slice(59));
+  while (current.historyOffset > 0) assert.equal(await pager.load(() => current, async params => pageOf(rows, params), publish), true);
+  assert.deepEqual(entries(current), rows);
+  assert.equal(loading.at(-1), false);
+});
+
+test('tool reuse during a resync independently shifts the reader and ready cursors without losing live events', async () => {
+  const rows = entries(snapshot(0)), stale = deferred(), pending = deferred();
+  let current = snapshot(60);
+  const pager = new RemoteHistoryPager(() => {});
+  const publish = next => { current = next; };
+  const original = pager.applyEvent(() => current, ready(snapshot()), () => stale.promise, publish);
+  await Promise.resolve();
+  await pager.applyEvent(() => current, { sequence: 3, event: { type: 'assistant-start', id: 'live', order: 102 } }, () => assert.fail(), publish);
+  const first = pager.applyEvent(() => current, moveToolToTail(rows, 'tool-5', 4), params => {
+    assert.deepEqual(params, { offset: 59, limit: 20 });
+    return pending.promise;
+  }, publish);
+  await Promise.resolve();
+  assert.equal(current.historyOffset, 59);
+  const second = pager.applyEvent(() => current, moveToolToTail(rows, 'tool-65', 5), async params => {
+    assert.deepEqual(params, { offset: 59, limit: 19 });
+    return pageOf(rows, params);
+  }, publish);
+  stale.resolve(page(60, 20));
+  pending.resolve(page(59, 20));
+  assert.deepEqual(await Promise.all([original, first, second]), [false, false, true]);
+  assert.equal(current.historyOffset, 59);
+  assert.equal(current.sequence, 5);
+  assert.equal(current.messages.at(-1).id, 'live');
+  assert.deepEqual(entries(current).filter(row => row.id !== 'live'), rows.slice(59));
+});
+
+for (const resync of [false, true]) {
+  test(`moving the last unseen activity ends ${resync ? 'a resync' : 'a page load'} at zero without fetching an empty page`, async () => {
+    const rows = entries(snapshot(0, 4)).slice(1), stale = deferred(), loading = [];
+    const suffix = { ...snapshot(2, 4), historyOffset: 1, historyTotal: 3 };
+    let current = resync ? { ...snapshot(1, 4), historyOffset: 0, historyTotal: 3 } : suffix;
+    const pager = new RemoteHistoryPager(value => loading.push(value));
+    const publish = next => { current = next; };
+    const pending = resync
+      ? pager.applyEvent(() => current, ready(suffix), () => stale.promise, publish)
+      : pager.load(() => current, () => stale.promise, publish);
+    await Promise.resolve();
+    assert.equal(await pager.applyEvent(() => current, moveToolToTail(rows, 'tool-1', 3), () => assert.fail('zero cursor'), publish), resync);
+    stale.resolve(page(0, 1, 3));
+    assert.equal(await pending, false);
+    assert.equal(current.historyOffset, 0);
+    assert.deepEqual(entries(current), rows);
+    assert.equal(loading.at(-1), false);
+    assert.equal(await pager.resumeRefresh(() => current, () => assert.fail('stuck refresh'), publish), false);
+  });
+}
+
 test('loading an older page then finishing a turn keeps the reader on that page throughout resync', async () => {
   let current = snapshot();
   const pager = new RemoteHistoryPager(() => {});

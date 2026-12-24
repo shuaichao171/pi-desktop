@@ -97,6 +97,21 @@ test('tool thumbnails and lazy reads use the same image indices after malformed 
   for (const index of [-1, 1.5, 100]) await assert.rejects(service.getToolResultThumbnail(sessionPath, 'images', index), /图片索引无效/);
   await assert.rejects(service.getToolResultThumbnail(sessionPath, 'other-tool', 0), /当前分支未找到/);
 
+  // A reused call id shadows its older result, even before a new result exists.
+  session.sessionManager.appendMessage({ role: 'assistant', stopReason: 'toolUse', timestamp: Date.now(),
+    content: [{ type: 'toolCall', id: 'images', name: 'read', arguments: { path: 'new.webp' } }] });
+  assert.throws(() => service.getToolResultImage(sessionPath, 'images', 0), /当前分支未找到/);
+  session.sessionManager.appendMessage({ role: 'toolResult', toolCallId: 'images', toolName: 'read',
+    content: [second], isError: false, timestamp: Date.now() });
+  context.fireReady();
+  assert.deepEqual(service.getSnapshot().activities.find(activity => activity.id === 'images').images, [metadata[1]]);
+  assert.equal(service.getToolResultImage(sessionPath, 'images', 0).data, second.data);
+  assert.equal(service.getRemoteToolResultImage(sessionPath, 'images', 0).data, second.data);
+  assert.throws(() => service.getToolResultImage(sessionPath, 'images', 1), /图片不存在/);
+  session.sessionManager.appendMessage({ role: 'toolResult', toolCallId: 'images', toolName: 'read',
+    content: [{ type: 'text', text: 'Updated without images' }], isError: false, timestamp: Date.now() });
+  assert.throws(() => service.getToolResultImage(sessionPath, 'images', 0), /图片不存在/);
+
   // Valid shape does not bypass the endpoint's supported-media check.
   session.sessionManager.appendMessage({ role: 'toolResult', toolCallId: 'unsupported', toolName: 'mcp-image',
     content: [{ type: 'image', data: 'PHN2Zy8+', mimeType: 'image/svg+xml' }], isError: false, timestamp: Date.now() });

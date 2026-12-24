@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -81,6 +81,23 @@ test('an unchanged conversation keeps its warm copy', async (t) => {
   assert.equal(service.active, warm);
 });
 
+test('a warm writer stops at a torn or rolled-back tail without appending an orphan', async t => {
+  const { service, cwd, path } = await harness(t);
+  await service.init({ cwd, sessionPath: path });
+  const manager = service.active.runtime.session.sessionManager;
+  const original = readFileSync(path, 'utf8');
+  const previous = original.slice(0, original.trimEnd().lastIndexOf('\n') + 1);
+  for (const changed of [original + '{"type":"message",', original.trimEnd(), previous]) {
+    writeFileSync(path, changed);
+    assert.throws(() => manager.appendSessionInfo('orphan'), /更新此会话|会话文件末尾不完整/);
+    assert.equal(readFileSync(path, 'utf8'), changed);
+  }
+  writeFileSync(path, original);
+  manager.branch(manager.getEntries()[0].id);
+  manager.appendSessionInfo('intentional branch');
+  assert.equal(manager.getLeafEntry().name, 'intentional branch');
+});
+
 test('desktop and remote both follow the reloaded conversation', async (t) => {
   const { service, cwd, path, texts, otherHostWrites } = await harness(t);
   await service.init({ cwd, sessionPath: path });
@@ -126,6 +143,46 @@ test('an empty draft saved by naming it cannot recreate a deleted file without i
   unlinkSync(path);
   await assert.rejects(service.renameSession(path, 'No resurrection', cwd), /移动或删除/);
   assert.equal(existsSync(path), false);
+});
+
+test('a missing or damaged destination never authorizes retirement of the original transcript', async t => {
+  for (const change of ['missing', 'truncated', 'replaced']) await t.test(change, async t => {
+    const { service, cwd, elsewhere, path, branchOnDisk } = await harness(t);
+    await service.init({ cwd, sessionPath: path });
+    const target = await service.relocateSession(path, cwd, elsewhere);
+    await service.init({ cwd: elsewhere, sessionPath: target });
+    const copied = readFileSync(target, 'utf8');
+    if (change === 'missing') unlinkSync(target);
+    else writeFileSync(target, change === 'truncated' ? copied.slice(0, copied.indexOf('\n') + 1) : copied.replace('Q1', 'Q2'));
+    await assert.rejects(service.prepareSessionDeletion(path, cwd), /副本/);
+    assert.deepEqual(branchOnDisk(), ['Q1', 'A1']);
+  });
+});
+
+test('new entries on the moved copy are allowed, but its writer is reserved until source removal finishes', async t => {
+  const { service, cwd, elsewhere, path } = await harness(t);
+  await service.init({ cwd, sessionPath: path });
+  const target = await service.relocateSession(path, cwd, elsewhere);
+  await service.init({ cwd: elsewhere, sessionPath: target });
+  await service.renameSession(target, 'Moved', elsewhere);
+  await service.prepareSessionDeletion(path, cwd);
+  try {
+    await assert.rejects(service.renameSession(target, 'During retirement', elsewhere), /正在写入/);
+  } finally { await service.releaseSessionDeletion(path, false); }
+  await service.renameSession(target, 'After release', elsewhere);
+});
+
+test('cancelling a move never discards a destination updated by another viewer or the only surviving copy', async t => {
+  for (const change of ['new target entry', 'missing source']) await t.test(change, async t => {
+    const { service, cwd, elsewhere, path } = await harness(t);
+    await service.init({ cwd, sessionPath: path });
+    const target = await service.relocateSession(path, cwd, elsewhere);
+    if (change === 'new target entry') await service.renameSession(target, 'Kept', elsewhere);
+    else unlinkSync(path);
+    await assert.rejects(service.prepareSessionDeletion(target, elsewhere), /副本/);
+    assert.ok(existsSync(target));
+    await service.renameSession(target, 'Available after failure', elsewhere);
+  });
 });
 
 test('reopening refreshes a read-only queue preview even when the transcript never changed', async t => {

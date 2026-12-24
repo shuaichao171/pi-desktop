@@ -1,5 +1,5 @@
 import type { AgentSnapshot, UiHistoryPage } from '@pidesktop/shared';
-import { applyRemoteAgentEvent } from '@pidesktop/shared/remoteClient';
+import { applyRemoteAgentEvent, historyOffsetAfterToolReplacement } from '@pidesktop/shared/remoteClient';
 
 type RemoteEvent = Parameters<typeof applyRemoteAgentEvent>[1];
 type FetchHistory = (params: { offset: number; limit: number }, signal: AbortSignal) => Promise<UiHistoryPage>;
@@ -91,11 +91,15 @@ export class RemoteHistoryPager {
     this.interrupt();
   }
 
-  /** Drop requests on a failed route while retaining any unfinished same-branch resync. */
-  interrupt(): void {
+  private cancelPending(): void {
     this.generation++;
     this.pending?.controller.abort();
     this.pending = null;
+  }
+
+  /** Drop requests on a failed route while retaining any unfinished same-branch resync. */
+  interrupt(): void {
+    this.cancelPending();
     this.loading(false);
     this.refreshFailed(this.refresh !== null);
   }
@@ -120,8 +124,28 @@ export class RemoteHistoryPager {
     if (!next || next === previous) return Promise.resolve(false);
     const event = envelope.event;
     if (event.type !== 'ready' && event.type !== 'reset') {
-      if (this.refresh) appendRefreshEvent(this.refresh.events, envelope);
+      const refresh = this.refresh;
+      let shifted = previous?.historyOffset !== next.historyOffset;
+      if (refresh) {
+        appendRefreshEvent(refresh.events, envelope);
+        if (event.type === 'tool' && event.replacedPosition !== undefined) {
+          // The refresh spans [reader cursor, ready cursor). A removal inside that
+          // interval shifts only its end, one before it shifts both boundaries.
+          const end = historyOffsetAfterToolReplacement(refresh.snapshot.historyOffset!, event.replacedPosition);
+          shifted = end !== refresh.snapshot.historyOffset;
+          if (shifted) {
+            refresh.snapshot = { ...refresh.snapshot, historyOffset: end };
+            refresh.offset = next.historyOffset!;
+          }
+        }
+      }
       publish(next);
+      if (shifted && this.pending) {
+        // A page from the old index space cannot be distinguished by total or length.
+        this.cancelPending();
+        if (refresh || next.historyOffset) return this.load(current, fetch, publish);
+        this.loading(false);
+      }
       return Promise.resolve(false);
     }
 
@@ -152,7 +176,7 @@ export class RemoteHistoryPager {
     const initial = current();
     const refresh = this.refresh;
     const before = (refresh?.snapshot ?? initial)?.historyOffset ?? 0;
-    if (!initial?.sessionId || before <= 0) return Promise.resolve(false);
+    if (!initial?.sessionId || (!refresh && before <= 0)) return Promise.resolve(false);
     const limit = Math.min(20, before);
     const offset = before - limit;
     const generation = this.generation;
@@ -183,13 +207,15 @@ export class RemoteHistoryPager {
           for (const event of refresh.events) restored = applyRemoteAgentEvent(restored, event)!;
           this.refresh = null;
           this.refreshFailed(false);
-          publish(restored);
+          // Tool replacements already adjusted the range above. Replaying their
+          // content must not apply that cursor shift a second time.
+          publish({ ...restored, historyOffset: refresh.offset });
           return true;
         }
         const page = await fetch({ offset, limit }, controller.signal);
         if (generation !== this.generation) return false;
         const latest = current();
-        if (!sameSession(initial, latest)) return false;
+        if (!sameSession(initial, latest) || latest.historyOffset !== before) return false;
         if (page.offset !== offset || page.messages.length + page.activities.length !== limit || page.total < before) {
           throw new RemoteHistoryChangedError();
         }

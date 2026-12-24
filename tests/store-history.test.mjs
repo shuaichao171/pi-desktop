@@ -147,6 +147,37 @@ async function openLongHistory() {
 
 const loadedRows = () => [...state().messages, ...state().activities].sort((a, b) => a.order - b.order);
 
+test('a tool moving from an unopened page retries an in-flight read and leaves no phantom rows', async () => {
+  const host = await openLongHistory();
+  const pending = deferred();
+  const getPage = host.bridge.getHistoryPage;
+  host.bridge.getHistoryPage = () => pending.promise;
+  const stale = host.page(799, 1);
+  const loading = state().loadOlderMessages(1);
+  host.bridge.getHistoryPage = getPage;
+  const move = (position, order) => {
+    const [original] = host.rows.splice(position, 1);
+    const activity = { ...original, order };
+    host.rows.push(activity);
+    host.emit({ type: 'tool', activity, replacedPosition: position });
+  };
+  move(0, 1200);
+  pending.resolve(stale);
+  assert.equal(await loading, true);
+  assert.deepEqual(host.pageCalls.at(-1), { offset: 798, limit: 1 });
+  assert.deepEqual(loadedRows(), host.rows.slice(798));
+  assert.equal(state().historyTotal, 1200);
+  move(799, 1201);
+  assert.equal(state().activities.at(-1).id, 'tool-800');
+  assert.equal(state().historyTotal, 1200);
+  await state().loadOlderMessages(800);
+  assert.deepEqual(loadedRows(), host.rows);
+  assert.equal(await state().loadOlderMessages(1), false);
+  host.resync();
+  await settle();
+  assert.deepEqual(loadedRows(), host.rows);
+});
+
 test('a settled turn keeps more than 500 opened entries and replaces the live tail in place', async () => {
   const host = await openLongHistory();
   for (let i = 0; i < 4; i++) await state().loadOlderMessages();

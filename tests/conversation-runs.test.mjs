@@ -89,6 +89,16 @@ test('native present tool retains only successful declarations across JSONL rest
   assert.deepEqual(restored.activities[1].presentedFiles, files);
   assert.equal(restored.activities[1].runId, restored.runs[0].id);
   assert.equal(restored.activities[0].presentedFiles, undefined);
+  const destination = join(f.root, 'other-project');
+  await mkdir(destination);
+  await writeFile(join(destination, 'report.txt'), 'unrelated file');
+  const moved = await f.service.relocateSession(snapshot.sessionPath, f.cwd, destination);
+  const unavailable = [{ ...files[0], moved: true }];
+  assert.deepEqual((await f.service.peekSession(destination, moved)).activities[1].presentedFiles, unavailable);
+  await f.service.dispose();
+  f.service = new f.AgentService();
+  await f.service.init({ cwd: destination, sessionPath: moved });
+  assert.deepEqual(f.service.getSnapshot().activities[1].presentedFiles, unavailable);
 });
 
 test('SDK cancellation and failed requests finish accurately; handled commands never leave a running timer', async t => {

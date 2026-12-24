@@ -528,6 +528,10 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 			if (outputHit) {
 				const mark = node.querySelector('[data-find-output-active]');
 				if (mark) {
+					// Expanding an earlier result can produce a bottom-pinned scroll
+					// event during the two mount frames. It must not undo this jump.
+					followsBottomRef.current = false;
+					readingAnchor.current = null;
 					const range = document.createRange();
 					range.selectNodeContents(mark);
 					revealTranscriptRange(range, node);
@@ -858,7 +862,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 					{locationStatus && <div className="pd-conversation-location" role="status">{c(locationStatus === 'loading' ? 'locating' : 'missing')}{locationStatus === 'missing' && locationTarget && <button type="button" onClick={() => locate(locationTarget.id, locationTarget.snippet)}>{c('retry')}</button>}</div>}
 					<TranscriptSearchContext.Provider value={findOpen && findScope === 'conversation' ? findQuery : ''}>
 					<ConversationDisclosureProvider scope={disclosureScope}>
-					<div ref={scrollRef} className={`pd-transcript${keepOverConversation && !isEmpty ? ' is-keep-over' : ''}`} onScroll={handleScroll} onWheel={cancelUserScrollOwnership} onTouchStart={cancelUserScrollOwnership} onPointerDown={cancelUserScrollOwnership} onKeyDown={(event) => {
+					<div ref={scrollRef} className={`pd-transcript${keepOverConversation && !isEmpty ? ' is-keep-over' : ''}` + (outputHit ? ' is-finding-output' : '')} onScroll={handleScroll} onWheel={cancelUserScrollOwnership} onTouchStart={cancelUserScrollOwnership} onPointerDown={cancelUserScrollOwnership} onKeyDown={(event) => {
 						if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) cancelUserScrollOwnership();
 					}}>
 						{/* zcode no-blank-out: the previous conversation stays visible while the target loads; the full-screen placeholder is only for the very first load when there is no previous content to keep showing. */}

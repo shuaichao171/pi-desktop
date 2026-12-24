@@ -47,11 +47,18 @@ test('explicit deliveries are workspace files, revalidated at preview, open and 
   writeFileSync(output, 'ready');
   writeFileSync(join(root, 'other.md'), 'outside');
   const result = await present([{ path: output }, { path: './报告 final.md', description: '  Final  ' }]);
-  assert.deepEqual(result.details, { presentedFiles: [{ path: '报告 final.md', description: 'Final' }] });
-  assert.deepEqual(presentedFilesFromResult('present', false, result), result.details);
-  assert.deepEqual(presentedFilesFromResult('present', true, result), {});
-  assert.deepEqual(presentedFilesFromResult('other', false, result), {});
-  assert.deepEqual(presentedFilesFromResult('present', false, { details: { presentedFiles: [{ path: '../other.md' }] } }), {});
+  const files = [{ path: '报告 final.md', description: 'Final' }];
+  assert.deepEqual(result.details.presentedFiles, files);
+  assert.match(result.details.presentedWorkspace, /^[a-f0-9]{64}$/);
+  assert.deepEqual(presentedFilesFromResult('present', false, result, cwd), { presentedFiles: files });
+  assert.deepEqual(presentedFilesFromResult('present', true, result, cwd), {});
+  assert.deepEqual(presentedFilesFromResult('other', false, result, cwd), {});
+  assert.deepEqual(presentedFilesFromResult('present', false, { details: { presentedFiles: [{ path: '../other.md' }] } }, cwd), {});
+  const legacy = { details: { presentedFiles: files } };
+  assert.deepEqual(presentedFilesFromResult('present', false, legacy, cwd), legacy.details);
+  const moved = { presentedFiles: [{ ...files[0], moved: true }] };
+  assert.deepEqual(presentedFilesFromResult('present', false, result, root), moved);
+  assert.deepEqual(presentedFilesFromResult('present', false, legacy, root, result.details.presentedWorkspace), moved);
   for (const path of ['.', '../other.md', 'not-created.txt', 'https://example.com/invalid', '']) {
     await assert.rejects(present([{ path: output }, { path }]));
   }

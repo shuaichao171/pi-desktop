@@ -683,6 +683,8 @@ export interface UiPresentedFile {
   /** Resolved relative to the conversation directory. */
   path: string;
   description?: string;
+  /** The conversation moved to another workspace without this file. */
+  moved?: true;
 }
 
 export interface UiToolActivity {
@@ -775,7 +777,9 @@ export type AgentUiEvent =
   | { type: 'assistant-delta'; id: string; delta: string }
   | ({ type: 'assistant-thinking'; id: string } & UiThinkingOutput)
   | ({ type: 'assistant-end'; id: string; text: string; aborted?: boolean; errorMessage?: string; error?: UiAgentError } & Partial<UiThinkingOutput>)
-  | { type: 'tool'; activity: UiToolActivity }
+  | { type: 'tool'; activity: UiToolActivity;
+      /** Zero-based position removed from the full timeline when an id is reused at the tail. */
+      replacedPosition?: number }
   | { type: 'queue'; count: number; items: UiQueuedMessage[] }
   | { type: 'file-changes'; items: UiFileChange[]; turns: UiFileChangeTurn[]; activeRunId: string | null }
   | { type: 'sessions-changed'; cwd: string }

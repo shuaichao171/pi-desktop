@@ -57,7 +57,8 @@ export class DurableInputQueue {
 		currentInput(): UiSubmitInput | undefined;
 		preview(message: Message): { text: string; attachments: UiQueuedAttachment[] };
 		changed(): void; resume(): void; error(message: string): void;
-		discarded?(id: string): void;
+		notificationWritten?(id: string): boolean;
+		reconcileNotification?(id: string): void;
 	};
 	constructor(session: unknown, scope: UiInputScope, root: string, storage: AttachmentStore, options: DurableInputQueue['options']) {
 		this.scope = scope; this.storage = storage; this.options = options;
@@ -145,11 +146,20 @@ export class DurableInputQueue {
 			const ids = new Set(queue.messages.map((message) => this.identities.get(message)).filter(Boolean));
 			if (!ids.size) { clear.call(queue); this.mirror(); return; }
 			this.transaction((next) => { for (const row of next.rows) if (ids.has(row.id)) { row.state = 'failed'; row.reason = '已清除未执行输入'; row.message = undefined; row.text = ''; row.attachments = []; row.version++; } }, () => { clear.call(queue); for (const id of ids) this.messages.delete(id!); this.mirror(); });
-			for (const id of ids) if (id) { this.options.discarded?.(id); this.storage.release(`queue:${inputScopeKey(this.scope)}:${id}`); }
+			for (const id of ids) if (id) { this.options.reconcileNotification?.(id); this.storage.release(`queue:${inputScopeKey(this.scope)}:${id}`); }
 		};
 		this.restore.push(() => { queue.enqueue = enqueue; queue.drain = drain; queue.clear = clear; queue.hasItems = hasItems; });
 	}
-	snapshot(): UiInputQueue { return { version: this.state.version, paused: this.state.paused, items: this.state.rows.filter((row) => row.state === 'recovered' || row.state === 'editing' || row.state === 'accepted' && row.enqueued).sort((a, b) => a.behavior === b.behavior ? 0 : a.behavior === 'steer' ? -1 : 1).map((row) => ({ id: row.id, text: row.text, behavior: row.behavior, version: row.version, state: row.state, ...(row.attachments.length ? { attachments: structuredClone(row.attachments) } : {}), ...(row.reason ? { message: row.reason } : {}) })) }; }
+	notificationWritten(id: string): boolean {
+		return id.startsWith('bg-notice-') && this.options.notificationWritten?.(id) === true;
+	}
+	snapshot(): UiInputQueue {
+		// A second viewer may lack the writer lock to repair a stale receipt. Never offer a replay.
+		const visible = this.state.rows.filter(row => row.state === 'recovered'
+			? !this.notificationWritten(row.id)
+			: row.state === 'editing' || row.state === 'accepted' && row.enqueued);
+		return { version: this.state.version, paused: this.state.paused, items: visible.sort((a, b) => a.behavior === b.behavior ? 0 : a.behavior === 'steer' ? -1 : 1).map((row) => ({ id: row.id, text: row.text, behavior: row.behavior, version: row.version, state: row.state, ...(row.attachments.length ? { attachments: structuredClone(row.attachments) } : {}), ...(row.reason ? { message: row.reason } : {}) })) };
+	}
 	receipt(id: string): UiInputReceipt | undefined { const row = this.state.rows.find((item) => item.id === id); return row ? { id, state: row.state === 'editing' ? 'accepted' : row.state, ...(row.reason ? { message: row.reason } : {}) } : undefined; }
 	/** Held/recovered rows keep their ledger position even when restored in another order. */
 	private insertAtPosition(row: Row, message: Message, next: DiskState, queue: Queue): void {
@@ -211,8 +221,14 @@ export class DurableInputQueue {
 		else {
 			if (!row || !pending(row)) throw new Error('该输入已经消费或不存在');
 			if (row.state !== 'recovered' && (!original || row.state !== 'editing' && !queue.messages.includes(original))) throw new Error('该输入已开始消费，不能修改');
-			if (request.action === 'remove') { row.state = 'failed'; row.reason = '用户移除'; row.message = undefined; row.text = ''; row.attachments = []; apply = () => { if (original) queue.messages = queue.messages.filter((message) => message !== original); this.messages.delete(row.id); }; }
-			else if (request.action === 'confirm') {
+			if ((request.action === 'beginEdit' || request.action === 'edit') && row.id.startsWith('bg-notice-')) throw new Error('后台任务通知不能编辑，可直接移除');
+			// Confirm runs under the session writer lock. Recheck the transcript even for a stale UI action.
+			const written = row.state === 'recovered' && this.notificationWritten(row.id);
+			if (request.action === 'remove' || request.action === 'confirm' && written) {
+				row.state = written ? 'consumed' : 'failed'; row.reason = written ? undefined : '用户移除';
+				row.message = undefined; row.text = ''; row.attachments = [];
+				apply = () => { if (original) queue.messages = queue.messages.filter((message) => message !== original); this.messages.delete(row.id); };
+			} else if (request.action === 'confirm') {
 				if (row.state !== 'recovered' || !row.message) throw new Error('该输入不需要恢复确认');
 				replacement = this.restoreMessage(row.message); row.state = 'accepted'; row.reason = undefined; row.enqueued = true;
 				apply = () => this.insertAtPosition(row, replacement!, next, queue);
@@ -251,11 +267,10 @@ export class DurableInputQueue {
 		next.version++;
 		const priorState = this.state; this.state = next; const result = this.snapshot(); this.state = priorState;
 		next.mutations[request.requestId] = { fingerprint }; this.save(next); apply(); this.state = next; this.mirror(); this.options.changed();
-		if (request.action === 'remove') {
-			this.options.discarded?.(row!.id);
-			this.storage.release(`queue:${inputScopeKey(this.scope)}:${row!.id}`);
-		}
-		if (request.action === 'resume' || request.action === 'confirm' || request.action === 'steer' || request.action === 'edit' || request.action === 'cancelEdit') this.options.resume();
+		if (row && (request.action === 'remove' || request.action === 'confirm' && row.state === 'consumed')) {
+			this.options.reconcileNotification?.(row.id);
+			this.storage.release(`queue:${inputScopeKey(this.scope)}:${row.id}`);
+		} else if (request.action === 'resume' || request.action === 'confirm' || request.action === 'steer' || request.action === 'edit' || request.action === 'cancelEdit') this.options.resume();
 		return result;
 	}
 	async resumeIdle(): Promise<void> {

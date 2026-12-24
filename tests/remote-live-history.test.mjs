@@ -46,12 +46,16 @@ test('reconnecting during a tool-only ACP turn keeps mobile pages aligned with t
     const liveUser = service.getRemoteSnapshot().messages.at(-1);
     assert.ok(liveUser.id.startsWith('user-'));
     for (let index = 0; index < 30; index++) {
-      apply(assembler.update({ sessionUpdate: 'tool_call', toolCallId: `tool-${index}`, kind: 'read', status: index === 5 ? 'in_progress' : 'completed', title: 'Read file' }));
+      apply(assembler.update({ sessionUpdate: 'tool_call', toolCallId: `tool-${index}`, kind: 'read', status: index === 4 || index === 5 ? 'in_progress' : 'completed', title: 'Read file' }));
     }
+    // ACP may announce a new call with a completed call's id. It belongs at the
+    // tail, while updates to calls shifted by its removal still edit in place.
+    apply(assembler.update({ sessionUpdate: 'tool_call', toolCallId: 'tool-0', kind: 'read', status: 'completed', title: 'Read again' }));
+    apply(assembler.update({ sessionUpdate: 'tool_call_update', toolCallId: 'tool-4', status: 'completed' }));
     apply(assembler.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Still streaming' } }));
     let current = recentRemoteHistory(service.getRemoteSnapshot());
-    assert.equal(current.historyTotal, 482);
-    assert.equal(current.historyOffset, 462);
+    assert.equal(current.historyTotal, 483);
+    assert.equal(current.historyOffset, 463);
     assert.equal(current.activities.find(item => item.id === 'tool-5')?.status, 'running', 'running work is pinned outside the suffix');
     const pager = new RemoteHistoryPager(() => {});
     while (current.historyOffset > 0) {
@@ -61,6 +65,9 @@ test('reconnecting during a tool-only ACP turn keeps mobile pages aligned with t
     }
     const complete = service.getRemoteHistoryPage(0, 500);
     assert.equal(complete.total, current.historyTotal);
+    assert.equal(current.messages.length + current.activities.length, current.historyTotal, 'paging through a reused id loses no rows');
+    assert.equal(service.getHistoryPage(current.historyTotal - 2, 1).activities[0]?.id, 'tool-0');
+    assert.equal(current.activities.find(item => item.id === 'tool-4')?.status, 'done');
     const entries = value => [...value.messages, ...value.activities].sort((a, b) => a.order - b.order).map(({ id, order }) => ({ id, order }));
     assert.deepEqual(entries(current), entries(complete));
     assert.deepEqual(entries(current).slice(0, 420).map(item => item.id), oldIds, 'the cold prefix remains complete');

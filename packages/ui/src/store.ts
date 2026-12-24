@@ -1082,12 +1082,14 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				set((s) => {
 					const index = s.activities.findIndex((a) => a.id === incoming.id);
 					const activities = [...s.activities];
-					if (index >= 0) {
+					if (index >= 0 && event.replacedPosition === undefined) {
 						activities[index] = incoming;
-					} else {
-						activities.push(incoming);
+						return { activities };
 					}
-					return { activities, ...(index < 0 ? { timelineRevision: s.timelineRevision + 1, historyTotal: s.historyTotal + 1 } : {}) };
+					if (index >= 0) activities.splice(index, 1);
+					activities.push(incoming);
+					return { activities, timelineRevision: s.timelineRevision + 1,
+						historyTotal: s.historyTotal + (event.replacedPosition === undefined ? 1 : 0) };
 				});
 				return;
 			}
@@ -1211,12 +1213,16 @@ if (!get().modelProviders.length) void get().refreshModelProviders().catch(() =>
 				// Never prepend a detached page. A new branch resets the target;
 				// a same-branch resync preserves it, including the requested page.
 				const branchChanged = current.historyGeneration !== before.historyGeneration;
-				if (branchChanged || historyStart(current) !== remaining) {
+				const currentStart = historyStart(current);
+				if (branchChanged || currentStart !== remaining) {
 					if (++retries > 1) {
 						set({ error: translate('store.historyChanged') });
 						return false;
 					}
-					if (branchChanged) target = Math.max(0, historyStart(current) - pageSize);
+					if (branchChanged) target = Math.max(0, currentStart - pageSize);
+					// An unseen tool may have moved into the live tail. Retry the
+					// requested number of rows against the shorter prefix.
+					else if (currentStart < remaining) target = Math.max(0, target - (remaining - currentStart));
 					continue;
 				}
 				const messages = new Set(current.messages.map((message) => message.id));
@@ -2968,7 +2974,11 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 					at: Date.now(),
 					cwd: moved.cwd,
 					messages: currentNow.messages,
-					activities: currentNow.activities,
+					// The target workspace has no claim on same-named source files.
+					// The authoritative ready will re-check each declaration's origin.
+					activities: currentNow.activities.map(activity => activity.presentedFiles?.length
+						? { ...activity, presentedFiles: activity.presentedFiles.map(file => ({ ...file, moved: true as const })) }
+						: activity),
 					runs: currentNow.runs,
 					fileChanges: currentNow.fileChanges,
 					fileChangeTurns: currentNow.fileChangeTurns,

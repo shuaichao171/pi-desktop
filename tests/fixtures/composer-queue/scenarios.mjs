@@ -203,6 +203,14 @@ export default async function composerQueueScenarios(review) {
   await review.evaluate(`${q}.resetQueue([${q}.item('queue-preview-a','补充登录失败时的提示和重试入口。'),${q}.item('queue-preview-b','完成后运行相关测试，并整理修改结果。')])`);
   await review.waitFor('document.querySelectorAll(".pd-composer-queue-item").length===2');
   await review.screenshot('queue-card-dark');
+  await review.evaluate(`${q}.resetQueue([${q}.item('bg-notice-fixture', '后台任务结束，测试通过。', { behavior: 'steer' })])`);
+  await review.waitFor(`document.querySelector('${row('bg-notice-fixture')} [aria-label="删除排队消息"]')?.disabled === false`);
+  await openMenu('bg-notice-fixture');
+  await review.assert(`[...document.querySelectorAll('.pd-queue-menu [role="menuitem"]')].find(button => button.textContent.trim() === '编辑')?.disabled === true`, 'A background notification cannot be rewritten as a different user request');
+  await review.screenshot('queue-background-notice');
+  await review.key('Escape');
+  await review.click(`${row('bg-notice-fixture')} [aria-label="删除排队消息"]`);
+  await review.waitFor(`!${q}.currentQueue().items.length && !document.querySelector('${row('bg-notice-fixture')}')`);
   await review.evaluate(`${q}.resetQueue()`);
   await review.waitFor('document.querySelectorAll(".pd-composer-queue-item").length===6');
   await review.click(`${row('queue-first-001')} .pd-composer-queue-text`);

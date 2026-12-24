@@ -4,7 +4,7 @@ import type { UiConversationRun, UiHistoryPage, UiMessage, UiToolActivity } from
  * interpreted for the requested rows, even when call and result are far apart. */
 export type HistoryRow =
 	| { runId?: string; message: () => UiMessage }
-	| { runId?: string; activity: () => UiToolActivity };
+	| { runId?: string; id: string; order: number; activity: () => UiToolActivity };
 
 type IndexedRun = { order: number; run: UiConversationRun; anchored: boolean };
 
@@ -15,12 +15,15 @@ export class HistoryIndex {
 	private readonly runs = new Map<string, IndexedRun>();
 	private readonly running = new Set<string>();
 	private lastRun?: IndexedRun;
-	private readonly liveTools = new Map<string, number>();
+	private readonly toolPositions = new Map<string, number>();
 
 	constructor(rows: HistoryRow[] = [], runs: UiConversationRun[] = []) {
 		this.rows = rows;
 		for (const run of runs) this.setRun(run);
-		for (const row of rows) this.anchor(row.runId);
+		for (const [position, row] of rows.entries()) {
+			this.anchor(row.runId);
+			if ('activity' in row) this.toolPositions.set(row.id, position);
+		}
 	}
 
 	get total(): number { return this.rows.length; }
@@ -46,11 +49,25 @@ export class HistoryIndex {
 		this.anchor(message.runId);
 	}
 
-	setActivity(activity: UiToolActivity): void {
-		const position = this.liveTools.get(activity.id) ?? this.rows.length;
-		this.liveTools.set(activity.id, position);
-		this.rows[position] = { runId: activity.runId, activity: () => activity };
+	/** A fresh call reusing an id moves to the tail. Return the removed row's
+	 * page position, which can differ from its order after earlier replacements. */
+	setActivity(activity: UiToolActivity): number | undefined {
+		let position = this.toolPositions.get(activity.id) ?? this.rows.length;
+		const previous = this.rows[position];
+		let replacedPosition: number | undefined;
+		if (previous && 'activity' in previous && previous.order !== activity.order) {
+			replacedPosition = position;
+			this.rows.splice(position, 1);
+			for (let i = position; i < this.rows.length; i++) {
+				const row = this.rows[i]!;
+				if ('activity' in row) this.toolPositions.set(row.id, i);
+			}
+			position = this.rows.length;
+		}
+		this.toolPositions.set(activity.id, position);
+		this.rows[position] = { runId: activity.runId, id: activity.id, order: activity.order, activity: () => activity };
 		this.anchor(activity.runId);
+		return replacedPosition;
 	}
 
 	/** Replace the just-rendered suffix with its live, attachment-budgeted objects. */

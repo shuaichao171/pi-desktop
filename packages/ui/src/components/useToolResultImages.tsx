@@ -26,7 +26,14 @@ export function useToolResultImages(activity: UiToolActivity, expanded: boolean)
 	const sessionPath = useChatStore(s => s.sessionPath);
 	const sessionId = useChatStore(s => s.sessionId);
 	const images = activity.images ?? [];
-	const scope = useMemo(() => ({ bridge, sessionPath, cache: thumbnailCache, active: true, requested: new Set<string>(), retries: new Map<number, ReturnType<typeof setTimeout>>() }), [bridge, sessionPath, sessionId, activity.id]);
+	// A call id may be reused in one session. Keep the same cache key across
+	// virtual remounts, but discard the row state when its result changes.
+	const { id, order, endedAt } = activity;
+	const scope = useMemo(() => ({
+		bridge, sessionPath, cache: thumbnailCache, active: true,
+		key: (index: number) => JSON.stringify([id, order, endedAt, index]),
+		requested: new Set<string>(), retries: new Map<number, ReturnType<typeof setTimeout>>(),
+	}), [bridge, sessionPath, sessionId, id, order, endedAt]);
 	const [state, setState] = useState({ scope, loaded: {} as Record<number, ImageAttachment>, failed: {} as Record<number, boolean> });
 	const [preview, setPreview] = useState<{ scope: typeof scope; index: number; trigger: HTMLElement } | null>(null);
 	const [visibleScope, setVisibleScope] = useState<typeof scope | null>(null);
@@ -40,7 +47,7 @@ export function useToolResultImages(activity: UiToolActivity, expanded: boolean)
 	const load = useMemo(() => function load(index: number): Promise<ImageAttachment> {
 		clearTimeout(scope.retries.get(index));
 		scope.retries.delete(index);
-		const key = JSON.stringify([activity.id, index]);
+		const key = scope.key(index);
 		scope.requested.add(key);
 		return scope.cache.load(key, async () => {
 			if (!scope.bridge || !scope.sessionPath) throw new Error(loadError);
@@ -115,7 +122,7 @@ export function useToolResultImages(activity: UiToolActivity, expanded: boolean)
 	const image = (index: number) => {
 		const attachment = loaded[index];
 		return attachment && !failed[index] ? <img src={`data:${attachment.mimeType};base64,${attachment.data}`} alt={previews[index]!.name} loading="lazy" onError={() => {
-			scope.cache.delete(JSON.stringify([activity.id, index]));
+			scope.cache.delete(scope.key(index));
 			setState(value => value.scope === scope ? { ...value, failed: { ...value.failed, [index]: true } } : value);
 		}} /> : null;
 	};

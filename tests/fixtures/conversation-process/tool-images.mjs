@@ -37,6 +37,7 @@ export default async function toolResultImageScenarios(review) {
       state.calls.push({kind:'thumbnail',sessionPath,toolCallId,index});
       if (toolCallId==='scope-image' && sessionPath===state.path) return new Promise(resolve => { state.pending=() => resolve(state.attachment(state.stale)); });
       if (toolCallId==='scope-image') return state.attachment(state.secondThumbnail);
+      if (toolCallId==='running-image' && state.reusedThumbnail) return state.attachment(state.reusedThumbnail);
       if (toolCallId==='failed-first-image' && state.failFirst) throw new Error('fixture first thumbnail unavailable');
       if (toolCallId==='view-image' && index===1 && ++state.thumbnailAttempts === 1) throw new Error('fixture thumbnail unavailable');
       return state.attachment(index===1 ? state.secondThumbnail : state.firstThumbnail);
@@ -122,6 +123,15 @@ export default async function toolResultImageScenarios(review) {
   await review.evaluate(`(() => { const f=window.__modelReview; const activity={...f.snapshot.activities[0],status:'done',endedAt:Date.now()}; f.snapshot.activities=[activity]; f.emitAgent({type:'tool',activity}); })()`);
   await review.waitFor(readyImage(`${thumb} img`));
   await review.assert(`window.__toolImageReview.calls.filter(call => call.toolCallId==='running-image').length===1 && window.__toolImageReview.calls.find(call => call.toolCallId==='running-image').kind==='thumbnail' && !document.querySelector('${thumb}').disabled`, 'The settled tool then loads only its thumbnail');
+
+  await review.evaluate(`(() => {
+    const s=window.__toolImageReview, f=window.__modelReview;
+    s.reusedThumbnail=s.secondThumbnail;
+    const activity={...f.snapshot.activities[0],order:2};
+    f.snapshot.activities=[activity]; f.emitAgent({type:'tool',activity});
+  })()`);
+  await review.waitFor(`document.querySelector('${thumb} img')?.src === 'data:image/png;base64,' + window.__toolImageReview.secondThumbnail`);
+  await review.assert(`window.__toolImageReview.calls.filter(call => call.toolCallId==='running-image' && call.kind==='thumbnail').length===2`, 'A new call reusing the same id requests its own thumbnail even when both completed in the same millisecond');
 
   await review.evaluate(`window.__toolImageReview.publish({id:'scope-image',images:[{mimeType:'image/png',approxBytes:2048}]})`);
   await ensureProcessOpen();

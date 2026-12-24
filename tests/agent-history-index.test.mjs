@@ -161,3 +161,31 @@ test('reused call ids keep their latest position, orphan results and interrupted
     assert.deepEqual([...ordered(first), ...ordered(last)], ordered(service.getSnapshot()));
   } finally { manager.getBranch = original; }
 });
+
+test('a reused call outside the ready window moves to the tail without projecting the old result', async t => {
+  const { service, manager, host } = await fixture(t);
+  const call = path => entry(path, { role: 'assistant', content: [{ type: 'toolCall', id: 'repeat', name: 'read', arguments: { path } }] });
+  const branch = [
+    call('superseded.txt'), call('old.txt'),
+    entry('old-result', { role: 'toolResult', toolName: 'read', toolCallId: 'repeat', get content() { assert.fail('old payload was read'); } }),
+    ...Array.from({ length: 405 }, (_, i) => entry('u' + i, { role: 'user', content: 'question ' + i })),
+  ];
+  const original = manager.getBranch;
+  manager.getBranch = () => branch;
+  try {
+    const tools = [];
+    service.onEvent(({ event }) => { if (event.type === 'tool') tools.push(event); });
+    host.fireReady(true);
+    assert.equal(service.getSnapshot().activities.length, 0);
+    host.onSessionEvent({ type: 'tool_execution_start', toolCallId: 'repeat', toolName: 'read', args: { path: 'new.txt' } });
+    host.onSessionEvent({ type: 'tool_execution_end', toolCallId: 'repeat', toolName: 'read', isError: false, result: { content: [{ type: 'text', text: 'new' }] } });
+    assert.equal(tools[0].replacedPosition, 0, 'report the old page index, not its nonzero order');
+    assert.equal(tools[1].replacedPosition, undefined, 'ordinary updates stay in place');
+    assert.equal(service.getSnapshot().historyTotal, 406);
+    const page = service.getRemoteHistoryPage(0, 500);
+    assert.equal(page.total, 406);
+    assert.deepEqual(page.messages.map(m => m.id), Array.from({ length: 405 }, (_, i) => 'u' + i));
+    assert.deepEqual(page.activities.map(a => [a.id, a.detail]), [['repeat', 'new']]);
+    assert.equal(service.getHistoryPage(405, 1).activities[0].id, 'repeat');
+  } finally { manager.getBranch = original; }
+});

@@ -162,8 +162,8 @@
 .pd-activity-disclosure.is-expanded { grid-template-rows: 1fr; opacity: 1; visibility: visible; pointer-events: auto; transition-delay: 0s; }
 .pd-activity-disclosure-inner { min-width: 0; min-height: 0; overflow: hidden; }
 .pd-activity-output mark[data-find-output-active] { color:var(--pd-brand-ink); background:var(--pd-brand); text-decoration:underline; }
-/* The jump measures the selected word once both disclosures are open. */
-.pd-conversation-turn.is-search-match .pd-activity-disclosure:has([data-find-output-active]) { transition:none; }
+/* Measure the new hit after both its own expansion and the previous hit's collapse. */
+.pd-transcript.is-finding-output .pd-activity-disclosure { transition:none; }
 .pd-thinking-activity { min-width: 0; margin-bottom: 4px; }
 .pd-thinking-content { margin: 3px 0 8px 23px; padding: 1px 0; }
 .pd-thinking-content .pd-thinking-markdown { max-height: 260px; overflow: auto; overscroll-behavior: auto; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); line-height: 1.8; }

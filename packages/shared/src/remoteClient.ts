@@ -1549,6 +1549,11 @@ export class RemoteConnectionClient {
 /* Live Conversation Snapshot Reducer (shared by mobile UI & tests)   */
 /* ------------------------------------------------------------------ */
 
+/** A pinned activity can be visible even though its old position precedes the contiguous suffix. */
+export function historyOffsetAfterToolReplacement(offset: number, position?: number): number {
+  return position !== undefined && Number.isSafeInteger(position) && position >= 0 && position < offset ? offset - 1 : offset;
+}
+
 export function applyRemoteAgentEvent(snapshot: AgentSnapshot | null, envelope: { sequence: number; event: import('./index.ts').AgentUiEvent }): AgentSnapshot | null {
   const { event, sequence } = envelope;
   if (snapshot && sequence <= snapshot.sequence) {
@@ -1790,6 +1795,15 @@ export function applyRemoteAgentEvent(snapshot: AgentSnapshot | null, envelope: 
         ...(event.errorMessage ? { error: event.errorMessage, errorInfo: event.error ?? null } : {}),
       };
     case 'tool': {
+      if (event.replacedPosition !== undefined) {
+        return {
+          ...snapshot,
+          sequence,
+          ...(snapshot.historyOffset !== undefined
+            ? { historyOffset: historyOffsetAfterToolReplacement(snapshot.historyOffset, event.replacedPosition) } : {}),
+          activities: [...snapshot.activities.filter(a => a.id !== event.activity.id), event.activity],
+        };
+      }
       const exists = snapshot.activities.some((a) => a.id === event.activity.id);
       return {
         ...snapshot,
