@@ -445,7 +445,7 @@ async function readSessionHeader(path: string, options?: { failOnReadError?: boo
 		}
 		return null;
 	} catch (error) {
-		// A transient read error cannot prove a sibling does not own shared children.
+		// A transient read error cannot establish who owns the side chats.
 		if (options?.failOnReadError && !(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
 		return null;
 	} finally {
@@ -4878,7 +4878,7 @@ export class AgentService {
 			if (entries.some(([, context]) => !context.canEvict)) throw new Error('会话仍在后台运行，请等待完成或停止后再删除');
 			const detachedRemote = Boolean(this.remote && entries.some(([, context]) => context === this.remote));
 			// The id is gone with the file, so note now whose side chats go with it.
-			const id = (await readSessionHeader(path))?.id ?? entries[0]?.[1].getSnapshot().sessionId;
+			const id = (await readSessionHeader(path, { failOnReadError: true }))?.id ?? entries[0]?.[1].getSnapshot().sessionId;
 			sessionId = typeof id === 'string' && id ? id : null;
 			const release = acquireTranscriptWrite(path);
 			this.deletionWriters.set(key, release);

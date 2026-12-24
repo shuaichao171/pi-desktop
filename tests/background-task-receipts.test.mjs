@@ -468,6 +468,97 @@ test('a running task retries a failed initial registration without sending a res
 	assert.equal(sent.length, 1);
 });
 
+test('a failed append reported before the prompt ACK leaves the only wake available for retry', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-early-failure-'));
+	const manager = new BackgroundTaskManager({ retryFirstMs: 5 });
+	t.after(() => { manager.clear(); rmSync(root, { recursive: true }); });
+	const sent = [], warnings = [];
+	manager.attach('test', {
+		isIdle: () => true, policy: () => ({ mode: 'auto', maxWakes: 1 }),
+		notify: (_, text) => warnings.push(text), receipt: () => sent.length === 1 ? 'missing' : 'written',
+		prompt: async (_, id) => {
+			sent.push(id);
+			if (sent.length === 1) manager.finishWake('test', id);
+		},
+	});
+	const record = task(manager, 'test', root);
+	await waitFor(() => record.delivered || warnings.length);
+	assert.deepEqual(warnings, []);
+	assert.equal(sent.length, 2);
+	assert.equal(manager.wakeChainCount('test'), 1);
+});
+
+test('a late failure from the previous user turn cannot refund a newer wake', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-late-failure-'));
+	const manager = new BackgroundTaskManager({ retryFirstMs: 5 });
+	t.after(() => { manager.clear(); rmSync(root, { recursive: true }); });
+	const sent = [], warnings = [];
+	let firstReceipt = 'queued';
+	manager.attach('test', {
+		isIdle: () => true, policy: () => ({ mode: 'auto', maxWakes: 1 }),
+		notify: (_, text) => warnings.push(text), receipt: id => id === sent[0] ? firstReceipt : 'written',
+		prompt: async (_, id) => sent.push(id),
+	});
+	const earlier = task(manager, 'test', root);
+	await waitFor(() => manager.wakeChainCount('test') === 1);
+	manager.noteUserActivity('test');
+	const fresh = task(manager, 'test', root);
+	await waitFor(() => fresh.delivered);
+	firstReceipt = 'missing';
+	manager.finishWake('test', sent[0]);
+	await waitFor(() => warnings.length || earlier.delivered);
+	assert.equal(sent.length, 2);
+	assert.equal(manager.wakeChainCount('test'), 1);
+	manager.noteUserActivity('test');
+	await waitFor(() => earlier.delivered);
+	assert.equal(sent.length, 3);
+});
+
+test('rechecking a missing receipt on policy change releases only the missing wake', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-policy-recheck-'));
+	const manager = new BackgroundTaskManager({ retryFirstMs: 5 });
+	t.after(() => { manager.clear(); rmSync(root, { recursive: true }); });
+	const sent = [], warnings = [];
+	let state = 'queued';
+	manager.attach('test', {
+		isIdle: () => true, policy: () => ({ mode: 'auto', maxWakes: 1 }),
+		notify: (_, text) => warnings.push(text), receipt: () => state,
+		prompt: async (_, id) => { sent.push(id); if (sent.length === 2) state = 'written'; },
+	});
+	const record = task(manager, 'test', root);
+	await waitFor(() => sent.length === 1);
+	state = 'missing';
+	manager.policyChanged('test');
+	await waitFor(() => record.delivered || warnings.length);
+	assert.deepEqual(warnings, []);
+	assert.equal(sent.length, 2);
+	assert.equal(manager.wakeChainCount('test'), 1);
+});
+
+test('a cancellation saved by another viewer releases the original owner’s wake', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-other-cancel-'));
+	const owner = new BackgroundTaskManager(), viewer = new BackgroundTaskManager();
+	t.after(() => { owner.clear(); viewer.clear(); rmSync(root, { recursive: true }); });
+	const sent = [], warnings = [];
+	owner.attach('test', {
+		isIdle: () => true, policy: () => ({ mode: 'auto', maxWakes: 1 }),
+		notify: (_, text) => warnings.push(text), receipt: id => id === sent[0] ? 'queued' : 'written',
+		prompt: async (_, id) => sent.push(id),
+	});
+	task(owner, 'test', root);
+	await waitFor(() => sent.length === 1);
+	viewer.attach('test', { isIdle: () => true, receipt: () => 'cancelled', notify() {}, prompt: async () => {} });
+	viewer.adopt('test', root);
+	owner.adopt('test', root);
+	assert.equal(owner.currentRecords('test')[0].notificationCancelled, true);
+	assert.equal(owner.wakeChainCount('test'), 0);
+	const fresh = task(owner, 'test', root);
+	await waitFor(() => fresh.delivered || warnings.length);
+	assert.deepEqual(warnings, []);
+	assert.equal(sent.length, 2);
+	assert.equal(owner.wakeChainCount('test'), 1);
+});
+
 test('a failed append can retry through a registry conflict without consuming the only wake', async t => {
 	const root = mkdtempSync(join(tmpdir(), 'pi-notification-append-retry-'));
 	const manager = new BackgroundTaskManager({ retryFirstMs: 5 });
@@ -509,6 +600,7 @@ for (const outcome of ['written', 'missing']) test(`a rejected wake rechecks a t
 	assert.deepEqual(warnings, []);
 	assert.equal(sent.length, outcome === 'written' ? 1 : 2);
 	assert.equal(record.notificationId, sent.at(-1));
+	assert.equal(manager.wakeChainCount('test'), 1, 'a written wake counts even if the prompt rejected');
 });
 
 test('a brief conflict after queue removal retries only the receipt, without another wake', async t => {

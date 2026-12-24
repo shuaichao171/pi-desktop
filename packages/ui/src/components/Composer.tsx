@@ -43,6 +43,11 @@ function draftStorageKey(cwd: string, sessionPath: string | null): string {
 	return `pi-desktop:draft:${encodeURIComponent(cwd)}:${encodeURIComponent(sessionPath ?? 'new')}`;
 }
 
+function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
+	return a.text === b.text && a.attachments.length === b.attachments.length
+		&& a.attachments.every((file, index) => file === b.attachments[index]);
+}
+
 function readDraft(key: string): string {
 	try { return window.localStorage.getItem(key) ?? ''; }
 	catch { return ''; }
@@ -242,15 +247,32 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			draftsRef.current.set(from, draft);
 			draft = restoreSubmittedDraft(draftsRef.current, from, transfer.draft);
 		}
-		// A move that was undone returns the newer version of the draft it had copied.
-		const outdated = transfer.replaces && draftsRef.current.get(to);
-		if (outdated && outdated.text === transfer.replaces!.text && outdated.attachments.length === transfer.replaces!.attachments.length) draftsRef.current.delete(to);
+		// In-flight file/context reads follow their draft through every handoff.
+		for (const target of attachmentTargets.current) if (target.key === from) target.key = to;
+		if (transfer.replaces) {
+			// The host confirmed rollback. A retry reuses the same destination
+			// path, so its obsolete text and files cannot stay in the composer.
+			draftsRef.current.delete(from);
+			transferredScopes.current.delete(from);
+			loadedDrafts.current.delete(from);
+			draftHydrations.current.delete(from);
+			hydrationScopes.current.delete(from);
+			textEdits.current.delete(from);
+			attachmentEdits.current.delete(from);
+			missingByKey.current.delete(from);
+			durable.current?.drafts.forget(transfer.from);
+			writeDraft(from, '');
+			if (sameDraft(draft, transfer.replaces)) {
+				handledDraftTransfers.current.add(transfer.requestId);
+				return;
+			}
+			// Preserve edits made in the source while the copy was opening.
+			const original = draftsRef.current.get(to);
+			if (original && sameDraft(original, transfer.replaces)) draftsRef.current.delete(to);
+		}
 		if (background) draft = restoreSubmittedDraft(draftsRef.current, to, draft);
 		draftsRef.current.set(to, draft);
 		transferredScopes.current.set(to, transfer.to);
-		// In-flight file/context reads follow their draft through every handoff.
-		// Only those jobs move: reopening the source conversation keeps its identity.
-		for (const target of attachmentTargets.current) if (target.key === from) target.key = to;
 		if (!background && attachmentHistory.current.key === from && attachmentHistory.current.bridge === bridge) {
 			attachmentHistory.current.key = to;
 			if (restoredAttachmentCaret.current?.key === from) restoredAttachmentCaret.current.key = to;

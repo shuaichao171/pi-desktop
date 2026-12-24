@@ -613,6 +613,10 @@ for (const failing of ['workspace', 'session', 'interrupted']) {
 		assert.equal(failed.sessionsByWorkspace[project].length, 0);
 		assert.equal(failed.sessionsByWorkspace[temporary].some(row => row.path === source), true);
 		assert.equal(storage.getDraft(from).text, 'Next turn');
+		assert.equal(failed.backgroundDraftTransfers.length, 1, 'an unconsumed forward handoff is discarded');
+		assert.deepEqual(failed.backgroundDraftTransfers[0].from, to);
+		assert.deepEqual(failed.backgroundDraftTransfers[0].to, from);
+		assert.equal(failed.backgroundDraftTransfers[0].replaces.text, 'Next turn');
 
 		broken = false;
 		useChatStore.getState().acceptProjectOffer();

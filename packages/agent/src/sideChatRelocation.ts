@@ -73,6 +73,18 @@ async function childFiles(parent: UiSideChatParent): Promise<string[]> {
 	}
 }
 
+/** A damaged or foreign record is not ours to delete, but a filesystem
+ * error can hide a valid child and must not be treated as a negative match. */
+async function ownsSideChat(parent: UiSideChatParent, path: string): Promise<boolean> {
+	try { await requireSideChatFile(parent, path); return true; }
+	catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		// A malformed header can pass an invalid cwd to path.relative().
+		if (code && code !== 'ENOENT' && code !== 'ERR_INVALID_ARG_TYPE') throw error;
+		return false;
+	}
+}
+
 /** Manual cleanup after an interrupted handoff has no live move to hold these leases.
  * Reserve before the parent is unlinked, and never expand the deletion set afterwards. */
 export async function reserveSideChatDeletion(parent: UiSideChatParent) {
@@ -81,8 +93,7 @@ export async function reserveSideChatDeletion(parent: UiSideChatParent) {
 	const paths: string[] = [];
 	try {
 		for (const sessionPath of await childFiles(parent)) {
-			try { await requireSideChatFile(parent, sessionPath); }
-			catch { continue; /* Damaged or foreign files are not ours to delete. */ }
+			if (!await ownsSideChat(parent, sessionPath)) continue;
 			releases.push(acquireTranscriptWrite(sessionPath));
 			releases.push(reserveSideChatInputs({ cwd: parent.cwd, sessionPath }));
 			paths.push(sessionPath);
@@ -96,9 +107,8 @@ export async function removeSideChats(parent: UiSideChatParent, paths: readonly 
 	const errors: unknown[] = [];
 	const removed: string[] = [];
 	for (const sessionPath of paths) {
-		try { await requireSideChatFile(parent, sessionPath); }
-		catch { continue; /* Damaged or foreign files are not ours to delete. */ }
 		try {
+			if (!await ownsSideChat(parent, sessionPath)) continue;
 			await unlink(sessionPath);
 			removed.push(sessionPath);
 			removeSideChatInputs({ cwd: parent.cwd, sessionPath });

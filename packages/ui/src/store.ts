@@ -395,6 +395,14 @@ let settingsRequestCount = 0;
 let settingsGeneration = 0;
 let modelsRequest = 0;
 let modelProvidersRequest = 0;
+let pendingProviderGeneration: number | undefined;
+/** Reset invalidates in-flight reads. A visible cache must not suppress
+ * their replacement, and repeated ready events can share the same read. */
+function ensureModelProviders(): void {
+	const state = store.getState();
+	if (typeof state.bridge?.listModelProviders !== 'function' || pendingProviderGeneration === settingsGeneration) return;
+	if (!state.modelProviders.length || pendingProviderGeneration !== undefined) void state.refreshModelProviders().catch(() => {});
+}
 // Cross-launch model catalog (audit P2): read only when a refresh finds an
 // empty list (cold start, or models after a workspace reset) — never on the
 // startup path — and written after every accepted response.
@@ -655,7 +663,7 @@ const store = createStore<ChatState>((set, get) => ({
 		// every window showing this session in sync (asked here or in another pane).
 		unsubscribeSideQuestions = bridge.onSideQuestionsChanged?.((changedPath, records) => {
 			if (generation !== bridgeGeneration || get().bridge !== bridge) return;
-			if (changedPath !== get().sessionPath) return;
+			if (changedPath !== get().sessionPath || changedPath !== get().transcriptOwner?.sessionPath) return;
 			set({ sideQuestions: [...records].sort((left, right) => left.createdAt - right.createdAt) });
 		}) ?? null;
 		let bootstrapping = true;
@@ -738,10 +746,7 @@ const store = createStore<ChatState>((set, get) => ({
 				if (!replayedReady) {
 					const current = get();
 					refreshSideQuestions(bridge, current.sessionPath);
-					if (current.sessionId && (current.status === 'idle' || current.status === 'busy')
-						&& !current.modelProviders.length && typeof bridge.listModelProviders === 'function') {
-						void current.refreshModelProviders().catch(() => {});
-					}
+					if (current.sessionId && (current.status === 'idle' || current.status === 'busy')) ensureModelProviders();
 				}
 				void get().refreshSessions();
 				void get().refreshWorkspaces();
@@ -945,7 +950,7 @@ modelProviders: [...get().modelProviders],
 					requestBranchViewSync(event.sessionPath);
 					dropForeignSideQuestions(event.sessionPath);
 					refreshSideQuestions(get().bridge, event.sessionPath);
-					if (!get().modelProviders.length) void get().refreshModelProviders().catch(() => {});
+					ensureModelProviders();
 					return;
 				}
 				// A fresh session context clears the view; a same-session resync keeps older pages coming.
@@ -1018,7 +1023,7 @@ modelProviders: [...get().modelProviders],
 				// host still shows.
 				captureSettledConversation();
 				// The balance segment needs the provider settings before the picker opens.
-				if (!get().modelProviders.length) void get().refreshModelProviders().catch(() => {});
+				ensureModelProviders();
 				return;
 			}
 			case 'model':
@@ -1732,6 +1737,7 @@ modelProviders: [...get().modelProviders],
 		if (!bridge) return;
 		const generation = beginSettingsRequest();
 		const request = ++modelProvidersRequest;
+		pendingProviderGeneration = generation;
 		if (!get().modelProviders.length) {
 			const cached = cachedCatalog().modelProviders;
 			if (cached.length) set({ modelProviders: cached });
@@ -1746,6 +1752,7 @@ modelProviders: [...get().modelProviders],
 			if (generation === settingsGeneration && request === modelProvidersRequest) set({ settingsError: errorMessage(error) });
 			throw error;
 		} finally {
+			if (generation === settingsGeneration && request === modelProvidersRequest) pendingProviderGeneration = undefined;
 			endSettingsRequest(generation);
 		}
 	},
@@ -2067,7 +2074,7 @@ modelProviders: [...get().modelProviders],
 	},
 
 	openSideQuestion(anchorEntryId, options) {
-		if (!anchorEntryId) return;
+		if (!anchorEntryId || get().navigationPending || get().sessionLoading) return;
 		set({ sideQuestionTarget: { anchorEntryId, ...(options?.editOfId ? { editOfId: options.editOfId } : {}), ...(options?.initialText ? { initialText: options.initialText } : {}) } });
 	},
 
@@ -2128,8 +2135,9 @@ modelProviders: [...get().modelProviders],
 	},
 
 	async deleteSideQuestion(id) {
-		const { bridge, sessionPath, sideQuestions } = get();
-		if (!bridge || !sessionPath || !sideQuestions.some((item) => item.id === id)) return;
+		const { bridge, sessionPath, sideQuestions, navigationPending, sessionLoading } = get();
+		if (!bridge || !sessionPath || navigationPending || sessionLoading
+			|| !sideQuestions.some((item) => item.id === id && item.sessionPath === sessionPath)) return;
 		set((state) => ({ sideQuestions: state.sideQuestions.filter((item) => item.id !== id) }));
 		try { await bridge.deleteSideQuestion(sessionPath, id); }
 		catch { /* A failed delete resurfaces via the push channel's record set. */ }
@@ -2962,11 +2970,15 @@ async function rollBackOpenedMove(bridge: AgentBridge, from: UiInputScope, to: U
 	if (store.getState().bridge !== bridge) return;
 	store.setState((current) => {
 		const rows = current.sessionsByWorkspace[to.cwd];
+		// The composer may not have consumed the optimistic handoff yet.
+		// Even an unchanged draft must retire the copy's local cache on rollback.
+		const pending = current.backgroundDraftTransfers.filter(transfer =>
+			transfer.relocatedDraft !== relocated || !sameInputScope(transfer.to, to));
 		return {
 			...(rows ? { sessionsByWorkspace: { ...current.sessionsByWorkspace, [to.cwd]: rows.filter((item) => item.path !== copy) } } : {}),
-			...(latest && (latest.text !== relocated.text || latest.attachments !== relocated.attachments)
-				? { backgroundDraftTransfers: [...current.backgroundDraftTransfers, { requestId: -(++relocateDraftTransferSequence), from: to, to: from, relocatedDraft: latest, replaces: relocated }] }
-				: {}),
+			backgroundDraftTransfers: [...pending, {
+				requestId: -(++relocateDraftTransferSequence), from: to, to: from, relocatedDraft: latest ?? relocated, replaces: relocated,
+			}],
 		};
 	});
 	if (Object.hasOwn(store.getState().sessionsByWorkspace, to.cwd)) void store.getState().refreshWorkspaceSessions(to.cwd);
@@ -3774,6 +3786,9 @@ function restoreSettledConversation(set: (partial: Partial<ChatState>) => void):
 		loadingOlder: false,
 		timelineRevision: state.timelineRevision + 1,
 	});
+	// A push for the optimistic destination can arrive before a switch fails.
+	dropForeignSideQuestions(settled?.sessionPath ?? null);
+	refreshSideQuestions(state.bridge, settled?.sessionPath ?? null);
 }
 
 /**
@@ -3809,7 +3824,7 @@ function beginOptimisticSessionSwitch(set: (partial: Partial<ChatState>) => void
 		// never survive a switch — warm-painted or cold. The open aside composer
 		// anchors on the conversation being left too: closing it here keeps a keep-over
 		// view from submitting an ask into a session it no longer shows.
-		...(identityChanged ? { subagentFleet: null, subagentInspect: null, backgroundTasks: [], extensionWidgets: [], sideQuestionTarget: null } : {}),
+		...(identityChanged ? { subagentFleet: null, subagentInspect: null, backgroundTasks: [], extensionWidgets: [], sideQuestionTarget: null, sideQuestions: [] } : {}),
 		...(preview ? {
 			messages: preview.messages,
 			activities: preview.activities,

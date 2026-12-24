@@ -58,6 +58,45 @@ test('an edit arriving as the previous save settles is persisted instead of stra
   assert.deepEqual(writes.map(write => [write.text, write.expectedVersion]), [['first', 0], ['last edit', 1]]);
 });
 
+for (const blocked of ['load', 'upload', 'conflict', 'resync']) test(`a rolled-back draft cannot overwrite a retry after a delayed ${blocked}`, async () => {
+  const scope = { cwd: 'project', sessionPath: 'copy' };
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const writes = [];
+  let conflict = false;
+  async function delay(step) {
+    if (blocked !== step || delay.started) return;
+    delay.started = true;
+    started.resolve();
+    await resume.promise;
+  }
+  const drafts = new PersistedComposerDrafts({
+    getInputDraft: async () => {
+      await delay(conflict ? 'resync' : 'load');
+      return { version: writes.length, text: '', attachments: [], missing: [] };
+    },
+    putInputAttachment: async () => {
+      await delay('upload');
+      return { id: 'old-file' };
+    },
+    saveInputDraft: async request => {
+      if (!conflict && (blocked === 'conflict' || blocked === 'resync')) {
+        conflict = true;
+        await delay('conflict');
+        throw new Error('草稿已被其他窗口修改');
+      }
+      writes.push(request.text);
+      return { version: writes.length };
+    },
+  });
+  const old = drafts.save(scope, { text: 'discarded', attachments: blocked === 'upload' ? [{ name: 'old.txt' }] : [] });
+  await started.promise;
+  drafts.forget(scope);
+  await drafts.save(scope, { text: 'revised', attachments: [] });
+  resume.resolve();
+  await old;
+  assert.deepEqual(writes, ['revised']);
+});
+
 test('a failed draft save releases its worker and lets a later edit retry', async () => {
   const scope = { cwd: 'A', sessionPath: 'one' }, writes = [];
   const drafts = new PersistedComposerDrafts({

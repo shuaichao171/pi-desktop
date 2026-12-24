@@ -211,6 +211,31 @@ test('an old bridge cannot settle an ask into a replacement bridge at the same s
 	assert.equal(useChatStore.getState().sideQuestions[0].answer, 'New host answer');
 });
 
+test('a pending switch never deletes the copy of an aside, and rollback restores the original records', async () => {
+	const source = storedRecord({ id: 'shared', sessionPath: baseSnapshot.sessionPath, anchorEntryId: 'u1', question: 'source' });
+	const copy = { ...source, sessionPath: source.sessionPath + '.copy', question: 'copy' };
+	const host = createBridge({ stored: [source] });
+	const gate = Promise.withResolvers();
+	host.bridge.switchSession = () => gate.promise;
+	useChatStore.getState().setBridge(host.bridge);
+	await settle();
+	const switching = useChatStore.getState().switchSession(copy.sessionPath);
+	await useChatStore.getState().deleteSideQuestion(source.id);
+	const visible = useChatStore.getState().sideQuestions;
+	host.emitSide(copy.sessionPath, [copy]);
+	const pushed = useChatStore.getState().sideQuestions;
+	useChatStore.getState().openSideQuestion(source.anchorEntryId, { editOfId: source.id });
+	const editor = useChatStore.getState().sideQuestionTarget;
+	gate.reject(new Error('switch rejected'));
+	await assert.rejects(switching, /switch rejected/);
+	await settle();
+	assert.deepEqual(host.deletes, []);
+	assert.deepEqual(visible, []);
+	assert.deepEqual(pushed, [], 'a push for the target must not attach to the old transcript');
+	assert.equal(editor, null, 'the old transcript must not open an editor for the target');
+	assert.deepEqual(useChatStore.getState().sideQuestions, [source]);
+});
+
 test('an ask submitted while a switch is in flight is rejected without any record (P2-1)', async () => {
 	const host = createBridge();
 	// Real host ordering: the switch RPC settles only after the renderer is already navigating.

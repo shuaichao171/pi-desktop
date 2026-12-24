@@ -243,6 +243,26 @@ for (const replayReady of [false, true]) test(`bootstrap loads the active provid
   assert.equal(useChatStore.getState().modelProviders[0].usageQuery.enabled, true);
 });
 
+test('reset during a provider refresh retries it once even when a catalog is already visible', async () => {
+  const host = createBridge();
+  useChatStore.getState().setBridge(host.bridge);
+  await settle();
+  const pending = deferred(), fresh = deferred();
+  let reads = 0;
+  host.bridge.listModelProviders = () => ++reads === 1 ? pending.promise : fresh.promise;
+  const obsolete = useChatStore.getState().refreshModelProviders();
+  host.emit(2, { type: 'reset', cwd: baseSnapshot.cwd });
+  host.emit(3, { ...baseSnapshot, type: 'ready' });
+  host.emit(4, { ...baseSnapshot, type: 'ready', resync: true });
+  fresh.resolve([{ provider: 'latest', usageQuery: { enabled: true } }]);
+  await settle();
+  pending.resolve([{ provider: 'obsolete' }]);
+  await obsolete;
+  assert.equal(reads, 2);
+  assert.equal(useChatStore.getState().modelProviders[0].provider, 'latest');
+  assert.equal(useChatStore.getState().settingsLoading, false);
+});
+
 test('model display names respect bootstrap event order and replacement bridge isolation', async () => {
   const pending = deferred(); const host = createBridge({ snapshot: pending.promise });
   useChatStore.getState().setBridge(host.bridge);

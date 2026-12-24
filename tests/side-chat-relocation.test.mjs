@@ -318,6 +318,31 @@ test('a duplicated transcript in the same project keeps the side chats', async t
 	assert.equal(existsSync(first.sessionPath), true);
 });
 
+for (const unreadable of ['parent', 'child']) test(`an unavailable ${unreadable} header prevents deletion from orphaning side chats`, async t => {
+	const { cwd, project, source, first, create, store, scope } = await setup(t);
+	const cleanup = create();
+	await cleanup.init({ cwd: project });
+	const openStream = fs.createReadStream;
+	let reads = 0;
+	const fault = t.mock.method(fs, 'createReadStream', (path, options) => {
+		// The first parent read establishes workspace ownership. A later
+		// transient failure must not silently drop the side-chat reservation.
+		if (unreadable === 'parent' ? path === source && ++reads === 2 : path === first.sessionPath) {
+			return new Readable({ read() { this.destroy(Object.assign(new Error('temporarily unavailable'), { code: 'EBUSY' })); } });
+		}
+		return openStream(path, options);
+	});
+	syncBuiltinESMExports();
+	try {
+		await assert.rejects(cleanup.prepareSessionDeletion(source, cwd), { code: 'EBUSY' });
+	} finally { fault.mock.restore(); syncBuiltinESMExports(); }
+	assert.ok(existsSync(source) && existsSync(first.sessionPath));
+	assert.equal(store.getDraft(scope).text, 'pending');
+	await removeParent(cleanup, source, cwd);
+	assert.ok(!existsSync(first.sessionPath));
+	assert.equal(store.getDraft(scope).text, '');
+});
+
 test('an unreadable duplicate parent cannot lose its shared side chats and drafts', async t => {
 	const { cwd, main, source, project, first, store, scope } = await setup(t);
 	const sibling = join(dirname(source), 'copy.jsonl');

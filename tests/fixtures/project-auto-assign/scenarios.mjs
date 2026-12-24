@@ -1,7 +1,7 @@
 // 识别项目目录：设置「对话」页的开关默认开启；临时对话的第一条消息写了目录时，输入框上方出现横幅，
 // 选择「转移」后横幅立即消失、前台立即移入目标项目，后台等本轮结束再落盘迁移。全部为模拟 bridge。
 // node tests/fixtures/model-settings/run.mjs --run --scenario=../project-auto-assign/scenarios.mjs
-function installFixture() {
+function installFixture(retry = false) {
   const fixture = window.__modelReview, bridge = window.piDesktop;
   const state = window.__projectOfferReview = { resolved: [], registered: [], submitted: [] };
   const { cwd, sessionPath, sessionId, messages } = fixture.snapshot;
@@ -33,6 +33,32 @@ function installFixture() {
 
   const key = scope => JSON.stringify([scope.cwd, scope.sessionPath]);
   const drafts = new Map(), files = new Map();
+  if (retry) {
+    const storageKey = scope => 'pi-desktop:draft:' + encodeURIComponent(scope.cwd) + ':' + encodeURIComponent(scope.sessionPath);
+    localStorage.removeItem(storageKey(fixture.snapshot));
+    localStorage.removeItem(storageKey(target));
+    state.finishRead = () => {};
+    state.targetDraft = () => drafts.get(key(target));
+    state.cachedTarget = () => localStorage.getItem(storageKey(target));
+    bridge.switchWorkspace = async folder => {
+      if (folder !== target.cwd || state.failFirstOpen) return;
+      await new Promise(resolve => { state.failFirstOpen = resolve; });
+      throw new Error('Folder unavailable');
+    };
+    bridge.switchSession = async path => {
+      const scope = path === target.sessionPath ? target : { cwd, sessionId, sessionPath };
+      Object.assign(fixture.snapshot, scope, { status:'idle' });
+      fixture.emitAgent({ ...fixture.snapshot, type:'ready' });
+      fixture.emitAgent({ type:'status', status:'idle' });
+    };
+    bridge.deleteSession = async (path, cleanup) => {
+      if (path === target.sessionPath && cleanup.action === 'rollback') {
+        drafts.delete(key(target));
+        state.staged = false;
+        state.rolledBack = true;
+      } else if (path === sessionPath && cleanup.action === 'commit') state.deletedSource = true;
+    };
+  }
   bridge.putInputAttachment = async (scope, file) => {
     const id = crypto.randomUUID();
     const ref = { id, version: 1, kind: file.kind, name: file.name, mimeType: file.mimeType, size: file.text.length };
@@ -144,4 +170,35 @@ export default async function projectAutoAssignScenarios(review) {
   await review.evaluate('window.__projectOfferReview.open("moved")');
   await review.waitFor('document.querySelector(".pd-composer-shell textarea").value === "下一条消息" && document.querySelector(".pd-composer-attachment-name")?.textContent.includes("notes.txt")');
   await review.screenshot('auto-assign-04-restored-draft');
+
+  // A failed optimistic switch leaves the source editable. A second attempt
+  // must not merge the retired copy back into the user's corrected draft.
+  await review.reloadWithFixture(`(${installFixture.toString()})(true)`);
+  await review.fill(textarea, 'D:\\work\\new-app 审查项目');
+  await review.click(textarea);
+  await review.key('Enter');
+  await review.click('.pd-project-offer-move');
+  await review.fill(textarea, '第一次草稿');
+  await review.evaluate(`(() => {
+    const data = new DataTransfer();
+    data.items.add(new File(['obsolete'], 'old.txt', { type: 'text/plain' }));
+    const input = document.querySelector('.pd-composer-file-input');
+    input.files = data.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await review.waitFor('!!document.querySelector(".pd-composer-attachment")');
+  await review.evaluate('window.__modelReview.emitAgent({type:"status",status:"idle"})');
+  await review.waitFor('!!window.__projectOfferReview.failFirstOpen');
+  await review.waitFor('document.querySelector(".pd-composer-shell textarea").value === "第一次草稿"');
+  await review.evaluate('window.__projectOfferReview.failFirstOpen()');
+  await review.waitFor('window.__projectOfferReview.rolledBack && !!document.querySelector(".pd-project-offer.is-failed")');
+  await review.click('.pd-composer-attachment button[aria-label="移除附件 old.txt"]');
+  await review.fill(textarea, '修订后的草稿');
+  await review.assert('window.__projectOfferReview.cachedTarget() === null', 'Rollback clears the cached text of the removed copy');
+  await review.click('.pd-project-offer-move');
+  await review.waitFor('window.__projectOfferReview.deletedSource === true');
+  await review.settle();
+  await review.screenshot('auto-assign-05-retry');
+  await review.assert('!document.querySelector(".pd-composer-attachment") && window.__projectOfferReview.targetDraft()?.attachments.length === 0', 'A removed file is not restored by retrying the move');
+  await review.assert('document.querySelector(".pd-composer-shell textarea").value === "修订后的草稿" && window.__projectOfferReview.targetDraft()?.text === "修订后的草稿"', 'Retry keeps only the corrected draft in the editor and on disk');
 }

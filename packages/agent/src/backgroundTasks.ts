@@ -171,14 +171,6 @@ function finished(record: BackgroundTaskRecord): boolean {
 	return !!(record.delivered || record.notificationCancelled || record.notifiedOnly);
 }
 
-/** Keep live task references, but discard fields removed by another writer. */
-function syncRecord(target: BackgroundTaskRecord, saved: BackgroundTaskRecord): void {
-	for (const key of Object.keys(target) as (keyof BackgroundTaskRecord)[]) {
-		if (!(key in saved)) delete target[key];
-	}
-	Object.assign(target, saved);
-}
-
 /** The batch id lives on the local user message, outside provider-visible text. */
 export function backgroundNotificationId(message: unknown): string | undefined {
 	if (!message || typeof message !== 'object' || !('role' in message) || message.role !== 'user') return;
@@ -189,16 +181,16 @@ export function backgroundNotificationId(message: unknown): string | undefined {
 // a wake, even if several tasks were merged into the same notification.
 const WAKE_ID_PREFIX = 'bg-notice-wake-';
 type HistoryEntry = { type: string; message?: unknown };
-function recentWakes(entries: readonly HistoryEntry[]): number {
-	let count = 0;
+function recentWakes(entries: readonly HistoryEntry[]): Set<string> {
+	const ids = new Set<string>();
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const { type, message } = entries[index]!;
 		if (type !== 'message' || !message || typeof message !== 'object' || !('role' in message) || message.role !== 'user') continue;
 		const id = backgroundNotificationId(message);
 		if (!id) break;
-		if (id.startsWith(WAKE_ID_PREFIX)) count++;
+		if (id.startsWith(WAKE_ID_PREFIX)) ids.add(id);
 	}
-	return count;
+	return ids;
 }
 
 export function isPidAlive(pid: number): boolean {
@@ -425,7 +417,7 @@ export class BackgroundTaskManager {
 	private readonly otherCopies = new Map<string, BackgroundTaskManager>();
 	private readonly tasks = new Map<string, TrackedTask>();
 	/** Synthetic wake chain per session since the last real user prompt. */
-	private readonly wakeChain = new Map<string, number>();
+	private readonly wakeChain = new Map<string, Set<string>>();
 	/** Sessions with a delivery awaiting acknowledgement (serializes batches). */
 	private readonly delivering = new Set<string>();
 
@@ -461,8 +453,8 @@ export class BackgroundTaskManager {
 	attach(sessionId: string, hooks: BackgroundSessionHooks, history?: readonly HistoryEntry[]): () => void {
 		const registrations = this.registrations.get(sessionId) ?? new Set<BackgroundSessionHooks>();
 		if (history && !registrations.size) {
-			const count = recentWakes(history);
-			if (count) this.wakeChain.set(sessionId, count);
+			const ids = recentWakes(history);
+			if (ids.size) this.wakeChain.set(sessionId, ids);
 			else this.wakeChain.delete(sessionId);
 		}
 		registrations.add(hooks);
@@ -496,10 +488,6 @@ export class BackgroundTaskManager {
 
 	/** A preflight ACK is not durable. Retry only after the run has actually ended. */
 	finishWake(sessionId: string, id: string): void {
-		this.checkFailedAppend(sessionId, id, true);
-	}
-
-	private checkFailedAppend(sessionId: string, id: string, counted: boolean): void {
 		const batch = this.notificationBatch(sessionId, id);
 		const hooks = this.hooks.get(sessionId);
 		if (!batch.length || !hooks) return;
@@ -514,14 +502,11 @@ export class BackgroundTaskManager {
 				return;
 			}
 			this.updateBatch(batch, undefined, 'pending');
-			// Only an acknowledged prompt charged the wake budget. A rejected
-			// prompt or steer must never refund another batch's wake.
-			if (counted) this.wakeChain.set(sessionId, Math.max(0, this.wakeChainCount(sessionId) - 1));
 			first.promptFailures = (first.promptFailures ?? 0) + 1;
 			if (first.promptFailures < MAX_PROMPT_FAILURES) this.scheduleDelivery(first.record.taskId, this.timing.retryFirstMs);
 			else hooks.notify('warning', '后台通知多次写入失败，已保留结果，下次发消息时会重试。');
 		} catch (error) {
-			if (this.retryRegistry(first, () => this.checkFailedAppend(sessionId, id, counted))) return;
+			if (this.retryRegistry(first, () => this.finishWake(sessionId, id))) return;
 			hooks.notify('warning', `后台任务通知回执待核对：${String(error)}`);
 		} finally { release?.(); }
 	}
@@ -556,7 +541,7 @@ export class BackgroundTaskManager {
 	}
 
 	wakeChainCount(sessionId: string): number {
-		return this.wakeChain.get(sessionId) ?? 0;
+		return this.wakeChain.get(sessionId)?.size ?? 0;
 	}
 
 	/** Spawn a detached background task and register it for wake-on-exit. */
@@ -666,7 +651,7 @@ export class BackgroundTaskManager {
 					if (existing.deliverTimer) clearTimeout(existing.deliverTimer);
 					if (existing.pollTimer) clearInterval(existing.pollTimer);
 					if (existing.stopPollTimer) clearTimeout(existing.stopPollTimer);
-					existing.record = record;
+					this.syncRecord(existing.record, record);
 					existing.pendingSave = false;
 					if (!finished(record) && !record.notificationId) this.scheduleDelivery(record.taskId, 0);
 					changed = true;
@@ -881,6 +866,19 @@ export class BackgroundTaskManager {
 		return [first, ...others];
 	}
 
+	/** Apply a durable receipt from this or another host without replacing live task references. */
+	private syncRecord(target: BackgroundTaskRecord, saved: BackgroundTaskRecord): void {
+		// A cancelled or superseded queue entry never started a turn. Refund
+		// only that reservation, even after user activity reset the chain.
+		if (target.notificationId && !finished(target) && (saved.notificationCancelled || saved.notificationId !== target.notificationId)) {
+			this.wakeChain.get(target.sessionId)?.delete(target.notificationId);
+		}
+		for (const key of Object.keys(target) as (keyof BackgroundTaskRecord)[]) {
+			if (!(key in saved)) delete target[key];
+		}
+		Object.assign(target, saved);
+	}
+
 	/** Claim or conclude the entire batch with one atomic write, before changing any in-memory flags. */
 	private updateBatch(batch: TrackedTask[], id: string | undefined, state: 'queued' | 'written' | 'cancelled' | 'pending' | 'notified'): boolean {
 		const path = batch[0]!.registryPath;
@@ -894,7 +892,7 @@ export class BackgroundTaskManager {
 			if (!task || record.sessionId !== task.record.sessionId) continue;
 			pending.delete(record.taskId);
 			if (finished(record) || record.notificationId !== task.record.notificationId) {
-				syncRecord(task.record, record);
+				this.syncRecord(task.record, record);
 				changed = true;
 				continue;
 			}
@@ -924,7 +922,7 @@ export class BackgroundTaskManager {
 		if (updates.length !== batch.length) throw new Error('后台任务记录不完整，未发送通知');
 		atomicInputJson(path, records);
 		for (const [task, record] of updates) {
-			syncRecord(task.record, record);
+			this.syncRecord(task.record, record);
 			task.pendingSave = false;
 			task.registryFailures = 0;
 			if (task.deliverTimer) clearTimeout(task.deliverTimer);
@@ -1037,9 +1035,12 @@ export class BackgroundTaskManager {
 				if (!this.updateBatch(batch, id, 'queued')) return;
 				if (steering) await hooks.steer!(buildNotificationMessage(entries, 'steer'), id);
 				else {
+					// Reserve before dispatch: append completion or a new user
+					// prompt can arrive before the asynchronous acknowledgement.
+					const ids = this.wakeChain.get(record.sessionId) ?? new Set<string>();
+					ids.add(id);
+					this.wakeChain.set(record.sessionId, ids);
 					await hooks.prompt(buildNotificationMessage(entries, 'wake'), id);
-					// 只有真正唤醒成功才计入连续唤醒链；失败的尝试和注入当前轮都不消耗守卫额度。
-					this.wakeChain.set(record.sessionId, (this.wakeChain.get(record.sessionId) ?? 0) + 1);
 				}
 				this.reconcile(record.sessionId, id);
 				return;
@@ -1054,7 +1055,7 @@ export class BackgroundTaskManager {
 						this.updateBatch(batch, undefined, 'pending');
 					}
 					catch (writeError) {
-						if (this.retryRegistry(tracked, () => this.checkFailedAppend(record.sessionId, id, false))) return;
+						if (this.retryRegistry(tracked, () => this.finishWake(record.sessionId, id))) return;
 						hooks.notify('warning', `后台任务通知待核对：${String(writeError)}`);
 						return;
 					}
