@@ -109,7 +109,7 @@ function fixture({ cwd = temporary, messages = [], resolved = null, moveError = 
 			calls.push(['move', path, target]);
 			if (moveError) throw new Error(moveError);
 			if (!knownWorkspaces.includes(target)) knownWorkspaces.push(target);
-			return { path: `${target}/current.jsonl`, cwd: target };
+			return { path: `${target}/current.jsonl`, cwd: target, moveId: 'move-test' };
 		},
 		switchWorkspace: async target => { calls.push(['switchWorkspace', target]); },
 		removeWorkspace: async target => {
@@ -407,7 +407,7 @@ test('a second turn started while disk copy is in flight discards the stale copy
 		if (moveCount === 1) {
 			await new Promise(resolve => { resolveFirstMove = resolve; });
 		}
-		return { path: `${target}/current.jsonl`, cwd: target };
+		return { path: `${target}/current.jsonl`, cwd: target, moveId: 'move-test' };
 	};
 	await useChatStore.getState().send(`${project} 审查项目`);
 	await tick();
@@ -517,4 +517,29 @@ test('text typed while the copy was opening returns to the original conversation
 	await tick(); await tick();
 	const back = useChatStore.getState().backgroundDraftTransfers.at(-1);
 	assert.deepEqual([back.from, back.to, back.relocatedDraft, back.replaces], [to, from, typed, relocated]);
+});
+
+for (const action of ['rollback', 'commit']) test(`a refused move ${action} only runs once and never reports success`, async () => {
+	const { bridge } = fixture();
+	const attempts = [];
+	const previous = bridge.switchSession;
+	bridge.switchSession = async path => {
+		if (action === 'rollback' && path === to.sessionPath) {
+			await useChatStore.getState().selectSession(temporary, source);
+			return;
+		}
+		await previous(path);
+	};
+	bridge.deleteSession = async (path, cleanup) => {
+		attempts.push({ path, cleanup });
+		throw new Error('changed conversation');
+	};
+	await useChatStore.getState().send(`${project} 审查项目`);
+	await tick();
+	useChatStore.getState().acceptProjectOffer();
+	await tick(); await tick();
+	assert.deepEqual(attempts, [{ path: action === 'rollback' ? to.sessionPath : source, cleanup: { moveId: 'move-test', action } }]);
+	const warning = operationFeedback.getSnapshot().find(notice => notice.id === 'project-offer');
+	assert.equal(warning.kind, 'warning');
+	assert.match(warning.detail, /changed conversation/);
 });

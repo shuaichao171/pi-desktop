@@ -1,0 +1,167 @@
+import { randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { copyFile, constants, lstat, mkdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { SessionEntry, SessionManager } from '@earendil-works/pi-coding-agent';
+import type { UiOutputPage, UiOutputRequest, UiSessionRecord, UiSessionRecordQuery, UiSessionRecords } from '@pidesktop/shared';
+import { presentedFilesFromResult } from './presentFiles.ts';
+import { readConversationRuns } from './conversationRuns.ts';
+
+const PAGE = 32_768;
+const LIMIT = 40;
+const MAX_ARCHIVE = 128 * 1024 * 1024;
+const directory = (agentDir: string) => join(agentDir, 'desktop-tool-outputs');
+const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object';
+
+/** Only the live built-in shell tool can supply a Pi temporary file. Never follow
+ * a fullOutputPath from history, imported transcripts, extensions or IPC. */
+export async function retainShellOutput(result: unknown, agentDir: string): Promise<unknown> {
+	if (!object(result) || !object(result.details)) return result;
+	const file = result.details.fullOutputPath;
+	if (typeof file !== 'string' || dirname(file) !== tmpdir() || !/^pi-(bash|powershell)-[a-f0-9]{16}\.log$/.test(basename(file))) return result;
+	try {
+		const info = await lstat(file);
+		if (!info.isFile() || info.size > MAX_ARCHIVE) return result;
+		const root = directory(agentDir);
+		await mkdir(root, { recursive: true, mode: 0o700 });
+		if (!(await lstat(root)).isDirectory()) return result;
+		const id = randomUUID();
+		await copyFile(file, join(root, id + '.log'), constants.COPYFILE_EXCL);
+		return { ...result, details: { ...result.details, desktopLog: { id, bytes: info.size } } };
+	} catch { return result; } // A failed secondary copy must never repeat a command.
+}
+
+type Output = { text: string; path?: string; partial: boolean };
+async function output(message: { content: unknown; details?: unknown }, agentDir: string): Promise<Output> {
+	const details = object(message.details) ? message.details : {};
+	const record = details.desktopLog;
+	if (object(record) && typeof record.id === 'string' && /^[0-9a-f-]{36}$/.test(record.id)) {
+		const root = directory(agentDir), path = join(root, record.id + '.log');
+		try {
+			const info = await lstat(path);
+			if (info.isFile() && info.size === record.bytes && info.size <= MAX_ARCHIVE && (await lstat(root)).isDirectory()) {
+				return { text: '', path, partial: false };
+			}
+		} catch { /* Imported sessions may contain only the SDK preview. */ }
+	}
+	const text = typeof message.content === 'string' ? message.content : Array.isArray(message.content)
+		? message.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n') : '';
+	return { text, partial: Boolean(record || details.fullOutputPath || (object(details.truncation) && details.truncation.truncated)) };
+}
+
+function literal(query?: string) {
+	if (query === undefined || query === '') return;
+	if (typeof query !== 'string' || query.length > 256) throw new Error('查找内容限 256 个字符');
+	return new RegExp(query.replace(/[.*+?^$()|[\]\\]/g, '\\$&'), 'iu');
+}
+
+async function* chunks(source: Output, offset: number) {
+	if (source.path) {
+		let skipped = 0;
+		for await (const chunk of createReadStream(source.path, { encoding: 'utf8' })) {
+			const text = String(chunk);
+			if (skipped + text.length > offset) yield text.slice(Math.max(0, offset - skipped));
+			skipped += text.length;
+		}
+	} else yield source.text.slice(offset);
+}
+
+/** UTF-16 offsets match renderer ranges. Keep the overlap when a match spans stream chunks. */
+async function readWindow(source: Output, offset: number, pattern: RegExp | undefined, size: number, current: () => boolean) {
+	let buffer = '', start = offset, hit: number | undefined;
+	for await (const piece of chunks(source, offset)) {
+		if (!current()) throw new Error('会话已切换');
+		buffer += piece;
+		if (pattern && hit === undefined) {
+			const found = pattern.exec(buffer);
+			if (!found) {
+				const discard = Math.max(0, buffer.length - 360);
+				start += discard;
+				buffer = buffer.slice(discard);
+				continue;
+			}
+			hit = start + found.index;
+			const discard = Math.max(0, found.index - 64);
+			start += discard;
+			buffer = buffer.slice(discard);
+		}
+		if (buffer.length > size) break;
+	}
+	const end = buffer.length > size && /[\uD800-\uDBFF]/.test(buffer.charAt(size - 1)) ? size - 1 : size;
+	return { text: buffer.slice(0, end), offset: start, match: hit, next: buffer.length > end ? start + end : undefined };
+}
+
+async function fileAvailable(cwd: string, path: string) {
+	try {
+		const [base, file] = await Promise.all([realpath(cwd), realpath(resolve(cwd, path))]);
+		const local = relative(base, file);
+		return !isAbsolute(local) && local !== '..' && !local.startsWith('..' + sep) && (await stat(file)).isFile();
+	} catch { return false; }
+}
+
+export async function sessionRecords(manager: SessionManager, agentDir: string, request: UiSessionRecordQuery, current: () => boolean): Promise<UiSessionRecords> {
+	const pattern = literal(request.query);
+	const entries = manager.getBranch(), cwd = manager.getCwd(), header = manager.getHeader();
+	const origin = header && 'legacyPresentedWorkspace' in header ? header.legacyPresentedWorkspace : undefined;
+	const rows: UiSessionRecord[] = [];
+	const end = request.before ? entries.findIndex(entry => entry.id === request.before) : entries.length;
+	if (end < 0) throw new Error('会话分支已改变，请刷新');
+	let partialCount = 0, legacyTurn = 0;
+	const history = request.kind === 'deliveries' ? readConversationRuns(entries) : null;
+	const ordinals = new Map(history?.runs.map((row, index) => [row.id, index + 1]));
+	if (history && !ordinals.size) for (let i = 0; i < end; i++) {
+		const entry = entries[i]!;
+		if (entry.type === 'message' && entry.message.role === 'user') legacyTurn++;
+	}
+	for (let i = end - 1; i >= 0; i--) {
+		if (i % 128 === 0) await new Promise<void>(done => setImmediate(done));
+		if (!current()) throw new Error('会话已切换');
+		const entry = entries[i]!;
+		if (entry.type !== 'message') continue;
+		const message = entry.message;
+		if (legacyTurn && message.role === 'user') legacyTurn--;
+		if (message.role !== 'toolResult') continue;
+		const row = { entryId: entry.id, tool: message.toolName, failed: message.isError, timestamp: entry.timestamp };
+		if (request.kind === 'deliveries') {
+			const turn = ordinals.get(history!.entryRuns.get(entry.id) ?? '') ?? (legacyTurn || undefined);
+			if (request.turn !== undefined && turn !== request.turn) continue;
+			const declared = presentedFilesFromResult(message.toolName, message.isError, message, cwd, origin).presentedFiles;
+			const matches = declared?.filter(file => !pattern || pattern.test(file.path + '\n' + (file.description ?? '')));
+			if (!matches?.length) continue;
+			const files = await Promise.all(matches.map(async file => file.moved || await fileAvailable(cwd, file.path) ? file : { ...file, missing: true as const }));
+			rows.push({ ...row, files, turn, snippet: '' });
+		} else {
+			const source = await output(message, agentDir);
+			if (source.partial) partialCount++;
+			const part = await readWindow(source, 0, pattern, 380, current);
+			if (!part.text || (pattern && part.match === undefined)) continue;
+			rows.push({ ...row, partial: source.partial, snippet: part.text, match: part.match });
+		}
+		if (rows.length === LIMIT && i > 0) return { rows, partialCount, before: entry.id };
+	}
+	return { rows, partialCount };
+}
+
+function selectOutput(entries: SessionEntry[], request: UiOutputRequest) {
+	const entry = entries.findLast(item => item.type === 'message' && item.message.role === 'toolResult'
+		&& (request.entryId ? request.entryId === item.id : request.toolCallId === item.message.toolCallId));
+	if (!entry || entry.type !== 'message' || entry.message.role !== 'toolResult') throw new Error('当前分支没有此工具输出');
+	return { id: entry.id, message: entry.message };
+}
+
+export async function sessionOutput(manager: SessionManager, agentDir: string, request: UiOutputRequest, current: () => boolean): Promise<UiOutputPage> {
+	const { id, message } = selectOutput(manager.getBranch(), request);
+	const source = await output(message, agentDir);
+	const offset = request.offset ?? 0;
+	if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('日志位置无效');
+	const part = await readWindow(source, offset, literal(request.query), PAGE, current);
+	return { ...part, entryId: id, tool: message.toolName, partial: source.partial };
+}
+
+export async function exportOutput(manager: SessionManager, agentDir: string, request: UiOutputRequest, destination: string): Promise<void> {
+	const { message } = selectOutput(manager.getBranch(), request);
+	const source = await output(message, agentDir);
+	if (source.path) await copyFile(source.path, destination, constants.COPYFILE_EXCL);
+	else await writeFile(destination, source.text, { flag: 'wx', mode: 0o600 });
+}

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useT } from '../i18n';
 import { Icon } from './Icons';
+import { showRecords } from '../recordPanel';
 import type { TranscriptFindScope } from '../transcriptFind';
 
 /**
@@ -78,6 +79,7 @@ export function TranscriptFind({ query, onQueryChange, index, total, onStep, onC
 			<button type="button" className="pd-transcript-find-close" onClick={onClose} aria-label={t('chat.find.close')}><Icon name="close" width="14" height="14" /></button>
 			{(hasOlder || scope === 'output') && <div className="pd-transcript-find-scope" role="status">
 				<span>{scope === 'output' ? t(outputTruncated ? 'chat.find.outputTruncated' : 'chat.find.outputLoaded') : t('chat.find.loadedOnly', { count: String(loadedMessages ?? 0) })}</span>
+				{scope === 'output' && <button type="button" className="pd-transcript-find-load" onClick={() => showRecords({ tab: 'outputs', query })}>{t('records.searchAll')}</button>}
 				{hasOlder && onLoadOlder && <button type="button" className="pd-transcript-find-load" disabled={loadingOlder} onClick={onLoadOlder}>{t(loadingOlder ? 'chat.loadingOlder' : 'chat.find.loadOlder')}</button>}
 			</div>}
 		</div>

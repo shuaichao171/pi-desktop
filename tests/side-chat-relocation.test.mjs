@@ -61,15 +61,17 @@ async function setup(t) {
 	return { cwd, project, source, target, parent, destination, main, create, image, first, second, store, scope, attachment, targetDir, SessionManager };
 }
 
-async function removeParent(service, path, cwd) {
-	await service.prepareSessionDeletion(path, cwd);
+const moveId = crypto.randomUUID();
+const commit = { moveId, action: 'commit' }, rollback = { moveId, action: 'rollback' };
+async function removeParent(service, path, cwd, cleanup) {
+	await service.prepareSessionDeletion(path, cwd, cleanup);
 	try { await unlink(path); }
 	finally { await service.releaseSessionDeletion(path); }
 }
 
 test('moving a parent preserves multiple children, embedded images, text attachments and the private draft', async t => {
 	const { cwd, project, main, source, parent, destination, first, second, create, image, scope, store, attachment, SessionManager } = await setup(t);
-	const moved = await main.relocateSession(source, cwd, project);
+	const moved = await main.relocateSession(source, cwd, project, moveId);
 	assert.equal((await main.listSideChats(parent)).length, 2);
 	await main.init({ cwd: project, sessionPath: moved });
 	const children = await main.listSideChats(destination);
@@ -81,7 +83,7 @@ test('moving a parent preserves multiple children, embedded images, text attachm
 	const seed = SessionManager.open(child.sessionPath).buildSessionContext().messages[0];
 	assert.ok(seed.content.some(part => part.type === 'image' && part.data === image.data));
 	assert.match(JSON.stringify(seed.content), /notes.txt.*filebody/);
-	await removeParent(main, source, cwd);
+	await removeParent(main, source, cwd, commit);
 	for (const chat of [first, second]) assert.equal(existsSync(chat.sessionPath), false);
 	assert.equal(store.getDraft(scope).text, '');
 	assert.equal(store.getDraft(newScope).text, 'pending');
@@ -95,20 +97,20 @@ test('moving a parent preserves multiple children, embedded images, text attachm
 
 test('a late change to the source prevents deleting the only up-to-date side chat', async t => {
 	const { cwd, project, main, source, first, SessionManager } = await setup(t);
-	const moved = await main.relocateSession(source, cwd, project);
+	const moved = await main.relocateSession(source, cwd, project, moveId);
 	await main.init({ cwd: project, sessionPath: moved });
 	SessionManager.open(first.sessionPath).appendSessionInfo('updated late');
-	await assert.rejects(main.prepareSessionDeletion(source, cwd), /已更新/);
+	await assert.rejects(main.prepareSessionDeletion(source, cwd, commit), /已更新/);
 	assert.ok(existsSync(source));
 	assert.match(await readFile(first.sessionPath, 'utf8'), /updated late/);
 });
 
 test('a cancelled move removes only staged children, preserves the source and permits retry', async t => {
 	const { cwd, project, main, source, parent, first, targetDir, scope, store, attachment } = await setup(t);
-	const moved = await main.relocateSession(source, cwd, project);
+	const moved = await main.relocateSession(source, cwd, project, moveId);
 	const staged = join(targetDir, basename(first.sessionPath));
 	assert.equal(existsSync(staged), true);
-	await removeParent(main, moved, project);
+	await removeParent(main, moved, project, rollback);
 	assert.equal(existsSync(staged), false);
 	assert.equal((await main.listSideChats(parent)).length, 2);
 	assert.equal(store.read(scope, attachment.id).name, 'draft.png');
@@ -192,15 +194,15 @@ test('deleting a conversation removes its side chats, drafts and attachments but
 test('an original left behind by a move can be deleted later without touching the moved side chats', async t => {
 	for (const failure of ['unlink', 'changed']) await t.test(failure, async t => {
 		const { cwd, project, main, source, first, second, targetDir, store, SessionManager } = await setup(t);
-		const moved = await main.relocateSession(source, cwd, project);
+		const moved = await main.relocateSession(source, cwd, project, moveId);
 		await main.init({ cwd: project, sessionPath: moved });
 		if (failure === 'unlink') {
-			await main.prepareSessionDeletion(source, cwd);
+			await main.prepareSessionDeletion(source, cwd, commit);
 			await main.releaseSessionDeletion(source, false); // e.g. EBUSY from a virus scanner.
 			SessionManager.open(first.sessionPath).appendSessionInfo('used again');
 		} else {
 			SessionManager.open(first.sessionPath).appendSessionInfo('used again');
-			await assert.rejects(main.prepareSessionDeletion(source, cwd), /已更新/);
+			await assert.rejects(main.prepareSessionDeletion(source, cwd, commit), /已更新/);
 		}
 		await removeParent(main, source, cwd);
 		assert.equal(existsSync(source), false);
@@ -218,4 +220,82 @@ test('a duplicated transcript in the same project keeps the side chats', async t
 	await main.switchWorkspace(project);
 	await removeParent(main, source, cwd);
 	assert.equal(existsSync(first.sessionPath), true);
+});
+
+for (const action of ['commit', 'rollback']) {
+	for (const change of ['edited child', 'truncated counterpart', 'draft', 'new child']) {
+		test(`${action} keeps both conversations on a child conflict (${change})`, async t => {
+			const { cwd, project, main, source, first, targetDir, store, parent, destination, SessionManager } = await setup(t);
+			const target = await main.relocateSession(source, cwd, project, moveId);
+			const staged = join(targetDir, basename(first.sessionPath));
+			const retiring = action === 'commit';
+			const file = retiring ? first.sessionPath : staged;
+			const other = retiring ? staged : first.sessionPath;
+			const scope = { cwd: retiring ? cwd : project, sessionPath: file };
+			if (change === 'edited child') SessionManager.open(file).appendSessionInfo('changed');
+			if (change === 'truncated counterpart') {
+				const lines = (await readFile(other, 'utf8')).split('\n');
+				await writeFile(other, lines.slice(0, 2).join('\n') + '\n');
+			}
+			if (change === 'draft') {
+				const draft = store.getDraft(scope);
+				store.saveDraft({ ...scope, text: 'changed', expectedVersion: draft.version, attachmentIds: [] });
+			}
+			if (change === 'new child') {
+				if (!retiring) await main.init({ cwd: project, sessionPath: target });
+				await main.createSideChat(retiring ? parent : destination, 'changed');
+			}
+			await main.init({ cwd: retiring ? project : cwd, sessionPath: retiring ? target : source });
+			const prepare = () => main.prepareSessionDeletion(retiring ? source : target, scope.cwd, { moveId, action });
+			await assert.rejects(prepare(), /已更新/);
+			await assert.rejects(prepare(), /状态已变化/);
+			for (const path of [source, target, staged, first.sessionPath]) assert.ok(existsSync(path), path);
+			const [issue] = await main.listSessionMoveIssues();
+			assert.equal(issue.phase, 'conflict');
+			assert.equal(issue.sideChatCount, 2);
+			assert.ok(issue.sourceExists && issue.targetExists);
+		});
+	}
+}
+
+test('handoff reserves child writers, draft owners and new children through cleanup', async t => {
+	const { cwd, project, main, source, first, targetDir, store, scope, destination, SessionManager } = await setup(t);
+	const target = await main.relocateSession(source, cwd, project, moveId);
+	await main.init({ cwd: project, sessionPath: target });
+	const { guardSessionWrites } = await import('../packages/agent/src/sessionWriter.ts');
+	const staged = join(targetDir, basename(first.sessionPath));
+	const writers = [first.sessionPath, staged].map(path => {
+		const manager = SessionManager.open(path);
+		guardSessionWrites(manager)();
+		return () => manager.appendSessionInfo('during handoff');
+	});
+	await assert.rejects(main.prepareSessionDeletion(source, cwd), /状态已变化/);
+	await main.prepareSessionDeletion(source, cwd, commit);
+	try {
+		for (const append of writers) assert.throws(append, /正在写入/);
+		assert.throws(() => store.saveDraft({ ...scope, expectedVersion: 1, text: 'changed', attachmentIds: [] }), /正在写入/);
+		await assert.rejects(main.createSideChat(destination, 'new'), /正在写入/);
+		await unlink(source);
+	} finally { await main.releaseSessionDeletion(source); }
+	writers[1]();
+	assert.deepEqual(await main.listSessionMoveIssues(), []);
+});
+
+test('restart exposes an interrupted copy for review without granting permission to delete it', async t => {
+	const { cwd, project, main, source, create, first, targetDir } = await setup(t);
+	const target = await main.relocateSession(source, cwd, project, moveId);
+	const observer = create();
+	assert.deepEqual(await observer.listSessionMoveIssues(), [], 'another window still owns this handoff');
+	await assert.rejects(observer.resolveSessionMoveIssue(moveId, 0), /正在写入/);
+	await main.dispose();
+	const [issue] = await observer.listSessionMoveIssues();
+	assert.equal(issue.phase, 'copied');
+	assert.equal(issue.id, moveId);
+	assert.deepEqual(issue.source, { cwd, path: source });
+	assert.deepEqual(issue.target, { cwd: project, path: target });
+	await assert.rejects(observer.prepareSessionDeletion(target, project, rollback), /状态已变化/);
+	await assert.rejects(observer.resolveSessionMoveIssue(moveId, issue.updatedAt - 1), /记录已变化/);
+	await observer.resolveSessionMoveIssue(moveId, issue.updatedAt);
+	assert.deepEqual(await observer.listSessionMoveIssues(), []);
+	for (const path of [source, target, first.sessionPath, join(targetDir, basename(first.sessionPath))]) assert.ok(existsSync(path));
 });

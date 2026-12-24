@@ -19,14 +19,15 @@ export function presentedFilesByRun(activities: readonly UiToolActivity[]) {
 	return new Map([...runs].map(([id, files]) => [id, [...files.values()]]));
 }
 
-export function PresentedFiles({ files }: { files: UiPresentedFile[] }) {
+export function PresentedFiles({ files, onOpen }: { files: (UiPresentedFile & { missing?: boolean })[]; onOpen?(): void }) {
 	const { t } = useT();
 	const [expanded, setExpanded] = useState(false);
 	const enabled = useChatStore(state => Boolean(state.bridge && state.cwd && !state.navigationPending && !state.sessionLoading));
-	function act(file: UiPresentedFile, action: 'preview' | 'reveal') {
+	function act(file: UiPresentedFile & { missing?: boolean }, action: 'preview' | 'reveal') {
 		const state = useChatStore.getState();
 		const { bridge, cwd } = state;
-		if (file.moved || !bridge || !cwd || state.navigationPending || state.sessionLoading) return;
+		if (file.missing || file.moved || !bridge || !cwd || state.navigationPending || state.sessionLoading) return;
+		if (action === 'preview') onOpen?.();
 		const target = { cwd, path: file.path, presented: true } as const;
 		if (action === 'preview') return useResultFilePreviewStore.getState().open(target);
 		const origin = resultFileSessionSnapshot(state);
@@ -42,8 +43,8 @@ export function PresentedFiles({ files }: { files: UiPresentedFile[] }) {
 		<div className="pd-presented-grid">
 			{(expanded ? files : files.slice(0, 4)).map(file => {
 				const name = file.path.split('/').at(-1);
-				const disabled = !enabled || file.moved;
-				const notice = file.moved ? t('resultFile.notTransferred') : undefined;
+				const disabled = !enabled || file.moved || file.missing;
+				const notice = file.moved ? t('resultFile.notTransferred') : file.missing ? t('records.missing') : undefined;
 				return <div className="pd-presented-item" key={file.path}>
 					<button type="button" className="pd-presented-preview" disabled={disabled} title={file.path} onClick={() => act(file, 'preview')}>
 						<Icon name="file" width="18" height="18" />

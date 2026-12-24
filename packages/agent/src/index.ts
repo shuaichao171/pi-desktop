@@ -74,6 +74,9 @@ import type {
 	UiProviderAuthStatus,
 	UiHistoryPage,
 	UiSessionStats,
+	UiStatsRequest,
+	UiSessionMoveCleanup,
+	UiSessionMoveIssue,
 	UiSideChat,
 	UiSideChatParent,
 	UiSessionTreeNode,
@@ -95,6 +98,9 @@ import type {
 	UiSubagentInspectReply,
 	UiSubagentInspectMessage,
 	UiBackgroundTask,
+	UiBackgroundTaskLogRequest,
+	UiBackgroundTaskPolicy,
+	UiBackgroundTaskScope,
 	UiSessionPeek,
 } from '@pidesktop/shared';
 import { createAgentError, normalizeAgentError } from '../../shared/src/agentErrors.ts';
@@ -126,7 +132,10 @@ import { SessionFileChanges } from './fileChanges.ts';
 import { repeatToolGuardExtension } from './repeatToolGuard.ts';
 import { createPersonalizationService } from './personalization.ts';
 import { AttachmentStore } from './attachmentStore.ts';
-import { removeSideChats, SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
+import { removeSideChats, reserveSideChatDirectory, SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
+import { listSessionMoveIssues, resolveSessionMoveIssue, SessionMoveJournal } from './sessionMoveJournal.ts';
+import { SessionRecovery } from './sessionRecovery.ts';
+import { readSessionTail } from './sessionTail.ts';
 import { defaultForkTitle, forkSessionFileFromDisk, selectMessageForkBranch, selectSafeRunningForkBranch, writeForkedSessionFile } from './sessionFork.ts';
 import { SessionListing } from './sessionListing.ts';
 import { HistoryIndex, type HistoryRow } from './historyIndex.ts';
@@ -136,7 +145,8 @@ import {
 } from './sessionWriter.ts';
 import { DurableInputQueue } from './inputQueue.ts';
 import { ConversationRunTracker, isConversationRunEntry, latestUnassociatedRunId, readConversationRuns, selectConversationRuns } from './conversationRuns.ts';
-import { sessionTiming } from './sessionMetrics.ts';
+import { SessionMetricsCache } from './metricsCache.ts';
+import { statsDetails } from './metricsDetails.ts';
 import { requestDesktopConfirmation } from './extensionApproval.ts';
 import { ExtensionWidgets } from './extensionWidgets.ts';
 import { toolResultThumbnail } from './toolResultThumbnail.ts';
@@ -155,7 +165,10 @@ import { InitPhaseTimer, initTimingContext, markInitPhase, type UiInitTiming } f
 export type { UiInitTiming } from './initTiming.ts';
 import { antigravityCommandApproval, ANTIGRAVITY_COMMAND_APPROVALS, LocalScopeStore } from './acp/commandApproval.ts';
 import { createInterruptibleShellTools, shellRunRegistry } from './shellInterrupt.ts';
+import { exportOutput, sessionOutput, sessionRecords } from './sessionRecords.ts';
+import type { UiOutputRequest, UiSessionRecordQuery } from '@pidesktop/shared';
 import { backgroundNotificationId, backgroundTaskManager, createBackgroundTaskTool, toUiBackgroundTask, type BackgroundTaskRecord } from './backgroundTasks.ts';
+import { readTaskLog, taskLogPath, taskPolicy } from './backgroundTaskDetails.ts';
 import type { UiMcpSaveRequest, UiMcpTarget } from '../../shared/src/mcpFeatures.ts';
 import type { PluginUpdateCheck } from '../../shared/src/pluginUpdates.ts';
 import { checkPluginUpdate } from './pluginUpdates.ts';
@@ -519,7 +532,7 @@ function createRuntimeFactory(
 		// Interruptible bash/powershell overrides: the desktop owns the child
 		// processes so the UI can kill a running command without aborting the
 		// turn (plus the Windows GBK line re-encoding on top).
-		const shellToolOverrides = await createInterruptibleShellTools(cwd, settingsManager);
+		const shellToolOverrides = await createInterruptibleShellTools(cwd, settingsManager, shellRunRegistry, agentDir);
 		// Background tasks (run_in_background): shell resolution mirrors the interruptible bash tool,
 		// read at execution time so settings changes survive session reloads.
 		const sdkExports = await import('@earendil-works/pi-coding-agent');
@@ -608,6 +621,9 @@ class SingleAgentService {
 	private readonly subagentLiveSessions = new Map<string, boolean>();
 	/** Session id currently registered with backgroundTaskManager; null when detached. */
 	private attachedBackgroundSessionId: string | null = null;
+	private backgroundManager = backgroundTaskManager;
+	private releaseBackground?: () => void;
+	private attachedBackgroundQueue: DurableInputQueue | null = null;
 	/** Tracked background tasks for the currently attached session (oldest first). */
 	private backgroundTasks: UiBackgroundTask[] = [];
 	/** External agent that owns the loaded conversation; null means Pi. */
@@ -714,7 +730,8 @@ class SingleAgentService {
 	/** Another process may have changed a queue without appending any conversation entries. */
 	get needsReload(): boolean {
 		if (!this.idleRuntime || this.inputPending.size) return false;
-		if (this.state.queuedCount && !this.inputQueue?.snapshot().items.every(item => item.state === 'recovered')) return false;
+		// Even a paused queue can outlive this writer. Reopen it as a recovery
+		// preview, never drain its stale SDK copy onto a changed transcript.
 		return this.transcriptExtendedElsewhere || this.inputQueue?.outdated === true;
 	}
 
@@ -952,6 +969,12 @@ class SingleAgentService {
 		return { kind: 'image', name: `${entry.message.toolName}-${index}.${image.mimeType.split('/')[1] ?? 'png'}`, mimeType: image.mimeType, data: image.data };
 	}
 
+	recordManager(sessionPath: string): SessionManager {
+		const session = this.runtime?.session;
+		if (!sessionPath || this.closing || this.lifecycleOperation || !session || session.sessionFile !== sessionPath) throw new Error('会话已切换，请刷新');
+		return session.sessionManager;
+	}
+
 	async getToolResultThumbnail(sessionPath: string, toolCallId: string, index: number): Promise<UiAttachment> {
 		const original = this.getToolResultImage(sessionPath, toolCallId, index);
 		const runtime = this.runtime;
@@ -989,24 +1012,16 @@ class SingleAgentService {
 		}, userText, checkOwner);
 	}
 
-	getSessionStats(): UiSessionStats {
+	private readonly statsCache = new SessionMetricsCache();
+
+	getSessionStats(request?: UiStatsRequest): UiSessionStats {
 		const session = this.runtime?.session;
 		if (!session) throw new Error('会话尚未初始化');
-		const stats = session.getSessionStats();
-		return {
-			sessionId: stats.sessionId,
-			userMessages: stats.userMessages,
-			assistantMessages: stats.assistantMessages,
-			toolCalls: stats.toolCalls,
-			toolResults: stats.toolResults,
-			totalMessages: stats.totalMessages,
-			tokens: {
-				input: stats.tokens.input, output: stats.tokens.output,
-				cacheRead: stats.tokens.cacheRead, cacheWrite: stats.tokens.cacheWrite, total: stats.tokens.total,
-			},
-			cost: stats.cost,
-			timing: sessionTiming(session.sessionManager.getBranch(), this.conversationRuns?.active ?? null),
-		};
+		const live = this.conversationRuns?.active ?? null;
+		const stats = this.statsCache.read(session, live);
+		if (request) stats.details = statsDetails(session, live, request,
+			request.before || request.trace || this.agentBinding ? undefined : contextUsage(session), TEXT_ATTACHMENT_MARKER);
+		return stats;
 	}
 
 	getFileCheckpoint() { const session = this.runtime?.session; return session ? this.fileChangeTrackers.get(session)?.getCheckpoint() ?? Promise.resolve(null) : Promise.resolve(null); }
@@ -1792,7 +1807,7 @@ class SingleAgentService {
 	async prompt(text: string, behavior?: 'steer' | 'followUp', attachments: UiAttachment[] = [], expandPromptTemplates = true): Promise<void> {
 		if (/^\s*\/new(?:\s|$)/.test(text)) this.assertSessionReplaceable();
 		// Real user input resets the background-task auto-wake chain guard; synthetic wakes call sendPrompt directly.
-		backgroundTaskManager.noteUserActivity(this.runtime?.session?.sessionId ?? '');
+		this.backgroundManager.noteUserActivity(this.runtime?.session?.sessionId ?? '');
 		const usedAgentId = this.agentBinding?.agentId ?? PI_AGENT_ID;
 		await this.sendPrompt(text, behavior, attachments, expandPromptTemplates);
 		if (this.persistAgentPreference) this.agents.preferences.rememberLastAgent(usedAgentId);
@@ -1865,7 +1880,7 @@ class SingleAgentService {
 					reject(error);
 				}
 			}).finally(() => {
-				if (inputId) this.startingNotifications.delete(inputId);
+				if (inputId && this.startingNotifications.delete(inputId)) this.backgroundManager.finishWake(session.sessionId, inputId);
 				this.activePromptCalls -= 1;
 				// Handled extension/input commands may never emit agent_start/settled.
 				if (startedRun && tracker?.active?.id === startedRun.id && session.isIdle) tracker.finish(this.assistantId ? 'interrupted' : undefined);
@@ -1943,6 +1958,7 @@ class SingleAgentService {
 			entries: branch,
 			name: defaultForkTitle(manager.getSessionName(), branch, userText),
 			version: manager.getHeader()?.version,
+			sourceHeader: manager.getHeader(),
 		});
 		this.fire({ type: 'sessions-changed', cwd: this.cwd });
 		return { mode: 'session', sessionPath: target, cwd: this.cwd };
@@ -1963,6 +1979,7 @@ class SingleAgentService {
 			entries: safeBranch,
 			name: name ?? defaultForkTitle(manager.getSessionName(), safeBranch, userText),
 			version: manager.getHeader()?.version,
+			sourceHeader: manager.getHeader(),
 		});
 	}
 
@@ -2117,7 +2134,30 @@ class SingleAgentService {
 	stopBackgroundTask(taskId: string): boolean {
 		const sessionId = this.runtime?.session?.sessionId;
 		if (!sessionId || !taskId) return false;
-		return backgroundTaskManager.stop(taskId, sessionId);
+		return this.backgroundManager.stop(taskId, sessionId);
+	}
+
+	private requireTaskSession(scope: UiBackgroundTaskScope) {
+		const session = this.runtime?.session;
+		if (!session || this.closing || this.lifecycleOperation || !scope || scope.sessionId !== session.sessionId
+			|| scope.sessionPath !== (session.sessionFile ?? null)) throw new Error('后台任务所属会话已切换，请重新打开');
+		return session;
+	}
+
+	backgroundTaskLogPath(request: UiBackgroundTaskLogRequest) {
+		const session = this.requireTaskSession(request);
+		return taskLogPath(this.backgroundManager, session.sessionManager.getSessionDir(), session.sessionId, request.taskId);
+	}
+
+	backgroundTaskPolicy(scope: UiBackgroundTaskScope, change?: UiBackgroundTaskPolicy) {
+		const session = this.requireTaskSession(scope);
+		if (change === undefined) return taskPolicy(this.agentDirectory, session.sessionId);
+		const release = acquireSessionWrite(session.sessionManager);
+		try {
+			const policy = taskPolicy(this.agentDirectory, session.sessionId, change);
+			this.backgroundManager.policyChanged(session.sessionId);
+			return policy;
+		} finally { release(); }
 	}
 
 	/** Start a fresh conversation in the same working directory. */
@@ -2517,7 +2557,7 @@ class SingleAgentService {
 			persist: (message) => {
 				if (!owned()) return;
 				// ACP persists before emitting message_start, unlike Pi.
-				if (message.role === 'user') backgroundTaskManager.tagNotification(session.sessionId, this.inputRequest.getStore()?.id, message);
+				if (message.role === 'user') this.backgroundManager.tagNotification(session.sessionId, this.inputRequest.getStore()?.id, message);
 				manager.appendMessage(message as Parameters<SessionManager['appendMessage']>[0]);
 			},
 			onSubagentWorkChange: () => { if (owned()) this.fire({ type: 'model', ...this.selection(session) }); },
@@ -3040,7 +3080,7 @@ class SingleAgentService {
 				error: (message) => this.fire({ type: 'error', message, error: normalizeAgentError(message) }),
 				resume: () => this.scheduleQueueResume(),
 				notificationWritten: (id) => session.sessionManager.getEntries().some(entry => entry.type === 'message' && backgroundNotificationId(entry.message) === id),
-				reconcileNotification: (id) => backgroundTaskManager.reconcile(session.sessionId, id),
+				reconcileNotification: (id) => this.backgroundManager.reconcile(session.sessionId, id),
 			});
 		}
 		this.unsubscribe = runtime.session.subscribe((event) => this.onSessionEvent(event));
@@ -3053,13 +3093,16 @@ class SingleAgentService {
 		const session = this.runtime?.session;
 		const sessionId = session?.sessionId;
 		if (!session || !sessionId) return;
-		if (this.attachedBackgroundSessionId === sessionId) return;
-		if (this.attachedBackgroundSessionId) backgroundTaskManager.detach(this.attachedBackgroundSessionId);
+		if (this.attachedBackgroundSessionId === sessionId && this.attachedBackgroundQueue === this.inputQueue) return;
+		this.releaseBackground?.();
 		this.attachedBackgroundSessionId = sessionId;
 		this.backgroundTasks = [];
 		const sessionDir = session.sessionManager.getSessionDir();
 		const queue = this.inputQueue;
-		backgroundTaskManager.attach(sessionId, {
+		this.attachedBackgroundQueue = queue;
+		const manager = this.backgroundManager = backgroundTaskManager.forSession(sessionId, sessionDir);
+		this.releaseBackground = manager.attach(sessionId, {
+			policy: () => taskPolicy(this.agentDirectory, sessionId),
 			prompt: (text, id) => this.deliverSyntheticPrompt(text, sessionId, id),
 			isIdle: () => this.backgroundWakeReady(),
 			steer: (text, id) => this.deliverSyntheticPrompt(text, sessionId, id, 'steer'),
@@ -3084,13 +3127,15 @@ class SingleAgentService {
 			notify: (_kind, text) => this.fire({ type: 'system-message', id: this.nextId('system'), order: this.timelineOrder++, text, systemKind: 'background-task' }),
 			onChange: (records) => this.publishBackgroundTasks(records),
 		});
-		backgroundTaskManager.adopt(sessionId, sessionDir);
-		backgroundTaskManager.prune(sessionId, sessionDir);
-		this.backgroundTasks = backgroundTaskManager.currentRecords(sessionId).map(toUiBackgroundTask);
+		manager.adopt(sessionId, sessionDir);
+		manager.prune(sessionId, sessionDir);
+		this.backgroundTasks = manager.currentRecords(sessionId).map(toUiBackgroundTask);
 	}
 
 	private detachBackgroundTasks(): void {
-		if (this.attachedBackgroundSessionId) backgroundTaskManager.detach(this.attachedBackgroundSessionId);
+		this.releaseBackground?.();
+		this.releaseBackground = undefined;
+		this.attachedBackgroundQueue = null;
 		this.attachedBackgroundSessionId = null;
 		this.backgroundTasks = [];
 	}
@@ -3397,7 +3442,7 @@ class SingleAgentService {
 			historyTotal: recent.total,
 		});
 		this.publishQueue({ steering: session.getSteeringMessages(), followUp: session.getFollowUpMessages() });
-		this.backgroundTasks = backgroundTaskManager.currentRecords(session.sessionId).map(toUiBackgroundTask);
+		this.backgroundTasks = this.backgroundManager.currentRecords(session.sessionId).map(toUiBackgroundTask);
 		this.fireBackgroundTasks();
 		// session_start widgets arrive before ready can establish the renderer's
 		// session identity. Replay afterwards, also covering reload and branch changes.
@@ -3751,6 +3796,8 @@ class SingleAgentService {
 				return;
 			}
 			case 'agent_settled': {
+				try { this.inputQueue?.recoverUnwrittenNotifications(); }
+				catch (error) { this.fireError('后台通知恢复失败，请重新打开会话。' + errorMessage(error)); }
 				const hadPendingAssistant = this.assistantId !== null;
 				this.finishInterruptedAssistant();
 				this.conversationRuns?.finish(hadPendingAssistant ? 'interrupted' : undefined);
@@ -3763,12 +3810,13 @@ class SingleAgentService {
 				return;
 			}
 			case 'auto_retry_start': {
-			this.fire({
-				type: 'status',
-				status: 'busy',
-				message: `自动重试 ${event.attempt}/${event.maxAttempts}`,
-				attempt: event.attempt,
-				maxAttempts: event.maxAttempts,
+				this.conversationRuns?.retry();
+				this.fire({
+					type: 'status',
+					status: 'busy',
+					message: `自动重试 ${event.attempt}/${event.maxAttempts}`,
+					attempt: event.attempt,
+					maxAttempts: event.maxAttempts,
 				});
 				return;
 			}
@@ -3804,9 +3852,10 @@ class SingleAgentService {
 				const message = event.message;
 				if (message.role === 'user') {
 					const input = this.inputQueue?.describeInput(message, this.inputRequest.getStore()?.id);
-					backgroundTaskManager.tagNotification(this.attachedBackgroundSessionId ?? '', input?.id ?? this.inputRequest.getStore()?.id, message);
-					if (input?.queued && input.behavior === 'followUp' && this.conversationRuns?.active && this.conversationRuns.hasMessages) this.conversationRuns.finish();
-					const run = this.conversationRuns?.begin();
+					this.backgroundManager.tagNotification(this.attachedBackgroundSessionId ?? '', input?.id ?? this.inputRequest.getStore()?.id, message);
+					const followUp = !!(input?.queued && input.behavior === 'followUp' && this.conversationRuns?.active && this.conversationRuns.hasMessages);
+					if (followUp) this.conversationRuns?.finish();
+					const run = this.conversationRuns?.begin(followUp);
 					if (this.conversationRuns) this.conversationRuns.hasMessages = true;
 					// The notification's queue row stays reserved until the user entry has actually been appended.
 					if (!backgroundNotificationId(message)) {
@@ -3856,8 +3905,9 @@ class SingleAgentService {
 				const id = backgroundNotificationId(event.message);
 				const sessionId = this.attachedBackgroundSessionId;
 				// Pi appends synchronously after this listener returns. Verify the actual entry.
-				if (id && sessionId) queueMicrotask(() => backgroundTaskManager.reconcile(sessionId, id));
-				if (event.message.role === 'assistant') this.conversationRuns?.assistantEnd(event.message.stopReason, event.message.usage?.output);
+				const manager = this.backgroundManager;
+				if (id && sessionId) queueMicrotask(() => manager.reconcile(sessionId, id));
+				if (event.message.role === 'assistant') this.conversationRuns?.assistantEnd(event.message.stopReason, event.message.usage?.output, performance.now(), event.message.timestamp);
 				if (event.message.role === 'assistant' && this.assistantId) {
 					const id = this.assistantId;
 					this.liveAssistantMessages.set(id, event.message);
@@ -3981,7 +4031,7 @@ export class AgentService {
 	private readonly deletingSideChats = new Map<string, { cwd: string; sessionId: string }>();
 	/** Retire only the side of a two-phase move the desktop actually deletes. */
 	private readonly sideChatMoves = new Map<string, {
-		source: TranscriptSnapshot; target: TranscriptSnapshot; children: SideChatRelocation;
+		source: TranscriptSnapshot; target: TranscriptSnapshot; children: SideChatRelocation; journal: SessionMoveJournal;
 	}>();
 	private readonly projectTrustByCwd = new Map<string, boolean>();
 	private readonly lastContextByCwd = new Map<string, string>();
@@ -4196,6 +4246,31 @@ export class AgentService {
 		return this.active.getToolResultImage(sessionPath, toolCallId, index);
 	}
 
+	private recordsScope(path: string) {
+		const active = this.requireActive(), manager = active.recordManager(path);
+		const current = () => !this.closing && !this.transition && this.active === active && active.recordManager(path) === manager;
+		return { manager, current };
+	}
+
+	async getSessionRecords(request: UiSessionRecordQuery) {
+		const { manager, current } = this.recordsScope(request.sessionPath);
+		const records = await sessionRecords(manager, getAgentDir(), request, current);
+		if (!current()) throw new Error('会话已切换');
+		return records;
+	}
+
+	async getSessionOutput(request: UiOutputRequest) {
+		const { manager, current } = this.recordsScope(request.sessionPath);
+		const page = await sessionOutput(manager, getAgentDir(), request, current);
+		if (!current()) throw new Error('会话已切换');
+		return page;
+	}
+
+	async exportSessionOutput(request: UiOutputRequest, destination: string): Promise<void> {
+		const { manager } = this.recordsScope(request.sessionPath);
+		await exportOutput(manager, getAgentDir(), request, destination);
+	}
+
 	getRemoteToolResultImage(sessionPath: string, toolCallId: string, index: number): UiAttachment {
 		return this.requireRemoteReadable().getToolResultImage(sessionPath, toolCallId, index);
 	}
@@ -4230,13 +4305,16 @@ export class AgentService {
 	}
 
 	async createSideChat(parent: UiSideChatParent, title: string): Promise<UiSideChat> {
-		return this.requireActive().createSideChat(parent, title, () => { this.requireActive().requireSideChatParent(parent); });
+		this.requireActive().requireSideChatParent(parent);
+		const release = reserveSideChatDirectory(parent);
+		try { return await this.requireActive().createSideChat(parent, title, () => { this.requireActive().requireSideChatParent(parent); }); }
+		finally { release(); }
 	}
 
 	/** Forwards to the active context (3.1). */
-	getSessionStats(): UiSessionStats {
+	getSessionStats(request?: UiStatsRequest): UiSessionStats {
 		if (!this.active) throw new Error('会话尚未初始化');
-		return this.active.getSessionStats();
+		return this.active.getSessionStats(request);
 	}
 
 	getRemoteSessionStats(): UiSessionStats {
@@ -4643,7 +4721,7 @@ export class AgentService {
 	 * only the header changes. The source is left for the desktop to delete once
 	 * the renderer has switched to the copy. A running conversation is refused.
 	 */
-	async relocateSession(path: string, cwd: string, targetCwd: string): Promise<string> {
+	async relocateSession(path: string, cwd: string, targetCwd: string, moveId: string = randomUUID()): Promise<string> {
 		if (typeof path !== 'string' || !path || path.length > 32768 || /[\u0000-\u001f\u007f]/.test(path)) throw new Error('会话路径无效');
 		if (typeof targetCwd !== 'string' || !targetCwd.trim() || targetCwd.length > 32768 || /[\u0000-\u001f\u007f]/.test(targetCwd)) throw new Error('项目路径无效');
 		const assertAvailable = () => {
@@ -4657,14 +4735,15 @@ export class AgentService {
 			&& sessionPathKey(service.getSnapshot().sessionPath!) === sessionPathKey(path));
 		if (loaded && (loaded.getSnapshot().status !== 'idle' || !loaded.canEvict)) throw new Error('会话正在运行，请结束后再转移');
 		const release = acquireTranscriptWrite(path);
-		try { return await this.copyForMove(path, cwd, targetCwd, assertAvailable); } finally { release(); }
+		try { return await this.copyForMove(path, cwd, targetCwd, assertAvailable, moveId); } finally { release(); }
 	}
 
-	private async copyForMove(path: string, cwd: string, targetCwd: string, assertAvailable: () => void): Promise<string> {
+	private async copyForMove(path: string, cwd: string, targetCwd: string, assertAvailable: () => void, moveId: string): Promise<string> {
 		const text = await readFile(path, 'utf8');
 		const newline = text.indexOf('\n');
 		const header = JSON.parse(newline < 0 ? text : text.slice(0, newline)) as Record<string, unknown>;
 		if (header.type !== 'session' || typeof header.id !== 'string' || !header.id) throw new Error('会话文件缺少头信息');
+		backgroundTaskManager.assertMovable(header.id, dirname(path));
 		const directory = SessionManager.create(targetCwd).getSessionDir();
 		await mkdir(directory, { recursive: true });
 		const target = join(directory, basename(path));
@@ -4673,16 +4752,31 @@ export class AgentService {
 		// The history itself stays byte-for-byte intact across repeated moves.
 		if (body.includes('"presentedFiles"')) header.legacyPresentedWorkspace ??= presentationWorkspace(cwd);
 		const copy = `${JSON.stringify({ ...header, cwd: resolve(targetCwd) })}\n${body}`;
-		const children = await SideChatRelocation.prepare({ cwd, sessionId: header.id }, targetCwd);
-		try {
-			assertAvailable();
-			await writeNewTranscript(target, copy);
-		} catch (error) {
-			await children.remove('target');
-			throw error;
+		if (existsSync(target)) throw Object.assign(new Error('EEXIST: 目标会话已存在，未覆盖原记录'), { code: 'EEXIST' });
+		if ([...this.sideChatMoves.values()].some(move => [move.source.path, move.target.path].some(item => sessionPathKey(item) === sessionPathKey(path)))) {
+			throw new Error('会话正在转移，请稍后重试');
 		}
+		const journal = new SessionMoveJournal({
+			id: moveId, sessionId: header.id, source: { cwd, path }, target: { cwd: targetCwd, path: target },
+		});
+		let children: SideChatRelocation | undefined;
+		try {
+			children = await SideChatRelocation.prepare({ cwd, sessionId: header.id }, targetCwd);
+			try {
+				assertAvailable();
+				journal.update('copying', children.count);
+				await writeNewTranscript(target, copy);
+			} catch (error) {
+				await children.remove('target');
+				throw error;
+			}
+			journal.update('copied');
+		} catch (error) {
+			journal.conflict(errorMessage(error));
+			throw error;
+		} finally { children?.release(); }
 		this.sideChatMoves.set(sessionPathKey(path), {
-			source: transcriptSnapshot(path, text), target: transcriptSnapshot(target, copy), children,
+			source: transcriptSnapshot(path, text), target: transcriptSnapshot(target, copy), children, journal,
 		});
 		this.fireGlobal({ type: 'sessions-changed', cwd });
 		this.fireGlobal({ type: 'sessions-changed', cwd: targetCwd });
@@ -4693,21 +4787,37 @@ export class AgentService {
 	 * Release idle cached writers, then reserve the path until the desktop has removed the file.
 	 * Returns the conversation id, whose side chats the desktop closes before the removal.
 	 */
-	async prepareSessionDeletion(path: string, cwd: string): Promise<string | null> {
-		try { return await this.reserveSessionDeletion(path, cwd); }
+	async prepareSessionDeletion(path: string, cwd: string, cleanup?: UiSessionMoveCleanup): Promise<string | null> {
+		try { return await this.reserveSessionDeletion(path, cwd, cleanup); }
 		catch (error) {
-			this.forgetSideChatMove(path);
+			if (cleanup) this.abandonSessionMove(cleanup.moveId, errorMessage(error));
 			throw error;
 		}
 	}
 
-	/** A copy that was not retired stays behind as an ordinary conversation with its own side chats. */
-	private forgetSideChatMove(path: string): void {
-		const key = sessionPathKey(path);
-		for (const [source, move] of this.sideChatMoves) if (key === source || key === sessionPathKey(move.target.path)) this.sideChatMoves.delete(source);
+	async listSessionMoveIssues(): Promise<UiSessionMoveIssue[]> { return listSessionMoveIssues(); }
+	private readonly recovery = new SessionRecovery();
+	async scanDamagedSessions(cwd: string) {
+		if (this.closing || !cwd || cwd !== this.cwd) throw new Error('项目已切换，请重新扫描');
+		return this.recovery.scan(cwd);
+	}
+	async recoverDamagedSession(cwd: string, path: string): Promise<string> {
+		if (this.closing || !cwd || cwd !== this.cwd || this.isSessionReserved(path)) throw new Error('会话或项目已变化，请重新扫描');
+		const copy = await this.recovery.recover(cwd, path);
+		this.fireGlobal({ type: 'sessions-changed', cwd });
+		return copy;
+	}
+	async resolveSessionMoveIssue(id: string, updatedAt: number): Promise<void> { resolveSessionMoveIssue(id, updatedAt); }
+
+	abandonSessionMove(moveId: string, reason = '转移已中断，请核对两个项目中的会话'): void {
+		for (const [key, move] of this.sideChatMoves) {
+			if (move.journal.id !== moveId || this.deletingSessionPaths.has(key) || this.deletingSessionPaths.has(sessionPathKey(move.target.path))) continue;
+			this.sideChatMoves.delete(key);
+			move.journal.conflict(reason);
+		}
 	}
 
-	private async reserveSessionDeletion(path: string, cwd: string): Promise<string | null> {
+	private async reserveSessionDeletion(path: string, cwd: string, cleanup?: UiSessionMoveCleanup): Promise<string | null> {
 		if (typeof path !== 'string' || !path || path.length > 32768 || /[\u0000-\u001f\u007f]/.test(path)) throw new Error('会话路径无效');
 		if (typeof cwd !== 'string' || !cwd.trim()) throw new Error('工作区路径无效');
 		if (this.trimOperation || this.credentialOperation || this.remoteTransition) throw new Error('会话或设置正在更新，请稍后删除');
@@ -4722,6 +4832,12 @@ export class AgentService {
 				if (!sessions.some((session) => sessionPathKey(session.path) === key)) throw new Error('会话不属于指定工作区');
 			}
 			const move = this.sideChatMoves.get(key) ?? [...this.sideChatMoves.values()].find(item => sessionPathKey(item.target.path) === key);
+			if (cleanup || move) {
+				if (!move || !cleanup || cleanup.moveId !== move.journal.id
+					|| cleanup.action !== (sessionPathKey(move.source.path) === key ? 'commit' : 'rollback')) {
+					throw new Error('会话转移状态已变化，已停止删除，请核对两份记录');
+				}
+			}
 			const entries = [...this.contexts.entries()].filter(([, context]) => {
 				const loadedPath = context.getSnapshot().sessionPath;
 				return loadedPath != null && sessionPathKey(loadedPath) === key;
@@ -4741,6 +4857,7 @@ export class AgentService {
 				// window. Verify both copies and reserve them through the trash move.
 				if (move) {
 					const retiringSource = sessionPathKey(move.source.path) === key;
+					if (sessionId) backgroundTaskManager.assertMovable(sessionId, dirname(path));
 					const kept = retiringSource ? move.target : move.source;
 					const removed = retiringSource ? move.source : move.target;
 					const releaseKept = acquireTranscriptWrite(kept.path);
@@ -4748,10 +4865,11 @@ export class AgentService {
 					if (!await matchesTranscript(removed, false)) throw new Error(retiringSource
 						? '转移期间原会话已更新或无法读取，已停止删除原会话。'
 						: '转移期间会话副本已更新或无法读取，已停止删除副本。');
-					if (!await matchesTranscript(kept, true)) throw new Error(retiringSource
+					if (!await matchesTranscript(kept, true) || !readSessionTail(kept.path)?.terminated) throw new Error(retiringSource
 						? '转移后的会话副本不完整或无法读取，已保留原会话。'
 						: '原会话不完整或无法读取，已保留副本。');
-					if (retiringSource) await move.children.verifyBeforeRetiringSource();
+					await move.children.reserveRemoval(retiringSource ? 'source' : 'target');
+					move.journal.update(retiringSource ? 'committing' : 'rollingBack');
 				}
 				if (detachedRemote) {
 					this.remote = null;
@@ -4769,6 +4887,7 @@ export class AgentService {
 				}
 			} catch (error) {
 				this.deletingSessionPaths.delete(key);
+				move?.children.release();
 				this.deletionWriters.get(key)?.();
 				this.deletionWriters.delete(key);
 				this.deletingSideChats.delete(key);
@@ -4784,16 +4903,28 @@ export class AgentService {
 		const parent = this.deletingSideChats.get(key);
 		this.deletingSideChats.delete(key);
 		if (!this.deletingSessionPaths.delete(key)) return;
-		this.deletionWriters.get(key)?.();
-		this.deletionWriters.delete(key);
-		if (!removed || existsSync(path)) { this.forgetSideChatMove(path); return; }
-		for (const [source, move] of this.sideChatMoves) {
-			if (key !== source && key !== sessionPathKey(move.target.path)) continue;
-			this.sideChatMoves.delete(source);
-			await move.children.remove(key === source ? 'source' : 'target');
-			return;
+		try {
+			for (const [source, move] of this.sideChatMoves) {
+				if (key !== source && key !== sessionPathKey(move.target.path)) continue;
+				this.sideChatMoves.delete(source);
+				try {
+					if (!removed || existsSync(path)) {
+						move.journal.conflict('未能移除会话，请核对两个项目中的记录');
+						return;
+					}
+					await move.children.remove(key === source ? 'source' : 'target');
+					move.journal.finish();
+				} catch (error) {
+					move.journal.conflict(errorMessage(error));
+					throw error;
+				} finally { move.children.release(); }
+				return;
+			}
+			if (removed && !existsSync(path) && parent && !(await this.hasSessionCopy(path, parent.sessionId))) await removeSideChats(parent);
+		} finally {
+			this.deletionWriters.get(key)?.();
+			this.deletionWriters.delete(key);
 		}
-		if (parent && !(await this.hasSessionCopy(path, parent.sessionId))) await removeSideChats(parent);
 	}
 
 	/** A duplicated transcript in the same project still owns the side chats. */
@@ -5163,6 +5294,18 @@ export class AgentService {
 		return this.requireActive().stopBackgroundTask(taskId);
 	}
 
+	backgroundTaskLogPath(request: UiBackgroundTaskLogRequest) {
+		return this.requireActive().backgroundTaskLogPath(request);
+	}
+
+	async readBackgroundTaskLog(request: UiBackgroundTaskLogRequest) {
+		return readTaskLog(await this.backgroundTaskLogPath(request));
+	}
+
+	backgroundTaskPolicy(scope: UiBackgroundTaskScope, change?: UiBackgroundTaskPolicy) {
+		return this.requireActive().backgroundTaskPolicy(scope, change);
+	}
+
 	remoteStopBackgroundTask(taskId: string, sessionId?: string): boolean {
 		return this.requireRemote(sessionId).stopBackgroundTask(taskId);
 	}
@@ -5213,6 +5356,8 @@ export class AgentService {
 		this.deletingSessionPaths.clear();
 		for (const release of this.deletionWriters.values()) release();
 		this.deletionWriters.clear();
+		for (const move of this.sideChatMoves.values()) { move.children.release(); move.journal.close(); }
+		this.sideChatMoves.clear();
 		this.deletingSideChats.clear();
 		this.active = null;
 		this.activeKey = null;

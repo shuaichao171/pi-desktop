@@ -12,6 +12,19 @@ function seedIdleConversationWithOneRunningTask() {
 	const fixture = window.__modelReview;
 	const now = Date.now();
 	fixture.stoppedTasks = [];
+	fixture.taskPolicy = { mode: 'auto', maxWakes: 20 };
+	fixture.taskReads = 0;
+	window.piDesktop.backgroundTaskPolicy = async (_scope, change) => {
+		if (change) fixture.taskPolicy = change;
+		return fixture.taskPolicy;
+	};
+	window.piDesktop.readBackgroundTaskLog = async ({ taskId }) => ({
+		text: taskId + ' · 10 packages\n[build] desktop\n[build] ui\n日志片段 ' + ++fixture.taskReads, bytes: 90000, truncated: true,
+	});
+	window.piDesktop.openBackgroundTaskLog = async ({ taskId }) => { fixture.openedTask = taskId; };
+	Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+		writeText: async (text) => { fixture.copiedTask = text; },
+	} });
 	window.piDesktop.stopBackgroundTask = async (taskId) => {
 		fixture.stoppedTasks.push(taskId);
 		return true;
@@ -103,9 +116,24 @@ export default async function backgroundTasksScenarios(review) {
 	const detailText = await review.evaluate(`document.querySelector('${section} .pd-summary-task-detail')?.textContent ?? ""`);
 	assert.ok(detailText.includes('pnpm --filter @pidesktop/desktop build'));
 	assert.ok(detailText.includes('bg-build01'));
+	await review.waitFor('document.querySelector(".pd-task-log-output")?.textContent.includes("日志片段")');
+	await review.waitFor('window.__modelReview.taskReads > 1');
+	await review.click('.pd-task-log input[type="checkbox"]');
+	await review.fill('.pd-task-log input[type="search"]', '[build]');
+	await review.waitFor('document.querySelector(".pd-task-log mark")?.textContent === "[build]" && document.querySelector(".pd-task-log").textContent.includes("1/2")');
+	await review.click('.pd-task-log button[aria-label="下一个匹配"]');
+	await review.waitFor('document.querySelector(".pd-task-log").textContent.includes("2/2")');
+	await review.evaluate('Array.from(document.querySelectorAll(".pd-task-log button")).filter(b => ["复制片段", "打开完整日志"].includes(b.textContent)).forEach(b => b.click())');
+	await review.assert('window.__modelReview.openedTask === "bg-build01" && window.__modelReview.copiedTask.includes("[build] ui")', 'Log copy and open stay bound to the expanded task');
 	await review.screenshot(`bgtasks-02-single-expanded-${theme}`);
 	await review.click(`${section} .pd-summary-task-toggle`);
 	await review.waitFor(`!document.querySelector('${section} .pd-summary-task-detail')`);
+	await review.click('.pd-task-settings summary');
+	await review.fill('.pd-task-settings select', 'paused');
+	await review.waitFor('window.__modelReview.taskPolicy.mode === "paused" && !document.querySelector(".pd-summary-tasks-hint")');
+	await review.fill('.pd-task-settings select', 'auto');
+	await review.waitFor('window.__modelReview.taskPolicy.mode === "auto" && !!document.querySelector(".pd-summary-tasks-hint")');
+	await review.click('.pd-task-settings summary');
 
 	// 3. Task completes and assistant wakes up (busy): the row updates in place to completed.
 	await review.evaluate(emitTasks((now) => [{
@@ -217,6 +245,10 @@ export default async function backgroundTasksScenarios(review) {
 	})()`);
 	await review.waitFor(`!document.querySelector('${section}')`);
 	await review.assert(`!${hasDot}`, 'Historical tasks never mark the summary trigger');
+	await review.click('.pd-task-controls > button');
+	await review.waitFor('document.querySelector(".pd-summary-task")?.dataset.taskId === "bg-ancient"');
+	await review.click('.pd-task-controls > button');
+	await review.waitFor('!document.querySelector(".pd-summary-task")');
 
 	// 8. Wide rail dismissed while a task runs: the task settles meanwhile, and the
 	// rail restored from the trigger lists the outcome instead of filtering it out.

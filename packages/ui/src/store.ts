@@ -432,6 +432,9 @@ function historyPrefix(previous: ChatState, event: ReadyEvent, count: number) {
 		: previous.activities.some(row => row.order === cutoff && row.id === firstActivity?.id);
 	if (!matches) return null;
 	const messages = previous.messages.filter(row => row.order < cutoff);
+	// The boundary may be a stable tool id even when an entire live request
+	// has fallen off the front of the window. Editing needs persisted entry ids.
+	if (messages.some(row => /^(?:user|assistant)-\d+$/.test(row.id))) return null;
 	const activities = previous.activities.filter(row => row.order < cutoff);
 	if (messages.length + activities.length !== count) return null;
 	const runIds = new Set([...messages, ...activities].map(row => row.runId));
@@ -2804,12 +2807,14 @@ async function syncMovedLoadedSession(bridge: AgentBridge, source: string, moved
 	await bridge.loadSession?.(moved.cwd, moved.path).catch(() => undefined);
 }
 
-async function deleteRelocatedSource(bridge: AgentBridge, source: string): Promise<void> {
+async function finishMove(bridge: AgentBridge, path: string, moveId: string | undefined, action: 'commit' | 'rollback'): Promise<void> {
 	try {
-		await bridge.deleteSession(source);
-		sessionConversationPreviews.delete(source);
-	} catch {
-		// A source that cannot be removed simply stays behind as an ordinary temporary conversation.
+		if (!moveId) throw new Error(translate('store.projectMoveUncertain'));
+		await bridge.deleteSession(path, { moveId, action });
+		sessionConversationPreviews.delete(path);
+	} catch (error) {
+		operationFeedback.show({ id: 'project-offer', kind: 'warning', title: translate('store.projectMoveUncertain'), detail: errorMessage(error) });
+		throw error;
 	}
 }
 
@@ -2879,7 +2884,7 @@ async function copyMoveDraft(bridge: AgentBridge, from: UiInputScope, to: UiInpu
  * The copy is on disk but could not be opened. Retire it and return to the
  * source, so the conversation exists once and the move can be tried again.
  */
-async function rollBackOpenedMove(bridge: AgentBridge, from: UiInputScope, to: UiInputScope, relocated: ComposerDraft): Promise<void> {
+async function rollBackOpenedMove(bridge: AgentBridge, from: UiInputScope, to: UiInputScope, relocated: ComposerDraft, moveId?: string): Promise<void> {
 	const source = from.sessionPath!, copy = to.sessionPath!;
 	// The source kept its own draft. Only bring back what was typed under the copy meanwhile.
 	const latest = await Promise.resolve(store.getState().readMoveDraft?.(to)).catch(() => undefined);
@@ -2887,18 +2892,12 @@ async function rollBackOpenedMove(bridge: AgentBridge, from: UiInputScope, to: U
 	// and it refuses to delete an open conversation.
 	const state = store.getState();
 	if (state.bridge !== bridge) return;
-	const returnToSource = () => store.getState().selectSession(from.cwd, source).catch(() => false);
-	const onSource = state.cwd === from.cwd && state.sessionPath === source;
-	if (!onSource) await returnToSource();
-	try { await bridge.deleteSession(copy); }
-	catch {
-		if (onSource && store.getState().bridge === bridge) {
-			await returnToSource();
-			await bridge.deleteSession(copy).catch(() => undefined);
-		}
-	}
+	// The renderer may still show the old source while the host has already
+	// activated the copy. Re-select first, then request guarded cleanup once.
+	await state.selectSession(from.cwd, source).catch(() => false);
 	if (store.getState().bridge !== bridge) return;
-	sessionConversationPreviews.delete(copy);
+	await finishMove(bridge, copy, moveId, 'rollback');
+	if (store.getState().bridge !== bridge) return;
 	store.setState((current) => {
 		const rows = current.sessionsByWorkspace[to.cwd];
 		return {
@@ -2932,7 +2931,7 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 		if (store.getState().bridge !== bridge) return;
 		const foundMove = store.getState().pendingSessionMoves.find((item) => item.id === moveId);
 		if (!foundMove) {
-			if (moved.path !== source) void bridge.deleteSession(moved.path).catch(() => undefined);
+			if (moved.path !== source) await finishMove(bridge, moved.path, moved.moveId, 'rollback');
 			return;
 		}
 		latestMove = foundMove;
@@ -2951,13 +2950,13 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 			if (canFinishSessionMove(store.getState(), latestMove)) relocatedDraft = await copyMoveDraft(bridge, from, to);
 		} catch (error) {
 			// Retire only the staged transcript, releasing its side chats for retry.
-			await bridge.deleteSession(moved.path).catch(() => undefined);
+			await finishMove(bridge, moved.path, moved.moveId, 'rollback');
 			throw error;
 		}
 		const currentNow = store.getState();
 		if (currentNow.bridge !== bridge) return;
 		if (!relocatedDraft || !currentNow.pendingSessionMoves.some(item => item.id === moveId) || !canFinishSessionMove(currentNow, latestMove)) {
-			await bridge.deleteSession(moved.path).catch(() => undefined);
+			await finishMove(bridge, moved.path, moved.moveId, 'rollback');
 			if (store.getState().bridge !== bridge) return;
 			store.setState((state) => ({
 				pendingSessionMoves: state.pendingSessionMoves.map((item) => item.id === moveId ? { ...item, state: 'waiting' } : item),
@@ -2996,12 +2995,19 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 					if (store.getState().bridge !== bridge) return;
 					if (!opened && store.getState().sessionPath === source) throw new Error(translate('store.projectMoveInterrupted'));
 				} catch (error) {
-					if (store.getState().bridge === bridge) await rollBackOpenedMove(bridge, from, to, relocatedDraft);
+					if (store.getState().bridge === bridge) await rollBackOpenedMove(bridge, from, to, relocatedDraft, moved.moveId);
 					throw error;
 				}
 			}
 			await syncMovedLoadedSession(bridge, source, moved);
-			await deleteRelocatedSource(bridge, source);
+			try { await finishMove(bridge, source, moved.moveId, 'commit'); }
+			catch {
+				// The handoff already took effect. Keep the current workspace and
+				// expose both listings for review, without suggesting another move.
+				void store.getState().refreshWorkspaceSessions(moved.cwd);
+				void store.getState().refreshWorkspaceSessions(latestMove.sourceCwd);
+				return;
+			}
 		} finally {
 			releasePendingSessionDeletion(source);
 		}
@@ -3671,7 +3677,8 @@ function readyMatchesPaintedPreview(previous: ChatState, event: ReadyEvent): boo
 	for (let index = 0; index < activities.length; index += 1) {
 		const painted = previous.activities[index]!, next = activities[index]!;
 		if (painted.id !== next.id || painted.status !== next.status || next.status === 'running'
-			|| painted.detail !== next.detail || painted.diff !== next.diff) return false;
+			|| painted.detail !== next.detail || painted.diff !== next.diff
+			|| painted.presentedFiles || next.presentedFiles) return false;
 	}
 	const runs = event.runs ?? [];
 	if (previous.runs.length !== runs.length) return false;

@@ -27,6 +27,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { retainShellOutput } from './sessionRecords.ts';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
 import type { AgentToolUpdateCallback, BashOperations, ExtensionToolContext, ToolDefinition } from '@earendil-works/pi-coding-agent';
@@ -247,12 +248,13 @@ export function createInterruptibleShellOperations(
 }
 
 /** Wrap a tool definition so its executions register in the shell run registry. */
-export function withShellRunTracking(definition: ToolDefinition): ToolDefinition {
+export function withShellRunTracking(definition: ToolDefinition, agentDir?: string): ToolDefinition {
 	const execute = definition.execute;
 	if (typeof execute !== 'function') return definition;
 	const tracked = (toolCallId: string, params: unknown, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback<never> | undefined, ctx: ExtensionToolContext | undefined) => {
 		const sessionId = ctx?.sessionManager?.getSessionId?.() ?? '';
-		return execScope.run({ sessionId, toolCallId }, () => (execute as (id: string, args: unknown, sig: AbortSignal | undefined, update: AgentToolUpdateCallback<never> | undefined, context: ExtensionToolContext | undefined) => unknown).call(definition, toolCallId, params, signal, onUpdate, ctx));
+		const result = execScope.run({ sessionId, toolCallId }, () => (execute as (id: string, args: unknown, sig: AbortSignal | undefined, update: AgentToolUpdateCallback<never> | undefined, context: ExtensionToolContext | undefined) => unknown).call(definition, toolCallId, params, signal, onUpdate, ctx));
+		return agentDir ? Promise.resolve(result).then(value => retainShellOutput(value, agentDir)) : result;
 	};
 	return { ...definition, execute: tracked } as ToolDefinition;
 }
@@ -268,6 +270,7 @@ export async function createInterruptibleShellTools(
 	cwd: string,
 	settings: ShellEncodingSettings,
 	registry: ShellRunRegistry = shellRunRegistry,
+	agentDir?: string,
 ): Promise<ToolDefinition[]> {
 	const sdk = await import('@earendil-works/pi-coding-agent');
 	const { createBashToolDefinition, createPowerShellToolDefinition, getShellConfig, getPowerShellConfig } = sdk as {
@@ -289,11 +292,11 @@ export async function createInterruptibleShellTools(
 		},
 	};
 	if (process.platform === 'win32' && hasGbkSupport()) bashOperations = wrapOperationsWithTranscoding(bashOperations);
-	tools.push(withShellRunTracking(createBashToolDefinition(cwd, { operations: bashOperations }) as ToolDefinition));
+	tools.push(withShellRunTracking(createBashToolDefinition(cwd, { operations: bashOperations }) as ToolDefinition, agentDir));
 	if (process.platform === 'win32' && typeof createPowerShellToolDefinition === 'function' && typeof getPowerShellConfig === 'function') {
 		let powershellOperations = createInterruptibleShellOperations('powershell', () => getPowerShellConfig(), registry);
 		if (hasGbkSupport()) powershellOperations = wrapOperationsWithTranscoding(powershellOperations);
-		tools.push(withShellRunTracking(createPowerShellToolDefinition(cwd, { operations: powershellOperations }) as ToolDefinition));
+		tools.push(withShellRunTracking(createPowerShellToolDefinition(cwd, { operations: powershellOperations }) as ToolDefinition, agentDir));
 	}
 	return tools;
 }

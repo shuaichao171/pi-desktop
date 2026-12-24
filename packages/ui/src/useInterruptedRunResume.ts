@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { translate } from './i18n';
 import { resumeInterruptedRuns } from './interruptedRunResume';
+import { autoResumeEnabled, rememberInterrupted, showRecords } from './recordPanel';
 import { operationFeedback } from './operationFeedback';
 import { useChatStore } from './store';
 
@@ -19,12 +20,15 @@ export function useInterruptedRunResume(enabled: boolean): void {
 		void (async () => {
 			const runs = await bridge.takeInterruptedRuns!().catch(() => []);
 			if (!runs.length) return;
+			rememberInterrupted(runs);
+			if (!autoResumeEnabled()) { showRecords({ tab: 'recovery' }); return; }
 			operationFeedback.show({ id: 'interrupted-runs', kind: 'pending', title: translate('resume.pending', { count: runs.length }) });
 			const result = await resumeInterruptedRuns(runs, {
 				current: () => { const state = useChatStore.getState(); return { cwd: state.cwd || null, path: state.sessionPath }; },
 				select: (cwd, path) => useChatStore.getState().selectSession(cwd, path),
 				send: (text) => useChatStore.getState().send(text),
 			});
+			rememberInterrupted([], result.resumed);
 			operationFeedback.show(result.failed.length
 				? { id: 'interrupted-runs', kind: 'warning', title: translate('resume.partial', { resumed: result.resumed.length, failed: result.failed.length }), detail: result.failed.map(({ error }) => error).join('\n') }
 				: { id: 'interrupted-runs', kind: 'success', title: translate('resume.done', { count: result.resumed.length }) });

@@ -256,3 +256,72 @@
 .pd-compact-tasks .pd-summary-tasks-list {
 	max-height: 132px;
 }
+
+.pd-task-controls,
+.pd-task-tools,
+.pd-task-tools label {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 5px;
+	min-width: 0;
+}
+
+.pd-task-controls {
+	justify-content: space-between;
+	padding: 4px 8px;
+	font-size: var(--pd-font-xs);
+	color: var(--pd-text-subtle);
+}
+
+.pd-task-settings { min-width: 0; line-height: 1.5; }
+.pd-task-settings summary { cursor: pointer; }
+.pd-task-settings[open] { flex-basis: 100%; }
+.pd-task-settings .pd-task-tools { margin: 6px 0; }
+.pd-task-log { min-width: 0; display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); color: var(--pd-text-subtle); }
+.pd-task-log [role="alert"], .pd-task-settings [role="alert"] { display: block; color: var(--pd-danger); overflow-wrap: anywhere; }
+.pd-summary-card .pd-task-tools button,
+.pd-summary-card .pd-task-controls button,
+.pd-task-tools select,
+.pd-task-tools input:not([type="checkbox"]) {
+	min-height: 24px;
+	max-width: 100%;
+	padding: 2px 6px;
+	border: 1px solid var(--pd-border);
+	border-radius: var(--pd-radius-sm);
+	background: var(--pd-surface);
+	color: var(--pd-text);
+	font: inherit;
+}
+.pd-summary-card .pd-task-tools button,
+.pd-summary-card .pd-task-controls button {
+	width: auto;
+	min-width: 0;
+	justify-content: center;
+}
+.pd-summary-card .pd-task-tools button:hover:not(:disabled),
+.pd-summary-card .pd-task-controls button:hover:not(:disabled) {
+	background: var(--pd-surface-muted);
+	border-color: var(--pd-text-weak);
+}
+.pd-task-tools input[type="number"] { width: 56px; }
+.pd-task-tools input[type="search"] { flex: 1 1 80px; min-width: 0; }
+.pd-task-log-output {
+	position: relative;
+	box-sizing: border-box;
+	margin: 0;
+	padding: 8px;
+	border-radius: var(--pd-radius-sm);
+	overflow: auto;
+	min-height: 88px;
+	max-height: clamp(100px, 21vh, 210px);
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	background: var(--pd-surface);
+	color: var(--pd-text);
+	font: var(--pd-font-xs)/1.5 var(--pd-font-mono);
+	user-select: text;
+}
+.pd-summary-tasks-list:has(.pd-task-log) { max-height: min(58vh, 540px); }
+.pd-compact-tasks .pd-summary-tasks-list:has(.pd-task-log) { max-height: min(35vh, 320px); }
+.pd-compact-tasks:has(> .pd-task-controls:only-child) { margin-bottom: 2px; padding: 0; background: transparent; border: 0; }

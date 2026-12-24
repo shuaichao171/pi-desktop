@@ -1,23 +1,31 @@
-import { lstat, open, readFile, readdir, unlink } from 'node:fs/promises';
+import { open, readFile, readdir, unlink } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { basename, join, resolve } from 'node:path';
 import type { UiSideChatParent } from '@pidesktop/shared';
 import { AGENT_BINDING_CUSTOM_TYPE } from './acp/handoff.ts';
-import { copySideChatInputs, removeSideChatInputs } from './sideChatInputs.ts';
+import { copySideChatInputs, removeSideChatInputs, reserveSideChatInputs, sideChatInputDigest } from './sideChatInputs.ts';
+import { acquireTranscriptWrite, matchesTranscript, transcriptSnapshot, type TranscriptSnapshot } from './sessionWriter.ts';
+import { readSessionTail } from './sessionTail.ts';
+import { presentationWorkspace } from './presentFiles.ts';
 import { requireSideChatFile, SIDE_FILE, sideDirectory } from './sideChats.ts';
 
 type Child = { cwd: string; sessionPath: string };
-type Copy = { source: Child; target: Child; original: string };
+type Side = 'source' | 'target';
+type ChildSnapshot = Child & { transcript: TranscriptSnapshot; inputs: string };
+type Copy = Record<Side, ChildSnapshot>;
 
-async function revision(path: string): Promise<string> {
-	const stat = await lstat(path, { bigint: true });
-	return [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(':');
+// Independent of the main transcript so users can open a side chat while it streams.
+export function reserveSideChatDirectory(parent: UiSideChatParent): () => void {
+	const key = createHash('sha256').update(parent.sessionId).digest('hex');
+	return acquireTranscriptWrite(join(SessionManager.create(parent.cwd).getSessionDir(), key + '.children'));
 }
 
 /** Write only a newly created file. A failed write must not block a later retry. */
 export async function writeNewTranscript(path: string, contents: string): Promise<void> {
 	const handle = await open(path, 'wx', 0o600);
 	try {
-		try { await handle.writeFile(contents); }
+		try { await handle.writeFile(contents); await handle.sync(); }
 		finally { await handle.close(); }
 	} catch (error) {
 		await unlink(path);
@@ -30,7 +38,9 @@ export async function writeNewTranscript(path: string, contents: string): Promis
 // for unrelated files that happen to have the same relative path.
 function relocatedTranscript(text: string, cwd: string): string {
 	const lines = text.split('\n');
-	lines[0] = JSON.stringify({ ...JSON.parse(lines[0]!), cwd });
+	const header = JSON.parse(lines[0]!);
+	if (text.includes('"presentedFiles"') && typeof header.cwd === 'string') header.legacyPresentedWorkspace ??= presentationWorkspace(header.cwd);
+	lines[0] = JSON.stringify({ ...header, cwd });
 	for (let i = 1; i < lines.length; ++i) {
 		const line = lines[i]!;
 		if (!line.includes(AGENT_BINDING_CUSTOM_TYPE) && !line.includes('pi-desktop:file-changes-v1')) continue;
@@ -76,53 +86,94 @@ export async function removeSideChats(parent: UiSideChatParent): Promise<void> {
 
 export class SideChatRelocation {
 	private readonly copies: Copy[] = [];
-	private readonly sessionId: string;
-	private constructor(sessionId: string) { this.sessionId = sessionId; }
+	private readonly parents: Record<Side, UiSideChatParent>;
+	private readonly releases: Array<() => void> = [];
+	private constructor(source: UiSideChatParent, target: UiSideChatParent) { this.parents = { source, target }; }
 
-	/** Copy before publishing the parent. The renderer can still cancel and delete either copy. */
+	private lockDirectories(): void {
+		this.releases.push(reserveSideChatDirectory(this.parents.source));
+		this.releases.push(reserveSideChatDirectory(this.parents.target));
+	}
+
+	private lockChild(child: Child): void {
+		this.releases.push(acquireTranscriptWrite(child.sessionPath));
+		this.releases.push(reserveSideChatInputs(child));
+	}
+
+	release(): void {
+		while (this.releases.length) this.releases.pop()!();
+	}
+
+	/** Locks remain held until the new main transcript is published. */
 	static async prepare(parent: UiSideChatParent, targetCwd: string): Promise<SideChatRelocation> {
-		const move = new SideChatRelocation(parent.sessionId);
 		const destination = { cwd: resolve(targetCwd), sessionId: parent.sessionId };
-		const sources = await childFiles(parent);
-		if ((await childFiles(destination)).length) throw new Error('目标项目已存在同一主会话的侧边聊天，未覆盖原记录');
-		if (!sources.length) return move;
-		const directory = await sideDirectory(destination, true);
+		const move = new SideChatRelocation(parent, destination);
 		try {
+			move.lockDirectories();
+			const sources = await childFiles(parent);
+			if ((await childFiles(destination)).length) throw new Error('目标项目已存在同一主会话的侧边聊天，未覆盖原记录');
+			if (!sources.length) return move;
+			const directory = await sideDirectory(destination, true);
 			for (const sessionPath of sources) {
 				await requireSideChatFile(parent, sessionPath);
 				const source = { cwd: parent.cwd, sessionPath };
 				const target = { cwd: destination.cwd, sessionPath: join(directory, basename(sessionPath)) };
-				const original = await revision(sessionPath);
-				const text = relocatedTranscript(await readFile(sessionPath, 'utf8'), target.cwd);
+				move.lockChild(source);
+				move.lockChild(target);
+				const original = await readFile(sessionPath, 'utf8');
+				const text = relocatedTranscript(original, target.cwd);
+				const inputs = sideChatInputDigest(source);
 				await writeNewTranscript(target.sessionPath, text);
 				try { copySideChatInputs(source, target); }
 				catch (error) { await unlink(target.sessionPath); throw error; }
-				move.copies.push({ source, target, original });
+				move.copies.push({
+					source: { ...source, transcript: transcriptSnapshot(sessionPath, original), inputs },
+					target: { ...target, transcript: transcriptSnapshot(target.sessionPath, text), inputs: sideChatInputDigest(target) },
+				});
 			}
 			return move;
 		} catch (error) {
-			await move.remove('target');
+			try { await move.remove('target'); } finally { move.release(); }
 			throw error;
 		}
 	}
 
-	get hasChildren(): boolean { return this.copies.length > 0; }
+	get count(): number { return this.copies.length; }
 
-	/** A different window or external writer may have updated the old project during handoff. */
-	async verifyBeforeRetiringSource(): Promise<void> {
-		for (const { source, target, original } of this.copies) {
-			await requireSideChatFile({ cwd: target.cwd, sessionId: this.sessionId }, target.sessionPath);
-			if (await revision(source.sessionPath) !== original) throw new Error('原项目的侧边聊天已更新，保留原会话');
+	async reserveRemoval(which: Side): Promise<void> {
+		try {
+			this.lockDirectories();
+			for (const pair of this.copies) {
+				this.lockChild(pair.source);
+				this.lockChild(pair.target);
+			}
+			const current = await childFiles(this.parents[which]);
+			const expected = new Set(this.copies.map(pair => pair[which].sessionPath));
+			if (current.length !== expected.size || current.some(path => !expected.has(path))) {
+				throw new Error('待删除项目的侧边聊天已更新，已停止删除');
+			}
+			await this.verify(which);
+		} catch (error) { this.release(); throw error; }
+	}
+
+	private async verify(which: Side): Promise<void> {
+		for (const pair of this.copies) {
+			for (const side of ['source', 'target'] as const) {
+				const child = pair[side];
+				await requireSideChatFile(this.parents[side], child.sessionPath);
+				if (!await matchesTranscript(child.transcript, side !== which) || !readSessionTail(child.sessionPath)?.terminated
+					|| sideChatInputDigest(child) !== child.inputs) {
+					throw new Error('侧边聊天、草稿或队列已更新或不完整，已停止删除');
+				}
+			}
 		}
 	}
 
-	/** Never sweep a directory. A file outside this exact move does not belong to us. */
-	async remove(which: 'source' | 'target'): Promise<void> {
+	/** A non-desktop writer may still have edited a child during the IPC round trip. */
+	async remove(which: Side): Promise<void> {
+		await this.verify(which);
 		for (const pair of this.copies) {
 			const child = pair[which];
-			const kept = pair[which === 'source' ? 'target' : 'source'];
-			await requireSideChatFile({ cwd: kept.cwd, sessionId: this.sessionId }, kept.sessionPath);
-			await requireSideChatFile({ cwd: child.cwd, sessionId: this.sessionId }, child.sessionPath);
 			await unlink(child.sessionPath);
 			removeSideChatInputs(child);
 		}

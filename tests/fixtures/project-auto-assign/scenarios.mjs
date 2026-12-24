@@ -11,7 +11,7 @@ function installFixture() {
   bridge.listSessionsPage = async () => ({ sessions: [], total: 0, hasMore: false, revision: 1 });
   bridge.resolveProjectDirectory = async candidates => { state.resolved.push(candidates); return target.cwd; };
   bridge.registerProjectWorkspace = async dir => { state.registered.push(dir); return dir; };
-  bridge.moveSessionToWorkspace = async () => ({ cwd: target.cwd, path: target.sessionPath });
+  bridge.moveSessionToWorkspace = async () => ({ cwd: target.cwd, path: target.sessionPath, moveId: 'move-test' });
   bridge.deleteSession = async path => { state.deletedSource = path === sessionPath; };
   state.open = name => {
     const scope = name === 'moved' ? target : { cwd, sessionId: 'other', sessionPath: 'C:\\renderer-review\\other.jsonl' };

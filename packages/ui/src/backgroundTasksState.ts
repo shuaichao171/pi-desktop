@@ -94,7 +94,7 @@ export function reconcileVisibleBackgroundTasks(
 		if (task.status === 'running') {
 			trackedIds.add(task.taskId);
 			dismissedIds.delete(task.taskId);
-		} else if (!task.delivered && task.notification !== 'cancelled' && !dismissedIds.has(task.taskId)) {
+		} else if (!task.delivered && task.notification !== 'cancelled' && task.notification !== 'notified' && !dismissedIds.has(task.taskId)) {
 			trackedIds.add(task.taskId);
 		}
 	}
@@ -198,10 +198,10 @@ export function summarizeBackgroundTasks(visible: readonly UiBackgroundTask[]): 
 			allDelivered = false;
 		} else if (task.status === 'failed') {
 			failed += 1;
-			if (!task.delivered && task.notification !== 'cancelled') allDelivered = false;
+			if (!task.delivered && task.notification !== 'cancelled' && task.notification !== 'notified') allDelivered = false;
 		} else {
 			completed += 1;
-			if (!task.delivered && task.notification !== 'cancelled') allDelivered = false;
+			if (!task.delivered && task.notification !== 'cancelled' && task.notification !== 'notified') allDelivered = false;
 		}
 	}
 	const overallStatus: UiBackgroundTaskStatus = running > 0 ? 'running' : failed > 0 ? 'failed' : 'completed';

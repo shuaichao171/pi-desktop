@@ -21,7 +21,7 @@ import type { GoalFeaturesBridge } from './goalFeatures';
 export * from './subagentFeatures.ts';
 import type { UiSubagentFleetSnapshot, UiSubagentInspectReply } from './subagentFeatures';
 export * from './backgroundTasks.ts';
-import type { UiBackgroundTask } from './backgroundTasks';
+import type { UiBackgroundTask, UiBackgroundTaskLog, UiBackgroundTaskLogRequest, UiBackgroundTaskPolicy, UiBackgroundTaskScope } from './backgroundTasks';
 export * from './managementFeatures.ts';
 export * from './usageTemplates.ts';
 import type { InputFeatureBridge, UiNewSessionReceipt } from './inputFeatures';
@@ -108,6 +108,9 @@ export const IPC_CHANNELS = {
   agentUpdateQueuedMessage: 'agent:update-queued-message',
   agentInterruptShellTools: 'agent:interrupt-shell-tools',
   agentStopBackgroundTask: 'agent:stop-background-task',
+  agentReadBackgroundTaskLog: 'agent:read-background-task-log',
+  agentOpenBackgroundTaskLog: 'agent:open-background-task-log',
+  agentBackgroundTaskPolicy: 'agent:background-task-policy',
   agentGenerateCommitMessage: 'agent:generate-commit-message',
   agentSuggestNextInput: 'agent:suggest-next-input',
   agentAbort: 'agent:abort',
@@ -118,6 +121,13 @@ export const IPC_CHANNELS = {
   agentActivateResident: 'agent:activate-resident',
   uiDiagnostic: 'app:ui-diagnostic',
   agentHistoryPage: 'agent:history-page',
+  sessionRecords: 'session:records',
+  sessionOutput: 'session:output',
+  sessionOutputExport: 'session:output-export',
+  sessionMoveIssues: 'session:move-issues',
+  sessionMoveReviewed: 'session:move-reviewed',
+  sessionDamageScan: 'session:scan-damaged',
+  sessionDamageRecover: 'session:recover-damaged',
   agentMessageAttachment: 'agent:message-attachment',
   agentToolResultImage: 'agent:tool-result-image',
   agentToolResultThumbnail: 'agent:tool-result-thumbnail',
@@ -687,6 +697,43 @@ export interface UiPresentedFile {
   moved?: true;
 }
 
+/** Local-only tools work from a verified branch entry, never a path supplied by a transcript. */
+export interface UiSessionRecordQuery {
+  sessionPath: string;
+  kind: 'outputs' | 'deliveries';
+  query?: string;
+  turn?: number;
+  before?: string;
+}
+export interface UiSessionRecord {
+  entryId: string;
+  tool: string;
+  timestamp: string;
+  failed: boolean;
+  snippet: string;
+  partial?: boolean;
+  match?: number;
+  files?: (UiPresentedFile & { missing?: boolean })[];
+  turn?: number;
+}
+export interface UiSessionRecords { rows: UiSessionRecord[]; before?: string; partialCount: number }
+export interface UiOutputRequest {
+  sessionPath: string;
+  entryId?: string;
+  toolCallId?: string;
+  offset?: number;
+  query?: string;
+}
+export interface UiOutputPage {
+  entryId: string;
+  tool: string;
+  text: string;
+  offset: number;
+  next?: number;
+  match?: number;
+  partial: boolean;
+}
+
 export interface UiToolActivity {
   /** pi toolCallId. */
   id: string;
@@ -867,7 +914,49 @@ export interface UiHistoryPage {
 }
 
 /** Aggregate usage of the active session, matching Pi CLI /session. */
+/** Detailed pages are requested separately from the once-per-second composer sample. */
+export interface UiStatsRequest {
+  sessionId: string;
+  sessionPath: string | null;
+  before?: string;
+  trace?: string;
+  stepOffset?: number;
+}
+
+export interface UiStatsStep {
+  kind: 'user' | 'background' | 'assistant' | 'tool' | 'compaction' | 'retry';
+  label?: string;
+  durationMs?: number;
+  firstTokenMs?: number;
+  error?: boolean;
+  tokens?: UiSessionStats['tokens'];
+  cost?: number;
+}
+
+export interface UiStatsTurn {
+  run: UiConversationRun;
+  ordinal: number;
+  trigger?: 'user' | 'background';
+  tokens?: UiSessionStats['tokens'];
+  cost?: number;
+  toolMs?: number;
+  stepCount: number;
+  steps?: UiStatsStep[];
+}
+
+export interface UiStatsDetails {
+  total: number;
+  turns: UiStatsTurn[];
+  before?: string;
+  context?: {
+    usage: UiContextUsage | null;
+    estimate: { system: number; messages: number; tools: number; attachments: number };
+    compaction?: { before: number; nextInput?: number };
+  };
+}
+
 export interface UiSessionStats {
+  details?: UiStatsDetails;
   sessionId: string;
   userMessages: number;
   assistantMessages: number;
@@ -936,6 +1025,29 @@ export interface UiSessionSummary {
   runtime?: UiSessionRuntimeState;
   /** Manual sidebar position. Undefined entries keep their time-based sort. */
   order?: number;
+}
+
+export interface UiDamagedSession {
+  path: string;
+  reason: string;
+  recoverable: boolean;
+}
+
+export interface UiSessionMoveCleanup {
+  moveId: string;
+  action: 'commit' | 'rollback';
+}
+export interface UiSessionMoveIssue {
+  id: string;
+  sessionId: string;
+  source: { cwd: string; path: string };
+  target: { cwd: string; path: string };
+  phase: 'copying' | 'copied' | 'committing' | 'rollingBack' | 'conflict';
+  updatedAt: number;
+  sideChatCount: number;
+  reason?: string;
+  sourceExists: boolean;
+  targetExists: boolean;
 }
 
 export interface UiSessionDeleteBatchResult {
@@ -1509,6 +1621,13 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   recordUiDiagnostic(event: UiDiagnosticEvent): Promise<void>;
   /** Loads an older slice of the active session's timeline for long conversations. */
   getHistoryPage(offset: number, limit: number): Promise<UiHistoryPage>;
+  getSessionRecords?(request: UiSessionRecordQuery): Promise<UiSessionRecords>;
+  getSessionOutput?(request: UiOutputRequest): Promise<UiOutputPage>;
+  exportSessionOutput?(request: UiOutputRequest): Promise<boolean>;
+  listSessionMoveIssues?(): Promise<UiSessionMoveIssue[]>;
+  resolveSessionMoveIssue?(id: string, updatedAt: number): Promise<void>;
+  scanDamagedSessions?(cwd: string): Promise<UiDamagedSession[]>;
+  recoverDamagedSession?(cwd: string, path: string): Promise<string>;
   /** Reads one attachment on the active branch; capped at 20 MiB encoded payload. */
   getMessageAttachment(sessionPath: string, messageId: string, index: number): Promise<UiAttachment>;
   /** Reads one image a tool produced (read on an image, MCP image content) from the
@@ -1517,7 +1636,7 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   /** Bounded timeline preview; original image bytes are fetched only by the viewer. */
   getToolResultThumbnail(sessionPath: string, toolCallId: string, index: number): Promise<UiAttachment>;
   /** Aggregate stats for the active session (message counts, tokens, cost). */
-  getSessionStats(): Promise<UiSessionStats>;
+  getSessionStats(request?: UiStatsRequest): Promise<UiSessionStats>;
   /** Writes the active session to a chosen file; the main process shows the save dialog. */
   exportSession(format: 'html' | 'jsonl'): Promise<string | null>;
   /** Entry tree of the active session with branch structure and the current path. */
@@ -1544,7 +1663,7 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   /** Copies a whole conversation into a new session beside it and returns the new file path (sidebar "Fork"). */
   forkSession(path: string, name?: string): Promise<string>;
   /** Copy a conversation into another directory, registering it as a project; returns the copy and the registered project path. The source stays until deleteSession. */
-  moveSessionToWorkspace?(path: string, cwd: string): Promise<{ path: string; cwd: string }>;
+  moveSessionToWorkspace?(path: string, cwd: string): Promise<{ path: string; cwd: string; moveId?: string }>;
   /** First candidate that names an existing directory outside the conversation storage (a file resolves to its folder), or null. */
   resolveProjectDirectory?(candidates: string[]): Promise<string | null>;
   /** Registers an existing folder as an opened project without switching the active workspace; returns its canonical path. */
@@ -1588,7 +1707,7 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   focusHostedSession(path: string): Promise<boolean>;
   updateSessionMeta(path: string, patch: UiSessionMetaPatch): Promise<void>;
   /** Permanently deletes a conversation file (native pi semantics) and clears its desktop metadata. */
-  deleteSession(path: string): Promise<void>;
+  deleteSession(path: string, cleanup?: UiSessionMoveCleanup): Promise<void>;
   /** Permanently deletes a batch of conversation files in one metadata write without locking workspace navigation. */
   deleteSessionsBatch?(paths: string[]): Promise<UiSessionDeleteBatchResult>;
   listSessionGroups(): Promise<UiSessionGroup[]>;
@@ -1623,6 +1742,9 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   interruptShellTools(toolCallId?: string): Promise<number>;
   /** Terminate one running background task belonging to the active conversation. Returns false when not running. */
   stopBackgroundTask?(taskId: string): Promise<boolean>;
+  readBackgroundTaskLog?(request: UiBackgroundTaskLogRequest): Promise<UiBackgroundTaskLog>;
+  openBackgroundTaskLog?(request: UiBackgroundTaskLogRequest): Promise<void>;
+  backgroundTaskPolicy?(scope: UiBackgroundTaskScope, change?: UiBackgroundTaskPolicy): Promise<UiBackgroundTaskPolicy>;
   abort(): Promise<void>;
   /** Omitted cwd creates an independent folder. The returned scope remains valid for draft persistence after navigation. */
   newSession(options?: { cwd?: string }): Promise<UiNewSessionReceipt | void>;

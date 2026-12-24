@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import { acquireTranscriptWrite } from './sessionWriter.ts';
 import type { UiAttachment } from '@pidesktop/shared';
 import type { UiInputDraft, UiInputScope, UiSaveInputDraft, UiStoredAttachment } from '../../shared/src/inputFeatures.ts';
 
@@ -42,7 +43,34 @@ export class AttachmentStore {
 		catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw new Error('附件引用记录损坏，请保留草稿并重试'); }
 	}
 	private blob(id: string): string { if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('附件身份无效'); return join(this.blobs, `${id}.json`); }
+	/** Draft uploads live in the desktop process, independently of the SDK writer. */
+	reserveSideInputs(scope: UiInputScope): () => void {
+		if (!scope.sessionPath || basename(dirname(dirname(scope.sessionPath))) !== 'side-chats') return () => {};
+		return acquireTranscriptWrite(join(this.owners, inputScopeKey(scope) + '.draft'));
+	}
+	scopeDigest(scope: UiInputScope): string {
+		const key = inputScopeKey(scope);
+		const hash = createHash('sha256');
+		const verified = new Set<string>();
+		for (const name of readdirSync(this.owners).sort()) {
+			if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+			const raw = readFileSync(join(this.owners, name), 'utf8');
+			const record = JSON.parse(raw) as Owner;
+			if (record.scope !== key) continue;
+			for (const ref of record.refs) {
+				if (!verified.has(ref.id)) this.readBlob(ref.id);
+				verified.add(ref.id);
+			}
+			hash.update(name).update(raw);
+		}
+		return hash.digest('hex');
+	}
 	put(scope: UiInputScope, attachment: UiAttachment, owner?: string): UiStoredAttachment {
+		const release = this.reserveSideInputs(scope);
+		try { return this.putOwned(scope, attachment, owner); }
+		finally { release(); }
+	}
+	private putOwned(scope: UiInputScope, attachment: UiAttachment, owner?: string): UiStoredAttachment {
 		const json = validateStoredAttachment(attachment), id = digest(json), path = this.blob(id);
 		owner ??= `stage:${inputScopeKey(scope)}:${id}`;
 		// Adding the same attachment again must also repair a damaged blob; read() tells users to do exactly that.
@@ -81,6 +109,11 @@ export class AttachmentStore {
 		return { version: record.version, text: record.text ?? '', attachments: record.refs, missing: record.refs.filter((ref) => !existsSync(this.blob(ref.id))).map((ref) => ref.id) };
 	}
 	saveDraft(request: UiSaveInputDraft): UiInputDraft {
+		const release = this.reserveSideInputs(request);
+		try { return this.saveOwnedDraft(request); }
+		finally { release(); }
+	}
+	private saveOwnedDraft(request: UiSaveInputDraft): UiInputDraft {
 		if (typeof request.text !== 'string' || request.text.length > 200_000 || !Array.isArray(request.attachmentIds) || request.attachmentIds.length > 12) throw new Error('草稿内容超过限制');
 		const owner = `draft:${inputScopeKey(request)}`, current = this.owner(owner);
 		if (request.expectedVersion !== (current?.version ?? 0)) throw new Error('草稿已被其他窗口修改，请重新读取后合并');

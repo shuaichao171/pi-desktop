@@ -9,6 +9,7 @@ import { SidebarPopover } from './SidebarPopover';
 import { SidebarSubmenu } from './SidebarSubmenu';
 import { HoverTooltip } from './HoverTooltip';
 import { SessionInfoPanel } from './SessionInfoPanel';
+import { showRecords } from '../recordPanel';
 import { SessionTreePanel } from './SessionTreePanel';
 import { SessionDeleteDialog } from './SessionDeleteDialog';
 import { runWithFeedback } from '../operationFeedback';
@@ -320,6 +321,11 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 			{menuItem({ icon: 'messageDot', label: t(session?.unread ? 'sidebar.markRead' : 'sidebar.markUnread'), shortcut: 'U', disabled: !saved, onSelect: () => perform(session?.unread ? { unread: false, expectedUnreadAt: session.unreadAt } : { unread: true }) })}
 			<hr />
 			{menuItem({ icon: 'clock', label: t('chat.stats.menuEntry'), onSelect: () => openPanel('stats') })}
+			{bridge?.getSessionRecords && menuItem({ icon: 'archive', label: t('records.menu'), onSelect: () => {
+				const trigger = anchor ?? buttonRef.current;
+				close();
+				showRecords({ tab: 'outputs' }, trigger);
+			} })}
 			{canBranch && menuItem({ icon: 'gitBranch', label: t('chat.tree.menuEntry'), onSelect: () => openPanel('tree') })}
 			{menuItem({ icon: 'copy', label: t('chat.menuExportGroup'), submenu: 'export' })}
 			{onOpenCommit && menuItem({ icon: 'gitCommit', label: t('chat.menuCommit'), disabled: !cwd, onSelect: () => { const trigger = anchor ?? buttonRef.current; close(); trigger?.focus(); onOpenCommit(); } })}

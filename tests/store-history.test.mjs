@@ -48,6 +48,20 @@ beforeEach(() => {
   useChatStore.setState(useChatStore.getInitialState(), true);
 });
 
+test('a stable tool boundary cannot preserve transient message ids after a very long live run', async () => {
+  const host = createHost();
+  state().setBridge(host.bridge);
+  await settle();
+  const activities = Array.from({ length: 399 }, (_, i) => ({ id: 'call-' + i, order: i + 2, tool: 'read', status: 'done' }));
+  const live = allMessages.slice(0, 2).map((row, i) => ({ ...row, id: row.role + '-' + (i + 1) }));
+  const last = { ...allMessages[1], id: 'stored-final', order: 401 };
+  host.emit({ ...readyEvent([...live, last], 402), activities });
+  host.emit({ ...readyEvent([last], 402), activities, resync: true });
+  await settle();
+  assert.deepEqual(state().messages.map(row => row.id), ['m0', 'm1', last.id]);
+  assert.deepEqual(host.pageCalls, [{ offset: 0, limit: 2 }]);
+});
+
 test('history paging loads older slices oldest-first and stops at the start', async () => {
   const host = createHost();
   state().setBridge(host.bridge);

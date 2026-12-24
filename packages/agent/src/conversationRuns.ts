@@ -8,7 +8,7 @@ type Outcome = Exclude<UiConversationRun['status'], 'running'>;
 
 export function isConversationRunEntry(entry: SessionEntry): boolean { return entry.type === 'custom' && entry.customType === CONVERSATION_RUN_ENTRY; }
 
-function storedRun(entry: SessionEntry): UiConversationRun | undefined {
+export function storedRun(entry: SessionEntry): UiConversationRun | undefined {
   if (!isConversationRunEntry(entry) || entry.type !== 'custom') return;
   const data = entry.data as { version?: unknown; run?: UiConversationRun } | undefined, run = data?.run;
   if (data?.version !== 1 || !run || typeof run.id !== 'string' || !/^[\w-]{1,100}$/.test(run.id) ||
@@ -31,10 +31,10 @@ function readGeneration(value?: UiRunGeneration): UiRunGeneration | undefined {
 /** Old Codex ACP adapters recorded background child notifications as generic
  * tool calls. Only a complete run containing exclusively those empty receipts
  * is synthetic; keep errors, actual output, prompts and interrupted branches. */
-function onlyCodexCompletionReceipts(entries: SessionEntry[], start: number, end: number): boolean {
+function onlyCodexCompletionReceipts(entries: SessionEntry[], start: number, end: number, before?: SessionEntry): boolean {
   if (start >= end || (end - start) % 2 !== 0) return false;
   // ACP could persist a user input immediately before its run-start record.
-  const preceding = entries[start - 2];
+  const preceding = start === 1 ? before : entries[start - 2];
   if (preceding?.type === 'message' && preceding.message.role === 'user') return false;
   for (let i = start; i < end; i += 2) {
     const call = entries[i]!, result = entries[i + 1]!;
@@ -52,7 +52,7 @@ function onlyCodexCompletionReceipts(entries: SessionEntry[], start: number, end
 }
 
 /** Only records on the selected branch establish membership and completion. */
-export function readConversationRuns(entries: SessionEntry[], live?: UiConversationRun | null) {
+export function readConversationRuns(entries: SessionEntry[], live?: UiConversationRun | null, before?: SessionEntry) {
   const runs = new Map<string, UiConversationRun>(), entryRuns = new Map<string, string>(), receiptRuns = new Set<string>();
   let current: string | undefined, start = 0;
   for (const [index, entry] of entries.entries()) {
@@ -63,7 +63,7 @@ export function readConversationRuns(entries: SessionEntry[], live?: UiConversat
       runs.set(run.id, run);
       if (run.status === 'running') { current = run.id; start = index + 1; }
       else if (current === run.id) {
-        if (run.status === 'completed' && onlyCodexCompletionReceipts(entries, start, index)) receiptRuns.add(run.id);
+        if (run.status === 'completed' && onlyCodexCompletionReceipts(entries, start, index, before)) receiptRuns.add(run.id);
         current = undefined;
       }
     } else if (current) entryRuns.set(entry.id, current);
@@ -102,6 +102,8 @@ export class ConversationRunTracker {
   private cancelledRunId: string | null = null;
   private stepStarted: number | null = null;
   private firstDelta: number | null = null;
+  private steps: { timestamp: number; durationMs?: number; firstTokenMs?: number; retries?: number }[] = [];
+  private retries = 0;
   hasMessages = false;
   readonly manager: SessionManager;
   private publish: (run: UiConversationRun) => void;
@@ -110,10 +112,14 @@ export class ConversationRunTracker {
     this.manager = manager; this.publish = publish; this.failed = failed;
   }
 
-  begin(): UiConversationRun {
+  begin(followUp = false): UiConversationRun {
     if (this.active) return this.active;
-    // An interrupted stream may never emit message_end.
-    this.stepStarted = this.firstDelta = null;
+    // Pi signals the new step *before* delivering a queued follow-up user
+    // message. Only this transition can inherit an already observed start.
+    if (!followUp || this.firstDelta !== null) this.stepStarted = null;
+    this.firstDelta = null;
+    this.steps = [];
+    this.retries = 0;
     this.outcome = 'completed'; this.cancelled = false; this.hasMessages = false;
     this.active = { id: randomUUID(), startedAt: Date.now(), finishedAt: null, status: 'running' };
     this.record(this.active); return this.active;
@@ -127,10 +133,17 @@ export class ConversationRunTracker {
   token(now = performance.now()): void {
     if (this.stepStarted !== null) this.firstDelta ??= now;
   }
-  assistantEnd(stopReason: string, output = 0, now = performance.now()): void {
+  retry(): void { if (this.active) this.retries++; }
+  assistantEnd(stopReason: string, output = 0, now = performance.now(), timestamp?: number): void {
     this.outcome = stopReason === 'aborted' ? 'cancelled' : stopReason === 'error' ? 'failed' : 'completed';
     const start = this.stepStarted, first = this.firstDelta;
     this.stepStarted = this.firstDelta = null;
+    if (this.active && timestamp !== undefined && Number.isFinite(timestamp)) {
+      this.steps.push({ timestamp, ...(start !== null && now >= start && { durationMs: now - start }),
+        ...(start !== null && first !== null && first >= start && first <= now && { firstTokenMs: first - start }),
+        ...(this.retries > 0 && { retries: this.retries }) });
+      this.retries = 0;
+    }
     if (!this.active || this.outcome !== 'completed' || start === null || first === null || first < start || now <= first
       || !Number.isSafeInteger(output) || output <= 0) return;
     const prior = this.active.generation;
@@ -150,7 +163,9 @@ export class ConversationRunTracker {
   }
   private record(run: UiConversationRun): void {
     try {
-      this.manager.appendCustomEntry(CONVERSATION_RUN_ENTRY, { version: 1, run });
+      // Keep per-step diagnostics off the hot ready/stream payload.
+      this.manager.appendCustomEntry(CONVERSATION_RUN_ENTRY, { version: 1, run,
+        ...(run.status !== 'running' && this.steps.length && { steps: this.steps }) });
       // Pi defers a fresh JSONL until the first assistant. Persist the observed
       // start now so a crash while authenticating/waiting for a token is recoverable.
       const path = this.manager.getSessionFile(), header = this.manager.getHeader();

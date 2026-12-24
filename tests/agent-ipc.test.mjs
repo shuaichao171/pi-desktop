@@ -755,7 +755,10 @@ test('moving a conversation waits for its own side chats without blocking naviga
   // An unrelated child remains busy throughout the move, even in the same workspace.
   await t.waitFor(() => assert.ok(operations.includes('copy')), { timeout: 3000 });
   const moved = await moving;
-  assert.deepEqual(moved, { path: pathOf(target), cwd: project });
+  assert.match(moved.moveId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(moved, { path: pathOf(target), cwd: project, moveId: moved.moveId });
+  await assert.rejects(bridge.deleteSession(moved.path), /转移状态/);
+  await assert.rejects(bridge.deleteSession(moved.path, { moveId: moved.moveId, action: 'commit' }), /转移状态/);
   assert.deepEqual(operations.slice(0, 2).sort(), [busyChat.id, quietChat.id].sort());
   assert.equal(operations[2], 'copy');
   assert.equal(quiet.view.webContents.isDestroyed(), true);
@@ -1982,6 +1985,8 @@ test('conversations open in a pane or pai window are never restored, moved or de
     async init(options) { calls.push(['init', options.excludeSessionPaths]); },
     async switchWorkspace(_cwd, excluded) { calls.push(['switchWorkspace', excluded]); },
     async relocateSession(path) { calls.push(['relocate', path]); return join(project, 'moved.jsonl'); },
+    async scanDamagedSessions(cwd) { assert.equal(cwd, root); return [{ path: free, reason: 'tail', recoverable: true }]; },
+    async recoverDamagedSession(cwd, path) { assert.deepEqual([cwd, path], [root, free]); return join(root, 'copy.jsonl'); },
     async prepareSessionDeletion() { onPrepare(); return null; },
     async releaseSessionDeletion(path, removed) { calls.push(['release', path, removed]); },
   };
@@ -2006,7 +2011,18 @@ test('conversations open in a pane or pai window are never restored, moved or de
   const call = async (channel, ...args) => globalThis.__ipcHandlers.get(channel)(event, ...args);
 
   await call(IPC_CHANNELS.agentInit, root);
+  globalThis.__ipcRendererEvent = event;
+  await import('../packages/desktop/src/preload/index.ts?damage-scan');
+  const bridge = globalThis.__ipcPreloadBridge;
+  assert.deepEqual(await bridge.scanDamagedSessions(root), [{ path: free, reason: 'tail', recoverable: true }]);
+  assert.equal(await bridge.recoverDamagedSession(root, free), join(root, 'copy.jsonl'));
+  await assert.rejects(bridge.recoverDamagedSession(root, 'relative.jsonl'), /路径无效/);
+  globalThis.__ipcRendererEvent = { sender: pai.webContents, senderFrame: pai.webContents.mainFrame };
+  await assert.rejects(bridge.scanDamagedSessions(root));
+  delete globalThis.__ipcRendererEvent;
+  delete globalThis.__ipcPreloadBridge;
   await call(IPC_CHANNELS.workspaceSwitch, project);
+  await assert.rejects(call(IPC_CHANNELS.sessionDamageScan, root), /项目已切换/);
   const restores = calls.filter(([name]) => name === 'init' || name === 'switchWorkspace');
   assert.equal(restores.length, 2);
   for (const [name, excluded] of restores) assert.deepEqual([...excluded].sort(), [paiSession, paneSession].sort(), name);

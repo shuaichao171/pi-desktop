@@ -153,6 +153,20 @@ export class DurableInputQueue {
 	notificationWritten(id: string): boolean {
 		return id.startsWith('bg-notice-') && this.options.notificationWritten?.(id) === true;
 	}
+	/** A drained input ceases to be runnable if Pi exits before its append succeeds. */
+	recoverUnwrittenNotifications(): void {
+		const rows = this.state.rows.filter(row => row.state === 'reserved' && row.id.startsWith('bg-notice-'));
+		if (!rows.length) return;
+		const missing = new Set(rows.filter(row => !this.notificationWritten(row.id)).map(row => row.id));
+		if (missing.size) this.transaction(next => {
+			for (const row of next.rows) if (missing.has(row.id)) {
+				row.state = 'recovered';
+				row.reason = '通知未写入会话，请确认恢复或移除';
+				row.version++;
+			}
+		}, () => { for (const id of missing) this.messages.delete(id); });
+		for (const row of rows) this.options.reconcileNotification?.(row.id);
+	}
 	snapshot(): UiInputQueue {
 		// A second viewer may lack the writer lock to repair a stale receipt. Never offer a replay.
 		const visible = this.state.rows.filter(row => row.state === 'recovered'

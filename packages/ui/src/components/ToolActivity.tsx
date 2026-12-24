@@ -12,6 +12,7 @@ import { Icon } from './Icons';
 import { ToolDiffView } from './toolRenderers/ToolDiffView';
 import { countToolGroup, isExplorationGroup, toolGroupSummaryParts } from '../toolGroupSummary';
 import type { ToolOutputHit } from '../transcriptFind';
+import { showRecords } from '../recordPanel';
 
 function formatDuration(ms: number): string {
 	if (ms < 0) ms = 0;
@@ -162,6 +163,8 @@ export function ToolActivityItem({ activity, onInteract, outputHit }: { activity
 						<div className="pd-activity-output-heading">
 							<span>{t(activity.status === 'error' ? 'chat.tool.errorOutput' : activity.status === 'interrupted' ? 'chat.tool.interruptedOutput' : activity.status === 'running' ? 'chat.tool.liveOutput' : 'chat.tool.result')}</span>
 							<div className="pd-activity-output-actions">
+								{(isLong || activity.detailTruncated || activity.tool === 'bash' || activity.tool === 'powershell') && activity.status !== 'running' &&
+									<button type="button" onClick={() => showRecords({ tab: 'outputs', toolCallId: activity.id })}>{t('records.read')}</button>}
 								<button type="button" onClick={() => setWrapLines((value) => !value)} aria-label={t('chat.tool.wrapLabel', { tool: activity.tool })} aria-pressed={wrapLines}>{t(wrapLines ? 'chat.tool.unwrap' : 'chat.tool.wrap')}</button>
 								<button type="button" onClick={() => void copyDetail()} aria-label={t('chat.tool.copyLabel', { tool: activity.tool })}>{t('chat.tool.copy')}</button>
 							</div>

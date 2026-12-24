@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { seedTestModel } from './helpers/testModel.mjs';
+
+async function fixture(t) {
+	const temp = await realpath(tmpdir());
+	const root = await mkdtemp(join(temp, 'pi-session-recovery-'));
+	const cwd = join(root, 'project');
+	await mkdir(cwd);
+	const old = new Map(['PI_OFFLINE', 'PI_CODING_AGENT_DIR'].map(key => [key, process.env[key]]));
+	process.env.PI_OFFLINE = '1';
+	process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+	seedTestModel(process.env.PI_CODING_AGENT_DIR);
+	const { AgentService } = await import('../packages/agent/src/index.ts');
+	const { SessionManager } = await import('@earendil-works/pi-coding-agent');
+	const service = new AgentService();
+	t.after(async () => {
+		await service.dispose();
+		for (const [key, value] of old) {
+			if (value === undefined) delete process.env[key]; else process.env[key] = value;
+		}
+		assert.equal(dirname(await realpath(root)), temp);
+		await rm(root, { recursive: true, maxRetries: 3 });
+	});
+	await service.init({ cwd, fresh: true });
+	const manager = SessionManager.create(cwd);
+	manager.appendCustomEntry('pi-desktop-agent', { agentId: 'external', nativeSessionId: 'do-not-resume' });
+	manager.appendSessionInfo('original');
+	manager.appendMessage({ role: 'user', content: '完整问题', timestamp: Date.now() });
+	const path = manager.getSessionFile();
+	const original = await readFile(path, 'utf8');
+	return { cwd, root, service, manager, SessionManager, path, original };
+}
+
+test('valid native SDK conversations with system instructions, tools and branches are never recovery candidates', async t => {
+	const { cwd, service, SessionManager } = await fixture(t);
+	const manager = SessionManager.create(cwd);
+	const timestamp = Date.now();
+	manager.appendModelChange('desktop-test-model', 'test-model');
+	manager.appendThinkingLevelChange('off');
+	manager.appendMessage({ role: 'system', content: 'system message', timestamp });
+	const request = manager.appendMessage({ role: 'user', content: '查看文件', timestamp });
+	manager.appendMessage({ role: 'assistant', content: [{ type: 'toolCall', id: 'read-1', name: 'read', arguments: {} }], stopReason: 'toolUse', timestamp });
+	manager.appendMessage({ role: 'toolResult', toolCallId: 'read-1', toolName: 'read', content: [{ type: 'text', text: 'abc' }], isError: false, timestamp });
+	manager.appendMessage({ role: 'assistant', content: [{ type: 'text', text: '已读取' }], stopReason: 'stop', timestamp });
+	manager.appendLabelChange(request, '标记');
+	manager.branchWithSummary(request, '新的分支');
+	manager.appendCompaction('摘要', request, 12);
+	assert.deepEqual(await service.scanDamagedSessions(cwd), []);
+});
+
+test('manual recovery forks a validated prefix without opening, repairing or resuming its source', async t => {
+	const { cwd, service, manager, SessionManager, path, original } = await fixture(t);
+	const active = service.getSnapshot().sessionPath;
+	const torn = original + '{"type":"message","id":"truncated",';
+	await writeFile(path, torn);
+	const [issue] = await service.scanDamagedSessions(cwd);
+	assert.equal(issue.path, path);
+	assert.equal(issue.recoverable, true);
+	assert.equal(await readFile(path, 'utf8'), torn);
+	const { acquireTranscriptWrite } = await import('../packages/agent/src/sessionWriter.ts');
+	const release = acquireTranscriptWrite(path);
+	try { await assert.rejects(service.recoverDamagedSession(cwd, path), /正在写入/); }
+	finally { release(); }
+	const recovered = await service.recoverDamagedSession(cwd, path);
+	assert.equal(dirname(recovered), dirname(path));
+	assert.equal(await readFile(path, 'utf8'), torn);
+	assert.equal(service.getSnapshot().sessionPath, active);
+	const fork = SessionManager.open(recovered);
+	assert.notEqual(fork.getSessionId(), manager.getSessionId());
+	assert.equal(fork.getHeader().parentSession, path);
+	assert.equal(fork.getBranch().find(e => e.type === 'message').message.content, '完整问题');
+	assert.equal(fork.getBranch().find(e => e.type === 'custom').data.nativeSessionId, undefined);
+	assert.equal(fork.getSessionName(), 'original · 恢复副本');
+	await assert.rejects(service.recoverDamagedSession(cwd, path), /请选择/);
+	assert.deepEqual((await service.scanDamagedSessions(cwd)).map(row => row.path), [path]);
+});
+
+test('recovery refuses ambiguous structure, other workspaces and replacement since scan', async t => {
+	const { cwd, service, root, path, original } = await fixture(t);
+	const dir = dirname(path), lines = original.trimEnd().split('\n');
+	const name = suffix => join(dir, suffix + '.jsonl');
+	await writeFile(name('header'), 'not a session');
+	await writeFile(name('middle'), [lines[0], '{"type":', ...lines.slice(1)].join('\n') + '\n');
+	await writeFile(name('orphan'), original.replace('"parentId":null', '"parentId":"missing"'));
+	await writeFile(name('foreign'), [JSON.stringify({ ...JSON.parse(lines[0]), cwd: root }), ...lines.slice(1)].join('\n'));
+	await writeFile(name('healthy'), original);
+	await writeFile(path, original.trimEnd());
+	await assert.rejects(service.scanDamagedSessions(root), /项目已切换/);
+	const rows = await service.scanDamagedSessions(cwd);
+	assert.deepEqual(rows.filter(row => row.recoverable).map(row => row.path), [path]);
+	assert.deepEqual(rows.filter(row => !row.recoverable).map(row => row.path).sort(), ['header','middle','orphan'].map(name).sort());
+	for (const suffix of ['header','middle','orphan','foreign','healthy']) {
+		await assert.rejects(service.recoverDamagedSession(cwd, name(suffix)), /请选择/);
+	}
+	await writeFile(path, original + '{"other":');
+	await assert.rejects(service.recoverDamagedSession(cwd, path), /会话已变化/);
+	await writeFile(path, original.trimEnd());
+	await service.scanDamagedSessions(cwd);
+	const restored = await service.recoverDamagedSession(cwd, path);
+	assert.ok((await readFile(restored, 'utf8')).endsWith('\n'));
+	assert.equal(await readFile(path, 'utf8'), original.trimEnd());
+});

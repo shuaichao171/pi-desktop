@@ -29,10 +29,10 @@ import { execFileSync, spawn, type ChildProcess, type ExecFileSyncOptionsWithStr
 import { openSync, closeSync, readFileSync, readSync, existsSync, mkdirSync, statSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { uptime } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { Type, type Static } from 'typebox';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
-import type { UiBackgroundTask } from '@pidesktop/shared';
+import type { UiBackgroundTask, UiBackgroundTaskPolicy } from '@pidesktop/shared';
 import { atomicInputJson } from './attachmentStore.ts';
 
 /** Per-session concurrent background task cap. */
@@ -89,12 +89,14 @@ export interface BackgroundTaskRecord {
 	/** Also the durable input queue id. Legacy delivered records have no id. */
 	notificationId?: string;
 	notificationCancelled?: boolean;
+	notifiedOnly?: boolean;
 	/** Guard marker: task was already settled; used to keep records idempotent. */
 	settled?: boolean;
 }
 
 /** Hooks into the owning session service; installed on session attach. */
 export interface BackgroundSessionHooks {
+	policy?(): UiBackgroundTaskPolicy;
 	/** Inject the synthetic user message (self-invoked turn). */
 	prompt(text: string, notificationId: string): Promise<void>;
 	/** True when the session can start a new run now. */
@@ -128,7 +130,7 @@ export function toUiBackgroundTask(record: BackgroundTaskRecord): UiBackgroundTa
 		...(record.exitedOffline ? { exitedOffline: record.exitedOffline } : {}),
 		status: record.status,
 		...(record.delivered !== undefined ? { delivered: record.delivered } : {}),
-		...(record.notificationCancelled ? { notification: 'cancelled' } : record.notificationId && !record.delivered ? { notification: 'queued' } : {}),
+		...(record.notifiedOnly ? { notification: 'notified' } : record.notificationCancelled ? { notification: 'cancelled' } : record.notificationId && !record.delivered ? { notification: 'queued' } : {}),
 	};
 }
 
@@ -164,7 +166,7 @@ function writeRegistry(path: string, records: BackgroundTaskRecord[]): void {
 }
 
 function finished(record: BackgroundTaskRecord): boolean {
-	return !!(record.delivered || record.notificationCancelled);
+	return !!(record.delivered || record.notificationCancelled || record.notifiedOnly);
 }
 
 /** The batch id lives on the local user message, outside provider-visible text. */
@@ -388,20 +390,87 @@ export class BackgroundTaskManager {
 	}
 
 	private readonly hooks = new Map<string, BackgroundSessionHooks>();
+	private readonly registrations = new Map<string, Set<BackgroundSessionHooks>>();
+	private readonly directories = new Map<string, string>();
+	private readonly otherCopies = new Map<string, BackgroundTaskManager>();
 	private readonly tasks = new Map<string, TrackedTask>();
 	/** Synthetic wake chain per session since the last real user prompt. */
 	private readonly wakeChain = new Map<string, number>();
 	/** Sessions with a delivery awaiting acknowledgement (serializes batches). */
 	private readonly delivering = new Set<string>();
 
-	attach(sessionId: string, hooks: BackgroundSessionHooks): void {
+	/** Relocation retains the id, but both copies can stay open if retirement fails. */
+	forSession(sessionId: string, directory: string): BackgroundTaskManager {
+		const dir = process.platform === 'win32' ? resolve(directory).toLowerCase() : resolve(directory);
+		let other = this.otherCopies.get(dir);
+		if (other?.directories.get(sessionId) === dir) return other;
+		const previous = this.directories.get(sessionId);
+		if (!previous) this.directories.set(sessionId, dir);
+		if (!previous || previous === dir) return this;
+		if (!other) {
+			other = new BackgroundTaskManager(this.timing);
+			this.otherCopies.set(dir, other);
+		}
+		other.directories.set(sessionId, dir);
+		return other;
+	}
+
+	assertMovable(sessionId: string, sessionDir: string): void {
+		const path = registryFile(sessionDir, sessionId);
+		const pending = (record: BackgroundTaskRecord) => record.sessionId === sessionId && !finished(record);
+		const saved: BackgroundTaskRecord[] = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : [];
+		const completed = new Set(saved.filter(finished).map(record => record.taskId));
+		if (saved.some(pending) || this.forSession(sessionId, sessionDir).currentRecords(sessionId).some(record => pending(record) && !completed.has(record.taskId))) {
+			throw new Error('此会话仍有后台任务或待投递结果，请等待任务结束并处理通知后再转移');
+		}
+	}
+
+	attach(sessionId: string, hooks: BackgroundSessionHooks): () => void {
+		const registrations = this.registrations.get(sessionId) ?? new Set<BackgroundSessionHooks>();
+		registrations.add(hooks);
+		this.registrations.set(sessionId, registrations);
 		this.hooks.set(sessionId, hooks);
 		// 会话离开期间结束的内存任务：deliver 因无 hooks 已放弃，回到会话时重新投递（adopt 只处理未在内存的记录）。
 		this.rearmPending(sessionId, 0);
+		return () => {
+			registrations.delete(hooks);
+			if (this.hooks.get(sessionId) !== hooks) return;
+			const previous = [...registrations].at(-1);
+			if (!previous) this.detach(sessionId);
+			else {
+				this.hooks.set(sessionId, previous);
+				this.rearmPending(sessionId, 0);
+				this.emitChange(sessionId);
+			}
+		};
 	}
 
 	detach(sessionId: string): void {
 		this.hooks.delete(sessionId);
+		this.registrations.delete(sessionId);
+		if (!this.currentRecords(sessionId).length) this.directories.delete(sessionId);
+	}
+
+	policyChanged(sessionId: string): void {
+		this.rearmPending(sessionId, 0);
+		this.emitChange(sessionId);
+	}
+
+	/** A preflight ACK is not durable. Retry only after the run has actually ended. */
+	finishWake(sessionId: string, id: string): void {
+		const batch = this.notificationBatch(sessionId, id);
+		const hooks = this.hooks.get(sessionId);
+		if (!batch.length || !hooks) return;
+		try {
+			if (hooks.receipt(id) !== 'missing') return this.reconcile(sessionId, id);
+			this.updateBatch(batch, undefined, 'pending');
+			// A failed append never started a model request, so allow a retry even with maxWakes=1.
+			this.wakeChain.set(sessionId, Math.max(0, this.wakeChainCount(sessionId) - 1));
+			const first = batch[0]!;
+			first.promptFailures = (first.promptFailures ?? 0) + 1;
+			if (first.promptFailures < MAX_PROMPT_FAILURES) this.scheduleDelivery(first.record.taskId, this.timing.retryFirstMs);
+			else hooks.notify('warning', '后台通知多次写入失败，已保留结果，下次发消息时会重试。');
+		} catch (error) { hooks.notify('warning', `后台任务通知回执待核对：${String(error)}`); }
 	}
 
 	/** Real user activity resets the auto-wake chain guard and re-arms parked notifications. */
@@ -438,6 +507,8 @@ export class BackgroundTaskManager {
 
 	/** Spawn a detached background task and register it for wake-on-exit. */
 	start(request: BackgroundTaskStart, spawnTask: (logFile: string) => { child: ChildProcess; pid: number }): BackgroundTaskRecord {
+		const owner = this.forSession(request.sessionId, request.sessionDir);
+		if (owner !== this) return owner.start(request, spawnTask);
 		const dir = join(request.sessionDir, '.pi-desktop-background-tasks');
 		mkdirSync(dir, { recursive: true });
 		const taskId = `bg-${randomUUID().slice(0, 8)}`;
@@ -501,7 +572,18 @@ export class BackgroundTaskManager {
 		for (const record of records) {
 			if (record.sessionId !== sessionId) continue;
 			if (record.notificationId && !finished(record)) pendingIds.add(record.notificationId);
-			if (this.tasks.has(record.taskId)) continue;
+			const existing = this.tasks.get(record.taskId);
+			if (existing) {
+				// Another instance may have acknowledged a task while this copy was detached.
+				if (existing.registryPath === path && finished(record) && !finished(existing.record)) {
+					if (existing.deliverTimer) clearTimeout(existing.deliverTimer);
+					if (existing.pollTimer) clearInterval(existing.pollTimer);
+					if (existing.stopPollTimer) clearTimeout(existing.stopPollTimer);
+					existing.record = record;
+					added = true;
+				}
+				continue;
+			}
 			added = true;
 			const tracked: TrackedTask = { record, registryPath: path };
 			this.tasks.set(record.taskId, tracked);
@@ -610,6 +692,10 @@ export class BackgroundTaskManager {
 		}
 		this.tasks.clear();
 		this.hooks.clear();
+		this.registrations.clear();
+		this.directories.clear();
+		for (const other of this.otherCopies.values()) other.clear();
+		this.otherCopies.clear();
 		this.wakeChain.clear();
 		this.delivering.clear();
 	}
@@ -665,7 +751,7 @@ export class BackgroundTaskManager {
 	}
 
 	/** Claim or conclude the entire batch with one atomic write, before changing any in-memory flags. */
-	private updateBatch(batch: TrackedTask[], id: string | undefined, state: 'queued' | 'written' | 'cancelled' | 'pending'): void {
+	private updateBatch(batch: TrackedTask[], id: string | undefined, state: 'queued' | 'written' | 'cancelled' | 'pending' | 'notified'): void {
 		const path = batch[0]!.registryPath;
 		const records = readRegistry(path);
 		const pending = new Map(batch.map(task => [task.record.taskId, task]));
@@ -681,6 +767,7 @@ export class BackgroundTaskManager {
 			record.notificationId = id;
 			record.delivered = state === 'written';
 			if (state === 'cancelled') record.notificationCancelled = true;
+			if (state === 'notified') record.notifiedOnly = true;
 			updates.push([task, record]);
 		}
 		if (updates.length !== batch.length) throw new Error('后台任务记录不完整，未发送通知');
@@ -751,12 +838,24 @@ export class BackgroundTaskManager {
 	private async deliverNow(tracked: TrackedTask, hooks: BackgroundSessionHooks): Promise<void> {
 		const { record } = tracked;
 		const taskId = record.taskId;
+		const policy = hooks.policy?.();
+		if (policy?.mode === 'paused') return;
+		if (policy?.mode === 'notify') {
+			let release: (() => void) | undefined;
+			try {
+				release = hooks.acquireWrite?.();
+				this.updateBatch(this.undeliveredBatch(record.sessionId, tracked), undefined, 'notified');
+				hooks.notify('info', '后台任务已结束，请在会话摘要中查看结果。');
+			} catch (error) { hooks.notify('warning', `后台任务通知待核对：${String(error)}`); }
+			finally { release?.(); }
+			return;
+		}
 		const idle = hooks.isIdle();
 		// 运行中结束的任务注入当前轮（steer），助手在同一轮里看到结果，不会在回复后再被唤醒一次。
 		const steering = !idle && !!hooks.steer && !!hooks.isRunning?.();
 		if (idle) {
 			const chain = this.wakeChain.get(record.sessionId) ?? 0;
-			if (chain >= MAX_AUTO_WAKE_CHAIN) {
+			if (chain >= (policy?.maxWakes ?? MAX_AUTO_WAKE_CHAIN)) {
 				hooks.notify('warning', `后台任务 ${record.taskId} 已结束，但连续自动唤醒次数达到上限（${chain}），等待用户下次发消息后再投递结果。`);
 				return;
 			}
@@ -837,13 +936,13 @@ export function createBackgroundTaskTool(
 		label: '后台运行命令',
 		description:
 			'在后台运行一条长耗时的 shell 命令（构建、测试、下载、训练、watch 等）：立即返回任务句柄，不占用当前对话轮次；'
-			+ '启动后不必等它：有不依赖它结果的工作就继续做，没有就直接结束本轮。命令结束（无论成败）后会自动向对话注入一条带退出码与输出末尾的通知并唤醒助手继续；如果恰好在本轮还没结束时完成，通知会直接插入当前轮；同时结束的多个任务合并成一条通知。'
+			+ '启动后有独立工作就继续做，没有就直接结束本轮。默认在命令结束后自动发送退出码与输出末尾，必要时唤醒助手。用户可选择仅通知或暂停投递。'
 			+ '返回结果包含 taskId、pid 与日志文件路径：可随时用 read 工具查看日志进度，用 bash 终止整个进程树（Windows: taskkill /F /T /PID <pid>；macOS/Linux: kill -- -<pid>）。'
 			+ '任务进程独立于本应用存活，应用重启后也会在下次打开会话时结算并通知。不要用它运行需要交互输入的命令。',
-		promptSnippet: 'run_in_background(command): run a long shell command detached from the turn; on exit its result and output tail are auto-delivered back into the conversation and the assistant resumes.',
+		promptSnippet: 'run_in_background(command): run a long command detached from the turn. Automatic delivery of results depends on the conversation settings.',
 		promptGuidelines: [
-			'长耗时且无需盯守的命令（完整构建、大批量测试、训练、下载）优先用 run_in_background 而不是 bash：它会立刻返回，结束后结果会自动回灌并唤醒你继续。',
-			'启动 run_in_background 后不要为等它的结果而拖住本轮：不要用 bash sleep/tail 或反复 read 轮询日志。有不依赖它的工作就继续做，没有就告诉用户已在后台运行并结束本轮，结束通知会自动唤醒你继续。',
+			'长耗时且无需盯守的命令（完整构建、大批量测试、训练、下载）优先用 run_in_background，它会立刻返回。',
+			'启动 run_in_background 后不要用 bash sleep/tail 或反复 read 轮询日志。有不依赖它的工作就继续做，没有就告诉用户已在后台运行并结束本轮。是否自动继续由会话设置决定。',
 		],
 		parameters: BackgroundTaskParameters,
 		annotations: { openWorldHint: false },
@@ -860,7 +959,7 @@ export function createBackgroundTaskTool(
 			const sessionDir = sessionManager?.getSessionDir?.();
 			const cwd = ctx?.cwd ?? process.cwd();
 			if (!sessionId || !sessionDir) throw new Error('后台任务需要会话上下文');
-			if (manager.runningCount(sessionId) >= MAX_BACKGROUND_TASKS_PER_SESSION) {
+			if (manager.forSession(sessionId, sessionDir).runningCount(sessionId) >= MAX_BACKGROUND_TASKS_PER_SESSION) {
 				throw new Error(`本会话后台任务已达上限（${MAX_BACKGROUND_TASKS_PER_SESSION}），请先等待或终止现有任务`);
 			}
 			// 与可中断 bash 工具一致：在执行时拼接设置里的命令前缀（编码/环境初始化等）；记录里保留原始命令。
@@ -887,7 +986,7 @@ export function createBackgroundTaskTool(
 				content: [{
 					type: 'text',
 					text: `后台任务已启动：taskId=${record.taskId}，pid=${record.pid}，日志=${record.logFile}。\n`
-						+ `命令不会阻塞本轮对话，也不必等它：没有其他不依赖它的工作就直接结束本轮，结束后我会自动收到通知（含退出码与输出末尾）并被唤醒继续。`
+						+ `没有其他独立工作时请直接结束本轮。是否自动发送结果并继续由会话的后台任务设置决定。`
 						+ `期间可用 read 查看日志进度；需要终止时用 bash 执行 ${killHint(record.pid)}（终止整个进程树）。`,
 				}],
 				details: undefined,

@@ -33,6 +33,8 @@ import { presentedFilesByRun } from './PresentedFiles';
 import { BranchSwitcher } from './BranchSwitcher';
 import { ActivityLabel } from './ActivityDisclosure';
 import { TranscriptFind } from './TranscriptFind';
+import { lazy, Suspense, useSyncExternalStore } from 'react';
+import { closeRecords, recordsSnapshot, subscribeRecords } from '../recordPanel';
 import { useConversationCopy } from '../conversationCopy';
 import { readReading, recentReading, readingKey, saveReading, type ReadingPosition } from '../conversationState';
 import { createToolOutputIndex, transcriptFindMatches, stepFindIndex, type TranscriptFindScope } from '../transcriptFind';
@@ -96,7 +98,10 @@ function SessionSwitchingBar() {
 
 export interface SearchMessageTarget { sessionPath: string; messageId: string; snippet?: string; requestId: number }
 
+const SessionRecordsPanel = lazy(() => import('./SessionRecordsPanel'));
+
 export function ChatView({ onOpenModelManagement, searchTarget, historyControls, navigationError, compact = false, active = true }: { onOpenModelManagement(target: ModelManagementTarget): void; searchTarget?: SearchMessageTarget | null; historyControls?: ReactNode; navigationError?: string | null; compact?: boolean; /** False while another main view hides the chat; rising edges re-apply the remembered reading position (12). */ active?: boolean }) {
+	const recordView = useSyncExternalStore(subscribeRecords, recordsSnapshot, () => null);
 	const { t } = useT();
 	const extensionRequestPending = useExtensionRequestPending();
 	const messages = useChatStore((s) => s.messages);
@@ -140,6 +145,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	const timelineRevision = useChatStore((s) => s.timelineRevision);
 	const sessionLoading = useChatStore((s) => s.sessionLoading);
 	const navigationPending = useChatStore((s) => s.navigationPending);
+	useEffect(() => { if (active && (sessionLoading || navigationPending)) closeRecords(); }, [active, sessionLoading, navigationPending]);
 	const sessionPreparation = useChatStore((s) => s.sessionPreparation);
 	const historyTotal = useChatStore((s) => s.historyTotal);
 	const loadingOlder = useChatStore((s) => s.loadingOlder);
@@ -821,6 +827,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		<JumpToMessageContext.Provider value={jumpToMessage}>
 		<main className={`pd-main${settledEmpty ? ' is-empty' : ''}${compact ? ' is-compact' : ''}`}>
 			{historyControls && <div className="pd-compact-controls">{historyControls}</div>}
+			{active && recordView && <Suspense fallback={null}><SessionRecordsPanel key={sessionPath ?? sessionId} initial={recordView} /></Suspense>}
 
 			<div className={`pd-chat-review-layout${changesReview && reviewItems.length > 0 ? ' has-changes' : ''}`}>
 			<div className="pd-chat-review-conversation">

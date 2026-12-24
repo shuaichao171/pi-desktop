@@ -1,5 +1,6 @@
 import { AGENT_RUNTIME_CHANNELS, MCP_FEATURE_CHANNELS, PLUGIN_UPDATE_CHANNELS, REMOTE_ACCESS_CHANNELS, isValidAgentId, requireAgentOptionChange, requireAgentSaveRequest } from '@pidesktop/shared';
 import { registerCloudSyncIpc } from './cloudSyncIpc';
+import type { UiOutputRequest, UiSessionRecordQuery } from '@pidesktop/shared';
 import { registerDebugApiIpc } from './debugApiIpc';
 import { registerRemoteAccessIpc } from './remote/remoteAccessIpc';
 import type { RemoteRpcHandlers } from './remote/remoteServer';
@@ -18,7 +19,8 @@ import { mkdir, rm, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { IPC_CHANNELS, PROJECT_BAR_ANIM_IDS, isValidProjectBarValue, normalizeProjectBarValue, type AgentEventEnvelope, type AppLocale, type UiAppCommand, type UiAttachment, type UiExtensionDialogRequest, type UiNewSessionReceipt, type UiSessionMetaPatch, type UiSessionSummary, type UiSidebarGroupChange, type UiSlashCommandRequest, type UiThinkingLevel, type UiWindowClosePrompt, type UiWindowClosePromptResponse } from '@pidesktop/shared';
 import { createIsolatedAgentService } from './agentClient';
-import type { UiSessionDeleteBatchResult, UiSideChatParent } from '@pidesktop/shared';
+import type { UiSessionDeleteBatchResult, UiSideChatParent, UiSessionMoveCleanup } from '@pidesktop/shared';
+import type { UiBackgroundTaskLogRequest, UiBackgroundTaskPolicy, UiBackgroundTaskScope } from '@pidesktop/shared';
 import { guardExternalNavigation } from './externalLinks';
 import { InterruptedRunTracker, isRunningRuntime } from './interruptedRuns';
 import { hostedHeldSessionPaths, isPaiSender, isPaiWindow, isPaneSender, paiHeldSessionPaths, paiSlotForSender, paiWindowSlots, paneHeldSessionPaths, paneSlotForSender, paneSlots, registerPaiWindowSlot, unregisterPaiWindowSlot } from './paiWindows';
@@ -1580,7 +1582,8 @@ function requireTrustedSender(event: IpcMainInvokeEvent): BrowserWindow {
  */
 const mainOnlyChannels = new Set<string>([
 	IPC_CHANNELS.agentInit, IPC_CHANNELS.agentResidentSnapshot, IPC_CHANNELS.agentActivateResident,
-	IPC_CHANNELS.interruptedRunsTake,
+	IPC_CHANNELS.interruptedRunsTake, IPC_CHANNELS.sessionMoveIssues, IPC_CHANNELS.sessionMoveReviewed,
+	IPC_CHANNELS.sessionDamageScan, IPC_CHANNELS.sessionDamageRecover,
 	IPC_CHANNELS.sideChatList, IPC_CHANNELS.sideChatOpen, IPC_CHANNELS.sideChatRelease,
 	IPC_CHANNELS.agentListWorkspaces, IPC_CHANNELS.workspaceListConversations, IPC_CHANNELS.conversationStoragePick,
 	IPC_CHANNELS.agentListSessions, IPC_CHANNELS.agentListSessionsPage, IPC_CHANNELS.agentSearchSessions, IPC_CHANNELS.agentSwitchSession, IPC_CHANNELS.agentPeekSession,
@@ -2485,13 +2488,66 @@ export function registerIpc(options: {
 		if (++diagnosticCount > 240) return;
 		recordDiagnostic({ stage: 'renderer', action: diagnostic.kind, outcome: diagnostic.outcome === 'cancelled' ? 'exit' : diagnostic.outcome, durationMs: diagnostic.durationMs, ui: diagnostic });
 	});
+	handleRendererInvoke(IPC_CHANNELS.sessionMoveIssues, () => agentService.listSessionMoveIssues());
+	function requireRecoveryWorkspace(event: IpcMainInvokeEvent, cwd: unknown): asserts cwd is string {
+		const win = getDialogWindow();
+		if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) throw new Error('仅主窗口可恢复会话');
+		if (!cwd || typeof cwd !== 'string' || cwd !== activeWorkspace) throw new Error('项目已切换，请重新扫描');
+	}
+	handleRendererInvoke(IPC_CHANNELS.sessionDamageScan, (event, cwd: unknown) => {
+		requireRecoveryWorkspace(event, cwd);
+		return agentService.scanDamagedSessions(cwd);
+	});
+	handleRendererInvoke(IPC_CHANNELS.sessionDamageRecover, (event, cwd: unknown, path: unknown) => queueWorkspaceActivation(async () => {
+		requireRecoveryWorkspace(event, cwd);
+		const source = normalizeSessionPath(path);
+		if (automationExecutor.isSessionRunning(source)) throw new Error('会话仍在运行，请稍后再恢复');
+		const copy = await agentService.recoverDamagedSession(cwd, source);
+		invalidateSessionListing(cwd);
+		return copy;
+	}));
+	handleRendererInvoke(IPC_CHANNELS.sessionMoveReviewed, (_event, id: unknown, updatedAt: unknown) => {
+		if (typeof id !== 'string' || !id || id.length > 128 || typeof updatedAt !== 'number' || !Number.isSafeInteger(updatedAt)) throw new Error('无效的转移记录');
+		return agentService.resolveSessionMoveIssue(id, updatedAt);
+	});
+	const validLogKey = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 1024;
+	function validateRecordRequest(request: UiSessionRecordQuery | UiOutputRequest) {
+		if (typeof request?.sessionPath !== 'string' || !request.sessionPath || request.sessionPath.length > 32768 ||
+			request.query !== undefined && (typeof request.query !== 'string' || request.query.length > 256)) throw new Error('会话记录参数无效');
+	}
+	function validateOutputRequest(request: UiOutputRequest) {
+		validateRecordRequest(request);
+		if (!(request.entryId ? validLogKey(request.entryId) : validLogKey(request.toolCallId)) ||
+			request.offset !== undefined && (!Number.isSafeInteger(request.offset) || request.offset < 0)) throw new Error('工具输出参数无效');
+	}
+	handleRendererInvoke(IPC_CHANNELS.sessionRecords, (event, request: UiSessionRecordQuery) => {
+		validateRecordRequest(request);
+		if (!['outputs', 'deliveries'].includes(request.kind) || request.before !== undefined && !validLogKey(request.before)
+			|| request.turn !== undefined && (!Number.isSafeInteger(request.turn) || request.turn < 1)) throw new Error('会话记录类型或位置无效');
+		return agentFor(event).getSessionRecords(request);
+	});
+	handleRendererInvoke(IPC_CHANNELS.sessionOutput, (event, request: UiOutputRequest) => {
+		validateOutputRequest(request);
+		return agentFor(event).getSessionOutput(request);
+	});
+	handleRendererInvoke(IPC_CHANNELS.sessionOutputExport, async (event, request: UiOutputRequest) => {
+		validateOutputRequest(request);
+		if (!validLogKey(request.entryId)) throw new Error('请先打开要导出的日志');
+		const win = invokingWindow(event), agent = agentFor(event);
+		if (event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid export sender');
+		const choice = await dialog.showSaveDialog(win, { defaultPath: 'tool-output.log', filters: [{ name: 'Log', extensions: ['log', 'txt'] }] });
+		if (choice.canceled || !choice.filePath) return false;
+		await agent.exportSessionOutput(request, choice.filePath);
+		return true;
+	});
 	handleRendererInvoke(IPC_CHANNELS.agentHistoryPage, (event, offset: unknown, limit: unknown) => {
 		const pageOffset = typeof offset === 'number' ? offset : Number.NaN;
 		const pageLimit = typeof limit === 'number' ? limit : Number.NaN;
 		if (!Number.isInteger(pageOffset) || !Number.isInteger(pageLimit) || pageOffset < 0 || pageLimit < 1 || pageLimit > 500) throw new Error('历史分页参数无效');
 		return agentFor(event).getHistoryPage(pageOffset, pageLimit);
 	});
-	handleRendererInvoke(IPC_CHANNELS.agentSessionStats, (event) => agentFor(event).getSessionStats());
+	handleRendererInvoke(IPC_CHANNELS.agentSessionStats, (event, request?: import('@pidesktop/shared').UiStatsRequest) =>
+		agentFor(event).getSessionStats(request));
 	handleRendererInvoke(IPC_CHANNELS.agentMessageAttachment, (event, sessionPath: unknown, messageId: unknown, index: unknown) => {
 		if (typeof sessionPath !== 'string' || !sessionPath || sessionPath.length > 32768 || typeof messageId !== 'string' || !messageId || messageId.length > 256 || typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index > 999) throw new Error('附件参数无效');
 		return agentFor(event).getMessageAttachment(sessionPath, messageId, index);
@@ -2596,14 +2652,13 @@ export function registerIpc(options: {
 	}));
 	// Between the copy and the renderer's handoff, a new writer at the source
 	// would be invisible in the destination. Retire the guard on commit or rollback.
-	const movingParents = new Map<string, { source: string; target: string; cwd: string }>();
+	const movingParents = new Map<string, { source: string; target: string; cwd: string; moveId: string; detach(): void }>();
 	/** Either copy ends the move, also when it could not be deleted and stays as an ordinary conversation. */
 	function releaseMovingParent(path: string): void {
-		for (const [id, move] of movingParents) if (move.source === path || move.target === path) movingParents.delete(id);
-	}
-	async function prepareDeletion(path: string, owner: string): Promise<string | null> {
-		try { return await agentService.prepareSessionDeletion(path, owner); }
-		catch (error) { releaseMovingParent(path); throw error; }
+		for (const [id, move] of movingParents) if (move.source === path || move.target === path) {
+			move.detach();
+			movingParents.delete(id);
+		}
 	}
 	// Automatic project assignment: the first message of a temporary conversation named
 	// a folder the user then chose to open as a project. The transcript is copied into
@@ -2621,9 +2676,33 @@ export function registerIpc(options: {
 		if (workspaceKey(project) === workspaceKey(owner)) return { path: source, cwd: owner };
 		const header = await readSessionHeader(source);
 		if (!header?.id || workspaceKey(header.cwd) !== workspaceKey(owner)) throw new Error('主会话来源已变化，请刷新后重试');
-		const pending = await prepareSideChatsForMove({ cwd: owner, sessionId: header.id });
+		const sessionId = header.id;
+		if (movingParents.has(sessionId)) throw new Error('此会话仍在转移，请稍后再试');
+		const pending = await prepareSideChatsForMove({ cwd: owner, sessionId });
 		if (pending) return pending;
-		const moved = await agentService.relocateSession(source, owner, project);
+		const moveId = randomUUID();
+		const moved = await agentService.relocateSession(source, owner, project, moveId);
+		const abandon = () => {
+			if (movingParents.get(sessionId)?.moveId !== moveId) return;
+			releaseMovingParent(source);
+			void agentService.abandonSessionMove(moveId).catch(error => console.error('Failed to close the interrupted move:', error));
+		};
+		const detach = () => {
+			event.sender.removeListener?.('destroyed', abandon);
+			event.sender.removeListener?.('render-process-gone', abandon);
+			event.sender.removeListener?.('did-start-loading', abandon);
+		};
+		movingParents.set(sessionId, { source, target: moved, cwd: owner, moveId, detach });
+		event.sender.once?.('destroyed', abandon);
+		event.sender.once?.('render-process-gone', abandon);
+		event.sender.once?.('did-start-loading', abandon);
+		try {
+			if (event.sender.isDestroyed()) throw new Error('会话转移时窗口已关闭');
+			await registerMovedSession(source, owner, moved, project);
+			return { path: moved, cwd: project, moveId };
+		} catch (error) { abandon(); throw error; }
+	}));
+	async function registerMovedSession(source: string, owner: string, moved: string, project: string) {
 		const activePath = (await agentService.getSnapshot()).sessionPath;
 		const movingActive = activePath !== null && workspaceKey(activePath) === workspaceKey(source);
 		sessionOwnerByPath.set(moved, project);
@@ -2642,12 +2721,10 @@ export function registerIpc(options: {
 			}
 			await saveSessionMeta(meta);
 		});
-		movingParents.set(header.id, { source, target: moved, cwd: owner });
 		// Neither session needs to be active during a background draft handoff.
 		inputFeatures?.rememberScope({ cwd: owner, sessionPath: source });
 		inputFeatures?.rememberScope({ cwd: project, sessionPath: moved });
-		return { path: moved, cwd: project };
-	}));
+	}
 	function requireSideChatParent(value: unknown): UiSideChatParent {
 		const { cwd, sessionId } = (value ?? {}) as Partial<UiSideChatParent>;
 		if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.length > 32768 || typeof sessionId !== 'string'
@@ -2902,18 +2979,30 @@ export function registerIpc(options: {
 		rows.sort((a, b) => b.modified.localeCompare(a.modified));
 		return rows;
 	});
-	handleRendererInvoke(IPC_CHANNELS.sessionDelete, (event, path: unknown) => queueWorkspaceActivation(async () => {
+	handleRendererInvoke(IPC_CHANNELS.sessionDelete, (event, path: unknown, cleanup?: UiSessionMoveCleanup) => queueWorkspaceActivation(async () => {
 		const win = invokingWindow(event);
 		if (event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid session-delete sender');
 		const target = normalizeSessionPath(path);
-		try { requireSessionNotHosted(target, '再删除'); }
-		catch (error) { releaseMovingParent(target); throw error; }
+		const pending = [...movingParents.values()].find(move => move.source === target || move.target === target);
+		if (cleanup !== undefined || pending) {
+			if (!pending || cleanup?.moveId !== pending.moveId || cleanup.action !== (target === pending.source ? 'commit' : 'rollback')) {
+				throw new Error('会话转移状态已变化，已停止删除，请核对两个项目中的会话');
+			}
+		}
+		try { await deleteConversationFile(target, cleanup); }
+		catch (error) {
+			if (cleanup) await agentService.abandonSessionMove(cleanup.moveId).catch(() => undefined);
+			throw error;
+		} finally { releaseMovingParent(target); }
+	}));
+	async function deleteConversationFile(target: string, cleanup?: UiSessionMoveCleanup): Promise<void> {
+		requireSessionNotHosted(target, '再删除');
 		const owner = await sessionDeletionOwner(target);
 		if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再删除会话');
 		// Deleting the loaded session is rejected: the renderer switches to a fresh one first (3.3).
 		const snapshot = await agentService.getSnapshot();
 		if (snapshot.sessionPath === target) throw new Error('不能删除当前打开的会话');
-		const sessionId = await prepareDeletion(target, owner);
+		const sessionId = await agentService.prepareSessionDeletion(target, owner, cleanup);
 		let removed = false;
 		try {
 			// A pane can open while the agent releases its copy; opening one is not queued here.
@@ -2940,15 +3029,14 @@ export function registerIpc(options: {
 				catch (error) { console.error('Failed to clean up after deleting a session:', error); }
 			}
 		} finally {
-			releaseMovingParent(target);
 			try { await agentService.releaseSessionDeletion(target, removed); }
 			catch (error) {
-				if (!removed) throw error;
+				if (!removed || cleanup) throw error;
 				// Leftover side chat files must not report the deletion as failed either.
 				console.error('Failed to remove the side chats of a deleted session:', error);
 			}
 		}
-	}));
+	}
 	handleRendererInvoke(IPC_CHANNELS.sessionDeleteBatch, async (event, paths: unknown) => {
 		const win = invokingWindow(event);
 		if (event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid session-delete sender');
@@ -2989,7 +3077,7 @@ export function registerIpc(options: {
 					if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再删除会话');
 					const snapshot = await agentService.getSnapshot();
 					if (snapshot.sessionPath !== null && workspaceKey(snapshot.sessionPath) === key) throw new Error('不能删除当前打开的会话');
-					const sessionId = await prepareDeletion(target, owner);
+					const sessionId = await agentService.prepareSessionDeletion(target, owner);
 					let removed = false;
 					try {
 						requireSessionNotHosted(target, '再删除');
@@ -3145,6 +3233,16 @@ export function registerIpc(options: {
 		if (typeof taskId !== 'string' || !taskId.trim() || taskId.length > 200 || taskId.includes('\0')) throw new Error('后台任务标识无效');
 		return agentFor(event).stopBackgroundTask(taskId.trim());
 	});
+
+	handleRendererInvoke(IPC_CHANNELS.agentReadBackgroundTaskLog, (event, request: UiBackgroundTaskLogRequest) =>
+		agentFor(event).readBackgroundTaskLog(request));
+	handleRendererInvoke(IPC_CHANNELS.agentOpenBackgroundTaskLog, async (event, request: UiBackgroundTaskLogRequest) => {
+		const path = await agentFor(event).backgroundTaskLogPath(request);
+		const error = await shell.openPath(path);
+		if (error) throw new Error(error);
+	});
+	handleRendererInvoke(IPC_CHANNELS.agentBackgroundTaskPolicy, (event, scope: UiBackgroundTaskScope, change?: UiBackgroundTaskPolicy) =>
+		agentFor(event).backgroundTaskPolicy(scope, change));
 
 	handleRendererInvoke(IPC_CHANNELS.agentGenerateCommitMessage, (event, context: string) => {
 		if (typeof context !== 'string' || !context.trim() || context.length > 256 * 1024) throw new Error('提交上下文无效或过长');

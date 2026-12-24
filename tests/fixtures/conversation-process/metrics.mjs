@@ -5,7 +5,8 @@ export default async function metrics(review) {
   await review.viewport(960, 720);
   await review.evaluate(`(() => {
     const fixture = window.__modelReview;
-    const run = { id: 'build', startedAt: 500, finishedAt: 21500, status: 'completed' };
+    const startedAt = new Date(2026, 11, 24, 14, 0, 0).getTime();
+    const run = { id: 'build', startedAt, finishedAt: startedAt + 21000, status: 'completed' };
     const snapshot = fixture.snapshot;
     Object.assign(snapshot, {status: 'idle', runs:[run], sessionId:'metrics-review', messages:[
       {id:'prompt',role:'user',runId:run.id,status:'done',order:0,text:'检查构建结果。'},
@@ -16,7 +17,14 @@ export default async function metrics(review) {
         id:run.id, durationMs:21000, running:false, outputTokens:100, toolMs:18000,
         usage:{input:1200,cacheRead:420,cacheWrite:12,cost:0.005},
         generation:{samples:1,firstTokenTotalMs:1000,decodeMs:2000,decodedTokens:100},
-      }} };
+      }}, details: {
+        total:2,
+        context:{usage:{tokens:32000,contextWindow:128000,percent:25},estimate:{system:1200,messages:18000,tools:9200,attachments:3600},compaction:{before:98000,nextInput:26341}},
+        turns:[{run,ordinal:2,trigger:'user',toolMs:18000,cost:0.005,tokens:{input:1200,output:100,cacheRead:420,cacheWrite:12,total:1732},
+          stepCount:4,steps:[{kind:'user'},{kind:'assistant',label:'test-model',durationMs:3000,firstTokenMs:1000,tokens:{input:1200,cacheRead:420,cacheWrite:12,output:100},cost:0.005},{kind:'retry',label:'1'},{kind:'tool',label:'bash',durationMs:18000}]},
+          {run:{...run,id:'background',status:'failed'},ordinal:1,trigger:'background',stepCount:1,steps:[{kind:'background'}]}]
+      } };
+    fixture.sessionStats.details.turns[0].run.generation = fixture.sessionStats.timing.latestRun.generation;
     fixture.emitAgent({...structuredClone(snapshot),type:'ready'});
     fixture.emitAgent({type:'status',status:'idle'});
   })()`);
@@ -25,11 +33,24 @@ export default async function metrics(review) {
   await review.waitFor('Boolean(document.querySelector(".pd-metrics-panel"))');
   await review.assert('["50 t/s","18 s","4.8 t/s","1,200","420","0.005"].every(t => document.querySelector(".pd-metrics-panel").textContent.includes(t))', 'Panel separates decode, tools, wall speed and per-run usage');
   await review.screenshot('metrics');
+  await review.click('.pd-metrics-panel .pd-metrics-explore');
+  await review.waitFor('document.querySelectorAll(".pd-stat-summary").length === 2');
+  await review.click('.pd-stat-summary');
+  await review.waitFor('document.querySelectorAll(".pd-stat-trace li").length === 4');
+  await review.screenshot('metrics-trace');
+  await review.assert('new Set(Array.from(document.querySelectorAll(".pd-stat-bar i"), i => getComputedStyle(i).backgroundColor).filter(color => color !== "rgba(0, 0, 0, 0)")).size === 4', 'Context size legend colors are all present');
+  await review.assert('["自动重试","32,000","26,341","后台通知","50 t/s"].every(t => document.querySelector(".pd-stats-page").textContent.includes(t))', 'The trace and estimates expose observed data');
   await review.key('Escape');
-  await review.waitFor('!document.querySelector(".pd-metrics-panel")');
+  await review.waitFor('!document.querySelector(".pd-stats-page")');
   await review.viewport(450, 630);
   await review.click('.pd-metrics-trigger');
   await review.waitFor('Boolean(document.querySelector(".pd-metrics-panel"))');
   await review.assert('(() => {const r = document.querySelector(".pd-metrics-panel").getBoundingClientRect(); return r.top>=0 && r.left>=0 && r.right<=innerWidth && r.bottom<=innerHeight})()', 'Panel fits a narrow window');
   await review.screenshot('metrics-narrow');
+  await review.click('.pd-metrics-panel .pd-metrics-explore');
+  await review.waitFor('document.querySelectorAll(".pd-stat-summary").length === 2');
+  await review.click('.pd-stat-summary');
+  await review.waitFor('document.querySelectorAll(".pd-stat-trace li").length === 4');
+  await review.assert('(() => {const r = document.querySelector(".pd-stat-scroll"); return r.scrollWidth <= r.clientWidth && r.getBoundingClientRect().bottom <= innerHeight})()', 'Narrow traces scroll vertically');
+  await review.screenshot('metrics-trace-narrow');
 }

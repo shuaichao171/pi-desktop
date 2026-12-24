@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import type { UiBackgroundTask, UiBackgroundTaskStatus } from '@pidesktop/shared';
+import type { UiBackgroundTask, UiBackgroundTaskPolicy, UiBackgroundTaskStatus } from '@pidesktop/shared';
+import { BackgroundTaskLog, BackgroundTaskSettings } from './BackgroundTaskDetails';
 import {
 	backgroundTaskCommandPreview,
 	backgroundTaskDisplayName,
@@ -65,6 +66,12 @@ function formatSummaryText(summary: ReturnType<typeof summarizeBackgroundTasks>,
  * clears settled tasks after the user's notice timeout.
  */
 export function SummaryBackgroundTasks() {
+	const sessionId = useChatStore(s => s.sessionId);
+	const sessionPath = useChatStore(s => s.sessionPath);
+	return <SessionTasks key={JSON.stringify([sessionId, sessionPath])} />;
+}
+
+function SessionTasks() {
 	const { t } = useT();
 	const bridge = useChatStore((s) => s.bridge);
 	const cwd = useChatStore((s) => s.cwd);
@@ -79,6 +86,9 @@ export function SummaryBackgroundTasks() {
 	const stopBackgroundTask = useChatStore((s) => s.stopBackgroundTask);
 
 	const scope = backgroundTaskScope(cwd, sessionPath, sessionId);
+	const [policy, setPolicy] = useState<UiBackgroundTaskPolicy>();
+	const [history, setHistory] = useState(false);
+	const taskScope = sessionId ? { sessionId, sessionPath } : null;
 	const detailIdPrefix = useId();
 	const [openIds, setOpenIds] = useState<ReadonlySet<string>>(() => new Set());
 	const [stoppingIds, setStoppingIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -89,10 +99,13 @@ export function SummaryBackgroundTasks() {
 	const remainingRef = useRef<number | null>(null);
 	const countdownKeyRef = useRef<string>('');
 
-	const visible = useMemo(
+	const current = useMemo(
 		() => reconcileVisibleBackgroundTasks(backgroundTaskVisibilityFor(visibility, scope), backgroundTasks).visible,
 		[visibility, scope, backgroundTasks],
 	);
+	const hidden = backgroundTasks.length - current.length;
+	const showHistory = history && hidden > 0;
+	const visible = showHistory ? backgroundTasks : current;
 	const summary = useMemo(() => summarizeBackgroundTasks(visible), [visible]);
 
 	// Clear per-task stopping flags once tasks leave the running state or scope changes.
@@ -123,7 +136,7 @@ export function SummaryBackgroundTasks() {
 	}, [summary.running]);
 
 	const manualDetailOpen = openIds.size > 0;
-	const holdCountdown = hovered || focused || manualDetailOpen;
+	const holdCountdown = hovered || focused || manualDetailOpen || showHistory;
 
 	// Once every visible task has settled and been delivered, clear the completion
 	// notice automatically following the user's notice timeout (pauses on hover/focus).
@@ -159,7 +172,15 @@ export function SummaryBackgroundTasks() {
 		};
 	}, [countdownKey, autoDismissMs, holdCountdown, dismissBackgroundTasks]);
 
-	if (visible.length === 0) return null;
+	const controls = taskScope && (bridge?.backgroundTaskPolicy || (hidden > 0 && bridge?.readBackgroundTaskLog)) && (
+		<div className="pd-task-controls">
+			<BackgroundTaskSettings scope={taskScope} policy={policy} onChange={setPolicy} />
+			{hidden > 0 && bridge.readBackgroundTaskLog && <button type="button" onClick={() => setHistory(!showHistory)}>
+				{showHistory ? t('bgTasks.hideHistory') : t('bgTasks.history', { count: String(hidden) })}
+			</button>}
+		</div>
+	);
+	if (visible.length === 0) return controls || null;
 
 	const canStop = typeof bridge?.stopBackgroundTask === 'function';
 	const handleStop = async (taskId: string) => {
@@ -189,7 +210,7 @@ export function SummaryBackgroundTasks() {
 		return next;
 	});
 
-	const showAutoResumeHint = agentStatus === 'idle' && summary.running > 0;
+	const showAutoResumeHint = agentStatus === 'idle' && summary.running > 0 && (!policy || policy.mode === 'auto');
 
 	return (
 		<section
@@ -213,7 +234,7 @@ export function SummaryBackgroundTasks() {
 							className="pd-summary-icon-btn pd-summary-tasks-dismiss"
 							aria-label={t('bgTasks.dismiss')}
 							title={t('bgTasks.dismiss')}
-							onClick={dismissBackgroundTasks}
+							onClick={() => { setHistory(false); dismissBackgroundTasks(); }}
 						>
 							<Icon name="close" width="14" height="14" />
 						</button>
@@ -221,6 +242,7 @@ export function SummaryBackgroundTasks() {
 				</span>
 			</div>
 			{showAutoResumeHint && <div className="pd-summary-tasks-hint">{t('bgTasks.autoResumeHint')}</div>}
+			{controls}
 			<ul className="pd-summary-tasks-list">
 				{visible.map((task, index) => {
 					const name = backgroundTaskDisplayName(task);
@@ -267,7 +289,9 @@ export function SummaryBackgroundTasks() {
 							</div>
 							{task.status !== 'running' && !task.delivered && (
 								<div className="pd-summary-task-pending">{t(task.notification === 'queued' ? 'bgTasks.queuedDelivery'
-									: task.notification === 'cancelled' ? 'bgTasks.cancelledDelivery' : 'bgTasks.pendingDelivery')}</div>
+									: task.notification === 'cancelled' ? 'bgTasks.cancelledDelivery'
+									: task.notification === 'notified' ? 'bgTasks.notified'
+									: policy?.mode === 'paused' ? 'bgTasks.paused' : 'bgTasks.pendingDelivery')}</div>
 							)}
 							{open && (
 								<div id={detailId} className="pd-summary-task-detail">
@@ -277,6 +301,7 @@ export function SummaryBackgroundTasks() {
 										{task.status === 'running' && task.pid > 0 && <span>PID <code>{task.pid}</code></span>}
 										{task.logFile && <span>{t('bgTasks.logFile')} <code>{task.logFile}</code></span>}
 									</div>
+									{taskScope && task.logFile && <BackgroundTaskLog scope={taskScope} task={task} />}
 								</div>
 							)}
 						</li>
@@ -289,5 +314,6 @@ export function SummaryBackgroundTasks() {
 
 /** The same list above the composer, for windows that never show the summary. */
 export function CompactBackgroundTasks() {
-	return <div className="pd-summary-card pd-compact-tasks"><SummaryBackgroundTasks /></div>;
+	const hasTasks = useChatStore(s => s.backgroundTasks.length > 0);
+	return <div className="pd-summary-card pd-compact-tasks">{hasTasks && <SummaryBackgroundTasks />}</div>;
 }

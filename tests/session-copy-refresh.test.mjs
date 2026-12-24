@@ -124,13 +124,16 @@ test('renaming from an outdated copy keeps the turns another window added', asyn
   assert.equal((await service.listSessions(cwd)).find((session) => session.path === path).name, 'Renamed');
 });
 
+const moveId = crypto.randomUUID();
+const commit = { moveId, action: 'commit' }, rollback = { moveId, action: 'rollback' };
+
 test('a turn written after a move snapshot prevents retiring the source even without side chats', async t => {
   const { service, cwd, path, elsewhere, otherHostWrites, branchOnDisk } = await harness(t);
   await service.init({ cwd, sessionPath: path });
-  const target = await service.relocateSession(path, cwd, elsewhere);
+  const target = await service.relocateSession(path, cwd, elsewhere, moveId);
   await service.init({ cwd: elsewhere, sessionPath: target });
   otherHostWrites(2);
-  await assert.rejects(service.prepareSessionDeletion(path, cwd), /原会话已更新/);
+  await assert.rejects(service.prepareSessionDeletion(path, cwd, commit), /原会话已更新/);
   assert.deepEqual(branchOnDisk(), ['Q1', 'A1', 'Q2', 'A2']);
   assert.ok(existsSync(target));
 });
@@ -149,12 +152,12 @@ test('a missing or damaged destination never authorizes retirement of the origin
   for (const change of ['missing', 'truncated', 'replaced']) await t.test(change, async t => {
     const { service, cwd, elsewhere, path, branchOnDisk } = await harness(t);
     await service.init({ cwd, sessionPath: path });
-    const target = await service.relocateSession(path, cwd, elsewhere);
+    const target = await service.relocateSession(path, cwd, elsewhere, moveId);
     await service.init({ cwd: elsewhere, sessionPath: target });
     const copied = readFileSync(target, 'utf8');
     if (change === 'missing') unlinkSync(target);
     else writeFileSync(target, change === 'truncated' ? copied.slice(0, copied.indexOf('\n') + 1) : copied.replace('Q1', 'Q2'));
-    await assert.rejects(service.prepareSessionDeletion(path, cwd), /副本/);
+    await assert.rejects(service.prepareSessionDeletion(path, cwd, commit), /副本/);
     assert.deepEqual(branchOnDisk(), ['Q1', 'A1']);
   });
 });
@@ -162,10 +165,10 @@ test('a missing or damaged destination never authorizes retirement of the origin
 test('new entries on the moved copy are allowed, but its writer is reserved until source removal finishes', async t => {
   const { service, cwd, elsewhere, path } = await harness(t);
   await service.init({ cwd, sessionPath: path });
-  const target = await service.relocateSession(path, cwd, elsewhere);
+  const target = await service.relocateSession(path, cwd, elsewhere, moveId);
   await service.init({ cwd: elsewhere, sessionPath: target });
   await service.renameSession(target, 'Moved', elsewhere);
-  await service.prepareSessionDeletion(path, cwd);
+  await service.prepareSessionDeletion(path, cwd, commit);
   try {
     await assert.rejects(service.renameSession(target, 'During retirement', elsewhere), /正在写入/);
   } finally { await service.releaseSessionDeletion(path, false); }
@@ -176,10 +179,11 @@ test('cancelling a move never discards a destination updated by another viewer o
   for (const change of ['new target entry', 'missing source']) await t.test(change, async t => {
     const { service, cwd, elsewhere, path } = await harness(t);
     await service.init({ cwd, sessionPath: path });
-    const target = await service.relocateSession(path, cwd, elsewhere);
+    const target = await service.relocateSession(path, cwd, elsewhere, moveId);
     if (change === 'new target entry') await service.renameSession(target, 'Kept', elsewhere);
     else unlinkSync(path);
-    await assert.rejects(service.prepareSessionDeletion(target, elsewhere), /副本/);
+    await assert.rejects(service.prepareSessionDeletion(target, elsewhere, rollback), /副本/);
+    await assert.rejects(service.prepareSessionDeletion(target, elsewhere, rollback), /状态已变化/);
     assert.ok(existsSync(target));
     await service.renameSession(target, 'Available after failure', elsewhere);
   });

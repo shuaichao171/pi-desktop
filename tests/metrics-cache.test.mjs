@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { AgentSession, SessionManager } from '@earendil-works/pi-coding-agent';
+import { CONVERSATION_RUN_ENTRY } from '../packages/agent/src/conversationRuns.ts';
+import { SessionMetricsCache } from '../packages/agent/src/metricsCache.ts';
+import { statsDetails, statsPage } from '../packages/agent/src/metricsDetails.ts';
+import { sessionTiming } from '../packages/agent/src/sessionMetrics.ts';
+
+const usage = { input:11, output:5, cacheRead:13, cacheWrite:17, totalTokens:46, cost:{ total:0.004 } };
+const reply = () => ({ role:'assistant', provider:'example', api:'test', model:'model', timestamp:1234, content:[{type:'toolCall',name:'read',id:'tool',arguments:{}}], usage, stopReason:'toolUse' });
+const user = () => ({ role:'user', content:'private text', timestamp:1000 });
+const run = (id, time = 1000) => ({ id, startedAt:time, finishedAt:null, status:'running' });
+const mark = (manager, value) => manager.appendCustomEntry(CONVERSATION_RUN_ENTRY, { version:1, run:value });
+const finish = (manager, value) => mark(manager, { ...value, status:'completed', finishedAt:value.startedAt + 500 });
+
+test('stats reads fold the exact SDK suffix, reuse idle and running samples, and rebuild after branching', () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  let scans = 0, branches = 0;
+  const original = manager.getBranch.bind(manager);
+  manager.getBranch = () => { branches++; return original(); };
+  const session = { sessionManager:manager, sessionId:manager.getSessionId(), getContextUsage() {},
+    getSessionStats() { scans++; return AgentSession.prototype.getSessionStats.call(this); } };
+  const cache = new SessionMetricsCache();
+  function check(live = null, now = 6000) {
+    const observed = cache.read(session, live, now);
+    const { contextUsage, sessionFile, ...expected } = AgentSession.prototype.getSessionStats.call(session);
+    assert.deepEqual(observed, { ...expected, timing:sessionTiming(original(), live, now) });
+    observed.tokens.input++;
+    if (observed.timing.latestRun) observed.timing.latestRun.outputTokens++;
+  }
+  check();
+  const a = run('first');
+  mark(manager, a);
+  manager.appendMessage(user());
+  check(a, 1000);
+  check(a, 1100);
+  manager.appendMessage(reply());
+  check(a, 1200);
+  manager.appendMessage({ role:'toolResult', toolName:'read', toolCallId:'tool', durationMs:5, content:[], isError:false, timestamp:1300, usage });
+  finish(manager, a);
+  const root = manager.getLeafId();
+  check();
+  const next = run('second', 3000);
+  mark(manager, next);
+  manager.appendMessage(user()); manager.appendMessage(reply());
+  check(next, 3100);
+  check(next, 3300);
+  finish(manager, next);
+  manager.appendUsage('test', 'example', 'model', usage);
+  check();
+  for (let i = 0; i < 10; ++i) check();
+  assert.deepEqual([scans,branches], [1,1]);
+  manager.branch(root);
+  check();
+  assert.deepEqual([scans,branches], [2,2]);
+  manager.appendMessage(user());
+  check();
+  manager.branch(root);
+  manager.appendMessage(user());
+  check();
+  assert.deepEqual([scans,branches], [3,3]);
+});
+
+test('statistics page older turns and steps by stable turn id without returning input, logs or tool arguments', () => {
+  const m = SessionManager.inMemory(process.cwd());
+  for (let n = 1; n <= 18; n++) {
+    const current = run('r'+n);
+    mark(m,current);
+    m.appendMessage({ ...user(), desktopBackgroundNotificationId:'bg-notice-1' });
+    m.appendMessage(reply());
+    for (let i = 0;i < 60;i++) m.appendMessage({role:'toolResult',toolName:'read',toolCallId:'tool'+i,durationMs:9,content:[{type:'text',text:'private log'}],isError:false,timestamp:1000});
+    finish(m,current);
+  }
+  const page = statsPage(m.getBranch(), null, { trace:'r18' });
+  assert.equal(page.total,18);
+  assert.equal(page.turns.length,16);
+  assert.equal(page.turns[0].trigger,'background');
+  assert.equal(page.turns[0].toolMs,540);
+  assert.equal(page.turns[0].steps.length,60);
+  assert.equal(page.turns[0].tokens.total,46);
+  assert.equal(page.turns[1].steps,undefined);
+  assert.doesNotMatch(JSON.stringify(page),/private|arguments/);
+  assert.equal(statsPage(m.getBranch(), null, { trace:'r18',stepOffset:60 }).turns[0].steps.length,2);
+  assert.deepEqual(statsPage(m.getBranch(),null,{before:page.before}).turns.map(t => t.ordinal), [2,1]);
+  assert.throws(() => statsPage(m.getBranch(),null,{before:'stale'}), /分支/);
+});
+
+test('detailed context counts only selected input, splits user attachments and reports first measured post-compaction input', () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  manager.appendCompaction('summary', null, 1600);
+  const session = {
+    sessionManager:manager, sessionId:manager.getSessionId(), sessionFile:undefined, systemPrompt:'abcdefghi',
+    messages:[{ ...user(),content:'abcd----attachment' }, { role:'toolResult',content:[{type:'text',text:'tool output'}] }],
+  };
+  const request = { sessionId:session.sessionId, sessionPath:null };
+  const usage = { tokens:null, percent:null, contextWindow:12000 };
+  const read = () => statsDetails(session,null,request,usage,'----').context;
+  assert.deepEqual(read().estimate, { system:3, messages:1, attachments:4, tools:3 });
+  assert.deepEqual(read().compaction, { before:1600 });
+  manager.appendMessage({...reply(),stopReason:'error'});
+  assert.deepEqual(read().compaction, { before:1600 });
+  manager.appendMessage(reply());
+  assert.deepEqual(read().compaction, { before:1600,nextInput:41 });
+  assert.equal(statsDetails(session,null,request,undefined,'----').context, undefined, 'no Pi context estimates for ACP');
+});

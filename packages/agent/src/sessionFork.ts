@@ -203,6 +203,7 @@ export async function writeForkedSessionFile(options: {
 	entries: readonly SessionEntry[];
 	name?: string;
 	version?: number;
+	sourceHeader?: SessionHeader | null;
 }): Promise<string> {
 	const resolvedCwd = resolve(options.targetCwd);
 	const dir = options.sessionDir ?? SessionManager.create(resolvedCwd).getSessionDir();
@@ -211,9 +212,12 @@ export async function writeForkedSessionFile(options: {
 	const timestamp = new Date().toISOString();
 	const fileTimestamp = timestamp.replace(/[:.]/g, '-');
 	const targetPath = join(dir, `${fileTimestamp}_${newSessionId}.jsonl`);
+	const origin = options.sourceHeader && 'legacyPresentedWorkspace' in options.sourceHeader
+		? options.sourceHeader.legacyPresentedWorkspace : undefined;
 	const header: SessionHeader = {
 		type: 'session',
 		version: options.version ?? CURRENT_SESSION_VERSION,
+		...(typeof origin === 'string' && { legacyPresentedWorkspace: origin }),
 		id: newSessionId,
 		timestamp,
 		cwd: resolvedCwd,
@@ -253,5 +257,6 @@ export async function forkSessionFileFromDisk(
 		entries: allEntries,
 		name: options?.name,
 		version: header.version,
+		sourceHeader: header,
 	});
 }

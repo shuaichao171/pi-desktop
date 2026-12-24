@@ -438,7 +438,7 @@ export function renameWorkbenchTabPaths(state: WorkbenchTabsState, cwd: string, 
 		const { resolvedPath: _resolvedPath, ...rest } = item;
 		return {
 			...rest, title: fileTabTitle(path), ...(item.path ? { path } : {}),
-			...(target ? { target: { cwd: target.cwd, path, ...(target.line ? { line: target.line } : {}), ...(target.column ? { column: target.column } : {}) } } : {}),
+			...(target ? { target: { cwd: target.cwd, path, ...(target.presented ? { presented: true as const } : {}), ...(target.line ? { line: target.line } : {}), ...(target.column ? { column: target.column } : {}) } } : {}),
 		};
 	});
 	return changed ? { ...state, tabs } : state;

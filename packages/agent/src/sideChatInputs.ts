@@ -1,4 +1,5 @@
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { getAgentDir, SessionManager } from '@earendil-works/pi-coding-agent';
 import type { UiInputScope } from '../../shared/src/inputFeatures.ts';
@@ -24,6 +25,22 @@ function inputs() {
 		if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('侧边聊天输入存储目录无效');
 	}
 	return { store: new AttachmentStore(attachments), queues };
+}
+
+export function reserveSideChatInputs(scope: UiInputScope): () => void {
+	sideIdentity(scope);
+	return inputs().store.reserveSideInputs(scope);
+}
+
+export function sideChatInputDigest(scope: UiInputScope): string {
+	sideIdentity(scope);
+	const { store, queues } = inputs();
+	const file = join(queues, inputScopeKey(scope) + '.json');
+	const info = lstatSync(file, { throwIfNoEntry: false });
+	if (info && !info.isFile()) throw new Error('侧边聊天输入队列无效');
+	const hash = createHash('sha256').update(store.scopeDigest(scope));
+	if (info) hash.update('queue').update(readFileSync(file));
+	return hash.digest('hex');
 }
 
 /** Copy a closed side chat's draft and queue before publishing its new parent. */

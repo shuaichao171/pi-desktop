@@ -8,6 +8,26 @@
 
 export type UiBackgroundTaskStatus = 'running' | 'completed' | 'failed';
 
+export interface UiBackgroundTaskScope {
+  sessionId: string;
+  sessionPath: string | null;
+}
+
+export interface UiBackgroundTaskLogRequest extends UiBackgroundTaskScope {
+  taskId: string;
+}
+
+export interface UiBackgroundTaskLog {
+  text: string;
+  bytes: number;
+  truncated: boolean;
+}
+
+export interface UiBackgroundTaskPolicy {
+  mode: 'auto' | 'notify' | 'paused';
+  maxWakes: number;
+}
+
 export interface UiBackgroundTask {
   taskId: string;
   command: string;
@@ -26,5 +46,5 @@ export interface UiBackgroundTask {
   /** True once the completion notification has been delivered back into the conversation. */
   delivered?: boolean;
   /** An accepted notification can still be waiting in the input queue, or explicitly removed. */
-  notification?: 'queued' | 'cancelled';
+  notification?: 'queued' | 'cancelled' | 'notified';
 }

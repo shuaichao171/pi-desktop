@@ -29,7 +29,12 @@ test('real SDK preserves whole runs across token waits, tool turns, follow-up co
   f.session.agent.streamFunction = async () => {
     const index = calls++, message = responses[index]; assert.ok(message);
     if (index === 0) { firstStarted.resolve(); await first.promise; } if (index === 2) { thirdStarted.resolve(); await third.promise; }
-    return { async *[Symbol.asyncIterator]() { yield { type: 'done', reason: message.stopReason, message }; }, async result() { return message; } };
+    return { async *[Symbol.asyncIterator]() {
+      yield { type: 'start', partial: message };
+      yield { type: 'text_delta', delta: message.content[0].text, partial: message, contentIndex: 0 };
+      await tick();
+      yield { type: 'done', reason: message.stopReason, message };
+    }, async result() { return message; } };
   };
   const before = Date.now(); await f.service.prompt('Inspect local file'); await firstStarted.promise;
   const initial = f.service.getSnapshot(), runId = initial.runs[0].id, path = initial.sessionPath;
@@ -54,10 +59,20 @@ test('real SDK preserves whole runs across token waits, tool turns, follow-up co
   assert.equal(stats.timing.durationMs, finished.runs.reduce((sum, run) => sum + run.finishedAt - run.startedAt, 0));
   assert.equal(stats.timing.latestRun.id, finished.runs[1].id);
   assert.equal(stats.timing.latestRun.outputTokens, 1, 'latest task speed excludes previous tool turns');
+  assert.equal(stats.timing.latestRun.generation?.samples, 1, 'follow-up handoff preserves the new turn_start');
   assert.doesNotMatch(JSON.stringify(f.service.getSessionTree()), /pi-desktop:conversation-run/);
   assert.equal((await readFile(path, 'utf8')).split('\n').filter(line => line.includes('pi-desktop:conversation-run-v1')).length, 4);
   await f.service.dispose(); f.service = new f.AgentService(); await f.service.init({ cwd: f.cwd, sessionPath: path });
   assert.deepEqual(f.service.getSnapshot().runs, finished.runs); assert.deepEqual(f.service.getSnapshot().messages.map(message => message.runId), finished.messages.map(message => message.runId));
+  const detailsRequest = { sessionId: f.service.getSnapshot().sessionId, sessionPath: path, trace: finished.runs[1].id };
+  const trace = f.service.getSessionStats(detailsRequest).details;
+  assert.equal(trace.total, 2);
+  assert.equal(trace.turns[0].steps[1].kind, 'assistant');
+  assert.ok(trace.turns[0].steps[1].firstTokenMs >= 0);
+  assert.equal(trace.turns[1].steps, undefined);
+  assert.equal(trace.turns[0].tokens.output, 1);
+  assert.ok(f.service.getSessionStats({ ...detailsRequest, trace: undefined }).details.context.estimate.messages > 0);
+  assert.throws(() => f.service.getSessionStats({ ...detailsRequest, sessionPath:'stale' }), /会话/);
 });
 
 test('native present tool retains only successful declarations across JSONL restart', async t => {
@@ -99,6 +114,10 @@ test('native present tool retains only successful declarations across JSONL rest
   f.service = new f.AgentService();
   await f.service.init({ cwd: destination, sessionPath: moved });
   assert.deepEqual(f.service.getSnapshot().activities[1].presentedFiles, unavailable);
+  // Legacy deliveries have only the origin from the moved file's header.
+  await writeFile(moved, (await readFile(moved, 'utf8')).replace(/,"presentedWorkspace":"[a-f0-9]+"/g, ''));
+  const fork = await f.service.forkSession(moved, destination);
+  assert.deepEqual((await f.service.peekSession(destination, fork)).activities[1].presentedFiles, unavailable);
 });
 
 test('SDK cancellation and failed requests finish accurately; handled commands never leave a running timer', async t => {
@@ -238,6 +257,9 @@ test('an SDK automatic retry keeps its start time and completes only after the s
   const runs = events.filter(event => event.type === 'run').map(event => event.run);
   assert.equal(runs.length, 2); assert.equal(runs[0].status, 'running'); assert.equal(runs[1].status, 'completed');
   assert.equal(runs[0].id, runs[1].id); assert.equal(runs[0].startedAt, runs[1].startedAt);
+  const { sessionId, sessionPath } = f.service.getSnapshot();
+  const steps = f.service.getSessionStats({ sessionId, sessionPath, trace: runs[1].id }).details.turns[0].steps;
+  assert.ok(steps.some(step => step.kind === 'retry' && step.label === '1'));
 });
 
 test('a failure before any user or assistant event survives restart only as the latest unanchored summary', async t => {

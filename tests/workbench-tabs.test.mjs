@@ -33,6 +33,8 @@ test('presented files and HTML tabs stay distinct from same-name links with exte
 		const delivered = open(original, { ...target, presented: true });
 		assert.notEqual(getActiveWorkbenchTab(original).target.presented, true);
 		assert.deepEqual(getActiveWorkbenchTab(delivered).target, { cwd: target.cwd, path, presented: true });
+		const renamed = renameWorkbenchTabPaths(delivered, target.cwd, path, 'moved/' + path);
+		assert.deepEqual(getActiveWorkbenchTab(renamed).target, { cwd: target.cwd, path: 'moved/' + path, presented: true });
 	}
 });
 

@@ -289,6 +289,9 @@ export function installModelSettingsFixture(options = {}) {
     getHistoryPage: (offset, limit) => ({ offset, limit, total: state.snapshot.historyTotal, messages: [], activities: [], runs: [] }),
     getSessionTree: () => [],
     stopBackgroundTask: () => false,
+    backgroundTaskPolicy: (_scope, change) => change ?? { mode: 'auto', maxWakes: 20 },
+    readBackgroundTaskLog: () => ({ text: '', bytes: 0, truncated: false }),
+    openBackgroundTaskLog: () => undefined,
     getProjectsDirectory: () => 'C:\\Users\\review\\Projects',
     listWorkspaceEntries: (relativePath = '') => clone(state.workspaceEntries[relativePath] ?? []),
     // Scenarios that only mock listWorkspaceEntries still list their rows: one page over that listing.

@@ -4,6 +4,7 @@ import type { UiSessionStats } from '@pidesktop/shared';
 import { useT } from '../i18n';
 import { useChatStore } from '../store';
 import { Icon } from './Icons';
+import { SessionMetricsDialog } from './SessionMetricsDialog';
 
 function formatTokens(value: number, locale: string): string {
 	if (value >= 1_000_000) return `${(value / 1_000_000).toLocaleString(locale, { maximumFractionDigits: 2 })}M`;
@@ -17,6 +18,7 @@ export function SessionInfoPanel({ returnFocus, onClose }: { returnFocus: HTMLEl
 	const bridge = useChatStore((s) => s.bridge);
 	const sessionId = useChatStore((s) => s.sessionId);
 	const [stats, setStats] = useState<UiSessionStats | null>(null);
+	const [explore, setExplore] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const ref = useRef<HTMLDialogElement>(null);
 	const titleId = useId();
@@ -67,6 +69,8 @@ export function SessionInfoPanel({ returnFocus, onClose }: { returnFocus: HTMLEl
 				<h3>{t('chat.stats.cost')}</h3>
 				{row(t('chat.stats.cost'), stats.cost.toLocaleString(locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 4 }))}
 			</section>
+			<button type="button" className="pd-metrics-explore" onClick={() => setExplore(true)}>{t('metrics.explore')}</button>
+			{explore && <SessionMetricsDialog onClose={() => setExplore(false)} />}
 		</div> : !error && <p className="pd-session-info-error" role="status">{t('chat.stats.loading')}</p>}
 	</dialog>, document.body);
 }
