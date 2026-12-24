@@ -1344,6 +1344,7 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'metrics.samples': { 'zh-CN': '已测量 {count} 次流式响应。并行工具分别计时。', 'en-US': 'Based on {count} timed streams. Parallel tools are timed individually.' },
   'metrics.runTokens': { 'zh-CN': '本轮模型用量', 'en-US': 'Model usage this run' },
   'metrics.sessionTokens': { 'zh-CN': '会话累计用量', 'en-US': 'Session usage' },
+  'metrics.partialUsage': { 'zh-CN': '部分记录缺少用量或费用，≥ 表示已知小计。', 'en-US': 'Some usage or costs are missing. ≥ marks a known subtotal.' },
   'metrics.estimatedCost': { 'zh-CN': '预估费用', 'en-US': 'Estimated cost' },
   'settings.metrics.tokens': { 'zh-CN': '输入 / 输出 Token', 'en-US': 'Input / output tokens' },
   'settings.metrics.duration': { 'zh-CN': '会话时间', 'en-US': 'Session time' },

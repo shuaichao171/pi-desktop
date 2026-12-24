@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { copyFile, constants, lstat, mkdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -39,9 +39,11 @@ async function output(message: { content: unknown; details?: unknown }, agentDir
 	if (object(record) && typeof record.id === 'string' && /^[0-9a-f-]{36}$/.test(record.id)) {
 		const root = directory(agentDir), path = join(root, record.id + '.log');
 		try {
-			const info = await lstat(path);
-			if (info.isFile() && info.size === record.bytes && info.size <= MAX_ARCHIVE && (await lstat(root)).isDirectory()) {
-				return { text: '', path, revision: [path, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(':'), partial: false };
+			const info = await lstat(path, { bigint: true });
+			if (info.isFile() && Number(info.size) === record.bytes && info.size <= MAX_ARCHIVE && (await lstat(root)).isDirectory()) {
+				// Keep the path and filesystem identifiers out of renderer responses.
+				const revision = createHash('sha256').update([path, info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':')).digest('hex');
+				return { text: '', path, revision, partial: false };
 			}
 		} catch { /* Imported sessions may contain only the SDK preview. */ }
 	}
@@ -85,7 +87,7 @@ function safeStart(text: string, index: number) {
 }
 
 /** UTF-16 offsets match renderer ranges. Keep the overlap when a match spans stream chunks. */
-async function readWindow(source: Output, offset: number, pattern: RegExp | undefined, size: number, current: () => boolean) {
+async function readWindow(source: Output, offset: number, pattern: RegExp | undefined, size: number, current: () => boolean, before?: number) {
 	// Read one preceding code unit to preserve a surrogate pair on backwards paging.
 	let buffer = '', start = Math.max(0, offset - (pattern ? 65 : 1)), hit: number | undefined;
 	for await (const piece of chunks(source, start)) {
@@ -109,10 +111,15 @@ async function readWindow(source: Output, offset: number, pattern: RegExp | unde
 	}
 	if (pattern && hit === undefined) return { text: '', offset, match: undefined, next: undefined };
 	if (!pattern && start < offset) {
-		const discard = safeStart(buffer, offset - start);
+		// For a backwards page keep the right edge fixed. A split pair belongs
+		// to the earlier page in its entirety, otherwise a character is skipped.
+		const skip = offset - start;
+		const boundary = safeStart(buffer, skip);
+		const discard = before !== undefined && boundary < skip ? skip + 1 : boundary;
 		buffer = buffer.slice(discard);
 		start += discard;
 	}
+	if (before !== undefined) size = Math.min(size, before - start);
 	const end = buffer.length > size && /[\uD800-\uDBFF]/.test(buffer.charAt(size - 1)) ? size - 1 : size;
 	return { text: buffer.slice(0, end), offset: start, match: hit, next: buffer.length > end ? start + end : undefined };
 }
@@ -177,7 +184,8 @@ function selectOutput(entries: SessionEntry[], request: UiOutputRequest) {
 
 function verifySource(request: UiOutputRequest, source: Output, current: () => boolean) {
 	if (!current()) throw new Error('会话已切换');
-	if (request.expectedPartial !== undefined && source.partial !== request.expectedPartial) {
+	if (request.expectedPartial !== undefined && source.partial !== request.expectedPartial ||
+		request.expectedRevision !== undefined && source.revision !== request.expectedRevision) {
 		throw new Error('日志副本已变化，请返回列表重新打开');
 	}
 }
@@ -186,10 +194,13 @@ export async function sessionOutput(manager: SessionManager, agentDir: string, r
 	const { id, message } = selectOutput(manager.getBranch(), request);
 	const source = await output(message, agentDir);
 	verifySource(request, source, current);
-	const offset = request.offset ?? 0;
+	const before = request.before;
+	if (before !== undefined && (!Number.isSafeInteger(before) || before < 1 || request.offset !== undefined || request.query)) throw new Error('日志位置无效');
+	const offset = before === undefined ? request.offset ?? 0 : Math.max(0, before - PAGE);
 	if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('日志位置无效');
-	const part = await readWindow(source, offset, literal(request.query), PAGE, current);
-	return { ...part, entryId: id, tool: message.toolName, partial: source.partial };
+	const part = await readWindow(source, offset, literal(request.query), PAGE, current, before);
+	if (source.path && (await output(message, agentDir)).revision !== source.revision) throw new Error('日志副本已变化，请返回列表重新打开');
+	return { ...part, entryId: id, tool: message.toolName, partial: source.partial, revision: source.revision };
 }
 
 export async function exportOutput(manager: SessionManager, agentDir: string, request: UiOutputRequest, destination: string, current = () => true): Promise<void> {

@@ -10,7 +10,7 @@ import { RecoveryList } from './RecoveryList';
 import './sessionRecords.css';
 
 const errorText = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
-const CHUNK = 32768;
+const COPY_LIMIT = 8 * 1024 * 1024;
 
 function highlighted(text: string, query: string, position?: number) {
 	if (!query) return text;
@@ -35,21 +35,21 @@ function OutputReader({ request, initialQuery, back }: { request: UiOutputReques
 		catch (error) { if (generation.current === seq) setNotice(errorText(error)); }
 		finally { if (generation.current === seq) setBusy(false); }
 	}
-	function read(offset: number, needle = '') {
+	const source = page ? { sessionPath: request.sessionPath, entryId: page.entryId, expectedPartial: page.partial, expectedRevision: page.revision } : request;
+	function read(offset: number, needle = '', backwards = false) {
 		void run(async () => {
 			if (!bridge?.getSessionOutput) throw new Error(en ? 'Log unavailable' : '无法读取日志');
 			const seq = generation.current;
-			const key = page ? { sessionPath: request.sessionPath, entryId: page.entryId, expectedPartial: page.partial } : request;
-			let result = await bridge.getSessionOutput({ ...key, offset, query: needle });
+			let result = await bridge.getSessionOutput(backwards ? { ...source, before: offset } : { ...source, offset, query: needle });
 			if (seq !== generation.current) return;
 			if (needle && result.match === undefined && offset > 0) {
-				result = await bridge.getSessionOutput({ ...key, offset: 0, query: needle });
+				result = await bridge.getSessionOutput({ ...source, offset: 0, query: needle });
 				if (seq !== generation.current) return;
 			}
 			if (needle && result.match === undefined) {
 				setNotice(en ? 'No matches' : '没有匹配结果');
 				if (page) return;
-				result = await bridge.getSessionOutput({ ...key, offset: 0 });
+				result = await bridge.getSessionOutput({ ...source, offset: 0 });
 			}
 			if (seq !== generation.current) return;
 			setSelected(result.match === undefined ? '' : needle);
@@ -71,9 +71,11 @@ function OutputReader({ request, initialQuery, back }: { request: UiOutputReques
 		let offset: number | undefined = 0;
 		const seq = generation.current;
 		while (offset !== undefined) {
-			if (offset >= 8 * 1024 * 1024) throw new Error(en ? 'Use Export for logs over 8M characters.' : '日志超过 800 万字符，请使用导出。');
-			const part: UiOutputPage = await bridge.getSessionOutput({ sessionPath: request.sessionPath, entryId: page.entryId, offset, expectedPartial: page.partial });
+			const part: UiOutputPage = await bridge.getSessionOutput({ ...source, offset });
 			if (generation.current !== seq) return;
+			if (offset + part.text.length > COPY_LIMIT || part.next !== undefined && part.next >= COPY_LIMIT) {
+				throw new Error(en ? 'Use Export for logs over 8M characters.' : '日志超过 800 万字符，请使用导出。');
+			}
 			parts.push(part.text);
 			offset = part.next;
 		}
@@ -87,7 +89,7 @@ function OutputReader({ request, initialQuery, back }: { request: UiOutputReques
 			<span className="pd-record-spacer" />
 			<button disabled={!page || busy} onClick={() => void run(copy)}>{en ? 'Copy all' : '复制全文'}</button>
 			<button disabled={!page || busy || !bridge?.exportSessionOutput} onClick={() => void run(async () => {
-				if (page && await bridge?.exportSessionOutput?.({ sessionPath: request.sessionPath, entryId: page.entryId, expectedPartial: page.partial })) setNotice(en ? 'Exported' : '已导出');
+				if (page && await bridge?.exportSessionOutput?.(source)) setNotice(en ? 'Exported' : '已导出');
 			})}>{en ? 'Export' : '导出'}</button>
 		</div>
 		<form className="pd-record-controls" onSubmit={event => {
@@ -102,7 +104,7 @@ function OutputReader({ request, initialQuery, back }: { request: UiOutputReques
 		<div className="pd-record-controls">
 			<span role="status">{busy ? (en ? 'Reading…' : '处理中…') : notice || (page ? (page.offset + 1).toLocaleString() + '–' + (page.offset + page.text.length).toLocaleString() : '')}</span>
 			<span className="pd-record-spacer" />
-			<button disabled={!page?.offset || busy} onClick={() => read(Math.max(0, (page?.offset ?? 0) - CHUNK))}>{en ? 'Previous' : '上一页'}</button>
+			<button disabled={!page?.offset || busy} onClick={() => page && read(page.offset, '', true)}>{en ? 'Previous' : '上一页'}</button>
 			<button disabled={page?.next === undefined || busy} onClick={() => read(page!.next!)}>{en ? 'Next' : '下一页'}</button>
 		</div>
 	</div>;

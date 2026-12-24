@@ -132,7 +132,7 @@ import { SessionFileChanges } from './fileChanges.ts';
 import { repeatToolGuardExtension } from './repeatToolGuard.ts';
 import { createPersonalizationService } from './personalization.ts';
 import { AttachmentStore } from './attachmentStore.ts';
-import { removeSideChats, reserveSideChatDirectory, SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
+import { relocatedTranscript, removeSideChats, reserveSideChatDirectory, SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
 import { listSessionMoveIssues, resolveSessionMoveIssue, SessionMoveJournal } from './sessionMoveJournal.ts';
 import { SessionRecovery } from './sessionRecovery.ts';
 import { readSessionTail } from './sessionTail.ts';
@@ -150,7 +150,7 @@ import { statsDetails } from './metricsDetails.ts';
 import { requestDesktopConfirmation } from './extensionApproval.ts';
 import { ExtensionWidgets } from './extensionWidgets.ts';
 import { toolResultThumbnail } from './toolResultThumbnail.ts';
-import { createPresentTool, presentationWorkspace, presentedFilesFromResult } from './presentFiles.ts';
+import { createPresentTool, presentedFilesFromResult } from './presentFiles.ts';
 export type { DesktopApprovalOptions } from './extensionApproval.ts';
 import { requireInputQueueScope, type UiInputQueue, type UiInputQueueScope, type UiInputQueueMutation, type UiInputReceipt, type UiNextInputRequest, type UiSubmitInput } from '../../shared/src/inputFeatures.ts';
 import type { UiSideQuestionAskRequest, UiSideQuestionAnswer } from '../../shared/src/sideQuestions.ts';
@@ -3803,8 +3803,8 @@ class SingleAgentService {
 				return;
 			}
 			case 'agent_settled': {
-				try { this.inputQueue?.recoverUnwrittenNotifications(); }
-				catch (error) { this.fireError('后台通知恢复失败，请重新打开会话。' + errorMessage(error)); }
+				try { this.inputQueue?.recoverDrainedInputs(); }
+				catch (error) { this.fireError('排队消息恢复失败，请重新打开会话。' + errorMessage(error)); }
 				const hadPendingAssistant = this.assistantId !== null;
 				this.finishInterruptedAssistant();
 				this.conversationRuns?.finish(hadPendingAssistant ? 'interrupted' : undefined);
@@ -4734,9 +4734,9 @@ export class AgentService {
 
 	/**
 	 * Move a conversation into another project: the transcript is copied into the
-	 * target project's session directory with the same file name, id and history;
-	 * only the header changes. The source is left for the desktop to delete once
-	 * the renderer has switched to the copy. A running conversation is refused.
+	 * target directory with the same name, id and history. Detach workspace-bound
+	 * runtime and rewind data. The desktop deletes the source after switching to
+	 * the copy. A running conversation is refused.
 	 */
 	async relocateSession(path: string, cwd: string, targetCwd: string, moveId: string = randomUUID()): Promise<string> {
 		if (typeof path !== 'string' || !path || path.length > 32768 || /[\u0000-\u001f\u007f]/.test(path)) throw new Error('会话路径无效');
@@ -4757,29 +4757,22 @@ export class AgentService {
 
 	private async copyForMove(path: string, cwd: string, targetCwd: string, assertAvailable: () => void, moveId: string): Promise<string> {
 		const text = await readFile(path, 'utf8');
-		const newline = text.indexOf('\n');
-		const header = JSON.parse(newline < 0 ? text : text.slice(0, newline)) as Record<string, unknown>;
-		if (header.type !== 'session' || typeof header.id !== 'string' || !header.id) throw new Error('会话文件缺少头信息');
-		backgroundTaskManager.assertMovable(header.id, dirname(path));
+		const { id: sessionId, contents: copy } = relocatedTranscript(text, cwd, resolve(targetCwd));
+		backgroundTaskManager.assertMovable(sessionId, dirname(path));
 		assertMovableInputQueue(join(getAgentDir(), 'desktop-inputs', 'queues'), { cwd, sessionPath: path });
 		const directory = SessionManager.create(targetCwd).getSessionDir();
 		await mkdir(directory, { recursive: true });
 		const target = join(directory, basename(path));
-		const body = newline < 0 ? '' : text.slice(newline + 1);
-		// Keep the original workspace for older deliveries without per-result metadata.
-		// The history itself stays byte-for-byte intact across repeated moves.
-		if (body.includes('"presentedFiles"')) header.legacyPresentedWorkspace ??= presentationWorkspace(cwd);
-		const copy = `${JSON.stringify({ ...header, cwd: resolve(targetCwd) })}\n${body}`;
 		if (existsSync(target)) throw Object.assign(new Error('EEXIST: 目标会话已存在，未覆盖原记录'), { code: 'EEXIST' });
 		if ([...this.sideChatMoves.values()].some(move => [move.source.path, move.target.path].some(item => sessionPathKey(item) === sessionPathKey(path)))) {
 			throw new Error('会话正在转移，请稍后重试');
 		}
 		const journal = new SessionMoveJournal({
-			id: moveId, sessionId: header.id, source: { cwd, path }, target: { cwd: targetCwd, path: target },
+			id: moveId, sessionId, source: { cwd, path }, target: { cwd: targetCwd, path: target },
 		});
 		let children: SideChatRelocation | undefined;
 		try {
-			children = await SideChatRelocation.prepare({ cwd, sessionId: header.id }, targetCwd);
+			children = await SideChatRelocation.prepare({ cwd, sessionId }, targetCwd);
 			try {
 				assertAvailable();
 				journal.update('copying', children.count);

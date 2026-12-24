@@ -721,14 +721,19 @@ export interface UiOutputRequest {
   sessionPath: string;
   /** Do not substitute a preview for a full file that disappeared during paging or export. */
   expectedPartial?: boolean;
+  /** Opaque archive revision from the initial read. */
+  expectedRevision?: string;
   entryId?: string;
   toolCallId?: string;
   offset?: number;
+  /** Exclusive UTF-16 end for previous-page reads, instead of an offset or search. */
+  before?: number;
   query?: string;
 }
 export interface UiOutputPage {
   entryId: string;
   tool: string;
+  revision?: string;
   text: string;
   offset: number;
   next?: number;
@@ -967,6 +972,9 @@ export interface UiSessionStats {
   totalMessages: number;
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
   cost: number;
+  /** An older entry omitted measurements. Display only the known subtotal. */
+  partialTokens?: boolean;
+  partialCost?: boolean;
   /** Observed task durations on the full selected branch; absent for older hosts. */
   timing?: {
     sampledAt: number;

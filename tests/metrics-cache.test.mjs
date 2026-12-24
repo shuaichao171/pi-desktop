@@ -75,6 +75,48 @@ test('stats reads fold the exact SDK suffix, reuse idle and running samples, and
   assert.deepEqual([scans,branches], [3,3]);
 });
 
+test('partial historical usage preserves known subtotals and trace steps on cold and incremental reads', () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  const session = { sessionManager:manager, sessionId:manager.getSessionId(), getContextUsage() {},
+    getSessionStats() { return AgentSession.prototype.getSessionStats.call(this); } };
+  const cache = new SessionMetricsCache();
+  const live = run('legacy');
+  mark(manager,live);
+  manager.appendMessage(reply());
+  cache.read(session, live, 1500);
+  const compare = () => {
+    const sample = cache.read(session,live,1600);
+    assert.deepEqual(sample, new SessionMetricsCache().read(session,live,1600));
+    return sample;
+  };
+  manager.appendMessage({...reply(), usage:{...usage, cost:undefined}});
+  const unpriced = compare();
+  assert.equal(unpriced.tokens.total,92);
+  assert.equal(unpriced.partialTokens,undefined);
+  assert.equal(unpriced.cost,0.004);
+  assert.equal(unpriced.partialCost,true);
+  manager.appendMessage({...reply(), usage:undefined});
+  manager.appendMessage({role:'toolResult',toolCallId:'tool', isError:false,content:[],timestamp:1600});
+  const partial = compare();
+  assert.equal(partial.tokens.total,92);
+  assert.equal(partial.partialTokens,true);
+  assert.equal(partial.assistantMessages,3);
+  const trace = statsPage(manager.getBranch(),live,{trace:live.id}).turns[0].steps;
+  assert.equal(trace.at(-1).kind,'tool');
+  assert.equal(trace.at(-1).label,undefined);
+  assert.equal(trace.at(-2).tokens,undefined);
+  manager.appendMessage(reply());
+  assert.equal(compare().tokens.total,138);
+});
+
+test('unrelated SDK statistics errors still surface', () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  const error = new TypeError('SDK failed');
+  assert.throws(() => new SessionMetricsCache().read({
+    sessionManager:manager, sessionId:manager.getSessionId(), getSessionStats() { throw error; }
+  }, null), failure => failure === error);
+});
+
 test('a previously billed descendant cannot stand in for a new sibling between polls', () => {
   const manager = SessionManager.inMemory(process.cwd());
   const root = manager.appendMessage(user());

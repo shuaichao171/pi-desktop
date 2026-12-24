@@ -131,6 +131,25 @@ test('each interrupted conversation receives the continue prompt and the start s
 	assert.equal(current.path, 'start');
 });
 
+test('startup recovery never sends to or navigates away from a superseding selection', async () => {
+	for (const when of ['select', 'send']) {
+		const start = { cwd: 'C:/p', path: 'start' };
+		const manual = { cwd: 'C:/p', path: 'manual' };
+		const other = { cwd: 'C:/q', path: 'other' };
+		let current = start;
+		const sent = [];
+		const result = await resumeInterruptedRuns([other, start], {
+			current: () => current,
+			select: async (cwd, path) => { current = when === 'select' ? manual : { cwd, path }; return true; },
+			send: async () => { sent.push(current.path); current = manual; },
+		});
+		assert.deepEqual(sent, when === 'select' ? [] : ['other']);
+		assert.deepEqual(result.resumed, when === 'select' ? [] : [other]);
+		assert.deepEqual(result.failed.map(item => item.run), when === 'select' ? [other, start] : [start]);
+		assert.deepEqual(current, manual);
+	}
+});
+
 test('the window returns to its startup conversation when that one was not interrupted', async () => {
 	let current = { cwd: 'C:/p', path: 'start' };
 	await resumeInterruptedRuns([{ cwd: 'C:/q', path: 'other' }], {

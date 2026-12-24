@@ -49,8 +49,9 @@ export function RecoveryList() {
 	}
 	async function resume(target: UiInterruptedRun) {
 		const state = useChatStore.getState();
-		if (state.cwd !== target.cwd || state.sessionPath !== target.path || state.status !== 'idle') return;
-		await state.send(INTERRUPTED_RUN_RESUME_PROMPT);
+		if (state.cwd !== target.cwd || state.sessionPath !== target.path || state.status !== 'idle' || !state.sessionId
+			|| state.sessionPreparation || state.navigationPending || state.sessionLoading || !state.bridge) throw new Error(t('store.sessionBusy'));
+		await state.send(INTERRUPTED_RUN_RESUME_PROMPT, undefined, undefined, crypto.randomUUID());
 		rememberInterrupted([], [target]);
 		closeRecords();
 	}

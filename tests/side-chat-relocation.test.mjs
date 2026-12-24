@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -115,6 +116,40 @@ test('a cancelled move removes only staged children, preserves the source and pe
 	assert.equal((await main.listSideChats(parent)).length, 2);
 	assert.equal(store.read(scope, attachment.id).name, 'draft.png');
 	assert.equal(await main.relocateSession(source, cwd, project), moved);
+});
+
+test('legacy deliveries keep the source project across moves even if the original header omitted cwd', async () => {
+	const { relocatedTranscript } = await import('../packages/agent/src/sideChatRelocation.ts');
+	const { presentationWorkspace } = await import('../packages/agent/src/presentFiles.ts');
+	const text = '{"type":"session","id":"old"}\n{"type":"message","message":{"role":"toolResult","details":{"presentedFiles":[]}}}\n';
+	const source = join(tmpdir(), 'source'), second = join(tmpdir(), 'second');
+	const first = relocatedTranscript(text, source, second);
+	const next = relocatedTranscript(first.contents, second, join(tmpdir(), 'third'));
+	assert.equal(JSON.parse(next.contents.split('\n')[0]).legacyPresentedWorkspace, presentationWorkspace(source));
+});
+
+test('a relocated main conversation cannot reuse the source ACP runtime or rewind a matching project file', async t => {
+	const { cwd, project, main, source, SessionManager } = await setup(t);
+	const { resolveBranchNativeSession } = await import('../packages/agent/src/acp/handoff.ts');
+	const { SessionFileChanges } = await import('../packages/agent/src/fileChanges.ts');
+	const original = SessionManager.open(source);
+	original.appendCustomEntry('pi-desktop-agent', { agentId: 'external', nativeSessionId: 'old-runtime' });
+	const before = { exists: false, fingerprint: 'missing', text: '' };
+	const after = { exists: true, fingerprint: createHash('sha256').update('hello').digest('hex'), text: 'hello' };
+	const record = { path: 'same.md', before, after };
+	original.appendCustomEntry('pi-desktop:file-changes-v1', { files: [record] });
+	await writeFile(join(project, record.path), after.text);
+	const saved = await readFile(source, 'utf8');
+	const target = await main.relocateSession(source, cwd, project, moveId);
+	const moved = SessionManager.open(target);
+	const files = new SessionFileChanges(project, moved, () => {});
+	assert.deepEqual(files.snapshot(), []);
+	assert.equal(await files.editRewindPreview(moved.getBranch().find(entry => entry.message?.role === 'user').id), null);
+	assert.deepEqual(resolveBranchNativeSession(moved.getEntries(), moved.getBranch()), { nativeSessionId: null, seedHistory: true });
+	assert.equal(moved.getBranch().find(entry => entry.customType === 'pi-desktop-agent').data.agentId, 'external');
+	assert.deepEqual(moved.getBranch().find(entry => entry.customType === 'pi-desktop:previous-workspace-file-changes-v1').data.files, [record]);
+	assert.equal(await readFile(source, 'utf8'), saved);
+	assert.equal(await readFile(join(project, record.path), 'utf8'), after.text);
 });
 
 test('a relocated side chat cannot resume an ACP process or restore old workspace files', async t => {
@@ -236,7 +271,32 @@ test('a pending input in a different window stops the move before publishing any
 	assert.equal(await main.relocateSession(source, cwd, project, moveId), target);
 });
 
+async function leavePendingSideTask(path) {
+	const dir = join(dirname(path), '.pi-desktop-background-tasks');
+	await mkdir(dir, { recursive: true });
+	const sessionId = basename(path, '.jsonl');
+	await writeFile(join(dir, sessionId + '.json'), JSON.stringify([{ sessionId, taskId: 'bg-12345678', status: 'completed', delivered: false }]));
+}
+
+test('unread background results in a closed side chat block a move before the copy', async t => {
+	const { cwd, project, main, source, target, first } = await setup(t);
+	await leavePendingSideTask(first.sessionPath);
+	await assert.rejects(main.relocateSession(source, cwd, project, moveId), /后台任务/);
+	assert.ok(existsSync(first.sessionPath) && !existsSync(target));
+});
+
 for (const action of ['commit', 'rollback']) {
+	test(`${action} keeps the retiring side chat when it has an undelivered background result`, async t => {
+		const { cwd, project, main, source, first, targetDir } = await setup(t);
+		const target = await main.relocateSession(source, cwd, project, moveId);
+		const retiring = action === 'commit';
+		if (retiring) await main.init({ cwd: project, sessionPath: target });
+		const side = retiring ? first.sessionPath : join(targetDir, basename(first.sessionPath));
+		await leavePendingSideTask(side);
+		await assert.rejects(main.prepareSessionDeletion(retiring ? source : target, retiring ? cwd : project, { moveId, action }), /后台任务/);
+		assert.ok(existsSync(source) && existsSync(target) && existsSync(side));
+	});
+
 	test(`${action} preserves side chats and drafts shared by a second parent in that project`, async t => {
 		const { cwd, project, main, source, first, targetDir, store } = await setup(t);
 		const target = await main.relocateSession(source, cwd, project, moveId);

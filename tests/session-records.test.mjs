@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { lstat, mkdtemp, readFile, readdir, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, readdir, realpath, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -127,6 +127,47 @@ test('delivery list preserves turn, flags missing or moved files and supports li
   assert.deepEqual(filtered.rows[1].files, [{path:'results.txt'}]);
   assert.equal((await sessionRecords(manager, root, {kind:'deliveries', turn:2}, current)).rows.length, 0);
   assert.equal((await sessionRecords(manager, root, {kind:'deliveries', turn:1}, current)).rows.length, 2);
+});
+
+test('an equally sized replacement cannot be spliced into an open log or exported as its original', async t => {
+  const { manager, root, append } = await workspace(t);
+  const file = join(tmpdir(), 'pi-bash-' + randomBytes(8).toString('hex') + '.log');
+  await writeFile(file, 'a'.repeat(40000), {flag:'wx'});
+  let result;
+  try { result = await retainShellOutput({details:{fullOutputPath:file}}, root); }
+  finally { await unlink(file); }
+  const entryId = append('replace', 'tail', result.details);
+  const first = await sessionOutput(manager, root, {entryId}, current);
+  const request = {entryId, expectedPartial:first.partial, expectedRevision:first.revision};
+  const saved = join(root, 'desktop-tool-outputs', result.details.desktopLog.id + '.log');
+  const destination = join(root, 'mixed.txt');
+  await writeFile(saved, 'b'.repeat(40000));
+  await utimes(saved, 100, 100); // Deterministic even on filesystems with coarse timestamps.
+  await assert.rejects(sessionOutput(manager, root, {...request, offset:first.next}, current), /副本已变化/);
+  await assert.rejects(exportOutput(manager, root, request, destination), /副本已变化/);
+  await assert.rejects(lstat(destination), {code:'ENOENT'});
+  const fresh = await sessionOutput(manager, root, {entryId}, current);
+  assert.notEqual(fresh.revision, first.revision);
+  assert.equal(fresh.text[0], 'b');
+  assert.ok(!fresh.revision.includes(root));
+});
+
+test('backward pages end at the search window without losing a character next to a surrogate pair', async t => {
+  const { manager, root, append } = await workspace(t);
+  const text = 'lead😀' + 'a'.repeat(32766) + '!' + 'b'.repeat(64) + 'needle';
+  const entryId = append('reverse', text);
+  const hit = await sessionOutput(manager, root, {entryId, query:'needle'}, current);
+  let before = hit.offset, reconstructed = hit.text;
+  while (before > 0) {
+    const previous = await sessionOutput(manager, root, {entryId, before}, current);
+    assert.equal(previous.offset + previous.text.length, before);
+    assert.equal(previous.next, before);
+    assert.ok(previous.text.length > 0 && previous.text.length <= 32768);
+    assert.ok(previous.text.isWellFormed());
+    reconstructed = previous.text + reconstructed;
+    before = previous.offset;
+  }
+  assert.equal(reconstructed, text);
 });
 
 test('search context and backwards navigation never start with half a UTF-16 character', async t => {

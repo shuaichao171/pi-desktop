@@ -167,9 +167,10 @@ export class DurableInputQueue {
 	notificationWritten(id: string): boolean {
 		return id.startsWith('bg-notice-') && this.options.notificationWritten?.(id) === true;
 	}
-	/** A drained input ceases to be runnable if Pi exits before its append succeeds. */
-	recoverUnwrittenNotifications(): void {
-		this.recoverReservations(row => row.id.startsWith('bg-notice-'));
+	/** An interrupted all-mode drain may leave later inputs without a message_start.
+	 * Exclude direct submissions that are still in preflight for a different call. */
+	recoverDrainedInputs(): void {
+		this.recoverReservations(row => row.enqueued === true);
 	}
 	private recoverReservations(matches: (row: Row) => boolean): void {
 		const rows = this.state.rows.filter(row => row.state === 'reserved' && matches(row));
@@ -178,7 +179,7 @@ export class DurableInputQueue {
 		if (missing.size) this.transaction(next => {
 			for (const row of next.rows) if (missing.has(row.id)) {
 				row.state = 'recovered';
-				row.reason = row.id.startsWith('bg-notice-') ? '通知未写入会话，请确认恢复或移除' : '排队消息启动失败，请确认恢复或移除';
+				row.reason = row.id.startsWith('bg-notice-') ? '通知未写入会话，请确认恢复或移除' : '排队消息未确认执行，请核对后恢复或移除';
 				row.version++;
 			}
 		}, () => { for (const id of missing) this.messages.delete(id); });

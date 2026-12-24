@@ -53,4 +53,17 @@ export default async function metrics(review) {
   await review.waitFor('document.querySelectorAll(".pd-stat-trace li").length === 4');
   await review.assert('(() => {const r = document.querySelector(".pd-stat-scroll"); return r.scrollWidth <= r.clientWidth && r.getBoundingClientRect().bottom <= innerHeight})()', 'Narrow traces scroll vertically');
   await review.screenshot('metrics-trace-narrow');
+  await review.key('Escape');
+  await review.waitFor('!document.querySelector(".pd-stats-page")');
+  await review.evaluate(`(() => {
+    const fixture = window.__modelReview;
+    Object.assign(fixture.sessionStats, {partialTokens:true, partialCost:true, cost:0.006});
+    fixture.emitAgent({...structuredClone(fixture.snapshot), type:'ready'});
+    fixture.emitAgent({type:'status',status:'idle'});
+  })()`);
+  await review.waitFor('document.querySelector(".pd-metric-input")?.textContent.includes("≥3,000")');
+  await review.click('.pd-metrics-trigger');
+  await review.waitFor('document.querySelector(".pd-metrics-panel")?.textContent.includes("已知小计")');
+  await review.assert('document.querySelector(".pd-metrics-panel").textContent.includes("≥3,000")', 'Missing measurements never turn the current run into the session total');
+  await review.screenshot('metrics-partial');
 }

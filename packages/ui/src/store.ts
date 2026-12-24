@@ -2979,9 +2979,10 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 						? { ...activity, presentedFiles: activity.presentedFiles.map(file => ({ ...file, moved: true as const })) }
 						: activity),
 					runs: currentNow.runs,
-					fileChanges: currentNow.fileChanges,
-					fileChangeTurns: currentNow.fileChangeTurns,
-					fileChangeActiveRunId: currentNow.fileChangeActiveRunId,
+					// Rewind checkpoints belong to the source workspace only.
+					fileChanges: [],
+					fileChangeTurns: [],
+					fileChangeActiveRunId: null,
 					historyTotal: currentNow.historyTotal,
 				});
 			}

@@ -5,7 +5,7 @@ export const INTERRUPTED_RUN_RESUME_PROMPT = 'The app was quit while you were wo
 
 export interface ResumeDependencies {
 	/** Session the window opened on startup; it ends focused again afterwards. */
-	current(): { cwd: string | null; path: string | null };
+	current(): { cwd: string | null; path: string | null; switching?: boolean };
 	/** Opens a conversation in the main window; false when navigation was refused or superseded. */
 	select(cwd: string, path: string): Promise<boolean>;
 	send(text: string): Promise<void>;
@@ -23,12 +23,21 @@ export async function resumeInterruptedRuns(runs: readonly UiInterruptedRun[], d
 	const result: ResumeResult = { resumed: [], failed: [] };
 	if (!runs.length) return result;
 	const start = deps.current();
+	let expected = start;
+	const ownsSelection = () => {
+		const current = deps.current();
+		return !current.switching && current.cwd === expected.cwd && current.path === expected.path;
+	};
 	const ordered = [...runs.filter((run) => run.path !== start.path), ...runs.filter((run) => run.path === start.path)];
 	for (const run of ordered) {
 		try {
-			const here = deps.current();
-			if (here.path !== run.path || here.cwd !== run.cwd) {
+			// A manual switch can win after select resolves or while the
+			// preceding input awaits acknowledgement. Leave the rest for review.
+			if (!ownsSelection()) throw new Error('会话已切换，请在恢复中心核对');
+			if (expected.path !== run.path || expected.cwd !== run.cwd) {
 				if (!await deps.select(run.cwd, run.path)) throw new Error('navigation refused');
+				expected = run;
+				if (!ownsSelection()) throw new Error('会话已切换，请在恢复中心核对');
 			}
 			await deps.send(INTERRUPTED_RUN_RESUME_PROMPT);
 			result.resumed.push(run);
@@ -36,8 +45,7 @@ export async function resumeInterruptedRuns(runs: readonly UiInterruptedRun[], d
 			result.failed.push({ run, error: error instanceof Error ? error.message : String(error) });
 		}
 	}
-	const end = deps.current();
-	if (start.cwd && start.path && (end.path !== start.path || end.cwd !== start.cwd)) {
+	if (ownsSelection() && start.cwd && start.path && (expected.path !== start.path || expected.cwd !== start.cwd)) {
 		await deps.select(start.cwd, start.path).catch(() => false);
 	}
 	return result;

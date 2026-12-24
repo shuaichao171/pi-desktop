@@ -5,6 +5,7 @@ import { readConversationRuns, storedRun } from './conversationRuns.ts';
 
 const PAGE_SIZE = 16;
 const STEP_PAGE = 60;
+const label = (value: unknown) => typeof value === 'string' ? value.slice(0, 120) : undefined;
 const zero = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
 type Tokens = UiSessionStats['tokens'];
 type Usage = Omit<Tokens, 'total'> & { cost?: { total?: number } };
@@ -87,7 +88,7 @@ export function statsPage(entries: SessionEntry[], live: UiConversationRun | nul
 		if (!turn) continue;
 		if (entry.type === 'compaction' || entry.type === 'usage' || entry.type === 'branch_summary') {
 			const step: UiStatsStep = entry.type === 'compaction' ? { kind: 'compaction' } :
-				{ kind: 'assistant', label: entry.type === 'usage' ? entry.model : undefined };
+				{ kind: 'assistant', label: entry.type === 'usage' ? label(entry.model) : undefined };
 			charge(turn, step, entry.usage);
 			append(turn, step);
 		} else if (entry.type === 'message') {
@@ -100,7 +101,7 @@ export function statsPage(entries: SessionEntry[], live: UiConversationRun | nul
 				const index = stepIndex.get(turn.run.id) ?? 0;
 				stepIndex.set(turn.run.id, index + 1);
 				const clock = clocks.get(turn.run.id)?.[index];
-				const step: UiStatsStep = { kind: 'assistant', label: message.model?.slice(0, 120), error: message.stopReason === 'error' };
+				const step: UiStatsStep = { kind: 'assistant', label: label(message.model), error: message.stopReason === 'error' };
 				if (clock && clock.timestamp === message.timestamp) {
 					if (measured(clock.retries) && clock.retries) append(turn, { kind: 'retry', label: String(clock.retries) });
 					if (measured(clock.durationMs)) step.durationMs = clock.durationMs;
@@ -109,7 +110,7 @@ export function statsPage(entries: SessionEntry[], live: UiConversationRun | nul
 				if (message.api !== 'acp') charge(turn, step, message.usage);
 				append(turn, step);
 			} else if (message.role === 'toolResult') {
-				const step: UiStatsStep = { kind: 'tool', label: message.toolName.slice(0, 120), error: message.isError };
+				const step: UiStatsStep = { kind: 'tool', label: label(message.toolName), error: message.isError };
 				if (measured(message.durationMs)) {
 					step.durationMs = message.durationMs;
 					turn.toolMs = (turn.toolMs ?? 0) + message.durationMs;

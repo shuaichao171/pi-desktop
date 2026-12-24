@@ -1,9 +1,10 @@
 import { open, readFile, readdir, unlink } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { UiSideChatParent } from '@pidesktop/shared';
 import { AGENT_BINDING_CUSTOM_TYPE } from './acp/handoff.ts';
+import { backgroundTaskManager } from './backgroundTasks.ts';
 import { copySideChatInputs, removeSideChatInputs, reserveSideChatInputs, sideChatInputDigest } from './sideChatInputs.ts';
 import { acquireTranscriptWrite, matchesTranscript, transcriptSnapshot, type TranscriptSnapshot } from './sessionWriter.ts';
 import { readSessionTail } from './sessionTail.ts';
@@ -36,12 +37,18 @@ export async function writeNewTranscript(path: string, contents: string): Promis
 // The new workspace must start a fresh ACP runtime from the saved branch.
 // Retain old file change records as history, never as rewind instructions
 // for unrelated files that happen to have the same relative path.
-function relocatedTranscript(text: string, cwd: string): string {
-	const lines = text.split('\n');
-	const header = JSON.parse(lines[0]!);
-	if (text.includes('"presentedFiles"') && typeof header.cwd === 'string') header.legacyPresentedWorkspace ??= presentationWorkspace(header.cwd);
-	lines[0] = JSON.stringify({ ...header, cwd });
-	for (let i = 1; i < lines.length; ++i) {
+export function relocatedTranscript(text: string, sourceCwd: string, cwd: string): { id: string; contents: string } {
+	const newline = text.indexOf('\n');
+	const header = JSON.parse(newline < 0 ? text : text.slice(0, newline));
+	if (header?.type !== 'session' || typeof header.id !== 'string' || !header.id) throw new Error('会话文件缺少头信息');
+	const body = newline < 0 ? '' : text.slice(newline + 1);
+	if (body.includes('"presentedFiles"')) header.legacyPresentedWorkspace ??= presentationWorkspace(sourceCwd);
+	const prefix = JSON.stringify({ ...header, cwd }) + '\n';
+	if (!body.includes(AGENT_BINDING_CUSTOM_TYPE) && !body.includes('pi-desktop:file-changes-v1')) {
+		return { id: header.id, contents: prefix + body };
+	}
+	const lines = body.split('\n');
+	for (let i = 0; i < lines.length; ++i) {
 		const line = lines[i]!;
 		if (!line.includes(AGENT_BINDING_CUSTOM_TYPE) && !line.includes('pi-desktop:file-changes-v1')) continue;
 		const entry = JSON.parse(line);
@@ -53,7 +60,7 @@ function relocatedTranscript(text: string, cwd: string): string {
 		} else continue;
 		lines[i] = JSON.stringify(entry);
 	}
-	return lines.join('\n');
+	return { id: header.id, contents: prefix + lines.join('\n') };
 }
 
 async function childFiles(parent: UiSideChatParent): Promise<string[]> {
@@ -95,9 +102,12 @@ export class SideChatRelocation {
 		this.releases.push(reserveSideChatDirectory(this.parents.target));
 	}
 
-	private lockChild(child: Child): void {
+	private lockChild(child: Child, retiring: boolean): void {
 		this.releases.push(acquireTranscriptWrite(child.sessionPath));
 		this.releases.push(reserveSideChatInputs(child));
+		// A closed pane can still own a running task or a paused result on disk.
+		// Its registry stays in this project and cannot follow a deleted child.
+		if (retiring) backgroundTaskManager.assertMovable(basename(child.sessionPath, '.jsonl'), dirname(child.sessionPath));
 	}
 
 	release(): void {
@@ -118,10 +128,10 @@ export class SideChatRelocation {
 				await requireSideChatFile(parent, sessionPath);
 				const source = { cwd: parent.cwd, sessionPath };
 				const target = { cwd: destination.cwd, sessionPath: join(directory, basename(sessionPath)) };
-				move.lockChild(source);
-				move.lockChild(target);
+				move.lockChild(source, true);
+				move.lockChild(target, false);
 				const original = await readFile(sessionPath, 'utf8');
-				const text = relocatedTranscript(original, target.cwd);
+				const { contents: text } = relocatedTranscript(original, source.cwd, target.cwd);
 				const inputs = sideChatInputDigest(source);
 				await writeNewTranscript(target.sessionPath, text);
 				try { copySideChatInputs(source, target); }
@@ -144,8 +154,8 @@ export class SideChatRelocation {
 		try {
 			this.lockDirectories();
 			for (const pair of this.copies) {
-				this.lockChild(pair.source);
-				this.lockChild(pair.target);
+				this.lockChild(pair.source, which === 'source');
+				this.lockChild(pair.target, which === 'target');
 			}
 			const current = await childFiles(this.parents[which]);
 			const expected = new Set(this.copies.map(pair => pair[which].sessionPath));

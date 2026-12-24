@@ -2519,6 +2519,8 @@ export function registerIpc(options: {
 		validateRecordRequest(request);
 		if (!(request.entryId ? validLogKey(request.entryId) : validLogKey(request.toolCallId)) ||
 			request.expectedPartial !== undefined && typeof request.expectedPartial !== 'boolean' ||
+			request.expectedRevision !== undefined && (typeof request.expectedRevision !== 'string' || !/^[0-9a-f]{64}$/.test(request.expectedRevision)) ||
+			request.before !== undefined && (!Number.isSafeInteger(request.before) || request.before < 1 || request.offset !== undefined || !!request.query) ||
 			request.offset !== undefined && (!Number.isSafeInteger(request.offset) || request.offset < 0)) throw new Error('工具输出参数无效');
 	}
 	handleRendererInvoke(IPC_CHANNELS.sessionRecords, (event, request: UiSessionRecordQuery) => {

@@ -5,6 +5,8 @@ import { sessionTiming, TurnUsage } from './sessionMetrics.ts';
 
 type Timing = NonNullable<UiSessionStats['timing']>;
 type Sample = { count: number; leaf: string | null; existingChildren?: Set<string>; stats: UiSessionStats; timing: Timing; liveId?: string };
+type Session = Pick<AgentSession, 'getSessionStats' | 'sessionManager' | 'sessionId'>;
+const measured = (value: number) => Number.isFinite(value) && value >= 0;
 
 /** Count all branches like Pi, including separate usage entries and summary costs. */
 function addEntry(stats: UiSessionStats, entry: SessionEntry): void {
@@ -20,14 +22,38 @@ function addEntry(stats: UiSessionStats, entry: SessionEntry): void {
 	}
 	const usage = entry.type === 'usage' || entry.type === 'branch_summary' || entry.type === 'compaction'
 		? entry.usage : message?.role === 'assistant' || message?.role === 'toolResult' ? message.usage : undefined;
-	if (!usage) return;
+	if (!usage) {
+		if (message?.role === 'assistant' || entry.type === 'usage') stats.partialTokens = stats.partialCost = true;
+		return;
+	}
 	const tokens = stats.tokens;
-	tokens.input += usage.input;
-	tokens.output += usage.output;
-	tokens.cacheRead += usage.cacheRead;
-	tokens.cacheWrite += usage.cacheWrite;
+	for (const key of ['input', 'output', 'cacheRead', 'cacheWrite'] as const) {
+		if (measured(usage[key])) tokens[key] += usage[key];
+		else stats.partialTokens = true;
+	}
 	tokens.total = tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite;
-	stats.cost += usage.cost.total;
+	if (measured(usage.cost?.total)) stats.cost += usage.cost.total;
+	else stats.partialCost = true;
+}
+
+/** Some older transcripts predate usage or price fields required by Pi. Only
+ * fall back for incomplete measurements, never for unrelated SDK failures. */
+function totals(session: Session): UiSessionStats {
+	let failure: TypeError | undefined;
+	try {
+		const { sessionId, userMessages, assistantMessages, toolCalls, toolResults, totalMessages, tokens, cost } = session.getSessionStats();
+		if (measured(cost) && Object.values(tokens).every(measured)) {
+			return { sessionId, userMessages, assistantMessages, toolCalls, toolResults, totalMessages, tokens: { ...tokens }, cost };
+		}
+	} catch (error) {
+		if (!(error instanceof TypeError)) throw error;
+		failure = error;
+	}
+	const stats: UiSessionStats = { sessionId: session.sessionId, userMessages: 0, assistantMessages: 0, toolCalls: 0, toolResults: 0,
+		totalMessages: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 };
+	for (const entry of session.sessionManager.getEntries()) addEntry(stats, entry);
+	if (failure && !stats.partialCost && !stats.partialTokens) throw failure;
+	return stats;
 }
 
 /** A descendant is append-only only if its exact parent chain accounts for every new entry. */
@@ -59,14 +85,14 @@ export class SessionMetricsCache {
 	private manager?: SessionManager;
 	private current?: TurnUsage;
 
-	read(session: Pick<AgentSession, 'getSessionStats' | 'sessionManager' | 'sessionId'>, live: UiConversationRun | null, now = Date.now()): UiSessionStats {
+	read(session: Session, live: UiConversationRun | null, now = Date.now()): UiSessionStats {
 		const manager = session.sessionManager;
 		const count = manager.getEntryCount(), leaf = manager.getLeafId();
 		let sample = this.sample;
 		const delta = sample && this.manager === manager && sample.stats.sessionId === session.sessionId
 			? additions(manager, sample, count, leaf) : null;
 		if (!sample || !delta) {
-			const { sessionId, userMessages, assistantMessages, toolCalls, toolResults, totalMessages, tokens, cost } = session.getSessionStats();
+			const stats = totals(session);
 			const branch = manager.getBranch();
 			const existingChildren = branch.length < count
 				? new Set(manager.getEntries().filter(entry => entry.parentId === leaf).map(entry => entry.id)) : undefined;
@@ -76,8 +102,7 @@ export class SessionMetricsCache {
 			this.last = this.pending.at(-1) ?? this.preceding;
 			this.manager = manager;
 			this.current = undefined;
-			sample = this.sample = { count, leaf, existingChildren, stats: { sessionId, userMessages, assistantMessages, toolCalls, toolResults,
-				totalMessages, tokens: { ...tokens }, cost }, timing: sessionTiming(branch, null, now) };
+			sample = this.sample = { count, leaf, existingChildren, stats, timing: sessionTiming(branch, null, now) };
 		} else {
 			for (const entry of delta) {
 				addEntry(sample.stats, entry);

@@ -25,7 +25,14 @@ export default async function records(review) {
       }
       return {rows:[row, {...row,entryId:'second',tool:'read',snippet:'src/index.ts · TS2322',failed:false}],before:'second',partialCount:0};
     };
-    bridge.getSessionOutput = async ({ entryId,offset }) => ({entryId, tool:'bash',offset:0,text:output,match:output.indexOf('TS2322'),partial:false});
+    bridge.getSessionOutput = async ({ entryId, before, expectedRevision }) => {
+      const source = {entryId, tool:'bash', partial:false, revision:'a'.repeat(64)};
+      if (before !== undefined) {
+        test.previous = {before, expectedRevision};
+        return {...source, offset:0, text:'earlier', next:7};
+      }
+      return {...source, offset:7, text:output, match:7 + output.indexOf('TS2322')};
+    };
     bridge.exportSessionOutput = async req => { test.exports.push(req); return true; };
     bridge.getInputQueue = async () => ({version:1, paused:true, items:[{ id:'pending-1', text:'继续检查未完成的任务', state:'recovered',behavior:'followUp',version:1 }]});
     bridge.mutateInputQueue = async () => ({version:2, paused:false, items:[]});
@@ -62,7 +69,13 @@ export default async function records(review) {
   await review.waitFor('document.querySelector(".pd-record-reader mark")?.textContent === "TS2322"');
   await review.click('.pd-record-reader > .pd-record-controls:first-child button:last-child');
   await review.waitFor('window.__records.exports[0]?.entryId === "first"');
+  await review.assert('window.__records.exports[0]?.expectedRevision === "a".repeat(64)', 'Export stays on the displayed archive revision');
   await review.screenshot('session-log-reader');
+  await review.click('.pd-record-reader > .pd-record-controls:last-child button:first-of-type');
+  await review.waitFor('document.querySelector(".pd-record-reader pre")?.textContent === "earlier"');
+  await review.assert('window.__records.previous.before === 7 && window.__records.previous.expectedRevision === "a".repeat(64)', 'Previous page uses the exact left edge of this result and the same archive revision');
+  await review.click('.pd-record-reader > .pd-record-controls:last-child button:last-child');
+  await review.waitFor('document.querySelector(".pd-record-reader pre")?.textContent.includes("TS2322")');
   await review.click('.pd-records nav button:nth-child(2)');
   await review.waitFor('document.querySelectorAll(".pd-record-delivery .pd-presented-preview:disabled").length === 2');
   await review.viewport(405,720);

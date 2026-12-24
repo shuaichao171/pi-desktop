@@ -226,8 +226,9 @@ test('an idle wake whose append fails retries even when only one wake is allowed
 	} finally { bg.timing.retryFirstMs = delay; }
 });
 
-test('failed append after steering becomes a visible confirmation instead of a permanently reserved row', async t => {
+async function interruptSteering(t, batch = false) {
 	const { service, session, id, start, idle, stream } = await fixture(t);
+	if (batch) session.setSteeringMode('all');
 	const gate = Promise.withResolvers();
 	let waiting = false;
 	session.agent.streamFunction = async () => { waiting = true; await gate.promise; return stream(); };
@@ -245,15 +246,36 @@ test('failed append after steering becomes a visible confirmation instead of a p
 	await waitFor(() => waiting);
 	const task = start();
 	task.finish();
-	try { await waitFor(() => service.getInputQueue().items.length === 1); }
-	finally { gate.resolve(); }
+	try {
+		await waitFor(() => service.getInputQueue().items.length === 1);
+		if (batch) {
+			await service.submitInput({ id: 'unstarted-user', sessionId: id, text: 'manual follow-up', behavior: 'steer' });
+			assert.equal(session.agent.steeringQueue.peek().length, 2);
+		}
+	} finally { gate.resolve(); }
 	await waitFor(() => failed && idle());
+	return { service, session, task, idle, manager };
+}
+
+test('failed append after steering becomes a visible confirmation instead of a permanently reserved row', async t => {
+	const { service, task, idle, manager } = await interruptSteering(t);
 	const queue = service.getInputQueue();
 	assert.deepEqual(queue.items.map(item => [item.id, item.state]), [[task.record.notificationId, 'recovered']]);
 	assert.equal(task.record.delivered, false);
 	service.mutateInputQueue({ id: task.record.notificationId, requestId: 'confirm-once', action: 'confirm', expectedVersion: queue.version });
 	await waitFor(() => task.record.delivered && idle());
 	assert.equal(manager.getEntries().filter(entry => entry.message?.desktopBackgroundNotificationId === task.record.notificationId).length, 1);
+});
+
+test('a failed first append in an all-mode batch also restores later unstarted user inputs', async t => {
+	const { service, session, task, idle, manager } = await interruptSteering(t, true);
+	const queue = service.getInputQueue();
+	assert.deepEqual(queue.items.map(item => [item.id, item.state]), [[task.record.notificationId, 'recovered'], ['unstarted-user', 'recovered']]);
+	assert.equal(session.agent.steeringQueue.hasItems(), false);
+	service.mutateInputQueue({ id: 'unstarted-user', requestId: 'confirm-unstarted', action: 'confirm', expectedVersion: queue.version });
+	await waitFor(() => service.active.inputQueue.receipt('unstarted-user').state === 'consumed' && idle());
+	assert.equal(manager.getEntries().filter(entry => entry.message?.role === 'user' && entry.message.content[0].text === 'manual follow-up').length, 1);
+	assert.deepEqual(service.getInputQueue().items.map(item => item.id), [task.record.notificationId]);
 });
 
 test('log reads stay bounded and scoped, policy pauses, resumes, limits wakes and completes notification-only results', async t => {

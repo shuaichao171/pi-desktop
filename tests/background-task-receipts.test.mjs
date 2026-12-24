@@ -210,6 +210,51 @@ test('restart reconciles written, unconfirmed, cancelled and interrupted batches
 	assert.equal(submitted.length, 1);
 });
 
+test('a paused task retries saving its exit status without sending a notification', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-paused-'));
+	const manager = new BackgroundTaskManager({ retryFirstMs: 5, retryMaxMs: 10 });
+	t.after(() => { manager.clear(); rmSync(root, { recursive: true }); });
+	let busy = true, sent = 0;
+	manager.attach('test', {
+		isIdle: () => true, notify: () => {}, prompt: async () => { sent++; },
+		policy: () => ({ mode: 'paused', maxWakes: 1 }), receipt: () => 'missing',
+		acquireWrite: () => { if (busy) throw new Error('busy'); return () => {}; },
+	});
+	const child = new EventEmitter();
+	manager.start({ sessionId: 'test', sessionDir: root, cwd: root, command: 'fixture' }, () => ({ child, pid: process.pid }));
+	child.emit('exit', 7);
+	const disk = () => JSON.parse(readFileSync(join(root, '.pi-desktop-background-tasks', 'test.json'), 'utf8'))[0];
+	assert.equal(disk().status, 'running');
+	busy = false;
+	await waitFor(() => disk().status !== 'running');
+	assert.equal(disk().status, 'failed');
+	assert.equal(disk().exitCode, 7);
+	assert.equal(disk().notificationId, undefined);
+	assert.equal(sent, 0);
+});
+
+test('a brief lock conflict during adoption does not strand an already written receipt', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-notification-locked-'));
+	const manager = new BackgroundTaskManager({ retryFirstMs: 5, retryMaxMs: 10 });
+	t.after(() => { manager.clear(); rmSync(root, { recursive: true }); });
+	const record = task(manager, 'test', root);
+	manager.clear();
+	const file = join(root, '.pi-desktop-background-tasks', 'test.json');
+	writeFileSync(file, JSON.stringify([{ ...record, notificationId: 'bg-notice-already-written' }]));
+	let busy = true, sent = 0;
+	manager.attach('test', {
+		isIdle: () => true, notify: () => {}, prompt: async () => { sent++; },
+		receipt: () => 'written',
+		acquireWrite: () => { if (busy) throw new Error('busy'); return () => {}; },
+	});
+	manager.adopt('test', root);
+	assert.equal(manager.currentRecords('test')[0].delivered, undefined);
+	busy = false;
+	await waitFor(() => manager.currentRecords('test')[0].delivered);
+	assert.equal(JSON.parse(readFileSync(file, 'utf8'))[0].delivered, true);
+	assert.equal(sent, 0);
+});
+
 test('a second viewer cannot claim a notification from the active writer', async t => {
 	const root = mkdtempSync(join(tmpdir(), 'pi-notification-view-'));
 	const file = join(root, '.pi-desktop-background-tasks', 'test.json');

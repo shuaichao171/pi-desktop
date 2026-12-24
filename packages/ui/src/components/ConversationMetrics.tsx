@@ -72,8 +72,9 @@ export function ConversationMetrics() {
 	const decoded = generationRate(current);
 	const speed = current && (decoded ?? metrics.tokensPerSecond);
 	const speedLabel = t(decoded === null ? 'metrics.wholeRate' : 'metrics.decodeRate');
-	const tokens = (value: number | undefined) => formatMetricTokens(value, locale);
-	const exact = (value: number | undefined) => value?.toLocaleString(locale) ?? '—';
+	const exact = (value: number | undefined) => value === undefined || (!value && stats?.partialTokens) ? '—' :
+		(stats?.partialTokens ? '≥' : '') + value.toLocaleString(locale);
+	const tokens = (value: number | undefined) => stats?.partialTokens ? exact(value) : formatMetricTokens(value, locale);
 	// Only measured values earn a slot: placeholder dashes and zero counts read as noise.
 	const showSpeed = preferences.speed && speed !== null;
 	const showTokens = preferences.tokens && (stats?.tokens.total ?? 0) > 0;
@@ -115,10 +116,12 @@ function MetricsDetails({ stats, now, running, showLatest }: { stats: UiSessionS
 	const extra = timing && running && run?.running ? Math.max(0, now - timing.sampledAt) : 0;
 	const ms = (n: number | null | undefined) => n == null ? '—' : n < 1_000 ? `${Math.round(n)} ms` : `${(n / 1_000).toLocaleString(locale, { maximumFractionDigits: 2 })} s`;
 	const speed = (n: number | null) => n === null ? '—' : `${n.toLocaleString(locale, { maximumFractionDigits: 1 })} t/s`;
-	const tokens = (n: number) => n.toLocaleString(locale);
+	const partial = stats.partialTokens || stats.partialCost;
+	const tokens = (n: number) => stats.partialTokens && !n ? '—' : (stats.partialTokens ? '≥' : '') + n.toLocaleString(locale);
 	const row = (label: string, text: string) => <div><dt>{t(label)}</dt><dd>{text}</dd></div>;
-	const usage = run?.usage ?? stats.tokens;
-	const cost = run?.usage?.cost ?? stats.cost;
+	const runUsage = partial ? undefined : run?.usage;
+	const usage = runUsage ?? stats.tokens;
+	const cost = runUsage?.cost ?? stats.cost;
 	return <>
 		{run && <>
 			<h3>{t('metrics.latest')}</h3>
@@ -132,14 +135,15 @@ function MetricsDetails({ stats, now, running, showLatest }: { stats: UiSessionS
 			</dl>
 			{generation && <p>{t('metrics.samples', { count: generation.samples })}</p>}
 		</>}
-		<h3>{t(run?.usage ? 'metrics.runTokens' : 'metrics.sessionTokens')}</h3>
+		<h3>{t(runUsage ? 'metrics.runTokens' : 'metrics.sessionTokens')}</h3>
 		<dl>
 			{row('chat.stats.tokensInput', tokens(usage.input))}
-			{row('chat.stats.tokensOutput', tokens(run?.usage ? run.outputTokens : stats.tokens.output))}
+			{row('chat.stats.tokensOutput', tokens(runUsage && run ? run.outputTokens : stats.tokens.output))}
 			{row('chat.stats.tokensCacheRead', tokens(usage.cacheRead))}
 			{row('chat.stats.tokensCacheWrite', tokens(usage.cacheWrite))}
-			{cost > 0 && row('metrics.estimatedCost', cost.toLocaleString(locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }))}
+			{cost > 0 && row('metrics.estimatedCost', (stats.partialCost ? '≥' : '') + cost.toLocaleString(locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }))}
 		</dl>
+		{partial && <p>{t('metrics.partialUsage')}</p>}
 	</>;
 }
 

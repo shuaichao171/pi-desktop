@@ -42,6 +42,7 @@ export function SessionInfoPanel({ returnFocus, onClose }: { returnFocus: HTMLEl
 		return () => { active = false; };
 	}, [bridge, sessionId]);
 	const row = (label: string, value: string) => <div className="pd-session-info-row"><span>{label}</span><strong>{value}</strong></div>;
+	const tokens = (n: number) => stats?.partialTokens ? (n ? '≥' + n.toLocaleString(locale) : '—') : formatTokens(n, locale);
 	return createPortal(<dialog ref={ref} className="pd-session-info" role="dialog" aria-modal="true" aria-labelledby={titleId} onCancel={(event) => { event.preventDefault(); onClose(); }} onKeyDown={(event) => event.stopPropagation()}>
 		<header className="pd-session-info-header">
 			<h2 id={titleId}>{t('chat.stats.title')}</h2>
@@ -59,16 +60,17 @@ export function SessionInfoPanel({ returnFocus, onClose }: { returnFocus: HTMLEl
 			</section>
 			<section aria-label={t('chat.stats.tokens')}>
 				<h3>{t('chat.stats.tokens')}</h3>
-				{row(t('chat.stats.tokensInput'), formatTokens(stats.tokens.input, locale))}
-				{row(t('chat.stats.tokensOutput'), formatTokens(stats.tokens.output, locale))}
-				{row(t('chat.stats.tokensCacheRead'), formatTokens(stats.tokens.cacheRead, locale))}
-				{row(t('chat.stats.tokensCacheWrite'), formatTokens(stats.tokens.cacheWrite, locale))}
-				{row(t('chat.stats.tokensTotal'), formatTokens(stats.tokens.total, locale))}
+				{row(t('chat.stats.tokensInput'), tokens(stats.tokens.input))}
+				{row(t('chat.stats.tokensOutput'), tokens(stats.tokens.output))}
+				{row(t('chat.stats.tokensCacheRead'), tokens(stats.tokens.cacheRead))}
+				{row(t('chat.stats.tokensCacheWrite'), tokens(stats.tokens.cacheWrite))}
+				{row(t('chat.stats.tokensTotal'), tokens(stats.tokens.total))}
 			</section>
 			<section aria-label={t('chat.stats.cost')}>
 				<h3>{t('chat.stats.cost')}</h3>
-				{row(t('chat.stats.cost'), stats.cost.toLocaleString(locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 4 }))}
+				{row(t('chat.stats.cost'), stats.partialCost && !stats.cost ? '—' : (stats.partialCost ? '≥' : '') + stats.cost.toLocaleString(locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 4 }))}
 			</section>
+			{(stats.partialTokens || stats.partialCost) && <p>{t('metrics.partialUsage')}</p>}
 			<button type="button" className="pd-metrics-explore" onClick={() => setExplore(true)}>{t('metrics.explore')}</button>
 			{explore && <SessionMetricsDialog onClose={() => setExplore(false)} />}
 		</div> : !error && <p className="pd-session-info-error" role="status">{t('chat.stats.loading')}</p>}

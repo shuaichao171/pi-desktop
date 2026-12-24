@@ -18,15 +18,25 @@ export function useInterruptedRunResume(enabled: boolean): void {
 		if (!enabled || !ready || started.current || !bridge?.takeInterruptedRuns) return;
 		started.current = true;
 		void (async () => {
+			const navigation = useChatStore.getState().navigationRequestId;
 			const runs = await bridge.takeInterruptedRuns!().catch(() => []);
 			if (!runs.length) return;
 			rememberInterrupted(runs);
+			const state = useChatStore.getState();
+			if (state.bridge !== bridge || state.navigationRequestId !== navigation) return;
 			if (!autoResumeEnabled()) { showRecords({ tab: 'recovery' }); return; }
 			operationFeedback.show({ id: 'interrupted-runs', kind: 'pending', title: translate('resume.pending', { count: runs.length }) });
 			const result = await resumeInterruptedRuns(runs, {
-				current: () => { const state = useChatStore.getState(); return { cwd: state.cwd || null, path: state.sessionPath }; },
+				current: () => {
+					const s = useChatStore.getState();
+					return { cwd: s.cwd || null, path: s.sessionPath, switching: s.bridge !== bridge || s.navigationPending || s.sessionLoading };
+				},
 				select: (cwd, path) => useChatStore.getState().selectSession(cwd, path),
-				send: (text) => useChatStore.getState().send(text),
+				send: async (text) => {
+					const s = useChatStore.getState();
+					if (s.status !== 'idle' || !s.sessionId || s.sessionPreparation) throw new Error(translate('store.sessionBusy'));
+					await s.send(text, undefined, undefined, crypto.randomUUID());
+				},
 			});
 			rememberInterrupted([], result.resumed);
 			operationFeedback.show(result.failed.length
