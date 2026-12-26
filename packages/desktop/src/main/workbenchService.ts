@@ -11,6 +11,7 @@ import { detectEditors, launchEditor, type DetectedEditor } from './editorCatalo
 import { createPageFile, withExclusivePageFile } from './exclusivePageFile.ts';
 import { canonicalRealpath, isBeneath, resolveBeneathRoot } from './workspaceBeneath.ts';
 import { safeGitEnv } from './gitFeatureProcess.ts';
+import { displayGitUrl, pinnedPushArgs, redactGitDetail } from './gitPush.ts';
 import type { WorkspaceBranches, WorkspaceCommandEvent, WorkspaceEntry, WorkspaceEntryPage, WorkspaceFileSnapshot, WorkspaceFileWriteOptions, WorkspaceFileWriteResult, WorkspaceGitCheckoutIssue, WorkspaceGitCheckoutResult, WorkspaceGitGraphCommit, WorkspaceGitLogEntry, WorkspaceGitPushExpectation, WorkspaceGitPushTarget, WorkspaceGitSyncResult, WorkspaceGitStatus, WorkspaceOpener, WorkspaceProjectNickname } from '@pidesktop/shared';
 
 const execFileAsync = promisify(execFile);
@@ -21,7 +22,6 @@ const MAX_ENTRIES = 400;
 const MAX_GIT_STATUS_BYTES = 2 * 1024 * 1024;
 const DIFF_TRUNCATED_NOTICE = '\n… 仅显示前 1 MB 的差异 / Diff preview limited to the first 1 MB.\n';
 const SAFE_GIT_ENV = safeGitEnv({ GIT_OPTIONAL_LOCKS: '0' });
-const displayGitUrl = (url: string) => url.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@]+@/gi, '$1').replace(/[?#].*$/, '');
 
 
 /** Resolves Electron's app lazily so this module stays importable under plain Node (tests). */
@@ -693,17 +693,10 @@ export class WorkbenchService {
 		if (branch !== expected.branch || !/^[a-f0-9]{40,64}$/i.test(approvedHead) || head !== approvedHead) throw new Error('分支或提交已变化，请刷新提交窗口后重试');
 		const { target, url, firstPush } = await this.gitPushDestination(prefix, expected.branch, singleBranchConfirmed);
 		if (target.fingerprint !== expected.target.fingerprint || target.remote !== expected.target.remote || target.ref !== expected.target.ref || target.url !== expected.target.url) throw new Error('推送远程地址或目标分支已变化，请刷新提交窗口并重新确认后再推送');
-		// Clear inherited push URLs before pinning this process to the approved
-		// address. Keeping the remote name lets Git update its tracking refs.
-		const overrides = ['-c', `remote.${target.remote}.pushurl=`, '-c', `remote.${target.remote}.pushurl=${url}`, '-c', `remote.${target.remote}.mirror=false`];
-		// An already expanded address must not pass through a second insteadOf
-		// rule when installed as pushurl. Check the exact execution overrides.
-		let executionUrl: string;
-		try { executionUrl = await git(...overrides, 'remote', 'get-url', '--push', '--all', target.remote); }
+		let args: string[];
+		try { args = await pinnedPushArgs(git, target.remote, url, approvedHead, target.ref); }
 		catch (error) { throw new Error(WorkbenchService.gitPushDetail(error, url)); }
-		if (executionUrl !== url) throw new Error('推送地址存在多重重写，无法锁定已确认的地址，请在终端中检查推送配置');
-		return { args: [...overrides, 'push', '--no-follow-tags', '--', target.remote, `${approvedHead}:${target.ref}`],
-			remote: target.remote, ref: target.ref, url, firstPush };
+		return { args, remote: target.remote, ref: target.ref, url, firstPush };
 	}
 
 	private async gitPushDestination(prefix: string[], branch: string, singleBranchConfirmed: boolean): Promise<{ target: WorkspaceGitPushTarget; url: string; firstPush: boolean }> {
@@ -857,10 +850,7 @@ export class WorkbenchService {
 	}
 
 	private static gitPushDetail(error: unknown, url: string): string {
-		// execFile's fallback message includes argv on startup failure/timeout.
-		// Also redact shortened URLs that Git may print instead of the full one.
-		return WorkbenchService.execDetail(error).split(url).join(displayGitUrl(url))
-			.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"<>]+/gi, displayGitUrl);
+		return redactGitDetail(WorkbenchService.execDetail(error), url);
 	}
 
 	/** Stage or unstage specific paths (4.5). */

@@ -246,6 +246,39 @@ test('persisted start without end is interrupted with unknown duration and legac
   assert.equal(branched.runs.find(item => item.id === next.id).status, 'completed');
 });
 
+test('selecting a finished reply and forking it retains its hidden run outcome, without the next turn', async t => {
+  const f = await fixture(t);
+  f.session.agent.streamFunction = async () => {
+    const message = assistant([{ type: 'text', text: 'Answer' }]);
+    return { async *[Symbol.asyncIterator]() { yield { type: 'done', reason: 'stop', message }; }, async result() { return message; } };
+  };
+  async function turn(prompt) {
+    await f.service.prompt(prompt);
+    await f.session.waitForIdle();
+    await tick();
+    const { messages, runs } = f.service.getSnapshot();
+    return { id: messages.at(-1).id, run: runs.at(-1) };
+  }
+  const first = await turn('First');
+  const second = await turn('Second');
+  await f.service.forkAssistantMessage(first.id);
+  assert.deepEqual(f.service.getSnapshot().runs, [first.run]);
+  assert.equal(f.service.getSnapshot().messages.at(-1).id, first.id);
+  const alternate = await turn('Alternate');
+  assert.deepEqual(f.service.getSnapshot().runs, [first.run, alternate.run]);
+  await f.service.switchSessionBranch(second.id);
+  const { runs, sessionPath } = f.service.getSnapshot();
+  assert.deepEqual(runs, [first.run, second.run]);
+  assert.equal(f.service.getSnapshot().messages.at(-1).id, second.id);
+  await f.service.dispose();
+  f.service = new f.AgentService();
+  await f.service.init({ cwd: f.cwd, fresh: true });
+  const copy = await f.service.forkSession(sessionPath, f.cwd, 'Selected reply', second.id);
+  const preview = await f.service.peekSession(f.cwd, copy);
+  assert.deepEqual(preview.runs, [first.run, second.run]);
+  assert.equal(preview.messages.at(-1).id, second.id);
+});
+
 test('steering stays in the original run until the SDK actually settles', async t => {
   const f = await fixture(t), first = deferred(), entered = deferred(); let calls = 0;
   f.session.settingsManager.getRetrySettings = () => ({ enabled: true, maxRetries: 1, baseDelayMs: 1, maxAgentDelayMs: 5 });

@@ -83,6 +83,28 @@ export function activeRunIdFromEntries(entries: readonly SessionEntry[]): string
   return null;
 }
 
+/** The tree hides run markers. Selecting a reply must include its own closing
+ * marker, but never move through another visible entry or take a sibling's end. */
+export function replyBranchHead(entries: readonly SessionEntry[], targetId: string): string {
+  const end = entries.findLast(entry => {
+    if (entry.parentId !== targetId) return false;
+    const run = storedRun(entry);
+    return run && run.status !== 'running';
+  });
+  const outcome = end && storedRun(end);
+  if (!end || !outcome) return targetId;
+  let ancestor: string | null = targetId;
+  for (let index = entries.length - 1; index >= 0 && ancestor; index--) {
+    const entry = entries[index]!;
+    if (entry.id !== ancestor) continue;
+    if (entry.id === targetId && (entry.type !== 'message' || entry.message.role !== 'assistant')) return targetId;
+    const run = storedRun(entry);
+    if (run) return run.status === 'running' && run.id === outcome.id && run.startedAt === outcome.startedAt ? end.id : targetId;
+    ancestor = entry.parentId;
+  }
+  return targetId;
+}
+
 /** A preflight/handled-command result may have no transcript row to anchor it. */
 export function latestUnassociatedRunId(timeline: { runs?: UiConversationRun[]; messages: UiMessage[]; activities: UiToolActivity[] }): string | undefined {
   const last = timeline.runs?.at(-1);

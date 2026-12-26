@@ -62,5 +62,5 @@ export function useInputQueue(items: UiQueuedMessage[]) {
     return () => { shared.holds -= 1; if (shared.holds === 0) controller.setEnabled(false); };
   }, [shared, controller, available]);
   useEffect(() => { if (available) void controller.refresh(); }, [controller, items, available]);
-  return { ...state, pending: state.pendingRows.size > 0 || state.pendingGlobal, ready: available && Boolean(state.queue), refresh: controller.refresh, mutate: controller.mutate };
+  return { ...state, pending: state.pendingRows.size > 0 || state.pendingGlobal, ready: available && Boolean(state.queue), refresh: controller.refresh, mutate: controller.mutate, interruptFor: controller.interruptFor };
 }

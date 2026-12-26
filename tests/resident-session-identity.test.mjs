@@ -1,6 +1,27 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+test('a delayed interrupt cannot stop a different session using the same tool call id', async () => {
+  const { AgentService } = await import('../packages/agent/src/index.ts');
+  const { createChatStore } = await import('../packages/ui/src/store.ts');
+  const service = Object.create(AgentService.prototype);
+  const scope = { cwd: 'A', sessionId: 'original', sessionPath: 'original.jsonl' };
+  const store = createChatStore();
+  const calls = [];
+  let active = scope;
+  service.active = {
+    matchesSession: requested => requested.cwd === active.cwd && requested.sessionId === active.sessionId && requested.sessionPath === active.sessionPath,
+    interruptShellTools(id) { calls.push([active.sessionId, id]); return 1; },
+  };
+  const bridge = { interruptShellTools: async (...args) => service.interruptShellTools(...args) };
+  store.setState({ bridge, ...scope, status: 'busy' });
+  assert.equal(await store.getState().interruptShellTools('reused'), 1);
+  // The host has switched already but its ready event is still in transit.
+  active = { cwd: 'B', sessionId: 'new', sessionPath: 'new.jsonl' };
+  assert.equal(await store.getState().interruptShellTools('reused'), 0);
+  assert.deepEqual(calls, [['original', 'reused']]);
+});
+
 test('background snapshot reads are scoped and never activate an unrelated runtime', async () => {
   const { AgentService } = await import('../packages/agent/src/index.ts');
   const service = Object.create(AgentService.prototype);

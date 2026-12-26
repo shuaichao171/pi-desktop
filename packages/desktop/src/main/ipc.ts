@@ -3302,9 +3302,9 @@ export function registerIpc(options: {
 		await agentFor(event).updateQueuedMessage(id, action, action === 'edit' ? text : undefined);
 	});
 
-	handleRendererInvoke(IPC_CHANNELS.agentInterruptShellTools, (event, toolCallId?: string) => {
+	handleRendererInvoke(IPC_CHANNELS.agentInterruptShellTools, (event, toolCallId?: string, scope?: unknown) => {
 		if (toolCallId !== undefined && (typeof toolCallId !== 'string' || !toolCallId.trim() || toolCallId.length > 512 || toolCallId.includes('\0'))) throw new Error('工具调用标识无效');
-		return agentFor(event).interruptShellTools(toolCallId);
+		return agentFor(event).interruptShellTools(toolCallId, scope === undefined ? undefined : requireInputQueueScope(scope));
 	});
 
 	handleRendererInvoke(IPC_CHANNELS.agentStopBackgroundTask, (event, taskId: string) => {

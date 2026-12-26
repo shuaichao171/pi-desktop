@@ -112,6 +112,25 @@ test('only the selected branch is searched, pages do not overlap, and an importe
   await assert.rejects(sessionRecords(manager, root, outputs, () => false), /会话已切换/);
 });
 
+test('an unfinished call reusing a tool id cannot open or export an earlier log', async t => {
+  const { manager, root, append } = await workspace(t);
+  const entryId = append('duplicate', 'previous output');
+  const request = { toolCallId: 'duplicate' };
+  const reading = sessionOutput(manager, root, request, current);
+  manager.appendMessage({
+    role: 'assistant', stopReason: 'toolUse', timestamp: Date.now(),
+    content: [{ type: 'toolCall', name: 'bash', id: 'duplicate', arguments: { command: 'fixture' } }],
+  });
+  await assert.rejects(reading, /当前分支/);
+  await assert.rejects(sessionOutput(manager, root, request, current), /当前分支/);
+  const destination = join(root, 'stale.txt');
+  await assert.rejects(exportOutput(manager, root, request, destination), /当前分支/);
+  await assert.rejects(lstat(destination), { code: 'ENOENT' });
+  assert.equal((await sessionOutput(manager, root, { entryId }, current)).text, 'previous output');
+  append('duplicate', 'current output');
+  assert.equal((await sessionOutput(manager, root, request, current)).text, 'current output');
+});
+
 test('delivery list preserves turn, flags missing or moved files and supports literal extension filters', async t => {
   const { manager, root, append } = await workspace(t);
   await writeFile(join(root, 'results.txt'), 'fresh');

@@ -2361,13 +2361,13 @@ modelProviders: [...get().modelProviders],
 	},
 
 	async interruptShellTools(toolCallId) {
-		const { bridge, cwd, sessionId, navigationPending, sessionLoading } = get();
-		if (!bridge || navigationPending || sessionLoading) return 0;
+		const { bridge, cwd, sessionId, sessionPath, navigationPending, sessionLoading } = get();
+		if (!bridge || !sessionId || navigationPending || sessionLoading) return 0;
 		set({ error: null });
 		try {
-			return await bridge.interruptShellTools(toolCallId);
+			return await bridge.interruptShellTools(toolCallId, { cwd, sessionId, sessionPath });
 		} catch (error) {
-			if (get().bridge === bridge && get().cwd === cwd && get().sessionId === sessionId) set({ error: errorMessage(error) });
+			if (get().bridge === bridge && get().cwd === cwd && get().sessionId === sessionId && get().sessionPath === sessionPath) set({ error: errorMessage(error) });
 			return 0;
 		}
 	},

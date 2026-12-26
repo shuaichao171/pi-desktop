@@ -276,6 +276,7 @@ export class AutomationService {
         nextRunAt: input.enabled ? (sameSchedule ? previous.nextRunAt : nextAutomationRun(input.schedule, input.timeZone, now)) : null,
       };
       if (task.maxScheduledRuns && (task.scheduledRunCount ?? 0) >= task.maxScheduledRuns) { task.enabled = false; task.nextRunAt = null; task.completedAt = previous?.completedAt ?? new Date(now).toISOString(); }
+      else if (sameSchedule && task.schedule.kind === 'once' && Date.parse(task.schedule.at) <= now && previous.completedAt) task.completedAt = previous.completedAt;
       else if (task.enabled && !task.nextRunAt) task.nextRunAt = nextAutomationRun(input.schedule, input.timeZone, now);
       const next = structuredClone(this.state);
       if (previous) next.automations[next.automations.findIndex((item) => item.id === task.id)] = task;
@@ -364,7 +365,9 @@ export class AutomationService {
     const task = state.automations.find(item => item.id === run.automationId);
     if (!task) return;
     task.scheduledRunCount = (task.scheduledRunCount ?? 0) + 1;
-    if (task.maxScheduledRuns && task.scheduledRunCount >= task.maxScheduledRuns) {
+    // An edit while the worker was starting may already have scheduled a different occurrence.
+    const consumedOnce = task.schedule.kind === 'once' && task.schedule.at === run.scheduledAt;
+    if (consumedOnce || (task.maxScheduledRuns && task.scheduledRunCount >= task.maxScheduledRuns)) {
       task.enabled = false; task.nextRunAt = null; task.completedAt = new Date(this.now()).toISOString();
     }
   }
@@ -421,18 +424,26 @@ export class AutomationService {
       let error: string | null = null;
       let dispatchDeferred = false;
       let retryable = false;
-      try {
-        await this.options.validateWorkspace?.(task.cwd);
+      const checkDispatch = () => {
+        if (controller.signal.aborted) throw new Error('自动化已停止');
         const blocker = this.dispatchBlocker();
-        if (blocker && !controller.signal.aborted) {
+        if (blocker) {
           dispatchDeferred = true;
           throw new Error(blocker);
         }
-        if (!controller.signal.aborted) result = await this.options.execute(structuredClone(task), controller.signal, phase => this.serialize(async () => {
+      };
+      try {
+        await this.options.validateWorkspace?.(task.cwd);
+        checkDispatch();
+        result = await this.options.execute(structuredClone(task), controller.signal, phase => this.serialize(async () => {
+          // Another worker can fail to exit during setup or the durable write.
+          // Once the prompt has actually been sent, always record its receipt.
+          if (phase === 'dispatching') checkDispatch();
           const next = structuredClone(this.state), entry = next.runs.find(item => item.id === run.id)!;
           entry.dispatchState = phase;
           if (phase === 'accepted') this.countScheduled(next, entry);
           await this.commit(next);
+          if (phase === 'dispatching') checkDispatch();
         }));
         if (result.error) error = result.error.slice(0, 4_000);
       } catch (caught) {
@@ -443,13 +454,16 @@ export class AutomationService {
       await this.serialize(async () => {
         const finished = structuredClone(this.state);
         const entry = finished.runs.find((item) => item.id === run.id)!;
+        // A rejected pre-prompt callback guarantees the executor never sent it,
+        // even when the dispatching marker already made it to disk.
+        if (dispatchDeferred) entry.dispatchState = 'not-started';
         const canRetry = this.active.get(run.id)?.retryAllowed !== false && !controller.signal.aborted;
         const restoreSchedule = dispatchDeferred && canRetry && (trigger === 'schedule' || retry) ? {
           expected: structuredClone(storedTask),
           previous: { lastRunAt: task.lastRunAt, nextRunAt: task.nextRunAt, enabled: task.enabled },
         } : undefined;
         if (retry && restoreSchedule) {
-          // The gate closed during validation. No setup attempt was made.
+          // The gate closed before dispatch. Retain the original attempt.
           this.pendingFinished.set(entry.id, { run: structuredClone(retry), restoreSchedule });
           await this.commit(finished); return;
         }

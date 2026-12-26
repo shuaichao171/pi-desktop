@@ -303,15 +303,16 @@ export async function runDeliveryPushInBackground(options: {
 		detail: `${delivery.branch} · ${delivery.head.slice(0, 12)}`,
 	});
 	try {
-		await api.pushWorkspaceBranch({ id: delivery.id, remote });
+		const result = await api.pushWorkspaceBranch({ id: delivery.id, remote });
 		if (!isBridgeAlive(api, initialStoreBridge)) {
 			operationFeedback.dismiss(noticeId);
 			return false;
 		}
 		operationFeedback.show({
 			id: noticeId,
-			kind: 'success',
+			kind: result?.upstreamWarning ? 'warning' : 'success',
 			title: translate('gitFeatures.pushed', { commit: delivery.head.slice(0, 12), remote, branch: delivery.branch }),
+			...(result?.upstreamWarning ? { detail: translate('chat.pushUpstreamWarning', { message: result.upstreamWarning }) } : {}),
 		});
 		return true;
 	} catch (cause) {

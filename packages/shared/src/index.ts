@@ -1789,7 +1789,7 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   /** Edit, remove, or steer-early a queued instruction while the agent is busy (Codex-style queue management). */
   updateQueuedMessage(id: string, action: 'edit' | 'remove' | 'steer', text?: string): Promise<void>;
   /** Kill the conversation's running bash/powershell commands (exit 130 + marker) without aborting the turn. Returns how many were interrupted. */
-  interruptShellTools(toolCallId?: string): Promise<number>;
+  interruptShellTools(toolCallId?: string, scope?: UiInputQueueScope): Promise<number>;
   /** Terminate one running background task belonging to the active conversation. Returns false when not running. */
   stopBackgroundTask?(taskId: string): Promise<boolean>;
   readBackgroundTaskLog?(request: UiBackgroundTaskLogRequest): Promise<UiBackgroundTaskLog>;

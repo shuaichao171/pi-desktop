@@ -146,7 +146,7 @@ import {
 	transcriptChanged, transcriptSnapshot, type TranscriptSnapshot,
 } from './sessionWriter.ts';
 import { assertMovableInputQueue, DurableInputQueue } from './inputQueue.ts';
-import { ConversationRunTracker, isConversationRunEntry, latestUnassociatedRunId, readConversationRuns, selectConversationRuns } from './conversationRuns.ts';
+import { ConversationRunTracker, isConversationRunEntry, latestUnassociatedRunId, readConversationRuns, replyBranchHead, selectConversationRuns } from './conversationRuns.ts';
 import { SessionMetricsCache } from './metricsCache.ts';
 import { statsDetails } from './metricsDetails.ts';
 import { requestDesktopConfirmation } from './extensionApproval.ts';
@@ -168,7 +168,7 @@ import { InitPhaseTimer, initTimingContext, markInitPhase, type UiInitTiming } f
 export type { UiInitTiming } from './initTiming.ts';
 import { antigravityCommandApproval, ANTIGRAVITY_COMMAND_APPROVALS, LocalScopeStore } from './acp/commandApproval.ts';
 import { createInterruptibleShellTools, desktopBashConfig, shellRunRegistry } from './shellInterrupt.ts';
-import { exportOutput, sessionOutput, sessionRecords } from './sessionRecords.ts';
+import { exportOutput, findToolResult, sessionOutput, sessionRecords } from './sessionRecords.ts';
 import type { UiOutputRequest, UiSessionRecordQuery } from '@pidesktop/shared';
 import { backgroundNotificationId, backgroundTaskManager, createBackgroundTaskTool, toUiBackgroundTask, type BackgroundTaskRecord } from './backgroundTasks.ts';
 import { readTaskLog, taskLogPath, taskPolicy } from './backgroundTaskDetails.ts';
@@ -957,16 +957,8 @@ class SingleAgentService {
 	getToolResultImage(sessionPath: string, toolCallId: string, index: number): UiAttachment {
 		if (this.lifecycleOperation || this.state.sessionPath !== sessionPath) throw new Error('会话已切换，请重新打开图片');
 		if (!Number.isInteger(index) || index < 0 || index > 99) throw new Error('图片索引无效');
-		// Match the timeline's last result. A newer call with the same id also
-		// supersedes the old images while it is pending or interrupted.
-		const entry = this.runtime?.session.sessionManager.getBranch().findLast(item => {
-			if (item.type !== 'message') return false;
-			const message = item.message;
-			if (message.role === 'toolResult') return message.toolCallId === toolCallId;
-			return message.role === 'assistant' && Array.isArray(message.content)
-				&& message.content.some(part => part?.type === 'toolCall' && part.id === toolCallId);
-		});
-		if (!entry || entry.type !== 'message' || entry.message.role !== 'toolResult') throw new Error('当前分支未找到该工具结果');
+		const entry = findToolResult(this.runtime?.session.sessionManager.getBranch() ?? [], { toolCallId });
+		if (!entry) throw new Error('当前分支未找到该工具结果');
 		const content = Array.isArray(entry.message.content) ? entry.message.content : [];
 		const image = content.filter(isToolResultImageBlock)[index];
 		if (!image) throw new Error('图片不存在');
@@ -1112,8 +1104,10 @@ class SingleAgentService {
 		if (!runtime) throw new Error('会话尚未初始化');
 		this.requireIdleSession();
 		if (typeof entryId !== 'string' || !entryId.trim()) throw new Error('目标条目无效');
-		const result = await this.runTreeNavigation(runtime, () => runtime.session.navigateTree(entryId));
-		if (result.cancelled) return;
+		await this.runTreeNavigation(runtime, () => {
+			const target = replyBranchHead(runtime.session.sessionManager.getEntries(), entryId);
+			return runtime.session.navigateTree(target);
+		});
 	}
 
 	async listSessions(cwd = this.cwd): Promise<UiSessionSummary[]> {
@@ -1962,8 +1956,7 @@ class SingleAgentService {
 		if (!runtime) throw new Error('Agent is not initialized');
 		if (this.agentBinding && !this.agentSupportsBranching()) throw new Error('当前外部代理不支持切换或编辑对话分支');
 		if (!this.isConversationRunning(runtime.session)) {
-			this.requireIdleSession();
-			await this.runTreeNavigation(runtime, () => runtime.session.navigateTree(entryId));
+			await this.switchSessionBranch(entryId);
 			return { mode: 'branch' };
 		}
 		if (options?.allowNewSession === false) throw new Error('当前会话仍在运行，请等待完成后再分叉');
@@ -5377,8 +5370,10 @@ export class AgentService {
 		return this.requireRemote(sessionId, scope).updateQueuedMessage(id, action, text);
 	}
 
-	interruptShellTools(toolCallId?: string): number {
-		return this.requireActive().interruptShellTools(toolCallId);
+	interruptShellTools(toolCallId?: string, scope?: UiInputQueueScope): number {
+		const active = this.requireActive();
+		if (scope && !active.matchesSession(scope)) throw new Error('当前会话已变化，请确认后重试');
+		return active.interruptShellTools(toolCallId);
 	}
 
 	remoteInterruptShellTools(toolCallId?: string, sessionId?: string, scope?: UiInputQueueScope): number {

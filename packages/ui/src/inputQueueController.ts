@@ -22,6 +22,7 @@ export class InputQueueController {
   private enabled = false;
   private epoch = 0;
   private readGeneration = 0;
+  private latestRead: Promise<UiInputQueue | null> = Promise.resolve(null);
   private jobs: Job[] = [];
   private running = false;
   private listeners = new Set<() => void>();
@@ -51,7 +52,8 @@ export class InputQueueController {
     if (this.state.queue && next.version < this.state.queue.version) return this.state.queue;
     this.update({ queue: next }); return next;
   }
-  refresh = async (clearError = true): Promise<UiInputQueue | null> => {
+  refresh = (clearError = true): Promise<UiInputQueue | null> => this.latestRead = this.read(clearError);
+  private async read(clearError: boolean): Promise<UiInputQueue | null> {
     const epoch = this.epoch, generation = ++this.readGeneration;
     if (!this.current(epoch)) return null;
     try {
@@ -64,6 +66,16 @@ export class InputQueueController {
       if (this.current(epoch) && generation === this.readGeneration && clearError) this.update({ error: cause instanceof Error ? cause.message : String(cause) });
       return null;
     }
+  }
+  /** Only interrupt the commands running at click time, after steering succeeds in this session. */
+  interruptFor = async (id: string, toolCallIds: string[], interrupt: (toolCallId: string) => Promise<number>): Promise<void> => {
+    const epoch = this.epoch;
+    if (!this.current(epoch) || !toolCallIds.length || this.state.pendingRows.has(id)) return;
+    const row = this.state.queue?.items.find(item => item.id === id);
+    if (row?.state !== 'accepted') return;
+    if (row.behavior === 'followUp' && !(await this.mutate('steer', id))) return;
+    if (!this.current(epoch) || !this.state.queue?.items.some(item => item.id === id && item.state === 'accepted' && item.behavior === 'steer')) return;
+    await Promise.all(toolCallIds.map(toolCallId => interrupt(toolCallId)));
   };
   mutate = (action: Action, id?: string, text?: string, beforeId?: string | null): Promise<UiInputQueue | null> => {
     if (!this.current(this.epoch) || !this.state.queue || (id ? this.state.pendingRows.has(id) : this.state.pendingGlobal)) return Promise.resolve(null);
@@ -94,7 +106,14 @@ export class InputQueueController {
           if (this.current(request.epoch)) {
             const message = cause instanceof Error ? cause.message : String(cause);
             // A lost reply may already have applied the action; refresh instead of replaying it.
-            const refreshed = await this.refresh(false);
+            // A queue event can supersede the recovery read. Wait for the newest
+            // snapshot instead of treating an ignored response as a read failure.
+            let recovery = this.refresh(false);
+            let refreshed = await recovery;
+            while (this.current(request.epoch) && recovery !== this.latestRead) {
+              recovery = this.latestRead;
+              refreshed = await recovery;
+            }
             if (this.current(request.epoch)) {
               if (!refreshed) {
                 this.update({ queue: null });

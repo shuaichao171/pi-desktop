@@ -3,7 +3,7 @@ export type CommitScope = 'all' | 'stagedOnly';
 export interface WorkspaceCommitPreview { id: string; cwd: string; scope: CommitScope; branch: string | null; head: string | null; files: { path: string; status: string; binary?: boolean }[]; additions: number; deletions: number; context: string; truncated: boolean; createdAt: string }
 export interface TaskWorktree { id: string; project: string; cwd: string; branch: string; ref: string; commit: string; createdAt: string; sessionPath?: string; sessionMissing?: boolean; missing?: boolean }
 export interface GitDeliveryPreview { id: string; cwd: string; branch: string; head: string; upstream: string | null; remotes: { name: string; url: string; github: boolean }[]; ghAvailable: boolean; savedPr?: string }
-export interface GitDeliveryResult { branch: string; head: string; remote: string; url?: string; existing?: boolean }
+export interface GitDeliveryResult { branch: string; head: string; remote: string; url?: string; existing?: boolean; upstreamWarning?: string }
 export interface WorkspaceTerminalSnapshot { id: string; cwd: string; shell: string; running: boolean; output: string; sequence: number; truncated: boolean; exitCode?: number }
 export interface WorkspaceTerminalEvent { id: string; cwd: string; sequence: number; type: 'data' | 'exit'; data?: string; exitCode?: number }
 export interface UiFileCheckpoint { id: string; version: string; cwd: string; sessionId: string; completedAt: string; restored: boolean; files: { path: string; status: 'ready' | 'conflict' | 'uncovered' | 'restored'; kind: 'added' | 'deleted' | 'modified'; reason?: string; diff?: string }[]; warning?: string; recovery?: string }

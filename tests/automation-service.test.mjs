@@ -363,6 +363,47 @@ test('unreleased executor workers block repeated manual runs and all scheduled d
   assert.equal(current.automations.find((entry) => entry.id === task.id).nextRunAt, task.nextRunAt);
 });
 
+test('a gate closing during worker setup or the dispatch write defers the prompt without spending quota', async t => {
+  const { createAutomationExecutor } = await import('../packages/desktop/src/main/automationExecutor.ts');
+  for (const blockAt of ['setup', 'write']) {
+    let blocked = false, first = true, prompts = 0;
+    const executor = createAutomationExecutor({ createAgent: () => {
+      let listener;
+      return {
+        onEvent(callback) { listener = callback; },
+        async init() { if (first && blockAt === 'setup') blocked = true; },
+        async getSnapshot() { return { sessionId: 'worker', sessionPath: null, messages: [] }; },
+        async prompt() {
+          prompts++;
+          blocked = true; // A later gate must not suppress an actual receipt.
+          listener({ event: { type: 'status', status: 'idle' } });
+        },
+        async dispose() {},
+      };
+    } });
+    const f = await fixture(t, { execute: executor.execute, canRun: () => blocked ? 'unreleased worker' : true });
+    const onChanged = f.service.options.onChanged;
+    f.service.options.onChanged = state => {
+      if (first && blockAt === 'write' && state.runs[0]?.dispatchState === 'dispatching') blocked = true;
+      onChanged(state);
+    };
+    const [task] = (await f.service.save(f.input({ schedule: { kind: 'once', at: '2026-09-24T01:00:00Z' }, maxScheduledRuns: 1 }))).automations;
+    f.advance(3600000); await f.service.tick();
+    const held = await f.waitFor(s => s.runs[0]?.finishedAt);
+    assert.equal(prompts, 0, blockAt);
+    assert.equal(held.runs[0].dispatchState, 'not-started');
+    assert.equal(held.runs[0].error, 'unreleased worker');
+    assert.deepEqual(held.automations, [task]);
+    assert.equal(executor.hasActiveWorkers(), false);
+    first = blocked = false;
+    await f.service.tick();
+    const recovered = await f.waitFor(s => s.runs[0]?.status === 'succeeded');
+    assert.equal(prompts, 1);
+    assert.equal(recovered.runs[0].dispatchState, 'accepted');
+    assert.equal(recovered.automations[0].scheduledRunCount, 1);
+  }
+});
+
 test('a dispatch gate changed during workspace validation stops a claimed manual run before execute', async (t) => {
   const validation = deferred();
   const started = deferred();
@@ -520,9 +561,25 @@ test('scheduled one-shot execution disables itself before running, manual execut
   assert.equal(snapshot.runs[0].trigger, 'schedule');
   await assert.rejects(f.service.setEnabled(task.id, true), /日期已过/);
   f.calls[1].gate.resolve({ sessionId: null, sessionPath: null, summary: 'scheduled' });
-  await f.waitFor((state) => state.runs.every((run) => run.status === 'succeeded'));
+  const done = await f.waitFor((state) => state.runs.every((run) => run.status === 'succeeded'));
+  assert.ok(done.automations[0].completedAt, 'a consumed one-shot is complete, not resumable');
+  const renamed = await f.service.save({ ...done.automations[0], name: 'renamed' });
+  assert.equal(renamed.automations[0].completedAt, done.automations[0].completedAt);
   await f.service.tick();
   assert.equal(f.calls.length, 2);
+});
+
+test('finishing an old one-shot leaves a newly scheduled occurrence enabled', async t => {
+  const f = await fixture(t);
+  const [task] = (await f.service.save(f.input({ schedule: { kind: 'once', at: '2026-09-24T01:00:00Z' } }))).automations;
+  f.advance(3600000); await f.service.tick();
+  const at = '2026-09-25T01:00:00.000Z';
+  await f.service.save({ ...task, schedule: { kind: 'once', at } });
+  f.calls[0].gate.resolve({ summary: 'done' });
+  const done = await f.waitFor(s => s.runs[0]?.status === 'succeeded');
+  assert.equal(done.automations[0].completedAt, undefined);
+  assert.equal(done.automations[0].enabled, true);
+  assert.equal(done.automations[0].nextRunAt, at);
 });
 
 test('failure and cancellation keep result sessions, while shutdown waits for workers to release them', async (t) => {

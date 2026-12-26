@@ -3,11 +3,11 @@ import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { GitDeliveryPreview, GitDeliveryResult, TaskWorktree } from '@pidesktop/shared/workbenchFeatures';
 import { runFeatureProcess, safeGitEnv, type ProcessRunner } from './gitFeatureProcess.ts';
+import { displayGitUrl, pinnedPushArgs, redactGitDetail } from './gitPush.ts';
 export function githubRepository(url: string): string | null {
   const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(url);
   return match?.[1] ?? null;
 }
-const safeUrl = (url: string) => url.replace(/(https?:\/\/)[^/@]+@/g, '$1');
 export class WorktreeDeliveryService {
   private busy = false; private deliveries = new Map<string, GitDeliveryPreview>();
   private currentCwd: () => string; private directory: string; private run: ProcessRunner;
@@ -42,12 +42,13 @@ export class WorktreeDeliveryService {
       item.sessionPath = request.sessionPath; await this.save('worktrees.json', items); return item;
     } finally { this.busy = false; }
   }
+  private async currentBranch(cwd: string) {
+    // --short can return "heads/main" when a tag is also called "main".
+    return this.git(cwd, ['symbolic-ref', '--quiet', 'HEAD']).then(result => result.stdout.trim().replace(/^refs\/heads\//, ''), () => null);
+  }
   async deliveryPreview(cwd: string): Promise<GitDeliveryPreview> {
     if (typeof cwd !== 'string' || cwd !== this.currentCwd()) throw new Error('工作区已切换');
-    return this.describeDelivery(cwd);
-  }
-  private async describeDelivery(cwd: string): Promise<GitDeliveryPreview> {
-    const branch = await this.git(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD']).then(result => result.stdout.trim(), () => null);
+    const branch = await this.currentBranch(cwd);
     if (!branch) throw new Error('Detached HEAD 无法推送，请先创建或切换到本地分支');
     const head = (await this.git(cwd, ['rev-parse', '--verify', 'HEAD'])).stdout.trim();
     const names = (await this.git(cwd, ['remote'])).stdout.trim().split('\n').filter(Boolean);
@@ -58,20 +59,43 @@ export class WorktreeDeliveryService {
     const defaultRemote = remotes.find(item => item.name === 'origin') ?? remotes[0];
     const preview: GitDeliveryPreview = { id: randomUUID(), cwd, branch, head, upstream, remotes, ghAvailable, savedPr: defaultRemote ? links[JSON.stringify([cwd, branch, defaultRemote.url])] : undefined };
     this.deliveries.set(preview.id, preview); while (this.deliveries.size > 20) this.deliveries.delete(this.deliveries.keys().next().value!);
-    return { ...preview, remotes: remotes.map(item => ({ ...item, url: safeUrl(item.url) })) };
+    return { ...preview, remotes: remotes.map(item => ({ ...item, url: displayGitUrl(item.url) })) };
   }
   /** Bound to the directory recorded by the preview, whichever project is open by now. */
   private async approved(id: string, remote: string) {
     const preview = this.deliveries.get(id), destination = preview?.remotes.find(item => item.name === remote);
     if (!preview || !destination || !/^[A-Za-z0-9._/-]+$/.test(remote) || remote.startsWith('-')) throw new Error('交付预览无效，请刷新');
-    const refreshed = await this.describeDelivery(preview.cwd), current = this.deliveries.get(refreshed.id)!;
-    if (current.head !== preview.head || current.branch !== preview.branch || current.remotes.find(item => item.name === remote)?.url !== destination.url) throw new Error('分支、提交或远端已变化，请刷新后确认');
+    const [branch, head, urls] = await Promise.all([
+      this.currentBranch(preview.cwd),
+      this.git(preview.cwd, ['rev-parse', '--verify', 'HEAD']).then(result => result.stdout.trim(), () => null),
+      this.git(preview.cwd, ['remote', 'get-url', '--push', '--all', remote]).then(result => result.stdout.trim().split(/\r?\n/), () => []),
+    ]);
+    if (urls.length > 1) throw new Error('远程仓库配置了多个推送地址，请在终端中确认目标后操作');
+    if (head !== preview.head || branch !== preview.branch || !urls[0] || urls[0] !== destination.url) throw new Error('分支、提交或远端已变化，请刷新后确认');
     return { preview, destination };
   }
   async push(request: { id: string; remote: string }): Promise<GitDeliveryResult> {
     if (!request || typeof request.id !== 'string' || typeof request.remote !== 'string') throw new Error('推送请求无效');
     if (this.busy) throw new Error('工作台修改正在进行'); this.busy = true;
-    try { const { preview } = await this.approved(request.id, request.remote); await this.git(preview.cwd, ['push', '--set-upstream', request.remote, `HEAD:refs/heads/${preview.branch}`]); return { branch: preview.branch, head: preview.head, remote: request.remote }; }
+    try {
+      const { preview, destination } = await this.approved(request.id, request.remote);
+      const { cwd, branch, head } = preview, { name: remote, url } = destination;
+      const ref = `refs/heads/${branch}`;
+      const git = async (...args: string[]) => (await this.git(cwd, args)).stdout.trim();
+      try {
+        const args = await pinnedPushArgs(git, remote, url, head, ref);
+        await this.git(cwd, args);
+      } catch (error) { throw new Error(redactGitDetail(error instanceof Error ? error.message : String(error), url)); }
+      // Pushing a SHA cannot set upstream via -u. Configure the approved branch,
+      // never a newly checked-out one. A local failure must not retry publication.
+      try {
+        await git('config', `branch.${branch}.remote`, remote);
+        await git('config', `branch.${branch}.merge`, ref);
+      } catch (error) {
+        return { branch, head, remote, upstreamWarning: redactGitDetail(error instanceof Error ? error.message : String(error), url) };
+      }
+      return { branch, head, remote };
+    }
     finally { this.busy = false; }
   }
   async draftPr(request: { id: string; remote: string; base: string; title: string; body: string }): Promise<GitDeliveryResult> {
@@ -82,9 +106,10 @@ export class WorktreeDeliveryService {
       const { preview, destination } = await this.approved(request.id, request.remote), repository = githubRepository(destination.url);
       if (!repository || !preview.ghAvailable) throw new Error('首期草稿 PR 需要 GitHub.com 远端与已安装的 gh');
       await this.git(preview.cwd, ['check-ref-format', '--branch', request.base]);
-      const remoteHead = (await this.git(preview.cwd, ['ls-remote', request.remote, `refs/heads/${preview.branch}`])).stdout.split(/\s/)[0];
+      // A named remote can fetch from upstream and publish to a different fork.
+      const remoteHead = (await this.git(preview.cwd, ['ls-remote', destination.url, `refs/heads/${preview.branch}`])).stdout.split(/\s/)[0];
       if (remoteHead !== preview.head) throw new Error('此提交尚未推送到所选远端；请先明确执行推送');
-      const existing = JSON.parse((await this.run('gh', ['pr', 'list', '--repo', repository, '--head', preview.branch, '--state', 'open', '--json', 'url'], { cwd: preview.cwd, timeout: 30_000 })).stdout) as { url: string }[];
+      const existing = JSON.parse((await this.run('gh', ['pr', 'list', '--repo', repository, '--head', preview.branch, '--base', request.base, '--state', 'open', '--json', 'url'], { cwd: preview.cwd, timeout: 30_000 })).stdout) as { url: string }[];
       let url = existing[0]?.url;
       if (!url) {
         await mkdir(this.directory, { recursive: true }); bodyFile = join(this.directory, `pr-body-${randomUUID()}.md`); await writeFile(bodyFile, request.body, { flag: 'wx', mode: 0o600 });

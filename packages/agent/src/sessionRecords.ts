@@ -251,11 +251,32 @@ export async function sessionRecords(manager: SessionManager, agentDir: string, 
 	return { rows, partialCount };
 }
 
-function selectOutput(entries: SessionEntry[], request: UiOutputRequest) {
-	const entry = entries.findLast(item => item.type === 'message' && item.message.role === 'toolResult'
-		&& (request.entryId ? request.entryId === item.id : request.toolCallId === item.message.toolCallId));
-	if (!entry || entry.type !== 'message' || entry.message.role !== 'toolResult') throw new Error('当前分支没有此工具输出');
+/** A timeline card follows the newest call, even while it has no result.
+ * History rows are pinned to the exact entry and survive id reuse. */
+export function findToolResult(entries: SessionEntry[], { entryId, toolCallId }: Pick<UiOutputRequest, 'entryId' | 'toolCallId'>) {
+	const entry = entries.findLast(item => {
+		if (entryId) return item.id === entryId;
+		if (!toolCallId || item.type !== 'message') return false;
+		const message = item.message;
+		if (message.role === 'toolResult') return message.toolCallId === toolCallId;
+		return message.role === 'assistant' && Array.isArray(message.content)
+			&& message.content.some(part => part?.type === 'toolCall' && part.id === toolCallId);
+	});
+	if (entry?.type !== 'message' || entry.message.role !== 'toolResult') return;
 	return { id: entry.id, message: entry.message };
+}
+
+function selectOutput(manager: SessionManager, request: UiOutputRequest) {
+	const result = findToolResult(manager.getBranch(), request);
+	if (!result) throw new Error('当前分支没有此工具输出');
+	const leaf = manager.getLeafId();
+	// A new call can supersede the selected result while the archive is opening.
+	const verifySelection = () => {
+		if (!request.entryId && manager.getLeafId() !== leaf && findToolResult(manager.getBranch(), request)?.id !== result.id) {
+			throw new Error('当前分支的工具输出已变化，请重新打开');
+		}
+	};
+	return { ...result, verifySelection };
 }
 
 function verifySource(request: UiOutputRequest, source: Output, current: () => boolean) {
@@ -267,7 +288,7 @@ function verifySource(request: UiOutputRequest, source: Output, current: () => b
 }
 
 export async function sessionOutput(manager: SessionManager, agentDir: string, request: UiOutputRequest, current: () => boolean): Promise<UiOutputPage> {
-	const { id, message } = selectOutput(manager.getBranch(), request);
+	const { id, message, verifySelection } = selectOutput(manager, request);
 	const source = await output(message, agentDir, manager.getSessionId());
 	verifySource(request, source, current);
 	const before = request.before;
@@ -276,13 +297,15 @@ export async function sessionOutput(manager: SessionManager, agentDir: string, r
 	if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('日志位置无效');
 	const part = await readWindow(source, offset, literal(request.query), PAGE, current, before);
 	if (source.path && (await output(message, agentDir, manager.getSessionId())).revision !== source.revision) throw new Error('日志副本已变化，请返回列表重新打开');
+	verifySelection();
 	return { ...part, entryId: id, tool: message.toolName, partial: source.partial, revision: source.revision };
 }
 
 export async function exportOutput(manager: SessionManager, agentDir: string, request: UiOutputRequest, destination: string, current = () => true): Promise<void> {
-	const { message } = selectOutput(manager.getBranch(), request);
+	const { message, verifySelection } = selectOutput(manager, request);
 	const source = await output(message, agentDir, manager.getSessionId());
 	verifySource(request, source, current);
+	verifySelection();
 	if (source.path) await copyFile(source.path, destination, constants.COPYFILE_EXCL);
 	else await writeFile(destination, source.text, { flag: 'wx', mode: 0o600 });
 }

@@ -225,8 +225,12 @@ test('gitTasks runs commit+push, delivery push, draft PR, and worktree creation 
 	const second = await runDeliveryPushInBackground({ api: slowApi, delivery, remote: 'origin' });
 	assert.equal(second, false);
 	assert.equal(pushCalls, 1);
-	finishPush({});
+	finishPush({ upstreamWarning: 'Local Git config locked' });
 	assert.equal(await first, true);
+	const warning = operationFeedback.getSnapshot().find(n => n.id === 'git-delivery-push:/ws:main:origin');
+	assert.equal(warning.kind, 'warning');
+	assert.match(warning.detail, /Local Git config locked/);
+	assert.equal(warning.retry, undefined, 'the commit was already published');
 });
 
 test('skipped non-existent archive selection is not resurrected and unarchived selection restores fresh archived=false immediately', async () => {

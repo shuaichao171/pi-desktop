@@ -11,7 +11,7 @@ import {
 	type SessionHeader,
 } from '@earendil-works/pi-coding-agent';
 import { AGENT_BINDING_CUSTOM_TYPE } from './acp/handoff.ts';
-import { activeRunIdFromEntries, isConversationRunEntry } from './conversationRuns.ts';
+import { activeRunIdFromEntries, isConversationRunEntry, replyBranchHead } from './conversationRuns.ts';
 import { output, outputDirectory } from './sessionRecords.ts';
 import { acquireTranscriptWrite } from './sessionWriter.ts';
 import { writeNewTranscript } from './sideChatRelocation.ts';
@@ -315,6 +315,7 @@ export async function forkSessionFileFromDisk(
 		for (let id = allEntries.at(-1)?.id; id; id = parents.get(id) ?? undefined) {
 			if (id === leafId) { leafId = undefined; break; }
 		}
+		if (leafId) leafId = replyBranchHead(allEntries, leafId);
 	}
 	if (leafId && !parents.has(leafId)) throw new Error('会话分支已变化，请重新打开会话后再 Fork');
 	return writeForkedSessionFile({

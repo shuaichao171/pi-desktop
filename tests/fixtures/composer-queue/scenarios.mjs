@@ -154,6 +154,7 @@ function installQueueHarness() {
   };
   bridge.prompt = async (...args) => { state.log('prompt', args); throw new Error('Unexpected regular prompt in queue review'); };
   bridge.abort = async () => { state.log('abort', {}); state.setStatus('idle'); };
+  bridge.interruptShellTools = async (id, scope) => { state.log('interrupt', { id, scope }); return 1; };
   bridge.updateQueuedMessage = async (...args) => { state.log('legacyMutation', args); throw new Error('Scoped queue API must be used'); };
   bridge.switchSession = async path => { state.ready(path === state.scopeA.sessionPath ? state.scopeA : state.scopeB); };
   state.ready();
@@ -513,6 +514,39 @@ export default async function composerQueueScenarios(review) {
   await review.waitFor(`!document.querySelector('${editor}')`);
   await review.evaluate(`${q}.resetQueue([],false)`);
   await review.waitFor('!document.querySelector(".pd-composer-queue")');
+  // Unlike ordinary steering, this action also interrupts a running shell.
+  // Its completion can arrive after a different conversation has become active.
+  await review.viewport(1440, 1000);
+  await review.evaluate(`(() => {
+    const state = ${q};
+    state.interrupts = () => state.calls.filter(call => call.name === 'interrupt');
+    state.shell = id => window.__modelReview.emitAgent({ type: 'tool', activity: {
+      id, runId: 'queue-fixture-run', order: 2, tool: 'bash', title: '运行检查', status: 'running', startedAt: Date.now()
+    } });
+    state.resetQueue([state.item('queue-interrupt', '更改检查范围')]);
+    state.shell('original');
+    state.failNext.steer = 1;
+  })()`);
+  const interruptAndSteer = async () => {
+    await review.waitFor(`document.querySelector('${row('queue-interrupt')} .is-steer')?.disabled === false`);
+    await openMenu('queue-interrupt');
+    await clickVisibleButton(review, '打断并引导', '.pd-queue-menu');
+  };
+  await interruptAndSteer();
+  await review.waitFor(`${q}.failNext.steer === 0 && !document.querySelector('.pd-composer-queue-item[aria-busy="true"]')`);
+  await review.assert(`${q}.interrupts().length === 0`, 'A rejected steer leaves the running command untouched');
+  await review.evaluate(`${q}.deferNextMutation='steer'`);
+  await interruptAndSteer();
+  await review.waitFor(`${q}.pendingMutations.length === 1`);
+  await review.evaluate(`${q}.ready(${q}.scopeB); ${q}.shell('replacement')`);
+  await review.waitFor(`Boolean(document.querySelector('${row('queue-other-001')}'))`);
+  await review.evaluate(`${q}.releaseMutation()`);
+  await review.settle();
+  await review.assert(`${q}.interrupts().length === 0`, 'A late steer reply cannot stop a command in another conversation');
+  await review.evaluate(`${q}.resetQueue([${q}.item('queue-interrupt', '更新检查范围')])`);
+  await interruptAndSteer();
+  await review.waitFor(`${q}.interrupts().length === 1`);
+  await review.assert(`${q}.interrupts()[0].request.id === 'replacement' && ${q}.key(${q}.interrupts()[0].request.scope) === ${q}.key(${q}.scopeB)`, 'An accepted steer interrupts only the selected command in its own session');
   await review.assert(`${q}.calls.filter(call=>call.name==='mutate').every(call=>call.request.scope?.cwd && typeof call.request.scope?.sessionId==='string' && Object.hasOwn(call.request.scope,'sessionPath')) && !${q}.calls.some(call=>['prompt','legacyMutation'].includes(call.name)) && ${q}.calls.filter(call=>call.name==='submit').every(call=>call.request.text.startsWith('快捷键：'))`, 'Every queue mutation is scoped and queue management never submits the unrelated composer draft');
   await review.record('queue-protocol-summary', `({mutations:${q}.calls.filter(call=>call.name==='mutate').map(call=>({action:call.request.action,id:call.request.id,scope:call.request.scope})),staleScopeCalls:${q}.staleScopeCalls,pendingReads:${q}.pendingGets.length})`);
 }

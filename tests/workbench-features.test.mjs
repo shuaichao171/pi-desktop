@@ -190,13 +190,112 @@ test('managed worktrees isolate same paths, survive service restart, and reject 
   assert.equal((await new WorktreeDeliveryService(() => cwd, data).listWorktrees()).find(item => item.id === a.id).sessionPath, join(root, 'session-a.jsonl'));
   cwd = root; await assert.rejects(service.createWorktree({ cwd, ref: 'HEAD', branch: 'codex/a' })); assert.equal((await service.listWorktrees()).length, 2);
 });
+test('worktree delivery keeps the approved commit and destination when Git state changes at launch', async t => {
+  const { root, git } = await repository(t);
+  const approved = join(root, '.git', 'approved.git'), other = join(root, '.git', 'other.git');
+  for (const path of [approved, other]) await git('init', '--bare', path);
+  await git('commit', '--allow-empty', '-qm', 'approved');
+  await git('remote', 'add', 'origin', approved);
+  await git('tag', '-a', 'local-only', '-m', 'not part of this delivery');
+  await git('config', 'push.followTags', 'true');
+  const run = async (file, args, options) => {
+    if (file === 'gh') return { stdout: '', stderr: '' };
+    if (args.includes('push')) {
+      await git('switch', '-qc', 'other');
+      await git('commit', '--allow-empty', '-qm', 'not approved');
+      await git('remote', 'set-url', '--push', 'origin', other);
+    }
+    return runFeatureProcess(file, args, options);
+  };
+  const service = new WorktreeDeliveryService(() => root, join(root, '.git', 'desktop-data'), run);
+  const preview = await service.deliveryPreview(root);
+  const result = await service.push({ id: preview.id, remote: 'origin' });
+  assert.equal(result.head, preview.head);
+  assert.equal(result.upstreamWarning, undefined);
+  const refs = async path => (await git('-C', path, 'for-each-ref', '--format=%(refname) %(objectname)')).stdout.trim();
+  assert.equal(await refs(other), '');
+  assert.equal(await refs(approved), `refs/heads/main ${preview.head}`);
+  assert.equal((await git('rev-parse', '--abbrev-ref', 'main@{upstream}')).stdout.trim(), 'origin/main');
+  await assert.rejects(git('config', '--get', 'branch.other.remote'));
+});
+
+test('worktree delivery warns on a local tracking failure after publishing the branch with a same-name tag', async t => {
+  const { root, git } = await repository(t);
+  await git('commit', '--allow-empty', '-qm', 'approved');
+  await git('tag', 'main');
+  const remote = join(root, '.git', 'remote.git');
+  await git('init', '--bare', remote);
+  await git('remote', 'add', 'origin', remote);
+  const service = new WorktreeDeliveryService(() => root, join(root, '.git', 'desktop-data'));
+  const preview = await service.deliveryPreview(root);
+  assert.equal(preview.branch, 'main');
+  const lock = join(root, '.git', 'config.lock');
+  await writeFile(lock, 'fixture', { flag: 'wx' });
+  const result = await service.push({ id: preview.id, remote: 'origin' }).finally(() => rm(lock));
+  assert.ok(result.upstreamWarning);
+  assert.equal((await git('-C', remote, 'rev-parse', 'refs/heads/main')).stdout.trim(), preview.head);
+  assert.equal((await git('-C', remote, 'for-each-ref', '--format=%(refname)')).stdout.trim(), 'refs/heads/main');
+});
+
+test('worktree delivery refuses a second push URL and keeps URL parameters out of previews and errors', async t => {
+  const { root, git } = await repository(t);
+  await git('commit', '--allow-empty', '-qm', 'approved');
+  const url = 'https://fixture-user:fixture-pass@example.invalid/review.git?token=fixture-query';
+  await git('remote', 'add', 'origin', url);
+  let attempts = 0;
+  const run = async (file, args, options) => {
+    if (file === 'gh') return { stdout: '', stderr: '' };
+    if (args.includes('push')) { attempts++; throw new Error(`failed to push to '${url}'`); }
+    return runFeatureProcess(file, args, options);
+  };
+  const service = new WorktreeDeliveryService(() => root, join(root, '.git', 'desktop-data'), run);
+  const preview = await service.deliveryPreview(root);
+  assert.equal(preview.remotes[0].url, 'https://example.invalid/review.git');
+  await assert.rejects(service.push({ id: preview.id, remote: 'origin' }), error => {
+    assert.match(error.message, /example\.invalid/);
+    assert.doesNotMatch(error.message, /fixture-/);
+    return true;
+  });
+  await git('remote', 'set-url', '--add', '--push', 'origin', url);
+  await git('remote', 'set-url', '--add', '--push', 'origin', 'https://example.invalid/other.git');
+  await assert.rejects(service.push({ id: preview.id, remote: 'origin' }), /多个推送地址|远端已变化/);
+  assert.equal(attempts, 1);
+});
+
+test('draft PR checks the published branch at the push destination and matches the requested base', async t => {
+  const { root, git } = await repository(t);
+  await git('commit', '--allow-empty', '-qm', 'approved');
+  const url = 'https://github.com/example/fork.git';
+  await git('remote', 'add', 'origin', 'https://github.com/example/upstream.git');
+  await git('remote', 'set-url', '--push', 'origin', url);
+  const calls = [];
+  const run = async (file, args, options) => {
+    if (args.includes('ls-remote')) {
+      calls.push(args);
+      return { stdout: `${preview.head}\trefs/heads/main\n`, stderr: '' };
+    }
+    if (file === 'gh') {
+      if (args.includes('list')) calls.push(args);
+      return { stdout: JSON.stringify([{ url: 'https://github.com/example/fork/pull/9' }]), stderr: '' };
+    }
+    return runFeatureProcess(file, args, options);
+  };
+  const service = new WorktreeDeliveryService(() => root, join(root, '.git', 'desktop-data'), run);
+  const preview = await service.deliveryPreview(root);
+  await service.draftPr({ id: preview.id, remote: 'origin', base: 'release', title: 'Review', body: '' });
+  assert.equal(calls[0].at(-2), url);
+  assert.equal(calls[1][calls[1].indexOf('--base') + 1], 'release');
+});
+
 test('push uses normal refspec and draft PR reuses existing link without a remote write', async t => {
   const { root, git } = await repository(t); await writeFile(join(root, 'file.txt'), 'base'); await git('add', '.'); await git('commit', '-qm', 'base');
   const head = (await git('rev-parse', 'HEAD')).stdout.trim(); await git('remote', 'add', 'origin', 'https://github.com/example/review.git');
   const calls = []; const run = async (file, args, options) => { calls.push({ file, args }); if (file === 'gh') return { stdout: args[0] === '--version' ? 'gh version mock' : JSON.stringify([{ url: 'https://github.com/example/review/pull/17' }]), stderr: '' }; if (args.includes('push')) return { stdout: '', stderr: '' }; if (args.includes('ls-remote')) return { stdout: `${head}\trefs/heads/main\n`, stderr: '' }; return runFeatureProcess(file, args, options); };
   const service = new WorktreeDeliveryService(() => root, join(root, '.git', 'desktop-data'), run), preview = await service.deliveryPreview(root);
   await service.push({ id: preview.id, remote: 'origin' });
-  const push = calls.find(call => call.args.includes('push')); assert(push.args.includes('--set-upstream')); assert(push.args.includes('HEAD:refs/heads/main')); assert(!push.args.some(arg => arg.includes('force')));
+  const push = calls.find(call => call.args.includes('push')); assert(push.args.includes(`${head}:refs/heads/main`)); assert(!push.args.some(arg => arg.includes('force')));
+  assert.equal((await git('config', 'branch.main.remote')).stdout.trim(), 'origin');
+  assert.equal((await git('config', 'branch.main.merge')).stdout.trim(), 'refs/heads/main');
   const result = await service.draftPr({ id: preview.id, remote: 'origin', base: 'main', title: 'Review', body: 'Body' }); assert.equal(result.existing, true); assert.equal(result.url, 'https://github.com/example/review/pull/17'); assert(!calls.some(call => call.file === 'gh' && call.args.includes('create')));
   await git('checkout', '--detach'); await assert.rejects(service.deliveryPreview(root), /Detached HEAD/);
 });
