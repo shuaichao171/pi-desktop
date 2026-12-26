@@ -11,8 +11,8 @@
    theme's white-ish surface-hover reads as a flash across tool results. */
 .pd-activity-summary:hover, button.pd-thinking-summary:hover, .pd-activity-head:hover { color: var(--pd-text); }
 .pd-activity-summary-count { min-width: 0; color: var(--pd-text-weak); font-size: var(--pd-font-sm); overflow-wrap: anywhere; }
-.pd-activity-summary-count.is-error { color: var(--pd-danger); }
-.pd-activity-summary-count.is-interrupted { color: var(--pd-warning); }
+.pd-activity-summary-count.is-error { color: var(--pd-danger-text); }
+.pd-activity-summary-count.is-interrupted { color: var(--pd-warning-text); }
 .pd-activity-list { margin: 2px 0 4px 10px; padding-left: 12px; border-left: 1px solid var(--pd-border-soft); }
 .pd-activity-list.is-inline { margin: 0; padding: 0; border: 0; }
 .pd-activity-item { min-width: 0; }
@@ -21,11 +21,13 @@
 .pd-activity-headrow { display: flex; align-items: center; gap: 4px; width: 100%; }
 .pd-activity-headrow .pd-activity-head { flex: 1; min-width: 0; }
 .pd-activity-interrupt { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-sm); background: transparent; color: var(--pd-text-subtle); font-size: var(--pd-font-xs); white-space: nowrap; }
-.pd-activity-interrupt:hover:not(:disabled) { color: var(--pd-danger); border-color: color-mix(in srgb, var(--pd-danger) 40%, transparent); background: var(--pd-surface-hover); }
+.pd-activity-interrupt:hover:not(:disabled) { color: var(--pd-danger-text); border-color: color-mix(in srgb, var(--pd-danger) 40%, transparent); background: var(--pd-surface-hover); }
 .pd-activity-interrupt:disabled { opacity: 0.6; cursor: default; }
 .pd-activity-icon { display: flex; flex: 0 0 auto; color: var(--pd-text-weak); }
-.pd-activity-icon.is-error, .pd-activity-status.is-error { color: var(--pd-danger); }
-.pd-activity-icon.is-interrupted, .pd-activity-status.is-interrupted { color: var(--pd-warning); }
+.pd-activity-icon.is-error { color: var(--pd-danger); }
+.pd-activity-status.is-error { color: var(--pd-danger-text); }
+.pd-activity-icon.is-interrupted { color: var(--pd-warning); }
+.pd-activity-status.is-interrupted { color: var(--pd-warning-text); }
 .pd-activity-copy { display: flex; align-items: baseline; gap: 6px; min-width: 0; flex: 1; }
 /* The kind label never shrinks: long command titles ellipsize instead, so
    "执行" is not squeezed to a half character in narrow transcripts. */
@@ -49,24 +51,24 @@
 .pd-activity-output.is-wrapped { white-space: pre-wrap; overflow-wrap: anywhere; }
 .pd-activity-item.is-error .pd-activity-output { border-color: color-mix(in srgb, var(--pd-danger) 30%, transparent); }
 .pd-activity-note, .pd-activity-no-output { margin: 4px 0; color: var(--pd-text-weak); font-size: var(--pd-font-sm); }
-.pd-activity-note.is-warning { color: var(--pd-warning); }
-.pd-activity-copy-status { margin-left: 6px; color: var(--pd-success); font-size: var(--pd-font-sm); }
+.pd-activity-note.is-warning { color: var(--pd-warning-text); }
+.pd-activity-copy-status { margin-left: 6px; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); }
 .pd-activity-show-all { margin-top: 5px; }
 
 /* Structured tool cards: timing, exit status, touched paths and edit diffs. */
 .pd-activity-duration { flex: 0 0 auto; color: var(--pd-text-weak); font-size: var(--pd-font-sm); font-variant-numeric: tabular-nums; }
-.pd-activity-exit { flex: 0 0 auto; padding: 1px 7px; border-radius: var(--pd-radius-pill); background: var(--pd-danger-surface); color: var(--pd-danger); font-size: var(--pd-font-sm); font-variant-numeric: tabular-nums; }
+.pd-activity-exit { flex: 0 0 auto; padding: 1px 7px; border-radius: var(--pd-radius-pill); background: var(--pd-danger-surface); color: var(--pd-danger-text); font-size: var(--pd-font-sm); font-variant-numeric: tabular-nums; }
 .pd-activity-files { display: flex; flex-wrap: wrap; gap: 5px; margin: 2px 0 7px; }
 .pd-activity-file { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-width: 0; padding: 3px 8px; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-sm); background: var(--pd-surface-muted, var(--pd-surface)); color: var(--pd-text-subtle); font: var(--pd-font-sm)/1.4 var(--pd-font-mono); }
 .pd-activity-file:hover { border-color: var(--pd-border); color: var(--pd-text); }
 .pd-activity-file > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pd-activity-file-copied { flex: 0 0 auto; color: var(--pd-success); }
+.pd-activity-file-copied { flex: 0 0 auto; color: var(--pd-success-text); }
 .pd-activity-image-preview { position: relative; display: flex; align-items: center; justify-content: center; flex: 0 0 64px; width: 64px; height: 42px; margin: 3px 0 3px 6px; padding: 0; overflow: hidden; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-sm); background: var(--pd-surface-muted, var(--pd-surface)); color: var(--pd-text-weak); cursor: zoom-in; }
 .pd-activity-image-preview img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .pd-activity-image-preview:hover:not(:disabled) { border-color: var(--pd-brand); }
 .pd-activity-image-preview:focus-visible { outline: 2px solid var(--pd-brand); outline-offset: 2px; }
 .pd-activity-image-preview:disabled { cursor: default; opacity: .6; }
-.pd-activity-image-preview.is-error { color: var(--pd-danger); }
+.pd-activity-image-preview.is-error { color: var(--pd-danger-text); }
 .pd-activity-image-count { position: absolute; right: 0; bottom: 0; padding: 1px 4px; border-radius: var(--pd-radius-xs) 0 0 0; background: #000b; color: #fff; font-size: 10px; font-variant-numeric: tabular-nums; line-height: 1.4; }
 .pd-activity-images { display: flex; flex-wrap: wrap; gap: 8px; margin: 2px 0 8px; }
 .pd-activity-image { margin: 0; }
@@ -74,7 +76,7 @@
 .pd-activity-image > button:focus-visible { outline: 2px solid var(--pd-brand); outline-offset: 1px; }
 .pd-activity-image img { display: block; max-width: 288px; max-height: 216px; width: auto; height: auto; }
 .pd-activity-image-note { padding: 12px 16px; color: var(--pd-text-weak); font: var(--pd-font-sm)/1.4 var(--pd-font-mono); }
-.pd-activity-image-note.is-error { color: var(--pd-danger); }
+.pd-activity-image-note.is-error { color: var(--pd-danger-text); }
 .pd-activity-diff { max-height: 320px; overflow: auto; overscroll-behavior: auto; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-md); background: var(--pd-surface-muted, var(--pd-surface)); scrollbar-width: thin; user-select: text; }
 .pd-activity-diff:focus-visible { outline: 2px solid var(--pd-brand); outline-offset: -2px; }
 .pd-activity-diff pre { min-width: 100%; width: max-content; margin: 0; padding: 8px 0 16px; font: 12px/21px var(--pd-font-mono); tab-size: 4; }
@@ -94,7 +96,7 @@
 .pd-transcript-find-load { border: 0; border-radius: var(--pd-radius-xs); padding: 3px 6px; background: var(--pd-surface-hover); color: var(--pd-text); font-size: inherit; }
 .pd-transcript-find-count { flex: 0 0 auto; min-width: 44px; padding: 0 6px; border-left: 1px solid var(--pd-border-soft); color: var(--pd-text-subtle); font-size: var(--pd-font-xs); text-align: center; font-variant-numeric: tabular-nums; }
 .pd-transcript-find-count:empty { display: none; }
-.pd-transcript-find-count.is-empty { color: var(--pd-danger); }
+.pd-transcript-find-count.is-empty { color: var(--pd-danger-text); }
 .pd-transcript-find-step, .pd-transcript-find-close { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 26px; height: 26px; border: 0; border-radius: var(--pd-radius-xs); background: transparent; color: var(--pd-text-subtle); }
 .pd-transcript-find-step:hover:not(:disabled), .pd-transcript-find-close:hover { background: var(--pd-surface-hover); color: var(--pd-text); }
 .pd-transcript-find-step:focus-visible, .pd-transcript-find-close:focus-visible { outline: 2px solid var(--pd-focus-border); outline-offset: 1px; }
@@ -116,7 +118,7 @@
 .pd-system-notice summary { display: flex; align-items: center; gap: 7px; padding: 5px 12px; color: var(--pd-text-weak); font-size: var(--pd-font-xs); user-select: none; cursor: pointer; list-style: none; }
 .pd-system-notice summary::-webkit-details-marker { display: none; }
 .pd-system-notice summary:hover { color: var(--pd-text-subtle); }
-.pd-system-notice[data-system-kind='compaction'] summary { color: var(--pd-warning); }
+.pd-system-notice[data-system-kind='compaction'] summary { color: var(--pd-warning-text); }
 .pd-system-notice-body { max-height: 240px; overflow: auto; margin: 0; padding: 8px 14px 12px; border-top: 1px solid var(--pd-border-soft); color: var(--pd-text-subtle); font-size: var(--pd-font-caption); line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-width: thin; }
 
 /* Session statistics dialog (3.1). */
@@ -140,14 +142,14 @@
 .pd-session-tree-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px 8px; }
 .pd-session-tree-header h2 { margin: 0; font-size: var(--pd-font-lg); font-weight: var(--pd-weight-semibold); }
 .pd-session-tree-hint { margin: 0; padding: 0 16px 10px; color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
-.pd-session-tree-error { margin: 0; padding: 0 16px 8px; color: var(--pd-danger); font-size: var(--pd-font-xs); }
+.pd-session-tree-error { margin: 0; padding: 0 16px 8px; color: var(--pd-danger-text); font-size: var(--pd-font-xs); }
 .pd-session-tree-body { flex: 1; min-height: 0; overflow: auto; padding: 4px 8px 14px; scrollbar-width: thin; }
 .pd-session-tree-body ul { margin: 0; padding: 0; list-style: none; }
 .pd-session-tree-row { display: flex; align-items: center; gap: 7px; width: 100%; min-height: 30px; padding: 4px 10px; border: 0; border-radius: var(--pd-radius-sm); background: transparent; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); text-align: left; }
 .pd-session-tree-row:hover:not(:disabled) { background: var(--pd-surface-hover); color: var(--pd-text); }
 .pd-session-tree-row:disabled { cursor: default; }
 .pd-session-tree-row.is-active { background: var(--pd-selected); color: var(--pd-text); }
-.pd-session-tree-row.is-active .pd-session-tree-current { color: var(--pd-brand); }
+.pd-session-tree-row.is-active .pd-session-tree-current { color: var(--pd-link-text); }
 .pd-session-tree-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pd-session-tree-branches { flex: 0 0 auto; padding: 0 6px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-dialog); color: var(--pd-text-weak); font-size: var(--pd-font-xs); font-variant-numeric: tabular-nums; }
 .pd-session-tree-current { flex: 0 0 auto; color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
@@ -179,8 +181,8 @@
   mask-image: linear-gradient(to right, transparent 0, black 18px, black calc(100% - 18px), transparent 100%);
   -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-size: 100% 100%; mask-size: 100% 100%;
 }
-.pd-thinking-activity.is-error .pd-thinking-summary { color: var(--pd-danger); }
-.pd-thinking-activity.is-interrupted .pd-thinking-summary { color: var(--pd-warning); }
+.pd-thinking-activity.is-error .pd-thinking-summary { color: var(--pd-danger-text); }
+.pd-thinking-activity.is-interrupted .pd-thinking-summary { color: var(--pd-warning-text); }
 .pd-response-pending { display: inline-flex; padding: 5px 0; color: var(--pd-text-weak); font-size: var(--pd-font-caption); }
 .pd-activity-label { display: inline-block; white-space: nowrap; }
 .pd-activity-label.is-active {
@@ -233,8 +235,8 @@
 .pd-subagent-head:focus-visible, .pd-subagent-agent-link:focus-visible { outline: 2px solid var(--pd-focus-border); outline-offset: 2px; }
 .pd-subagent-item .pd-subagent-agent { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pd-subagent-state { flex: 0 0 auto; white-space: nowrap; }
-.pd-subagent-item.is-error .pd-subagent-state { color: var(--pd-danger); }
-.pd-subagent-item.is-interrupted .pd-subagent-state { color: var(--pd-text-weak); }
+.pd-subagent-item.is-error .pd-subagent-state { color: var(--pd-danger-text); }
+.pd-subagent-item.is-interrupted .pd-subagent-state { color: var(--pd-warning-text); }
 .pd-subagent-head > .pd-chevron, .pd-subagent-agent-link > svg { flex: 0 0 auto; }
 .pd-subagent-agent-link > svg:last-child { color: var(--pd-text-weak); opacity: 0; transition: opacity 120ms ease; }
 .pd-subagent-agent-link:hover > svg:last-child, .pd-subagent-agent-link:focus-visible > svg:last-child { opacity: 1; }

@@ -39,7 +39,7 @@ export function TopBar({ mainView, sidebarOpen, sidebarAvailable, onToggleSideba
 			<div className="pd-top-bar-navigation">
 				<HistoryNavigation {...history} />
 				<HoverTooltip title={t('sidebar.newConversation')} shortcut={newSessionShortcut || undefined}>
-					<button type="button" className="pd-icon-button pd-top-bar-new-session pd-activity-new-session" disabled={navigationPending} aria-label={t('sidebar.newConversation')} aria-keyshortcuts={newSessionKeys || undefined} onClick={() => void onNewSession()}><Icon name="plus" width="20" height="20" /></button>
+					<button type="button" className="pd-icon-button pd-top-bar-new-session pd-activity-new-session" disabled={navigationPending} aria-label={t('sidebar.newConversation')} aria-keyshortcuts={newSessionKeys || undefined} onClick={() => void onNewSession()}><Icon name="compose" width="20" height="20" /></button>
 				</HoverTooltip>
 				<SearchButton open={searchOpen} buttonRef={searchButtonRef} onClick={onOpenSearch} />
 			</div>

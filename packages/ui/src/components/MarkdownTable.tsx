@@ -3,7 +3,6 @@ import { useT } from '../i18n';
 import { readTableRows, tableToCsv, tableToMarkdown } from '../markdownTableText';
 import { operationFeedback } from '../operationFeedback';
 import { ContentPreviewDialog } from './ContentPreviewDialog';
-import { Icon } from './Icons';
 
 type TableProps = ComponentPropsWithoutRef<'table'> & { node?: unknown };
 
@@ -40,7 +39,7 @@ export function MarkdownTable({ node: _node, children, ...props }: TableProps) {
 			<button type="button" onClick={() => void copy('markdown')}>{t('markdownTable.copyMarkdown')}</button>
 			<button type="button" onClick={() => void copy('csv')}>{t('markdownTable.copyCsv')}</button>
 			<button type="button" onClick={download}>{t('markdownTable.downloadCsv')}</button>
-			<button type="button" onClick={() => setPreview(true)} aria-label={t('markdownTable.preview')}><Icon name="maximize" width="12" height="12" /></button>
+			<button type="button" onClick={() => setPreview(true)} aria-label={t('markdownTable.preview')}>{t('markdownTable.expand')}</button>
 		</div>
 		<div className="pd-md-table-scroll"><table ref={table} {...props}>{children}</table></div>
 		{preview && <ContentPreviewDialog title={t('markdownTable.previewTitle')} onClose={() => setPreview(false)} bodyClassName="pd-md-table-preview">

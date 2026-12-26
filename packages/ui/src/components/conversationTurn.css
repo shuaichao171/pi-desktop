@@ -6,8 +6,8 @@ button.pd-turn-summary:hover { color:var(--pd-text); background:var(--pd-surface
 .pd-turn-summary .pd-chevron { margin-inline-start:1px; }
 .pd-turn-duration { font-variant-numeric:tabular-nums; white-space:nowrap; }
 .pd-turn-count { color:var(--pd-text-weak); }
-.pd-turn-failures,.is-failed>.pd-message-column>.pd-turn-summary { color:var(--pd-danger); }
-.is-cancelled>.pd-message-column>.pd-turn-summary,.is-interrupted>.pd-message-column>.pd-turn-summary { color:var(--pd-warning); }
+.pd-turn-failures,.is-failed>.pd-message-column>.pd-turn-summary { color:var(--pd-danger-text); }
+.is-cancelled>.pd-message-column>.pd-turn-summary,.is-interrupted>.pd-message-column>.pd-turn-summary { color:var(--pd-warning-text); }
 .pd-turn-steps { display:flex; flex-direction:column; gap:10px; padding:10px 0 12px 15px; margin-left:7px; border-left:1px solid var(--pd-border-soft); }
 .pd-turn-steps .pd-assistant-heading { display:none; }
 .pd-turn-steps .pd-message-column { width:100%; }

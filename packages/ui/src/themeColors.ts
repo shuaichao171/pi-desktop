@@ -69,6 +69,7 @@ const DEFAULT_TOKENS: Record<ColorMode, Record<string, string>> = {
 		'--pd-surface-hover': '#2d2d2d', '--pd-selected': '#2d2d2d', '--pd-border': '#363636', '--pd-border-soft': '#2c2c2c',
 		'--pd-text': '#e5e5e5', '--pd-text-subtle': '#b8b8b8', '--pd-text-weak': '#999999',
 		'--pd-brand': '#8aa4f8', '--pd-brand-hover': '#a6bafa', '--pd-brand-ink': '#000000',
+		'--pd-link-text': '#8aa4f8', '--pd-danger-text': '#f87171', '--pd-warning-text': '#fbbf24', '--pd-success-text': '#4ade80',
 		'--pd-danger': '#f87171', '--pd-warning': '#fbbf24', '--pd-status-unread': '#4ade80', '--pd-status-subagent': '#a78bfa', '--pd-success': '#4ade80',
 		'--pd-chrome-border': '#2b2b2b', '--pd-surface-raised': '#2b2b2b', '--pd-surface-muted': '#0e0e0e', '--pd-menu': '#363636', '--pd-menu-hover': '#404040',
 		'--pd-border-strong': '#404040', '--pd-user-surface': '#222222', '--pd-code-surface': '#0e0e0e',
@@ -82,8 +83,9 @@ const DEFAULT_TOKENS: Record<ColorMode, Record<string, string>> = {
 		'--pd-sidebar-peek': '#ffffff', '--pd-sidebar-peek-hover': '#f1f1f4', '--pd-sidebar-peek-selected': '#e6e6ec', '--pd-sidebar-peek-surface': '#e8e8ec', '--pd-sidebar-peek-border': '#d8d8df', '--pd-sidebar-peek-tab': '#f2f2f5',
 		'--pd-header': '#f8f8f8', '--pd-surface': '#f1f1f1',
 		'--pd-surface-hover': '#ececec', '--pd-selected': '#e5e5e5', '--pd-border': '#e0e0e0', '--pd-border-soft': '#e9e9e9',
-		'--pd-text': '#262626', '--pd-text-subtle': '#666666', '--pd-text-weak': '#767676',
+		'--pd-text': '#262626', '--pd-text-subtle': '#565656', '--pd-text-weak': '#666666',
 		'--pd-brand': '#4a5fc1', '--pd-brand-hover': '#3d50a8', '--pd-brand-ink': '#ffffff',
+		'--pd-link-text': '#4a5fc1', '--pd-danger-text': '#b52d35', '--pd-warning-text': '#975200', '--pd-success-text': '#176c37',
 		'--pd-danger': '#ef4444', '--pd-warning': '#d97706', '--pd-status-unread': '#16a34a', '--pd-status-subagent': '#7c3aed', '--pd-success': '#16a34a',
 		'--pd-chrome-border': '#e0e0e0', '--pd-surface-raised': '#ffffff', '--pd-surface-muted': '#ececee', '--pd-menu': '#ffffff', '--pd-menu-hover': '#ececec',
 		'--pd-border-strong': '#c9c9c9', '--pd-user-surface': '#eeeeee', '--pd-code-surface': '#f0f0f0',
@@ -255,12 +257,21 @@ export function buildThemeTokens(choice: ThemeColorChoice, mode: ColorMode): Rec
 	const dialog = light ? safeSurface(mix(bg, '#ffffff', 0.8)) : surface;
 	const dialogInset = light ? safeSurface(tone(0.012 + strength * 0.012)) : surface;
 	const field = light ? safeSurface(mix(bg, '#ffffff', 0.9)) : bg;
-	const backgrounds = [bg, surface, raised, hover, selected, user, code, sidebar, sidebarPeek, sidebarPeekHover, sidebarPeekSelected, sidebarPeekSurface, sidebarPeekTab, header, muted, dialog, dialogInset, field];
+	const readingBackgrounds = [bg, surface, raised, hover, selected, user, code, sidebar, header, muted, dialog, dialogInset, field];
+	const backgrounds = [...readingBackgrounds, sidebarPeek, sidebarPeekHover, sidebarPeekSelected, sidebarPeekSurface, sidebarPeekTab];
 	const text = readable(colors.ink, backgrounds, 7);
-	const subtle = readable(mix(bg, text, 0.72), backgrounds, 4.5);
-	const weak = readable(mix(bg, text, 0.54), backgrounds, 3);
+	// Keep the floating sidebar's icon contrast while giving small transcript text its own floor.
+	const subtle = readable(mix(bg, text, 0.72), backgrounds, light ? 5.5 : 4.5);
+	const weak = readable(readable(mix(bg, text, 0.54), backgrounds, 3), readingBackgrounds, 4.5);
 	const brandInk = contrast(brand, '#000000') >= contrast(brand, '#ffffff') ? '#000000' : '#ffffff';
 	const danger = readable(light ? '#ac3947' : '#f2a6a6', backgrounds, 4.5);
+	const warning = readable(light ? '#9a671c' : '#e8c18a', backgrounds, 4.5);
+	const success = readable(light ? '#237552' : '#93cdb5', backgrounds, 4.5);
+	// Tool diffs add 12% of the status color over the muted output surface.
+	const diffText = (color: string) => {
+		const tinted = mix(muted, color, 0.12);
+		return contrast(tinted, primaryEndpoint) < 4.5 ? primaryEndpoint : readable(color, [...readingBackgrounds, tinted], 4.5);
+	};
 	const border = tone(0.12 + strength * 0.16);
 	return {
 		'--pd-bg': bg, '--pd-sidebar': sidebar, '--pd-header': header,
@@ -270,10 +281,12 @@ export function buildThemeTokens(choice: ThemeColorChoice, mode: ColorMode): Rec
 		'--pd-border': border, '--pd-border-soft': tone(0.07 + strength * 0.10),
 		'--pd-text': text, '--pd-text-subtle': subtle, '--pd-text-weak': weak,
 		'--pd-brand': brand, '--pd-brand-hover': mix(brand, brandInk === '#000000' ? '#ffffff' : '#000000', 0.12), '--pd-brand-ink': brandInk,
-		'--pd-danger': danger, '--pd-warning': readable(light ? '#9a671c' : '#e8c18a', backgrounds, 4.5),
+		'--pd-link-text': readable(brand, readingBackgrounds, 4.5),
+		'--pd-danger-text': diffText(danger), '--pd-warning-text': warning, '--pd-success-text': diffText(success),
+		'--pd-danger': danger, '--pd-warning': warning,
 		'--pd-status-unread': readable(light ? '#16a34a' : '#4ade80', backgrounds, 4.5),
 		'--pd-status-subagent': readable(light ? '#7c3aed' : '#a78bfa', backgrounds, 4.5),
-		'--pd-success': readable(light ? '#237552' : '#93cdb5', backgrounds, 4.5),
+		'--pd-success': success,
 		'--pd-chrome-border': tone(0.08 + strength * 0.09), '--pd-surface-raised': raised,
 		'--pd-surface-muted': muted, '--pd-border-strong': tone(0.2 + strength * 0.2),
 		// Menus float over the sidebar; keep them on its raised scale (zcode).

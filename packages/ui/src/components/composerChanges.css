@@ -41,7 +41,7 @@
 .pd-diff-text { padding: 0 18px 0 10px; white-space: pre; border-left: 1px solid var(--pd-border-soft); }
 .pd-diff-line.is-addition { background: color-mix(in srgb, var(--pd-success) 12%, transparent); }
 .pd-diff-line.is-deletion { background: color-mix(in srgb, var(--pd-danger) 12%, transparent); }
-.pd-diff-line.is-addition .pd-diff-text { color: var(--pd-success); }
-.pd-diff-line.is-deletion .pd-diff-text { color: var(--pd-danger); }
+.pd-diff-line.is-addition .pd-diff-text { color: var(--pd-success-text); }
+.pd-diff-line.is-deletion .pd-diff-text { color: var(--pd-danger-text); }
 .pd-diff-line.is-hunk { background: color-mix(in srgb, var(--pd-brand) 8%, transparent); color: var(--pd-text-subtle); }
 .pd-diff-line.is-meta { color: var(--pd-text-weak); }

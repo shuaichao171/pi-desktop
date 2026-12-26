@@ -1,6 +1,6 @@
 import { workspaceMemoryKey } from './workbenchMemory.ts';
 import type { ResultFileTarget, UiSideChat, UiSideChatParent } from '@pidesktop/shared';
-import { previewWorkspacePath } from './filePreviewBase.ts';
+import { previewWorkspacePath, resolvePreviewReference } from './filePreviewBase.ts';
 
 export type WorkbenchTabKind = 'launcher' | 'git' | 'terminal' | 'files' | 'file' | 'command' | 'page' | 'web' | 'subagents' | 'html' | 'sidechat';
 
@@ -128,6 +128,34 @@ export function webTabTitle(url: string): string {
 
 export function fileTabTitle(path: string): string {
 	return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+}
+
+/** Derive captions from this strip only. Titles and preview identities stay unchanged. */
+export function fileTabLocations(tabs: readonly WorkbenchTabItem[], cwd: string) {
+	const locations = new Map<string, { path: string; directory?: string }>();
+	const files = tabs.flatMap(tab => {
+		if (tab.kind !== 'file' && tab.kind !== 'html') return [];
+		// A short transcript link can resolve outside the project. Never guess from its candidates.
+		const source = tab.resolvedPath ?? tab.target?.path ?? tab.path;
+		if (!source) return [];
+		const root = (tab.target?.cwd ?? cwd).replace(/[\\/]+$/, '');
+		const path = resolvePreviewReference(source, `${root}/_`).replace(/\\/g, '/');
+		return [{ tab, path, parents: path.split('/').slice(0, -1), keys: workspaceMemoryKey(path).split('/').slice(0, -1) }];
+	});
+	for (const file of files) {
+		let depth = 0;
+		for (const other of files) {
+			if (file === other || file.tab.title !== other.tab.title) continue;
+			// One segment beyond the longest common suffix identifies this directory.
+			let shared = 0;
+			while (shared < file.keys.length && file.keys.at(-1 - shared) === other.keys.at(-1 - shared)) shared++;
+			if (shared === file.keys.length && shared === other.keys.length) continue;
+			depth = Math.max(depth, shared + 1);
+		}
+		const directory = depth ? file.parents.slice(-depth).join('/') || '/' : undefined;
+		locations.set(file.tab.id, { path: file.path, directory });
+	}
+	return locations;
 }
 
 export function createLauncherTab(title: string): WorkbenchTabItem {

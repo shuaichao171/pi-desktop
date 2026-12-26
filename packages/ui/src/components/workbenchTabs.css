@@ -75,7 +75,25 @@
 	flex: 0 0 auto;
 }
 
-.pd-workbench-tab-label {
+.pd-workbench-tab-caption {
+	display: grid;
+	min-width: 0;
+}
+
+/* Give a duplicate its own directory line, leaving room for both preview actions. */
+.pd-workbench-tab:has(.pd-workbench-tab-directory) {
+	height: max(34px, calc(2.4em + 2px));
+	line-height: 1.2;
+}
+
+.pd-workbench-tab-directory {
+	color: var(--pd-text-weak);
+	font-size: max(10px, var(--pd-font-xs));
+	font-weight: var(--pd-weight-regular);
+}
+
+.pd-workbench-tab-label,
+.pd-workbench-tab-directory {
 	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;

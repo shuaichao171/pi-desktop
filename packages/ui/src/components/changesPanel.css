@@ -1,7 +1,7 @@
 .pd-change-file-icon { display: inline-flex; flex: 0 0 auto; align-items: center; color: var(--pd-text-weak); }
 .pd-change-file-state { flex: 0 0 auto; padding: 1px 5px; border-radius: var(--pd-radius-xs); color: var(--pd-text-weak); background: var(--pd-surface-hover); font-size: var(--pd-font-xs); line-height: 1.5; white-space: nowrap; }
-.pd-change-file-state.is-added { color: var(--pd-success); }
-.pd-change-file-state.is-deleted { color: var(--pd-danger); }
+.pd-change-file-state.is-added { color: var(--pd-success-text); }
+.pd-change-file-state.is-deleted { color: var(--pd-danger-text); }
 .pd-change-file-state.is-compact, .pd-change-file-state.is-modified { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* Keep the conversation mounted and usable while reviewing its recorded changes. */
@@ -29,8 +29,8 @@
 .pd-changes-diff-tools button { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 4px 8px; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-sm); color: var(--pd-text-subtle); background: transparent; font-size: var(--pd-font-sm); }
 .pd-changes-diff-tools button:hover:not(:disabled), .pd-changes-diff-tools button[aria-pressed='true'] { background: var(--pd-surface-hover); color: var(--pd-text); }
 .pd-changes-diff-tools button:disabled { opacity: .45; cursor: default; }
-.pd-changes-feedback { flex: 0 0 auto; margin: 0; padding: 6px 14px; color: var(--pd-success); font-size: var(--pd-font-sm); }
-.pd-changes-feedback.is-error { color: var(--pd-danger); }
+.pd-changes-feedback { flex: 0 0 auto; margin: 0; padding: 6px 14px; color: var(--pd-success-text); font-size: var(--pd-font-sm); }
+.pd-changes-feedback.is-error { color: var(--pd-danger-text); }
 .pd-changes-code { min-width: 0; min-height: 0; max-height: 65vh; overflow: auto; scrollbar-width: thin; overscroll-behavior: contain; user-select: text; }
 .pd-changes-code pre { min-width: 100%; width: max-content; margin: 0; padding: 8px 0 12px; font: var(--pd-code-font-size, 12px)/1.65 ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace; tab-size: 4; }
 .pd-changes-code.is-wrapped pre { width: 100%; }

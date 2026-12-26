@@ -46,6 +46,7 @@ export default async function fileTabIdentity(review) {
   await review.waitFor(activeReport('A'));
   await review.assert('window.__fileIdentity.reads[0].path === "report.md" && window.__fileIdentity.reads[0].candidates[0] === window.__fileIdentity.paths.A', 'The first short link resolves through conversation A candidates');
   await review.click('.pd-workbench-tab.is-active .pd-workbench-tab-pin');
+  await review.assert('!document.querySelector(".pd-workbench-tab-directory")', 'A unique filename stays on one line');
   await review.evaluate(`window.__fileIdentity.tabA=document.querySelector('.pd-workbench-tab.is-active');window.__fileIdentity.viewA=document.querySelector('${active}');window.__fileIdentity.switchSession('B');`);
   await review.waitFor('document.querySelector("[data-message-id=identity-links]")?.textContent.includes("Session B")');
   await link('Open report');
@@ -53,6 +54,9 @@ export default async function fileTabIdentity(review) {
   await review.assert('document.querySelectorAll(".pd-workbench-tab[data-tab-kind=file]").length === 2 && window.__fileIdentity.tabA.isConnected && window.__fileIdentity.tabA !== document.querySelector(".pd-workbench-tab.is-active") && !window.__fileIdentity.tabA.classList.contains("is-preview")', 'A second conversation opens a separate same-name file without replacing the pinned tab');
   await review.assert('window.__fileIdentity.viewA.querySelector(".pd-result-file-preview-markdown h1").textContent === "Report A" && window.__fileIdentity.reads.at(-1).candidates[0] === window.__fileIdentity.paths.B', 'The retained report keeps A content while the new link resolves B');
   await review.click('.pd-workbench-tab.is-active .pd-workbench-tab-pin');
+  await review.assert(`['session-a', 'session-b'].every(name => [...document.querySelectorAll('.pd-workbench-tab-directory')].some(node =>
+    node.innerText === name && node.clientHeight > 0 && node.scrollWidth <= node.clientWidth + 1 &&
+    node.closest('[role=tab]').getAttribute('aria-label')?.includes(name)))`, 'Both report tabs show and announce their distinct directories');
   await review.screenshot('file-identity-distinct-pinned-reports');
 
   await review.evaluate('window.__fileIdentity.tabA.querySelector(".pd-workbench-tab-main").click()');

@@ -423,9 +423,12 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false, onE
 				<Icon name="spark" className="pd-model-trigger-icon" width="16" height="16" />{fastModeEnabled(speedOption) && <span className="pd-model-fast-indicator" aria-label="Fast"><FastIcon /></span>}<span>{modelLabel}</span>{effortOption && effortLabel ? <small className="pd-composer-model-effort" aria-hidden="true"><StableChoiceLabel label={effortLabel} choices={effortOption.values.map((item) => modelEffortLabel({ ...effortOption, currentValue: item.value }, t))} /></small> : orchestrator && orchestratorLabel ? <small className="pd-composer-model-effort pd-composer-model-orchestrator" aria-hidden="true">{orchestratorLabel}</small> : null}<Icon name="chevronDown" width="12" height="12" />
 			</button>
 		</HoverTooltip>
-		{capabilities.thinkingLevels && <HoverTooltip title={t('composer.pickerThinking')} description={!thinking ? t('composer.thinkingUnknown') : canThink ? undefined : t('composer.thinkingUnavailable')} disabled={open !== null}>
+		{capabilities.thinkingLevels && <HoverTooltip title={t('composer.pickerThinking')} description={!thinking ? t('composer.thinkingUnknown') : canThink ? thinkingLabel : t('composer.thinkingUnavailable')} disabled={open !== null}>
 			<button ref={thinkingRef} type="button" className="pd-composer-control pd-composer-thinking-trigger" aria-disabled={!canThink} onClick={() => toggle('thinking')} aria-label={`${t('composer.pickerThinking')}: ${thinkingLabel}`} aria-haspopup="dialog" aria-expanded={open === 'thinking'} aria-controls={open === 'thinking' ? 'pd-composer-thinking-picker' : undefined}>
-				<Icon name="lightbulb" width="16" height="16" /><StableChoiceLabel label={thinking ? t('composer.thinkingTrigger', { level: thinkingLabel }) : thinkingLabel} choices={levels.map((level) => t('composer.thinkingTrigger', { level: t(`composer.thinking.${level}`) }))} />{canThink && <Icon name="chevronDown" width="12" height="12" />}
+				<Icon name="lightbulb" width="16" height="16" />
+				{thinking && locale === 'zh-CN' && <span className="pd-thinking-prefix">{t('composer.thinkingPrefix')}</span>}
+				<StableChoiceLabel label={thinkingLabel} choices={levels.map((level) => t(`composer.thinking.${level}`))} />
+				{canThink && <Icon name="chevronDown" width="12" height="12" />}
 			</button>
 		</HoverTooltip>}
 		{otherOptions.length > 0 && <HoverTooltip title={t('composer.agentOptionsTitle')} description={optionsSummary} disabled={open !== null}>

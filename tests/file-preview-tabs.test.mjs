@@ -1,12 +1,39 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  createInitialWorkbenchTabs, getActiveWorkbenchTab, openResultFileWorkbenchTab,
+  createInitialWorkbenchTabs, fileTabLocations, getActiveWorkbenchTab, openResultFileWorkbenchTab,
   openFileWorkbenchTab, openHtmlWorkbenchTab, pinFileWorkbenchTab, renameWorkbenchTabPaths, resolveFileWorkbenchTab, WorkbenchTabsStore,
 } from '../packages/ui/src/workbenchTabs.ts';
 
 const cwd = 'C:/preview-project';
 const target = (path, extra = {}) => ({ cwd, path, ...extra });
+
+test('duplicate tabs use the shortest distinguishing directory per file without changing their titles', () => {
+  const paths = ['ui/src/index.ts', 'desktop/src/index.ts', 'shared/index.ts', 'index.ts', 'ui/src/unique.ts'];
+  const state = paths.reduce(openFileWorkbenchTab, createInitialWorkbenchTabs('New'));
+  const before = structuredClone(state);
+  const locations = fileTabLocations(state.tabs, cwd);
+  assert.deepEqual(state.tabs.map(tab => locations.get(tab.id).directory), ['ui/src', 'desktop/src', 'shared', 'preview-project', undefined]);
+  assert.equal(locations.get(state.tabs[0].id).path, cwd + '/ui/src/index.ts');
+  assert.deepEqual(state, before);
+  const remaining = fileTabLocations(state.tabs.slice(0, 1), cwd);
+  assert.equal(remaining.get(state.tabs[0].id).directory, undefined);
+});
+
+test('directory captions handle workspace roots, Windows drive names, HTML tabs and unrelated titles', () => {
+  const tabs = [
+    { id: 'a', kind: 'html', title: 'demo.html', target: { cwd: 'C:\\repo', path: 'src\\demo.html' } },
+    { id: 'b', kind: 'html', title: 'demo.html', target: { cwd: 'D:/REPO/', path: './src/demo.html' } },
+    { id: 'c', kind: 'file', title: 'index.ts', target: { cwd: '/', path: '/index.ts' } },
+    { id: 'd', kind: 'file', title: 'index.ts', target: { cwd: '/project', path: 'index.ts' } },
+    { id: 'e', kind: 'file', title: 'readme.md', path: 'readme.md' },
+    { id: 'f', kind: 'page', title: 'readme.md', dirty: true },
+  ];
+  const locations = fileTabLocations(tabs, cwd);
+  assert.deepEqual([...locations.values()].map(item => item.directory), ['C:/repo/src', 'D:/REPO/src', '/', 'project', undefined]);
+  assert.equal(locations.get('a').path, 'C:/repo/src/demo.html');
+  assert.equal(locations.has('f'), false);
+});
 
 test('single-click file previews reuse a slot until pinned, without replacing HTML tabs', () => {
   let state = openResultFileWorkbenchTab(createInitialWorkbenchTabs('New'), target('one.ts'), 1);
@@ -58,6 +85,9 @@ test('same-name links from different conversations keep pinned files bound to th
   assert.equal(state.tabs.length, 2);
   assert.deepEqual(state.tabs.find(tab => tab.id === firstId), pinned, 'opening another conversation link cannot overwrite the pinned request');
   state = resolveFileWorkbenchTab(state, secondId, second, 'D:/second/report.md');
+  const locations = fileTabLocations(state.tabs, cwd);
+  assert.deepEqual(locations.get(firstId), { path: 'D:/first/report.md', directory: 'first' });
+  assert.deepEqual(locations.get(secondId), { path: 'D:/second/report.md', directory: 'second' });
   assert.equal(getActiveWorkbenchTab(state).resolvedPath, 'D:/second/report.md');
   assert.equal(state.tabs.find(tab => tab.id === firstId).resolvedPath, 'D:/first/report.md');
   assert.deepEqual(state.tabs.find(tab => tab.id === firstId).target.candidates, ['D:/first/report.md']);
@@ -75,6 +105,7 @@ test('candidate ordering distinguishes unresolved same-name requests even when t
   state = pinFileWorkbenchTab(state, pinnedId);
   state = openResultFileWorkbenchTab(state, second, 2);
   assert.notEqual(state.activeId, pinnedId);
+  assert.deepEqual([...fileTabLocations(state.tabs, cwd).values()].map(item => item.directory), [undefined, undefined], 'pending candidates do not identify the file yet');
   assert.deepEqual(state.tabs.find(tab => tab.id === pinnedId).target, first);
   assert.deepEqual(getActiveWorkbenchTab(state).target, second);
 });

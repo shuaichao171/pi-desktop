@@ -31,6 +31,7 @@ import { useWorkbenchSubagents } from './WorkbenchSubagentsContext';
 import { useWorkbenchMemory } from '../useWorkbenchMemory';
 import {
 	closeWorkbenchTab,
+	fileTabLocations,
 	getActiveWorkbenchTab,
 	hasUnsavedPage,
 	markSideChatPaneClosed,
@@ -228,6 +229,8 @@ export function WorkbenchSidePane({
 		});
 	}
 	const activeTab = getActiveWorkbenchTab(tabsState);
+	const fileLocations = useMemo(() => fileTabLocations(tabsState.tabs, cwd), [tabsState.tabs, cwd]);
+	const activeLocation = fileLocations.get(activeTab.id);
 	const tab = activeTab.kind;
 	const activeSideChat = activeTab.sideChat;
 	const imagePreview = tab === 'file' && resolveFileDisplay(activeTab.resolvedPath ?? activeTab.target?.path ?? activeTab.path ?? '').kind === 'image';
@@ -240,7 +243,7 @@ export function WorkbenchSidePane({
 	}, [activeTab.id, tabsState.tabs.length, cwd]);
 	useLayoutEffect(() => {
 		if (open) tabstrip.current?.querySelector<HTMLElement>('.pd-workbench-tab.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-	}, [activeTab.id, open, width, expanded]);
+	}, [activeTab.id, activeLocation?.path, activeLocation?.directory, open, width, expanded]);
 	const previewFilePath = activeTab.kind === 'file' ? (activeTab.path ?? null) : activeTab.kind === 'files' ? selectedFile : null;
 	useEffect(() => { onTabChange?.(tab); }, [tab, onTabChange]);
 	const openSingletonTab = (kind: 'git' | 'terminal' | 'files' | 'command' | 'subagents') => {
@@ -1016,6 +1019,9 @@ export function WorkbenchSidePane({
 						const isActive = item.id === activeTab.id;
 						const label = item.kind === 'launcher' ? launcherTitle : item.kind === 'subagents' ? t('fleet.title')
 							: item.kind === 'sidechat' ? sideChats?.find(chat => chat.id === item.sideChat?.id)?.title ?? item.title : item.title;
+						const location = fileLocations.get(item.id);
+						const directory = location?.directory;
+						const tabName = directory ? `${label} — ${directory}` : label;
 						return (
 							<div key={item.id} className={`pd-workbench-tab${isActive ? ' is-active' : ''}${item.isPreview ? ' is-preview' : ''}`} data-tab-kind={item.kind}>
 								<button
@@ -1028,20 +1034,24 @@ export function WorkbenchSidePane({
 									tabIndex={isActive ? 0 : -1}
 									data-segment-key={item.kind}
 									className="pd-workbench-tab-main"
-									title={item.target?.path ?? item.path ?? item.url ?? label}
+									aria-label={directory ? tabName : undefined}
+									title={location?.path ?? item.path ?? item.url ?? label}
 									onClick={() => mutateTabs((state) => ({ ...state, activeId: item.id }))}
 									onDoubleClick={() => { if (item.isPreview) mutateTabs(state => pinFileWorkbenchTab(state, item.id)); }}
 									onKeyDown={event => tabKeyDown(event, item.id)}
 								>
 									{tabIcon(item)}
-									<span className="pd-workbench-tab-label">{label}</span>
+									<span className="pd-workbench-tab-caption">
+										<span className="pd-workbench-tab-label">{label}</span>
+										{directory && <span className="pd-workbench-tab-directory">{directory}</span>}
+									</span>
 									{item.dirty && <span className="pd-workbench-tab-dirty" aria-hidden="true" />}
 								</button>
-								{item.isPreview && <button type="button" className="pd-workbench-tab-close pd-workbench-tab-pin" aria-label={t('filePreview.keepOpen')} title={t('filePreview.keepOpen')} onClick={() => mutateTabs(state => pinFileWorkbenchTab(state, item.id))}><Icon name="pin" width="12" height="12" /></button>}
+								{item.isPreview && <button type="button" className="pd-workbench-tab-close pd-workbench-tab-pin" aria-label={directory ? `${t('filePreview.keepOpen')}: ${tabName}` : t('filePreview.keepOpen')} title={t('filePreview.keepOpen')} onClick={() => mutateTabs(state => pinFileWorkbenchTab(state, item.id))}><Icon name="pin" width="12" height="12" /></button>}
 								<button
 									type="button"
 									className="pd-workbench-tab-close"
-									aria-label={`${t('workbenchTabs.closeTab')}: ${label}`}
+									aria-label={`${t('workbenchTabs.closeTab')}: ${tabName}`}
 									onClick={(event) => { event.stopPropagation(); handleCloseTab(item.id); }}
 								>
 									<Icon name="close" width="12" height="12" />

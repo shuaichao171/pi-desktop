@@ -96,6 +96,42 @@ test('default previews match the existing CSS theme in both modes', async () => 
   }
 });
 
+test('small transcript text and links stay legible without recoloring the chosen accent', () => {
+  for (const mode of ['light', 'dark']) {
+    const choices = COLOR_PRESET_IDS.map(id => getPresetColors(id, mode));
+    for (const surface of ['#ffffff', '#777777', '#000000', '#ff0000']) {
+      choices.push({ preset: 'custom', accent: surface, surface, ink: surface, contrast: 100 });
+    }
+    for (const choice of choices) {
+      const tokens = buildThemeTokens(choice, mode);
+      const label = `${mode}/${choice.preset}/${choice.surface}`;
+      assert.equal(tokens['--pd-brand'], choice.accent);
+      for (const name of ['link-text', 'danger-text', 'warning-text', 'success-text', 'text-weak', 'text-subtle']) {
+        for (const surface of ['bg', 'surface', 'surface-muted', 'surface-hover', 'user-surface', 'code-surface']) {
+          assert.ok(ratio(tokens[`--pd-${name}`], tokens[`--pd-${surface}`]) >= 4.5, `${label} ${name} on ${surface}`);
+        }
+      }
+    }
+  }
+});
+
+test('built-in palettes preserve diff text contrast on tinted additions and deletions', () => {
+  for (const mode of ['light', 'dark']) {
+    for (const id of COLOR_PRESET_IDS) {
+      const tokens = buildThemeTokens(getPresetColors(id, mode), mode);
+      for (const tone of ['danger', 'success']) {
+        const base = tokens['--pd-surface-muted'];
+        const color = tokens[`--pd-${tone}`];
+        const tinted = '#' + [1, 3, 5].map(offset => {
+          const channel = hex => Number.parseInt(hex.slice(offset, offset + 2), 16);
+          return Math.round(channel(base) * 0.88 + channel(color) * 0.12).toString(16).padStart(2, '0');
+        }).join('');
+        assert.ok(ratio(tokens[`--pd-${tone}-text`], tinted) >= 4.5, `${mode}/${id} ${tone} diff text`);
+      }
+    }
+  }
+});
+
 test('generated palettes keep text and brand buttons readable across presets and difficult custom backgrounds', () => {
   const tokenNames = Object.keys(buildThemeTokens(getPresetColors('default', 'light'), 'light')).sort();
   for (const mode of ['light', 'dark']) {

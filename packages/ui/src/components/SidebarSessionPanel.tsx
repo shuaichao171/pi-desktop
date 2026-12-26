@@ -1564,19 +1564,19 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 					</div>;
 				})}
 				{projectOrganization.groups.length === 0 && <div className="pd-session-empty pd-group-empty">{t('sidebar.emptyGroup')}</div>}
-			</>, { hint: t('sidebar.sectionGroupsHint'), actions: iconButton(t('sidebar.newGroup'), 'plus', () => setCreatingProjectGroup(value => !value), { disabled: pending }) })}
+			</>, { hint: t('sidebar.sectionGroupsHint'), actions: iconButton(t('sidebar.newGroup'), 'layers', () => setCreatingProjectGroup(value => !value), { disabled: pending }) })}
 			{regionVisible('project-groups') && (regionVisible('ungrouped-projects') ? resizer('project-groups', 'ungrouped-projects') : regionVisible('unassigned-sessions') ? resizer('project-groups', 'unassigned-sessions') : null)}
 			{regionVisible('ungrouped-projects') && region('ungrouped-projects', t('sidebar.ungrouped'), <>
 				{projectOrganization.ungrouped.map((path, index) => <div key={path} data-project-path={path} style={{ '--pd-project-column': index % 2 + 1 } as CSSProperties}>{renderProject(path)}</div>)}
 				{!projectOrganization.ungrouped.length && <div className="pd-session-empty pd-group-empty">{t('sidebar.noProjects')}</div>}
-			</>, { hint: t('sidebar.sectionProjectsHint'), actions: iconButton(t('sidebar.newProject'), 'plus', () => openProjectCreation(null), { disabled: !bridge || status === 'starting' || workspaceNavigationPending || navigating }) })}
+			</>, { hint: t('sidebar.sectionProjectsHint'), actions: iconButton(t('sidebar.newProject'), 'folderPlus', () => openProjectCreation(null), { disabled: !bridge || status === 'starting' || workspaceNavigationPending || navigating }) })}
 			{regionVisible('ungrouped-projects') && regionVisible('unassigned-sessions') && resizer('ungrouped-projects', 'unassigned-sessions')}
 			{regionVisible('unassigned-sessions') && region('unassigned-sessions', t('sidebar.unassigned'), <>
 				{showUnsaved && !currentProject && unsaved()}
 				{projectGroups.unassigned.slice(0, limitOf(UNASSIGNED_KEY)).map(session => renderSession(session, null))}
 				{moreButton(UNASSIGNED_KEY, projectGroups.unassigned.length)}
 				{!projectGroups.unassigned.length && !(showUnsaved && !currentProject) && <div className="pd-session-empty">{t(loadingSessions ? 'sidebar.loading' : filtered ? 'sidebar.noMatches' : 'sidebar.noSessions')}</div>}
-			</>, { hint: t('sidebar.sectionUnassignedHint'), hintDetail: t('sidebar.sectionUnassignedTip'), actions: iconButton(t('sidebar.newTempSession'), 'plus', newTempSession, { disabled: !defaultWorkspace || navigating || status === 'starting' }) })}
+			</>, { hint: t('sidebar.sectionUnassignedHint'), hintDetail: t('sidebar.sectionUnassignedTip'), actions: iconButton(t('sidebar.newTempSession'), 'messagePlus', newTempSession, { disabled: !defaultWorkspace || navigating || status === 'starting' }) })}
 			{!(bridge?.loadSession && regionVisible('loaded-sessions')) && visibleSectionKeys.length === 0 && <div className="pd-session-empty pd-group-empty pd-sidebar-regions-empty">{t('sidebar.allRegionsHidden')}</div>}
 			{workspacePaths.map(workspace => workspaceRequests[workspace]?.phase === 'error' ? <div key={workspace} className="pd-workspace-list-error" role="alert"><strong>{!isConversationWorkspace(workspace, conversationWorkspaces) && `${projectDisplayName(workspace)} · `}{copy.loadFailed}</strong><p>{workspaceRequests[workspace]?.error}</p><button type="button" onClick={() => void refreshWorkspaceSessions(workspace)}>{copy.retry}</button></div> : null)}
 		</div>}
