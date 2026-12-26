@@ -32,7 +32,7 @@ import { SessionMetricsDialog } from './SessionMetricsDialog';
 import { PromptHistoryCursor, promptHistoryDirection, readPromptHistory, savePromptHistory } from '../promptHistory';
 
 /** Per-item attachment read state (attachments task): 'reading' blocks send, 'failed' offers retry or dismiss. */
-type PendingAttachmentJob = { id: string; name: string; kind: 'file' | 'context'; state: 'reading' | 'failed'; error?: string };
+type PendingAttachmentJob = { id: string; target: AttachmentTarget; name: string; kind: 'file' | 'context'; state: 'reading' | 'failed'; error?: string };
 type AttachmentTarget = { key: string; done?: Promise<unknown>; retired?: boolean };
 /** The user cancelled this read: its job is dropped, not kept as a failure that blocks sending. */
 class AttachmentCancelledError extends Error {}
@@ -121,7 +121,8 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 	const stopRequestsRef = useRef(new Map<string, { bridge: typeof bridge }>());
 	const [stopRequests, setStopRequests] = useState(() => new Map(stopRequestsRef.current));
 	const [retrying, setRetrying] = useState(false);
-	const [attachmentJobs, setAttachmentJobs] = useState<PendingAttachmentJob[]>([]);
+	const [allAttachmentJobs, setAttachmentJobs] = useState<PendingAttachmentJob[]>([]);
+	const attachmentJobs = allAttachmentJobs.filter(job => job.target.key === draftKey && !job.target.retired);
 	const attaching = attachmentJobs.some((job) => job.state === 'reading');
 	const [restoringDraft, setRestoringDraft] = useState(false);
 	const [submissionError, setSubmissionError] = useState<string | null>(null);
@@ -130,18 +131,19 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 	const [queueEditing, setQueueEditing] = useState(false);
 	const [defaultBusyBehavior, setDefaultBusyBehavior] = useBusyInputBehavior();
 	const [restoredDraftKey, setRestoredDraftKey] = useState<string | null>(null);
-	const [pdfCount, setPdfCount] = useState(0);
+	const [, refreshPdfJobs] = useState(0);
 	const durable = useRef<{ bridge: unknown; drafts: PersistedComposerDrafts } | null>(null);
-	const loadedDrafts = useRef(new Set<string>());
+	// Retain the exact owner for reads that finish after navigation.
+	const loadedDrafts = useRef(new Map<string, UiInputScope>());
 	const draftHydrations = useRef(new Map<string, { scope: UiInputScope; promise: ReturnType<PersistedComposerDrafts['load']>; textRevision: number; attachmentRevision: number }>());
 	const hydrationScopes = useRef(new Map<string, UiInputScope>());
 	const missingByKey = useRef(new Map<string, UiStoredAttachment[]>());
-	const pdfJobs = useRef(new Set<string>());
+	const pdfJobs = useRef(new Map<string, AttachmentTarget>());
+	const currentPdfJobs = [...pdfJobs.current].filter(([, target]) => target.key === draftKey && !target.retired);
 	const cancelledPdfJobs = useRef(new Set<string>());
 	const sendRequest = useRef<{ key: string; scope: { cwd: string; sessionPath: string | null }; text: string; attachments: UiAttachment[]; id: string; behavior?: BusyBehavior; preparationRequestId?: number } | null>(null);
 	const handledDraftTransfers = useRef(new Set<number>());
 	const attachmentTargets = useRef(new Set<AttachmentTarget>());
-	const transferredScopes = useRef(new Map<string, UiInputScope>());
 	const submissionErrorsByKey = useRef(new Map<string, string>());
 	const textRef = useRef(text);
 	const attachmentsRef = useRef(attachments);
@@ -202,17 +204,16 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 	const slashCatalogKey = JSON.stringify([cwd, sessionId]);
 	const slashOpen = slashTrigger !== null;
 	const inputBridge = bridge as Partial<InputFeatureBridge> | null;
-	if (inputBridge?.getInputDraft && durable.current?.bridge !== bridge) { durable.current = { bridge, drafts: new PersistedComposerDrafts(inputBridge as InputFeatureBridge) }; loadedDrafts.current.clear(); draftHydrations.current.clear(); hydrationScopes.current.clear(); handledDraftTransfers.current.clear(); transferredScopes.current.clear(); }
-	function persistTransferredDraft(key: string) {
-		const scope = transferredScopes.current.get(key), draft = draftsRef.current.get(key);
-		if (scope && draft && useChatStore.getState().bridge === bridge) {
+	if (inputBridge?.getInputDraft && durable.current?.bridge !== bridge) { durable.current = { bridge, drafts: new PersistedComposerDrafts(inputBridge as InputFeatureBridge) }; loadedDrafts.current.clear(); draftHydrations.current.clear(); hydrationScopes.current.clear(); handledDraftTransfers.current.clear(); }
+	function persistBackgroundDraft(key: string) {
+		const scope = loadedDrafts.current.get(key), draft = draftsRef.current.get(key);
+		if (scope && draft && chatStore.getState().bridge === bridge && !missingByKey.current.get(key)?.length) {
 			writeDraft(key, draft.text);
 			void durable.current?.drafts.save(scope, draft).catch(() => { /* Best effort: the text itself lives in localStorage. */ });
 		}
 	}
 	function retireDraft(key: string) {
 		draftsRef.current.delete(key);
-		transferredScopes.current.delete(key);
 		loadedDrafts.current.delete(key);
 		draftHydrations.current.delete(key);
 		hydrationScopes.current.delete(key);
@@ -227,6 +228,13 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			if (chatStore.getState().bridge !== bridge) return;
 			for (const key of draftsRef.current.keys()) if (matches(key)) retireDraft(key);
 			for (const target of attachmentTargets.current) if (matches(target.key)) target.retired = true;
+			for (const job of attachmentJobsRef.current.values()) {
+				if (!matches(job.target.key)) continue;
+				job.target.retired = true;
+				attachmentJobsRef.current.delete(job.id);
+				attachmentJobRetry.current.delete(job.id);
+			}
+			setAttachmentJobs([...attachmentJobsRef.current.values()]);
 			if (sendRequest.current && matches(sendRequest.current.key)) sendRequest.current = null;
 			durable.current?.drafts.forgetMatching(matches);
 		};
@@ -252,7 +260,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		};
 	}, [chatStore, bridge]);
 	function applyDraftTransfer(transfer: typeof backgroundDraftTransfers[number] | null, background = false) {
-		if (useChatStore.getState().bridge !== bridge) return;
+		if (chatStore.getState().bridge !== bridge) return;
 		if (!transfer || handledDraftTransfers.current.has(transfer.requestId)) return;
 		const from = draftStorageKey(transfer.from.cwd, transfer.from.sessionPath);
 		const to = draftStorageKey(transfer.to.cwd, transfer.to.sessionPath);
@@ -267,6 +275,9 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		}
 		// In-flight file/context reads follow their draft through every handoff.
 		for (const target of attachmentTargets.current) if (target.key === from) target.key = to;
+		// Failed reads also keep their target until the user retries or dismisses them.
+		for (const job of attachmentJobsRef.current.values()) if (job.target.key === from) job.target.key = to;
+		if (attachmentJobsRef.current.size) setAttachmentJobs([...attachmentJobsRef.current.values()]);
 		if (transfer.replaces) {
 			// The host confirmed rollback. A retry reuses the same destination
 			// path, so its obsolete text and files cannot stay in the composer.
@@ -283,7 +294,6 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		}
 		if (background) draft = restoreSubmittedDraft(draftsRef.current, to, draft);
 		draftsRef.current.set(to, draft);
-		transferredScopes.current.set(to, transfer.to);
 		if (!background && attachmentHistory.current.key === from && attachmentHistory.current.bridge === bridge) {
 			attachmentHistory.current.key = to;
 			if (restoredAttachmentCaret.current?.key === from) restoredAttachmentCaret.current.key = to;
@@ -292,7 +302,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		if (!transfer.relocatedDraft && hydration && !loadedDrafts.current.has(from)) {
 			draftHydrations.current.set(to, hydration);
 			hydrationScopes.current.set(to, hydration.scope);
-		} else loadedDrafts.current.add(to);
+		} else loadedDrafts.current.set(to, transfer.to);
 		missingByKey.current.set(to, missingByKey.current.get(from) ?? []);
 		textEdits.current.set(to, background ? Math.max(textEdits.current.get(to) ?? 0, textEdits.current.get(from) ?? 0) + 1 : textEdits.current.get(from) ?? 0);
 		attachmentEdits.current.set(to, background ? Math.max(attachmentEdits.current.get(to) ?? 0, attachmentEdits.current.get(from) ?? 0) + 1 : attachmentEdits.current.get(from) ?? 0);
@@ -301,14 +311,14 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		handledDraftTransfers.current.add(transfer.requestId);
 		if (background) {
 			if (currentKeyRef.current === to) { textRef.current = draft.text; attachmentsRef.current = draft.attachments; setText(draft.text); setAttachments(draft.attachments); }
-			if (transfer.replaces || draft !== transfer.relocatedDraft) persistTransferredDraft(to);
+			if (transfer.replaces || draft !== transfer.relocatedDraft) persistBackgroundDraft(to);
 		}
 	}
 	useLayoutEffect(() => {
 		if (!backgroundDraftTransfers.length) return;
 		for (const transfer of backgroundDraftTransfers) applyDraftTransfer(transfer, true);
 		const consumed = new Set(backgroundDraftTransfers.map(transfer => transfer.requestId));
-		useChatStore.setState(state => ({ backgroundDraftTransfers: state.backgroundDraftTransfers.filter(transfer => !consumed.has(transfer.requestId)) }));
+		chatStore.setState(state => ({ backgroundDraftTransfers: state.backgroundDraftTransfers.filter(transfer => !consumed.has(transfer.requestId)) }));
 	}, [backgroundDraftTransfers]);
 	useEffect(() => {
 		const persistence = durable.current?.drafts;
@@ -337,7 +347,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			try {
 				const { draft, missing } = await pendingHydration.promise;
 				if (cancelled) return;
-				loadedDrafts.current.add(key);
+				loadedDrafts.current.set(key, draftScope);
 				const local = draftsRef.current.get(key), editedWhileLoading = (textEdits.current.get(key) ?? 0) !== pendingHydration.textRevision;
 				const attachmentsEditedWhileLoading = (attachmentEdits.current.get(key) ?? 0) !== pendingHydration.attachmentRevision;
 				const nextMissing = attachmentsEditedWhileLoading ? [] : missing;
@@ -488,7 +498,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			attachmentsRef.current = next;
 			setAttachments(next);
 		}
-		else persistTransferredDraft(key);
+		else persistBackgroundDraft(key);
 	}
 
 	function removeAttachment(attachment: UiAttachment) {
@@ -581,7 +591,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			requestAnimationFrame(() => {
 				if (key === currentKeyRef.current && document.activeElement === textareaRef.current) textareaRef.current?.setSelectionRange(adjust(start), adjust(end));
 			});
-		} else { draftsRef.current.set(key, { ...draft, text: consumed.text }); writeDraft(key, consumed.text); persistTransferredDraft(key); }
+		} else { draftsRef.current.set(key, { ...draft, text: consumed.text }); writeDraft(key, consumed.text); persistBackgroundDraft(key); }
 	}
 
 	selectContextRef.current = selectContext;
@@ -603,7 +613,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		setSubmissionError(null);
 		const label = request.path.split('/').pop() || request.path;
 		try {
-			target.done = runAttachmentJob({ id: crypto.randomUUID(), name: label, kind: 'context' }, async () => {
+			target.done = runAttachmentJob({ id: crypto.randomUUID(), target, name: label, kind: 'context' }, async () => {
 				if ((draftsRef.current.get(target.key)?.attachments.length ?? 0) >= MAX_ATTACHMENTS) throw new Error(t('composer.maxAttachments', { count: MAX_ATTACHMENTS }));
 				const attachment = await bridge.readContext(request);
 				if (target.retired) return;
@@ -620,6 +630,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 
 	/** Per-item read lifecycle (attachments task): one failing item never aborts the rest; failures stay retryable. */
 	async function runAttachmentJob(job: Omit<PendingAttachmentJob, 'state'>, perform: () => Promise<void>): Promise<void> {
+		if (job.target.retired) return;
 		attachmentJobsRef.current.set(job.id, { ...job, state: 'reading' });
 		setAttachmentJobs([...attachmentJobsRef.current.values()]);
 		try {
@@ -627,12 +638,21 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			attachmentJobsRef.current.delete(job.id);
 			attachmentJobRetry.current.delete(job.id);
 		} catch (error) {
-			if (error instanceof AttachmentCancelledError) {
+			if (job.target.retired || error instanceof AttachmentCancelledError) {
 				attachmentJobsRef.current.delete(job.id);
 				attachmentJobRetry.current.delete(job.id);
 			} else {
 				attachmentJobsRef.current.set(job.id, { ...job, state: 'failed', error: error instanceof Error ? error.message : String(error) });
-				attachmentJobRetry.current.set(job.id, () => runAttachmentJob(job, perform));
+				attachmentJobRetry.current.set(job.id, async () => {
+					// A retry can overlap another file from the original batch.
+					// Track its promise independently for project moves.
+					const retry: AttachmentTarget = { key: job.target.key };
+					attachmentTargets.current.add(retry);
+					try {
+						retry.done = runAttachmentJob(job, perform);
+						await retry.done;
+					} finally { attachmentTargets.current.delete(retry); }
+				});
 			}
 		}
 		setAttachmentJobs([...attachmentJobsRef.current.values()]);
@@ -648,10 +668,11 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			if (!inputBridge?.processPdfInput) throw new Error(t('composer.pdfNotReady'));
 			if (pdf.size > 20 * 1024 * 1024) throw new Error(t('composer.pdfTooLarge'));
 			const data = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(',')[1] ?? ''); reader.onerror = () => reject(reader.error); reader.readAsDataURL(pdf); });
-			const requestId = crypto.randomUUID(); pdfJobs.current.add(requestId); setPdfCount(pdfJobs.current.size);
+			if (target.retired) throw new AttachmentCancelledError();
+			const requestId = crypto.randomUUID(); pdfJobs.current.set(requestId, target); refreshPdfJobs(value => value + 1);
 			try { const result = await inputBridge.processPdfInput({ requestId, name: pdf.name.toLowerCase().endsWith('.pdf') ? pdf.name.slice(-200) : `${pdf.name.slice(0, 196)}.pdf`, data }); return result.attachment; }
 			catch (error) { throw cancelledPdfJobs.current.has(requestId) ? new AttachmentCancelledError(error instanceof Error ? error.message : String(error)) : error; }
-			finally { cancelledPdfJobs.current.delete(requestId); pdfJobs.current.delete(requestId); setPdfCount(pdfJobs.current.size); }
+			finally { cancelledPdfJobs.current.delete(requestId); pdfJobs.current.delete(requestId); refreshPdfJobs(value => value + 1); }
 		};
 		let limitReported = false;
 		const worker = async () => {
@@ -661,7 +682,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 				// Once the cap failure is visible, drain quietly instead of adding one
 				// failed row per overflowing file.
 				if (limitReported && (draftsRef.current.get(target.key)?.attachments.length ?? 0) >= MAX_ATTACHMENTS) { queue.length = 0; return; }
-				await runAttachmentJob({ id: crypto.randomUUID(), name: file.name, kind: 'file' }, async () => {
+				await runAttachmentJob({ id: crypto.randomUUID(), target, name: file.name, kind: 'file' }, async () => {
 					if ((draftsRef.current.get(target.key)?.attachments.length ?? 0) >= MAX_ATTACHMENTS) { limitReported = true; throw new Error(t('composer.maxAttachments', { count: MAX_ATTACHMENTS })); }
 					const attachment = await readFileAttachment(file, t, readPdf);
 					if (target.retired) return;
@@ -719,7 +740,8 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		const value = textRef.current.trim();
 		const submittedAttachments = attachmentsRef.current;
 		if (waitsForReply && (value || submittedAttachments.length)) { setSubmissionError(t('composer.agentBusy', { agent: agent?.displayName ?? '' })); return; }
-		if ((!value && !submittedAttachments.length) || sendingRef.current || attachmentJobsRef.current.size > 0 || (pendingDraftRestoresRef.current.get(currentKeyRef.current) ?? 0) > 0 || unavailable || status === 'error' || missingAttachments.length) return;
+		const hasPendingFiles = [...attachmentJobsRef.current.values()].some(job => job.target.key === currentKeyRef.current && !job.target.retired);
+		if ((!value && !submittedAttachments.length) || sendingRef.current || hasPendingFiles || (pendingDraftRestoresRef.current.get(currentKeyRef.current) ?? 0) > 0 || unavailable || status === 'error' || missingAttachments.length) return;
 		const submittedKey = currentKeyRef.current;
 		const submitted = { text: textRef.current, attachments: submittedAttachments };
 		// Sending commits the current draft choice even while background recovery
@@ -746,7 +768,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			}
 			await pending;
 			if (sendRequest.current !== request) return;
-			applyDraftTransfer(useChatStore.getState().draftTransfer);
+			applyDraftTransfer(chatStore.getState().draftTransfer);
 			if (attachmentHistory.current.key === request.key && attachmentHistory.current.bridge === bridge) {
 				attachmentHistory.current.history.clear();
 				refreshAttachmentHistory(value => value + 1);
@@ -761,7 +783,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			}
 		} catch (error) {
 			if (sendRequest.current !== request) return;
-			applyDraftTransfer(useChatStore.getState().draftTransfer);
+			applyDraftTransfer(chatStore.getState().draftTransfer);
 			if (optimisticallyCleared) {
 				const restored = restoreSubmittedDraft(draftsRef.current, request.key, submitted);
 				writeDraft(request.key, restored.text);
@@ -771,7 +793,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 					textRef.current = restored.text; attachmentsRef.current = restored.attachments;
 					setText(restored.text); setAttachments(restored.attachments);
 				}
-				else persistTransferredDraft(request.key);
+				else persistBackgroundDraft(request.key);
 			}
 			if (!(error instanceof Error && error.name === 'AbortError')) {
 				const message = error instanceof Error ? error.message : String(error);
@@ -895,7 +917,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 				</div>
 				<ExitPresence show={Boolean(contextPicker && !contextUnavailable && shellRef.current)} surface="pd-context-picker">{contextPicker && !contextUnavailable && shellRef.current && <ComposerContextPicker ref={pickerRef} anchor={shellRef.current} trigger={contextButtonRef.current} mode={contextPicker.mode} query={contextPicker.mode === 'mention' ? contextPicker.mention.query : ''} workspace={cwd} sessionPath={sessionPath} onSelect={(request) => void selectContext(request)} onUpload={() => { closeContext(); fileInputRef.current?.click(); }} onClose={closeContext} />}</ExitPresence>
 				<ExitPresence show={Boolean(slashTrigger && !contextUnavailable && shellRef.current)} surface="pd-slash-picker">{slashTrigger && !contextUnavailable && shellRef.current && <ComposerSlashPicker ref={slashPickerRef} anchor={shellRef.current} query={slashTrigger.query} commands={slashCatalog.key === slashCatalogKey ? slashCatalog.commands : []} loading={slashCatalog.key !== slashCatalogKey || slashCatalog.loading} error={slashCatalog.key === slashCatalogKey ? slashCatalog.error : null} busy={busy} onSelect={selectSlash} onClose={closeSlash} onRetry={() => setSlashRetry((value) => value + 1)} />}</ExitPresence>
-				{attaching && <p className="pd-composer-attachment-hint" role="status">{t('composer.readingAttachments')}{pdfCount > 0 && <button type="button" onClick={() => { for (const id of pdfJobs.current) { cancelledPdfJobs.current.add(id); void inputBridge?.cancelPdfInput?.(id); } }}>{t('composer.cancelPdf')}</button>}</p>}
+				{attaching && <p className="pd-composer-attachment-hint" role="status">{t('composer.readingAttachments')}{currentPdfJobs.length > 0 && <button type="button" onClick={() => { for (const [id] of currentPdfJobs) { cancelledPdfJobs.current.add(id); void inputBridge?.cancelPdfInput?.(id); } }}>{t('composer.cancelPdf')}</button>}</p>}
 				{historyIndex !== null && <p className="pd-composer-attachment-hint" role="status">{t('composer.historyBrowsing')}</p>}
 				{!queueEditing && attachments.some(item => item.mimeType === 'text/x-pi-pdf-extract') && <p className="pd-composer-attachment-hint">{t('composer.pdfAttachmentHint')}</p>}
 				{!queueEditing && attachments.length > 0 && !inputBridge?.getInputDraft && <p className="pd-composer-attachment-hint">{t('composer.attachmentPersistence')}</p>}

@@ -4,12 +4,16 @@
 // the operations-level tests is `node -e` itself so the suite is identical on
 // every platform; the integration tests exercise the real shell config.
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import {
 	INTERRUPT_EXIT_CODE,
 	ShellRunRegistry,
 	createInterruptibleShellOperations,
 	createInterruptibleShellTools,
+	desktopBashConfig,
 	withShellRunTracking,
 } from '../packages/agent/src/shellInterrupt.ts';
 
@@ -145,6 +149,30 @@ test('an already-aborted signal kills the freshly spawned command', { timeout: 3
 	controller.abort();
 	await assert.rejects(run('setInterval(() => {}, 1000)', { signal: controller.signal, onData: () => {} }), (error) => error.message === 'aborted');
 	assert.deepEqual(registry.running('sess-1'), []);
+});
+
+test('Git for Windows outside Program Files is discovered only as a fallback for an unconfigured shell', { skip: process.platform !== 'win32' }, t => {
+	const root = mkdtempSync(join(tmpdir(), 'pi-custom-git-'));
+	const path = process.env.PATH;
+	t.after(() => { process.env.PATH = path; rmSync(root, { recursive: true }); });
+	const cmd = join(root, 'Git tools', 'cmd');
+	const bin = join(root, 'Git tools', 'bin');
+	mkdirSync(cmd, { recursive: true });
+	mkdirSync(bin);
+	const bash = join(bin, 'bash.exe');
+	writeFileSync(bash, '');
+	process.env.PATH = 'relative\\cmd;"' + cmd + '"';
+	const missing = new Error('No bash shell found. Options:');
+	const resolver = shell => {
+		if (shell === bash) return { shell, args: ['-c'] };
+		throw missing;
+	};
+	assert.throws(() => desktopBashConfig(resolver), error => error === missing);
+	writeFileSync(join(cmd, 'git.exe'), '');
+	assert.deepEqual(desktopBashConfig(resolver), { shell: bash, args: ['-c'] });
+	assert.throws(() => desktopBashConfig(resolver, 'explicit-shell'), error => error === missing);
+	assert.throws(() => desktopBashConfig(() => { throw new Error('SDK error'); }), /SDK error/);
+	assert.equal(desktopBashConfig(() => 'preferred'), 'preferred');
 });
 
 test('createInterruptibleShellTools overrides bash (plus powershell on Windows) with working exec', { timeout: 60000 }, async () => {

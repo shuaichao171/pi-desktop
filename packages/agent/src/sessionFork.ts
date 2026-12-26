@@ -5,7 +5,6 @@ import {
 	CURRENT_SESSION_VERSION,
 	getAgentDir,
 	migrateSessionEntries,
-	parseSessionEntries,
 	SessionManager,
 	type FileEntry,
 	type SessionEntry,
@@ -14,6 +13,7 @@ import {
 import { AGENT_BINDING_CUSTOM_TYPE } from './acp/handoff.ts';
 import { activeRunIdFromEntries, isConversationRunEntry } from './conversationRuns.ts';
 import { output, outputDirectory } from './sessionRecords.ts';
+import { acquireTranscriptWrite } from './sessionWriter.ts';
 import { writeNewTranscript } from './sideChatRelocation.ts';
 
 function generateEntryId(existingIds: ReadonlySet<string>): string {
@@ -227,6 +227,7 @@ export async function writeForkedSessionFile(options: {
 	sessionDir?: string;
 	entries: readonly SessionEntry[];
 	name?: string;
+	leafId?: string | null;
 	version?: number;
 	sourceHeader?: SessionHeader | null;
 }): Promise<string> {
@@ -250,14 +251,18 @@ export async function writeForkedSessionFile(options: {
 	};
 	const sanitized = options.entries.map(sanitizeForkEntry);
 	const trimmedName = options.name?.trim();
-	if (trimmedName) {
+	// Pi reopens the physical last entry. Attach the title to the selected
+	// branch so the full tree survives without switching to a different reply.
+	const lastId = sanitized.at(-1)?.id ?? null;
+	const leafId = options.leafId === undefined ? lastId : options.leafId;
+	if (trimmedName || leafId !== lastId) {
 		const ids = new Set(sanitized.map((entry) => entry.id));
 		sanitized.push({
 			type: 'session_info',
 			id: generateEntryId(ids),
-			parentId: sanitized.at(-1)?.id ?? null,
+			parentId: leafId,
 			timestamp,
-			name: trimmedName,
+			name: trimmedName || sanitized.findLast(entry => entry.type === 'session_info')?.name,
 		});
 	}
 	const payload = [header, ...sanitized].map((item) => JSON.stringify(item)).join('\n') + '\n';
@@ -267,22 +272,57 @@ export async function writeForkedSessionFile(options: {
 	return targetPath;
 }
 
+// The SDK's permissive parser silently drops malformed rows. A fork must
+// never report success after discarding a turn or disconnecting a branch.
+function parseForkSource(contents: Buffer) {
+	const invalid = () => new Error('Fork 失败：原会话文件不完整或分支关系异常，请先检查会话文件');
+	let text: string;
+	try { text = new TextDecoder('utf-8', { fatal: true }).decode(contents); } catch { throw invalid(); }
+	const raw: FileEntry[] = [];
+	for (const line of text.split('\n')) {
+		if (!line.trim()) continue;
+		let entry: FileEntry;
+		try { entry = JSON.parse(line); } catch { throw invalid(); }
+		if (!entry || typeof entry.type !== 'string' || (entry.type === 'session') !== (raw.length === 0)) throw invalid();
+		raw.push(entry);
+	}
+	const header = raw[0];
+	if (header?.type !== 'session' || typeof header.id !== 'string' || !header.id) throw invalid();
+	migrateSessionEntries(raw);
+	const allEntries = raw.filter((item): item is SessionEntry => item.type !== 'session');
+	const parents = new Map<string, string | null>();
+	for (const entry of allEntries) {
+		if (typeof entry.id !== 'string' || !entry.id || parents.has(entry.id)
+			|| entry.parentId !== null && !parents.has(entry.parentId)) throw invalid();
+		parents.set(entry.id, entry.parentId);
+	}
+	return { header, allEntries, parents };
+}
+
 export async function forkSessionFileFromDisk(
 	sourcePath: string,
 	targetCwd: string,
-	options?: { name?: string },
+	options?: { name?: string; branchHead?: string | null; liveHead?: string | null },
 ): Promise<string> {
 	const resolvedSource = resolve(sourcePath);
-	const raw: FileEntry[] = parseSessionEntries(await readFile(resolvedSource, 'utf8'));
-	migrateSessionEntries(raw);
-	const header = raw.find((item): item is SessionHeader => item.type === 'session');
-	if (!header) throw new Error('Fork 失败：原会话文件无效或为空');
-	const allEntries = raw.filter((item): item is SessionEntry => item.type !== 'session');
+	const release = acquireTranscriptWrite(resolvedSource);
+	const { header, allEntries, parents } = parseForkSource(await readFile(resolvedSource).finally(release));
+	let leafId = options?.liveHead;
+	if (leafId === undefined && options?.branchHead && parents.has(options.branchHead)) {
+		// A remembered selection may predate newer replies on that same branch.
+		// A live selection, including an explicit rewind to the root, is exact.
+		leafId = options.branchHead;
+		for (let id = allEntries.at(-1)?.id; id; id = parents.get(id) ?? undefined) {
+			if (id === leafId) { leafId = undefined; break; }
+		}
+	}
+	if (leafId && !parents.has(leafId)) throw new Error('会话分支已变化，请重新打开会话后再 Fork');
 	return writeForkedSessionFile({
 		sourcePath: resolvedSource,
 		targetCwd,
 		entries: allEntries,
 		name: options?.name,
+		leafId,
 		version: header.version,
 		sourceHeader: header,
 	});

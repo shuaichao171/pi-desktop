@@ -167,7 +167,7 @@ import { McpManager } from './mcpManager.ts';
 import { InitPhaseTimer, initTimingContext, markInitPhase, type UiInitTiming } from './initTiming.ts';
 export type { UiInitTiming } from './initTiming.ts';
 import { antigravityCommandApproval, ANTIGRAVITY_COMMAND_APPROVALS, LocalScopeStore } from './acp/commandApproval.ts';
-import { createInterruptibleShellTools, shellRunRegistry } from './shellInterrupt.ts';
+import { createInterruptibleShellTools, desktopBashConfig, shellRunRegistry } from './shellInterrupt.ts';
 import { exportOutput, sessionOutput, sessionRecords } from './sessionRecords.ts';
 import type { UiOutputRequest, UiSessionRecordQuery } from '@pidesktop/shared';
 import { backgroundNotificationId, backgroundTaskManager, createBackgroundTaskTool, toUiBackgroundTask, type BackgroundTaskRecord } from './backgroundTasks.ts';
@@ -544,7 +544,7 @@ function createRuntimeFactory(
 		const sdkExports = await import('@earendil-works/pi-coding-agent');
 		const backgroundTool = typeof sdkExports.getShellConfig === 'function'
 			? createBackgroundTaskTool(backgroundTaskManager, () => {
-					try { return sdkExports.getShellConfig(settingsManager.getShellPath() ?? undefined); } catch { return null; }
+					try { return desktopBashConfig(sdkExports.getShellConfig, settingsManager.getShellPath()); } catch { return null; }
 				}, () => settingsManager.getShellCommandPrefix())
 			: null;
 		const customTools = [...shellToolOverrides, ...(backgroundTool ? [backgroundTool] : []), createPresentTool(), createToolOutputReader(agentDir)];
@@ -4743,7 +4743,7 @@ export class AgentService {
 	 * running, fork from its live in-memory branch cleanly cut at the latest
 	 * completed assistant reply so the original keeps running uninterrupted.
 	 */
-	async forkSession(path: string, cwd = this.cwd, name?: string): Promise<string> {
+	async forkSession(path: string, cwd = this.cwd, name?: string, branchHead?: string | null): Promise<string> {
 		if (typeof path !== 'string' || !path || path.length > 32768 || /[\u0000-\u001f\u007f]/.test(path)) throw new Error('会话路径无效');
 		if (name !== undefined && (typeof name !== 'string' || !name.trim() || name.length > 200 || /[\u0000-\u001f\u007f]/u.test(name))) throw new Error('会话名称无效');
 		const assertAvailable = () => {
@@ -4752,12 +4752,13 @@ export class AgentService {
 		assertAvailable();
 		if (!cwd || !(await sessionBelongsToWorkspace(path, cwd))) throw new Error('会话不属于当前工作区');
 		assertAvailable();
-		const loaded = [...this.contexts.values()].find((service) => sessionPathKey(service.cwd) === sessionPathKey(cwd)
-			&& service.getSnapshot().sessionPath !== null
-			&& sessionPathKey(service.getSnapshot().sessionPath!) === sessionPathKey(path));
+		const loaded = this.findLoadedContext(cwd, path)?.[1];
 		const target = loaded && loaded.isBusyForFork()
 			? await loaded.forkRunningSession(cwd, name?.trim())
-			: await forkSessionFileFromDisk(path, cwd, { name: name?.trim() });
+			: await forkSessionFileFromDisk(path, cwd, {
+				name: name?.trim(), branchHead,
+				liveHead: loaded && !loaded.transcriptExtendedElsewhere ? loaded.getSessionBranchHead()?.leafId : undefined,
+			});
 		this.fireGlobal({ type: 'sessions-changed', cwd });
 		return target;
 	}

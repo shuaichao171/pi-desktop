@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import * as remoteClient from '../packages/shared/src/remoteClient.ts';
 
 const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
 const ts = require('typescript');
@@ -58,6 +59,51 @@ function find(node, type, path = []) {
   }
   return null;
 }
+
+test('read-only chat rows and pending requests cannot open an unrelated conversation', async t => {
+  const runtime = hooks(), exports = {};
+  t.after(() => runtime.dispose());
+  const remote = {
+    environments: [], connection: { phase: 'connected', environmentId: 'desktop' }, canOperate: false,
+    workspaces: ['/project'], conversationWorkspaces: [], sessionsByCwd: {}, refreshSessionsForCwds() {},
+    snapshot: { cwd: '/project', sessionId: 'shared', sessionPath: '/current' },
+    pendingDialogs: [],
+    async selectSession(cwd, path) {
+      if (cwd !== remote.snapshot.cwd || path !== remote.snapshot.sessionPath) throw new Error('home.readOnlySwitch');
+    },
+  };
+  vm.runInNewContext(source('../apps/mobile/src/screens/SessionsScreen.tsx'), { exports, Error, require(specifier) {
+    if (specifier === 'react') return { ...runtime.react, memo: fn => fn };
+    if (specifier === 'react/jsx-runtime') return { jsx, jsxs: jsx };
+    if (specifier === 'react-native') return {
+      FlatList: 'FlatList', useWindowDimensions: () => ({ width: 400 }), StyleSheet: { create: styles => styles },
+      Animated: { Value: class { setValue() {} interpolate() {} } }, PanResponder: { create: () => ({}) },
+    };
+    if (specifier === '@pidesktop/shared/remoteClient') return remoteClient;
+    if (specifier === '../runtime/remoteStore') return { useRemote: () => remote };
+    if (specifier === '../theme') return { useTheme: () => ({}), space: {}, font: {}, radius: {} };
+    if (specifier === '../i18n') return { t: key => key };
+    if (specifier === '../components/ui') return { Banner: 'Banner' };
+    if (specifier === '../components/projectDrawerModel') return { goldenDrawerWidth: () => 260 };
+    return {};
+  } });
+  let opens = 0;
+  const render = () => runtime.render(() => exports.SessionsScreen({ scope: { kind: 'all' }, onOpenChat: () => opens++ }));
+  const press = async path => {
+    const item = { cwd: '/project', session: { id: 'shared', path } };
+    find(render(), 'FlatList').node.props.renderItem({ item }).props.onPress(item);
+    await new Promise(setImmediate);
+  };
+  await press('/copy');
+  assert.equal(opens, 0);
+  assert.equal(find(render(), 'Banner').node.props.text, 'home.readOnlySwitch');
+  await press('/current');
+  assert.equal(opens, 1);
+  remote.pendingDialogs = [{ scope: { ...remote.snapshot, sessionPath: '/copy' } }];
+  find(render(), 'Banner').node.props.onPress();
+  await new Promise(setImmediate);
+  assert.equal(opens, 1);
+});
 
 test('opening and leaving the file browser retains the same mounted chat that owns the draft', () => {
   const runtime = hooks(), exports = {};

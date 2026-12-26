@@ -610,10 +610,13 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   }, [fetchWorkspaceSessions, listGeneration]);
 
   const requireClient = useCallback((): RemoteConnectionClient => {
+    // The client instance survives host changes. A delayed picker or control
+    // callback must not send its old computer's data to the new connection.
+    if (activeEnvId !== activeEnvIdRef.current) throw new Error(t('chat.sessionChanged'));
     const client = clientRef.current;
     if (!client) throw new Error('Not connected');
     return client;
-  }, []);
+  }, [activeEnvId]);
 
   const runAction = useCallback(async <T,>(work: (client: RemoteConnectionClient) => Promise<T>): Promise<T> => {
     const client = requireClient();
@@ -648,9 +651,19 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
 
   const selectSession = useCallback(
     async (cwd: string, path: string): Promise<void> => {
-      if (!cwd || !path) return;
+      if (!cwd || !path) throw new Error(t('chat.sessionChanged'));
       const gen = connectionGenRef.current;
       await runAction(async (client) => {
+        // A read-only connection can list every chat but can only display the
+        // current snapshot. Never present that snapshot as a different chat.
+        const state = client.getState();
+        if (state.phase !== 'connected') throw new Error(t('chat.notConnected'));
+        if (!state.scopes.includes('chat:operate')) {
+          const current = snapshotRef.current;
+          if (!current?.sessionPath || remoteWorkspaceKey(current.cwd) !== remoteWorkspaceKey(cwd)
+            || remoteWorkspaceKey(current.sessionPath) !== remoteWorkspaceKey(path)) throw new Error(t('home.readOnlySwitch'));
+          return;
+        }
         historyPagerRef.current.interrupt();
         try {
           // Single-RPC cross-project jump into the desktop's dedicated remote slot (avoids loading an unwanted session in `cwd`).
@@ -706,7 +719,6 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       };
       checkHost();
       if (attempt.pending && (attempt.pending.environmentId !== activeEnvId
-        || (cwd && remoteWorkspaceKey(cwd) !== remoteWorkspaceKey(attempt.pending.scope.cwd))
         || (input.receipt && !samePromptScope(attempt.pending.scope, input.receipt)))) throw new Error(t('chat.sessionChanged'));
       const settingsKey = JSON.stringify(settings);
       if (attempt.pending && attempt.firstSettings !== undefined && attempt.firstSettings !== settingsKey) {
@@ -717,6 +729,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       checkHost();
       const sessionId = receipt?.sessionId;
       if (!receipt || !sessionId) throw new Error(t('chat.newSessionUnavailable'));
+      if (cwd && remoteWorkspaceKey(cwd) !== remoteWorkspaceKey(receipt.cwd)) throw new Error(t('chat.sessionChanged'));
       rememberSession(receipt);
       // Project moves retain the runtime id. Match the actual transcript before
       // applying any settings or text, including after reselecting a failed send.

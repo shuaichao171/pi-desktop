@@ -2665,7 +2665,7 @@ export function registerIpc(options: {
 			&& ((slot.sessionPath && workspaceKey(slot.sessionPath) === targetKey)
 				|| (slot.liveSessionPath && workspaceKey(slot.liveSessionPath) === targetKey)))?.agent as PaiAgentService | undefined)
 			?? (paiWindowSlots().find((slot) => slot.liveSessionPath && workspaceKey(slot.liveSessionPath) === targetKey)?.agent as PaiAgentService | undefined);
-		const forked = await (hostedAgent ?? agentService).forkSession(path, owner, name?.trim());
+		const forked = await (hostedAgent ?? agentService).forkSession(path, owner, name?.trim(), conversationBranchStore().get(path));
 		// A fork writes a new transcript beside the source; the owner's listing must re-list.
 		invalidateSessionListing(owner);
 		return forked;

@@ -90,6 +90,49 @@ test('unstaging before the first commit preserves working files and unrelated in
   } finally { await service.dispose(); removeSafeTemp(root); }
 });
 
+test('a staged rename previews and unstages both paths in a nested workspace, keeping later edits', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-staged-rename-'));
+  const workspace = join(root, 'project');
+  mkdirSync(workspace);
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => workspace, () => {});
+  const git = (...args) => execFileSync('git', ['-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], { encoding: 'utf8' });
+  try {
+    git('init', '-q');
+    git('config', 'core.autocrlf', 'false');
+    git('config', 'status.renames', 'true');
+    writeFileSync(join(workspace, 'before.md'), 'original\n');
+    writeFileSync(join(root, 'before.md'), 'outside original\n');
+    git('add', '--', '.');
+    git('commit', '-qm', 'base');
+    git('mv', 'project/before.md', 'project/after.md');
+    writeFileSync(join(workspace, 'after.md'), 'later working edit\n');
+    writeFileSync(join(root, 'before.md'), 'outside staged\n');
+    git('add', '--', 'before.md');
+    assert.deepEqual((await service.gitStatus()).entries, [{ path: 'after.md', status: 'RM' }]);
+    const preview = await service.gitDiff('after.md', 'staged');
+    const working = await service.gitDiff('after.md', 'unstaged');
+    assert.match(working, /\+later working edit/);
+    assert.doesNotMatch(working, /before\.md/);
+    const read = service.gitReadOutput.bind(service);
+    service.gitReadOutput = async (...args) => {
+      const result = await read(...args);
+      await service.reset();
+      return result;
+    };
+    await assert.rejects(service.gitSetStaged(['after.md'], false), /工作区已切换/);
+    assert.equal(git('show', ':project/after.md'), 'original\n');
+    service.gitReadOutput = read;
+    await service.gitSetStaged(['after.md'], false);
+    assert.equal(git('diff', '--cached', '--name-only'), 'before.md\n');
+    assert.equal(git('show', ':project/before.md'), 'original\n');
+    assert.equal(readFileSync(join(workspace, 'after.md'), 'utf8'), 'later working edit\n');
+    assert.match(preview, /rename from project\/before\.md/);
+    assert.match(preview, /rename to project\/after\.md/);
+    assert.doesNotMatch(preview, /later working edit|outside staged/);
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
 test('opening the workspace validates the directory and propagates native failures across workspaces', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'pi-desktop-open-folder-'));
   const workspace = join(tempRoot, 'workspace');
@@ -183,6 +226,9 @@ test('Git output previews preserve complete status records while destructive rea
     assert.deepEqual(service.parseGitStatus('R  renamed.txt\0old-name.txt\0 M kept.txt\0', root, root), [
       { path: 'renamed.txt', status: 'R ' }, { path: 'kept.txt', status: ' M' },
     ]);
+    const renames = new Map();
+    service.parseGitStatus('C  sub/copy\0sub/source\0R  sub/moved\0outside\0R  sub/new\0sub/old\0', join(root, 'sub'), root, renames);
+    assert.deepEqual([...renames], [['new', 'old']], 'only paired renames within the selected workspace may expand a reset');
   } finally { await service.dispose(); removeSafeTemp(root); }
 });
 

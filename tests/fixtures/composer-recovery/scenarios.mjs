@@ -122,4 +122,47 @@ export default async function composerRecoveryScenarios(review) {
   await review.evaluate('window.__composerRecovery.ready("composer-recovery-other")');
   await review.waitFor('!document.querySelector(".pd-composer-attachment-history")');
   await review.assert('!document.querySelector(".pd-composer-attachment")', 'An attachment removed in one conversation cannot be restored into another conversation');
+
+  // Keep one PDF pending and one failed while moving between conversations.
+  await review.evaluate(`(() => {
+    const state = window.__composerRecovery;
+    state.pdf = new Map();
+    state.cancelled = [];
+    window.piDesktop.processPdfInput = ({ requestId, name }) => new Promise((resolve, reject) => {
+      if (name === 'failed.pdf' && !state.retry) { reject(new Error('PDF read failed')); return; }
+      state.pdf.set(name, { requestId, reject, finish: () => resolve({ attachment: {
+        kind: 'text', name, mimeType: 'text/x-pi-pdf-extract', text: 'Extracted'
+      } }) });
+    });
+    window.piDesktop.cancelPdfInput = async id => {
+      state.cancelled.push(id);
+      for (const job of state.pdf.values()) if (job.requestId === id) job.reject(new Error('Cancelled'));
+    };
+    state.upload(['slow.pdf', 'failed.pdf']);
+  })()`);
+  await review.waitFor('window.__composerRecovery.pdf.has("slow.pdf") && !!document.querySelector(".pd-composer-attachment-job.is-failed")');
+  await review.evaluate('window.__composerRecovery.ready("composer-recovery-separate")');
+  await review.settle();
+  await review.fill(editor, 'Independent draft');
+  await review.assert('!document.querySelector(".pd-composer-attachment-job") && !document.querySelector(".pd-composer-attachment-hint button") && !document.querySelector(".pd-send-button").disabled', 'Other conversations can send while a PDF is pending or failed elsewhere');
+  await review.evaluate('window.__composerRecovery.upload(["cancel.pdf"])');
+  await review.waitFor('window.__composerRecovery.pdf.has("cancel.pdf") && !!document.querySelector(".pd-composer-attachment-hint button")');
+  await review.click('.pd-composer-attachment-hint button');
+  await review.waitFor('!document.querySelector(".pd-composer-attachment-job")');
+  await review.assert('window.__composerRecovery.cancelled.length === 1 && window.__composerRecovery.cancelled[0] === window.__composerRecovery.pdf.get("cancel.pdf").requestId', 'Cancel only affects PDF reads owned by the visible draft');
+  await review.evaluate('window.__composerRecovery.pdf.get("slow.pdf").finish()');
+  await review.waitFor('window.__composerRecovery.saves.some(write => write.sessionPath === "composer-recovery-other" && write.attachmentIds.length === 1)');
+  await review.assert('!document.querySelector(".pd-composer-attachment")', 'A background read is saved without changing the visible draft');
+  await review.click(editor);
+  await review.key('Enter');
+  await review.waitFor('window.__composerRecovery.sends.at(-1)?.text === "Independent draft"');
+  await review.assert('window.__composerRecovery.sends.at(-1).attachments.length === 0', 'Keyboard submission excludes files from the hidden draft');
+  await review.evaluate('window.__composerRecovery.ready("composer-recovery-other")');
+  await review.waitFor('document.querySelector(".pd-composer-attachments")?.textContent.includes("slow.pdf") && !!document.querySelector(".pd-composer-attachment-job.is-failed")');
+  await review.screenshot('composer-attachment-retry');
+  await review.evaluate('window.__composerRecovery.retry = true');
+  await review.click('.pd-composer-attachment-job.is-failed button');
+  await review.waitFor('window.__composerRecovery.pdf.has("failed.pdf")');
+  await review.evaluate('window.__composerRecovery.pdf.get("failed.pdf").finish()');
+  await review.waitFor('document.querySelectorAll(".pd-composer-attachment").length === 2 && !document.querySelector(".pd-composer-attachment-job")');
 }

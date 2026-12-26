@@ -348,6 +348,14 @@ export class WorkbenchService {
 		return resolveBeneathRoot(root ?? await this.workspaceRoot(), relativePath);
 	}
 
+	// The tree omits links. A stale selection may now point through a link at
+	// another entry in the same workspace. Never rename or trash its referent.
+	private async resolveTreeSelection(relativePath: string) {
+		const entry = await this.resolveEntry(relativePath);
+		if (relative(resolve(entry.root, relativePath), entry.path)) throw new Error('所选路径包含链接或已变化，请刷新文件列表后重试');
+		return entry;
+	}
+
 	private gitPrefix(root: string): string[] {
 		this.safeHooksPath ??= mkdtempSync(join(tmpdir(), 'pi-desktop-no-git-hooks-'));
 		return ['-C', root, '-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${this.safeHooksPath}`];
@@ -528,21 +536,21 @@ export class WorkbenchService {
 		WorkbenchService.validateEntryName(newName);
 		const generation = this.commandGeneration;
 		const approvedCwd = this.getWorkspace();
-		const { root, path } = await this.resolveEntry(relativePath);
+		const { root, path } = await this.resolveTreeSelection(relativePath);
 		const parent = resolve(path, '..');
 		if (!isBeneath(root, parent) || resolve(root) === resolve(path)) throw new Error('不能重命名工作区根目录');
 		const target = resolve(parent, newName);
 		if (!isBeneath(root, target)) throw new Error('目标不属于当前工作区');
 		if (resolve(target) === resolve(path)) return;
-		// On case-insensitive file systems "readme.md" → "README.md" stats the
-		// source itself; only a different file (another inode) is a conflict.
-		const existing = await stat(target, { bigint: true }).catch((error: unknown) => {
+		// A case-only rename may address the source itself. A link occupying
+		// the new name is still a separate entry, even if it points at us.
+		const existing = await lstat(target, { bigint: true }).catch((error: unknown) => {
 			if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
 			throw error;
 		});
 		if (existing) {
-			const source = await stat(path, { bigint: true });
-			if (existing.ino !== source.ino || existing.dev !== source.dev) throw new Error('同名项目已存在');
+			const source = await lstat(path, { bigint: true });
+			if (existing.isSymbolicLink() || existing.ino !== source.ino || existing.dev !== source.dev) throw new Error('同名项目已存在');
 		}
 		await this.mutateGuard(generation, approvedCwd, root);
 		try { await rename(path, target); }
@@ -553,7 +561,7 @@ export class WorkbenchService {
 	async deleteEntry(relativePath: string, trash: (path: string) => Promise<void>): Promise<void> {
 		const generation = this.commandGeneration;
 		const approvedCwd = this.getWorkspace();
-		const { root, path } = await this.resolveEntry(relativePath);
+		const { root, path } = await this.resolveTreeSelection(relativePath);
 		if (resolve(root) === resolve(path)) throw new Error('不能删除工作区根目录');
 		await this.mutateGuard(generation, approvedCwd, root);
 		try { await trash(path); }
@@ -748,7 +756,7 @@ export class WorkbenchService {
 	}
 
 	/** Parse only complete NUL-delimited entries, including the source record of renames. */
-	private parseGitStatus(output: string, root: string, repositoryRoot: string): WorkspaceGitStatus['entries'] {
+	private parseGitStatus(output: string, root: string, repositoryRoot: string, stagedRenames?: Map<string, string>): WorkspaceGitStatus['entries'] {
 		const records = output.slice(0, output.lastIndexOf('\0') + 1).split('\0');
 		const entries: WorkspaceGitStatus['entries'] = [];
 		for (let index = 0; index < records.length; index += 1) {
@@ -756,16 +764,40 @@ export class WorkbenchService {
 			if (!record || record.length < 4) continue;
 			// Keep both porcelain columns: "M " (staged) and " M" (worktree) differ.
 			const status = record.slice(0, 2);
+			let source: string | undefined;
 			if (status.includes('R') || status.includes('C')) {
 				if (!records[index + 1]) break;
-				index += 1; // porcelain -z adds the source path.
+				source = records[++index]; // porcelain -z adds the source path.
 			}
 			// Porcelain paths are relative to the repository, even when -C selects a subdirectory.
 			const candidate = resolve(repositoryRoot, record.slice(3));
 			if (!isBeneath(root, candidate)) continue;
-			entries.push({ path: relative(root, candidate).split(sep).join('/'), status });
+			const path = relative(root, candidate).split(sep).join('/');
+			if (stagedRenames && status[0] === 'R' && source) {
+				const original = resolve(repositoryRoot, source);
+				if (isBeneath(root, original)) stagedRenames.set(path, relative(root, original).split(sep).join('/'));
+			}
+			entries.push({ path, status });
 		}
 		return entries;
+	}
+
+	// Filtering status to a rename destination makes Git report a plain add.
+	// Recover the pair from the same workspace scope as the changes pane. A
+	// copy, in contrast, must leave the source's staged content alone.
+	private async includeStagedRenameSources(root: string, prefix: string[], paths: string[]): Promise<string[]> {
+		const [repo, status] = await Promise.all([
+			execFileAsync('git', [...prefix, 'rev-parse', '--show-toplevel'], { timeout: 8000, env: SAFE_GIT_ENV }),
+			this.gitReadOutput([...prefix, 'status', '--porcelain=v1', '-z', '--untracked-files=no', '--', '.'], 32 * 1024 * 1024, false, 30000),
+		]);
+		const renames = new Map<string, string>();
+		this.parseGitStatus(status.stdout, root, repo.stdout.replace(/\r?\n$/, ''), renames);
+		const selected = new Set(paths);
+		for (const path of paths) {
+			const source = renames.get(path);
+			if (source) selected.add(source);
+		}
+		return [...selected];
 	}
 
 	/** Local branches plus the checked-out ref for the composer branch picker. */
@@ -841,7 +873,9 @@ export class WorkbenchService {
 		const prefix = this.gitPrefix(root);
 		// Path-scoped reset also handles an unborn HEAD as an empty tree; restore
 		// --staged requires an existing commit and cannot unstage initial files.
-		const args = staged ? [...prefix, 'add', '--', ...relativePaths] : [...prefix, 'reset', '--quiet', '--', ...relativePaths];
+		const selected = staged ? relativePaths : await this.includeStagedRenameSources(root, prefix, relativePaths);
+		const args = staged ? [...prefix, 'add', '--', ...selected] : [...prefix, 'reset', '--quiet', '--', ...selected];
+		await this.mutateGuard(generation, approvedCwd, root);
 		try {
 			await execFileAsync('git', args, { timeout: 30000, maxBuffer: 1024 * 1024, env: SAFE_GIT_ENV });
 		} catch (error) {
@@ -1100,7 +1134,11 @@ export class WorkbenchService {
 		const sections: { title: string; args: string[] }[] = [];
 		// Include both complete object IDs even when the preview is binary or clipped.
 		const diffArgs = [...prefix, 'diff', '--full-index', '--no-ext-diff', '--no-textconv'];
-		if (source !== 'unstaged' && status.stdout[0] !== ' ') sections.push({ title: '已暂存 / Staged', args: [...diffArgs, '--cached', base, '--', safePath] });
+		if (source !== 'unstaged' && status.stdout[0] !== ' ') {
+			const paths = status.stdout[0] === 'A' || status.stdout[0] === 'R'
+				? await this.includeStagedRenameSources(root, prefix, [safePath]) : [safePath];
+			sections.push({ title: '已暂存 / Staged', args: [...diffArgs, '--cached', ...(paths.length > 1 ? ['--find-renames'] : []), base, '--', ...paths] });
+		}
 		if (source !== 'staged' && status.stdout[1] !== ' ') sections.push({ title: '未暂存 / Unstaged', args: [...diffArgs, '--', safePath] });
 		const maximumBytes = Math.floor(MAX_PREVIEW_BYTES / Math.max(1, sections.length));
 		const previews = await Promise.all(sections.map(async ({ title, args }) => {

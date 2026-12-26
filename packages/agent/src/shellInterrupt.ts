@@ -29,7 +29,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { retainShellOutput } from './sessionRecords.ts';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { join } from 'node:path';
+import { statSync } from 'node:fs';
+import { basename, isAbsolute, join, normalize } from 'node:path';
 import type { AgentToolUpdateCallback, BashOperations, ExtensionToolContext, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { hasGbkSupport, wrapOperationsWithTranscoding, type ShellEncodingSettings } from './winShellEncoding.ts';
 
@@ -259,6 +260,29 @@ export function withShellRunTracking(definition: ToolDefinition, agentDir?: stri
 	return { ...definition, execute: tracked } as ToolDefinition;
 }
 
+/** Git for Windows often adds only its cmd directory to PATH. The SDK
+ * already handles standard installations, explicit shells and bash on PATH. */
+export function desktopBashConfig(
+	getShellConfig: typeof import('@earendil-works/pi-coding-agent')['getShellConfig'],
+	customShell?: string,
+) {
+	try { return getShellConfig(customShell); }
+	catch (error) {
+		if (customShell || process.platform !== 'win32' || !(error instanceof Error) || !error.message.includes('No bash shell found')) throw error;
+		for (const entry of (process.env.PATH ?? '').split(';')) {
+			const dir = normalize(entry.trim().replace(/^"|"$/g, ''));
+			if (!isAbsolute(dir) || basename(dir).toLowerCase() !== 'cmd') continue;
+			const bash = join(dir, '..', 'bin', 'bash.exe');
+			try {
+				if (!statSync(join(dir, 'git.exe'), { throwIfNoEntry: false })?.isFile()
+					|| !statSync(bash, { throwIfNoEntry: false })?.isFile()) continue;
+			} catch { continue; } // Ignore inaccessible PATH entries.
+			return getShellConfig(bash);
+		}
+		throw error;
+	}
+}
+
 /**
  * Build the desktop's interruptible `bash` (all platforms) and `powershell`
  * (Windows) tool overrides. Returns [] when the engine lacks the required SDK
@@ -281,7 +305,7 @@ export async function createInterruptibleShellTools(
 	};
 	if (typeof createBashToolDefinition !== 'function' || typeof getShellConfig !== 'function') return [];
 	const tools: ToolDefinition[] = [];
-	const baseBashOperations = createInterruptibleShellOperations('bash', () => getShellConfig(settings.getShellPath() ?? undefined), registry);
+	const baseBashOperations = createInterruptibleShellOperations('bash', () => desktopBashConfig(getShellConfig, settings.getShellPath()), registry);
 	let bashOperations: BashOperations = {
 		exec: (command, execCwd, options) => {
 			// Apply the configured command prefix at execution time (same as the

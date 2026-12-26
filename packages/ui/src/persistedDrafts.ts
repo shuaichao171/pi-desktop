@@ -25,7 +25,8 @@ export function forgetDeletedDrafts(paths: ReadonlySet<string>, forgetLive?: (ma
 	} catch { /* Local storage may be unavailable. The host already removed the transcript. */ }
 }
 
-type Entry = { version: number; refs: WeakMap<UiAttachment, string>; loading?: Promise<{ draft: ComposerDraft; missing: UiStoredAttachment[] }>; requested?: { draft: ComposerDraft; moveId?: string }; saving?: Promise<void> };
+type DraftWrite = { draft: ComposerDraft; moveId?: string };
+type Entry = { version: number; refs: WeakMap<UiAttachment, string>; loading?: Promise<{ draft: ComposerDraft; missing: UiStoredAttachment[] }>; requested?: DraftWrite; saving?: Promise<void> };
 export class PersistedComposerDrafts {
 	private readonly entries = new Map<string, Entry>();
 	private readonly bridge: InputFeatureBridge;
@@ -78,37 +79,17 @@ export class PersistedComposerDrafts {
 		const retired = () => this.entries.get(key) !== entry;
 		return entry.saving ??= Promise.resolve().then(async () => {
 			try {
-				if (retired()) return;
-				await this.load(scope);
 				while (entry.requested && !retired()) {
-					const { draft: next, moveId } = entry.requested; entry.requested = undefined;
-					const attachmentIds: string[] = [];
-					let storedNewAttachment = false;
-					for (const attachment of next.attachments) {
-						let id = entry.refs.get(attachment);
-						if (!id) {
-							const ref = await this.bridge.putInputAttachment(scope, attachment);
-							if (retired()) return;
-							id = ref.id; entry.refs.set(attachment, id); storedNewAttachment = true;
-						}
-						attachmentIds.push(id);
-					}
-					// A staged transfer never takes ownership of an intervening edit.
-					// Uploads in the desktop store have their own version, so the
-					// draft version captured before staging must still match.
-					if (!moveId && storedNewAttachment) entry.version = (await this.bridge.getInputDraft(scope)).version;
-					if (retired()) return;
+					const write = entry.requested;
+					entry.requested = undefined;
 					try {
-						const saved = await this.bridge.saveInputDraft({ ...scope, text: next.text, attachmentIds, expectedVersion: entry.version, ...(moveId ? { moveId } : {}) });
-						entry.version = saved.version;
+						await this.load(scope);
+						if (!retired()) await this.writeDraft(scope, entry, write, retired);
 					} catch (error) {
 						if (retired()) return;
-						// Another window may have advanced the draft meanwhile. Re-sync once
-						// and retry as the last writer: this window owns the text being typed.
-						if (moveId || !(error instanceof Error) || !error.message.includes('已被其他窗口修改')) throw error;
-						entry.version = (await this.bridge.getInputDraft(scope)).version;
-						if (retired()) return;
-						const saved = await this.bridge.saveInputDraft({ ...scope, text: next.text, attachmentIds, expectedVersion: entry.version }); entry.version = saved.version;
+						// A newer edit shares this worker. Only fail it if its own write
+						// fails, and never suppress a staged transfer error.
+						if (write.moveId || !entry.requested) throw error;
 					}
 				}
 			} finally {
@@ -117,5 +98,36 @@ export class PersistedComposerDrafts {
 				entry.saving = undefined;
 			}
 		});
+	}
+	private async writeDraft(scope: UiInputScope, entry: Entry, { draft, moveId }: DraftWrite, retired: () => boolean): Promise<void> {
+		const attachmentIds: string[] = [];
+		let storedNewAttachment = false;
+		for (const attachment of draft.attachments) {
+			let id = entry.refs.get(attachment);
+			if (!id) {
+				const ref = await this.bridge.putInputAttachment(scope, attachment);
+				if (retired()) return;
+				id = ref.id;
+				entry.refs.set(attachment, id);
+				storedNewAttachment = true;
+			}
+			attachmentIds.push(id);
+		}
+		// A staged transfer must retain the version captured before uploads.
+		if (!moveId && storedNewAttachment) entry.version = (await this.bridge.getInputDraft(scope)).version;
+		if (retired()) return;
+		const save = () => this.bridge.saveInputDraft({ ...scope, text: draft.text, attachmentIds, expectedVersion: entry.version, ...(moveId ? { moveId } : {}) });
+		try {
+			entry.version = (await save()).version;
+		} catch (error) {
+			if (retired()) return;
+			if (moveId || !(error instanceof Error) || !error.message.includes('已被其他窗口修改')) throw error;
+			entry.version = (await this.bridge.getInputDraft(scope)).version;
+			if (retired()) return;
+			entry.version = (await save()).version;
+		}
+		// Only the committed attachments still belong to the draft. Undo must
+		// re-stage removed files because their temporary references can expire.
+		entry.refs = new WeakMap(draft.attachments.map((attachment, i) => [attachment, attachmentIds[i]!]));
 	}
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -8,6 +8,7 @@ import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { forkSessionFileFromDisk, writeForkedSessionFile } from '../packages/agent/src/sessionFork.ts';
 import { archiveToolText, outputDirectory, sessionOutput } from '../packages/agent/src/sessionRecords.ts';
 import { createToolOutputReader } from '../packages/agent/src/toolOutput.ts';
+import { acquireTranscriptWrite } from '../packages/agent/src/sessionWriter.ts';
 
 async function fixture(t) {
   const temp = await realpath(tmpdir());
@@ -83,4 +84,28 @@ test('an idle fork preserves shell and legacy logs and degrades invalid or missi
     assert.equal(page.text, 'preview');
   }
   assert.deepEqual(await files(child), [shell.id + '.log']);
+});
+
+test('an idle fork never publishes a partial copy of a damaged or actively written transcript', async t => {
+  const { cwd, manager, save, add } = await fixture(t);
+  add('first', await save('full log'));
+  const path = manager.getSessionFile();
+  const original = await readFile(path, 'utf8');
+  const files = await readdir(dirname(path));
+  const release = acquireTranscriptWrite(path);
+  try { await assert.rejects(forkSessionFileFromDisk(path, cwd), /正在写入/); }
+  finally { release(); }
+
+  const tail = JSON.parse(original.trimEnd().split('\n').at(-1));
+  for (const row of ['{"type":', JSON.stringify(tail), JSON.stringify({ ...tail, id: 'broken', parentId: 'missing' })]) {
+    await writeFile(path, original + row);
+    await assert.rejects(forkSessionFileFromDisk(path, cwd), /检查会话文件/);
+    assert.equal(await readFile(path, 'utf8'), original + row);
+  }
+  const damaged = Buffer.from(original);
+  damaged[damaged.indexOf('preview')] = 0xff;
+  await writeFile(path, damaged);
+  await assert.rejects(forkSessionFileFromDisk(path, cwd), /检查会话文件/);
+  assert.deepEqual(await readFile(path), damaged);
+  assert.deepEqual(await readdir(dirname(path)), files);
 });

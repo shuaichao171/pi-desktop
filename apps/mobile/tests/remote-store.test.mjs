@@ -24,7 +24,7 @@ const compile = file => ts.transpileModule(readFileSync(new URL(file, import.met
 const source = compile('../src/runtime/remoteStore.tsx');
 
 // Exercise the provider's actual send and reconnect callbacks without mounting native views.
-function provider(call, setup) {
+function provider(call, setup, scopes = ['chat:read', 'chat:operate']) {
   const exports = {};
   const react = {
     createContext: () => ({}), useCallback: fn => fn, useEffect() {}, useMemo: fn => fn(),
@@ -41,7 +41,7 @@ function provider(call, setup) {
         setup?.(hooks);
       }
       connect() {}
-      getState() { return { phase: 'connected' }; }
+      getState() { return { phase: 'connected', scopes }; }
     } };
     if (name === './remoteNavigation') return { RemoteSessionListRequests };
     if (name === './remoteHistory') return { RemoteHistoryPager };
@@ -53,6 +53,42 @@ function provider(call, setup) {
 
 const receipt = { cwd: 'C:\\Project', sessionId: 'shared', sessionPath: 'C:\\Sessions\\source.jsonl' };
 const input = () => ({ text: 'first', settings: { model: { id: 'm', provider: 'p' } }, receipt, attempt: {} });
+
+test('a read-only connection opens only the current transcript, including Windows path aliases', async () => {
+  let callbacks;
+  const store = provider(async method => assert.fail(`Unexpected request: ${method}`), hooks => { callbacks = hooks; }, ['chat:read']);
+  await assert.rejects(store.selectSession(receipt.cwd, receipt.sessionPath), /home.readOnlySwitch/);
+  callbacks.onEvent({
+    channel: 'agent-event', payload: { sequence: 1, event: { ...receipt, type: 'ready', messages: [], activities: [] } },
+  });
+  await store.selectSession('c:/project/', 'c:/sessions/source.jsonl');
+  await assert.rejects(store.selectSession(receipt.cwd, 'C:\\Sessions\\copy.jsonl'), /home.readOnlySwitch/);
+  await assert.rejects(store.selectSession('C:\\Other', receipt.sessionPath), /home.readOnlySwitch/);
+});
+
+test('a late file picker, queued action or navigation from a previous computer cannot reach its replacement', async () => {
+  const requests = [];
+  const store = provider(async method => { requests.push(method); return {}; });
+  store.connectHost({ environmentId: 'replacement' });
+  await assert.rejects(store.processPdfInput({ name: 'old.pdf', data: 'AA==', requestId: 'old' }), /chat.sessionChanged/);
+  await assert.rejects(store.updateQueuedMessage(receipt, 'old', 'remove'), /chat.sessionChanged/);
+  await assert.rejects(store.selectSession(receipt.cwd, receipt.sessionPath), /chat.sessionChanged/);
+  assert.deepEqual(requests, []);
+});
+
+test('a first prompt cannot adopt a new or remembered receipt outside the requested project', async () => {
+  const calls = [];
+  const store = provider(async method => {
+    calls.push(method);
+    if (method === 'agent.newSession' || method === 'agent.getSnapshot') return receipt;
+    return { ok: true };
+  });
+  for (const saved of [undefined, receipt]) {
+    const draft = { ...input(), receipt: saved, cwd: 'D:\\Other' };
+    await assert.rejects(store.sendFirstPrompt(draft, () => assert.fail('Remembered a foreign receipt')), /chat.sessionChanged/);
+  }
+  assert.deepEqual(calls, ['agent.newSession']);
+});
 
 test('a first prompt retry returns to its original transcript even if a copy has the same id', async () => {
   let current = { ...receipt, sessionPath: 'C:\\Sessions\\copy.jsonl' };

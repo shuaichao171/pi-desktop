@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -140,5 +140,37 @@ test('WorkbenchService file-tree mutations refuse entries that realpath outside 
 	} finally {
 		await service.dispose();
 		rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+	}
+});
+
+test('a stale file-tree selection cannot rename or trash another workspace directory through a replacement link', async (t) => {
+	const workspace = mkdtempSync(join(tmpdir(), 'pi-desktop-linked-entry-'));
+	const actual = join(workspace, 'actual');
+	const alias = join(workspace, 'selected');
+	const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+	const service = new WorkbenchService(() => workspace, () => {});
+	let linked = false;
+	try {
+		mkdirSync(actual);
+		writeFileSync(join(actual, 'note.md'), 'keep');
+		try {
+			symlinkSync(actual, alias, process.platform === 'win32' ? 'junction' : 'dir');
+			linked = true;
+		} catch (error) {
+			if (error.code !== 'EPERM' && error.code !== 'EACCES') throw error;
+			t.skip('Creating symbolic links is unavailable on this host'); return;
+		}
+		assert.equal(await service.readFile('selected/note.md'), 'keep');
+		const trashed = [];
+		await assert.rejects(service.deleteEntry('selected', async path => { trashed.push(path); }), /链接/);
+		await assert.rejects(service.deleteEntry('selected/note.md', async path => { trashed.push(path); }), /链接/);
+		assert.deepEqual(trashed, []);
+		await assert.rejects(service.renameEntry('selected', 'renamed'), /链接/);
+		await assert.rejects(service.renameEntry('actual', 'selected'), /同名项目已存在/);
+		assert.equal(await service.readFile('actual/note.md'), 'keep');
+	} finally {
+		await service.dispose();
+		if (linked) unlinkSync(alias);
+		rmSync(workspace, { recursive: true, maxRetries: 10, retryDelay: 100 });
 	}
 });

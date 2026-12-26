@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { listenForFetch } from './fixtures/loopback-http.mjs';
 import { buildRemotePairingUrl, parseRemotePairingUrl, REMOTE_ACCESS_CHANNELS } from '../packages/shared/src/remoteAccess.ts';
 import { relayRemoteOrigin } from '../packages/shared/src/remoteRelay.ts';
 import { webRtcRemoteOrigin } from '../packages/shared/src/remoteWebRtc.ts';
@@ -120,8 +121,7 @@ test('desktop WSS QR includes only an online P2P upgrade and keeps route secrets
   t.mock.method(RelayHost.prototype, 'stop', () => { relayStatus = { status: 'off', error: null }; });
   t.mock.method(RelayHost.prototype, 'getStatus', () => relayStatus);
   const reservation = createServer();
-  await new Promise((resolve) => reservation.listen(0, '127.0.0.1', resolve));
-  const port = reservation.address().port;
+  const { port } = await listenForFetch(reservation);
   await new Promise((resolve) => reservation.close(resolve));
   const directory = mkdtempSync(join(tmpdir(), 'pi-hybrid-pairing-'));
   const { registerRemoteAccessIpc } = await import('../packages/desktop/src/main/remote/remoteAccessIpc.ts');

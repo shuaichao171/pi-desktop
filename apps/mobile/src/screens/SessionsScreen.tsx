@@ -495,17 +495,13 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onNewChat, on
   );
 
   const handleSelectSession = useCallback(
-    async (entry: RemoteScopedSessionEntry) => {
-      if (!canOperate) {
-        onOpenChat();
-        return;
-      }
+    async (cwd: string, path: string) => {
       if (openingRef.current) return;
       openingRef.current = true;
       setOpening(true);
       setActionError(null);
       try {
-        await selectSession(entry.cwd, entry.session.path);
+        await selectSession(cwd, path);
         onOpenChat();
       } catch (err) {
         setActionError(err instanceof Error ? err.message : String(err));
@@ -514,30 +510,23 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onNewChat, on
         setOpening(false);
       }
     },
-    [canOperate, onOpenChat, selectSession],
+    [onOpenChat, selectSession],
   );
-  const pressSession = useCallback((entry: RemoteScopedSessionEntry) => void handleSelectSession(entry), [handleSelectSession]);
+  const pressSession = useCallback((entry: RemoteScopedSessionEntry) => void handleSelectSession(entry.cwd, entry.session.path), [handleSelectSession]);
 
-  const handleOpenPendingDialog = useCallback(async () => {
+  const handleOpenPendingDialog = useCallback(() => {
     const first = pendingDialogs[0];
-    if (!first || !canOperate || remoteDialogMatchesSnapshot(first, snapshot) || !first.scope?.cwd || !first.scope.sessionPath) {
+    if (!first || openingRef.current) return;
+    if (remoteDialogMatchesSnapshot(first, snapshot)) {
       onOpenChat();
       return;
     }
-    if (openingRef.current) return;
-    openingRef.current = true;
-    setOpening(true);
-    setActionError(null);
-    try {
-      await selectSession(first.scope.cwd, first.scope.sessionPath);
-      onOpenChat();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      openingRef.current = false;
-      setOpening(false);
+    if (!first.scope?.cwd || !first.scope.sessionPath) {
+      setActionError(t('chat.sessionChanged'));
+      return;
     }
-  }, [canOperate, onOpenChat, pendingDialogs, selectSession, snapshot]);
+    void handleSelectSession(first.scope.cwd, first.scope.sessionPath);
+  }, [handleSelectSession, onOpenChat, pendingDialogs, snapshot]);
 
   const hostLabel = activeEnvironment?.label ?? environments[0]?.label ?? t('hosts.title');
   const statusColor =

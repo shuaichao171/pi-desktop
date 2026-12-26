@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +9,15 @@ import { WorkspaceTerminalService } from '../packages/desktop/src/main/workspace
 
 const windows = process.platform === 'win32';
 const prompt = 'PTY_PROMPT_READY>';
+
+// The terminal starts Windows PowerShell. A runner hosted by PowerShell 7
+// can inject its own PSReadLine and block the first prompt on a trust dialog.
+// Let the child build its default module path without changing execution policy.
+if (windows && process.env.PSModulePath !== undefined) {
+  const original = process.env.PSModulePath;
+  delete process.env.PSModulePath;
+  after(() => { process.env.PSModulePath = original; });
+}
 
 async function until(label, predicate, { timeout = 15000, interval = 30, details = () => '' } = {}) {
   const deadline = performance.now() + timeout;

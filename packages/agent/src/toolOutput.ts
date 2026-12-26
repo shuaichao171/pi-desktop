@@ -101,12 +101,12 @@ export async function previewToolOutput(event: ToolResultEvent, agentDir: string
 		// Read the head from the durable copy and keep any final exit status in the tail.
 		const headSize = Math.floor((budget - 240) / 2);
 		const start = retained ? await readToolArchive(agentDir, sessionId, log, budget, {}) : undefined;
-		// A line-limited SDK preview can be tiny even for a large file, or almost the entire file.
-		if (start && start.next === undefined) return;
-		const head = safeHead(start?.text ?? original, headSize);
+		// The SDK may omit early lines even for a small file. Replace the
+		// temporary path with a durable locator without duplicating the tail.
+		const head = start && start.next === undefined ? '' : safeHead(start?.text ?? original, headSize);
 		const archived = retained ? log : await archiveToolText(agentDir, sessionId, original);
 		const notice = locator(String(archived.id), Number(archived.bytes));
-		const suffix = retained ? original.replace(/\n\n\[Showing [^\n]*Full output: [^\n]*\](?=\n\nCommand exited with code \d+$|$)/, '') : original;
+		const suffix = retained ? original.replace(/\n\n\[Showing [^\n]*Full output: [^\n]*\](?=\n\nCommand exited with code -?\d+$|$)/, '') : original;
 		const tail = suffix.slice(-(budget - head.length - notice.length)).replace(/^[\uDC00-\uDFFF]/, '');
 		const text = head + notice + tail;
 		return {

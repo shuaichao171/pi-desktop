@@ -1,6 +1,54 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { AttachmentStore } from '../packages/agent/src/attachmentStore.ts';
 import { forgetDeletedDrafts, PersistedComposerDrafts } from '../packages/ui/src/persistedDrafts.ts';
+
+test('undo re-stages a removed attachment after its temporary ownership expired', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-draft-undo-'));
+  t.after(() => rmSync(root, { recursive: true }));
+  const store = new AttachmentStore(root);
+  const scope = { cwd: root, sessionPath: join(root, 'draft.jsonl') };
+  const picture = { kind: 'image', name: 'one.png', mimeType: 'image/png', data: 'YQ==' };
+  const ref = store.put(scope, picture);
+  store.saveDraft({ ...scope, text: 'original', attachmentIds: [ref.id], expectedVersion: 0 });
+  store.collect(Date.now() + 2 * 86400000);
+  const drafts = new PersistedComposerDrafts({
+    getInputDraft: async scope => store.getDraft(scope),
+    readInputAttachment: async (scope, id) => store.read(scope, id),
+    putInputAttachment: async (scope, item) => store.put(scope, item),
+    saveInputDraft: async request => store.saveDraft(request),
+  });
+  const { draft } = await drafts.load(scope);
+  await drafts.save(scope, { text: 'removed', attachments: [] });
+  assert.throws(() => store.read(scope, ref.id), /已[经]?移除/);
+  await drafts.save(scope, { ...draft, text: 'restored' });
+  assert.equal(store.getDraft(scope).text, 'restored');
+  assert.deepEqual(store.read(scope, store.getDraft(scope).attachments[0].id), picture);
+});
+
+test('a transient save failure does not strand an edit already waiting behind it', async () => {
+  const scope = { cwd: 'project', sessionPath: 'draft' };
+  const started = Promise.withResolvers(), first = Promise.withResolvers();
+  const writes = [];
+  const drafts = new PersistedComposerDrafts({
+    getInputDraft: async () => ({ version: 0, text: '', attachments: [], missing: [] }),
+    saveInputDraft: async request => {
+      writes.push(request.text);
+      if (writes.length === 1) { started.resolve(); return first.promise; }
+      return { version: 1 };
+    },
+  });
+  const pending = drafts.save(scope, { text: 'first', attachments: [] });
+  await started.promise;
+  const latest = drafts.save(scope, { text: 'latest', attachments: [] });
+  first.reject(new Error('Disk temporarily unavailable'));
+  await Promise.allSettled([pending, latest]);
+  assert.deepEqual(writes, ['first', 'latest']);
+  await latest;
+});
 
 test('permanent deletion retires pending writes by full path without blocking a fresh draft at the same path', async () => {
   const scope = { cwd: 'old', sessionPath: 'C:/old/a:b%20.jsonl' };

@@ -144,6 +144,26 @@ test('a new archive ID does not defeat repeated-call reminders, but a change in 
   assert.match(await step('two'), /连续 3 次/);
 });
 
+test('a shell result truncated by line count keeps a durable locator even when its bytes fit the model window', async t => {
+  const { root, manager, append, load } = await fixture(t);
+  const log = 'first diagnostic\n' + 'x\n'.repeat(2100) + 'last diagnostic';
+  const definition = createBashToolDefinition(root, { operations: {
+    async exec(_, _cwd, { onData }) { onData(Buffer.from(log)); return { exitCode: -1 }; },
+  } });
+  const original = await withShellRunTracking(definition, root).execute('call', { command: 'fixture' }, undefined, undefined, { sessionManager: manager });
+  assert.equal(dirname(original.details.fullOutputPath), tmpdir());
+  await unlink(original.details.fullOutputPath);
+  assert.equal(original.details.truncation.truncatedBy, 'lines');
+  assert.ok(!original.content[0].text.includes('first diagnostic'));
+  const saved = await previewToolOutput(result('', { ...original, toolName: 'bash' }), root, manager.getSessionId(), 128000);
+  const { id } = original.details.desktopLog;
+  assert.ok(saved?.content[0].text.includes(id));
+  assert.ok(!saved.content[0].text.includes(tmpdir()));
+  assert.equal(saved.content[0].text.split('…]\n\n').at(-1), original.details.truncation.content + '\n\nCommand exited with code -1');
+  append(saved);
+  assert.equal(body(await load({ id, line: 1, limit: 1 })), 'first diagnostic\n');
+});
+
 test('a truncated Pi shell result reuses its original log, including the head, exit status and omitted lines', async t => {
   const { root, manager, preview, append, load } = await fixture(t);
   const log = 'HEAD\n' + 'build log\n'.repeat(5000) + 'middle marker\n' + 'more log\n'.repeat(5000) + 'TAIL\n';

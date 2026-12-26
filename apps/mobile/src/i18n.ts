@@ -45,6 +45,7 @@ const MESSAGES = {
   'home.emptySearch': { zh: '没有匹配的对话', en: 'No matching chats' },
   'home.untitled': { zh: '新对话', en: 'New chat' },
   'home.pending': { zh: '有 {n} 个请求等待你处理', en: '{n} request(s) waiting for you' },
+  'home.readOnlySwitch': { zh: '只读连接只能查看当前对话，无法切换到其他对话。', en: 'A read-only connection can only show the current chat.' },
   'home.notConnectedHint': { zh: '连接电脑后即可查看对话', en: 'Connect to a computer to see chats' },
 
   // Project drawer

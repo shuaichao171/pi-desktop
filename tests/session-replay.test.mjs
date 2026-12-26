@@ -96,6 +96,49 @@ test('branch replay keeps the selected answer across preview, prompt assembly an
   assert.deepEqual(restored.messages[0].attachments, [attachment]);
 });
 
+test('idle forks keep the full tree but continue the selected branch in a fresh session', async t => {
+  const { recording: data, cwd, open } = await fixture(t, 'branch-reference');
+  const { SessionManager } = await import('@earendil-works/pi-coding-agent');
+  const service = await open();
+  const source = SessionManager.create(cwd);
+  source.appendSessionInfo('Original');
+  const question = source.appendMessage({ role: 'user', content: data.question, timestamp: Date.now() });
+  const selected = source.appendMessage(assistant(data.selected));
+  source.branch(question);
+  const latest = source.appendMessage(assistant(data.latest));
+  const path = source.getSessionFile();
+  const original = await readFile(path);
+
+  const cold = SessionManager.open(await service.forkSession(path, cwd, 'Saved selection', selected));
+  assert.equal(cold.getBranch().at(-2).id, selected);
+  assert.equal(cold.getSessionName(), 'Saved selection');
+  for (const head of ['gone', question, null]) {
+    const copy = SessionManager.open(await service.forkSession(path, cwd, undefined, head));
+    assert.equal(copy.getLeafId(), latest, 'a stale selection must not hide newer replies');
+  }
+  assert.deepEqual(await readFile(path), original);
+
+  await service.switchSession(path);
+  await service.switchSessionBranch(selected);
+  const beforeFork = await readFile(path);
+  const copy = SessionManager.open(await service.forkSession(path, cwd, undefined, latest));
+  assert.equal(copy.getSessionName(), 'Original');
+  assert.ok(copy.getEntry(selected) && copy.getEntry(latest), 'both sibling branches survive');
+  assert.deepEqual(await readFile(path), beforeFork);
+  const external = SessionManager.open(path);
+  external.branch(selected);
+  const continued = external.appendMessage({ role: 'user', content: data.followUp, timestamp: Date.now() });
+  const refreshed = SessionManager.open(await service.forkSession(path, cwd, undefined, selected));
+  assert.equal(refreshed.getLeafId(), continued, 'a stale resident view cannot hide a newer turn from another host');
+  const restored = await open(copy.getSessionFile());
+  assert.equal(restored.getSnapshot().messages.at(-1).text, data.selected);
+  const session = restored.active.runtime.session;
+  const requests = replay(session, [data.reply]);
+  await restored.prompt(data.followUp);
+  await session.waitForIdle();
+  assert.deepEqual(requests[0].filter(message => message.role === 'assistant').map(message => message.content[0].text), [data.selected]);
+});
+
 test('mobile replay loses replies, retries pending and queued inputs, restarts, then intentionally repeats the same text', async t => {
   const { recording: data, cwd, open } = await fixture(t, 'mobile-retry');
   let service = await open();

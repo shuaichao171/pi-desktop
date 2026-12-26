@@ -59,6 +59,7 @@ test('search IPC uses registered workspaces, preserves metadata and does not dis
   const path = join(root, 'session.jsonl');
   const calls = [];
   const contextCalls = [];
+  const forks = [];
   const fileSearchCalls = [];
   globalThis.__searchRoot = root;
   globalThis.__searchHandlers = new Map();
@@ -72,6 +73,7 @@ test('search IPC uses registered workspaces, preserves metadata and does not dis
     },
     async searchWorkspaceFiles(cwd, query, options) { fileSearchCalls.push({ cwd, query, options }); return { files: [{ name: query, path: cwd, kind: 'file' }], truncated: false }; },
     async listSessions(cwd) { return cwd === second ? [{ path, id: 'session' }] : []; },
+    async forkSession(...args) { forks.push(args); return join(root, 'fork.jsonl'); },
     async readSessionContext(cwd, sessionPath, branchHead) { contextCalls.push({ cwd, path: sessionPath, branchHead }); return { kind: 'text', name: 'context.txt', mimeType: 'text/x-pi-session-context', text: 'Visible context', source: { kind: 'session', workspace: cwd, path: sessionPath } }; },
   };
   const ipc = await import('../packages/desktop/src/main/ipc.ts?search-ipc');
@@ -107,10 +109,15 @@ test('search IPC uses registered workspaces, preserves metadata and does not dis
   await assert.rejects(context(event, { kind: 'session', workspace: second, path: join(root, 'unknown.jsonl') }), /未找到会话/);
   assert.equal(contextCalls.length, 0, 'unregistered and mismatched owners must be rejected before dispatch');
   const selectBranch = globalThis.__searchHandlers.get(IPC_CHANNELS.agentSetBranchSelection);
+  const fork = globalThis.__searchHandlers.get(IPC_CHANNELS.sessionFork);
   await selectBranch(event, path, 'remembered');
   const sessionContext = await context(event, { kind: 'session', workspace: second, path, branchHead: 'ignored' });
   assert.deepEqual(contextCalls, [{ cwd: second, path, branchHead: 'remembered' }]);
+  await fork(event, path, ' Copy ');
+  assert.deepEqual(forks.at(-1), [path, second, 'Copy', 'remembered']);
   await selectBranch(event, path, null);
+  await fork(event, path);
+  assert.deepEqual(forks.at(-1), [path, second, undefined, null]);
   await context(event, { kind: 'session', workspace: second, path });
   assert.deepEqual(contextCalls.at(-1), { cwd: second, path, branchHead: null });
   assert.equal(sessionContext.source.workspace, second, 'context from an inactive workspace must not switch the active workspace');
