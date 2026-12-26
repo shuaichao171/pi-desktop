@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { lstat, open, readdir } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative } from 'node:path';
 import { CURRENT_SESSION_VERSION, SessionManager, type SessionEntry, type SessionHeader } from '@earendil-works/pi-coding-agent';
@@ -68,9 +69,13 @@ async function inspect(cwd: string, path: string, copy: boolean): Promise<Inspec
 		const ids = new Set<string>();
 		const entries: SessionEntry[] = [];
 		let header: SessionHeader | undefined;
-		let broken = false, hasConversation = false, uncertainEncoding = false, lineNumber = 0;
-		for await (const line of handle.readLines()) {
+		let broken = false, hasConversation = false, lineNumber = 0;
+		// Preserve the raw bytes across line splitting. Decoding first would
+		// confuse a literal U+FFFD in a log with a malformed UTF-8 sequence.
+		for await (const raw of handle.readLines({ encoding: 'latin1' })) {
 			lineNumber++;
+			const bytes = Buffer.from(raw, 'latin1');
+			const line = bytes.toString('utf8');
 			if (!line.trim()) continue;
 			if (broken) return refuse('中间有损坏的记录，无法确认后续分支，请保留原件');
 			let row: SessionHeader | SessionEntry;
@@ -80,7 +85,7 @@ async function inspect(cwd: string, path: string, copy: boolean): Promise<Inspec
 				broken = true;
 				continue;
 			}
-			if (line.includes('\ufffd')) uncertainEncoding = true;
+			if (line.includes('\ufffd') && !isUtf8(bytes)) return refuse('文件编码无法确认，请保留原件');
 			if (!header) {
 				if (!row || row.type !== 'session' || !validText(row.id) || !validText(row.cwd)
 					|| !isAbsolute(row.cwd) || !Number.isFinite(Date.parse(row.timestamp))) return refuse('会话文件头不完整，请保留原件');
@@ -96,7 +101,6 @@ async function inspect(cwd: string, path: string, copy: boolean): Promise<Inspec
 		}
 		if (!header) return refuse('缺少会话文件头，请保留原件');
 		if (!broken && last[0] === 10) return null;
-		if (uncertainEncoding) return refuse('文件编码无法确认，请保留原件');
 		if (!hasConversation) return refuse('未找到可完整读取的对话消息，请保留原件');
 		if (size > MAX_FORK_BYTES) return refuse('文件超过 128 MiB，无法安全生成恢复副本，请保留原件');
 		if ((await revision(path)).version !== version) return refuse('扫描期间文件已变化，请稍后重新扫描');

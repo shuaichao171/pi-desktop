@@ -9,6 +9,7 @@ import * as projectSearch from '../packages/ui/src/projectSearch.ts';
 import * as recentProjects from '../packages/ui/src/recentProjects.ts';
 import * as searchHistory from '../packages/ui/src/searchHistory.ts';
 import * as dateFormat from '../packages/ui/src/dateFormat.ts';
+import * as dataFeatures from '../packages/shared/src/dataFeatures.ts';
 
 const desktopRequire = createRequire(new URL('../packages/desktop/package.json', import.meta.url));
 const typescript = desktopRequire('typescript');
@@ -71,6 +72,7 @@ function mountSearch(bridge) {
       if (specifier === './FileDisplayIcon') return { FileDisplayIcon: 'FileDisplayIcon' };
       if (specifier === '../searchHistory') return searchHistory;
       if (specifier === '../dateFormat') return dateFormat;
+      if (specifier === '@pidesktop/shared/dataFeatures') return dataFeatures;
       if (specifier === '../editorPreference') return { preferredEditorId: () => 'cursor' };
       return {};
     },
@@ -187,6 +189,28 @@ for (const [prefix, source] of [['#', 'sessions'], ['@', 'files']]) test(`return
   assert.equal(search.options().length, 1);
   assert.equal(requests[1].requestId, requests[0].requestId);
   assert.notEqual(requests[1].requestId, requests.at(-1).requestId);
+});
+
+test('file highlights honor the literal phrase, original Unicode offsets and case-sensitive mode', async () => {
+  const snippet = 'İ Needle [x.] needle [x.] Needle (elsewhere)';
+  const search = mountSearch({ searchSessionsPage: async () => ({ sessions: [] }), cancelDataSearch: async () => {},
+    searchProjectFiles: async () => ({ files: [{ kind: 'file', resultId: 'a:1:3', path: 'src/a.ts', name: 'a.ts', line: 1, column: 3, snippet }], total: 1 }),
+  });
+  search.query('@Needle [x.]');
+  search.nodes().find(n => n.props['aria-label'] === 'search.fileMode').props.onChange({ target: { value: 'content' } });
+  search.render();
+  const highlights = async () => {
+    search.runTimers();
+    await new Promise(resolve => setImmediate(resolve));
+    search.render();
+    const node = search.nodes().find(n => n.props.text === snippet);
+    node.type(node.props);
+    return search.nodes().filter(n => n.type === 'mark').map(n => n.props.children);
+  };
+  assert.deepEqual(await highlights(), ['Needle [x.]', 'needle [x.]']);
+  search.nodes().find(n => n.type === 'input' && n.props.type === 'checkbox').props.onChange({ target: { checked: true } });
+  search.render();
+  assert.deepEqual(await highlights(), ['Needle [x.]']);
 });
 
 test('content matches open the editor at their exact line and column', async () => {

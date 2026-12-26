@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { lastSessionEntryId } from '../packages/agent/src/sessionTail.ts';
+import { lastSessionEntryId, readSessionTail } from '../packages/agent/src/sessionTail.ts';
 
 const user = (text) => ({ role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() });
 const assistant = (text) => ({
@@ -96,6 +96,23 @@ test('a warm writer stops at a torn or rolled-back tail without appending an orp
   manager.branch(manager.getEntries()[0].id);
   manager.appendSessionInfo('intentional branch');
   assert.equal(manager.getLeafEntry().name, 'intentional branch');
+});
+
+test('a replacement conversation can share the previous last entry without accepting writes from the old window', async t => {
+  const { service, cwd, path } = await harness(t);
+  await service.init({ cwd, sessionPath: path });
+  const old = service.active, manager = old.runtime.session.sessionManager;
+  const [head, ...entries] = readFileSync(path, 'utf8').split('\n');
+  const id = crypto.randomUUID();
+  const replacement = [JSON.stringify({ ...JSON.parse(head), id }), ...entries].join('\n');
+  writeFileSync(path, replacement);
+  assert.throws(() => manager.appendSessionInfo('wrong conversation'), /更新此会话|会话已变化/);
+  assert.equal(readFileSync(path, 'utf8'), replacement);
+  await service.switchSession(path);
+  assert.notEqual(service.active, old);
+  assert.equal(service.getSnapshot().sessionId, id);
+  service.active.runtime.session.sessionManager.appendSessionInfo('new conversation');
+  assert.equal(JSON.parse(readFileSync(path, 'utf8').trimEnd().split('\n').at(-1)).name, 'new conversation');
 });
 
 test('desktop and remote both follow the reloaded conversation', async (t) => {
@@ -216,6 +233,10 @@ test('the last entry is found behind a large line and unusable tails are ignored
   check(`${header}{"type":"message","id":"a"}\n`, 'a');
   check(`${header}{"type":"message","id":"a"}\r\n\r\n`, 'a');
   check(`${header}{"type":"message","id":"a"}\n{"type":"message","id":"big","data":"${'图'.repeat(200_000)}"}\n`, 'big');
+  const largeHeader = JSON.stringify({ type: 'session', extra: '长'.repeat(6000), id: 'large-header' });
+  const largeEntry = JSON.stringify({ type: 'message', id: 'middle', data: 'x'.repeat(80_000) });
+  check(['', largeHeader, largeEntry, '{"type":"message","id":"last"}', ''].join('\r\n'), 'last');
+  assert.equal(readSessionTail(file).sessionId, 'large-header');
   check(header, null);
   check('', null);
   check(`${header}{"type":"message","id":`, null);

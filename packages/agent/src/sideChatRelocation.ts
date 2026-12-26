@@ -1,4 +1,4 @@
-import { readFile, readdir, unlink } from 'node:fs/promises';
+import { lstat, readFile, readdir, unlink } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -84,31 +84,49 @@ async function ownsSideChat(parent: UiSideChatParent, path: string): Promise<boo
 	}
 }
 
+type ReservedSideChat = { sessionPath: string; revision: string };
+
+// An external writer can replace a file with a copy that has the same IDs.
+// Match the file identity and revision without loading large inline attachments.
+async function sideChatRevision(path: string): Promise<string | undefined> {
+	try {
+		const info = await lstat(path, { bigint: true });
+		return [info.dev, info.ino, info.birthtimeNs, info.size, info.mtimeNs, info.ctimeNs].join(':');
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+		throw error;
+	}
+}
+
 /** Manual cleanup after an interrupted handoff has no live move to hold these leases.
  * Reserve before the parent is unlinked, and never expand the deletion set afterwards. */
 export async function reserveSideChatDeletion(parent: UiSideChatParent) {
 	const releases = [reserveSideChatDirectory(parent)];
 	const release = () => { while (releases.length) releases.pop()!(); };
-	const paths: string[] = [];
+	const paths: ReservedSideChat[] = [];
 	try {
 		for (const sessionPath of await childFiles(parent)) {
-			if (!await ownsSideChat(parent, sessionPath)) continue;
+			const revision = await sideChatRevision(sessionPath);
+			if (!revision || !await ownsSideChat(parent, sessionPath)) continue;
 			releases.push(acquireTranscriptWrite(sessionPath));
 			releases.push(reserveSideChatInputs({ cwd: parent.cwd, sessionPath }));
-			paths.push(sessionPath);
+			if (await sideChatRevision(sessionPath) !== revision) throw new Error('侧边聊天已更新，已停止删除，请刷新后重试');
+			paths.push({ sessionPath, revision });
 		}
 		return { paths, release };
 	} catch (error) { release(); throw error; }
 }
 
 /** Recheck the identity of each reserved child before removing it. */
-export async function removeSideChats(parent: UiSideChatParent, paths: readonly string[]): Promise<string[]> {
+export async function removeSideChats(parent: UiSideChatParent, paths: readonly ReservedSideChat[]): Promise<string[]> {
 	const errors: unknown[] = [];
 	const removed: string[] = [];
-	for (const sessionPath of paths) {
+	for (const { sessionPath, revision } of paths) {
 		try {
-			if (!await ownsSideChat(parent, sessionPath)) continue;
+			if (!await ownsSideChat(parent, sessionPath) || await sideChatRevision(sessionPath) !== revision) continue;
 			await unlink(sessionPath);
+			// A newly restored transcript at this path still owns its draft and queue.
+			if (await sideChatRevision(sessionPath) !== undefined) continue;
 			removed.push(sessionPath);
 			removeSideChatInputs({ cwd: parent.cwd, sessionPath });
 		} catch (error) { errors.push(error); }

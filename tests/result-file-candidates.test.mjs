@@ -43,3 +43,41 @@ test('candidates are deduplicated, capped at eight and computed newest first', (
 test('text without any drive path yields no candidates', () => {
   assert.deepEqual(resultFileCandidates('critters.lua', [message(1, '源码在 scripts/prefabs/ 下，见 critters.lua')], [activity(2, 'grep -r "critter" scripts/')]), []);
 });
+
+test('a relative path with directories never picks a newer unrelated file with the same name', () => {
+  const messages = [
+    message(1, 'D:\\work\\src\\report.md'),
+    message(2, 'D:/work/src/report.md'),
+    message(3, 'D:\\other\\mysrc\\report.md'),
+  ];
+  assert.deepEqual(resultFileCandidates('./src/report.md', messages, []), ['D:/work/src/report.md']);
+  assert.deepEqual(resultFileCandidates('report.md', messages, []), ['D:\\other\\mysrc\\report.md', 'D:/work/src/report.md']);
+});
+
+test('a newer directory hint for a known file cannot push its exact mention out of the retry limit', () => {
+  const messages = [
+    message(1, 'D:\\work\\report.md'),
+    message(2, 'D:/work/'),
+    ...Array.from({ length: 8 }, (_, i) => message(i + 3, 'D:\\other' + i + '\\')),
+  ];
+  const candidates = resultFileCandidates('report.md', messages, []);
+  assert.equal(candidates.length, 8);
+  assert.equal(candidates[0], 'D:\\work\\report.md');
+});
+
+test('fallback paths exclude source locations, prose punctuation and command prefixes', () => {
+  const messages = [
+    message(1, '查看 D:\\输出\\report.md:8:2，或查阅 E:/old/report.md。'),
+    message(2, '另见 `D:\\2026 reports\\report.md#L3C1-L7`。'),
+    message(3, '命令 `type D:\\logs\\report.md` 也可查看。'),
+    message(4, 'See D:\\100%20native\\report.md.'),
+  ];
+  assert.deepEqual(resultFileCandidates('report.md', messages, []), [
+    'D:\\100%20native\\report.md',
+    'D:\\logs\\report.md',
+    'D:\\2026 reports\\report.md',
+    'E:/old/report.md',
+    'D:\\输出\\report.md',
+  ]);
+  assert.deepEqual(resultFileCandidates('report.md', [message(5, '目录在 `D:\\`')], []), ['D:\\report.md']);
+});

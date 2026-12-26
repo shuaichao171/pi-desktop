@@ -47,7 +47,50 @@ async function loadRescue({ storeState, opened }) {
   return sandbox;
 }
 
-const pointer = (type, opts) => ({ type, button: 0, clientX: opts?.x ?? 10, clientY: opts?.y ?? 10, target: opts?.target ?? null });
+const pointer = (type, opts) => ({ type, button: 0, pointerId: opts?.pointerId ?? 1, clientX: opts?.x ?? 10, clientY: opts?.y ?? 10, target: opts?.target ?? null });
+
+function resultLink(sandbox, href) {
+  const link = new sandbox.Element();
+  link.closest = () => link;
+  link.getAttribute = () => href;
+  link.isConnected = true;
+  return link;
+}
+
+test('a live link waits for its click handler, including when the pointer slips off its edge', async () => {
+  const opened = [];
+  const storeState = { bridge: {}, cwd: '/work', messages: [], activities: [] };
+  const sandbox = await loadRescue({ storeState, opened });
+  const { pointerdown, pointerup } = Object.fromEntries(sandbox.__handlers);
+  const link = resultLink(sandbox, 'report.md');
+  pointerdown(pointer('pointerdown', { target: link }));
+  pointerup(pointer('pointerup', { target: link }));
+  assert.equal(opened.length, 0, 'pointerup must not duplicate the normal click');
+  pointerdown(pointer('pointerdown', { target: link }));
+  pointerup(pointer('pointerup', { target: new sandbox.Element(), x: 12 }));
+  assert.equal(opened.length, 0, 'release on nearby text is not a click');
+});
+
+test('only the original pointer can rescue a link and presses during navigation stay disabled', async () => {
+  const opened = [];
+  const storeState = { bridge: {}, cwd: '/work', navigationPending: true, messages: [], activities: [] };
+  const sandbox = await loadRescue({ storeState, opened });
+  const { pointerdown, pointerup } = Object.fromEntries(sandbox.__handlers);
+  const disabled = resultLink(sandbox, 'old.md');
+  pointerdown(pointer('pointerdown', { target: disabled }));
+  disabled.isConnected = false;
+  storeState.navigationPending = false;
+  pointerup(pointer('pointerup'));
+  assert.equal(opened.length, 0);
+  const link = resultLink(sandbox, 'report.md');
+  pointerdown(pointer('pointerdown', { target: link }));
+  link.isConnected = false;
+  pointerdown({ ...pointer('pointerdown', { pointerId: 2 }), isPrimary: false });
+  pointerup(pointer('pointerup', { pointerId: 2 }));
+  assert.equal(opened.length, 0);
+  pointerup(pointer('pointerup'));
+  assert.deepEqual(opened.map(target => target.path), ['report.md']);
+});
 
 test('press rescue attaches conversation-mentioned candidates like the normal click path', async () => {
   const opened = [];
@@ -61,11 +104,10 @@ test('press rescue attaches conversation-mentioned candidates like the normal cl
   const sandbox = await loadRescue({ storeState, opened });
   const down = sandbox.__handlers.find(([type]) => type === 'pointerdown')[1];
   const up = sandbox.__handlers.find(([type]) => type === 'pointerup')[1];
-  // The vm realm's own Element: the rescue checks `event.target instanceof Element`.
-  const link = new sandbox.Element();
-  link.closest = () => ({ getAttribute: () => 'axe.zip' });
+  const link = resultLink(sandbox, 'axe.zip');
   down(pointer('pointerdown', { target: link }));
-  up(pointer('pointerup', { target: link }));
+  link.isConnected = false;
+  up(pointer('pointerup'));
   assert.equal(opened.length, 1);
   assert.equal(opened[0].cwd, storeState.cwd);
   assert.deepEqual(opened[0].candidates, ["D:\\steam\\steamapps\\common\\Don't Starve Together\\data\\anim\\axe.zip"]);
@@ -83,11 +125,10 @@ test('press rescue sends no candidates when the conversation mentions none', asy
   const sandbox = await loadRescue({ storeState, opened });
   const down = sandbox.__handlers.find(([type]) => type === 'pointerdown')[1];
   const up = sandbox.__handlers.find(([type]) => type === 'pointerup')[1];
-  // The vm realm's own Element: the rescue checks `event.target instanceof Element`.
-  const link = new sandbox.Element();
-  link.closest = () => ({ getAttribute: () => 'axe.zip' });
+  const link = resultLink(sandbox, 'axe.zip');
   down(pointer('pointerdown', { target: link }));
-  up(pointer('pointerup', { target: link }));
+  link.isConnected = false;
+  up(pointer('pointerup'));
   assert.equal(opened.length, 1);
   assert.equal('candidates' in opened[0], false);
 });
@@ -98,14 +139,16 @@ test('press rescue cancels a click across navigation but accepts first-session p
   const sandbox = await loadRescue({ storeState, opened });
   const down = sandbox.__handlers.find(([type]) => type === 'pointerdown')[1];
   const up = sandbox.__handlers.find(([type]) => type === 'pointerup')[1];
-  const link = new sandbox.Element();
-  link.closest = () => ({ getAttribute: () => 'report.html' });
+  const link = resultLink(sandbox, 'report.html');
   down(pointer('pointerdown', { target: link }));
   storeState.navigationRequestId++;
-  up(pointer('pointerup', { target: link }));
+  link.isConnected = false;
+  up(pointer('pointerup'));
   assert.equal(opened.length, 0);
-  down(pointer('pointerdown', { target: link }));
+  const next = resultLink(sandbox, 'report.html');
+  down(pointer('pointerdown', { target: next }));
   storeState.sessionPath = '/sessions/one.jsonl';
-  up(pointer('pointerup', { target: link }));
+  next.isConnected = false;
+  up(pointer('pointerup'));
   assert.equal(opened.length, 1);
 });

@@ -52,6 +52,14 @@ function latestText(text: string, limit: number): string {
 	return text.slice(-limit).replace(/^[\uDC00-\uDFFF]/u, '');
 }
 
+function textPrefix(text: string, limit: number): string {
+	if (text.length <= limit) return text;
+	if (limit <= 0) return '';
+	// A long-lived sliced string may keep the entire source message alive in V8.
+	const prefix = text.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, '');
+	return Buffer.from(prefix, 'utf16le').toString('utf16le');
+}
+
 function visibleText(message: Record<string, unknown>): string {
 	const content = message.content;
 	const text = typeof content === 'string' ? content
@@ -94,7 +102,10 @@ export async function readSessionForIndex(path: string, cwd: string, cancelled: 
 		let messageCount = 0;
 		let truncated = false;
 		let incomplete = false;
-		let textLength = 0;
+		// Retain recent turns even if earlier messages already filled the
+		// index. Keep opening lines for older branches in at most half of it.
+		const indexedText: SearchMessage[] = [];
+		let textLength = 0, prefixLength = 0, oldest = 0;
 		const entries = new Map<string, BranchEntry>();
 		try {
 			for await (const line of lines) {
@@ -123,12 +134,22 @@ export async function readSessionForIndex(path: string, cwd: string, cancelled: 
 						const fullText = visibleText(message);
 						// A context export retains the end of each message; applying the search
 						// budget here would discard newer turns before choosing the visible branch.
-						const text = context ? latestText(fullText, SESSION_CONTEXT_LIMIT)
-							: fullText.slice(0, Math.max(0, Math.min(TEXT_LIMIT, SESSION_TEXT_LIMIT - textLength)));
-						textLength += text.length;
-						if (!context && fullText.length > text.length) truncated = true;
+						const text = context ? latestText(fullText, SESSION_CONTEXT_LIMIT) : textPrefix(fullText, TEXT_LIMIT);
 						node.message = { id: legacy ? undefined : id, role: message.role, text,
 							...(context && fullText.length > text.length ? { truncated: true } : {}) };
+						if (!context) {
+							if (fullText.length > text.length) truncated = true;
+							indexedText.push(node.message);
+							textLength += text.length;
+							while (textLength > SESSION_TEXT_LIMIT) {
+								const old = indexedText[oldest++]!;
+								const prefix = textPrefix(old.text, Math.min(500, SESSION_TEXT_LIMIT / 2 - prefixLength));
+								textLength -= old.text.length - prefix.length;
+								prefixLength += prefix.length;
+								old.text = prefix;
+								truncated = true;
+							}
+						}
 					}
 				}
 				entries.set(id, node);

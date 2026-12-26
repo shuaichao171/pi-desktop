@@ -74,15 +74,20 @@ export class SideQuestionStore {
 		// The store is created once per process, so a record still "running" here was
 		// cut off by an earlier exit (quit/crash mid-ask): nothing will ever settle it.
 		// Settle it as failed so the card offers retry/delete instead of spinning forever.
-		let interrupted = false;
-		for (const records of Object.values(this.records)) {
+		let repaired = false;
+		for (const [sessionPath, records] of Object.entries(this.records)) {
 			for (const [index, record] of records.entries()) {
-				if (record.status !== 'running') continue;
-				records[index] = { ...record, status: 'error', error: SIDE_QUESTION_INTERRUPTED, finishedAt: record.finishedAt ?? record.createdAt };
-				interrupted = true;
+				// Older records may omit the path or retain the path before a move.
+				// The owning bucket is also the path used by list, delete and push.
+				if (record.status === 'running') {
+					records[index] = { ...record, sessionPath, status: 'error', error: SIDE_QUESTION_INTERRUPTED, finishedAt: record.finishedAt ?? record.createdAt };
+				} else if (record.sessionPath !== sessionPath) {
+					records[index] = { ...record, sessionPath };
+				} else continue;
+				repaired = true;
 			}
 		}
-		if (interrupted) this.persist();
+		if (repaired) this.persist();
 	}
 
 	/** One conversation's records, oldest first. */
@@ -132,6 +137,8 @@ export class SideQuestionStore {
 	/** Upserts one record (same id replaces); a deleted record must not resurrect. */
 	record(sessionPath: string, entry: UiSideQuestion): void {
 		if (!sessionPath) return;
+		// Preserve the exact pending object used to reject stale IPC completions.
+		if (entry.sessionPath !== sessionPath) entry = { ...entry, sessionPath };
 		const current = this.records[sessionPath] ?? [];
 		const index = current.findIndex((item) => item.id === entry.id);
 		if (index >= 0) current.splice(index, 1, entry);

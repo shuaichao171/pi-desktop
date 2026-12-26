@@ -26,6 +26,10 @@ export interface ProjectSearchRequest {
 	cursor?: string; limit?: number; requestId?: string;
 }
 export interface ProjectSearchMatch extends WorkspaceEntry { line?: number; column?: number; snippet?: string; resultId: string }
+/** Match against the original text so editor columns and highlight offsets stay in UTF-16 units. */
+export function literalSearchPattern(text: string, caseSensitive = false): RegExp {
+	return new RegExp(text.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'), caseSensitive ? 'gu' : 'giu');
+}
 export interface ProjectSearchPage {
 	files: ProjectSearchMatch[]; nextCursor?: string; total: number; truncated: boolean;
 	skipped?: number; cancelled?: boolean; ignoredDirectories: string[];

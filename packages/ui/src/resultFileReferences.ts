@@ -3,6 +3,15 @@ export interface ResultFileReference { path: string; line?: number; column?: num
 const FILE_EXTENSIONS = new Set('txt md markdown mdx rst log csv tsv json jsonl yaml yml toml ini cfg conf xml html htm css scss less js jsx mjs cjs ts tsx mts cts vue svelte py pyw ipynb rb php go rs java kt swift c h cc cpp hpp cs fs sh bash zsh ps1 bat cmd sql graphql proto r tex pdf doc docx xls xlsx ppt pptx odt ods odp png jpg jpeg gif webp avif bmp ico svg mp3 wav ogg mp4 mov webm zip gz tar tgz 7z rar bin epub blend parquet sqlite db sln lock gitignore gitattributes editorconfig dockerfile code-workspace'.split(' '));
 const positiveInteger = (value?: string) => value && Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : undefined;
 
+/** Strip navigation metadata without URL-decoding paths copied from native tools. */
+export function splitResultFileLocation(path: string): ResultFileReference {
+  const location = /(?::(\d+)(?::(\d+))?(?:-\d+(?::\d+)?)?|#L(\d+)(?:C(\d+))?(?:-L?\d+(?:C\d+)?)?)$/i.exec(path);
+  if (!location) return { path };
+  const line = positiveInteger(location[1] ?? location[3]);
+  const column = positiveInteger(location[2] ?? location[4]);
+  return { path: path.slice(0, location.index), ...(line ? { line } : {}), ...(line && column ? { column } : {}) };
+}
+
 /** Parse local destinations without treating URI schemes or code expressions as files. */
 export function parseResultFileReference(value: string, mode: 'link' | 'auto' = 'link'): ResultFileReference | null {
   if (!value || value.length > 8192 || /[\u0000-\u001f\u007f]/.test(value)) return null;
@@ -20,11 +29,8 @@ export function parseResultFileReference(value: string, mode: 'link' | 'auto' = 
   // this drive-root form, after decoding, before the shared path validation.
   if (/^\/[a-z]:[\/\\]/i.test(path)) path = path.slice(1);
   if (/[\u0000-\u001f\u007f]/.test(path) || /^[\\/]{2}/.test(path)) return null;
-  // Line suffixes are navigation metadata, never part of the file system path.
-  const location = /(?::(\d+)(?::(\d+))?(?:-\d+(?::\d+)?)?|#L(\d+)(?:C(\d+))?(?:-L?\d+(?:C\d+)?)?)$/i.exec(path);
-  const line = positiveInteger(location?.[1] ?? location?.[3]);
-  const column = positiveInteger(location?.[2] ?? location?.[4]);
-  if (location) path = path.slice(0, location.index);
+  const reference = splitResultFileLocation(path);
+  path = reference.path;
   // Check schemes after location extraction: page.html:120:5 is a file, not a URI.
   // Numeric protocol payloads (tel:123, javascript:1) still fail the known-file check below.
   // Decoding must not turn an encoded destination back into a remote/active URI.
@@ -40,7 +46,7 @@ export function parseResultFileReference(value: string, mode: 'link' | 'auto' = 
     || /^\.(?:env(?:\.[\w.-]+)?|npmrc|yarnrc|prettierrc|eslintrc|babelrc|nvmrc|dockerignore|gitmodules)$/i.test(name);
   if (mode === 'auto' && !knownFile) return null;
   if (!absolute && !explicitRelative && !/[\\/]/.test(path) && !knownFile) return null;
-  return { path, ...(line ? { line } : {}), ...(line && column ? { column } : {}) };
+  return reference;
 }
 
 export function resultFileTextMatches(text: string): Array<{ start: number; end: number; reference: ResultFileReference }> {

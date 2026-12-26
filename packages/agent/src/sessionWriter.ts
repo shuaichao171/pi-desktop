@@ -20,7 +20,9 @@ function rememberTranscript(manager: SessionManager, path: string) {
  * previously materialized transcript can have been removed by another host. */
 export function assertTranscriptPresent(manager: SessionManager): void {
 	const path = manager.getSessionFile();
-	if (path && persisted.get(manager)?.path === path && !existsSync(path)) throw new Error('此会话已被移动或删除，请重新打开会话。');
+	if (!path || persisted.get(manager)?.path !== path) return;
+	if (!existsSync(path)) throw new Error('此会话已被移动或删除，请重新打开会话。');
+	if (readSessionTail(path)?.sessionId !== manager.getSessionId()) throw new Error('会话已变化，请重新打开会话。');
 }
 
 export function transcriptChanged(manager: SessionManager, current?: TranscriptTail): boolean {
@@ -28,6 +30,7 @@ export function transcriptChanged(manager: SessionManager, current?: TranscriptT
 	if (!path) return false;
 	const tail = current ?? readSessionTail(path);
 	if (!tail) return false;
+	if (tail.sessionId !== manager.getSessionId()) return true;
 	const known = persisted.get(manager);
 	if (known?.path !== path) return !tail.header && !manager.getEntry(tail.id);
 	return tail.header ? known.lastId !== null || tail.id !== manager.getSessionId() : known.lastId !== tail.id;

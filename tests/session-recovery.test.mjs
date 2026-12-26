@@ -73,6 +73,32 @@ test('a torn tail cannot hide an incomplete image, thought or tool call in the r
 	}
 });
 
+test('recovery distinguishes a real replacement character from damaged UTF-8 bytes', async t => {
+	const { cwd, service, path, original, SessionManager } = await fixture(t);
+	const text = '日志中的替换符 � 保持原样';
+	const torn = original.replace('完整问题', text) + '{"type":"message"';
+	await writeFile(path, torn);
+	const [issue] = await service.scanDamagedSessions(cwd);
+	assert.equal(issue.recoverable, true);
+	const copy = SessionManager.open(await service.recoverDamagedSession(cwd, path));
+	assert.equal(copy.getBranch().find(entry => entry.type === 'message').message.content, text);
+	assert.equal(await readFile(path, 'utf8'), torn);
+});
+
+test('invalid UTF-8 in a complete message is reported even when the file ends in a newline', async t => {
+	const { cwd, service, path, original } = await fixture(t);
+	const [before, after] = original.split('完整问题');
+	const invalid = Buffer.concat([Buffer.from(before), Buffer.from([0xff]), Buffer.from(after)]);
+	for (const bytes of [invalid, Buffer.concat([invalid, Buffer.from('{"type":')])]) {
+		await writeFile(path, bytes);
+		const [issue] = await service.scanDamagedSessions(cwd);
+		assert.equal(issue?.recoverable, false);
+		assert.match(issue.reason, /编码/);
+		await assert.rejects(service.recoverDamagedSession(cwd, path), /请选择/);
+		assert.deepEqual(await readFile(path), bytes);
+	}
+});
+
 test('manual recovery forks a validated prefix without opening, repairing or resuming its source', async t => {
 	const { cwd, service, manager, SessionManager, path, original } = await fixture(t);
 	const active = service.getSnapshot().sessionPath;

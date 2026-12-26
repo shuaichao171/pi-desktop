@@ -71,6 +71,25 @@ test('records round-trip, upsert by id, cap, and clear per session', async (t) =
 	assert.deepEqual(new SideQuestionStore(path).list(session), [], 'clear forgets the session');
 });
 
+test('side questions recover the owning path without losing answers or invalidating in-flight asks', async t => {
+	const temp = mkdtempSync(join(tmpdir(), 'pi-side-question-owner-'));
+	t.after(() => rmSync(temp, { recursive: true }));
+	const { SideQuestionStore } = await import('../packages/desktop/src/main/sideQuestionStore.ts');
+	const path = join(temp, 'state.json'), session = join(temp, 'current.jsonl');
+	const old = record({ sessionPath: undefined, status: 'done', answer: 'saved answer' });
+	const moved = record({ id: 'moved', sessionPath: join(temp, 'previous.jsonl'), status: 'done', answer: 'moved answer' });
+	writeFileSync(path, JSON.stringify({ version: 1, records: { [session]: [old, moved] } }));
+	const store = new SideQuestionStore(path);
+	assert.deepEqual(store.list(session).map(row => [row.sessionPath, row.answer]), [[session, 'saved answer'], [session, 'moved answer']]);
+	assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).records[session].map(row => row.sessionPath), [session, session]);
+	const pending = record({ id: 'live', sessionPath: session });
+	store.record(session, pending);
+	assert.ok(store.list(session).includes(pending), 'the IPC settlement guard needs the exact pending object');
+	assert.equal(store.remove(session, old.id), true);
+	assert.equal(store.remove(session, moved.id), true);
+	assert.deepEqual(store.list(session), [pending]);
+});
+
 test('moving a session preserves answers after reopening and guards the retiring side against late writes', async t => {
 	const temp = mkdtempSync(join(tmpdir(), 'pi-side-question-move-'));
 	t.after(() => rmSync(temp, { recursive: true }));

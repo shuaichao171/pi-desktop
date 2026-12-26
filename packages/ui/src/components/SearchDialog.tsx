@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { UiSessionSearchResult, WorkspaceEntry } from '@pidesktop/shared';
+import { literalSearchPattern } from '@pidesktop/shared/dataFeatures';
 import type { DataFeaturesBridge, IndexedSessionResult, ProjectSearchMatch, ProjectSearchRequest, SessionSearchRequest } from '../../../shared/src/dataFeatures';
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
@@ -67,18 +68,13 @@ function errorMessage(error: unknown): string {
 }
 
 /** Literal matching avoids treating user input as a regular expression or HTML. */
-function Highlight({ text, query }: { text: string; query: string }) {
-	const terms = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+function Highlight({ text, query, phrase, caseSensitive }: { text: string; query: string; phrase?: boolean; caseSensitive?: boolean }) {
+	const terms = (phrase ? [query] : query.split(/\s+/)).filter(Boolean);
 	if (!terms.length) return <>{text}</>;
-	const normalized = text.toLocaleLowerCase();
 	const ranges: Array<[number, number]> = [];
-	for (const term of terms) {
-		let offset = 0;
-		while (offset < normalized.length) {
-			const index = normalized.indexOf(term, offset);
-			if (index < 0) break;
-			ranges.push([index, index + term.length]);
-			offset = index + term.length;
+	for (const term of new Set(terms)) {
+		for (const match of text.matchAll(literalSearchPattern(term, caseSensitive))) {
+			ranges.push([match.index, match.index + match[0].length]);
 		}
 	}
 	const merged: Array<[number, number]> = [];
@@ -375,7 +371,14 @@ export function SearchDialog({ anchor, commands, onClose, onSelectProject, onSel
 		if (row.kind === 'retry') body = <><Icon name="refresh" /><span className="pd-search-result-copy"><span className="pd-search-result-title">{t(row.loading ? 'search.loading' : 'search.retry')} · {t(`search.scope.${row.scope}`)}</span><span className="pd-search-result-snippet">{row.error}</span></span></>;
 		else if (row.kind === 'more') body = <><Icon name="more" /><span className="pd-search-result-copy">{t('search.showAll', { scope: t(`search.scope.${row.scope}`) })}</span><Icon name="chevronRight" /></>;
 		else if (row.kind === 'command') body = <><Icon name={row.command.icon ?? 'spark'} /><span className="pd-search-result-copy"><span className="pd-search-result-title"><Highlight text={row.command.label} query={query} /></span></span>{row.command.shortcut && <kbd>{row.command.shortcut}</kbd>}</>;
-		else if (row.kind === 'file') body = <><FileDisplayIcon name={row.file.name} /><span className="pd-search-result-copy"><span className="pd-search-result-title"><Highlight text={row.file.name} query={query} /></span>{row.file.snippet && <span className="pd-search-result-snippet"><Highlight text={row.file.snippet} query={query} /></span>}<span className="pd-search-result-meta"><span><Highlight text={row.file.path} query={query} />{row.file.line ? `:${row.file.line}:${row.file.column}` : ''}</span></span></span></>;
+		else if (row.kind === 'file') {
+			const pathQuery = row.file.line ? '' : query.replaceAll('\\', '/');
+			body = <><FileDisplayIcon name={row.file.name} /><span className="pd-search-result-copy">
+				<span className="pd-search-result-title"><Highlight text={row.file.name} query={pathQuery} caseSensitive={caseSensitive} /></span>
+				{row.file.snippet && <span className="pd-search-result-snippet"><Highlight text={row.file.snippet} query={query} phrase caseSensitive={caseSensitive} /></span>}
+				<span className="pd-search-result-meta"><span><Highlight text={row.file.path} query={pathQuery} caseSensitive={caseSensitive} />{row.file.line ? `:${row.file.line}:${row.file.column}` : ''}</span></span>
+			</span></>;
+		}
 		else if (row.kind === 'project') {
 			const { name, workspace } = row.project;
 			const active = sidebarWorkspaceKey(workspace) === sidebarWorkspaceKey(cwd);

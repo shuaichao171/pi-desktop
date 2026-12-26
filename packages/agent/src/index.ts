@@ -4072,7 +4072,7 @@ export class AgentService {
 	private readonly deletingSessionPaths = new Map<string, string>();
 	private readonly deletionWriters = new Map<string, (removed?: boolean) => void>();
 	/** Side chats to remove once the reserved deletion has gone through. */
-	private readonly deletingSideChats = new Map<string, UiSideChatParent & { paths?: string[] }>();
+	private readonly deletingSideChats = new Map<string, UiSideChatParent & { paths?: Awaited<ReturnType<typeof reserveSideChatDeletion>>['paths'] }>();
 	/** Retire only the side of a two-phase move the desktop actually deletes. */
 	private readonly sideChatMoves = new Map<string, {
 		source: TranscriptSnapshot; target: TranscriptSnapshot; children: SideChatRelocation; journal: SessionMoveJournal;

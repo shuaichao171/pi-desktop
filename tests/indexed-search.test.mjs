@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { cancelDataSearch, getProjectSearchRules, piSessionDirectory, rebuildSearchIndex, searchProjectFiles, searchSessionsPage, searchWorkspaceFiles, setProjectSearchRules } from '../packages/desktop/src/main/indexedSearch.ts';
+import { cancelDataSearch, getProjectSearchRules, piSessionDirectory, readSessionPreview, rebuildSearchIndex, searchProjectFiles, searchSessionsPage, searchWorkspaceFiles, setProjectSearchRules } from '../packages/desktop/src/main/indexedSearch.ts';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'pi-indexed-search-')), sessionsRoot = join(root, 'sessions'), cwd = join(root, 'project');
@@ -37,6 +37,76 @@ test('session index paginates past 80 and warm queries never reread unchanged JS
   await rebuildSearchIndex(f.sessionsRoot, [f.cwd]);
   assert.equal(await readFile(paths[0], 'utf8'), original.replace('needle 0', 'edited keyword'));
   assert.equal((await searchSessionsPage(f.sessionsRoot, [f.cwd], { query: 'edited' })).sessions.length, 1);
+});
+
+test('a hover before the first search still populates the on-disk index, and rebuilding an empty workspace clears it', async t => {
+  const f = await fixture(t);
+  const path = await session(f, 'hover', [message('q', null, 'previewed')]);
+  assert.deepEqual(await readSessionPreview(f.sessionsRoot, f.cwd, path), { lastUser: 'previewed' });
+  const search = read => read(f.sessionsRoot, [f.cwd], { query: 'previewed' });
+  assert.equal((await search(searchSessionsPage)).diagnostics.filesRead, 0);
+  const restarted = await import('../packages/desktop/src/main/indexedSearch.ts?after-hover');
+  const result = await search(restarted.searchSessionsPage);
+  assert.equal(result.total, 1);
+  assert.equal(result.diagnostics.filesRead, 0);
+  await rm(path);
+  assert.equal((await restarted.rebuildSearchIndex(f.sessionsRoot, [f.cwd])).indexed, 0);
+  const index = JSON.parse(await readFile(join(f.sessionsRoot, '.desktop-search-v1.json'), 'utf8'));
+  assert.deepEqual(index.entries, []);
+});
+
+test('clipping a long message does not keep deleted sessions in a fully enumerated index', async t => {
+  const f = await fixture(t);
+  const gone = await session(f, 'deleted', [message('q', null, 'old content')]);
+  const kept = await session(f, 'kept', [message('long', null, 'x'.repeat(520_000))]);
+  const search = () => searchSessionsPage(f.sessionsRoot, [f.cwd], { query: '' });
+  assert.equal((await search()).truncated, true);
+  await rm(gone);
+  assert.equal((await search()).total, 1);
+  const index = JSON.parse(await readFile(join(f.sessionsRoot, '.desktop-search-v1.json'), 'utf8'));
+  assert.deepEqual(index.entries.map(([path]) => path), [kept]);
+});
+
+test('upgrading the search budget refreshes only previously clipped histories', async t => {
+  const f = await fixture(t);
+  await session(f, 'unclipped', [message('first', null, 'short')]);
+  await session(f, 'clipped', [message('first', null, 'x'.repeat(520_000))]);
+  const request = { query: '' };
+  await searchSessionsPage(f.sessionsRoot, [f.cwd], request);
+  const path = join(f.sessionsRoot, '.desktop-search-v1.json');
+  const old = JSON.parse(await readFile(path, 'utf8'));
+  delete old.keepsRecentText;
+  await writeFile(path, JSON.stringify(old));
+  const restarted = await import('../packages/desktop/src/main/indexedSearch.ts?old-budget');
+  const cold = await restarted.searchSessionsPage(f.sessionsRoot, [f.cwd], request);
+  assert.equal(cold.total, 2);
+  assert.equal(cold.diagnostics.filesRead, 1);
+  const warm = await import('../packages/desktop/src/main/indexedSearch.ts?recent-budget');
+  assert.equal((await warm.searchSessionsPage(f.sessionsRoot, [f.cwd], request)).diagnostics.filesRead, 0);
+});
+
+test('a later empty message does not hide the last visible answer in a cached sidebar preview', async t => {
+  const f = await fixture(t);
+  const reply = (id, parentId, content) => ({ ...message(id, parentId, ''), message: { role: 'assistant', content } });
+  const path = await session(f, 'tools', [message('q', null, 'question'), reply('a', 'q', 'visible answer'),
+    reply('call', 'a', [{ type: 'toolCall', name: 'read' }]), message('image', 'call', '   ')]);
+  assert.deepEqual(await readSessionPreview(f.sessionsRoot, f.cwd, path), { lastUser: 'question', lastAssistant: 'visible answer' });
+});
+
+test('long histories keep their opening question and latest turns searchable within the index budget', async t => {
+  const f = await fixture(t);
+  const rows = [message('q', null, 'opening question')];
+  for (let i = 0; i < 10; i++) rows.push(message(String(i), rows.at(-1).id, 'x'.repeat(500_000)));
+  rows.push(message('recent', '9', 'newest question'));
+  const path = await session(f, 'long', rows);
+  const result = await searchSessionsPage(f.sessionsRoot, [f.cwd], { query: 'newest' });
+  assert.equal(result.sessions[0]?.messageId, 'recent');
+  assert.equal(result.sessions[0].firstMessage, 'opening question');
+  assert.equal(result.truncated, true);
+  assert.deepEqual(await readSessionPreview(f.sessionsRoot, f.cwd, path), { lastUser: 'newest question' });
+  const index = JSON.parse(await readFile(join(f.sessionsRoot, '.desktop-search-v1.json'), 'utf8'));
+  const texts = index.entries[0][1].parsed.messages;
+  assert.ok(texts.reduce((n, item) => n + item.text.length, 0) <= 4 * 1024 * 1024);
 });
 
 test('scope and current in-memory branches are honored before pagination; other branches have explicit identities', async t => {
@@ -147,6 +217,17 @@ test('project content search returns exact literal positions, explains skips, re
   setProjectSearchRules(f.cwd, { ...rules, include: ['src/**'], exclude: ['**/renamed.txt'] });
   assert.equal((await searchProjectFiles(f.cwd, { query: 'needle', mode: 'content', refresh: true })).total, 0);
   assert.equal((await searchProjectFiles(f.cwd, { query: 'renamed' })).total, 0);
+});
+
+test('file search locates literal matches in the original text across Unicode and mixed line endings', async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.cwd, 'source.txt'), 'İ😀 Needle [x.]\rsecond needle [x.]\r\nthird\nς');
+  const search = (query, caseSensitive = false) => searchProjectFiles(f.cwd, { query, mode: 'content', caseSensitive });
+  const locations = result => result.files.map(({ line, column }) => [line, column]);
+  assert.deepEqual(locations(await search('needle [x.]')), [[1, 5], [2, 8]]);
+  assert.deepEqual(locations(await search('needle [x.]', true)), [[2, 8]]);
+  assert.deepEqual(locations(await search('Σ')), [[4, 1]]);
+  assert.equal((await search('needle [xX]')).total, 0);
 });
 
 test('overlapping first searches share one index load instead of parsing every session again', async t => {

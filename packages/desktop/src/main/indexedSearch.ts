@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, opendir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { literalSearchPattern } from '@pidesktop/shared/dataFeatures';
 import type { IndexedSessionResult, ProjectSearchMatch, ProjectSearchPage, ProjectSearchRequest, ProjectSearchRules, SessionSearchMetadata, SessionSearchPage, SessionSearchRequest, UiSessionPreview } from '@pidesktop/shared';
 import { readSessionForIndex, sessionBranch, type ParsedSession, type SearchMessage } from './searchService.ts';
 import { writeStateFileAsync } from './stateFiles.ts';
@@ -77,7 +78,7 @@ function page<T>(key: string, results: T[], extra: Record<string, unknown>, curs
 }
 
 type CachedSession = { fingerprint: string; parsed: ParsedSession | null; oversized?: boolean };
-type SessionCache = { entries: Map<string, CachedSession>; load?: Promise<void>; revision: number; save: Promise<void> };
+type SessionCache = { entries: Map<string, CachedSession>; load?: Promise<void>; dirty: boolean; save: Promise<void> };
 const sessionCaches = new Map<string, SessionCache>();
 function validParsed(value: unknown): value is ParsedSession {
 	if (!value || typeof value !== 'object') return false;
@@ -94,11 +95,15 @@ async function loadIndex(root: string, cache: SessionCache): Promise<void> {
 		const value = JSON.parse(await readFile(path, 'utf8'));
 		if (value.version !== 1 || !Array.isArray(value.entries) || !value.entries.every((entry: unknown) => Array.isArray(entry) && typeof entry[0] === 'string' && entry[1] && typeof entry[1].fingerprint === 'string' && (entry[1].parsed === null || validParsed(entry[1].parsed)))) throw new Error('invalid index');
 		cache.entries = new Map(value.entries);
+		// Only clipped entries from the old, oldest-first budget need re-reading.
+		if (!value.keepsRecentText) for (const [path, entry] of cache.entries) {
+			if (entry.parsed?.truncated) { cache.entries.delete(path); cache.dirty = true; }
+		}
 	} catch { cache.entries.clear(); /* Index is disposable; original sessions are untouched. */ }
 }
 async function cacheFor(root: string): Promise<SessionCache> {
 	let cache = sessionCaches.get(root);
-	if (!cache) { cache = { entries: new Map(), revision: 0, save: Promise.resolve() }; sessionCaches.set(root, cache); }
+	if (!cache) { cache = { entries: new Map(), dirty: false, save: Promise.resolve() }; sessionCaches.set(root, cache); }
 	// Searches overlap while typing. All of them wait for the same load, otherwise a
 	// later one would see an empty index and parse every session again.
 	await (cache.load ??= loadIndex(root, cache));
@@ -113,10 +118,11 @@ async function cachedSessionFor(sessionsRoot: string, cwd: string, path: string)
 		const fingerprint = `${cwd}:${details.size}:${details.mtimeMs}:${details.ctimeMs}`;
 		const cached = cache.entries.get(path);
 		if (cached?.fingerprint === fingerprint && cached.parsed) return cached.parsed;
-		if (details.size > MAX_SESSION_BYTES) { cache.entries.set(path, { fingerprint, parsed: null, oversized: true }); return null; }
-		const parsed = await readSessionForIndex(path, cwd, () => false);
-		// In-memory only; the next search persists refreshed entries with its own dirty flag.
-		cache.entries.set(path, { fingerprint, parsed });
+		const oversized = details.size > MAX_SESSION_BYTES;
+		const parsed = oversized ? null : await readSessionForIndex(path, cwd, () => false);
+		// Hover must not block on writing the index. The next search saves it.
+		cache.entries.set(path, { fingerprint, parsed, oversized });
+		cache.dirty = true;
 		return parsed;
 	} catch { return null; }
 }
@@ -134,16 +140,15 @@ function previewLine(text: string): string {
 export function sessionPreviewFrom(parsed: ParsedSession | null, branchHead?: string | null): UiSessionPreview | null {
 	if (!parsed) return null;
 	const messages = messagesForBranchHead(parsed, branchHead);
-	let lastUser: string | undefined, lastAssistant: string | undefined;
+	const preview: UiSessionPreview = {};
 	for (let index = messages.length - 1; index >= 0; index -= 1) {
 		const message = messages[index]!;
-		if (message.role === 'user' && lastUser === undefined) lastUser = message.text;
-		else if (message.role === 'assistant' && lastAssistant === undefined) lastAssistant = message.text;
-		if (lastUser !== undefined && lastAssistant !== undefined) break;
+		const field = message.role === 'user' ? 'lastUser' : 'lastAssistant';
+		if (preview[field]) continue;
+		const line = previewLine(message.text);
+		if (line) preview[field] = line;
+		if (preview.lastUser && preview.lastAssistant) break;
 	}
-	const preview: UiSessionPreview = {};
-	if (lastUser !== undefined && previewLine(lastUser)) preview.lastUser = previewLine(lastUser);
-	if (lastAssistant !== undefined && previewLine(lastAssistant)) preview.lastAssistant = previewLine(lastAssistant);
 	return preview.lastUser || preview.lastAssistant ? preview : null;
 }
 /** Lazily read a hover summary; rejects for foreign paths like readSessionContext does. */
@@ -159,8 +164,8 @@ export async function readSessionPreview(sessionsRoot: string, cwd: string, path
 	return sessionPreviewFrom(await cachedSessionFor(sessionsRoot, cwd, path), branchHead);
 }
 export async function rebuildSearchIndex(root: string, workspaces: string[]): Promise<{ indexed: number }> {
-	sessionCaches.delete(resolve(root));
-	const cache: SessionCache = { entries: new Map(), load: Promise.resolve(), revision: 0, save: Promise.resolve() };
+	// Even an empty rebuild must replace the previous index, after any active write.
+	const cache: SessionCache = { entries: new Map(), load: Promise.resolve(), dirty: true, save: sessionCaches.get(resolve(root))?.save ?? Promise.resolve() };
 	sessionCaches.set(resolve(root), cache);
 	const result = await searchSessionsPage(root, workspaces, { query: '', limit: 1 });
 	return { indexed: result.diagnostics.indexed };
@@ -185,16 +190,16 @@ export async function searchSessionsPage(sessionsRoot: string, workspaces: strin
 	let realRoot: string;
 	try { realRoot = await realpath(sessionsRoot); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { sessions: [], total: 0, truncated: false, diagnostics }; throw error; }
 	const cache = await cacheFor(resolve(sessionsRoot)), live = new Set<string>();
-	let dirty = false, truncated = false, skipped = 0;
+	let truncated = false, listingComplete = true, skipped = 0;
 	const results: IndexedSessionResult[] = [];
 	for (const cwd of [...new Set(workspaces)]) {
 		if (request.workspace && request.workspace !== cwd) continue;
 		const directoryPath = piSessionDirectory(resolve(sessionsRoot), cwd);
 		let directory: Awaited<ReturnType<typeof opendir>>;
 		try { if ((await lstat(directoryPath)).isSymbolicLink() || !within(realRoot, await realpath(directoryPath))) continue; directory = await opendir(directoryPath); }
-		catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') skipped++; continue; }
+		catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { skipped++; listingComplete = false; } continue; }
 		for await (const entry of directory) {
-			if (token.stopped() || live.size >= 5000) { truncated = true; break; }
+			if (token.stopped() || live.size >= 5000) { truncated = true; listingComplete = false; break; }
 			if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
 			const path = join(directoryPath, entry.name); live.add(path);
 			if (excluded.has(path)) continue;
@@ -207,11 +212,11 @@ export async function searchSessionsPage(sessionsRoot: string, workspaces: strin
 				if (cached?.fingerprint !== fingerprint) {
 					if (details.size > MAX_SESSION_BYTES) cached = { fingerprint, parsed: null, oversized: true };
 					else {
-						if (diagnostics.bytesRead + details.size > MAX_SCAN_BYTES) { truncated = true; break; }
+						if (diagnostics.bytesRead + details.size > MAX_SCAN_BYTES) { truncated = true; listingComplete = false; break; }
 						diagnostics.filesRead++; diagnostics.bytesRead += details.size;
 						cached = { fingerprint, parsed: await readSessionForIndex(path, cwd, token.stopped) };
 					}
-					cache.entries.set(path, cached); dirty = true;
+					cache.entries.set(path, cached); cache.dirty = true;
 				}
 			} catch { skipped++; continue; }
 			if (cached.oversized) { truncated = true; continue; }
@@ -251,11 +256,14 @@ export async function searchSessionsPage(sessionsRoot: string, workspaces: strin
 	}
 	if (token.cancelled()) return cancelled();
 	truncated ||= token.stopped();
-	if (!truncated && !request.workspace) for (const path of cache.entries.keys()) if (!live.has(path)) { cache.entries.delete(path); dirty = true; }
-	if (dirty) {
-		const payload = { version: 1, entries: [...cache.entries] }; cache.revision++;
-		cache.save = cache.save.catch(() => {}).then(() => writeStateFileAsync(join(resolve(sessionsRoot), '.desktop-search-v1.json'), payload));
-		await cache.save.catch(() => { /* Read-only histories remain searchable if cache persistence fails. */ });
+	// Clipping one message does not mean the directory scan missed any files.
+	if (listingComplete && !request.workspace) for (const path of cache.entries.keys()) if (!live.has(path)) { cache.entries.delete(path); cache.dirty = true; }
+	if (cache.dirty && sessionCaches.get(resolve(sessionsRoot)) === cache) {
+		const payload = { version: 1, keepsRecentText: true, entries: [...cache.entries] };
+		cache.dirty = false;
+		cache.save = cache.save.then(() => writeStateFileAsync(join(resolve(sessionsRoot), '.desktop-search-v1.json'), payload))
+			.catch(() => { cache.dirty = true; }); // Keep results usable and retry persistence on a future search.
+		await cache.save;
 		if (token.cancelled()) return cancelled();
 	}
 	results.sort((a, b) => Number(!!a.otherBranch) - Number(!!b.otherBranch) || Date.parse(b.modified) - Date.parse(a.modified) || a.resultId.localeCompare(b.resultId));
@@ -330,7 +338,7 @@ async function enumerateProject(root: string, rules: ProjectSearchRules, refresh
 }
 export async function searchProjectFiles(cwd: string, request: ProjectSearchRequest): Promise<ProjectSearchPage> {
 	if (!request || typeof request !== 'object') throw new Error('搜索参数无效');
-	const terms = queryTerms(request.query, request.caseSensitive), token = begin('files', request.requestId);
+	const terms = queryTerms(request.query, true), token = begin('files', request.requestId);
 	if (typeof cwd !== 'string' || !cwd || !isAbsolute(cwd)) throw new Error('请先打开工作区');
 	if (request.mode !== undefined && !['path', 'content'].includes(request.mode)) throw new Error('文件搜索模式无效');
 	if (request.caseSensitive !== undefined && typeof request.caseSensitive !== 'boolean') throw new Error('大小写选项无效');
@@ -349,7 +357,9 @@ export async function searchProjectFiles(cwd: string, request: ProjectSearchRequ
 	token.reserve(MIN_CHECK_TIME);
 	const skipReasons = { binary: 0, large: 0, unreadable: cache.unreadable, ignored: cache.ignored }, results: ProjectSearchMatch[] = [];
 	let truncated = cache.truncated;
-	const included = rules.include.map(globMatcher), pathTerms = terms.map((term) => term.replace(/\\/g, '/'));
+	const included = rules.include.map(globMatcher);
+	const pathTerms = terms.map(term => literalSearchPattern(term.replace(/\\/g, '/'), request.caseSensitive));
+	const content = request.mode === 'content' && terms.length ? literalSearchPattern(request.query, request.caseSensitive) : null;
 	// An entry that is not a link itself resolves inside the root exactly when its
 	// directory does, so one realpath per directory covers all of its matches.
 	const directories = new Map<string, Promise<boolean>>();
@@ -366,10 +376,7 @@ export async function searchProjectFiles(cwd: string, request: ProjectSearchRequ
 		if (entry.kind === 'directory' && (!request.includeDirectories || request.mode === 'content')) continue;
 		if (included.length && !included.some((matches) => matches(entry.path))) { skipReasons.ignored++; continue; }
 		diagnostics.indexed++;
-		if (request.mode !== 'content') {
-			const haystack = request.caseSensitive ? entry.path : entry.path.toLocaleLowerCase();
-			if (!pathTerms.every((term) => haystack.includes(term))) continue;
-		}
+		if (request.mode !== 'content' && !pathTerms.every(term => entry.path.search(term) >= 0)) continue;
 		candidates.push(entry);
 	}
 	if (request.mode !== 'content') for (let start = 0; start < candidates.length; start += VERIFY_BATCH) {
@@ -381,7 +388,7 @@ export async function searchProjectFiles(cwd: string, request: ProjectSearchRequ
 			} catch { skipReasons.unreadable++; return null; }
 		}));
 		for (const match of checked) if (match) results.push(match);
-	} else if (request.query.trim()) for (const entry of candidates) {
+	} else if (content) for (const entry of candidates) {
 		if (token.stopped() || diagnostics.bytesRead >= MAX_SCAN_BYTES) { truncated = true; break; }
 		try {
 			const found = await detailsOf(entry);
@@ -392,11 +399,10 @@ export async function searchProjectFiles(cwd: string, request: ProjectSearchRequ
 			if (bytes.includes(0)) { skipReasons.binary++; continue; }
 			let text: string;
 			try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { skipReasons.binary++; continue; }
-			const literal = request.caseSensitive ? request.query : request.query.toLocaleLowerCase();
 			let line = 0;
-			for (const source of text.split(/\r?\n/u)) {
-				line++; const column = (request.caseSensitive ? source : source.toLocaleLowerCase()).indexOf(literal);
-				if (column >= 0) results.push({ ...entry, size: details.size, resultId: `${entry.path}:${line}:${column + 1}`, line, column: column + 1, snippet: source.slice(Math.max(0, column - 65), column + literal.length + 155) });
+			for (const source of text.split(/\r\n?|\n/u)) {
+				line++; const column = source.search(content);
+				if (column >= 0) results.push({ ...entry, size: details.size, resultId: `${entry.path}:${line}:${column + 1}`, line, column: column + 1, snippet: source.slice(Math.max(0, column - 65), column + request.query.length + 155) });
 				if (results.length >= 20_000 || token.stopped()) { truncated = true; break; }
 			}
 		} catch { skipReasons.unreadable++; }

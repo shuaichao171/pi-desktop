@@ -3,7 +3,7 @@ import { fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import fs, { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, open, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -375,6 +375,40 @@ test('a parent deletion protects the draft writer and leaves a recreated convers
 	assert.equal(store.getDraft(scope).text, 'retained');
 	store.saveDraft(draft);
 	assert.equal(store.getDraft(scope).text, draft.text);
+});
+
+for (const change of ['append', 'replacement', 'recreated after unlink']) test(`manual deletion preserves a side chat changed after reservation (${change})`, async t => {
+	const { cwd, main, source, project, first, second, store, scope, attachment, SessionManager } = await setup(t);
+	await main.switchWorkspace(project);
+	const path = first.sessionPath;
+	const original = await readFile(path);
+	await main.prepareSessionDeletion(source, cwd);
+	await unlink(source);
+	// Simulate a writer outside Pi Desktop's leases. Even the new file's
+	// header and side-chat metadata can be identical to the original.
+	let restore;
+	if (change === 'append') SessionManager.open(path).appendSessionInfo('changed externally');
+	else if (change === 'replacement') {
+		await writeFile(path + '.new', original, { flag: 'wx' });
+		await rename(path + '.new', path);
+	} else {
+		const remove = fs.promises.unlink;
+		restore = t.mock.method(fs.promises, 'unlink', async child => {
+			await remove(child);
+			if (child === path) await writeFile(path, original, { flag: 'wx' });
+		});
+		syncBuiltinESMExports();
+	}
+	const expected = await readFile(path);
+	let removed;
+	try { removed = await main.releaseSessionDeletion(source, true); }
+	finally { if (restore) { restore.mock.restore(); syncBuiltinESMExports(); } }
+	assert.deepEqual(removed, [second.sessionPath], 'only unchanged children can have their desktop state cleared');
+	assert.equal(existsSync(second.sessionPath), false);
+	assert.deepEqual(await readFile(path), expected);
+	assert.equal(store.getDraft(scope).text, 'pending');
+	assert.equal(store.read(scope, attachment.id).name, 'draft.png');
+	store.reserveSideInputs(scope)();
 });
 
 test('a duplicated transcript in the same project keeps the side chats', async t => {

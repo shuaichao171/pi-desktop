@@ -13,7 +13,7 @@ import { resultFileSessionSnapshot, sameResultFileSession, type ResultFileSessio
  * rescue re-opens the preview from the recorded press when no click arrived.
  */
 let installed = false;
-let press: { href: string; x: number; y: number; origin: ResultFileSessionSnapshot } | null = null;
+let press: { link: Element; href: string; pointerId: number; x: number; y: number; origin: ResultFileSessionSnapshot } | null = null;
 
 function openFromPress(href: string): void {
 	const state = useChatStore.getState();
@@ -30,22 +30,27 @@ export function installResultFilePressRescue(): void {
 	if (installed || typeof window === 'undefined') return;
 	installed = true;
 	window.addEventListener('pointerdown', (event: PointerEvent) => {
+		if (event.isPrimary === false) return;
 		if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) { press = null; return; }
 		const target = event.target instanceof Element ? event.target : null;
 		const link = target?.closest('a.pd-result-file-link');
 		const href = link?.getAttribute('href');
-		press = typeof href === 'string' && href ? { href, x: event.clientX, y: event.clientY, origin: resultFileSessionSnapshot(useChatStore.getState()) } : null;
+		const state = useChatStore.getState();
+		press = link && href && !state.navigationPending ? {
+			link, href, pointerId: event.pointerId, x: event.clientX, y: event.clientY, origin: resultFileSessionSnapshot(state),
+		} : null;
 	}, true);
 	window.addEventListener('pointerup', (event: PointerEvent) => {
 		const pending = press;
+		if (!pending || pending.pointerId !== event.pointerId) return;
 		press = null;
-		if (!pending || event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) return;
+		// Pointerup runs before click. A live anchor still owns its normal click,
+		// including the browser's decision to cancel a release outside the link.
+		if (pending.link.isConnected || event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) return;
 		if (!sameResultFileSession(pending.origin, resultFileSessionSnapshot(useChatStore.getState()))) return;
 		// A drag that moved away from the link is a selection, not a click.
 		if (Math.abs(event.clientX - pending.x) > 6 || Math.abs(event.clientY - pending.y) > 6) return;
-		// The normal path lets the link's own click handler run first; when the
-		// node was replaced mid-press no click fires and this open stands alone.
 		openFromPress(pending.href);
 	}, true);
-	window.addEventListener('pointercancel', () => { press = null; }, true);
+	window.addEventListener('pointercancel', event => { if (press?.pointerId === event.pointerId) press = null; }, true);
 }
