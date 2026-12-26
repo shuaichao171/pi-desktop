@@ -3104,7 +3104,19 @@ class SingleAgentService {
 				reconcileNotification: (id) => this.backgroundManager.reconcile(session.sessionId, id),
 			});
 		}
-		this.unsubscribe = runtime.session.subscribe((event) => this.onSessionEvent(event));
+		// Extension callbacks inherit the running prompt's async context. A
+		// pi.sendUserMessage call is a new input, even when its text is identical.
+		// Do not let it claim the desktop receipt or inherit its image names.
+		const session = runtime.session;
+		const sendUserMessage = session.sendUserMessage;
+		const extensionInput: typeof sendUserMessage = (...args) =>
+			this.inputRequest.exit(() => this.queuedPrompt.exit(() => sendUserMessage.call(session, ...args)));
+		session.sendUserMessage = extensionInput;
+		const unsubscribe = session.subscribe((event) => this.onSessionEvent(event));
+		this.unsubscribe = () => {
+			if (session.sendUserMessage === extensionInput) session.sendUserMessage = sendUserMessage;
+			unsubscribe();
+		};
 		this.attachBackgroundTasks();
 		await this.bindAgent();
 	}

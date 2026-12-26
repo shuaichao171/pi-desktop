@@ -75,6 +75,63 @@ test('real SDK preserves whole runs across token waits, tool turns, follow-up co
   assert.throws(() => f.service.getSessionStats({ ...detailsRequest, sessionPath:'stale' }), /会话/);
 });
 
+test('extension follow-ups do not reuse the initiating desktop input receipt', async t => {
+  const f = await fixture(t, `export default pi => {
+    pi.on('message_end', event => {
+      if (event.message.role === 'user' && event.message.content[0]?.text === 'start') {
+        pi.sendUserMessage('first follow-up', { deliverAs: 'followUp' });
+        pi.sendUserMessage('second follow-up', { deliverAs: 'followUp' });
+      }
+    });
+  }`);
+  const input = { id: 'desktop-request', sessionId: f.session.sessionId, text: 'start' };
+  f.session.agent.streamFunction = async () => {
+    await tick();
+    const message = assistant([{ type: 'text', text: 'done' }]);
+    return { async *[Symbol.asyncIterator]() { yield { type: 'done', reason: 'stop', message }; }, async result() { return message; } };
+  };
+  await f.service.submitInput(input);
+  await f.session.waitForIdle();
+  await tick();
+  assert.deepEqual(f.service.getSnapshot().messages.filter(item => item.role === 'user').map(item => item.text),
+    ['start', 'first follow-up', 'second follow-up']);
+  assert.equal(f.session.pendingMessageCount, 0);
+  assert.deepEqual(f.service.getInputQueue().items, []);
+  assert.equal((await f.service.submitInput(input)).state, 'consumed');
+});
+
+test('a follow-up from an input hook cannot claim the desktop message still in preflight', async t => {
+  const f = await fixture(t, `export default pi => {
+    pi.on('input', async event => {
+      if (event.text === 'queued by user') {
+        pi.sendUserMessage('queued by extension', { deliverAs: 'followUp' });
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    });
+  }`);
+  const started = deferred(), finish = deferred();
+  f.session.agent.streamFunction = async () => {
+    started.resolve();
+    await finish.promise;
+    const message = assistant([{ type: 'text', text: 'done' }]);
+    return { async *[Symbol.asyncIterator]() { yield { type: 'done', reason: 'stop', message }; }, async result() { return message; } };
+  };
+  await f.service.prompt('start');
+  await started.promise;
+  try {
+    const input = { id: 'desktop-pending', sessionId: f.session.sessionId, text: 'queued by user', behavior: 'followUp' };
+    await f.service.submitInput(input);
+    const { items, version } = f.service.getInputQueue();
+    assert.equal(items.find(row => row.id === input.id)?.text, input.text);
+    assert.deepEqual(items.filter(row => row.id !== input.id).map(row => row.text), ['queued by extension']);
+    f.service.mutateInputQueue({ action: 'remove', id: input.id, expectedVersion: version, requestId: 'cancel-desktop' });
+  } finally { finish.resolve(); }
+  await f.session.waitForIdle();
+  await tick();
+  assert.deepEqual(f.service.getSnapshot().messages.filter(item => item.role === 'user').map(item => item.text),
+    ['start', 'queued by extension']);
+});
+
 test('context analysis separates Pi tool schemas, draft reference payloads and provider usage after sending', async t => {
   const f = await fixture(t);
   f.session.agent.streamFunction = async () => {

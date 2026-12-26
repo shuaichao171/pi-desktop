@@ -64,6 +64,7 @@ test('unreadable files and directories are skipped without reporting a budget li
     await fs.rm(root, { recursive: true, force: true });
   });
   await fs.mkdir(join(root, 'blocked'));
+  await fs.writeFile(join(root, 'blocked', 'nested.txt'), '');
   await fs.writeFile(join(root, 'readable.txt'), '');
   await fs.writeFile(join(root, 'blocked.txt'), '');
   const resolvedRoot = await fs.realpath(root);
@@ -74,4 +75,11 @@ test('unreadable files and directories are skipped without reporting a budget li
   assert.equal(result.truncated, false);
   assert.equal(result.skipped, 2);
   assert.deepEqual(result.files.map((entry) => entry.name), ['readable.txt']);
+
+  // Access can recover without anything in the directory being modified.
+  globalThis.__failSearchDirectory = undefined;
+  globalThis.__failSearchEntry = undefined;
+  const recovered = await searchWorkspaceFiles(root, 'txt');
+  assert.deepEqual(recovered.files.map(entry => entry.name).sort(), ['blocked.txt', 'nested.txt', 'readable.txt']);
+  assert.equal(recovered.skipped, undefined);
 });

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { cancelDataSearch, getProjectSearchRules, piSessionDirectory, rebuildSearchIndex, searchProjectFiles, searchSessionsPage, setProjectSearchRules } from '../packages/desktop/src/main/indexedSearch.ts';
+import { cancelDataSearch, getProjectSearchRules, piSessionDirectory, rebuildSearchIndex, searchProjectFiles, searchSessionsPage, searchWorkspaceFiles, setProjectSearchRules } from '../packages/desktop/src/main/indexedSearch.ts';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'pi-indexed-search-')), sessionsRoot = join(root, 'sessions'), cwd = join(root, 'project');
@@ -88,6 +88,35 @@ test('a cancelled request arriving late cannot retire the newer search or return
     assert.equal(stalePage.cancelled, true);
     assert.equal(stalePage.total, 0);
   }
+});
+
+test('independent search dialogs and file pickers do not cancel one another', async t => {
+  const f = await fixture(t);
+  await session(f, 'one', [message('m', null, 'needle')]);
+  await writeFile(join(f.cwd, 'pick.txt'), 'needle');
+  const files = () => searchProjectFiles(f.cwd, { query: 'needle', mode: 'content', requestId: crypto.randomUUID() });
+  const picker = () => searchWorkspaceFiles(f.cwd, 'pick');
+  for (const pair of [[files, picker], [picker, files], [files, files]]) {
+    const results = await Promise.all(pair.map(start => start()));
+    for (const result of results) assert.deepEqual(result.files.map(file => file.name), ['pick.txt']);
+  }
+  const sessions = requestId => searchSessionsPage(f.sessionsRoot, [f.cwd], { query: 'needle', requestId });
+  const cancelledId = crypto.randomUUID();
+  const first = sessions(crypto.randomUUID()), cancelled = sessions(cancelledId), second = sessions(crypto.randomUUID());
+  cancelDataSearch(cancelledId);
+  assert.equal((await cancelled).cancelled, true);
+  for (const result of await Promise.all([first, second])) assert.equal(result.total, 1);
+});
+
+test('single-page lookups do not evict another search dialog’s pagination snapshot', async t => {
+  const f = await fixture(t);
+  for (const id of ['one', 'two']) await session(f, id, [message('m', null, 'needle')]);
+  const search = cursor => searchSessionsPage(f.sessionsRoot, [f.cwd], { query: 'needle', limit: 1, cursor });
+  const first = await search();
+  assert.ok(first.nextCursor);
+  for (let index = 0; index < 22; index++) await searchWorkspaceFiles(f.cwd, 'query-' + index);
+  const second = await search(first.nextCursor);
+  assert.deepEqual([first.sessions[0].id, second.sessions[0].id].sort(), ['one', 'two']);
 });
 
 test('running automation sessions are excluded before reads, totals and paging; changes invalidate an old cursor', async t => {

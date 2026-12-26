@@ -420,6 +420,6 @@ test('resumeIdle starts a custom run and refuses engines with no resume protocol
     state.session.agent.followUpQueue.enqueue(custom);
     await state.queue.resumeIdle();
     assert.deepEqual(state.runs[0].trigger, { messageType: 'custom', message: custom });
-  } finally { rmSync(root, { recursive: true, force: true }); }
-  assert.throws(() => setupResume(root, 'none'), /Pi SDK 队列显示协议不兼容/);
+    assert.throws(() => setupResume(root, 'none'), /Pi SDK 队列显示协议不兼容/);
+  } finally { rmSync(root, { recursive: true, maxRetries: 3 }); }
 });

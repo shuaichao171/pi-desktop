@@ -18,20 +18,21 @@ const DEFAULT_RULES: ProjectSearchRules = {
 	include: [], exclude: [], maxFileBytes: 2 * 1024 * 1024,
 };
 const rulesByWorkspace = new Map<string, ProjectSearchRules>();
-const generations = { sessions: 0, files: 0 };
+const anonymousGenerations = { sessions: 0, files: 0 };
 const cancelledIds = new Set<string>();
 export function cancelDataSearch(id: string): void {
 	if (typeof id !== 'string' || id.length > 200) throw new Error('搜索请求编号无效');
 	cancelledIds.add(id);
 	if (cancelledIds.size > 1000) cancelledIds.delete(cancelledIds.values().next().value!);
 }
-function begin(kind: keyof typeof generations, requestId?: string) {
+function begin(kind: keyof typeof anonymousGenerations, requestId?: string) {
 	if (requestId !== undefined && (typeof requestId !== 'string' || requestId.length > 200)) throw new Error('搜索请求编号无效');
-	// A request can arrive *after* its cancellation while the main process
-	// waits for workspace metadata. It must never supersede a newer search.
-	const generation = requestId && cancelledIds.has(requestId) ? -1 : ++generations[kind], started = Date.now();
+	// Each dialog cancels its own request by ID, even if cancellation arrives
+	// before workspace metadata. Only legacy, anonymous lookups supersede one another.
+	const generation = requestId ? undefined : ++anonymousGenerations[kind];
+	const started = Date.now();
 	let deadline = started + MAX_TIME;
-	const cancelled = () => generations[kind] !== generation || !!requestId && cancelledIds.has(requestId);
+	const cancelled = () => requestId ? cancelledIds.has(requestId) : anonymousGenerations[kind] !== generation;
 	// Running out of time ends the scan but keeps what was found; only a cancelled search returns nothing.
 	return { started, cancelled, stopped: () => cancelled() || Date.now() > deadline,
 		reserve: (time: number) => { deadline = Math.max(deadline, Date.now() + time); } };
@@ -65,8 +66,10 @@ function page<T>(key: string, results: T[], extra: Record<string, unknown>, curs
 		results = saved.results as T[]; extra = saved.extra;
 	} else {
 		for (const [oldId, saved] of snapshots) if (Date.now() - saved.created > 300_000) snapshots.delete(oldId);
-		while (snapshots.size >= 20) snapshots.delete(snapshots.keys().next().value!);
-		snapshots.set(id, { key, results, extra, created: Date.now() });
+		if (results.length > limit) {
+			while (snapshots.size >= 20) snapshots.delete(snapshots.keys().next().value!);
+			snapshots.set(id, { key, results, extra, created: Date.now() });
+		}
 	}
 	const next = offset + limit;
 	return { results: results.slice(offset, next), total: results.length, extra,
@@ -316,7 +319,11 @@ async function enumerateProject(root: string, rules: ProjectSearchRules, refresh
 		} catch { cache.unreadable++; }
 	}
 	cache.files.sort((a, b) => a.path.localeCompare(b.path));
-	if (!cancelled()) projectCaches.set(root, cache);
+	// An access error can disappear without a directory mtime change.
+	if (!cancelled()) {
+		if (cache.unreadable) projectCaches.delete(root);
+		else projectCaches.set(root, cache);
+	}
 	// Out of time: the last full listing finds more than a barely started one, and every match is checked on disk anyway.
 	else if (cache.truncated && previous?.key === key && previous.files.length > cache.files.length) return { ...previous, truncated: true };
 	return cache;

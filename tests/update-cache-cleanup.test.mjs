@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,8 +10,14 @@ import {
   windowsUpdaterCacheDir,
 } from '../packages/desktop/src/main/updateCacheCleanup.ts';
 
-function cacheWithPending(fileName) {
-  const cacheDir = mkdtempSync(join(tmpdir(), 'pi-updater-cache-'));
+function temporaryDir(t, prefix = 'pi-updater-cache-') {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(dir, { recursive: true, maxRetries: 3 }));
+  return dir;
+}
+
+function cacheWithPending(t, fileName) {
+  const cacheDir = temporaryDir(t);
   const pending = join(cacheDir, 'pending');
   mkdirSync(pending);
   writeFileSync(join(cacheDir, 'installer.exe'), 'base');
@@ -38,9 +44,9 @@ test('versions compare numerically with prereleases before releases', () => {
   assert.equal(compareVersions('latest', '0.5.6'), null);
 });
 
-test('the installed version and older pending installers are removed', async () => {
+test('the installed version and older pending installers are removed', async t => {
   for (const name of ['Pi-Desktop-Setup-0.5.6-x64.exe', 'Pi-Desktop-Setup-0.5.5-x64.exe']) {
-    const { cacheDir, pending } = cacheWithPending(name);
+    const { cacheDir, pending } = cacheWithPending(t, name);
     assert.equal(await removeInstalledPendingUpdate(cacheDir, '0.5.6'), true);
     assert.equal(existsSync(pending), false);
     // The differential-download base written by the NSIS installer stays.
@@ -49,27 +55,27 @@ test('the installed version and older pending installers are removed', async () 
   }
 });
 
-test('a newer downloaded-but-not-installed update is kept', async () => {
-  const { cacheDir, pending } = cacheWithPending('Pi-Desktop-Setup-0.5.7-x64.exe');
+test('a newer downloaded-but-not-installed update is kept', async t => {
+  const { cacheDir, pending } = cacheWithPending(t, 'Pi-Desktop-Setup-0.5.7-x64.exe');
   assert.equal(await removeInstalledPendingUpdate(cacheDir, '0.5.6'), false);
   assert.equal(existsSync(join(pending, 'Pi-Desktop-Setup-0.5.7-x64.exe')), true);
 });
 
-test('unknown or missing pending metadata leaves the cache alone', async () => {
-  const empty = cacheWithPending();
+test('unknown or missing pending metadata leaves the cache alone', async t => {
+  const empty = cacheWithPending(t);
   assert.equal(await removeInstalledPendingUpdate(empty.cacheDir, '0.5.6'), false);
   assert.equal(existsSync(empty.pending), true);
 
-  const odd = cacheWithPending('setup.exe');
+  const odd = cacheWithPending(t, 'setup.exe');
   assert.equal(await removeInstalledPendingUpdate(odd.cacheDir, '0.5.6'), false);
   assert.equal(existsSync(join(odd.pending, 'setup.exe')), true);
 
-  const none = mkdtempSync(join(tmpdir(), 'pi-updater-cache-'));
+  const none = temporaryDir(t);
   assert.equal(await removeInstalledPendingUpdate(none, '0.5.6'), false);
 });
 
-test('the cache dir comes from app-update.yml and stays one segment under LOCALAPPDATA', async () => {
-  const resources = mkdtempSync(join(tmpdir(), 'pi-resources-'));
+test('the cache dir comes from app-update.yml and stays one segment under LOCALAPPDATA', async t => {
+  const resources = temporaryDir(t, 'pi-resources-');
   const saved = process.env.LOCALAPPDATA;
   process.env.LOCALAPPDATA = join(tmpdir(), 'fake-local');
   try {

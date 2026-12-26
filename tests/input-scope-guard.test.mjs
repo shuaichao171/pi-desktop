@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,8 +36,17 @@ globalThis.__guardHandlers = new Map();
 const event = { sender, senderFrame: sender.mainFrame };
 const invoke = (channel, ...args) => globalThis.__guardHandlers.get(channel)(event, ...args);
 
-test('draft and attachment scopes authorize every live window, not just the main conversation', async () => {
-  globalThis.__guardAgentDir = mkdtempSync(join(tmpdir(), 'pi-input-guard-'));
+function setupAgentDir(t, prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  globalThis.__guardAgentDir = dir;
+  t.after(() => {
+    delete globalThis.__guardAgentDir;
+    rmSync(dir, { recursive: true, maxRetries: 3 });
+  });
+}
+
+test('draft and attachment scopes authorize every live window, not just the main conversation', async t => {
+  setupAgentDir(t, 'pi-input-guard-');
   const main = { cwd: 'C:\\main', sessionPath: 'C:\\sessions\\main.jsonl' };
   const pai = { cwd: 'C:\\pai-proj', sessionPath: 'C:\\sessions\\pai.jsonl' };
   let live = [main, pai];
@@ -67,9 +76,9 @@ test('draft and attachment scopes authorize every live window, not just the main
   features.dispose();
 });
 
-test('a split pane may save the draft of the conversation it shows, and no other', async () => {
+test('a split pane may save the draft of the conversation it shows, and no other', async t => {
   const { registerPaneSlot, unregisterPaneSlot } = await import('../packages/desktop/src/main/paneRegistry.ts');
-  globalThis.__guardAgentDir = mkdtempSync(join(tmpdir(), 'pi-input-guard-pane-'));
+  setupAgentDir(t, 'pi-input-guard-pane-');
   globalThis.__guardHandlers = new Map();
   const features = registerInputAttachmentIpc(() => [{ cwd: 'C:\\main', sessionPath: 'C:\\sessions\\main.jsonl' }]);
   const paneSender = { mainFrame: {}, isDestroyed: () => false };

@@ -12,6 +12,7 @@ import { createPageFile, withExclusivePageFile } from './exclusivePageFile.ts';
 import { canonicalRealpath, isBeneath, resolveBeneathRoot } from './workspaceBeneath.ts';
 import { safeGitEnv } from './gitFeatureProcess.ts';
 import { displayGitUrl, pinnedPushArgs, redactGitDetail } from './gitPush.ts';
+import { WorkspaceCommitService } from './workspaceCommit.ts';
 import type { WorkspaceBranches, WorkspaceCommandEvent, WorkspaceEntry, WorkspaceEntryPage, WorkspaceFileSnapshot, WorkspaceFileWriteOptions, WorkspaceFileWriteResult, WorkspaceGitCheckoutIssue, WorkspaceGitCheckoutResult, WorkspaceGitGraphCommit, WorkspaceGitLogEntry, WorkspaceGitPushExpectation, WorkspaceGitPushTarget, WorkspaceGitSyncResult, WorkspaceGitStatus, WorkspaceOpener, WorkspaceProjectNickname } from '@pidesktop/shared';
 
 const execFileAsync = promisify(execFile);
@@ -873,6 +874,24 @@ export class WorkbenchService {
 		}
 	}
 
+	// Git may remove an ignored directory or a file blocking a parent directory
+	// while restoring a deletion. Neither appears in the selected file's diff.
+	private async canRestoreSingleFile(root: string, path: string): Promise<boolean> {
+		let current = root;
+		const parts = path.split('/');
+		for (const [index, part] of parts.entries()) {
+			current = join(current, part);
+			const entry = await lstat(current).catch((error: NodeJS.ErrnoException) => {
+				if (error.code === 'ENOENT') return null;
+				throw error;
+			});
+			if (!entry) return true; // Git can recreate a missing subtree.
+			if (index === parts.length - 1) return entry.isFile() || entry.isSymbolicLink();
+			if (!entry.isDirectory()) return false;
+		}
+		return false;
+	}
+
 	/** Discard worktree changes (tracked restore / untracked clean) — destructive, caller confirms with the real diff (4.5). */
 	async gitDiscard(paths: string[], expectedDiff?: string): Promise<void> {
 		if (!Array.isArray(paths) || paths.length === 0 || paths.length > 200 || !paths.every((path) => typeof path === 'string')) throw new Error('文件列表无效');
@@ -901,7 +920,8 @@ export class WorkbenchService {
 		if (expectedDiff !== undefined) {
 			const path = relativePaths[0]!;
 			if (!expectedDiff || relativePaths.length !== 1 || tracked.length !== 1 || tracked[0] !== path
-				|| untracked.length || await this.gitDiff(path, 'unstaged', root) !== expectedDiff) {
+				|| untracked.length || await this.gitDiff(path, 'unstaged', root) !== expectedDiff
+				|| !await this.canRestoreSingleFile(root, path)) {
 				throw new Error('差异已变化，请重新查看并确认');
 			}
 		}
@@ -1044,12 +1064,19 @@ export class WorkbenchService {
 		try {
 			const repositoryRoot = (await execFileAsync('git', [...prefix, 'rev-parse', '--show-toplevel'], { timeout: 8000, env: SAFE_GIT_ENV })).stdout.replace(/\r?\n$/, '');
 			if (this.commandGeneration !== generation || this.getWorkspace() !== approvedCwd) throw new Error('工作区已切换，请重新提交');
-			await execFileAsync('git', [...prefix, 'add', '-A', '--', '.'], { timeout: 30000, maxBuffer: 1024 * 1024, env: SAFE_GIT_ENV });
-			// A nested workspace must not commit or unstage changes elsewhere in the
-			// repository. --only preserves those index entries for a later commit.
+			if (relative(root, resolve(repositoryRoot))) {
+				// commit --only re-reads paths from disk, including ignored files
+				// removed from the index. Use the commit dialog's scoped index.
+				const scoped = new WorkspaceCommitService(this.getWorkspace);
+				try {
+					const preview = await scoped.preview({ cwd: approvedCwd, scope: 'all' });
+					await this.mutateGuard(generation, approvedCwd, root);
+					return await scoped.commit({ id: preview.id, message: trimmed });
+				} finally { await scoped.dispose(); }
+			}
 			// Keep full-repository commits compatible with merge/cherry-pick commits.
-			const scope = relative(root, resolve(repositoryRoot)) ? ['--only', '--', '.'] : [];
-			const commit = await execFileAsync('git', [...prefix, 'commit', '--quiet', '-m', trimmed, ...scope], { timeout: 30000, maxBuffer: 1024 * 1024, env: SAFE_GIT_ENV });
+			await execFileAsync('git', [...prefix, 'add', '-A', '--', '.'], { timeout: 30000, maxBuffer: 1024 * 1024, env: SAFE_GIT_ENV });
+			const commit = await execFileAsync('git', [...prefix, 'commit', '--quiet', '-m', trimmed], { timeout: 30000, maxBuffer: 1024 * 1024, env: SAFE_GIT_ENV });
 			const hash = await execFileAsync('git', [...prefix, 'rev-parse', '--short', 'HEAD'], { timeout: 8000, maxBuffer: 256, env: SAFE_GIT_ENV });
 			return hash.stdout.trim() || commit.stdout.trim().slice(0, 200);
 		} catch (error) {

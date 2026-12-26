@@ -1,7 +1,7 @@
 // 应用在会话运行中被关闭（正常退出、强杀、崩溃）后，下次启动自动继续这些会话：
 // 主进程始终把「当前正在运行的会话」写盘，退出开始时冻结；主窗启动后取走一次并逐个发送续跑提示。
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerHooks } from 'node:module';
@@ -17,14 +17,15 @@ registerHooks({
 const { InterruptedRunTracker, isRunningRuntime } = await import('../packages/desktop/src/main/interruptedRuns.ts');
 import { INTERRUPTED_RUN_RESUME_PROMPT, resumeInterruptedRuns } from '../packages/ui/src/interruptedRunResume.ts';
 
-function fixture() {
+function fixture(t) {
 	const dir = mkdtempSync(join(tmpdir(), 'pi-interrupted-'));
+	t.after(() => rmSync(dir, { recursive: true, maxRetries: 3 }));
 	const sessions = ['a', 'b', 'c'].map((name) => { const path = join(dir, `${name}.jsonl`); writeFileSync(path, ''); return path; });
 	return { file: join(dir, 'interrupted-runs.json'), sessions };
 }
 
-test('the record mirrors running conversations, so a hard kill leaves them behind', () => {
-	const { file, sessions: [a, b] } = fixture();
+test('the record mirrors running conversations, so a hard kill leaves them behind', t => {
+	const { file, sessions: [a, b] } = fixture(t);
 	const tracker = new InterruptedRunTracker(file);
 	tracker.update('main', { cwd: 'C:/p', path: a, running: true });
 	tracker.update('pai:1', { cwd: 'C:/q', path: b, running: true });
@@ -39,8 +40,8 @@ test('the record mirrors running conversations, so a hard kill leaves them behin
 	assert.deepEqual(new InterruptedRunTracker(file).take(), [{ cwd: 'C:/p', path: a }]);
 });
 
-test('shutdown freezes the record before disposal aborts the turns', () => {
-	const { file, sessions: [a] } = fixture();
+test('shutdown freezes the record before disposal aborts the turns', t => {
+	const { file, sessions: [a] } = fixture(t);
 	const tracker = new InterruptedRunTracker(file);
 	tracker.update('main', { cwd: 'C:/p', path: a, running: true });
 	tracker.freeze();
@@ -53,8 +54,8 @@ test('shutdown freezes the record before disposal aborts the turns', () => {
 	assert.equal(existsSync(file), false);
 });
 
-test('untaken runs survive another crash and deleted sessions are skipped', () => {
-	const { file, sessions: [a, b] } = fixture();
+test('untaken runs survive another crash and deleted sessions are skipped', t => {
+	const { file, sessions: [a, b] } = fixture(t);
 	writeFileSync(file, JSON.stringify({ version: 1, runs: [{ cwd: 'C:/p', path: a }, { cwd: 'C:/p', path: join(file, '..', 'gone.jsonl') }] }));
 	const second = new InterruptedRunTracker(file);
 	second.update('main', { cwd: 'C:/p', path: b, running: true });
@@ -62,8 +63,8 @@ test('untaken runs survive another crash and deleted sessions are skipped', () =
 	assert.deepEqual(new InterruptedRunTracker(file).take().map((run) => run.path), [a, b]);
 });
 
-test('corrupt records are ignored instead of blocking startup', () => {
-	const { file } = fixture();
+test('corrupt records are ignored instead of blocking startup', t => {
+	const { file } = fixture(t);
 	writeFileSync(file, '{not json');
 	assert.deepEqual(new InterruptedRunTracker(file).take(), []);
 });
@@ -76,11 +77,11 @@ test('turns waiting on an extension question count as running', () => {
 	assert.equal(isRunningRuntime({ phase: 'failed' }), false);
 });
 
-test('background subagents keep an idle or failed parent recoverable after quit or crash', async () => {
+test('background subagents keep an idle or failed parent recoverable after quit or crash', async t => {
 	for (const source of ['main', 'pai:1', 'pane:1']) {
 		for (const phase of ['idle', 'failed']) {
 			for (const cleanQuit of [false, true]) {
-				const { file, sessions: [path] } = fixture();
+				const { file, sessions: [path] } = fixture(t);
 				const tracker = new InterruptedRunTracker(file);
 				const update = (runtime) => tracker.update(source, { cwd: 'C:/p', path, running: isRunningRuntime(runtime) });
 				update({ phase: 'running' });
@@ -104,8 +105,8 @@ test('background subagents keep an idle or failed parent recoverable after quit 
 	}
 });
 
-test('finished or explicitly stopped subagents are removed from restart recovery', () => {
-	const { file, sessions: [path] } = fixture();
+test('finished or explicitly stopped subagents are removed from restart recovery', t => {
+	const { file, sessions: [path] } = fixture(t);
 	const tracker = new InterruptedRunTracker(file);
 	const update = (runtime) => tracker.update('main', { cwd: 'C:/p', path, running: isRunningRuntime(runtime) });
 	update({ phase: 'idle', subagentRunning: true });

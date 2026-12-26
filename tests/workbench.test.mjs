@@ -67,6 +67,32 @@ test('a confirmed discard refuses subsequent edits and a replacement directory w
     writeFileSync(join(file, 'keep.md'), 'do not clean');
     await assert.rejects(service.gitDiscard(['notes.md'], removed), /差异已变化/);
     assert.equal(readFileSync(join(file, 'keep.md'), 'utf8'), 'do not clean');
+    writeFileSync(join(root, '.gitignore'), 'notes.md/\n');
+    await assert.rejects(service.gitDiscard(['notes.md'], removed), /差异已变化/);
+    assert.equal(readFileSync(join(file, 'keep.md'), 'utf8'), 'do not clean');
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
+test('restoring a deleted file can recreate its missing parent but must not replace a new file there', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-discard-parent-'));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => root, () => {});
+  const folder = join(root, 'notes');
+  const path = 'notes/item.md';
+  try {
+    execFileSync('git', ['-C', root, 'init', '-q']);
+    execFileSync('git', ['-C', root, 'config', 'core.autocrlf', 'false']);
+    mkdirSync(folder);
+    writeFileSync(join(root, path), 'original\n');
+    await service.gitSetStaged([path], true);
+    renameSync(folder, join(root, 'moved'));
+    const shown = await service.gitDiff(path, 'unstaged');
+    writeFileSync(folder, 'replacement\n');
+    await assert.rejects(service.gitDiscard([path], shown), /差异已变化/);
+    assert.equal(readFileSync(folder, 'utf8'), 'replacement\n');
+    unlinkSync(folder);
+    await service.gitDiscard([path], shown);
+    assert.equal(readFileSync(join(root, path), 'utf8'), 'original\n');
   } finally { await service.dispose(); removeSafeTemp(root); }
 });
 
@@ -339,6 +365,33 @@ test('committing a nested workspace preserves staged and unstaged changes outsid
     assert.equal(git('status', '--porcelain=v1', '--', 'outside.txt').trim(), 'MM outside.txt');
     assert.equal(git('status', '--porcelain=v1', '--', 'untracked.txt').trim(), '?? untracked.txt');
     await assert.rejects(service.gitCommitContext(), /没有可提交的更改/);
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
+test('commit-and-switch in a subfolder respects cached removals even when the ignored file stays on disk', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-cached-removal-'));
+  const workspace = join(root, 'project');
+  mkdirSync(workspace);
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => workspace, () => {});
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' });
+  try {
+    git('init', '-q');
+    git('config', 'core.autocrlf', 'false');
+    git('config', 'user.name', 'Test');
+    git('config', 'user.email', 'test@example.invalid');
+    writeFileSync(join(workspace, 'local.log'), 'old\n');
+    git('add', '-f', 'project/local.log');
+    git('commit', '-qm', 'base');
+    git('rm', '--cached', '-q', 'project/local.log');
+    writeFileSync(join(workspace, 'local.log'), 'local only\n');
+    writeFileSync(join(workspace, '.gitignore'), '*.log\n');
+    writeFileSync(join(root, 'outside.txt'), 'staged outside\n');
+    git('add', 'outside.txt');
+    await service.gitCommit('remove generated files');
+    assert.equal(git('ls-tree', '-r', '--name-only', 'HEAD'), 'project/.gitignore\n');
+    assert.equal(git('diff', '--cached', '--name-only'), 'outside.txt\n');
+    assert.equal(readFileSync(join(workspace, 'local.log'), 'utf8'), 'local only\n');
   } finally { await service.dispose(); removeSafeTemp(root); }
 });
 

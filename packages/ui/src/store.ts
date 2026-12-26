@@ -493,7 +493,8 @@ interface SessionPreparation {
 	promise: Promise<void>;
 	/** Model / thinking picked while the runtime is still being prepared; applied before the draft goes live. */
 	deferred: DeferredSessionSettings;
-	settingsApplied: boolean;
+	/** Keep the original choices for retry, but only hand off those not yet attempted. */
+	attempted: DeferredSessionSettings;
 	/** The picked agent could not be applied: the waiting first input must not go to another runtime. */
 	agentRejected: string | null;
 	/** The backend's creation receipt, once it arrived. */
@@ -2464,7 +2465,7 @@ function prepareConversation(kind: SessionPreparation['kind'], options?: { cwd?:
 		...(draftAgentId !== (previous.agent?.id ?? PI_AGENT_ID) ? draftModelState(draftAgentId) : {}),
 	} : {};
 	const preparing: SessionPreparation = { bridge, requestId: request, kind, options, draftScope, failed: false,
-		ready: null, widgetEvent: null, reset: false, promise: Promise.resolve(), deferred: inherited, settingsApplied: false, agentRejected: null, receipt: null, handedOff: false };
+		ready: null, widgetEvent: null, reset: false, promise: Promise.resolve(), deferred: inherited, attempted: {}, agentRejected: null, receipt: null, handedOff: false };
 	const preserveBackgroundDraft = (receipt: UiInputScope | void): void => {
 		// A handed-off first input owns this draft's fate (see deliverHandedOffInput).
 		if (kind !== 'new' || !receipt || preparing.handedOff || generation !== bridgeGeneration || store.getState().bridge !== bridge) return;
@@ -2480,10 +2481,15 @@ function prepareConversation(kind: SessionPreparation['kind'], options?: { cwd?:
 			if (receipt) preparing.receipt = receipt;
 			sessionOpenMetrics.rpc(request);
 			if (!currentSessionNavigation(bridge, request)) { preserveBackgroundDraft(receipt); return; }
-			if (!preparing.ready) {
+			// Another activation can publish ready while ours is queued. The creation
+			// receipt identifies the exact copy that should own this draft.
+			if (!preparing.ready || (receipt && !matchesCreatedSession(receipt, preparing.ready))) {
+				preparing.ready = null;
 				const widgetsBeforeSnapshot = preparing.widgetEvent;
 				const snapshot = await snapshotWithTimeout(bridge);
+				if (!currentSessionNavigation(bridge, request)) { preserveBackgroundDraft(receipt); return; }
 				if (!snapshot.sessionId || snapshot.status === 'error') throw new Error(snapshot.error ?? translate('store.agentNotReady'));
+				if (receipt && !matchesCreatedSession(receipt, snapshot)) throw new Error(translate('store.agentNotReady'));
 				preparing.ready = { ...snapshot, type: 'ready', sessionId: snapshot.sessionId };
 				// Preserve a matching update received while the snapshot was in flight.
 				if (preparing.widgetEvent === widgetsBeforeSnapshot || !preparing.widgetEvent
@@ -2491,12 +2497,14 @@ function prepareConversation(kind: SessionPreparation['kind'], options?: { cwd?:
 					preparing.widgetEvent = { type: 'extension-widgets', widgets: snapshot.extensionWidgets ?? [], sessionId: snapshot.sessionId, sessionPath: snapshot.sessionPath };
 				}
 			}
-			if (!currentSessionNavigation(bridge, request)) { preserveBackgroundDraft(receipt); return; }
-			// Choices made in the picker while preparing reach the runtime before the
-			// first input does; a rejected choice never fails the conversation itself.
-			const settingsFailure = await applyDeferredSettings(preparing);
-			preparing.settingsApplied = true;
-			if (!currentSessionNavigation(bridge, request)) { preserveBackgroundDraft(receipt); return; }
+			// A picker change can arrive even while the final snapshot is in flight.
+			const target = preparing.ready;
+			let settingsFailure: string | null = null;
+			while (pendingSessionSettings(preparing)) {
+				settingsFailure = await applyDeferredSettings(preparing, target);
+				if (!currentSessionNavigation(bridge, request)) { preserveBackgroundDraft(receipt); return; }
+			}
+			if (!preparing.ready || !matchesCreatedSession(target, preparing.ready)) throw new Error(translate('store.agentNotReady'));
 			sessionPreparation = null;
 			// Transfer input only after the backend has activated its real scope.
 			store.getState().handleEvent(preparing.ready);
@@ -3211,27 +3219,56 @@ function activePreparation(): SessionPreparation | null {
 		&& currentSessionNavigation(preparing.bridge, preparing.requestId) ? preparing : null;
 }
 
-/** Applies picker choices made during preparation; returns the first failure message, if any. */
-async function applyDeferredSettings(preparing: SessionPreparation): Promise<string | null> {
-	const { agentId, model, thinkingLevel } = preparing.deferred;
-	if (!agentId && !model && !thinkingLevel) return null;
+function matchesCreatedSession(target: UiNewSessionReceipt, actual: UiNewSessionReceipt): boolean {
+	return sameInputScope(target, actual) && (!target.sessionId || actual.sessionId === target.sessionId);
+}
+
+function pendingSessionSettings({ deferred, attempted }: SessionPreparation): DeferredSessionSettings | null {
+	// Changing the agent resets its model, changing the model can reset thinking.
+	if (deferred.agentId && deferred.agentId !== attempted.agentId) return deferred;
+	if (deferred.model && deferred.model !== attempted.model) return { model: deferred.model, thinkingLevel: deferred.thinkingLevel };
+	if (deferred.thinkingLevel && deferred.thinkingLevel !== attempted.thinkingLevel) return { thinkingLevel: deferred.thinkingLevel };
+	return null;
+}
+
+/** Consume one choice at a time. These setters target the active runtime, so
+ * navigation must leave all remaining choices for the scoped background input. */
+async function applyDeferredSettings(preparing: SessionPreparation, target: ReadyEvent): Promise<string | null> {
+	const { deferred, bridge } = preparing;
 	let failure: string | null = null;
-	// The agent comes first: it decides which model / thinking choices apply.
-	try { if (agentId) await preparing.bridge.setSessionAgent(agentId); }
-	catch (error) { failure = errorMessage(error); preparing.agentRejected = failure; }
-	try { if (model) await preparing.bridge.setModel(model.provider, model.id); }
-	catch (error) { failure ??= errorMessage(error); }
-	try { if (thinkingLevel) await preparing.bridge.setThinkingLevel(thinkingLevel); }
-	catch (error) { failure ??= errorMessage(error); }
+	let pending: DeferredSessionSettings | null;
+	while ((pending = pendingSessionSettings(preparing))) {
+		if (activePreparation() !== preparing) return null;
+		if (!preparing.ready || !matchesCreatedSession(target, preparing.ready)) throw new Error(translate('store.agentNotReady'));
+		const { agentId, model, thinkingLevel } = pending;
+		if (agentId) {
+			preparing.attempted = { agentId };
+			preparing.agentRejected = null;
+			try { await bridge.setSessionAgent(agentId); }
+			catch (error) { if (deferred.agentId === agentId) preparing.agentRejected = errorMessage(error); }
+		} else if (model) {
+			preparing.attempted = { agentId: deferred.agentId, model };
+			try { await bridge.setModel(model.provider, model.id); }
+			catch (error) { if (deferred.model === model) failure = errorMessage(error); }
+		} else if (thinkingLevel) {
+			preparing.attempted.thinkingLevel = thinkingLevel;
+			try { await bridge.setThinkingLevel(thinkingLevel); }
+			catch (error) { if (deferred.thinkingLevel === thinkingLevel) failure ??= errorMessage(error); }
+		}
+	}
+	if (activePreparation() !== preparing) return null;
 	// Model / thinking events are held back during preparation; the snapshot is
 	// the authoritative post-change state for the ready that goes live.
-	try {
-		const snapshot = await snapshotWithTimeout(preparing.bridge);
-		if (snapshot.sessionId && snapshot.status !== 'error' && preparing.ready && snapshot.sessionId === preparing.ready.sessionId) {
-			preparing.ready = { ...snapshot, type: 'ready', sessionId: snapshot.sessionId };
+	const snapshot = await snapshotWithTimeout(bridge).catch(() => null);
+	if (activePreparation() !== preparing) return null;
+	if (snapshot?.sessionId && snapshot.status !== 'error') {
+		if (!matchesCreatedSession(target, snapshot)) {
+			preparing.ready = null;
+			throw new Error(translate('store.agentNotReady'));
 		}
-	} catch { /* Keep the earlier ready; later model events still converge the picker. */ }
-	return failure;
+		preparing.ready = { ...snapshot, type: 'ready', sessionId: snapshot.sessionId };
+	}
+	return preparing.agentRejected ?? failure;
 }
 
 function conversationView(state: ChatState) {
@@ -3296,12 +3333,12 @@ async function deliverHandedOffInput(preparing: SessionPreparation, input: Prepa
 	try { await preparing.promise; } catch { /* A failed creation is reported below as an undelivered input. */ }
 	if (generation !== bridgeGeneration || store.getState().bridge !== bridge) return;
 	const receipt = preparing.receipt;
-	const deferred = preparing.settingsApplied ? {} : preparing.deferred;
+	const deferred = pendingSessionSettings(preparing) ?? {};
 	try {
 		if (!receipt?.sessionId || !receipt.sessionPath || !('submitInput' in bridge) || typeof bridge.submitInput !== 'function') {
 			throw new Error(translate('store.agentNotReady'));
 		}
-		if (preparing.settingsApplied && preparing.agentRejected) throw new Error(preparing.agentRejected);
+		if (preparing.agentRejected && !deferred.agentId) throw new Error(preparing.agentRejected);
 		const result = await bridge.submitInput({ id: input.id, sessionId: receipt.sessionId, text: input.text, behavior: input.behavior,
 			scope: { cwd: receipt.cwd, sessionId: receipt.sessionId, sessionPath: receipt.sessionPath },
 			attachments: input.attachments, ...(deferred.agentId ? { agentId: deferred.agentId } : {}), ...(deferred.model ? { model: deferred.model } : {}), ...(deferred.thinkingLevel ? { thinkingLevel: deferred.thinkingLevel } : {}) });

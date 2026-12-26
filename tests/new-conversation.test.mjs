@@ -224,6 +224,105 @@ test('picker choices made while preparing travel with a handed-off input instead
   assert.equal(host.submissions[0].thinkingLevel,'high');
 });
 
+test('switching projects during a model change leaves remaining picks with the original input', async () => {
+  const host = fixture(), changing = deferred(), calls = [];
+  quietSubmissions(host);
+  host.bridge.setModel = async () => { calls.push('model'); await changing.promise; };
+  host.bridge.setThinkingLevel = async () => { calls.push('thinking'); };
+  host.bridge.switchWorkspace = async cwd => host.publish(cwd, 'elsewhere');
+  const opening = useChatStore.getState().newSession();
+  await useChatStore.getState().setModel('other', 'picked');
+  await useChatStore.getState().setThinkingLevel('high');
+  const sending = useChatStore.getState().send('Keep my settings', undefined, [], 'mid-switch');
+  host.publish();
+  const scope = { cwd: standalone, sessionPath: `${standalone}/created.jsonl`, sessionId: 'created' };
+  host.activations[0].resolve(scope);
+  await tick();
+  assert.deepEqual(calls, ['model']);
+  await useChatStore.getState().switchWorkspace('C:/elsewhere');
+  changing.resolve();
+  await Promise.all([opening, sending]);
+  await tick();
+  assert.deepEqual(calls, ['model'], 'the active workspace must not receive the old thinking level');
+  assert.equal(host.submissions.length, 1);
+  assert.deepEqual(host.submissions[0].scope, scope);
+  assert.equal(host.submissions[0].thinkingLevel, 'high');
+  assert.equal(useChatStore.getState().sessionId, 'elsewhere');
+});
+
+test('a newer choice during the post-settings snapshot takes effect before the first input', async () => {
+  const host = fixture(), firstSnapshot = deferred(), calls = [];
+  let model;
+  host.bridge.setModel = async (_provider, id) => { calls.push(id); model = id; };
+  host.bridge.getAgentSnapshot = async () => model === 'first'
+    ? firstSnapshot.promise : { ...ready(), model, status: 'idle' };
+  const opening = useChatStore.getState().newSession();
+  await useChatStore.getState().setModel('provider', 'first');
+  host.publish();
+  host.activations[0].resolve();
+  await tick();
+  await useChatStore.getState().setModel('provider', 'latest');
+  const sending = useChatStore.getState().send('Use latest', undefined, [], 'latest-pick');
+  firstSnapshot.resolve({ ...ready(), model: 'first', status: 'idle' });
+  await Promise.all([opening, sending]);
+  assert.deepEqual(calls, ['first', 'latest']);
+  assert.equal(useChatStore.getState().model, 'latest');
+  assert.equal(host.submissions.length, 1);
+});
+
+test('an earlier ready for a same-id copy cannot redirect the first input away from the creation receipt', async () => {
+  const host = fixture();
+  host.bridge.getAgentSnapshot = async () => ({ ...ready(), status: 'idle' });
+  const opening = useChatStore.getState().newSession();
+  const sending = useChatStore.getState().send('New session only', undefined, [], 'scoped-new');
+  await tick();
+  useChatStore.getState().handleEvent({ ...ready(), sessionPath: `${standalone}/copy.jsonl` });
+  const scope = { cwd: standalone, sessionPath: `${standalone}/created.jsonl`, sessionId: 'created' };
+  host.activations[0].resolve(scope);
+  await Promise.all([opening, sending]);
+  assert.deepEqual(host.submissions.map(item => item.scope), [scope]);
+  assert.equal(useChatStore.getState().draftTransfer.to.sessionPath, scope.sessionPath);
+});
+
+test('a fallback snapshot for another session retains the draft without sending or applying settings', async () => {
+  const host = fixture(), calls = [];
+  host.bridge.getAgentSnapshot = async () => ({ ...ready(), sessionId: 'unexpected', status: 'idle' });
+  host.bridge.setModel = async () => { calls.push('model'); };
+  const opening = useChatStore.getState().newSession();
+  const draft = useChatStore.getState().sessionPreparation.draftScope;
+  await useChatStore.getState().setModel('provider', 'picked');
+  const sending = useChatStore.getState().send('Do not redirect', undefined, [], 'wrong-session');
+  host.activations[0].resolve({ cwd: standalone, sessionPath: `${standalone}/created.jsonl`, sessionId: 'created' });
+  await Promise.all([assert.rejects(opening), assert.rejects(sending)]);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(host.submissions, []);
+  assert.equal(useChatStore.getState().draftTransfer, null);
+  assert.deepEqual(useChatStore.getState().sessionPreparation.draftScope, draft);
+});
+
+test('a foreign snapshot after applying settings blocks delivery and keeps the choice for retry', async () => {
+  const host = fixture(), agents = [];
+  const scope = { cwd: standalone, sessionPath: `${standalone}/created.jsonl`, sessionId: 'created' };
+  host.bridge.setSessionAgent = async id => { agents.push(id); };
+  host.bridge.getAgentSnapshot = async () => ({ ...ready(), sessionPath: `${standalone}/copy.jsonl`, status: 'idle' });
+  const opening = useChatStore.getState().newSession();
+  await useChatStore.getState().selectAgent('pi');
+  const sending = useChatStore.getState().send('Use my agent', undefined, [], 'scoped-agent');
+  host.publish();
+  host.activations[0].resolve(scope);
+  await Promise.all([assert.rejects(opening), assert.rejects(sending)]);
+  assert.deepEqual(host.submissions, []);
+  assert.equal(useChatStore.getState().draftTransfer, null);
+
+  host.bridge.getAgentSnapshot = async () => ({ ...ready(), status: 'idle' });
+  const retry = useChatStore.getState().retryAgent();
+  await tick();
+  host.publish();
+  host.activations[1].resolve(scope);
+  await retry;
+  assert.deepEqual(agents, ['pi', 'pi']);
+});
+
 test('a handed-off input that cannot be delivered returns to its conversation draft', async () => {
   const host = fixture();
   host.bridge.submitInput = async () => { throw new Error('Session was unloaded'); };
@@ -408,7 +507,7 @@ test('a receipt remains recoverable when navigation changes during fallback snap
   await tick();
   host.bridge.switchWorkspace = async cwd => host.publish(cwd,'chosen');
   await useChatStore.getState().switchWorkspace('C:/chosen');
-  snapshot.resolve({...ready(),sequence:1,status:'idle',queuedCount:0});
+  snapshot.resolve({...ready('C:/chosen','chosen'),sequence:1,status:'idle',queuedCount:0});
   await opening;
   assert.equal(useChatStore.getState().sessionId,'chosen');
   assert.deepEqual(useChatStore.getState().backgroundDraftTransfers,[{requestId:preparation.requestId,from:preparation.draftScope,to:receipt}]);
