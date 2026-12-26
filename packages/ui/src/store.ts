@@ -20,7 +20,7 @@ import { mergeConversationRuns } from './conversationRuns.ts';
 import { operationFeedback } from './operationFeedback.ts';
 import { detectMessageProject, getProjectAutoAssignEnabled, projectPathCandidates } from './projectAutoAssign.ts';
 import { sidebarProjectPaths, sidebarWorkspaceKey } from './sidebarOrganization.ts';
-import { getLoadedSessions, replaceLoadedSession } from './loadedSessions.ts';
+import { getLoadedSessions, removeLoadedSession, replaceLoadedSession } from './loadedSessions.ts';
 import { readModelCatalogCache, writeModelCatalogCache, type ModelCatalogSnapshot } from './modelCatalogCache.ts';
 import { buildSideQuestionContext } from './sideQuestionContext.ts';
 import type { UiAgentError, UiSideQuestion } from '@pidesktop/shared';
@@ -1499,8 +1499,7 @@ modelProviders: [...get().modelProviders],
 			removed = true;
 			if (get().bridge !== bridge) return;
 			forgetDeletedDrafts(new Set([path]), get().forgetLiveDrafts);
-			// Deleted conversations must not resurface from the keep-warm cache.
-			sessionConversationPreviews.delete(path);
+			forgetDeletedSession(bridge, path);
 			set((state) => {
 				const remaining = state.pendingSessionMoves.filter((move) => move.sourcePath !== path);
 				return remaining.length === state.pendingSessionMoves.length ? {} : { pendingSessionMoves: remaining };
@@ -1571,7 +1570,7 @@ modelProviders: [...get().modelProviders],
 				deletedWorkspaces.add(workspace);
 				sessionListRequests.set(workspace, (sessionListRequests.get(workspace) ?? 0) + 1);
 			}
-			sessionConversationPreviews.delete(path);
+			forgetDeletedSession(bridge, path);
 		};
 		let candidates = targets;
 		try {
@@ -3763,6 +3762,14 @@ interface SessionConversationPreview {
 const sessionConversationPreviews = new Map<string, SessionConversationPreview>();
 const SESSION_PREVIEW_TTL_MS = 60_000;
 const SESSION_PREVIEW_LIMIT = 8;
+
+/** A confirmed deletion also retires the saved Ctrl+Tab entry and its agent pin. */
+function forgetDeletedSession(bridge: AgentBridge, path: string): void {
+	sessionConversationPreviews.delete(path);
+	if (!getLoadedSessions().main.some(entry => entry.path === path)) return;
+	removeLoadedSession(path);
+	void bridge.unloadSession?.(path).catch(() => undefined);
+}
 
 /** Capture the conversation being left so a quick switch back paints instantly. */
 function stashSessionConversationPreview(): void {

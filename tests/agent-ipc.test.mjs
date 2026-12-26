@@ -45,7 +45,10 @@ const stubs = {
       return globalThis.__ipcAgent;
     }
   `,
-  './updateService': 'export const updateService = { stop() {}, setAutoInstallSource: async () => {}, getState: () => ({ phase: "idle" }) };',
+  './updateService': `export const updateService = {
+    stop() {}, setAutoInstallSource() {}, getState: () => ({ phase: "idle" }),
+    async autoInstallChanged(enabled) { globalThis.__ipcAutoInstallChanged?.(enabled); },
+  };`,
   './workbenchIpc': `
     export const registerWorkbenchIpc = () => globalThis.__ipcWorkbench ?? ({ reset: async () => {}, dispose: async () => {} });
   `,
@@ -84,6 +87,32 @@ function createIpcWindow() {
   });
   return win;
 }
+
+test('desktop settings notify the updater on both preference transitions after saving, without replay on unrelated writes', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-update-preference-'));
+  const main = createIpcWindow(), changes = [];
+  globalThis.__ipcUserData = root;
+  globalThis.__ipcWindows = [main];
+  globalThis.__ipcHandlers = new Map();
+  globalThis.__ipcAgent = { onEvent() {}, onBackgroundActivity() {}, async dispose() {} };
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?update-preference');
+  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  t.after(async () => {
+    await ipc.disposeServices();
+    delete globalThis.__ipcAutoInstallChanged;
+    delete globalThis.__ipcWindows;
+    await rm(root, { recursive: true });
+  });
+  ipc.registerIpc({ getDialogWindow: () => main });
+  const event = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
+  const save = patch => globalThis.__ipcHandlers.get(IPC_CHANNELS.desktopSettingsSet)(event, patch);
+  globalThis.__ipcAutoInstallChanged = enabled => changes.push([enabled, ipc.readCurrentDesktopSettings().autoInstallUpdates]);
+  await save({ autoInstallUpdates: true });
+  await save({ notificationsEnabled: false });
+  await save({ autoInstallUpdates: true });
+  await save({ autoInstallUpdates: false });
+  assert.deepEqual(changes, [[true, true], [false, false]]);
+});
 
 test('provider usage changes and resets notify cloud sync only after a successful write', async (t) => {
   const main = createIpcWindow();

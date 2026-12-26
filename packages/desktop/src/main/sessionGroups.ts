@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { isAbsolute, resolve } from 'node:path';
 import type { UiSessionGroup, UiSidebarGroupChange } from '@pidesktop/shared';
+import { normalizeSessionPath } from './sessionPaths';
 import { backupCorruptStateFileAsync, CorruptStateFileError, readStateFileAsync, writeStateFileAsync } from './stateFiles';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -39,6 +41,21 @@ function isSessionGroups(value: unknown): value is UiSessionGroup[] {
 	return true;
 }
 
+/** Older versions validated resolved paths but saved the original spelling.
+ * Prefer an exact, already visible membership when an older alias also exists. */
+function normalizeMembership(groups: UiSessionGroup[]): UiSessionGroup[] {
+	const paths = new Set(groups.flatMap(group => group.sessionPaths));
+	for (const group of groups) {
+		group.sessionPaths = group.sessionPaths.flatMap(path => {
+			const normalized = isAbsolute(path) ? resolve(path) : path;
+			if (normalized !== path && paths.has(normalized)) return [];
+			paths.add(normalized);
+			return [normalized];
+		});
+	}
+	return groups;
+}
+
 function normalizeChange(value: unknown): UiSidebarGroupChange {
 	if (!isRecord(value)) throw new Error('分组更新参数无效');
 	if (value.type === 'create' || value.type === 'rename') {
@@ -52,11 +69,11 @@ function normalizeChange(value: unknown): UiSidebarGroupChange {
 		return { type: 'delete', id: value.id };
 	}
 	if (value.type === 'move-session') {
-		if (!isSessionPath(value.sessionPath)) throw new Error('会话路径无效');
+		const sessionPath = normalizeSessionPath(value.sessionPath);
 		if (value.groupId !== null && !isId(value.groupId)) throw new Error('分组编号无效');
 		const index = value.index;
 		if (index !== undefined && index !== null && (typeof index !== 'number' || !Number.isInteger(index) || index < 0)) throw new Error('分组位置无效');
-		return { type: 'move-session', sessionPath: value.sessionPath, groupId: value.groupId, index: typeof index === 'number' ? index : undefined };
+		return { type: 'move-session', sessionPath, groupId: value.groupId, index: typeof index === 'number' ? index : undefined };
 	}
 	if (value.type === 'reorder-groups') {
 		if (!Array.isArray(value.ids) || value.ids.length === 0 || !value.ids.every((id: unknown) => isId(id))) throw new Error('分组顺序无效');
@@ -89,7 +106,7 @@ export class SessionGroupService {
 	}
 
 	private async read(): Promise<UiSessionGroup[]> {
-		try { return await readStateFileAsync(this.path, () => [], isSessionGroups); }
+		try { return normalizeMembership(await readStateFileAsync(this.path, () => [], isSessionGroups)); }
 		catch (error) {
 			if (!(error instanceof CorruptStateFileError)) throw error;
 			const backup = await backupCorruptStateFileAsync(this.path);
@@ -104,7 +121,8 @@ export class SessionGroupService {
 	 * beside the copy until commit or rollback removes exactly one of them. */
 	copyMembership(source: string, target: string): Promise<UiSessionGroup[]> {
 		return this.enqueue(async () => {
-			if (!isSessionPath(source) || !isSessionPath(target)) throw new Error('会话路径无效');
+			source = normalizeSessionPath(source);
+			target = normalizeSessionPath(target);
 			const groups = await this.read();
 			if (groups.some(group => group.sessionPaths.includes(target))) return groups;
 			for (const group of groups) {
@@ -125,7 +143,7 @@ export class SessionGroupService {
 
 	/** Drops multiple deleted sessions from every group in a single state write. */
 	removeSessions(paths: Iterable<string>): Promise<UiSessionGroup[]> {
-		const targets = new Set(paths);
+		const targets = new Set(Array.from(paths, normalizeSessionPath));
 		if (!targets.size) return this.list();
 		return this.enqueue(async () => {
 			const groups = await this.read();

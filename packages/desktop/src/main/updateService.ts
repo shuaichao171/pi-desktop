@@ -75,11 +75,13 @@ class UpdateService {
 	private updaterPromise: Promise<Updater> | null = null;
 	private checkPromise: Promise<UiUpdateState> | null = null;
 	private checkAttempt: CheckAttempt | null = null;
-	private notesVersion: string | null = null;
+	private notesRequest: { version: string } | null = null;
 	private firstCheck: ReturnType<typeof setTimeout> | null = null;
 	private interval: ReturnType<typeof setInterval> | null = null;
 	private beforeInstall: (() => Promise<void>) | null = null;
 	private autoInstallSource: (() => boolean) | null = null;
+	/** Only preference-driven requests can be withdrawn by toggling the setting off. */
+	private automaticInstallRequested = false;
 	private stopped = false;
 	private installing = false;
 	private servicesClosedForInstall = false;
@@ -96,6 +98,18 @@ class UpdateService {
 	setBeforeInstall(callback: () => Promise<void>): void { this.beforeInstall = callback; }
 	/** Periodic checks consult this to decide whether they chain into download + silent install. */
 	setAutoInstallSource(source: () => boolean): void { this.autoInstallSource = source; }
+
+	/** Apply a saved preference even while metadata or a download is in flight. */
+	async autoInstallChanged(enabled: boolean): Promise<void> {
+		if (!this.feedUrl || this.stopped || this.installing || this.servicesClosedForInstall) return;
+		if (!enabled) {
+			if (this.automaticInstallRequested) this.publish({ installRequested: false });
+			return;
+		}
+		if (this.state.availableVersion) await this.install(true);
+		else await this.check(true);
+	}
+
 	start(): void {
 		if (!this.feedUrl || this.servicesClosedForInstall || this.firstCheck || this.interval) return;
 		this.stopped = false;
@@ -124,6 +138,8 @@ class UpdateService {
 		// Ordinary quit can overlap a metadata request or download. Retire its
 		// callbacks without interrupting an installation already closing services.
 		this.stopped = true;
+		this.notesRequest = null;
+		this.automaticInstallRequested = false;
 		if (this.checkAttempt) this.checkAttempt.failed = true;
 		if (this.feedUrl && !this.installing && !this.servicesClosedForInstall) {
 			this.state = { phase: 'idle', currentVersion: this.state.currentVersion };
@@ -131,6 +147,7 @@ class UpdateService {
 	}
 
 	private publish(patch: Partial<UiUpdateState>): void {
+		if (patch.installRequested === false) this.automaticInstallRequested = false;
 		this.state = { ...this.state, ...patch };
 		for (const win of BrowserWindow.getAllWindows()) {
 			if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(IPC_CHANNELS.updateStateChanged, this.getState());
@@ -190,10 +207,10 @@ class UpdateService {
 
 	/** Best-effort changelog for the hover hint; GitHub feeds publish it as the release body. */
 	private async fetchReleaseNotes(version: string): Promise<void> {
-		if (!this.feedUrl || !isGitHubReleaseFeedUrl(this.feedUrl) || this.notesVersion === version || this.state.releaseNotes?.trim()) return;
-		this.notesVersion = version;
+		if (!this.feedUrl || !isGitHubReleaseFeedUrl(this.feedUrl) || this.notesRequest?.version === version || this.state.releaseNotes?.trim()) return;
 		const feed = this.feedUrl.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/releases\//);
 		if (!feed) return;
+		const request = this.notesRequest = { version };
 		try {
 			const response = await net.fetch(`https://api.github.com/repos/${feed[1]}/${feed[2]}/releases/tags/v${encodeURIComponent(version)}`, {
 				headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'pi-desktop-update-check' },
@@ -204,23 +221,30 @@ class UpdateService {
 			if (!data || typeof data !== 'object') return;
 			const release = data as { body?: unknown; published_at?: unknown };
 			const notes = typeof release.body === 'string' ? release.body.replace(/\0/g, '').slice(0, 20_000) : undefined;
-			if (!notes || this.state.availableVersion !== version) return;
+			if (!notes?.trim() || this.notesRequest !== request || this.state.availableVersion !== version || this.state.releaseNotes?.trim()) return;
 			const date = typeof release.published_at === 'string' ? release.published_at : undefined;
-			this.publish({ releaseNotes: notes, ...(date ? { releaseDate: date } : {}) });
+			this.publish({ releaseNotes: notes, ...(date && !this.state.releaseDate ? { releaseDate: date } : {}) });
 		} catch {
 			// Notes are optional decoration; update flows continue without them.
+		} finally {
+			if (this.notesRequest === request) this.notesRequest = null;
 		}
 	}
 
 	/** Downloads the previously found update after a download/install click or the auto-install preference. */
 	private async startDownload(): Promise<void> {
 		const attempt = this.checkAttempt;
+		const automatic = this.automaticInstallRequested;
 		this.publish({ phase: 'downloading', progressPercent: 0, error: undefined });
 		try {
 			// Never let the startup cleanup race a download writing into the same "pending" folder.
 			await this.cacheCleanup;
 			const updater = await this.getUpdater();
 			if (attempt !== this.checkAttempt || !this.acceptsUpdateEvents() || this.state.phase !== 'downloading') return;
+			if (automatic && !this.state.installRequested) {
+				this.publish({ phase: 'available', progressPercent: undefined });
+				return;
+			}
 			await updater.downloadUpdate();
 		} catch (error) {
 			// 同一次失败可能先触发 error 事件、稍后才拒绝 Promise；旧下载不能取消已经开始的新重试。
@@ -256,6 +280,7 @@ class UpdateService {
 			});
 			updater.on('update-available', (info) => {
 				if (this.acceptsUpdateEvents() && ['checking', 'available', 'downloading'].includes(this.state.phase)) {
+					if (this.state.phase === 'downloading' && info.version !== this.state.availableVersion) return;
 					// downloadUpdate() re-emits this event mid-download; keep that phase.
 					if (this.state.phase !== 'downloading') this.publish({ phase: 'available', ...this.releaseMetadata(info), progressPercent: undefined });
 					else this.publish(this.releaseMetadata(info));
@@ -274,6 +299,7 @@ class UpdateService {
 			});
 			updater.on('update-downloaded', (info) => {
 				if (!this.acceptsUpdateEvents() || !['checking', 'downloading'].includes(this.state.phase)) return;
+				if (this.state.phase === 'downloading' && info.version !== this.state.availableVersion) return;
 				this.publish({ phase: 'ready', ...this.releaseMetadata(info), progressPercent: 100, error: undefined });
 				if (this.state.installRequested) void this.installReadyUpdate().catch(() => { /* Error state is published by installation. */ });
 			});
@@ -292,7 +318,14 @@ class UpdateService {
 
 	async check(autoInstall = false): Promise<UiUpdateState> {
 		if (!this.feedUrl || this.stopped || this.installing || this.servicesClosedForInstall || this.state.phase === 'ready' || this.state.phase === 'downloading') return this.getState();
-		if (this.checkPromise) return this.checkPromise;
+		if (this.checkPromise) {
+			if (autoInstall && this.state.phase === 'checking' && !this.state.installRequested) {
+				this.automaticInstallRequested = true;
+				this.publish({ installRequested: true });
+			}
+			return this.checkPromise;
+		}
+		if (autoInstall && !this.state.installRequested) this.automaticInstallRequested = true;
 		const attempt: CheckAttempt = { failed: false };
 		this.checkAttempt = attempt;
 		this.checkPromise = (async () => {
@@ -339,7 +372,9 @@ class UpdateService {
 		if (this.state.phase === 'available' && !this.state.installRequested) await this.startDownload();
 	}
 
-	async install(): Promise<void> {
+	async install(automatic = false): Promise<void> {
+		// An explicit click during an automatic transfer owns the request from now on.
+		if (!automatic) this.automaticInstallRequested = false;
 		if (this.installing || this.state.installRequested) return;
 		if (this.servicesClosedForInstall) throw new Error(this.state.error || 'Restart the app before retrying.');
 		if (this.stopped) return;
@@ -348,6 +383,7 @@ class UpdateService {
 		if (phase !== 'ready' && phase !== 'downloading' && phase !== 'available' && !(['checking', 'error'].includes(phase) && this.state.availableVersion)) {
 			throw new Error('No available update is ready to install.');
 		}
+		this.automaticInstallRequested = automatic;
 		this.publish({ installRequested: true });
 		if (phase === 'ready') await this.installReadyUpdate();
 		else if (phase === 'available') await this.startDownload();

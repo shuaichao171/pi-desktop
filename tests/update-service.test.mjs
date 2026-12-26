@@ -16,7 +16,7 @@ registerHooks({
     if (specifier === 'electron') source = `
       export const app = { isPackaged: true, getVersion: () => '0.1.0' };
       export const BrowserWindow = { getAllWindows: () => [] };
-      export const net = { fetch: async () => ({ ok: false }) };
+      export const net = { fetch: async () => globalThis.__testReleaseNotes?.() ?? { ok: false } };
     `;
     if (specifier === 'electron-updater') source = 'export const autoUpdater = globalThis.__testUpdater;';
     if (specifier === './appLocale') source = "export const getAppLocale = () => globalThis.__testUpdateLocale ?? 'en-US';";
@@ -212,6 +212,31 @@ test('release metadata accepts inline notes and clears them when a different ver
     await service.check();
     assert.equal(service.getState().releaseNotes, '## 0.3.0\nDownload progress');
   } finally { service.stop(); }
+});
+
+test('release notes retry after a failed lookup without overwriting newer inline metadata', async () => {
+  const service = createService('https://github.com/example/fixture/releases/latest/download/');
+  const delayed = deferred();
+  let lookups = 0;
+  const info = { version: '0.2.0' };
+  updater.checkForUpdates = async () => { updater.emit('update-available', info); return {}; };
+  globalThis.__testReleaseNotes = async () => ++lookups === 1 ? { ok: false } : delayed.promise;
+  try {
+    await service.check();
+    await flush();
+    assert.equal(service.getState().releaseNotes, undefined);
+    await service.check();
+    assert.equal(lookups, 2);
+    await service.check();
+    assert.equal(lookups, 2, 'a slow request is shared by checks of the same version');
+    info.releaseNotes = 'Current inline notes';
+    info.releaseDate = '2026-12-01T00:00:00Z';
+    await service.check();
+    delayed.resolve({ ok: true, text: async () => JSON.stringify({ body: 'Old notes', published_at: '2026-10-01T00:00:00Z' }) });
+    await flush();
+    assert.equal(service.getState().releaseNotes, info.releaseNotes);
+    assert.equal(service.getState().releaseDate, info.releaseDate);
+  } finally { delayed.resolve({ ok: false }); delete globalThis.__testReleaseNotes; service.stop(); }
 });
 
 test('clicking during download installs once and ignores duplicate clicks and stale progress', async () => {
@@ -418,6 +443,107 @@ test('an installer error during shutdown prevents a later installer invocation',
     assert.equal(service.getState().installRequested, false);
     assert.match(service.getState().error, /Restart the app/);
   } finally { shutdown.resolve(); service.stop(); }
+});
+
+test('enabling auto-install during the initial check joins that request and installs exactly once', async () => {
+  const service = createService(), gate = deferred(), calls = [];
+  service.setBeforeInstall(async () => { calls.push('shutdown'); });
+  updater.quitAndInstall = () => calls.push('install');
+  updater.checkForUpdates = async () => {
+    calls.push('check');
+    await gate.promise;
+    updater.emit('update-available', { version: '0.2.0' });
+    return {};
+  };
+  updater.downloadUpdate = async () => {
+    calls.push('download');
+    updater.emit('update-downloaded', { version: '0.2.0' });
+  };
+  try {
+    const initial = service.check();
+    await flush();
+    const enabled = service.autoInstallChanged(true);
+    gate.resolve();
+    await Promise.all([initial, enabled]);
+    await flush();
+    assert.deepEqual(calls, ['check', 'download', 'shutdown', 'install']);
+  } finally { gate.resolve(); service.stop(); }
+});
+
+for (const stage of ['metadata', 'cache', 'transfer']) test(`disabling auto-install during ${stage} keeps the app running until an explicit click`, async () => {
+  const service = createService(), gate = deferred(), calls = [];
+  let enabled = true;
+  service.setAutoInstallSource(() => enabled);
+  service.setBeforeInstall(async () => { calls.push('shutdown'); });
+  updater.quitAndInstall = () => calls.push('install');
+  updater.checkForUpdates = async () => {
+    if (stage === 'metadata') await gate.promise;
+    updater.emit('update-available', { version: '0.2.0' });
+    return {};
+  };
+  if (stage === 'cache') service.cacheCleanup = gate.promise;
+  updater.downloadUpdate = async () => {
+    calls.push('download');
+    await gate.promise;
+    updater.emit('update-downloaded', { version: '0.2.0' });
+  };
+  try {
+    const checking = service.check(true);
+    await flush();
+    enabled = false;
+    await service.autoInstallChanged(enabled);
+    gate.resolve();
+    await checking;
+    await flush();
+    assert.deepEqual(calls, stage === 'transfer' ? ['download'] : []);
+    assert.equal(service.getState().phase, stage === 'transfer' ? 'ready' : 'available');
+    assert.equal(service.getState().installRequested, false);
+    await service.install();
+    await flush();
+    assert.deepEqual(calls, ['download', 'shutdown', 'install']);
+  } finally { gate.resolve(); service.stop(); }
+});
+
+test('a preference change cannot revoke an explicit install during the same transfer', async () => {
+  const service = createService(), calls = [];
+  service.setBeforeInstall(async () => { calls.push('shutdown'); });
+  updater.quitAndInstall = () => calls.push('install');
+  updater.checkForUpdates = async () => { updater.emit('update-available', { version: '0.2.0' }); return {}; };
+  updater.downloadUpdate = async () => { calls.push('download'); };
+  try {
+    await service.check();
+    await service.install();
+    await service.autoInstallChanged(true);
+    await service.autoInstallChanged(false);
+    updater.emit('update-downloaded', { version: '0.2.0' });
+    await flush();
+    assert.deepEqual(calls, ['download', 'shutdown', 'install']);
+  } finally { service.stop(); }
+});
+
+test('a late download completion for another version cannot silently install it during a retry', async () => {
+  const service = createService(), calls = [];
+  let version = '0.2.0';
+  service.setBeforeInstall(async () => { calls.push('shutdown'); });
+  updater.quitAndInstall = () => calls.push('install');
+  updater.checkForUpdates = async () => { updater.emit('update-available', { version }); return {}; };
+  updater.downloadUpdate = async () => {};
+  try {
+    await service.check();
+    await service.download();
+    updater.emit('error', new Error('interrupted'));
+    version = '0.3.0';
+    await service.install();
+    updater.emit('update-available', { version: '0.2.0' });
+    updater.emit('update-downloaded', { version: '0.2.0' });
+    await flush();
+    assert.deepEqual(calls, []);
+    assert.equal(service.getState().phase, 'downloading');
+    assert.equal(service.getState().availableVersion, version);
+    updater.emit('update-downloaded', { version });
+    await flush();
+    assert.deepEqual(calls, ['shutdown', 'install']);
+  } finally { service.stop(); }
 });
 
 test('ordinary shutdown prevents pending checks and downloads from starting an installation', async () => {

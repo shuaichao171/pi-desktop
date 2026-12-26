@@ -1,4 +1,4 @@
-import { commitSessionNavigation, createSessionNavigationHistory, planSessionNavigation, reconcileSessionNavigation, recordSessionVisit, sameSessionNavigationTarget, type SessionNavigationHistory, type SessionNavigationTarget } from './sessionNavigationHistory.ts';
+import { commitSessionNavigation, createSessionNavigationHistory, forgetSessionVisits, planSessionNavigation, reconcileSessionNavigation, recordSessionVisit, sameSessionNavigationTarget, type SessionNavigationHistory, type SessionNavigationTarget } from './sessionNavigationHistory.ts';
 
 export interface SessionNavigationSource {
 	owner: unknown;
@@ -36,6 +36,7 @@ export class SessionNavigationController {
 	private owner: unknown;
 	private observedIntent: number;
 	private operation: NavigationOperation | null = null;
+	private readonly pendingDeletions = new Set<string>();
 	private recordingTimer: ReturnType<typeof setTimeout> | null = null;
 	private snapshot: SessionNavigationSnapshot = { history: createSessionNavigationHistory(), navigating: false, error: null };
 
@@ -51,7 +52,23 @@ export class SessionNavigationController {
 	goBack = (): Promise<void> => this.navigate(-1);
 	goForward = (): Promise<void> => this.navigate(1);
 
+	forgetDeletedSessions = (paths: readonly string[]): void => {
+		if (!paths.length) return;
+		// Only flush a replacement for the deleted active session. Other visits
+		// can still be the intermediate restore of a workspace→session switch.
+		const { entries, cursor } = this.snapshot.history;
+		const currentPath = entries[cursor]?.sessionPath;
+		if (currentPath && paths.includes(currentPath)) this.recordCurrentVisit();
+		for (const path of paths) this.pendingDeletions.add(path);
+		if (!this.operation) this.publish(this.snapshot);
+	};
+
 	private publish(snapshot: SessionNavigationSnapshot): void {
+		// An in-flight transaction still needs its original cursor for commit or rollback.
+		if (!snapshot.navigating && this.pendingDeletions.size) {
+			snapshot = { ...snapshot, history: forgetSessionVisits(snapshot.history, this.pendingDeletions) };
+			this.pendingDeletions.clear();
+		}
 		this.snapshot = snapshot;
 		for (const listener of this.listeners) listener();
 	}

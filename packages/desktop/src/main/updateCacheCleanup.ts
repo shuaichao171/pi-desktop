@@ -1,4 +1,4 @@
-import { readFile, rm } from 'node:fs/promises';
+import { lstat, readFile, readdir, rmdir, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -59,13 +59,33 @@ export async function windowsUpdaterCacheDir(resourcesPath: string): Promise<str
  */
 export async function removeInstalledPendingUpdate(cacheDir: string, currentVersion: string): Promise<boolean> {
 	const pendingDir = join(cacheDir, 'pending');
+	const metadata = join(pendingDir, 'update-info.json');
+	let info: string;
 	let fileName: unknown;
-	try { fileName = (JSON.parse(await readFile(join(pendingDir, 'update-info.json'), 'utf8')) as { fileName?: unknown }).fileName; }
-	catch { return false; }
+	try {
+		if (!(await lstat(pendingDir)).isDirectory()) return false;
+		info = await readFile(metadata, 'utf8');
+		fileName = JSON.parse(info)?.fileName;
+	} catch { return false; }
 	if (typeof fileName !== 'string') return false;
 	const pendingVersion = versionFromInstallerName(fileName);
 	const order = pendingVersion ? compareVersions(pendingVersion, currentVersion) : null;
 	if (order === null || order > 0) return false;
-	await rm(pendingDir, { recursive: true, force: true, maxRetries: 2 });
+	// Another app instance can start a download while the previous manifest
+	// is still present. Leave mixed caches alone and never remove a new arrival.
+	const entries = await readdir(pendingDir, { withFileTypes: true });
+	const expected = new Set([fileName, 'update-info.json', 'current.blockmap']);
+	if (!entries.some(entry => entry.name === fileName)
+		|| entries.some(entry => !entry.isFile() || !expected.has(entry.name))
+		|| await readFile(metadata, 'utf8') !== info) return false;
+	await unlink(join(pendingDir, fileName));
+	if (await readFile(metadata, 'utf8') !== info) return true;
+	if (entries.some(entry => entry.name === 'current.blockmap')) await unlink(join(pendingDir, 'current.blockmap'));
+	await unlink(metadata);
+	try { await rmdir(pendingDir); }
+	catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code !== 'ENOTEMPTY' && code !== 'ENOENT') throw error;
+	}
 	return true;
 }

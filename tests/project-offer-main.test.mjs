@@ -1,6 +1,6 @@
 // 识别项目目录（主进程 / agent 侧）：消息里的路径解析成可作为项目的目录；会话转移时把记录复制到目标项目。
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, parse } from 'node:path';
 import { test } from 'node:test';
@@ -19,6 +19,28 @@ test('candidates resolve to the first existing folder outside the conversation s
 		assert.equal(await resolveProjectCandidate(['relative/path', 42, ''], []), null);
 		assert.equal(await resolveProjectCandidate('not-an-array', []), null);
 	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a linked conversation storage folder excludes both its displayed and physical paths', async t => {
+	const base = realpathSync.native(tmpdir());
+	const root = mkdtempSync(join(base, 'pi-project-candidate-link-'));
+	const storage = join(root, 'chats'), link = join(root, 'linked-chats'), temp = join(storage, 'chat-1');
+	t.after(() => {
+		assert.equal(dirname(root), base);
+		if (existsSync(link)) {
+			assert.ok(lstatSync(link).isSymbolicLink());
+			unlinkSync(link);
+		}
+		for (const directory of [temp, storage, root]) {
+			if (existsSync(directory)) rmdirSync(directory);
+		}
+		assert.equal(existsSync(root), false);
+	});
+	mkdirSync(temp, { recursive: true });
+	symlinkSync(storage, link, process.platform === 'win32' ? 'junction' : 'dir');
+	const excluded = [link, join(link, 'chat-1'), join(root, 'missing')];
+	assert.equal(await resolveProjectCandidate([link, join(link, 'chat-1'), temp], excluded), null);
+	assert.equal(await resolveProjectCandidate([temp, root], excluded), root, 'keep looking for an unrelated project');
 });
 
 test('relocating copies the whole transcript into the target project with the new cwd', async () => {

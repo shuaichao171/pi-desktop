@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { operationFeedback } from '../packages/ui/src/operationFeedback.ts';
-import { deleteSessionsInBackground } from '../packages/ui/src/sessionBulkDelete.ts';
+import { deleteSessionInBackground, deleteSessionsInBackground, subscribeSessionDeleteSettled } from '../packages/ui/src/sessionBulkDelete.ts';
+import { addLoadedSession, getLoadedSessions, removeLoadedSession } from '../packages/ui/src/loadedSessions.ts';
 import { useChatStore } from '../packages/ui/src/store.ts';
 
 // The archive view aggregates conversations across every workspace, so the
@@ -45,6 +46,53 @@ function installBridge(rowsByWorkspace) {
 beforeEach(() => {
   useChatStore.setState(useChatStore.getInitialState(), true);
   for (const notice of operationFeedback.getSnapshot()) operationFeedback.dismiss(notice.id);
+});
+
+test('only confirmed deletions leave the loaded list and notify history, including partial batches and retries', async t => {
+  const [a, b, c] = ['a', 'b', 'c'].map(id => row(PROJECT_A, id));
+  const unloaded = [], settled = [];
+  const single = Promise.withResolvers();
+  const bridge = {
+    deleteSession: () => single.promise,
+    deleteSessionsBatch: async () => ({ deleted: [a.path], failed: { [b.path]: 'locked' }, skipped: { [c.path]: 'restored' } }),
+    unloadSession: async path => { unloaded.push(path); },
+    listSessions: async () => [b, c],
+  };
+  useChatStore.setState({ bridge, cwd: PROJECT_A, sessions: [a, b, c], sessionsByWorkspace: { [PROJECT_A]: [a, b, c] } });
+  for (const entry of [a, b, c]) addLoadedSession({ cwd: PROJECT_A, path: entry.path });
+  const loaded = () => getLoadedSessions().main.map(entry => entry.path);
+  t.after(subscribeSessionDeleteSettled(paths => settled.push(paths)));
+  t.after(() => { for (const path of loaded()) removeLoadedSession(path); });
+  await deleteSessionsInBackground({ targets: [a, b, c].map(({ path, name }) => ({ path, title: name })) });
+  assert.deepEqual(loaded(), [b.path, c.path]);
+  assert.deepEqual(unloaded, [a.path]);
+  assert.deepEqual(settled, [[a.path]]);
+  const failed = deleteSessionInBackground({ path: b.path, successText: 'deleted' });
+  assert.deepEqual(loaded(), [b.path, c.path], 'optimistic row hiding must not invalidate navigation targets');
+  single.reject(new Error('locked'));
+  assert.equal(await failed, false);
+  assert.deepEqual(settled, [[a.path], []]);
+  assert.deepEqual(loaded(), [b.path, c.path]);
+  bridge.deleteSession = async () => {};
+  await operationFeedback.getSnapshot().find(notice => notice.id === 'session-delete:' + b.path).retry();
+  assert.deepEqual(loaded(), [c.path]);
+  assert.deepEqual(unloaded, [a.path, b.path]);
+  assert.deepEqual(settled, [[a.path], [], [b.path]]);
+});
+
+test('a deletion completing on a previous bridge cannot clear a new owner’s navigation targets', async t => {
+  const item = row(PROJECT_A, 'same');
+  const pending = Promise.withResolvers();
+  useChatStore.setState({ bridge: { deleteSession: () => pending.promise }, cwd: PROJECT_A });
+  addLoadedSession({ cwd: PROJECT_A, path: item.path });
+  t.after(() => removeLoadedSession(item.path));
+  const events = [];
+  t.after(subscribeSessionDeleteSettled(paths => events.push(paths)));
+  const deleting = deleteSessionInBackground({ path: item.path, successText: 'deleted' });
+  useChatStore.setState({ bridge: {} });
+  pending.resolve(); await deleting;
+  assert.deepEqual(events, []);
+  assert.deepEqual(getLoadedSessions().main.map(entry => entry.path), [item.path]);
 });
 
 test('archive-only deletion forwards its condition and reports late restorations without offering retry', async () => {

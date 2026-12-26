@@ -30,6 +30,18 @@ export function recordSessionVisit(history: SessionNavigationHistory, target: Se
 	return { entries, cursor: entries.length - 1 };
 }
 
+/** Preserve the current visit and both directions while coalescing stops made adjacent by deletion. */
+export function forgetSessionVisits(history: SessionNavigationHistory, deleted: ReadonlySet<string>): SessionNavigationHistory {
+	const entries: SessionNavigationTarget[] = [];
+	let cursor = -1;
+	for (const [index, entry] of history.entries.entries()) {
+		if (entry.sessionPath && deleted.has(entry.sessionPath)) continue;
+		if (!sameSessionNavigationTarget(entries.at(-1), entry)) entries.push(entry);
+		if (index <= history.cursor) cursor = entries.length - 1;
+	}
+	return { entries, cursor: entries.length ? Math.max(0, cursor) : -1 };
+}
+
 /** Planning never advances the cursor: only a verified successful visit can commit it. */
 export function planSessionNavigation(history: SessionNavigationHistory, direction: -1 | 1): { cursor: number; target: SessionNavigationTarget } | null {
 	const cursor = history.cursor + direction;

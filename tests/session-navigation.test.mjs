@@ -186,3 +186,64 @@ test('an immediate back shortcut flushes the current visit before planning its d
   assert.deepEqual(f.controller.getSnapshot().history.entries, [a, b, c]);
   assert.equal(f.controller.getSnapshot().history.cursor, 1);
 });
+
+test('deleting the previous conversation leaves Back able to reach the preceding live conversation', async t => {
+  const { useChatStore } = await import('../packages/ui/src/store.ts');
+  const { deleteSessionInBackground, subscribeSessionDeleteSettled } = await import('../packages/ui/src/sessionBulkDelete.ts');
+  const a = target('a'), b = target('b'), c = target('c');
+  const f = fixture(a, [a, b, c]);
+  await settle(); await f.userVisit(b); await f.userVisit(c);
+  const missing = new Set();
+  f.handlers.session = async path => { if (missing.has(path)) throw new Error('missing session'); };
+  useChatStore.setState({ bridge: { deleteSession: async path => { missing.add(path); } }, ...c });
+  t.after(() => useChatStore.setState(useChatStore.getInitialState(), true));
+  t.after(subscribeSessionDeleteSettled(f.controller.forgetDeletedSessions));
+  await deleteSessionInBackground({ path: b.sessionPath, successText: 'deleted' });
+  await f.controller.goBack();
+  assert.equal(f.state.target.sessionId, 'a');
+  assert.equal(f.controller.getSnapshot().error, null);
+  await f.controller.goForward();
+  assert.equal(f.state.target.sessionId, 'c');
+});
+
+test('confirmed deletions clear every visit and collapse duplicate stops on both sides of the cursor', async () => {
+  const a = target('a'), b = target('b'), c = target('c'), d = target('d');
+  const f = fixture(a, [a, b, c, d]);
+  await settle();
+  for (const entry of [b, a, c, b, d]) await f.userVisit(entry);
+  await f.controller.goBack();
+  await f.controller.goBack();
+  f.controller.forgetDeletedSessions([b.sessionPath]);
+  assert.deepEqual(f.controller.getSnapshot().history, { entries: [a, c, d], cursor: 1 });
+  f.calls.length = 0;
+  await f.controller.goBack();
+  await f.controller.goForward();
+  await f.controller.goForward();
+  assert.deepEqual(f.calls, [a, c, d].map(entry => ['session', entry.sessionPath]));
+  assert.equal(f.controller.getSnapshot().error, null);
+});
+
+test('deletion during a pending back action preserves the verified target and forward history', async () => {
+  const a = target('a'), b = target('b'), c = target('c');
+  const f = fixture(a, [a, b, c]);
+  await settle(); await f.userVisit(b); await f.userVisit(c);
+  const gate = deferred();
+  f.handlers.session = () => gate.promise;
+  const back = f.controller.goBack();
+  f.controller.forgetDeletedSessions([a.sessionPath]);
+  gate.resolve(); await back;
+  assert.deepEqual(f.controller.getSnapshot().history, { entries: [b, c], cursor: 0 });
+  await f.controller.goForward();
+  assert.equal(f.state.target.sessionId, 'c');
+});
+
+test('a background deletion does not record an intermediate workspace restore as a visit', async () => {
+  const a = target('a'), b = target('b'), intermediate = target('other', 'D:/other'), c = target('c', 'D:/other');
+  const f = fixture(a, [a, b, intermediate, c]);
+  await settle(); await f.userVisit(b);
+  await f.adapter.switchWorkspace(c.cwd);
+  f.controller.forgetDeletedSessions([a.sessionPath]);
+  await f.adapter.switchSession(c.sessionPath);
+  await settle();
+  assert.deepEqual(f.controller.getSnapshot().history, { entries: [b, c], cursor: 1 });
+});

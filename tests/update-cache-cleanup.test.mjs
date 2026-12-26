@@ -61,6 +61,25 @@ test('a newer downloaded-but-not-installed update is kept', async t => {
   assert.equal(existsSync(join(pending, 'Pi-Desktop-Setup-0.5.7-x64.exe')), true);
 });
 
+test('old pending metadata cannot discard another download or a file left by a different update', async t => {
+  const old = 'Pi-Desktop-Setup-0.5.6-x64.exe';
+  for (const extra of ['Pi-Desktop-Setup-0.5.7-x64.exe', 'temp-new.exe', 'other.txt']) {
+    const { cacheDir, pending } = cacheWithPending(t, old);
+    writeFileSync(join(pending, extra), 'keep');
+    assert.equal(await removeInstalledPendingUpdate(cacheDir, '0.5.6'), false);
+    assert.ok(existsSync(join(pending, extra)));
+    assert.ok(existsSync(join(pending, old)));
+  }
+});
+
+test('a pending differential block map belongs to the confirmed installer, not the base cache', async t => {
+  const { cacheDir, pending } = cacheWithPending(t, 'Pi-Desktop-Setup-0.5.5-x64.exe');
+  writeFileSync(join(pending, 'current.blockmap'), 'pending');
+  assert.equal(await removeInstalledPendingUpdate(cacheDir, '0.5.6'), true);
+  assert.equal(existsSync(pending), false);
+  assert.equal(existsSync(join(cacheDir, 'current.blockmap')), true);
+});
+
 test('unknown or missing pending metadata leaves the cache alone', async t => {
   const empty = cacheWithPending(t);
   assert.equal(await removeInstalledPendingUpdate(empty.cacheDir, '0.5.6'), false);

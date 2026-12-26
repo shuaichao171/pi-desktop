@@ -1,7 +1,7 @@
 // 「已加载会话」：右键加载、拖到左上角已加载区、Ctrl+Tab 切换、拖到对话右侧分屏打开，
 // 以及窗格自身关闭仅隐藏、从已加载区恢复或彻底关闭。全部为模拟 bridge，不启动真实窗格。
 // node tests/fixtures/model-settings/run.mjs --run --scenario=../loaded-sessions/scenarios.mjs
-function installLoadedSessionsFixture() {
+export function installLoadedSessionsFixture() {
   const fixture = window.__modelReview, bridge = window.piDesktop;
   const clone = value => structuredClone(value);
   const home = fixture.snapshot.cwd;

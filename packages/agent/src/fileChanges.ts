@@ -11,6 +11,7 @@ import { activeRunIdFromEntries, readConversationRuns } from './conversationRuns
 
 const execFileAsync = promisify(execFile);
 const ENTRY_TYPE = 'pi-desktop:file-changes-v1';
+const UNCERTAIN_SHELL = '并发或不完整 Shell 扫描，无法准确归因';
 const MAX_FILE_BYTES = 64 * 1024;
 const MAX_HASH_BYTES = 8 * 1024 * 1024;
 const MAX_SCAN_BYTES = 16 * 1024 * 1024;
@@ -24,12 +25,13 @@ const TIMESTAMP_SETTLE_MS = 3000;
 const SKIP_DIRECTORIES = new Set(['.git', 'node_modules', '.pnpm', 'out', 'dist', 'release', '.cache', '.next', 'coverage', '__pycache__']);
 
 type FileState = { exists: boolean; fingerprint: string; text: string | null; mode?: number; preview?: UiFileChange['preview'] };
-type SavedFile = { path: string; before: FileState; after: FileState };
+type SavedFile = { path: string; before: FileState; after: FileState; uncertainShell?: true };
 /** What a file held while its metadata had `signature`. `complete` is false when only the text budget hid its text. */
 type ObservedFile = { signature: string; size: number; state: FileState; complete: boolean };
 // null means the ignored-name scan failed independently of the normal file scan.
 type Listing = { paths: string[]; complete: boolean; excluded?: string[] | null };
 type ToolBaseline = { sessionId: string; broad: boolean; complete: boolean; candidates: Set<string> | null; files: Map<string, FileState> };
+type PendingTool = { concurrent: boolean; baseline?: ToolBaseline };
 type BranchSnapshot = { branch: SessionEntry[]; entryRuns: ReadonlyMap<string, string> };
 const missing = (): FileState => ({ exists: false, fingerprint: 'missing', text: '' });
 
@@ -72,7 +74,7 @@ export class SessionFileChanges {
 	private readonly manager: SessionManager;
 	private readonly changed: (view: UiFileChangesView) => void;
 	private readonly files = new Map<string, SavedFile>();
-	private readonly pending = new Map<string, ToolBaseline>();
+	private readonly pending = new Map<string, PendingTool>();
 	/** Files seen by the last shell scan; unchanged ones are not read again before and after every command. */
 	private readonly observed = new Map<string, ObservedFile>();
 	private workspaceReal: string | null = null;
@@ -141,7 +143,7 @@ export class SessionFileChanges {
 			const record = value as SavedFile;
 			const path = relativeFilePath(this.cwd, record.path);
 			if (!path || path !== record.path || !validState(record.before) || !validState(record.after)) continue;
-			result.push({ path, before: { ...record.before }, after: { ...record.after } });
+			result.push({ path, before: { ...record.before }, after: { ...record.after }, ...(record.uncertainShell === true && { uncertainShell: true }) });
 		}
 		return result;
 	}
@@ -159,6 +161,7 @@ export class SessionFileChanges {
 				if (index <= target) { atEntry.set(record.path, record); continue; }
 				const existing = touched.get(record.path);
 				if (existing) {
+					if (record.uncertainShell) existing.reason ??= UNCERTAIN_SHELL;
 					// A new baseline that is neither the cumulative preimage nor the
 					// last captured result contains edits outside this tool chain.
 					if (record.before.fingerprint !== existing.before.fingerprint && record.before.fingerprint !== existing.after.fingerprint) {
@@ -175,7 +178,7 @@ export class SessionFileChanges {
 					path: record.path,
 					before: { ...record.before },
 					after: { ...record.after },
-					...(crossing ? { reason: '编辑点位于连续修改链中间，无法精确还原该文件' } : {}),
+					...(record.uncertainShell ? { reason: UNCERTAIN_SHELL } : crossing ? { reason: '编辑点位于连续修改链中间，无法精确还原该文件' } : {}),
 				});
 			}
 		});
@@ -275,35 +278,46 @@ export class SessionFileChanges {
 
 	async beforeTool(id: string, tool: string, args: unknown): Promise<void> {
 		const sessionId = this.manager.getSessionId();
+		const pending: PendingTool = { concurrent: this.pending.size > 0 };
 		try {
-			if (this.pending.size >= 16) return;
 			const broad = tool === 'bash' || tool === 'powershell';
 			if (!broad && tool !== 'edit' && tool !== 'write') return;
 			const path = !broad && args && typeof args === 'object' ? relativeFilePath(this.cwd, (args as { path?: unknown }).path) : null;
 			if (!broad && !path) return;
+			// Remember overlaps throughout both scans, regardless of which tool finishes first.
+			for (const active of this.pending.values()) active.concurrent = true;
+			if (this.pending.size >= 16) return;
+			this.pending.set(id, pending);
 			const listing: Listing = broad ? await this.listFiles(true) : { paths: [path!], complete: true };
 			if (broad && (!listing.complete || listing.excluded === null)) this.checkpoint.uncovered('Shell 文件扫描未覆盖整个项目，未列出的改动不在撤销范围内。');
 			const files = await this.capture(listing.paths, broad);
 			if (sessionId !== this.manager.getSessionId()) return;
 			const candidates = listing.excluded === null ? null : new Set(listing.paths.map(candidateKey));
 			for (const path of listing.excluded ?? []) candidates?.add(candidateKey(path));
-			this.pending.set(id, { sessionId, broad, complete: listing.complete, candidates, files });
+			pending.baseline = { sessionId, broad, complete: listing.complete, candidates, files };
 		} catch { /* Change previews must never prevent a tool from running. */ }
+		finally { if (!pending.baseline && this.pending.get(id) === pending) this.pending.delete(id); }
 	}
 
 	async afterTool(id: string): Promise<void> {
-		const baseline = this.pending.get(id);
-		this.pending.delete(id);
-		if (!baseline || baseline.sessionId !== this.manager.getSessionId()) return;
+		const pending = this.pending.get(id);
+		if (!pending?.baseline) return;
+		const baseline = pending.baseline;
+		delete pending.baseline;
 		try {
+			if (baseline.sessionId !== this.manager.getSessionId()) return;
 			const paths = [...baseline.files.keys()];
+			let complete = baseline.complete;
 			if (baseline.broad) {
-				for (const path of (await this.listFiles()).paths) {
+				const listing = await this.listFiles();
+				complete &&= listing.complete;
+				for (const path of listing.paths) {
 					if (!baseline.files.has(path) && canAssumeNew(path, baseline)) paths.push(path);
 				}
 			}
 			const after = await this.capture(paths, baseline.broad);
-			if (baseline.sessionId !== this.manager.getSessionId()) return;
+			if (baseline.sessionId !== this.manager.getSessionId() || this.pending.get(id) !== pending) return;
+			const uncertainShell = baseline.broad && (!complete || pending.concurrent);
 			const runId = activeRunIdFromEntries(this.manager.getBranch());
 			const updates: SavedFile[] = [];
 			for (const path of paths) {
@@ -311,13 +325,13 @@ export class SessionFileChanges {
 				const current = after.get(path);
 				// An inaccessible/symlink replacement does not authorize reading its target.
 				if (!current || before.fingerprint === current.fingerprint) continue;
-				this.checkpoint.record(path, before, current, baseline.broad && (!baseline.complete || this.pending.size > 0) ? '并发或不完整 Shell 扫描，无法准确归因' : undefined);
+				this.checkpoint.record(path, before, current, uncertainShell ? UNCERTAIN_SHELL : undefined);
 				const previous = this.files.get(path);
 				if (!previous && this.files.size >= MAX_SAVED_FILES) continue;
 				// Preserve the first baseline across contiguous tool edits. If another
 				// actor changed the file between tools, rebase before attributing new edits.
 				const initial = previous?.after.fingerprint === before.fingerprint ? previous.before : before;
-				const record = this.saveRecord({ path, before: { ...initial }, after: current });
+				const record = this.saveRecord({ path, before: { ...initial }, after: current, ...(uncertainShell && { uncertainShell: true }) });
 				this.applyTurn(record, before, runId);
 				updates.push(record);
 			}
@@ -325,6 +339,7 @@ export class SessionFileChanges {
 			this.manager.appendCustomEntry(ENTRY_TYPE, { files: updates });
 			this.changed(this.view());
 		} catch { /* A failed preview must not replace the actual tool result. */ }
+		finally { if (this.pending.get(id) === pending) this.pending.delete(id); }
 	}
 
 
@@ -432,7 +447,8 @@ export class SessionFileChanges {
 			if (bytesRead > MAX_FILE_BYTES || bytesRead > size) return { state: { exists: true, fingerprint, text: null, preview: 'too-large' } };
 			if (bytes.includes(0)) return { info: currentInfo, state: { exists: true, fingerprint, text: null, preview: 'binary' } };
 			try {
-				const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+				// Preserve the BOM as U+FEFF so re-encoding the snapshot reproduces the original bytes.
+				const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
 				return { info: currentInfo, state: { exists: true, fingerprint, text: includeText ? text : null, mode: Number(info.mode), ...(includeText ? {} : { preview: 'too-large' as const }) } };
 			} catch { return { info: currentInfo, state: { exists: true, fingerprint, text: null, preview: 'binary' } }; }
 		} catch { return null; }

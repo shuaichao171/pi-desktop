@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { translate } from './i18n.ts';
+import { subscribeSessionDeleteSettled } from './sessionBulkDelete.ts';
 import { SessionNavigationController, type SessionNavigationSource } from './sessionNavigation.ts';
 import { useChatStore } from './store.ts';
 
@@ -25,8 +26,9 @@ export function useSessionNavigation() {
 	const ready = useChatStore((state) => Boolean(state.bridge && state.sessionId && !state.navigationPending && (state.status === 'idle' || state.status === 'busy')));
 	useEffect(() => {
 		const unsubscribe = useChatStore.subscribe(controller.observe);
+		const unsubscribeDeleted = subscribeSessionDeleteSettled(controller.forgetDeletedSessions);
 		controller.observe();
-		return () => { unsubscribe(); controller.cancel(); };
+		return () => { unsubscribe(); unsubscribeDeleted(); controller.cancel(); };
 	}, [controller]);
 	return {
 		canGoBack: ready && !snapshot.navigating && snapshot.history.cursor > 0,

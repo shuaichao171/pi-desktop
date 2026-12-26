@@ -9,14 +9,14 @@ export type { BulkDeleteOutcome } from './store.ts';
 let batchCounter = 0;
 const activeBatchIds = new Set<string>();
 const startedListeners = new Set<(paths: readonly string[]) => void>();
-const settledListeners = new Set<() => void>();
+const settledListeners = new Set<(deleted: readonly string[]) => void>();
 
 function emitStarted(paths: readonly string[]): void {
 	for (const listener of startedListeners) listener(paths);
 }
 
-function emitSettled(): void {
-	for (const listener of settledListeners) listener();
+function emitSettled(deleted: readonly string[] = []): void {
+	for (const listener of settledListeners) listener(deleted);
 }
 
 /** Notify any currently mounted session-management list when a background delete begins (including retries). */
@@ -25,8 +25,8 @@ export function subscribeSessionDeleteStarted(listener: (paths: readonly string[
 	return () => { startedListeners.delete(listener); };
 }
 
-/** Recovery notices can outlive the list that created them. Refresh its current owner when deletes settle. */
-export function subscribeSessionDeleteSettled(listener: () => void): () => void {
+/** Refresh even on failure, but only invalidate targets the host confirmed were deleted. */
+export function subscribeSessionDeleteSettled(listener: (deleted: readonly string[]) => void): () => void {
 	settledListeners.add(listener);
 	return () => { settledListeners.delete(listener); };
 }
@@ -51,10 +51,12 @@ export function deleteSessionInBackground(options: {
 		run: async () => {
 			if (useChatStore.getState().bridge !== ownerBridge) throw new Error(translate('operation.connectionChanged'));
 			emitStarted([targetPath]);
+			let deleted = false;
 			try {
 				await useChatStore.getState().deleteSession(targetPath);
+				deleted = true;
 			} finally {
-				if (useChatStore.getState().bridge === ownerBridge) emitSettled();
+				if (useChatStore.getState().bridge === ownerBridge) emitSettled(deleted ? [targetPath] : []);
 			}
 		},
 	});
@@ -176,7 +178,7 @@ export async function deleteSessionsInBackground(options: {
 			operationFeedback.dismiss(id);
 		}
 
-		emitSettled();
+		emitSettled(result.deleted);
 		options.onSettled?.(result);
 		return result;
 	} catch (cause) {

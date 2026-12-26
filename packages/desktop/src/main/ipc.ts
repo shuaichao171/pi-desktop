@@ -2145,12 +2145,8 @@ export function registerIpc(options: {
 			await writeDesktopSettingsAsync(desktopSettingsPath(), next); // 缓存在写入完成后更新，后续读立即拿到 next
 			keepAwake?.settingsChanged();
 			fileClipboard?.setEnabled(next.fileClipboardPathsEnabled !== false);
-			// Enabling auto-install is explicit consent: chain straight into download +
-			// silent install for an already-known version, or start an auto-install check.
-			if (patch.autoInstallUpdates === true) {
-				const state = updateService.getState();
-				if (state.availableVersion) void updateService.install().catch(() => { /* Published as update state. */ });
-				else if (state.phase === 'idle' || state.phase === 'up-to-date' || (state.phase === 'error' && !state.availableVersion)) void updateService.check(true).catch(() => { /* Published as update state. */ });
+			if (next.autoInstallUpdates !== current.autoInstallUpdates) {
+				void updateService.autoInstallChanged(next.autoInstallUpdates).catch(() => { /* Published as update state. */ });
 			}
 			return next;
 		});

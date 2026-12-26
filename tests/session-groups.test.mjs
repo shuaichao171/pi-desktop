@@ -12,6 +12,7 @@ registerHooks({
   },
 });
 const { SessionGroupService } = await import('../packages/desktop/src/main/sessionGroups.ts');
+const { normalizeSessionPath } = await import('../packages/desktop/src/main/sessionPaths.ts');
 
 async function fixture(t) {
   const temp = await realpath(tmpdir());
@@ -61,6 +62,36 @@ test('custom groups persist names and unique membership while deletion leaves co
   assert.deepEqual(await create().list(), [{ id: two.id, name: '个人', sessionPaths: [] }]);
   assert.equal(await readFile(first, 'utf8'), contents);
   assert.equal(await readFile(second, 'utf8'), contents, 'deleting a nonempty group does not modify or remove session files');
+});
+
+test('group moves persist the same path spelling used to look up a session', async t => {
+  const { root, path, first, create } = await fixture(t);
+  const service = new SessionGroupService({
+    path,
+    validateSessionPath: async value => assert.equal(normalizeSessionPath(value), first),
+  });
+  const [one] = await service.update({ type: 'create', name: 'One' });
+  const [two] = await service.update({ type: 'create', name: 'Two' });
+  await service.update({ type: 'move-session', sessionPath: first, groupId: one.id });
+  await service.update({ type: 'move-session', sessionPath: `${root}/./first.jsonl`, groupId: two.id });
+  const expected = [[first], []];
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).map(group => group.sessionPaths), expected);
+  assert.deepEqual((await create().list()).map(group => group.sessionPaths), expected);
+});
+
+test('legacy group path aliases survive a project move and are cleared on deletion', async t => {
+  const { service, root, path, first, second, create, backups } = await fixture(t);
+  const alias = `${root}/./first.jsonl`;
+  const target = join(root, 'moved.jsonl');
+  await writeFile(path, JSON.stringify([
+    { id: 'one', name: 'One', sessionPaths: [alias, `${root}/./second.jsonl`] },
+    { id: 'two', name: 'Two', sessionPaths: [second] },
+  ]));
+  assert.deepEqual((await service.list()).map(group => group.sessionPaths), [[first], [second]], 'preserve an already visible exact match');
+  await service.copyMembership(first, `${root}/./moved.jsonl`);
+  await service.removeSession(alias);
+  assert.deepEqual((await create().list()).map(group => group.sessionPaths), [[target], [second]]);
+  assert.deepEqual(backups, [], 'equivalent paths do not make unrelated groups corrupt');
 });
 
 test('concurrent group updates and reads cannot overwrite one another, and failures do not poison the queue', async (t) => {
