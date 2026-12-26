@@ -143,8 +143,8 @@
 	min-height: 28px;
 	padding: 2px 8px;
 	color: var(--pd-text-subtle);
-	font-size: var(--pd-font-base);
-	font-weight: var(--pd-weight-medium);
+	font-size: var(--pd-font-caption);
+	font-weight: var(--pd-weight-semibold);
 }
 
 .pd-summary-tasks .pd-summary-heading { flex-wrap: wrap; row-gap: 4px; }
@@ -155,12 +155,12 @@
 	justify-content: flex-start;
 	gap: 12px;
 	width: 100%;
-	min-height: 31px;
+	min-height: 34px;
 	padding: 5px 8px;
 	border-radius: var(--pd-radius-md);
 	color: var(--pd-text);
 	font-size: var(--pd-font-base);
-	font-weight: var(--pd-weight-medium);
+	font-weight: var(--pd-weight-regular);
 }
 
 .pd-summary-card button.pd-summary-source {
@@ -169,12 +169,11 @@
 
 .pd-summary-card button.pd-summary-row.is-subtle {
 	color: var(--pd-text-weak);
-	font-weight: var(--pd-weight-regular);
 }
 
 .pd-summary-card button.pd-summary-row > svg:first-child {
 	flex: 0 0 17px;
-	color: inherit;
+	color: var(--pd-text-subtle);
 }
 
 .pd-summary-card button.pd-summary-row:hover:not(:disabled) { color: var(--pd-text); }
@@ -219,6 +218,12 @@
 	font-weight: var(--pd-weight-regular);
 }
 
+.pd-summary-row-meta:is(.is-connecting, .is-error) {
+	padding: 2px 6px;
+	border-radius: var(--pd-radius-sm);
+	background: color-mix(in srgb, currentColor 10%, transparent);
+	font-weight: var(--pd-weight-medium);
+}
 .pd-summary-row-meta.is-connecting { color: var(--pd-warning); }
 .pd-summary-row-meta.is-error { color: var(--pd-danger); }
 .pd-summary-sync { font-variant-numeric: tabular-nums; }

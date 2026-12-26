@@ -70,7 +70,11 @@ export default async function sidebarRuntimeScenarios(review) {
   await check(await rowProp('置顶的对话', `getComputedStyle(item.querySelector('.pd-session-pin')).opacity === '1' && getComputedStyle(item.querySelector('.pd-session-pin')).pointerEvents === 'auto'`), 'A pinned row without live state keeps its pin visible');
   await check(await rowProp('置顶的对话', `getComputedStyle(item.querySelector('.pd-session-leading')).visibility !== 'hidden'`), 'Pinned rows without indicators do not hide the leading slot');
   await review.screenshot('sidebar-runtime-leading');
-  // Hover swaps the indicator for the pin action (zcode behavior).
+  // Rows that need attention keep their status even when pinning.
+  const waiting = await review.evaluate(`(() => { const box = ${rowOf('等待输入的对话')}.getBoundingClientRect(); return { x: box.x + 60, y: box.y + box.height / 2 }; })()`);
+  await review.mouseMove(waiting.x, waiting.y);
+  await check(await rowProp('等待输入的对话', `getComputedStyle(item.querySelector('.pd-session-leading')).visibility === 'visible' && item.querySelector('.pd-session-pin').getBoundingClientRect().left >= item.querySelector('.pd-session-title').getBoundingClientRect().right`), 'Pin stays clear of the title and live status');
+  // Idle rows still reveal the pin in their empty left slot.
   const idleRow = await review.evaluate(`(() => { const item = ${rowOf('已完成的对话')}; const box = item.getBoundingClientRect(); return { x: Math.round(box.x + 12), y: Math.round(box.y + box.height / 2) }; })()`);
   await review.mouseMove(idleRow.x, idleRow.y);
   await check(await rowProp('已完成的对话', `getComputedStyle(item.querySelector('.pd-session-pin')).opacity === '1'`), 'Hovering a row reveals the left pin action');

@@ -1,6 +1,7 @@
 import { useCallback } from 'react';
 import { useT } from '../i18n';
 import { SidebarSessionPanel } from './SidebarSessionPanel';
+import { useSidebarSectionLayout } from '../sidebarSections';
 import { operationFeedback } from '../operationFeedback';
 import type { SidebarPeekSurfaceProps } from './useSidebarPeek';
 
@@ -19,6 +20,7 @@ interface SidebarProps {
 
 export function Sidebar({ open, focusedChats, onFocusedChatsChange, projectRevealRequest = 0, narrow, onNavigate, sessionsActive, onOpenTerminal, peek }: SidebarProps) {
 	const { t } = useT();
+	const [layout] = useSidebarSectionLayout();
 	const reportActionError = useCallback((message: string | null) => {
 		if (message) operationFeedback.show({ id: `sidebar:${message}`, kind: 'error', title: message });
 	}, []);
@@ -27,6 +29,7 @@ export function Sidebar({ open, focusedChats, onFocusedChatsChange, projectRevea
 	const interactive = open || peeking;
 	return <aside
 		id="pd-chat-navigation"
+		data-density={layout.compact ? 'compact' : 'comfortable'}
 		className={`pd-sidebar${collapsed ? ' is-collapsed' : ''}${open ? ' is-open' : ''}${peeking ? ' is-peeking' : ''}`}
 		aria-label={t('sidebar.main')}
 		aria-hidden={narrow && !interactive}

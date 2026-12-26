@@ -37,6 +37,21 @@ function memoryStorage(value) {
   return { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), clear: () => values.clear() };
 }
 
+test('compact rows sync independently of section heights, collapse and visibility', () => {
+  const initial = { collapsed: ['project-groups'], heights: { 'unassigned-sessions': 256 }, hidden: ['recent-projects'] };
+  const storage = memoryStorage({ ...initial, compact: 'false' });
+  const first = mount(storage), other = mount(storage);
+  assert.deepEqual(plain(first.getSidebarSectionLayout()), initial);
+  let updates = 0;
+  other.subscribeSidebarSectionLayout(() => updates++);
+  first.updateSidebarSectionLayout(current => ({ ...current, compact: true }));
+  other.storageEvent({ key });
+  assert.deepEqual(plain(other.getSidebarSectionLayout()), { ...initial, compact: true });
+  other.updateSidebarSectionLayout(current => ({ ...current, compact: false }));
+  assert.equal(updates, 2);
+  assert.deepEqual(plain(mount(storage).getSidebarSectionLayout()), initial);
+});
+
 test('configurable regions persist visibility while unassigned conversations stay visible', () => {
   const storage = memoryStorage({ collapsed: ['project-groups'], heights: { 'unassigned-sessions': 260 }, hidden: [] });
   const sections = mount(storage);

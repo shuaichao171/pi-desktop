@@ -37,6 +37,7 @@ function installSummaryWorkbenchSampler() {
       scrollbarDrift: surface && transcript ? Math.abs(surface.right - transcript.right) : null,
       coveredContent: Boolean(list && card && document.elementFromPoint(list.right - 2, card.top + 24)?.closest('.pd-summary-dock')),
       competingRails: Boolean(card && document.querySelector('.pd-workbench.is-open')),
+      floatingSummary: Boolean(document.querySelector('.pd-summary-popover')),
       pageOverflow: document.documentElement.scrollWidth > innerWidth,
     };
   };
@@ -59,6 +60,7 @@ function installSummaryWorkbenchSampler() {
       return { frames: samples.length, elapsed: samples.at(-1).ms, reversals,
         coveredFrames: samples.filter(entry => entry.coveredContent).length,
         competingFrames: samples.filter(entry => entry.competingRails).length,
+        floatingFrames: samples.filter(entry => entry.floatingSummary).length,
         overflowFrames: samples.filter(entry => entry.pageOverflow).length,
         scrollbarDrift: Math.max(...samples.map(entry => entry.scrollbarDrift ?? 0)), samples };
     },
@@ -102,9 +104,9 @@ export default async function summaryWorkbench(review) {
     await review.assert(`(() => {
       const motion=window.__summaryTabsMotion.summary();
       return motion.frames >= 10 && motion.elapsed >= 600 && motion.reversals === 0
-        && motion.coveredFrames === 0 && motion.competingFrames === 0
+        && motion.coveredFrames === 0 && motion.competingFrames === 0 && motion.floatingFrames === 0
         && motion.overflowFrames === 0 && motion.scrollbarDrift <= 1;
-    })()`, `${label}: actual frames have no width reversal, overlapping rails or scrollbar drift`);
+    })()`, `${label}: actual frames have no width reversal, floating summary, overlapping rails or scrollbar drift`);
     await assertLayout(label);
   };
   const assertPopupGeometry = async label => {
@@ -136,13 +138,15 @@ export default async function summaryWorkbench(review) {
   await measureToggle('.pd-conversation-tabs-btn', 'summary-tabs-open-motion');
   await review.waitFor(activeKind('launcher'));
   await review.assert(`!(${docked})`, 'Opening tabs explicitly releases the summary rail');
-  await review.assert(floatingInChat, 'Opening tabs converts a visible summary into a card in the same interaction');
-  await review.assert('!document.activeElement.closest(".pd-summary-popover")', 'Automatic transfer does not take keyboard focus');
+  await review.assert(`!(${popover}) && document.querySelector(".pd-conversation-summary-btn").getAttribute("aria-expanded") === "false"`, 'Opening tabs leaves messages unobstructed and the summary available on demand');
+  await review.screenshot('summary-tabs-handoff');
+  await assertPopupGeometry('Explicit summary beside the launcher');
+  await review.assert('Boolean(document.activeElement.closest(".pd-summary-popover"))', 'Manually opening the summary moves keyboard focus into it');
   await review.viewport(1440, 820);
   await finishMotion();
   await review.assert(floatingInChat, 'The floating summary follows the resized conversation');
   await review.assert('document.querySelectorAll(".pd-summary-popover .pd-subagent-avatar").length === 3 && document.querySelector(".pd-summary-agent-counts").textContent.includes("1 完成")', 'Only active agent avatars appear next to the running count while a separate total shows completed work');
-  await review.screenshot('summary-tabs-handoff');
+  await review.screenshot('summary-tabs-resized-popover');
   await review.viewport(1800, 1000);
 
   await review.clickText('.pd-workbench-launcher-card', '新建页面');
@@ -171,12 +175,11 @@ export default async function summaryWorkbench(review) {
   await review.viewport(2200, 1000);
   await measureToggle('.pd-conversation-tabs-btn', 'summary-tabs-ultrawide-open');
   await review.assert('document.querySelector(".pd-conversation-surface").getBoundingClientRect().width >= 1096', 'The ultrawide chat can independently pass the old summary breakpoint');
-  await review.assert(floatingInChat, 'Even ultrawide windows hand off the visible summary');
-  await review.key('Escape');
-  await review.waitFor(`!(${popover}) && (${tabsOpen})`);
+  await review.assert(`!(${popover}) && (${tabsOpen})`, 'Even ultrawide windows keep the summary closed when tabs open');
   await assertPopupGeometry('Ultrawide summary popover');
   await review.screenshot('summary-tabs-ultrawide');
   await review.key('Escape');
+  await review.waitFor(`!(${popover}) && (${tabsOpen})`);
   const grip = await review.evaluate(`(() => { const rect=document.querySelector('.pd-workbench-resize').getBoundingClientRect(); return { x:rect.left+rect.width/2, y:rect.top+rect.height/2 }; })()`);
   await review.mouseDown(grip.x, grip.y);
   await review.mouseMove(grip.x - 160, grip.y, 8);

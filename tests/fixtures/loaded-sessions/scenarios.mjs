@@ -68,13 +68,24 @@ export default async function loadedSessionsScenarios(review) {
   await review.reloadWithFixture(`(${installLoadedSessionsFixture.toString()})()`);
   await review.waitFor(`document.querySelectorAll('.pd-session-item[data-session-path]').length >= 3 && Boolean(document.querySelector('.pd-loaded-sessions'))`);
   await review.assert(`document.querySelector('.pd-sidebar-regions').firstElementChild.classList.contains('pd-loaded-sessions')`, 'The loaded-sessions region sits at the top of the sidebar regions');
-  await review.assert(`document.querySelector('.pd-loaded-sessions-empty')?.textContent.includes('拖动')`, 'An empty loaded list explains right-click and drag');
-  await review.assert(compactLoadedRegion, 'An empty loaded region fits its heading and one hint row without reserving blank space');
-  await review.assert(`document.querySelector('.pd-loaded-sessions').getBoundingClientRect().height <= 56`, 'The empty region leaves the sidebar space available to projects');
+  const folded = `document.querySelector('.pd-loaded-sessions .pd-sidebar-region-heading').getAttribute('aria-expanded') === 'false' && !document.querySelector('.pd-loaded-sessions-list')`;
+  await review.assert(folded, 'An empty loaded list starts with just its heading');
   await review.screenshot('loaded-01-empty');
   await review.click('.pd-loaded-sessions .pd-sidebar-region-heading');
-  await review.assert(`Math.abs(document.querySelector('.pd-loaded-sessions').getBoundingClientRect().height-24)<1 && !document.querySelector('.pd-loaded-sessions-list')`, 'Collapsing the loaded region leaves only its 24px heading');
+  await review.assert(`document.querySelector('.pd-loaded-sessions-empty')?.textContent.includes('拖动')`, 'Opening the empty list explains right-click and drag');
+  await review.assert(compactLoadedRegion, 'An empty loaded region fits its heading and one hint row without reserving blank space');
   await review.click('.pd-loaded-sessions .pd-sidebar-region-heading');
+  await review.assert(folded, 'Clicking again closes the empty hint');
+
+  // An empty list still opens as a drop target, including after inspecting its hint.
+  const source = await center(rowOf('调研登录流程'));
+  const destination = await center(`document.querySelector('.pd-loaded-sessions')`);
+  await review.mouseDown(source.x, source.y);
+  await review.mouseMove(destination.x, destination.y, 8);
+  await review.waitFor(`Boolean(document.querySelector('.pd-loaded-sessions.is-drop-hover .pd-loaded-sessions-empty'))`);
+  await review.key('Escape');
+  await review.mouseUp();
+  await review.assert(`(${folded}) && window.__loadedReview.loads.length === 0`, 'Cancelling a drag restores the heading without loading anything');
 
   // Right-click → 加载到已加载会话.
   const first = await center(rowOf('调研登录流程'));

@@ -4,9 +4,24 @@
   border-radius: var(--pd-radius-xl);
   transition: border-color var(--pd-motion-fast, 150ms), box-shadow var(--pd-motion-fast, 150ms);
 }
-.pd-composer-shell[data-composer-layout] textarea { min-height: 76px; padding: 13px 16px 9px; }
-.pd-composer-shell[data-composer-layout] .pd-composer-attachments { padding: 10px 10px 0; }
+.pd-composer-shell[data-composer-layout] textarea { min-height: 76px; padding: 13px 16px 9px; line-height: 1.65; }
+.pd-composer-shell[data-composer-layout]:has(> textarea:focus) {
+  border-color: var(--pd-brand);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--pd-brand) 12%, transparent), var(--pd-shadow-low);
+}
+.pd-attachment-strip { padding: 10px 10px 0; container-type: inline-size; }
+.pd-attachment-navigation { display: flex; align-items: center; gap: 4px; margin: -4px 0 4px 3px; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); }
+.pd-attachment-navigation span { margin-right: auto; }
+.pd-attachment-navigation .pd-icon-button { width: 24px; height: 24px; }
+.pd-attachment-navigation .pd-icon-button:disabled { opacity: .35; }
+.pd-composer-attachments { overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: thin; }
+.pd-attachment-track { display: flex; gap: 7px; width: max-content; padding-bottom: 3px; }
 .pd-composer-shell[data-composer-layout] .pd-composer-attachment { border-radius: calc(var(--pd-radius-xl) - var(--pd-radius-md)); background: var(--pd-surface-muted, var(--pd-sidebar)); border-color: var(--pd-border-soft); }
+.pd-composer-shell .pd-composer-attachment:focus-within { border-color: var(--pd-focus-border); }
+.pd-composer-shell .pd-composer-attachment-jobs { max-height: min(16dvh, 96px); overflow-y: auto; scrollbar-width: thin; margin: 6px 10px 0; }
+@media (max-height: 640px) {
+  .pd-composer-shell:has(.pd-attachment-strip, .pd-composer-attachment-jobs) > textarea { max-height: 22dvh; }
+}
 .pd-composer-attachment-history { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 6px 12px 0; color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
 .pd-composer-attachment-history button { padding: 2px 6px; border: 1px solid var(--pd-border-soft); border-radius: var(--pd-radius-xs); background: transparent; color: var(--pd-text); font: inherit; }
 .pd-composer-attachment-history button:hover:not(:disabled) { background: var(--pd-surface-hover); }

@@ -29,6 +29,7 @@ function normalizeVisibleSections(value: SidebarSectionLayout): SidebarSectionLa
 let layout: SidebarSectionLayout = normalizeVisibleSections(readSidebarSectionLayout());
 
 function sameLayout(a: SidebarSectionLayout, b: SidebarSectionLayout): boolean {
+	if (a.compact !== b.compact) return false;
 	if (a.collapsed.length !== b.collapsed.length || a.hidden.length !== b.hidden.length) return false;
 	for (let index = 0; index < a.collapsed.length; index += 1) if (a.collapsed[index] !== b.collapsed[index]) return false;
 	for (let index = 0; index < a.hidden.length; index += 1) if (a.hidden[index] !== b.hidden[index]) return false;

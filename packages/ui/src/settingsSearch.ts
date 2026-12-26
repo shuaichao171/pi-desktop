@@ -24,6 +24,7 @@ type SearchEntry = {
 const SETTINGS_SEARCH_ENTRIES: SearchEntry[] = [
 	{ page: 'general', labelKey: 'settings.language', descriptionKey: 'settings.languageDescription', selector: '[data-setting="language"]' },
 	{ page: 'general', labelKey: 'settings.conversationStorage', descriptionKey: 'settings.conversationStorageDescription', selector: '[data-setting="conversation-storage"]' },
+	{ page: 'general', labelKey: 'settings.sidebarDensity', descriptionKey: 'settings.sidebarDensityDescription', selector: '[data-setting="sidebar-density"]', sidebar: true },
 	{ page: 'general', labelKey: 'loaded.title', descriptionKey: 'settings.sidebarLoadedSessionsDescription', selector: '[data-setting="sidebar-loaded-sessions"]', sidebar: true, loadedSessions: true },
 	{ page: 'general', labelKey: 'sidebar.recentProjects', descriptionKey: 'settings.sidebarRecentProjectsDescription', selector: '[data-setting="sidebar-recent-projects"]', sidebar: true },
 	{ page: 'general', labelKey: 'sidebar.groups', descriptionKey: 'settings.sidebarGroupsDescription', selector: '[data-setting="sidebar-project-groups"]', sidebar: true },

@@ -186,8 +186,8 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 	const nextSuggestion = useNextInputSuggestionPreference();
 	const [projectAutoAssign, setProjectAutoAssign] = useProjectAutoAssignEnabled();
 	const [projectAutoAssignSaveFailed, setProjectAutoAssignSaveFailed] = useState(false);
-	const [sidebarSectionLayout] = useSidebarSectionLayout();
-	const [sidebarSectionSaveFailed, setSidebarSectionSaveFailed] = useState<SidebarSectionId | null>(null);
+	const [sidebarSectionLayout, setSidebarSectionLayout] = useSidebarSectionLayout();
+	const [sidebarSectionSaveFailed, setSidebarSectionSaveFailed] = useState<SidebarSectionId | 'density' | null>(null);
 	const suggestionModels = useChatStore((s) => s.models);
 	const [notificationSoundSaveFailed, setNotificationSoundSaveFailed] = useState(false);
 	const [operationNoticeTimeout, setOperationNoticeTimeout] = useOperationNoticeTimeoutSeconds();
@@ -506,6 +506,19 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 								<ConversationStorageSettings onDraftStateChange={reportDraftState} />
 							</SettingsGroup>
 							{!paiMode && <SettingsGroup title={t('settings.sidebarSections')} description={t('settings.sidebarSectionsDescription')}>
+								<SettingsRow title={t('settings.sidebarDensity')} description={t('settings.sidebarDensityDescription')}
+									footer={sidebarSectionSaveFailed === 'density' && <p className="pd-settings-feedback" role="status">{t('settings.sidebarSectionSaveFailed')}</p>}>
+									<div className="pd-language-options pd-seg" data-setting="sidebar-density" role="group" aria-label={t('settings.sidebarDensity')}>
+										{(['comfortable', 'compact'] as const).map(density => {
+											const compact = density === 'compact';
+											const selected = Boolean(sidebarSectionLayout.compact) === compact;
+											return <button type="button" key={density} className={selected ? 'is-selected' : ''} aria-pressed={selected}
+												onClick={() => setSidebarSectionSaveFailed(setSidebarSectionLayout(current => ({ ...current, compact })) ? null : 'density')}>
+												{t(compact ? 'settings.densityCompact' : 'settings.densityComfortable')}
+											</button>;
+										})}
+									</div>
+								</SettingsRow>
 								{SIDEBAR_SECTION_SETTINGS.filter(section => section.id !== 'loaded-sessions' || bridge?.loadSession).map(section => <SettingsRow key={section.id} title={t(section.label)} description={t(section.description)}
 									footer={sidebarSectionSaveFailed === section.id && <p className="pd-settings-feedback" role="status">{t('settings.sidebarSectionSaveFailed')}</p>}>
 									<SettingsSwitch setting={`sidebar-${section.id}`} label={t(section.label)} checked={isSidebarSectionVisible(section.id, sidebarSectionLayout)} disabled={section.id === 'unassigned-sessions'} onChange={next => setSidebarSectionSaveFailed(setSidebarSectionVisible(section.id, next) ? null : section.id)} />

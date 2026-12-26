@@ -104,15 +104,16 @@ export function ConversationSummary({
 	const fileChanges = useChatStore((s) => s.fileChanges);
 	const backgroundTasks = useChatStore((s) => s.backgroundTasks);
 	const agentIdle = useChatStore((s) => s.status === 'idle');
-	const [popover, setPopover] = useState<{ scope: string; automatic: boolean } | null>(null);
+	const [openPopoverScope, setOpenPopoverScope] = useState<string | null>(null);
 	const [subagentsExpanded, setSubagentsExpanded] = useState(true);
 	const layout = useSummaryLayout();
 	const sessionId = useChatStore((s) => s.sessionId);
 	const scope = JSON.stringify([cwd, sessionId]);
 	const tabsScope = JSON.stringify([scope, 'tabs']);
 	const popoverScope = layout?.workbenchOpen ? tabsScope : scope;
-	// A previous conversation's open popover must not acknowledge this one's work.
-	const open = !layout?.wide && !layout?.workbenchOverlay && popover?.scope === popoverScope;
+	// Opening the workbench releases the rail. Only a click in the current
+	// conversation and pane layout may put a summary over the transcript.
+	const open = !layout?.wide && !layout?.workbenchOverlay && openPopoverScope === popoverScope;
 	const docked = Boolean(layout?.docked && layout.dock);
 	const visible = docked || open;
 	// Running background tasks are only listed inside the summary, so the trigger
@@ -126,19 +127,16 @@ export function ConversationSummary({
 	const [branchRequest, setBranchRequest] = useState<BranchOpenRequest>();
 	const [featureRequest, setFeatureRequest] = useState<WorkbenchGitFeatureOpenRequest>();
 	const requestId = useRef(0);
-	useEffect(() => { setPopover(null); setGitStatus(null); setMcpSnapshot(null); setBranchRequest(undefined); setFeatureRequest(undefined); }, [cwd, bridge]);
+	useEffect(() => { setOpenPopoverScope(null); setGitStatus(null); setMcpSnapshot(null); setBranchRequest(undefined); setFeatureRequest(undefined); }, [cwd, bridge]);
 
-	// While docked, prepare a card only for this conversation's adjacent tabs.
-	// That keeps visible=true across the handoff, without resetting Git/MCP.
-	// Any other disappearance (dismissal, narrowing, overlay) cancels it.
+	// Forget a dismissed popover even if the same scope later returns.
 	useLayoutEffect(() => {
-		if (docked && (!popover?.automatic || popover.scope !== tabsScope)) setPopover({ scope: tabsScope, automatic: true });
-		else if (!visible && popover) setPopover(null);
-	}, [docked, visible, popover, tabsScope]);
+		if (!open && openPopoverScope !== null) setOpenPopoverScope(null);
+	}, [open, openPopoverScope]);
 
 	// Closing tabs can require a second layout pass to measure the restored
 	// chat width. Keep the current subscription until that pass settles.
-	const keepSnapshot = visible || (!layout?.workbenchOpen && popover?.scope === tabsScope);
+	const keepSnapshot = visible || (!layout?.workbenchOpen && openPopoverScope === tabsScope);
 	// Re-reads keep the previous values on screen: an agent editing files reports
 	// changes continuously, and clearing here would collapse the summary each time.
 	useEffect(() => {
@@ -272,7 +270,7 @@ export function ConversationSummary({
 
 	function close() {
 		// A destination chosen inside the summary should open on its own.
-		setPopover(null);
+		setOpenPopoverScope(null);
 	}
 	function repositoryAction(action: SummaryRepositoryAction) {
 		const anchor = triggerRef.current;
@@ -400,7 +398,7 @@ export function ConversationSummary({
 		<HoverTooltip title={t('chat.summary.label')}>
 			<button ref={triggerRef} type="button" className={`pd-conversation-action-btn pd-conversation-summary-btn${visible ? ' is-active' : ''}${!visible && hasUnseenSubagents ? ' has-unseen-subagents' : ''}${!visible && runningBackgroundTasks > 0 ? ' has-running-tasks' : ''}`}
 				aria-label={t('chat.summary.label')} aria-haspopup={layout?.wide ? undefined : 'dialog'} aria-expanded={visible}
-				onClick={() => { if (layout?.wide) layout.toggleDock(); else setPopover(open ? null : { scope: popoverScope, automatic: false }); }}>
+				onClick={() => { if (layout?.wide) layout.toggleDock(); else setOpenPopoverScope(open ? null : popoverScope); }}>
 				<Icon name="summary" width="16" height="16" />
 			</button>
 		</HoverTooltip>
@@ -409,7 +407,7 @@ export function ConversationSummary({
 			{open && triggerRef.current && (
 				<SidebarPopover anchor={triggerRef.current} align="end" dialog className="pd-summary-popover pd-summary-card"
 					container={layout?.workbenchOpen ? layout.dock?.parentElement : undefined}
-					autoFocus={!popover.automatic} label={t('chat.summary.label')} onClose={close}>
+					autoFocus label={t('chat.summary.label')} onClose={close}>
 					{content}
 				</SidebarPopover>
 			)}

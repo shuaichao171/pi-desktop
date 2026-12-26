@@ -155,8 +155,11 @@ test('tabs reserve the side area even on wide windows while summary popovers lea
   assert.equal(app.dock.props.hidden, true);
   assert.equal(app.dock.props['data-animate'], false);
   assert.equal(app.portal(), undefined);
-  assert.equal(app.popover().props.autoFocus, false, 'a visible rail becomes a floating card without taking focus');
+  assert.equal(app.popover(), undefined, 'opening tabs leaves the conversation unobstructed');
+  assert.equal(app.trigger().props['aria-expanded'], false);
   assert.equal(app.trigger().props['aria-haspopup'], 'dialog');
+  app.click('pd-conversation-summary-btn');
+  assert.ok(app.popover());
   app.click('pd-conversation-summary-btn');
   assert.equal(app.popover(), undefined);
   app.resize(1250);
@@ -186,7 +189,7 @@ test('tab handoffs preserve manual dismissal and measure the final width before 
   assert.equal(app.dock.props['data-animate'], true, 'an explicit toggle keeps its animation');
   app.setWorkbench(true, 980);
   assert.equal(app.dock.props['data-animate'], false);
-  assert.ok(app.popover(), 'the visible summary also transfers when tabs shrink the chat below its breakpoint');
+  assert.equal(app.popover(), undefined, 'tabs that shrink the chat below its breakpoint must not cover it either');
   app.setWorkbench(false, 1400);
   assert.ok(app.portal(), 'closing tabs measures the new wide pane without waiting for ResizeObserver');
   assert.equal(app.dock.props['data-animate'], false, 'automatic restoration does not replay a manual animation');
@@ -195,11 +198,14 @@ test('tab handoffs preserve manual dismissal and measure the final width before 
 test('the floating summary cannot cross a session or modal workbench boundary', t => {
   const app = mount({ width: 1600 }); t.after(() => app.dispose());
   app.setWorkbench(true, 1000);
+  app.click('pd-conversation-summary-btn');
   assert.ok(app.popover());
   app.state.sessionId = 'session-two';
   assert.equal(app.popover(), undefined);
   app.setWorkbench(false, 1600);
   app.setWorkbench(true, 1000);
+  assert.equal(app.popover(), undefined, 'opening tabs again does not restore an old popover');
+  app.click('pd-conversation-summary-btn');
   assert.ok(app.popover());
   app.state.workbenchOverlay = true;
   assert.equal(app.popover(), undefined);
@@ -207,7 +213,7 @@ test('the floating summary cannot cross a session or modal workbench boundary', 
   assert.equal(app.popover(), undefined, 'returning to adjacent tabs is not another handoff');
 });
 
-test('converting the rail to a card preserves source data and groups running agents separately', async t => {
+test('a manual summary beside tabs refreshes cached sources and groups running agents separately', async t => {
   let reads = 0;
   const bridge = { getMcpSnapshot: async () => {
     reads++;
@@ -217,12 +223,15 @@ test('converting the rail to a card preserves source data and groups running age
   const app = mount({ width: 1600, bridge, fleet }); t.after(() => app.dispose());
   await flush();
   app.setWorkbench(true, 950);
-  assert.equal(reads, 1);
-  assert.match(textOf(app.popover()), /GitHub/);
+  assert.equal(reads, 1, 'opening tabs does not fetch hidden sources');
+  assert.equal(app.popover(), undefined);
+  app.click('pd-conversation-summary-btn');
+  assert.equal(reads, 2, 'explicitly viewing the summary refreshes the source list');
+  assert.match(textOf(app.popover()), /GitHub/, 'the previous snapshot stays visible until the refresh resolves');
   assert.equal(app.render().filter(node => node.type === 'SubagentAvatar').length, 3);
   assert.match(textOf(app.find('pd-summary-agent-counts')), /subagentsRunning:3.*subagentsComplete:1/);
   app.setWorkbench(false, 1600);
-  assert.equal(reads, 1);
+  assert.equal(reads, 2, 'restoring the dock from a visible popover does not read sources again');
 });
 
 test('narrow tab handoffs close popovers even without changing the responsive mode', t => {
@@ -457,6 +466,24 @@ test('an open summary cannot acknowledge another conversation and acknowledgemen
 
 const runningTask = (id, extra = {}) => ({ taskId: id, command: 'pnpm build', note: `构建 ${id}`, pid: 1, startedAt: 1, status: 'running', ...extra });
 const listsTasks = app => app.render().some(node => node.type === app.tasksSection);
+
+test('workbench tabs leave new agent and task notifications visible until the summary is requested', t => {
+  const app = mount({ width: 1600 }); t.after(() => app.dispose());
+  app.state.backgroundTasks = [runningTask('live')];
+  assert.ok(listsTasks(app));
+  app.setWorkbench(true, 1100);
+  app.state.subagentFleet = { runs: [runningAgent('new-agent')] };
+  assert.equal(listsTasks(app), false);
+  assert.ok(hasRunningTasksDot(app));
+  assert.ok(hasSummaryDot(app));
+  app.click('pd-conversation-summary-btn');
+  assert.ok(listsTasks(app));
+  assert.equal(hasRunningTasksDot(app), false);
+  assert.equal(hasSummaryDot(app), false);
+  app.click('pd-conversation-summary-btn');
+  assert.ok(hasRunningTasksDot(app));
+  assert.equal(hasSummaryDot(app), false, 'the agent was acknowledged by the explicit open');
+});
 
 test('running background tasks mark the summary trigger only while their list is out of view', t => {
   const wide = mount({ width: 1400 }); t.after(() => wide.dispose());

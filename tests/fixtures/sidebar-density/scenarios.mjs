@@ -17,7 +17,7 @@ function installSidebarDensityFixture(layout) {
   if (layout) {
     localStorage.setItem('pi-desktop.sidebar-sections.v1', JSON.stringify({ collapsed: [], heights: layout.heights, hidden: [] }));
     localStorage.setItem('pi-desktop.project-groups.v1', JSON.stringify([{ id: 'density-work', name: '工作', projects: layout.groupProjects.map(name => paths[name]) }]));
-  } else {
+  } else if (layout === null) {
     localStorage.removeItem('pi-desktop.sidebar-sections.v1');
     localStorage.removeItem('pi-desktop.project-groups.v1');
   }
@@ -86,7 +86,7 @@ export default async function sidebarDensityScenarios(review) {
     await review.waitFor(`document.querySelectorAll('.pd-session-item[data-session-path*="loose-"]').length > 0 && document.querySelectorAll('.pd-session-more').length >= 3`);
     await review.record(`density-${theme}-${name}`, measure);
     const metrics = `JSON.parse(${measure})`;
-    await review.assert(`(() => { const m = ${metrics}; return m.rowHeight === 22 && m.moreOuter === m.rowHeight; })()`, `${name}: "show more" takes exactly one 22px conversation row`);
+    await review.assert(`(() => { const m = ${metrics}; return m.rowHeight === 32 && m.moreOuter === m.rowHeight; })()`, `${name}: "show more" takes exactly one comfortable conversation row`);
     await review.assert(`(() => { const loose = ${metrics}.regions.find(region => region.id === 'unassigned-sessions'); return loose.height >= 96 && loose.visibleRows >= 2; })()`, `${name}: the bottom unassigned region keeps its heading and at least two rows`);
     await review.assert(`${metrics}.looseMoreVisible`, `${name}: the unassigned "show more" row is visible and clickable without scrolling`);
     // Pin pagination only while content overflows; otherwise it follows the rows.
@@ -96,6 +96,19 @@ export default async function sidebarDensityScenarios(review) {
     await review.assert(`(() => { const content = document.querySelector('[data-region-id="unassigned-sessions"] > .pd-sidebar-region-content'), more = content.querySelector(':scope > .pd-session-more'); const overflowing = content.scrollHeight > content.clientHeight + 1; return getComputedStyle(more.querySelector(':scope > span'), '::after').opacity === (overflowing ? '1' : '0'); })()`, `${name}: the fade above "show more" tracks whether rows scroll beneath it`);
     await review.screenshot(`density-${theme}-${name}`);
   }
+  await review.viewport(1440, 900);
+  await review.click('.pd-settings-entry');
+  const density = '[data-setting="sidebar-density"]';
+  await review.waitFor(`document.querySelector('${density} button:first-child')?.getAttribute('aria-pressed') === 'true'`);
+  await review.click(density + ' button:last-child');
+  await review.key('Escape');
+  await review.waitFor('!document.querySelector(".pd-settings-dialog")');
+  await review.assert(`(() => { const m = JSON.parse(${measure}); return m.rowHeight === 22 && m.moreOuter === m.rowHeight; })()`, 'Compact density applies to conversations and pagination immediately');
+  await review.screenshot(`density-${theme}-compact`);
+  // Omit the layout override to exercise the settings just saved by the user.
+  await review.reloadWithFixture(`(${installSidebarDensityFixture.toString()})();`);
+  await review.waitFor(`Boolean(document.querySelector('.pd-sidebar[data-density="compact"] .pd-session-item[data-session-path]'))`);
+  await review.assert(`JSON.parse(${measure}).rowHeight === 22`, 'Compact density persists on reload');
   // Extra chrome (a filter chip, a long loaded list) can still leave less than the
   // minimums; then the region column scrolls rather than clipping the bottom region.
   await review.viewport(900, 400);

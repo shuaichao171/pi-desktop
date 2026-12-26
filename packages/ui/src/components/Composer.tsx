@@ -9,6 +9,7 @@ import { translate, useT, type Translate } from '../i18n';
 import { useChatStore, useChatStoreInstance } from '../store';
 import { Icon } from './Icons';
 import { ComposerControls } from './ComposerControls';
+import { ComposerAttachmentStrip } from './ComposerAttachmentStrip';
 import { ExtensionDialogSlot } from './ExtensionDialogHost';
 import type { ModelManagementTarget } from '../modelManagement';
 import { HoverTooltip } from './HoverTooltip';
@@ -932,12 +933,12 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 				<div ref={shellRef} className={`pd-composer-shell${queuedMessages.length ? ' has-queue' : ''}`} data-composer-layout="multiline" onDragOver={(event) => { if (event.dataTransfer.types.includes('Files') || hasWorkspaceEntryDrag(event.dataTransfer)) event.preventDefault(); }} onDrop={onDrop}>
 					<div ref={setQueueEditorTarget} className="pd-queue-editor-slot" />
 					{header ? <div className="pd-composer-header">{header}</div> : null}
-					{attachments.length > 0 && <div className="pd-composer-attachments" aria-label={t('composer.pendingAttachments')}>{attachments.map((attachment, index) => <div className={`pd-composer-attachment${attachment.kind === 'text' && attachment.source ? ' is-context' : ''}`} key={`${attachment.name}-${index}`}>
+					{attachments.length > 0 && <ComposerAttachmentStrip key={draftKey} count={attachments.length}>{attachments.map((attachment, index) => <div className={`pd-composer-attachment${attachment.kind === 'text' && attachment.source ? ' is-context' : ''}`} key={`${attachment.name}-${index}`}>
 						{attachment.kind === 'image' ? <button type="button" className="pd-composer-image-preview" aria-label={`${c('preview')}: ${attachment.name}`} onClick={(event) => setImagePreview({ index: attachments.slice(0, index).filter((item) => item.kind === 'image').length, trigger: event.currentTarget })}><img src={`data:${attachment.mimeType};base64,${attachment.data}`} alt="" /></button> : <span className="pd-composer-attachment-type">{attachment.source ? <Icon name={attachment.source.kind === 'session' ? 'message' : attachment.source.kind === 'directory' ? 'folder' : 'file'} width="16" height="16" /> : 'TXT'}</span>}
 						<HoverTooltip title={attachment.name} description={attachment.kind === 'text' && attachment.source ? `${attachment.source.workspace}\n${attachment.source.path}${attachment.source.truncated ? `\n${t('composer.contextTruncated')}` : ''}` : attachmentLabel(attachment, t)}><span className="pd-composer-attachment-name" tabIndex={0}>{attachment.name}<small>{attachmentLabel(attachment, t)}{attachment.kind === 'text' && attachment.source?.truncated ? ` · ${t('composer.contextTruncatedShort')}` : ''}</small></span></HoverTooltip>
 						{canRestoreAttachmentText(attachment) && <HoverTooltip title={t('composer.restoreAttachmentText')}><button type="button" disabled={sending || queueEditing || inputLocked} onMouseDown={(event) => event.preventDefault()} onClick={() => restoreAttachmentText(attachment)} aria-label={`${t('composer.restoreAttachmentText')}: ${attachment.name}`}><Icon name="pencil" width="14" height="14" /></button></HoverTooltip>}
 						<button type="button" disabled={sending || queueEditing} onClick={() => removeAttachment(attachment)} aria-label={t('composer.removeAttachment', { name: attachment.name })}><Icon name="close" width="14" height="14" /></button>
-					</div>)}</div>}
+					</div>)}</ComposerAttachmentStrip>}
 					{attachmentHistory.current.key === draftKey && (attachmentHistory.current.history.undoAttachment || attachmentHistory.current.history.redoAttachment) && <div className="pd-composer-attachment-history" role="group" aria-label={t('composer.attachmentHistory')}>
 						<span>{t('composer.attachmentHistory')}</span>
 						<button type="button" disabled={sending || queueEditing || !attachmentHistory.current.history.undoAttachment || attachments.length >= MAX_ATTACHMENTS} aria-label={t('composer.undoRemoveAttachment', { name: attachmentHistory.current.history.undoAttachment?.name ?? '' })} onClick={() => changeAttachmentHistory('undo')}>{t('composer.undoAttachment')}</button>

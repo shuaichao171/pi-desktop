@@ -193,18 +193,19 @@
 	display: flex;
 	flex: 1 1 auto;
 	flex-direction: column;
-	justify-content: center;
-	gap: 28px;
+	justify-content: safe center;
+	gap: 20px;
 	width: 100%;
 	max-width: 440px;
 	margin: 0 auto;
-	padding: 24px 20px 56px;
+	padding: 18px 20px 34px;
 	overflow-y: auto;
 }
 
 .pd-workbench-launcher-search-wrap {
 	position: relative;
 	display: flex;
+	flex: none;
 	flex-direction: column;
 	gap: 8px;
 }
@@ -216,14 +217,15 @@
 	height: 44px;
 	padding: 0 14px;
 	border: 1px solid var(--pd-border);
-	border-radius: var(--pd-radius-pill);
+	border-radius: var(--pd-radius-lg);
 	background: var(--pd-surface);
 	color: var(--pd-text-weak);
 	transition: border-color var(--pd-motion-fast), background-color var(--pd-motion-fast);
 }
 
 .pd-workbench-launcher-search:focus-within {
-	border-color: var(--pd-focus-border);
+	border-color: var(--pd-brand);
+	box-shadow: 0 0 0 2px color-mix(in srgb, var(--pd-brand) 12%, transparent);
 	background: var(--pd-surface-raised);
 	color: var(--pd-text);
 }
@@ -318,8 +320,9 @@
 
 .pd-workbench-launcher-section {
 	display: flex;
+	flex: none;
 	flex-direction: column;
-	gap: 12px;
+	gap: 8px;
 }
 
 .pd-workbench-launcher-section-head {
@@ -343,9 +346,9 @@
 	flex-direction: column;
 	align-items: flex-start;
 	justify-content: space-between;
-	gap: 14px;
-	min-height: 92px;
-	padding: 14px 16px;
+	gap: 9px;
+	min-height: 84px;
+	padding: 11px 13px;
 	border: 1px solid var(--pd-border-soft);
 	border-radius: var(--pd-radius-lg);
 	background: var(--pd-surface);
@@ -355,9 +358,9 @@
 	transition: background-color var(--pd-motion-fast), border-color var(--pd-motion-fast);
 }
 
-.pd-workbench-launcher-card:hover:not(:disabled) {
-	border-color: var(--pd-border-strong);
-	background: var(--pd-surface-hover);
+.pd-workbench-launcher-card:is(:hover, :focus-visible):not(:disabled) {
+	border-color: color-mix(in srgb, var(--pd-brand) 40%, var(--pd-border));
+	background: color-mix(in srgb, var(--pd-brand) 6%, var(--pd-surface));
 }
 
 .pd-workbench-launcher-card-top {
@@ -368,7 +371,16 @@
 	color: var(--pd-text-subtle);
 }
 
+.pd-workbench-launcher-card-top > svg {
+	box-sizing: content-box;
+	padding: 5px;
+	border-radius: var(--pd-radius-md);
+	color: color-mix(in srgb, var(--pd-brand) 75%, var(--pd-text));
+	background: color-mix(in srgb, var(--pd-brand) 10%, transparent);
+}
+
 .pd-workbench-launcher-card-title {
+	overflow-wrap: anywhere;
 	font-size: var(--pd-font-base);
 	font-weight: var(--pd-weight-medium);
 }
@@ -376,8 +388,8 @@
 .pd-workbench-launcher-badge {
 	padding: 1px 7px;
 	border-radius: var(--pd-radius-pill);
-	background: color-mix(in srgb, var(--pd-text) 9%, transparent);
-	color: var(--pd-text-subtle);
+	background: color-mix(in srgb, var(--pd-brand) 12%, transparent);
+	color: var(--pd-text);
 	font-size: var(--pd-font-xs);
 	font-variant-numeric: tabular-nums;
 	line-height: 16px;

@@ -63,6 +63,7 @@ type Popup = { anchor: HTMLElement; trigger?: HTMLElement; point?: ContextMenuPo
 
 /** A sidebar list that participates in drag reordering. */
 type DragSection = { key: string; sessions: SidebarSession[] };
+type RegionId = Exclude<SidebarSectionId, 'loaded-sessions'>;
 
 type DragItem =
 	| { kind: 'session'; path: string; from: string }
@@ -403,10 +404,23 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	useLayoutEffect(() => {
 		if (recentListRef.current) recentListRef.current.scrollTop = 0;
 	}, [recentProjects[0]?.workspace]);
-	const sectionKeys: Exclude<SidebarSectionId, 'loaded-sessions'>[] = ['recent-projects', 'project-groups', 'ungrouped-projects', 'unassigned-sessions'];
+	const sectionKeys: RegionId[] = ['recent-projects', 'project-groups', 'ungrouped-projects', 'unassigned-sessions'];
 	const regionVisible = (id: SidebarSectionId) => isSidebarSectionVisible(id, sectionLayout);
 	const visibleSectionKeys = sectionKeys.filter(id => regionVisible(id) && (id !== 'recent-projects' || recentProjects.length > 0));
-	const allExpanded = visibleSectionKeys.length > 0 && visibleSectionKeys.every(key => !sectionLayout.collapsed.includes(key));
+	// Empty sections retain their headings and add actions. Opening the single
+	// hint row is local to this panel and must never overwrite a saved height.
+	const filtered = preferences.filter !== 'all';
+	const [openHints, setOpenHints] = useState<RegionId[]>([]);
+	const emptyRegion = {
+		'recent-projects': false,
+		'project-groups': !projectOrganization.groups.length,
+		'ungrouped-projects': !projectOrganization.ungrouped.length,
+		'unassigned-sessions': !projectGroups.unassigned.length && !(showUnsaved && !currentProject),
+	};
+	const autoFold = (id: RegionId) => emptyRegion[id] && !(id === 'unassigned-sessions' && (loadingSessions || filtered));
+	const regionCollapsed = (id: RegionId) => sectionLayout.collapsed.includes(id) || (autoFold(id) && !openHints.includes(id));
+	const allExpanded = visibleSectionKeys.length > 0 && visibleSectionKeys.every(key => !regionCollapsed(key));
+	const resizableRegions = visibleSectionKeys.filter(id => id !== 'recent-projects' && !emptyRegion[id] && !regionCollapsed(id));
 
 	// --- Drag state (zcode-style live reordering) -------------------------------
 	const [drag, setDrag] = useState<DragState | null>(null);
@@ -992,8 +1006,13 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		if (id === 'project-groups' && regionVisible('project-groups')) setCreatingProjectGroup(false);
 		toggleSidebarSectionVisible(id);
 	}
-	function toggleRegion(key: string) {
+	function toggleRegion(key: RegionId) {
 		setPopup(current => current?.kind === 'region' && current.regionId === key ? null : current);
+		if (autoFold(key)) {
+			const open = regionCollapsed(key);
+			setOpenHints(current => open ? [...new Set([...current, key])] : current.filter(id => id !== key));
+			if (!sectionLayout.collapsed.includes(key)) return;
+		}
 		setSectionLayout(current => ({ ...current, collapsed: current.collapsed.includes(key) ? current.collapsed.filter(id => id !== key) : [...current.collapsed, key] }));
 	}
 	function resizeRegionPair(upper: string, lower: string, event: ReactPointerEvent<HTMLDivElement>) {
@@ -1002,7 +1021,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		const target = event.currentTarget, pointerId = event.pointerId, startY = event.clientY;
 		const regions = Array.from(target.parentElement?.querySelectorAll<HTMLElement>(':scope > .pd-sidebar-region[data-region-id]') ?? []).map(node => ({
 			id: node.dataset.regionId!, height: node.getBoundingClientRect().height,
-			minHeight: parseFloat(getComputedStyle(node).minHeight) || 0, collapsed: node.classList.contains('is-collapsed'),
+			minHeight: parseFloat(getComputedStyle(node).minHeight) || 0, collapsed: node.matches('.is-collapsed, .is-empty'),
 		}));
 		if (!resizeSidebarRegions(regions, upper, lower, 0)) return;
 		event.preventDefault();
@@ -1045,6 +1064,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	}
 	function toggleAll() {
 		if (visibleSectionKeys.length === 0) return;
+		setOpenHints(allExpanded ? [] : visibleSectionKeys.filter(autoFold));
 		setSectionLayout(current => ({ ...current, collapsed: allExpanded ? [...new Set([...current.collapsed, ...visibleSectionKeys])] : current.collapsed.filter(key => !visibleSectionKeys.some(visibleKey => visibleKey === key)) }));
 	}
 	async function perform(action: () => Promise<void>, navigate = false) {
@@ -1436,9 +1456,8 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	function newTempSession() {
 		if (defaultWorkspace) newChatInProject(defaultWorkspace);
 	}
-	const filtered = preferences.filter !== 'all';
-	function region(id: Exclude<SidebarSectionId, 'loaded-sessions'>, title: string, content: ReactNode, options?: { hint?: string; hintDetail?: string; actions?: ReactNode }) {
-		const isCollapsed = sectionLayout.collapsed.includes(id);
+	function region(id: RegionId, title: string, content: ReactNode, options?: { hint?: string; hintDetail?: string; actions?: ReactNode }) {
+		const isCollapsed = regionCollapsed(id);
 		const height = sectionLayout.heights[id] ?? (id === 'unassigned-sessions' ? 170 : 240);
 		const openRegionMenu = (anchor: HTMLElement, point?: ContextMenuPoint) => {
 			setPopup({ kind: 'region', regionId: id, title, anchor, trigger: anchor, point });
@@ -1451,7 +1470,8 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		}}><Icon name="chevronRight" width="13" height="13" className={!isCollapsed ? 'is-expanded' : ''} /><span>{title}</span></button>;
 		// Only the resizable regions take part in sash measurements.
 		const compact = id === 'recent-projects';
-		return <section className={`pd-sidebar-region${compact ? ' pd-recent-projects' : ''}${isCollapsed ? ' is-collapsed' : ''}`} key={id} data-region-id={compact ? undefined : id} data-project-group-target={id === 'ungrouped-projects' ? '' : undefined} style={compact ? undefined : { flex: isCollapsed ? '0 0 24px' : `${height} 1 ${height}px` }}
+		const dropTarget = id === 'ungrouped-projects' && drag?.item.kind === 'project';
+		return <section className={`pd-sidebar-region${compact ? ' pd-recent-projects' : ''}${isCollapsed ? ' is-collapsed' : ''}${emptyRegion[id] ? ' is-empty' : ''}${dropTarget ? ' is-drop-target' : ''}`} key={id} data-region-id={compact ? undefined : id} data-project-group-target={id === 'ungrouped-projects' ? '' : undefined} style={compact || emptyRegion[id] ? undefined : { flex: isCollapsed ? '0 0 24px' : `${height} 1 ${height}px` }}
 			onContextMenu={(event) => {
 				if (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"], .pd-session-item, .pd-sidebar-group-heading')) return;
 				event.preventDefault();
@@ -1467,8 +1487,10 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 			{!isCollapsed && <div className="pd-sidebar-region-content" ref={compact ? recentListRef : undefined}>{content}</div>}
 		</section>;
 	}
-	function resizer(upper: string, lower: string) {
-		return <div className="pd-sidebar-region-resizer" role="separator" aria-orientation="horizontal" aria-label={`${t('sidebar.resizeSection')}: ${upper}, ${lower}`} onPointerDown={event => resizeRegionPair(upper, lower, event)} />;
+	function resizer(upper: RegionId, lower: RegionId) {
+		const boundary = sectionKeys.indexOf(lower);
+		const enabled = resizableRegions.some(id => sectionKeys.indexOf(id) < boundary) && resizableRegions.some(id => sectionKeys.indexOf(id) >= boundary);
+		return <div className="pd-sidebar-region-resizer" role="separator" aria-disabled={!enabled} aria-orientation="horizontal" aria-label={`${t('sidebar.resizeSection')}: ${upper}, ${lower}`} onPointerDown={enabled ? event => resizeRegionPair(upper, lower, event) : undefined} />;
 	}
 	const loadedTitle = (path: string | null) => {
 		const session = path ? sessionByPath.get(path) : undefined;

@@ -16,6 +16,7 @@ export interface SidebarProjectGroup {
 }
 
 export interface SidebarSectionLayout {
+  compact?: boolean;
   collapsed: string[];
   heights: Record<string, number>;
   hidden: string[];
@@ -116,6 +117,7 @@ export function normalizeSidebarSectionLayout(value: unknown): SidebarSectionLay
   const source = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const heights = source.heights && typeof source.heights === 'object' && !Array.isArray(source.heights) ? source.heights as Record<string, unknown> : {};
   return {
+    ...(source.compact === true ? { compact: true } : {}),
     collapsed: Array.isArray(source.collapsed) ? [...new Set(source.collapsed.filter((id): id is string => typeof id === 'string' && id.length > 0))] : [],
     heights: Object.fromEntries(Object.entries(heights).filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]) && entry[1] >= 80 && entry[1] <= 1600)),
     hidden: Array.isArray(source.hidden) ? [...new Set(source.hidden.filter((id): id is SidebarSectionId => typeof id === 'string' && (SIDEBAR_SECTION_IDS as readonly string[]).includes(id)))] : [],

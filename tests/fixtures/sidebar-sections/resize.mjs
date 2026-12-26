@@ -5,12 +5,12 @@ function installResizeFixture(options = {}) {
   const home = fixture.snapshot.cwd;
   const projects = ['Alpha', 'Bravo', 'Charlie'].map(name => `C:/sidebar-resize/${name}`);
   localStorage.setItem('pi-desktop.sidebar-sections.v1', JSON.stringify({ collapsed: options.collapsed ?? [], heights: options.heights ?? { 'project-groups': 646, 'ungrouped-projects': 148, 'unassigned-sessions': 114 }, hidden: options.hidden ?? [] }));
-  localStorage.setItem('pi-desktop.project-groups.v1', JSON.stringify(options.empty ? [] : [{ id: 'resize-group', name: '测试分组', projects: [projects[0]] }]));
+  localStorage.setItem('pi-desktop.project-groups.v1', JSON.stringify(options.empty || options.sessionsOnly ? [] : [{ id: 'resize-group', name: '测试分组', projects: [projects[0]] }]));
   localStorage.setItem('pi-desktop.focused-chats', 'false');
   const rows = cwd => options.empty ? [] : Array.from({ length: 8 }, (_, index) => ({ id: `${cwd}-${index}`, path: `${cwd}/s${index}.jsonl`, name: `测试会话 ${index}`, modified: '2026-12-01T12:00:00Z', messageCount: 2 }));
   bridge.getDefaultWorkspace = async () => home;
   bridge.listConversationWorkspaces = async () => [home];
-  bridge.listWorkspaces = async () => options.empty ? [] : projects;
+  bridge.listWorkspaces = async () => options.empty || options.sessionsOnly ? [] : projects;
   bridge.listSessions = async cwd => rows(cwd);
   bridge.listSessionsPage = async (cwd, offset, limit) => ({ sessions: rows(cwd).slice(offset, offset + limit), total: rows(cwd).length, hasMore: false, revision: 1 });
   bridge.listSessionGroups = async () => [];
@@ -86,10 +86,26 @@ export default async function sidebarResizeScenarios(review) {
   await review.assert(`Math.abs(${box('project-groups')}.height - ${hidden['project-groups'].height - 25}) < 1`, 'Hidden regions do not participate in separator sizing');
   await bottom('Two visible regions still fill the sidebar');
 
-  for (const options of [{ empty:true }, { collapsed:ids }, { empty:true, collapsed:['unassigned-sessions'] }]) {
-    await reset(options);
-    await bottom('Empty content and all-collapsed layouts keep the last title at the bottom');
-  }
+  await reset({ collapsed: ids });
+  await bottom('Explicitly collapsing populated regions keeps the last title at the bottom');
+
+  await reset({ empty: true });
+  await review.waitFor('document.querySelectorAll(".pd-sidebar-region.is-empty.is-collapsed[data-region-id]").length === 3');
+  await review.assert(`${box('unassigned-sessions')}.bottom - ${box('project-groups')}.top < 100 && !document.querySelector('.pd-sidebar-region-resizer[aria-disabled="false"]')`, 'New profiles group the empty headings together without inactive resize affordances');
+  await review.click(toggle('project-groups'));
+  await review.assert(`${box('project-groups')}.height < 72 && !!document.querySelector('[data-region-id="project-groups"] .pd-group-empty')`, 'An empty heading opens just the help row');
+  await review.click(toggle('project-groups'));
+  await review.assert(`${storage}.collapsed.length === 0 && ${storage}.heights['project-groups'] === 646`, 'Opening and closing empty hints leaves manual preferences untouched');
+  await review.click(region('project-groups') + ' [aria-label="新建分组"]');
+  await review.fill('.pd-sidebar-inline-group-form input', '界面优化');
+  await review.click('.pd-sidebar-inline-group-form [type="submit"]');
+  await review.waitFor('!!document.querySelector("[data-project-group-container]")');
+  await review.assert(`${box('project-groups')}.height > 500 && ${storage}.collapsed.length === 0`, 'Creating the first group automatically gives it the available height');
+
+  await reset({ sessionsOnly: true });
+  await review.waitFor('!!document.querySelector(\'[data-region-id="unassigned-sessions"] [data-session-path]\')');
+  await review.assert(`${box('unassigned-sessions')}.top < 260 && ${box('unassigned-sessions')}.height > 650`, 'Empty project regions leave room for unassigned conversations');
+  await bottom('The populated list uses the available height');
   await review.viewport(900, 520);
   await reset();
   await bottom('A short window still fills to the bottom');

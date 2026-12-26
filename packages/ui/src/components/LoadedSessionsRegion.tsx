@@ -23,7 +23,8 @@ export function LoadedSessionsRegion({ titleFor, projectNameFor, indicatorFor, o
 	const { t } = useT();
 	const { main, panes } = useLoadedSessions();
 	const drag = useSessionDrag();
-	const [collapsed, setCollapsed] = useState(false);
+	const [folded, setFolded] = useState(false);
+	const [showHint, setShowHint] = useState(false);
 	const headingRef = useRef<HTMLButtonElement>(null);
 	const currentPath = useChatStore((s) => s.sessionPath);
 	const currentBusy = useChatStore((s) => s.status === 'busy');
@@ -39,6 +40,16 @@ export function LoadedSessionsRegion({ titleFor, projectNameFor, indicatorFor, o
 	];
 	const dropActive = drag !== null;
 	const dropHover = drag?.target === 'loaded';
+	// Keep an empty drop target reachable without reserving a permanent hint row.
+	// Closing just the hint doesn't hide the next conversation the user loads.
+	const collapsed = rows.length ? folded : !showHint && !dropActive;
+	function toggleRegion() {
+		if (rows.length) setFolded(!folded);
+		else {
+			setFolded(false);
+			setShowHint(!showHint);
+		}
+	}
 
 	async function open(row: Row) {
 		const state = useChatStore.getState();
@@ -51,7 +62,7 @@ export function LoadedSessionsRegion({ titleFor, projectNameFor, indicatorFor, o
 		if (await state.selectSession(row.cwd, row.path).catch(() => false)) onNavigate();
 	}
 
-	const heading = <button ref={headingRef} type="button" className="pd-sidebar-region-heading" aria-expanded={!collapsed} onClick={() => setCollapsed((value) => !value)}
+	const heading = <button ref={headingRef} type="button" className="pd-sidebar-region-heading" aria-expanded={!collapsed} onClick={toggleRegion}
 		onKeyDown={(event) => {
 			if (!onRegionMenu || (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10'))) return;
 			event.preventDefault();
