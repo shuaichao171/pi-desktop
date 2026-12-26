@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   createInitialWorkbenchTabs, getActiveWorkbenchTab, openResultFileWorkbenchTab,
-  openFileWorkbenchTab, openHtmlWorkbenchTab, pinFileWorkbenchTab, resolveFileWorkbenchTab, WorkbenchTabsStore,
+  openFileWorkbenchTab, openHtmlWorkbenchTab, pinFileWorkbenchTab, renameWorkbenchTabPaths, resolveFileWorkbenchTab, WorkbenchTabsStore,
 } from '../packages/ui/src/workbenchTabs.ts';
 
 const cwd = 'C:/preview-project';
@@ -77,6 +77,21 @@ test('candidate ordering distinguishes unresolved same-name requests even when t
   assert.notEqual(state.activeId, pinnedId);
   assert.deepEqual(state.tabs.find(tab => tab.id === pinnedId).target, first);
   assert.deepEqual(getActiveWorkbenchTab(state).target, second);
+});
+
+test('renaming a workspace entry cannot rebind a pinned external file through its original short name', () => {
+  const external = 'D:/other/report.md';
+  const input = target('docs/report.md', { candidates: [external] });
+  let state = openResultFileWorkbenchTab(createInitialWorkbenchTabs('New'), input);
+  state = resolveFileWorkbenchTab(state, state.activeId, input, external);
+  state = pinFileWorkbenchTab(state, state.activeId);
+  const moved = renameWorkbenchTabPaths(state, cwd, 'docs', 'manual');
+  assert.equal(moved, state);
+  const store = new WorkbenchTabsStore();
+  store.write(cwd, moved);
+  const restored = new WorkbenchTabsStore(store.serialize()).read(cwd, 'New');
+  assert.equal(getActiveWorkbenchTab(restored).target.path, external);
+  assert.equal(getActiveWorkbenchTab(restored).path, undefined);
 });
 
 test('resolving a new alias merges it into the existing pinned reader and applies the latest location', () => {

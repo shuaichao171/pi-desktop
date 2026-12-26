@@ -22,6 +22,58 @@ test('external edits and binary or oversized captures are never overwritten',asy
   await writeFile(join(cwd,'a'),'manual'); const preview=await checkpoint.preview(); assert.equal(preview.files.find(file=>file.path==='a').status,'conflict'); assert.equal(preview.files.find(file=>file.path==='binary').status,'uncovered'); await assert.rejects(checkpoint.rewind(preview),/冲突/); assert.equal(await readFile(join(cwd,'a'),'utf8'),'manual');
 });
 
+test('shell rewind preserves existing ignored files exposed by changing ignore rules or staging them', async t => {
+  const { cwd, manager, git } = await setup(t);
+  await mkdir(join(cwd, 'generated'));
+  const ignored = ['manual.txt', 'generated/old.txt', 'forced.txt'];
+  const rules = 'manual.txt\ngenerated/\nforced.txt\n';
+  await writeFile(join(cwd, '.gitignore'), rules);
+  for (const file of ignored) await writeFile(join(cwd, file), 'existing work');
+  const branch = [{ id: 'turn', type: 'message', message: { role: 'user', content: 'Update rules' } }];
+  manager.getBranch = () => branch;
+  manager.appendCustomEntry = (customType, data) => branch.push({ id: 'changes', type: 'custom', customType, data });
+  const tracker = new SessionFileChanges(cwd, manager, () => {}), hooks = new Map();
+  tracker.extension({ on: (name, fn) => hooks.set(name, fn) });
+  await hooks.get('agent_start')();
+  await tracker.beforeTool('shell', 'bash', {});
+  await git('add', '-f', 'forced.txt');
+  await writeFile(join(cwd, '.gitignore'), 'forced.txt\n');
+  await writeFile(join(cwd, 'new.txt'), 'actually new');
+  await tracker.afterTool('shell');
+  await hooks.get('agent_end')();
+  const preview = await tracker.getCheckpoint();
+  await tracker.rewindCheckpoint(preview);
+  for (const file of ignored) assert.equal(await readFile(join(cwd, file), 'utf8'), 'existing work');
+  assert.equal(await readFile(join(cwd, '.gitignore'), 'utf8'), rules);
+  await assert.rejects(readFile(join(cwd, 'new.txt')), { code: 'ENOENT' });
+  assert.deepEqual(tracker.snapshot().map(item => item.path), ['.gitignore', 'new.txt']);
+  const historical = await tracker.editRewindPreview('turn');
+  assert.deepEqual(historical.files.map(file => file.path).sort(), ['.gitignore', 'new.txt']);
+});
+
+test('an unavailable ignored-file listing disables deletion inference without losing captured edits', async t => {
+  const { cwd, manager } = await setup(t);
+  const tracker = new SessionFileChanges(cwd, manager, () => {}), hooks = new Map();
+  tracker.extension({ on: (name, fn) => hooks.set(name, fn) });
+  const tracked = join(cwd, 'tracked.txt'), hidden = join(cwd, 'hidden.txt');
+  await writeFile(tracked, 'before');
+  await writeFile(hidden, 'existing');
+  t.mock.method(tracker, 'listFiles', async before => before
+    ? { paths: ['tracked.txt'], complete: true, excluded: null }
+    : { paths: ['tracked.txt', 'hidden.txt'], complete: true });
+  await hooks.get('agent_start')();
+  await tracker.beforeTool('shell', 'powershell', {});
+  await writeFile(tracked, 'changed');
+  await tracker.afterTool('shell');
+  await hooks.get('agent_end')();
+  const view = await tracker.getCheckpoint();
+  assert.ok(view.warning);
+  assert.deepEqual(view.files.map(file => file.path), ['tracked.txt']);
+  await tracker.rewindCheckpoint(view);
+  assert.equal(await readFile(tracked, 'utf8'), 'before');
+  assert.equal(await readFile(hidden, 'utf8'), 'existing');
+});
+
 test('creating then deleting a temporary file does not block rewinding the rest of a turn', async t => {
   const { cwd, manager } = await setup(t);
   await writeFile(join(cwd, 'edit.txt'), 'before');
@@ -64,5 +116,12 @@ test('failed rollback journal survives restart and newer rounds until explicit r
   const realPut=checkpoint.put.bind(checkpoint);let calls=0;checkpoint.put=async(...args)=>{if(++calls>=2)throw new Error('injected persistent write failure');return realPut(...args);};
   await assert.rejects(checkpoint.rewind(await checkpoint.preview()),/保留恢复记录/);assert.equal(await readFile(join(cwd,'a'),'utf8'),'before');
   const restarted=new FileCheckpoint(cwd,manager),original=await restarted.preview();assert(original.recovery);await restarted.begin();restarted.record('new',state(null),state('new'));await restarted.complete();assert.equal((await restarted.preview()).id,original.id);
+  // The journal lists b before its first write. Both complete versions are
+  // recoverable, but changing between them invalidates a prior confirmation.
+  await writeFile(join(cwd, 'b'), 'before');
+  await assert.rejects(restarted.rewind(original), /文件状态已变化/);
+  assert.equal(await readFile(join(cwd, 'b'), 'utf8'), 'before');
+  assert.equal(await readFile(join(cwd, 'a'), 'utf8'), 'before');
+  await writeFile(join(cwd, 'b'), 'after');
   const recovered=await restarted.rewind(original);assert(!recovered.restored);assert(!recovered.recovery);assert.equal(await readFile(join(cwd,'a'),'utf8'),'after');await restarted.rewind(recovered);assert.equal(await readFile(join(cwd,'b'),'utf8'),'before');
 });

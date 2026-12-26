@@ -430,7 +430,10 @@ export function renameWorkbenchTabPaths(state: WorkbenchTabsState, cwd: string, 
 	const tabs = state.tabs.map((item) => {
 		if (item.kind !== 'file' && item.kind !== 'page' && item.kind !== 'html') return item;
 		const target = item.target;
-		const path = moved(item.path ?? (target ? previewWorkspacePath(target.cwd || cwd, target.path) : null));
+		// A resolved fallback outside the workspace has no relative path.
+		// Its original short name no longer identifies the open file.
+		const path = moved(item.resolvedPath ? previewWorkspacePath(cwd, item.resolvedPath)
+			: item.path ?? (target ? previewWorkspacePath(target.cwd || cwd, target.path) : null));
 		// An HTML tab only reads HTML; after a change of extension it keeps reporting the old file as missing.
 		if (!path || (item.kind === 'html' && !isHtmlResultPath(path))) return item;
 		changed = true;
@@ -632,13 +635,21 @@ export class WorkbenchTabsStore {
 		return this.serializeWithStatus(options).json;
 	}
 
-	serializeWithStatus(options?: { maxDraftChars?: number }): { json: string; truncatedTabIds: string[] } {
+	unsavedPageIds(): string[] {
+		return [...this.entries.values()].flatMap(state => state.tabs.filter(hasUnsavedPage).map(item => item.id));
+	}
+
+	serializeWithStatus(options?: { maxDraftChars?: number; preserveDraftsFrom?: string | null }): { json: string; truncatedTabIds: string[] } {
 		const limit = options?.maxDraftChars ?? MAX_STORED_PAGE_CHARS;
+		// On a quota retry, never shorten the part of a draft that already fit.
+		const previous = options?.preserveDraftsFrom ? new WorkbenchTabsStore(options.preserveDraftsFrom) : null;
 		const truncatedTabIds: string[] = [];
 		const payload: Array<[string, WorkbenchTabsState]> = [];
 		for (const [key, state] of this.entries) {
+			const cached = previous?.entries.get(key);
+			const lengths = cached && new Map(cached.tabs.map(item => [item.id, item.content?.length ?? 0]));
 			const tabs = state.tabs.filter(item => !item.isPreview).map((item) => {
-				const prepared = prepareTabForStorage(item, limit);
+				const prepared = prepareTabForStorage(item, Math.max(limit, lengths?.get(item.id) ?? 0));
 				if (prepared.truncated) truncatedTabIds.push(item.id);
 				return prepared.tab;
 			});

@@ -59,6 +59,11 @@ export class ConversationBranchStore {
 		return this.selections[sessionPath] ?? null;
 	}
 
+	/** A search must keep its own view even if another window switches branches. */
+	snapshot(): Record<string, string> {
+		return { ...this.selections };
+	}
+
 	/** Preserve the selected leaf before the first ready event for the copy. */
 	copyForMove(pairs: readonly { source: string; target: string }[]): void {
 		if (this.recoveryFailed) throw new Error('无法核对分支选择，已保留原会话');

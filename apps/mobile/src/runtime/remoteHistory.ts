@@ -55,6 +55,15 @@ function sameSession(first: AgentSnapshot, second: AgentSnapshot | null): second
   return second !== null && first.cwd === second.cwd && first.sessionId === second.sessionId && first.sessionPath === second.sessionPath;
 }
 
+function checkHistoryPage(snapshot: AgentSnapshot, page: UiHistoryPage, offset: number, limit: number): void {
+  // Live appends can increase the total. A shorter timeline invalidates the
+  // reader's cursor even when it still contains the full requested interval.
+  if (page.offset !== offset || page.messages.length + page.activities.length !== limit
+    || page.total < Math.max(offset + limit, snapshot.historyTotal ?? 0)) {
+    throw new RemoteHistoryChangedError();
+  }
+}
+
 /** Current live rows win over an overlapping page (including running activities). */
 export function mergeRemoteHistoryPage(current: AgentSnapshot, page: UiHistoryPage): AgentSnapshot {
   const messages = new Map(page.messages.map((item) => [item.id, item]));
@@ -199,10 +208,7 @@ export class RemoteHistoryPager {
             const offset = end - limit;
             const page = await fetch({ offset, limit }, controller.signal, scope);
             if (generation !== this.generation || !sameSession(initial, current())) return false;
-            if (page.offset !== offset || page.messages.length + page.activities.length !== limit
-              || page.total < (refresh.snapshot.historyTotal ?? end)) {
-              throw new RemoteHistoryChangedError();
-            }
+            checkHistoryPage(restored, page, offset, limit);
             restored = mergeRemoteHistoryPage(restored, page);
           }
           // Events continue to update the visible list while pages are fetched.
@@ -219,9 +225,7 @@ export class RemoteHistoryPager {
         if (generation !== this.generation) return false;
         const latest = current();
         if (!sameSession(initial, latest) || latest.historyOffset !== before) return false;
-        if (page.offset !== offset || page.messages.length + page.activities.length !== limit || page.total < before) {
-          throw new RemoteHistoryChangedError();
-        }
+        checkHistoryPage(latest, page, offset, limit);
         publish(mergeRemoteHistoryPage(latest, page));
         return true;
       } catch (error) {

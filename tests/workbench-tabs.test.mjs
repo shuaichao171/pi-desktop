@@ -468,6 +468,26 @@ test('workspace cache eviction and restoration retain every workspace with unsav
 	assert.equal(getActiveWorkbenchTab(restored.read('/work/clean', 'New')).path, 'README.md');
 });
 
+test('quota recovery keeps previously cached drafts intact in this and other workspaces', () => {
+	const store = new WorkbenchTabsStore();
+	const draft = (id, size) => ({ id, kind: 'page', title: id + '.md', dirty: true, content: id.repeat(size) });
+	const other = draft('a', 90_000), previous = draft('b', 80_000), added = draft('c', 100_000);
+	store.write('/other', { activeId: other.id, tabs: [other] });
+	store.write('/active', { activeId: previous.id, tabs: [previous] });
+	const cached = store.serialize();
+	store.write('/active', { activeId: added.id, tabs: [previous, added] });
+	const quota = 240_000;
+	assert.ok(store.serialize().length > quota);
+	const fallback = store.serializeWithStatus({ maxDraftChars: 65_536, preserveDraftsFrom: cached });
+	assert.ok(fallback.json.length < quota);
+	assert.deepEqual(fallback.truncatedTabIds, [added.id]);
+	const restored = new WorkbenchTabsStore(fallback.json);
+	assert.equal(restored.read('/other', 'New').tabs[0].content, other.content);
+	assert.equal(restored.read('/active', 'New').tabs[0].content, previous.content);
+	assert.equal(restored.read('/active', 'New').tabs[1].content.length, 65_536);
+	assert.equal(store.read('/active', 'New').tabs[1].content, added.content);
+});
+
 test('long unsaved drafts survive restart intact, saved clean pages reload from disk, and over-limit drafts flag truncation explicitly', () => {
 	const longText = 'A'.repeat(80_000);
 	const store = new WorkbenchTabsStore();

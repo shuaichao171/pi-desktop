@@ -39,7 +39,7 @@ function mountSearch(bridge) {
     return node;
   };
   const context = {
-    exports: {}, document,
+    exports: {}, document, crypto,
     setTimeout: (callback) => { timers.add(callback); return callback; },
     clearTimeout: (callback) => timers.delete(callback),
     require: (specifier) => {
@@ -80,7 +80,7 @@ function mountSearch(bridge) {
     cursor = 0;
     nodes.length = 0;
     context.exports.SearchDialog({ commands: [], onClose() {}, onSelectProject: async path => opened.push(['project', path]),
-      onSelectSession: async (session) => opened.push(['session', session.path]), onSelectFile: (file) => opened.push(['file', file.path]) });
+      onSelectSession: async (session) => opened.push(['session', session.path]), onSelectFile: (file, cwd) => opened.push(['file', file.path, cwd]) });
     for (const effect of effects.splice(0)) effect();
   };
   render();
@@ -140,7 +140,7 @@ test('search keeps the selected file when delayed session matches are inserted a
   search.render();
   assert.equal(search.options().find((node) => node.props['aria-selected']).props.id, selectedId);
   search.key('Enter');
-  assert.deepEqual(search.opened, [['file', 'selected-match.ts']]);
+  assert.deepEqual(search.opened, [['file', 'selected-match.ts', 'C:/project']]);
 
   search.query('different');
   search.render();
@@ -164,6 +164,31 @@ test('indexed search pages append stable identities and obsolete pages cannot ov
   assert.ok(calls.some(request => request.cursor === 'page-2')); assert.ok(cancelled.length);
 });
 
+for (const [prefix, source] of [['#', 'sessions'], ['@', 'files']]) test(`returning to the same query ignores obsolete ${source} pages`, async () => {
+  const oldPage = deferred();
+  const page = id => ({ [source]: [{ resultId: id, path: id, name: id, kind: 'file', cwd: 'C:/project', firstMessage: id, modified: '2026-09-26T00:00:00Z' }],
+    total: 2, nextCursor: 'next', truncated: true });
+  const requests = [];
+  const load = async request => {
+    requests.push(request);
+    return request.cursor ? oldPage.promise : page('current');
+  };
+  const search = mountSearch({ searchSessionsPage: load, searchProjectFiles: load, cancelDataSearch: async () => {} });
+  const query = async term => {
+    search.query(prefix + term); search.runTimers();
+    await new Promise(resolve => setImmediate(resolve)); search.render();
+  };
+  await query('one');
+  search.nodes().find(node => node.props.className === 'pd-search-load-more').props.onClick();
+  await query('two');
+  await query('one');
+  oldPage.resolve(page('stale'));
+  await new Promise(resolve => setImmediate(resolve)); search.render();
+  assert.equal(search.options().length, 1);
+  assert.equal(requests[1].requestId, requests[0].requestId);
+  assert.notEqual(requests[1].requestId, requests.at(-1).requestId);
+});
+
 test('content matches open the editor at their exact line and column', async () => {
   const opened = [];
   const search = mountSearch({ searchSessionsPage: async () => ({ sessions: [], truncated: false }),
@@ -172,7 +197,7 @@ test('content matches open the editor at their exact line and column', async () 
   });
   search.query('@needle'); search.runTimers(); await new Promise(resolve => setImmediate(resolve)); search.render(); search.key('Enter');
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(opened, [['src/a.ts', 7, 4, 'cursor']], 'jumps use the editor chosen in Open with'); assert.deepEqual(search.opened, []);
+  assert.deepEqual(opened, [['src/a.ts', 7, 4, 'cursor', 'C:/project']], 'jumps use the selected editor and the original workspace'); assert.deepEqual(search.opened, []);
 });
 
 test('search shows skipped files separately from budget truncation and discloses ignored folders', async () => {

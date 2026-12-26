@@ -500,9 +500,10 @@ export function AppShell() {
 		setSidebarDrawer(null);
 	}
 
-	function selectSearchFile(entry: WorkspaceEntry) {
+	function selectSearchFile(entry: WorkspaceEntry, workspace: string) {
+		if (workspace !== useChatStore.getState().cwd) return;
 		setMainView('chat');
-		setWorkbenchRequest({ cwd: useChatStore.getState().cwd, path: entry.path, requestId: ++navigationRequest.current });
+		setWorkbenchRequest({ cwd: workspace, path: entry.path, requestId: ++navigationRequest.current });
 		setWorkbenchOpen(true);
 		setSidebarDrawer(null);
 	}

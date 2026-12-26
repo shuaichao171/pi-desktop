@@ -59,6 +59,8 @@ test('project search forwards the registered workspace and rejects unknown ones'
   const registered = harnessWithWorkspace('C:/review/project', ['C:/review/project']);
   await registered.invoke(channels.searchProjectFiles, { query: 'maskImage' });
   assert.equal(registered.calls[0][0], 'C:/review/project');
+  await assert.rejects(registered.invoke(channels.searchProjectFiles, { query: 'maskImage' }, 'C:/review/old'), /工作区已切换/);
+  assert.equal(registered.calls.length, 1);
   const unknown = harnessWithWorkspace('C:/unknown/workspace', ['C:/review/project']);
   await assert.rejects(unknown.invoke(channels.searchProjectFiles, { query: 'x' }), /请选择已打开的目标工作区/);
   assert.equal(unknown.calls.length, 0);

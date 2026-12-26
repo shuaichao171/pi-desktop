@@ -286,7 +286,10 @@ test('未挂载时 openRequest（搜索定位文件）仍生效', () => {
 	findAll(getTree(), types.TOP_BAR)[0].props.onOpenSearch();
 	const dialog = findAll(getTree(), types.SEARCH_DIALOG);
 	assert.equal(dialog.length, 1, '搜索面板应打开');
-	dialog[0].props.onSelectFile({ kind: 'file', path: 'src/app.ts', name: 'app.ts' });
+	const match = { kind: 'file', path: 'src/app.ts', name: 'app.ts' };
+	dialog[0].props.onSelectFile(match, 'C:/old');
+	assert.equal(findAll(getTree(), types.WORKBENCH).length, 0, '旧工作区的同名文件不能触发挂载');
+	dialog[0].props.onSelectFile(match, 'C:/proj');
 	const pane = findAll(getTree(), types.WORKBENCH);
 	assert.equal(pane.length, 1, '文件定位请求应先挂载工作台');
 	assert.equal(pane[0].props.open, true);

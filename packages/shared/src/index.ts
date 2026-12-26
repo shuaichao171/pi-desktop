@@ -1620,9 +1620,9 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   createWorkspaceGitBranch(name: string, checkout: boolean, expectedCwd?: string): Promise<void>;
   /** Opens a workspace file in VS Code, optionally at a line (4.7). */
   /** Opens a workspace file at an optional line in `editorId` (an opener id), falling back to VS Code. */
-  openWorkspacePathInEditor(path: string, line?: number, column?: number, editorId?: string): Promise<void>;
+  openWorkspacePathInEditor(path: string, line?: number, column?: number, editorId?: string, expectedCwd?: string): Promise<void>;
   /** Reveals a workspace file in the OS file manager (4.7). */
-  revealWorkspacePath(path: string): Promise<void>;
+  revealWorkspacePath(path: string, expectedCwd?: string): Promise<void>;
   /** Opens the workspace folder in VS Code (zcode-style editor launch). */
   openWorkspaceInVsCode(cwd: string): Promise<void>;
   /** Opens the workspace root with a detected editor or terminal from listWorkspaceOpeners. */

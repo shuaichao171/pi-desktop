@@ -55,6 +55,41 @@ test('scope and current in-memory branches are honored before pagination; other 
   assert.equal(cancelled.cancelled, true); assert.deepEqual(cancelled.sessions, []);
 });
 
+test('a stale branch selection falls back to the latest chain but an explicit root has no current messages', async t => {
+  const f = await fixture(t);
+  const path = await session(f, 'stale', [message('q', null, 'opening'), message('alternate', 'q', 'alternative'), message('answer', 'q', 'latest')]);
+  const search = (query, leaf, otherBranches = false) => searchSessionsPage(f.sessionsRoot, [f.cwd], { query, otherBranches }, {}, { [path]: leaf });
+  const result = await search('latest', 'removed');
+  assert.equal(result.sessions[0]?.branchLeafId, 'answer');
+  assert.equal((await search('latest', null)).total, 0);
+  assert.equal((await search('alternative', 'alternate')).sessions[0]?.otherBranch, undefined);
+  assert.equal((await search('latest', 'alternate', true)).sessions[0]?.otherBranch, true);
+  assert.equal((await search('latest', 'removed')).diagnostics.filesRead, 0);
+});
+
+test('a cancelled request arriving late cannot retire the newer search or return a cached page', async t => {
+  const f = await fixture(t);
+  for (const id of ['one', 'two']) {
+    await session(f, id, [message(id, null, 'needle')]);
+    await writeFile(join(f.cwd, id + '.txt'), 'needle');
+  }
+  for (const search of [
+    request => searchSessionsPage(f.sessionsRoot, [f.cwd], { query: 'needle', limit: 1, ...request }),
+    request => searchProjectFiles(f.cwd, { query: 'needle', mode: 'content', limit: 1, ...request }),
+  ]) {
+    const old = crypto.randomUUID();
+    cancelDataSearch(old);
+    const current = search({ requestId: crypto.randomUUID() });
+    const stale = await search({ requestId: old });
+    assert.equal(stale.cancelled, true);
+    const first = await current;
+    assert.equal(first.total, 2);
+    const stalePage = await search({ requestId: old, cursor: first.nextCursor });
+    assert.equal(stalePage.cancelled, true);
+    assert.equal(stalePage.total, 0);
+  }
+});
+
 test('running automation sessions are excluded before reads, totals and paging; changes invalidate an old cursor', async t => {
   const f = await fixture(t), paths = [];
   for (let index = 0; index < 4; index++) paths.push(await session(f, `run-${index}`, [message('m', null, 'needle')]));

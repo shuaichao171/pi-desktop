@@ -85,11 +85,13 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 	handleRendererInvoke(IPC_CHANNELS.workspaceOpenInVsCode, async (_event, cwd: string) => {
 		await service.openWorkspaceInVsCode(cwd);
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceOpenPathInEditor, async (_event, relativePath: unknown, line: unknown, column: unknown, editorId: unknown) => {
+	handleRendererInvoke(IPC_CHANNELS.workspaceOpenPathInEditor, async (_event, relativePath: unknown, line: unknown, column: unknown, editorId: unknown, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
 		if (typeof relativePath !== 'string') throw new Error('文件路径无效');
 		await service.openPathInEditor(relativePath, typeof line === 'number' ? line : undefined, typeof column === 'number' ? column : undefined, typeof editorId === 'string' && editorId ? editorId : undefined);
 	});
-	handleRendererInvoke(IPC_CHANNELS.workspaceRevealPath, async (_event, relativePath: unknown) => {
+	handleRendererInvoke(IPC_CHANNELS.workspaceRevealPath, async (_event, relativePath: unknown, expectedCwd?: unknown) => {
+		requireWorkspace(expectedCwd);
 		if (typeof relativePath !== 'string') throw new Error('文件路径无效');
 		await service.revealPathInFolder(relativePath, (path) => shell.showItemInFolder(path));
 	});

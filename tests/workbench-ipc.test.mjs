@@ -46,6 +46,8 @@ test('workbench IPC rejects actions queued in a different workspace before touch
   for (const [key, ...args] of [
     ['workspaceWriteFile', 'notes.md', 'old draft', { overwrite: false }],
     ['workspaceReadFile', 'notes.md', true],
+    ['workspaceOpenPathInEditor', 'notes.md', 7, 4, 'vscode'],
+    ['workspaceRevealPath', 'notes.md'],
     ['workspaceRenameEntry', 'notes.md', 'copy.md'],
     ['workspaceCreateEntry', '', 'notes.md', 'file'],
     ['workspaceDeleteEntry', 'notes.md'],

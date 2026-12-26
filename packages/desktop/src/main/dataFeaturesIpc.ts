@@ -19,8 +19,9 @@ export function registerDataFeaturesIpc(context: DataFeaturesIpcContext): void {
 		return cwd;
 	}
 	handleRendererInvoke(DATA_FEATURE_CHANNELS.searchSessionsPage, (_event, request: SessionSearchRequest) => context.searchSessions(request));
-	handleRendererInvoke(DATA_FEATURE_CHANNELS.searchProjectFiles, async (_event, request: ProjectSearchRequest) => {
+	handleRendererInvoke(DATA_FEATURE_CHANNELS.searchProjectFiles, async (_event, request: ProjectSearchRequest, expectedCwd?: unknown) => {
 		const cwd = await ensureWorkspace(context.getWorkspace());
+		if (cwd !== context.getWorkspace() || expectedCwd !== undefined && expectedCwd !== cwd) throw new Error('工作区已切换，请重新搜索');
 		return context.searchFiles(cwd, request);
 	});
 	handleRendererInvoke(DATA_FEATURE_CHANNELS.cancelDataSearch, (_event, id: string) => context.cancelSearch(id));

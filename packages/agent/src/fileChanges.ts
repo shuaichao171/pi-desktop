@@ -27,7 +27,9 @@ type FileState = { exists: boolean; fingerprint: string; text: string | null; mo
 type SavedFile = { path: string; before: FileState; after: FileState };
 /** What a file held while its metadata had `signature`. `complete` is false when only the text budget hid its text. */
 type ObservedFile = { signature: string; size: number; state: FileState; complete: boolean };
-type ToolBaseline = { sessionId: string; broad: boolean; complete: boolean; candidates: Set<string>; files: Map<string, FileState> };
+// null means the ignored-name scan failed independently of the normal file scan.
+type Listing = { paths: string[]; complete: boolean; excluded?: string[] | null };
+type ToolBaseline = { sessionId: string; broad: boolean; complete: boolean; candidates: Set<string> | null; files: Map<string, FileState> };
 type BranchSnapshot = { branch: SessionEntry[]; entryRuns: ReadonlyMap<string, string> };
 const missing = (): FileState => ({ exists: false, fingerprint: 'missing', text: '' });
 
@@ -39,6 +41,21 @@ function relativeFilePath(cwd: string, input: unknown): string | null {
 	const path = relative(cwd, resolve(cwd, input));
 	if (!path || isAbsolute(path) || path === '..' || path.startsWith(`..${sep}`) || path.split(sep).includes('.git')) return null;
 	return path.split(sep).join('/');
+}
+
+const candidateKey = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path;
+
+/** A path absent from the captured files may have been ignored, unreadable or
+ * outside the scan budget. Never invent a missing preimage for those paths. */
+function canAssumeNew(path: string, baseline: ToolBaseline): boolean {
+	if (!baseline.complete || !baseline.candidates) return false;
+	let key = candidateKey(path);
+	while (!baseline.candidates.has(key)) {
+		const slash = key.lastIndexOf('/');
+		if (slash < 0) return true;
+		key = key.slice(0, slash);
+	}
+	return false;
 }
 
 function validState(value: unknown): value is FileState {
@@ -264,11 +281,13 @@ export class SessionFileChanges {
 			if (!broad && tool !== 'edit' && tool !== 'write') return;
 			const path = !broad && args && typeof args === 'object' ? relativeFilePath(this.cwd, (args as { path?: unknown }).path) : null;
 			if (!broad && !path) return;
-			const listing = broad ? await this.listFiles() : { paths: [path!], complete: true };
-			if (broad && !listing.complete) this.checkpoint.uncovered('Shell 文件扫描未覆盖整个项目，未列出的改动不在撤销范围内。');
+			const listing: Listing = broad ? await this.listFiles(true) : { paths: [path!], complete: true };
+			if (broad && (!listing.complete || listing.excluded === null)) this.checkpoint.uncovered('Shell 文件扫描未覆盖整个项目，未列出的改动不在撤销范围内。');
 			const files = await this.capture(listing.paths, broad);
 			if (sessionId !== this.manager.getSessionId()) return;
-			this.pending.set(id, { sessionId, broad, complete: listing.complete, candidates: new Set(listing.paths), files });
+			const candidates = listing.excluded === null ? null : new Set(listing.paths.map(candidateKey));
+			for (const path of listing.excluded ?? []) candidates?.add(candidateKey(path));
+			this.pending.set(id, { sessionId, broad, complete: listing.complete, candidates, files });
 		} catch { /* Change previews must never prevent a tool from running. */ }
 	}
 
@@ -277,14 +296,17 @@ export class SessionFileChanges {
 		this.pending.delete(id);
 		if (!baseline || baseline.sessionId !== this.manager.getSessionId()) return;
 		try {
-			const paths = baseline.broad ? [...new Set([...baseline.files.keys(), ...(await this.listFiles()).paths])] : [...baseline.files.keys()];
+			const paths = [...baseline.files.keys()];
+			if (baseline.broad) {
+				for (const path of (await this.listFiles()).paths) {
+					if (!baseline.files.has(path) && canAssumeNew(path, baseline)) paths.push(path);
+				}
+			}
 			const after = await this.capture(paths, baseline.broad);
 			if (baseline.sessionId !== this.manager.getSessionId()) return;
 			const runId = activeRunIdFromEntries(this.manager.getBranch());
 			const updates: SavedFile[] = [];
 			for (const path of paths) {
-				if (!baseline.files.has(path) && baseline.candidates.has(path)) continue;
-				if (!baseline.files.has(path) && !baseline.complete) continue;
 				const before = baseline.files.get(path) ?? missing();
 				const current = after.get(path);
 				// An inaccessible/symlink replacement does not authorize reading its target.
@@ -417,25 +439,35 @@ export class SessionFileChanges {
 		finally { await handle?.close().catch(() => {}); }
 	}
 
-	private async listFiles(): Promise<{ paths: string[]; complete: boolean }> {
+	private async listFiles(before = false): Promise<Listing> {
+		const list = async (...args: string[]) => {
+			const { stdout } = await execFileAsync('git', ['-C', this.cwd, 'ls-files', '-z', '--others', '--exclude-standard', ...args, '--', '.'], { windowsHide: true, timeout: 2000, maxBuffer: 1024 * 1024 });
+			return stdout.split('\0').map(path => relativeFilePath(this.cwd, path)).filter((path): path is string => Boolean(path));
+		};
 		try {
-			const { stdout } = await execFileAsync('git', ['-C', this.cwd, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '.'], { windowsHide: true, timeout: 2000, maxBuffer: 1024 * 1024 });
-			return { paths: [...new Set(stdout.split('\0').map((path) => relativeFilePath(this.cwd, path)).filter((path): path is string => Boolean(path)))].sort(), complete: true };
+			const paths = [...new Set(await list('--cached'))].sort();
+			if (!before) return { paths, complete: true };
+			// A command can unignore a file or stage it with git add -f. Keep
+			// names only, collapsing ignored directories instead of reading them.
+			try { return { paths, complete: true, excluded: await list('--ignored', '--directory') }; }
+			catch { return { paths, complete: true, excluded: null }; }
 		} catch {
 			const paths: string[] = [];
+			const excluded: string[] = [];
 			const directories = [''];
 			let visited = 0;
 			while (directories.length && visited++ < 1000 && paths.length < MAX_SCAN_FILES) {
 				const directory = directories.shift()!;
-				const entries = await readdir(resolve(this.cwd, directory), { withFileTypes: true }).catch(() => []);
+				const entries = await readdir(resolve(this.cwd, directory), { withFileTypes: true }).catch(() => null);
+				if (!entries) return { paths: paths.sort(), complete: false };
 				for (const entry of entries) {
-					if (entry.isSymbolicLink()) continue;
 					const path = directory ? `${directory}/${entry.name}` : entry.name;
 					if (entry.isDirectory() && !SKIP_DIRECTORIES.has(entry.name)) directories.push(path);
 					else if (entry.isFile() && paths.length < MAX_SCAN_FILES && relativeFilePath(this.cwd, path)) paths.push(path);
+					else if (before) excluded.push(path);
 				}
 			}
-			return { paths: paths.sort(), complete: !directories.length && paths.length < MAX_SCAN_FILES };
+			return { paths: paths.sort(), excluded, complete: !directories.length && paths.length < MAX_SCAN_FILES };
 		}
 	}
 }

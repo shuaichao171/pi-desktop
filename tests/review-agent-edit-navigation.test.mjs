@@ -101,6 +101,37 @@ test('failed file rewind cancels tree navigation and propagates the conflict', a
   assert.deepEqual(f.prompts, []);
 });
 
+test('retrying an interrupted edit rewind recognizes its own writes and still rejects outside edits', async t => {
+  const f = await fixture(t);
+  const more = join(f.tracker.cwd, 'second.txt');
+  await f.tracker.beforeTool('create', 'write', { path: 'second.txt' });
+  await writeFile(more, 'created');
+  await f.tracker.afterTool('create');
+  const checkpoint = f.tracker.checkpoint;
+  const put = checkpoint.put.bind(checkpoint);
+  let calls = 0;
+  const fault = t.mock.method(checkpoint, 'put', async (...args) => {
+    if (++calls >= 2) throw new Error('temporary disk failure');
+    return put(...args);
+  });
+  const submit = () => f.service.editUserMessage(f.user, 'Revised', [], 'rewind');
+  await assert.rejects(submit(), /保留恢复记录/);
+  fault.mock.restore();
+  assert.equal(await readFile(f.file, 'utf8'), 'before');
+  assert.deepEqual(f.prompts, []);
+  await writeFile(f.file, 'manual');
+  await assert.rejects(submit(), /冲突/);
+  assert.equal(await readFile(f.file, 'utf8'), 'manual');
+  await writeFile(f.file, 'before');
+  const retry = await f.tracker.editRewindPreview(f.user);
+  assert.ok(retry.recovery);
+  assert.ok(retry.files.every(file => file.status === 'ready'));
+  assert.deepEqual(await submit(), { cancelled: false });
+  assert.equal(await readFile(f.file, 'utf8'), 'before');
+  await assert.rejects(readFile(more), { code: 'ENOENT' });
+  assert.deepEqual(f.prompts, ['Revised']);
+});
+
 test('approved edit rewinds files before resending and releases its pending navigation action', async t => {
   const f = await fixture(t);
   assert.deepEqual(await f.service.editUserMessage(f.user, 'Changed instruction', [], 'rewind'), { cancelled: false });

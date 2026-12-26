@@ -27,7 +27,9 @@ export function cancelDataSearch(id: string): void {
 }
 function begin(kind: keyof typeof generations, requestId?: string) {
 	if (requestId !== undefined && (typeof requestId !== 'string' || requestId.length > 200)) throw new Error('搜索请求编号无效');
-	const generation = ++generations[kind], started = Date.now();
+	// A request can arrive *after* its cancellation while the main process
+	// waits for workspace metadata. It must never supersede a newer search.
+	const generation = requestId && cancelledIds.has(requestId) ? -1 : ++generations[kind], started = Date.now();
 	let deadline = started + MAX_TIME;
 	const cancelled = () => generations[kind] !== generation || !!requestId && cancelledIds.has(requestId);
 	// Running out of time ends the scan but keeps what was found; only a cancelled search returns nothing.
@@ -171,6 +173,8 @@ export async function searchSessionsPage(sessionsRoot: string, workspaces: strin
 	const excluded = new Set(excludedPaths);
 	const key = digest([resolve(sessionsRoot), workspaces, { ...request, requestId: undefined, cursor: undefined, limit: undefined }, [...excluded].sort()]);
 	const diagnostics = { elapsedMs: 0, filesRead: 0, bytesRead: 0, indexed: 0 };
+	const cancelled = (): SessionSearchPage => ({ sessions: [], total: 0, truncated: true, cancelled: true, diagnostics: { ...diagnostics, elapsedMs: Date.now() - token.started } });
+	if (token.cancelled()) return cancelled();
 	if (request.cursor) {
 		const result = page<IndexedSessionResult>(key, [], {}, request.cursor, request.limit);
 		return { sessions: result.results, total: result.total, nextCursor: result.nextCursor, truncated: !!result.nextCursor || !!result.extra.truncated, skipped: result.extra.skipped as number | undefined, diagnostics };
@@ -211,16 +215,17 @@ export async function searchSessionsPage(sessionsRoot: string, workspaces: strin
 			let parsed = cached.parsed;
 			if (!parsed || parsed.summary.cwd !== cwd || parsed.summary.path !== path) { skipped++; continue; }
 			if (Object.hasOwn(currentBranchHeads, path) && currentBranchHeads[path] !== parsed.branchLeafId) {
-				const nodes = new Map(parsed.nodes), seen = new Set<string>(), messages: SearchMessage[] = [];
-				let cursor = currentBranchHeads[path];
-				while (cursor && !seen.has(cursor)) { seen.add(cursor); const node = nodes.get(cursor); if (!node) break; if (node.message) messages.unshift(node.message); cursor = node.parentId; }
+				const nodes = new Map(parsed.nodes), head = currentBranchHeads[path];
+				// A live null is an explicit rewind to the root. Missing stored
+				// nodes instead fall back to the latest chain, as previews do.
+				const { messages, visited: seen, branchLeafId } = sessionBranch(nodes, head, head === null ? null : parsed.branchLeafId);
 				const parents = new Set([...nodes.values()].map((node) => node.parentId)), otherMessages: SearchMessage[] = [];
 				for (const candidate of nodes.keys()) {
 					if (parents.has(candidate)) continue;
 					let next: string | null = candidate;
 					while (next && !seen.has(next)) { seen.add(next); const node = nodes.get(next); if (!node) break; if (node.message) otherMessages.push({ ...node.message, branchLeafId: candidate }); next = node.parentId; }
 				}
-				parsed = { ...parsed, messages, otherMessages, branchLeafId: currentBranchHeads[path] ?? undefined,
+				parsed = { ...parsed, messages, otherMessages, branchLeafId,
 					summary: { ...parsed.summary, firstMessage: messages.find((message) => message.role === 'user')?.text.slice(0, 500) ?? '' } };
 			}
 			diagnostics.indexed++; truncated ||= parsed.truncated; if (parsed.incomplete) skipped++;
@@ -241,13 +246,14 @@ export async function searchSessionsPage(sessionsRoot: string, workspaces: strin
 			}
 		}
 	}
-	if (token.cancelled()) return { sessions: [], total: 0, truncated: true, cancelled: true, diagnostics: { ...diagnostics, elapsedMs: Date.now() - token.started } };
+	if (token.cancelled()) return cancelled();
 	truncated ||= token.stopped();
 	if (!truncated && !request.workspace) for (const path of cache.entries.keys()) if (!live.has(path)) { cache.entries.delete(path); dirty = true; }
 	if (dirty) {
 		const payload = { version: 1, entries: [...cache.entries] }; cache.revision++;
 		cache.save = cache.save.catch(() => {}).then(() => writeStateFileAsync(join(resolve(sessionsRoot), '.desktop-search-v1.json'), payload));
 		await cache.save.catch(() => { /* Read-only histories remain searchable if cache persistence fails. */ });
+		if (token.cancelled()) return cancelled();
 	}
 	results.sort((a, b) => Number(!!a.otherBranch) - Number(!!b.otherBranch) || Date.parse(b.modified) - Date.parse(a.modified) || a.resultId.localeCompare(b.resultId));
 	const result = page(key, results, { truncated, skipped }, undefined, request.limit);
@@ -325,6 +331,9 @@ export async function searchProjectFiles(cwd: string, request: ProjectSearchRequ
 	const root = await realpath(cwd), key = digest([root, { ...request, cursor: undefined, requestId: undefined, limit: undefined, refresh: undefined }, rules]);
 	if (!(await stat(root)).isDirectory()) throw new Error('工作区不是文件夹');
 	const diagnostics = { elapsedMs: 0, filesRead: 0, bytesRead: 0, indexed: 0 };
+	const cancelled = (): ProjectSearchPage => ({ files: [], total: 0, truncated: true, cancelled: true, ignoredDirectories: rules.ignoredDirectories, rules,
+		skipReasons: { binary: 0, large: 0, unreadable: 0, ignored: 0 }, diagnostics });
+	if (token.cancelled()) return cancelled();
 	if (request.cursor) {
 		const result = page<ProjectSearchMatch>(key, [], {}, request.cursor, request.limit);
 		return { ...result.extra, files: result.results, nextCursor: result.nextCursor, total: result.total, truncated: !!result.nextCursor || !!result.extra.truncated, diagnostics } as ProjectSearchPage;
@@ -394,8 +403,8 @@ export async function searchProjectFiles(cwd: string, request: ProjectSearchRequ
 	return { ...extra, files: result.results, total: result.total, nextCursor: result.nextCursor, truncated: truncated || !!result.nextCursor, diagnostics: { ...diagnostics, elapsedMs: Date.now() - token.started } };
 }
 
-export async function searchSessions(root: string, workspaces: string[], query: string) {
-	const result = await searchSessionsPage(root, workspaces, { query });
+export async function searchSessions(root: string, workspaces: string[], query: string, branchHeads: Record<string, string | null> = {}) {
+	const result = await searchSessionsPage(root, workspaces, { query }, {}, branchHeads);
 	return { sessions: result.sessions.map(({ resultId: _id, branchLeafId: _branch, ...item }) => item), truncated: result.truncated, ...(result.skipped ? { skipped: result.skipped } : {}) };
 }
 export async function searchWorkspaceFiles(cwd: string, query: string, options?: { includeDirectories?: boolean }) {

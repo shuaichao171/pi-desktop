@@ -4,13 +4,13 @@ import type { readSessionContext, readSessionPreview, searchSessions, searchWork
 
 type AgentServiceMethod = { [Key in keyof AgentService]: AgentService[Key] extends (...args: never[]) => unknown ? Key : never }[keyof AgentService];
 type SearchMethods = {
- searchSessionsPage: (workspaces: string[], request: import('@pidesktop/shared').SessionSearchRequest, metadata: Record<string, import('@pidesktop/shared').SessionSearchMetadata>, excludedPaths: string[]) => ReturnType<typeof searchSessionsPage>;
+ searchSessionsPage: (workspaces: string[], request: import('@pidesktop/shared').SessionSearchRequest, metadata: Record<string, import('@pidesktop/shared').SessionSearchMetadata>, excludedPaths: string[], selections: Record<string, string>) => ReturnType<typeof searchSessionsPage>;
  searchProjectFiles: typeof searchProjectFiles;
  rebuildSearchIndex: (workspaces: string[]) => ReturnType<typeof rebuildSearchIndex>;
  cancelDataSearch: typeof cancelDataSearch;
  getProjectSearchRules: typeof getProjectSearchRules;
  setProjectSearchRules: typeof setProjectSearchRules;
-	searchSessions: (workspaces: string[], query: string) => ReturnType<typeof searchSessions>;
+	searchSessions: (workspaces: string[], query: string, selections: Record<string, string>) => ReturnType<typeof searchSessions>;
 	searchWorkspaceFiles: typeof searchWorkspaceFiles;
 	readSessionContext: (cwd: string, path: string, branchHead?: string | null) => ReturnType<typeof readSessionContext>;
 	readSessionPreview: (cwd: string, path: string, branchHead?: string | null) => ReturnType<typeof readSessionPreview>;

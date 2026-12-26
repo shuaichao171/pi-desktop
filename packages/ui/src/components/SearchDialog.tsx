@@ -31,7 +31,7 @@ interface SearchDialogProps {
 	onClose(): void;
 	onSelectProject(workspace: string): Promise<void>;
 	onSelectSession(result: UiSessionSearchResult): Promise<void>;
-	onSelectFile(entry: WorkspaceEntry): void;
+	onSelectFile(entry: WorkspaceEntry, cwd: string): void;
 }
 
 type Scope = 'all' | 'commands' | 'projects' | 'sessions' | 'files';
@@ -131,7 +131,7 @@ export function SearchDialog({ anchor, commands, onClose, onSelectProject, onSel
 	const [sessions, setSessions] = useState<SearchState<SearchSession>>({ key: '', items: [], loading: false, truncated: false, error: null });
 	const [files, setFiles] = useState<SearchState<SearchFile>>({ key: '', items: [], loading: false, truncated: false, error: null });
 	const latestKey = useRef(requestKey); latestKey.current = requestKey;
-	const requestSerial = useRef(0), appliedFileRefresh = useRef(0);
+	const searchIds = useRef({ sessions: '', files: '' }), appliedFileRefresh = useRef(0);
 	const sessionRequest = (): SessionSearchRequest => ({ query, workspace: workspaceFilter || undefined, archived, otherBranches,
 		after: after ? new Date(`${after}T00:00:00`).toISOString() : undefined, before: before ? new Date(`${before}T23:59:59.999`).toISOString() : undefined });
 	const fileRequest = (): ProjectSearchRequest => ({ query, mode: fileMode, caseSensitive });
@@ -213,7 +213,7 @@ export function SearchDialog({ anchor, commands, onClose, onSelectProject, onSel
 
 	useEffect(() => {
 		let cancelled = false;
-		const searchId = `sessions-${id}-${++requestSerial.current}`;
+		const searchId = searchIds.current.sessions = crypto.randomUUID();
 		setSessions((previous) => previous.key === requestKey ? { ...previous, loading: Boolean(bridge && wantSessions) } : { key: requestKey, items: [], loading: Boolean(bridge && wantSessions), truncated: false, error: null });
 		if (!bridge) return;
 		const timer = setTimeout(() => {
@@ -229,12 +229,12 @@ export function SearchDialog({ anchor, commands, onClose, onSelectProject, onSel
 
 	useEffect(() => {
 		let cancelled = false;
-		const searchId = `files-${id}-${++requestSerial.current}`;
+		const searchId = searchIds.current.files = crypto.randomUUID();
 		setFiles((previous) => previous.key === requestKey ? { ...previous, loading: Boolean(bridge && wantFiles) } : { key: requestKey, items: [], loading: Boolean(bridge && wantFiles), truncated: false, error: null });
 		if (!bridge) return;
 		const timer = setTimeout(() => {
 			const refresh = appliedFileRefresh.current !== fileRefresh; appliedFileRefresh.current = fileRefresh;
-			if (wantFiles) void (dataBridge?.searchProjectFiles ? dataBridge.searchProjectFiles({ ...fileRequest(), refresh, requestId: searchId }) : bridge.searchWorkspaceFiles(query)).then((result) => {
+			if (wantFiles) void (dataBridge?.searchProjectFiles ? dataBridge.searchProjectFiles({ ...fileRequest(), refresh, requestId: searchId }, cwd) : bridge.searchWorkspaceFiles(query)).then((result) => {
 				if (!cancelled) setFiles({ key: requestKey, items: result.files, loading: false, truncated: result.truncated, skipped: result.skipped, ignoredDirectories: result.ignoredDirectories,
 					skipReasons: 'skipReasons' in result ? result.skipReasons as SearchState<SearchFile>['skipReasons'] : undefined,
 					cursor: 'nextCursor' in result ? result.nextCursor as string | undefined : undefined, total: 'total' in result ? result.total as number : undefined, error: null });
@@ -290,19 +290,21 @@ export function SearchDialog({ anchor, commands, onClose, onSelectProject, onSel
 	};
 	const loadMore = async (source: 'sessions' | 'files') => {
 		if (!dataBridge || pending || (source === 'sessions' ? sessions.loading : files.loading)) return;
-		const key = requestKey;
+		// A → B → A has the same query key but a different result snapshot.
+		const requestId = searchIds.current[source];
+		const current = () => latestKey.current === requestKey && searchIds.current[source] === requestId;
 		try {
 			if (source === 'sessions' && sessions.cursor && dataBridge.searchSessionsPage) {
 				setSessions((value) => ({ ...value, loading: true }));
-				const result = await dataBridge.searchSessionsPage({ ...sessionRequest(), cursor: sessions.cursor });
-				if (latestKey.current === key) setSessions((value) => ({ ...value, items: [...value.items, ...result.sessions], cursor: result.nextCursor, truncated: result.truncated, loading: false }));
+				const result = await dataBridge.searchSessionsPage({ ...sessionRequest(), cursor: sessions.cursor, requestId });
+				if (current()) setSessions((value) => ({ ...value, items: [...value.items, ...result.sessions], cursor: result.nextCursor, truncated: result.truncated, loading: false }));
 			} else if (source === 'files' && files.cursor && dataBridge.searchProjectFiles) {
 				setFiles((value) => ({ ...value, loading: true }));
-				const result = await dataBridge.searchProjectFiles({ ...fileRequest(), refresh: false, cursor: files.cursor });
-				if (latestKey.current === key) setFiles((value) => ({ ...value, items: [...value.items, ...result.files], cursor: result.nextCursor, truncated: result.truncated, loading: false }));
+				const result = await dataBridge.searchProjectFiles({ ...fileRequest(), refresh: false, cursor: files.cursor, requestId }, cwd);
+				if (current()) setFiles((value) => ({ ...value, items: [...value.items, ...result.files], cursor: result.nextCursor, truncated: result.truncated, loading: false }));
 			}
 		} catch (error) {
-			if (latestKey.current !== key) return;
+			if (!current()) return;
 			if (source === 'sessions') setSessions((value) => ({ ...value, loading: false, error: errorMessage(error) }));
 			else setFiles((value) => ({ ...value, loading: false, error: errorMessage(error) }));
 		}
@@ -334,8 +336,8 @@ export function SearchDialog({ anchor, commands, onClose, onSelectProject, onSel
 			if (row.kind === 'command') await runCommand(row.command);
 			else if (row.kind === 'project') await onSelectProject(row.project.workspace);
 			else if (row.kind === 'session') await onSelectSession(row.session);
-			else if (row.file.line) await bridge?.openWorkspacePathInEditor(row.file.path, row.file.line, row.file.column, preferredEditorId());
-			else onSelectFile(row.file);
+			else if (row.file.line) await bridge?.openWorkspacePathInEditor(row.file.path, row.file.line, row.file.column, preferredEditorId(), cwd);
+			else onSelectFile(row.file, cwd);
 			if (mountedRef.current) onClose();
 		} catch (error) {
 			if (mountedRef.current) setActionError(errorMessage(error));

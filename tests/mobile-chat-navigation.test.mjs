@@ -103,6 +103,11 @@ test('read-only chat rows and pending requests cannot open an unrelated conversa
   find(render(), 'Banner').node.props.onPress();
   await new Promise(setImmediate);
   assert.equal(opens, 1);
+
+  const pending = press('/current');
+  runtime.dispose(); // e.g. the user opened the computers page while selection was pending.
+  await pending;
+  assert.equal(opens, 1, 'a departed list cannot replace the new page with its delayed selection');
 });
 
 test('opening and leaving the file browser retains the same mounted chat that owns the draft', () => {

@@ -200,22 +200,21 @@ export function WorkbenchSidePane({
 		storageWarningKeyRef.current = key;
 		queueMicrotask(() => setStorageWarningTabIds(ids));
 	}
-	function persistTabsStore(store: WorkbenchTabsStore, state: WorkbenchTabsState) {
+	function persistTabsStore(store: WorkbenchTabsStore) {
 		const primary = store.serializeWithStatus();
 		try {
 			localStorage.setItem(WORKBENCH_TABS_STORAGE_KEY, primary.json);
 			updateStorageWarnings(primary.truncatedTabIds);
 			return;
 		} catch {
-			// Quota exceeded across workspaces: retry with a smaller draft cap and explicitly warn affected tabs.
+			// Retry with a smaller cap for new content, keeping the previous cache as a floor.
 		}
-		const fallback = store.serializeWithStatus({ maxDraftChars: 65_536 });
 		try {
+			const fallback = store.serializeWithStatus({ maxDraftChars: 65_536, preserveDraftsFrom: localStorage.getItem(WORKBENCH_TABS_STORAGE_KEY) });
 			localStorage.setItem(WORKBENCH_TABS_STORAGE_KEY, fallback.json);
 			updateStorageWarnings(fallback.truncatedTabIds);
 		} catch {
-			const pageIds = state.tabs.filter((item) => item.kind === 'page' && (item.dirty || !item.path)).map((item) => item.id);
-			updateStorageWarnings(pageIds);
+			updateStorageWarnings(store.unsavedPageIds());
 		}
 	}
 	function mutateTabs(updater: (current: WorkbenchTabsState) => WorkbenchTabsState) {
@@ -224,7 +223,7 @@ export function WorkbenchSidePane({
 			if (next === current) return current;
 			const store = getTabsStore(launcherTitle);
 			store.write(currentCwdRef.current, next);
-			persistTabsStore(store, next);
+			persistTabsStore(store);
 			return next;
 		});
 	}
@@ -818,13 +817,13 @@ export function WorkbenchSidePane({
 	async function openInEditor(path: string, line?: number) {
 		if (!bridge) return;
 		const workspace = cwd;
-		await runWithFeedback({ id: `editor:${workspace}:${path}`, title: t('workbench.openInEditor'), run: () => bridge.openWorkspacePathInEditor(path, typeof line === 'number' && line > 0 ? line : undefined, undefined, preferredEditorId()), canRetry: () => currentCwdRef.current === workspace });
+		await runWithFeedback({ id: `editor:${workspace}:${path}`, title: t('workbench.openInEditor'), run: () => bridge.openWorkspacePathInEditor(path, typeof line === 'number' && line > 0 ? line : undefined, undefined, preferredEditorId(), workspace), canRetry: () => currentCwdRef.current === workspace });
 	}
 
 	async function revealPath(path: string) {
 		if (!bridge) return;
 		const workspace = cwd;
-		await runWithFeedback({ id: `reveal:${workspace}:${path}`, title: t('workbench.revealInFolder'), run: () => bridge.revealWorkspacePath(path), canRetry: () => currentCwdRef.current === workspace });
+		await runWithFeedback({ id: `reveal:${workspace}:${path}`, title: t('workbench.revealInFolder'), run: () => bridge.revealWorkspacePath(path, workspace), canRetry: () => currentCwdRef.current === workspace });
 	}
 
 	/** Applies create/rename from the inline entry form (4.6 file-tree menu). */

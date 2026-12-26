@@ -2627,7 +2627,7 @@ export function registerIpc(options: {
 		const request = ++sessionSearchRequest;
 		const workspaces = await listWorkspaces();
 		if (request !== sessionSearchRequest) return { sessions: [], truncated: true };
-		const result = await agentService.searchSessions(workspaces, query);
+		const result = await agentService.searchSessions(workspaces, query, conversationBranchStore().snapshot());
 		const meta = await withSessionMeta((value) => value);
 		for (const session of result.sessions) rememberSessionOwner(session.path, session.cwd);
 		return { ...result, sessions: result.sessions.filter((session) => !automationExecutor.isSessionRunning(session.path)).map((session) => ({ ...session, ...meta[session.path] })) };
@@ -2976,7 +2976,9 @@ export function registerIpc(options: {
 		getWorkspace: () => activeWorkspace, getWorkspaces: listWorkspaces,
 		searchSessions: async request => {
 			const workspaces = await listWorkspaces();
-			const result = await agentService.searchSessionsPage(workspaces, request, await withSessionMeta(value => Object.fromEntries(Object.entries(value).map(([path, meta]) => [path, { ...meta, order: meta.order ?? undefined }]))), workspaces.flatMap(cwd => automationExecutor.sessionPaths(cwd)));
+			const metadata = await withSessionMeta(value => Object.fromEntries(Object.entries(value).map(([path, meta]) => [path, { ...meta, order: meta.order ?? undefined }])));
+			const result = await agentService.searchSessionsPage(workspaces, request, metadata,
+				workspaces.flatMap(cwd => automationExecutor.sessionPaths(cwd)), conversationBranchStore().snapshot());
 			for (const session of result.sessions) rememberSessionOwner(session.path, session.cwd);
 			return result;
 		},

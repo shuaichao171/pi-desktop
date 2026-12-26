@@ -59,6 +59,7 @@ test('search IPC uses registered workspaces, preserves metadata and does not dis
   const path = join(root, 'session.jsonl');
   const calls = [];
   const contextCalls = [];
+  const branchSearches = [];
   const forks = [];
   const fileSearchCalls = [];
   globalThis.__searchRoot = root;
@@ -67,9 +68,14 @@ test('search IPC uses registered workspaces, preserves metadata and does not dis
   globalThis.__searchMeta = { [path]: { pinned: true, archived: true, unread: true } };
   globalThis.__searchAgent = {
     onEvent() {}, onBackgroundActivity() {}, dispose: async () => {},
-    async searchSessions(workspaces, query) {
+    async searchSessions(workspaces, query, selections) {
+      branchSearches.push(selections);
       calls.push({ workspaces, query });
       return { sessions: [{ path, id: 'session', cwd: second, firstMessage: 'result', modified: new Date().toISOString(), messageCount: 1, messageId: 'message', snippet: 'needle result' }], truncated: false };
+    },
+    async searchSessionsPage(workspaces, request, metadata, excluded, selections) {
+      branchSearches.push(selections);
+      return { sessions: [], total: 0 };
     },
     async searchWorkspaceFiles(cwd, query, options) { fileSearchCalls.push({ cwd, query, options }); return { files: [{ name: query, path: cwd, kind: 'file' }], truncated: false }; },
     async listSessions(cwd) { return cwd === second ? [{ path, id: 'session' }] : []; },
@@ -77,7 +83,7 @@ test('search IPC uses registered workspaces, preserves metadata and does not dis
     async readSessionContext(cwd, sessionPath, branchHead) { contextCalls.push({ cwd, path: sessionPath, branchHead }); return { kind: 'text', name: 'context.txt', mimeType: 'text/x-pi-session-context', text: 'Visible context', source: { kind: 'session', workspace: cwd, path: sessionPath } }; },
   };
   const ipc = await import('../packages/desktop/src/main/ipc.ts?search-ipc');
-  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  const { IPC_CHANNELS, DATA_FEATURE_CHANNELS } = await import('../packages/shared/src/index.ts');
   ipc.defaultWorkspace();
   const win = { isDestroyed: () => false, webContents: { mainFrame: {}, isDestroyed: () => false } };
   globalThis.__reviewWindow = win;
@@ -111,11 +117,16 @@ test('search IPC uses registered workspaces, preserves metadata and does not dis
   const selectBranch = globalThis.__searchHandlers.get(IPC_CHANNELS.agentSetBranchSelection);
   const fork = globalThis.__searchHandlers.get(IPC_CHANNELS.sessionFork);
   await selectBranch(event, path, 'remembered');
+  const page = globalThis.__searchHandlers.get(DATA_FEATURE_CHANNELS.searchSessionsPage);
+  await page(event, { query: 'older reply', selections: { [path]: 'ignored' } });
+  await search(event, 'older reply');
   const sessionContext = await context(event, { kind: 'session', workspace: second, path, branchHead: 'ignored' });
   assert.deepEqual(contextCalls, [{ cwd: second, path, branchHead: 'remembered' }]);
   await fork(event, path, ' Copy ');
   assert.deepEqual(forks.at(-1), [path, second, 'Copy', 'remembered']);
   await selectBranch(event, path, null);
+  await page(event, { query: 'newest reply' });
+  assert.deepEqual(branchSearches.slice(-3), [{ [path]: 'remembered' }, { [path]: 'remembered' }, {}]);
   await fork(event, path);
   assert.deepEqual(forks.at(-1), [path, second, undefined, null]);
   await context(event, { kind: 'session', workspace: second, path });

@@ -67,17 +67,42 @@ export class FileCheckpoint {
     try { const info = await lstat(target); if (!info.isFile() || info.size > 8 * 1024 * 1024) return 'unavailable'; return hash(await readFile(target)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'; throw error; }
   }
-  async preview(suffix = ''): Promise<UiFileCheckpoint | null> {
+  private async pendingRestore(saved: Checkpoint, suffix: string): Promise<Set<string> | undefined> {
+    if (saved.restored) return;
+    const contents = await readFile(`${this.path(suffix)}.recovery`, 'utf8').catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (contents === undefined) return;
+    const journal = JSON.parse(contents) as { id: string; paths: string[] };
+    if (journal?.id !== saved.id || !Array.isArray(journal.paths)) throw new Error('恢复记录身份无效');
+    const covered = saved.files.filter(file => !file.reason && file.before.text !== null && file.after.text !== null);
+    if (!journal.paths.length || journal.paths.some((path, index) => path !== covered[index]?.path)) throw new Error('恢复路径无效');
+    return new Set(journal.paths);
+  }
+  private async inspect(suffix: string) {
     if (this.failure) throw new Error(this.failure);
     const saved = await this.load(suffix); if (!saved) return null;
+    const pending = await this.pendingRestore(saved, suffix);
+    const appliedPaths = new Set<string>();
     const files: UiFileCheckpoint['files'] = [];
     for (const file of saved.files) {
       const fingerprint = await this.current(file.path).catch(() => 'unavailable');
-      const status = saved.restored ? 'restored' : file.reason ? 'uncovered' : fingerprint !== file.after.fingerprint ? 'conflict' : 'ready';
+      // Interrupted undo may already have written part of the checkpoint.
+      // Only those journaled files may match either side of the transaction.
+      const applied = pending?.has(file.path) && fingerprint === file.before.fingerprint && fingerprint !== file.after.fingerprint;
+      if (applied) appliedPaths.add(file.path);
+      const status = saved.restored ? 'restored' : file.reason ? 'uncovered' : !applied && fingerprint !== file.after.fingerprint ? 'conflict' : 'ready';
       files.push({ path: file.path, kind: !file.before.exists ? 'added' : !file.after.exists ? 'deleted' : 'modified', status, reason: file.reason ?? (status === 'conflict' ? '回合后文件已改变，不能覆盖当前内容' : undefined), ...(file.before.text !== null && file.after.text !== null ? { diff: `--- a/${file.path}\n+++ b/${file.path}\n${file.before.text.split('\n').map(line => '-'+line).join('\n')}\n${file.after.text.split('\n').map(line => '+'+line).join('\n')}` } : {}) });
     }
-    const recovery = saved.restored ? undefined : await readFile(`${this.path(suffix)}.recovery`).then(() => '上次撤销未完成。再次操作将先恢复撤销前内容；发生外部修改的文件不会被覆盖。', () => undefined);
-    return { id: saved.id, version: hash(JSON.stringify([saved, files.map(file => file.status)])), cwd: saved.cwd, sessionId: saved.sessionId, completedAt: saved.completedAt, restored: saved.restored, files, warning: saved.warning, recovery };
+    const recovery = pending ? '上次撤销未完成。再次操作将先恢复撤销前内容；发生外部修改的文件不会被覆盖。' : undefined;
+    // Both sides can be ready during recovery. Bind the confirmation to which
+    // files actually changed, not just to the write-ahead journal.
+    const version = hash(JSON.stringify([saved, files.map(file => file.status), pending && [...pending], [...appliedPaths]]));
+    const view: UiFileCheckpoint = { id: saved.id, version, cwd: saved.cwd, sessionId: saved.sessionId, completedAt: saved.completedAt, restored: saved.restored, files, warning: saved.warning, recovery };
+    return { saved, view, pending, appliedPaths };
+  }
+  async preview(suffix = ''): Promise<UiFileCheckpoint | null> {
+    return (await this.inspect(suffix))?.view ?? null;
   }
   private async put(file: Record, state: CheckpointFileState, expected: string) {
     if (state.text === null) throw new Error('文件没有完整备份');
@@ -94,12 +119,15 @@ export class FileCheckpoint {
     if (this.busy || this.round) throw new Error('回合或文件恢复正在进行');
     this.busy = true; const journalPath = `${this.path(suffix)}.recovery`;
     try {
-      const saved = await this.load(suffix), view = await this.preview(suffix);
-      if (!saved || !view || saved.id !== request.id || view.version !== request.version || saved.restored) throw new Error('检查点或文件状态已变化，请刷新预览');
-      if (view.recovery) {
-        const journal = JSON.parse(await readFile(journalPath, 'utf8')) as { id: string; paths: string[] };
-        if (journal.id !== saved.id || !Array.isArray(journal.paths)) throw new Error('恢复记录身份无效');
-        for (const path of [...journal.paths].reverse()) { const file = saved.files.find(file => file.path === path); if (!file) throw new Error('恢复路径无效'); const current = await this.current(path); if (current === file.after.fingerprint) continue; await this.put(file, file.after, file.before.fingerprint); }
+      const inspection = await this.inspect(suffix);
+      if (!inspection || inspection.saved.id !== request.id || inspection.view.version !== request.version || inspection.saved.restored) throw new Error('检查点或文件状态已变化，请刷新预览');
+      const { saved, view, pending, appliedPaths } = inspection;
+      if (pending) {
+        if (view.files.some(file => pending.has(file.path) && file.status === 'conflict')) throw new Error('存在外部修改冲突；未修改任何文件');
+        for (const file of [...saved.files].reverse()) {
+          if (!appliedPaths.has(file.path)) continue;
+          await this.put(file, file.after, file.before.fingerprint);
+        }
         await rm(journalPath); return (await this.preview(suffix))!;
       }
       if (view.files.some(file => file.status === 'conflict')) throw new Error('存在外部修改冲突；未修改任何文件');

@@ -570,6 +570,30 @@ test('a stale ready cannot cancel the active resync or overwrite newer content',
   assert.equal(current.sequence, 3);
 });
 
+test('an explicit page from a shortened branch cannot mix with visible rows or advance the cursor', async () => {
+  let current = snapshot();
+  const original = current;
+  const pager = new RemoteHistoryPager(() => {});
+  const publish = next => { current = next; };
+  await assert.rejects(pager.load(() => current, async ({ offset, limit }) => page(offset, limit, 90), publish),
+    RemoteHistoryChangedError);
+  assert.equal(current, original);
+  await pager.load(() => current, async ({ offset, limit }) => page(offset, limit, 101), publish);
+  assert.equal(current.historyOffset, 60);
+  assert.equal(current.historyTotal, 101);
+});
+
+test('a multi-page resync also detects a shorter timeline between successive pages', async () => {
+  let current = snapshot(40);
+  const original = entries(current);
+  const pager = new RemoteHistoryPager(() => {});
+  await assert.rejects(pager.applyEvent(() => current, ready(snapshot()),
+    async ({ offset, limit }) => page(offset, limit, offset === 60 ? 110 : 105),
+    next => { current = next; }), RemoteHistoryChangedError);
+  assert.deepEqual(entries(current), original);
+  assert.equal(current.historyOffset, 40);
+});
+
 test('resync rejects a page from a shorter timeline even if it still covers the requested range', async () => {
   let current = snapshot(60);
   const original = entries(current);

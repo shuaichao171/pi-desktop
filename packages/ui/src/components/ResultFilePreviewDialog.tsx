@@ -178,7 +178,7 @@ export function ResultFilePreviewDialog({ target, resolvedPath, onResolved, onCl
 		try {
 			if (action === 'editor') {
 				const path = previewWorkspacePath(target.cwd, resolvedTarget.path);
-				if (path) await bridge.openWorkspacePathInEditor(path, topLine, undefined, preferredEditorId());
+				if (path) await bridge.openWorkspacePathInEditor(path, topLine, undefined, preferredEditorId(), target.cwd);
 			} else await (action === 'open' ? bridge.openResultFile(resolvedTarget) : bridge.revealResultFile(resolvedTarget));
 		} catch (cause) {
 			if (isCurrentContext() && request.current === currentRequest) setActionError(errorMessage(cause));

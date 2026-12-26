@@ -52,7 +52,7 @@ export interface UiSessionPreview {
 export interface DataFeaturesBridge {
 	listMachineSessions(): Promise<UiMachineSessionSummary[]>;
 	searchSessionsPage(request: SessionSearchRequest): Promise<SessionSearchPage>;
-	searchProjectFiles(request: ProjectSearchRequest): Promise<ProjectSearchPage>;
+	searchProjectFiles(request: ProjectSearchRequest, expectedCwd?: string): Promise<ProjectSearchPage>;
 	cancelDataSearch(requestId: string): Promise<void>;
 	/** Lazily loaded hover summary; null when the transcript has no readable summary. */
 	sessionPreview(workspace: string, path: string): Promise<UiSessionPreview | null>;

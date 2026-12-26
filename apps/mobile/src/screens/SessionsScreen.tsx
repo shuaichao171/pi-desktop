@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
@@ -494,6 +494,9 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onNewChat, on
     [onSelectScope, closeDrawer, connection.phase, refreshSessionsForCwds, allFolders, groups.conversations],
   );
 
+  // Leaving the list while a switch is pending revokes its navigation callback.
+  useLayoutEffect(() => () => { openingRef.current = false; }, []);
+
   const handleSelectSession = useCallback(
     async (cwd: string, path: string) => {
       if (openingRef.current) return;
@@ -502,12 +505,14 @@ export function SessionsScreen({ scope, onSelectScope, onOpenChat, onNewChat, on
       setActionError(null);
       try {
         await selectSession(cwd, path);
-        onOpenChat();
+        if (openingRef.current) onOpenChat();
       } catch (err) {
-        setActionError(err instanceof Error ? err.message : String(err));
+        if (openingRef.current) setActionError(err instanceof Error ? err.message : String(err));
       } finally {
-        openingRef.current = false;
-        setOpening(false);
+        if (openingRef.current) {
+          openingRef.current = false;
+          setOpening(false);
+        }
       }
     },
     [onOpenChat, selectSession],

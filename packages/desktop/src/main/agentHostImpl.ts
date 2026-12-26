@@ -75,10 +75,12 @@ agent.onBackgroundActivity((cwd, path) => post({ kind: 'background-activity', cw
 agent.onInitTiming((timing) => post({ kind: 'init-timing', timing }));
 
 const methods = createAgentHostMethods(agent, {
- searchSessionsPage: (workspaces, request, metadata, excludedPaths) => searchSessionsPage(join(getAgentDir(), 'sessions'), workspaces, request, metadata, agent.getSessionBranchHeads(), excludedPaths),
+	// A live runtime may have advanced since the sidebar last recorded its branch.
+	searchSessionsPage: (workspaces, request, metadata, excludedPaths, selections) => searchSessionsPage(
+		join(getAgentDir(), 'sessions'), workspaces, request, metadata, { ...selections, ...agent.getSessionBranchHeads() }, excludedPaths),
  searchProjectFiles, cancelDataSearch, getProjectSearchRules, setProjectSearchRules,
  rebuildSearchIndex: workspaces => rebuildSearchIndex(join(getAgentDir(), 'sessions'), workspaces),
-	searchSessions: (workspaces, query) => searchSessions(join(getAgentDir(), 'sessions'), workspaces, query),
+	searchSessions: (workspaces, query, selections) => searchSessions(join(getAgentDir(), 'sessions'), workspaces, query, { ...selections, ...agent.getSessionBranchHeads() }),
 	searchWorkspaceFiles,
 	readSessionContext: (cwd, path, branchHead) => readSessionContext(join(getAgentDir(), 'sessions'), cwd, path, branchHead),
 	readSessionPreview: (cwd, path, branchHead) => readSessionPreview(join(getAgentDir(), 'sessions'), cwd, path, branchHead),

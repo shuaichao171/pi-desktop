@@ -66,6 +66,30 @@ test('a read-only connection opens only the current transcript, including Window
   await assert.rejects(store.selectSession('C:\\Other', receipt.sessionPath), /home.readOnlySwitch/);
 });
 
+test('session selection only opens the requested transcript when the switch reply arrives', async () => {
+  let sequence = 0;
+  let replacement;
+  const refreshed = [];
+  const store = provider(async (method, params, hooks) => {
+    if (method === 'agent.listSessions') { refreshed.push(params.cwd); return []; }
+    assert.equal(method, 'agent.switchSession');
+    const ready = target => hooks.onEvent({
+      channel: 'agent-event', payload: { sequence: ++sequence, event: { ...target, type: 'ready', messages: [], activities: [] } },
+    });
+    ready(receipt);
+    if (replacement) ready(replacement);
+    return { ok: true };
+  });
+  for (const change of [{ sessionPath: 'C:\\Sessions\\copy.jsonl' }, { cwd: 'D:\\Other' }]) {
+    replacement = { ...receipt, ...change };
+    await assert.rejects(store.selectSession(receipt.cwd, receipt.sessionPath), /chat.sessionChanged/);
+  }
+  assert.deepEqual(refreshed, []);
+  replacement = undefined;
+  await store.selectSession('c:/project/', 'c:/sessions/source.jsonl');
+  assert.deepEqual(refreshed, ['c:/project/']);
+});
+
 test('a late file picker, queued action or navigation from a previous computer cannot reach its replacement', async () => {
   const requests = [];
   const store = provider(async method => { requests.push(method); return {}; });

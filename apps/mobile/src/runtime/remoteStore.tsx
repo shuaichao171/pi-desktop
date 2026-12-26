@@ -658,10 +658,13 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         // current snapshot. Never present that snapshot as a different chat.
         const state = client.getState();
         if (state.phase !== 'connected') throw new Error(t('chat.notConnected'));
-        if (!state.scopes.includes('chat:operate')) {
+        const showingTarget = () => {
           const current = snapshotRef.current;
-          if (!current?.sessionPath || remoteWorkspaceKey(current.cwd) !== remoteWorkspaceKey(cwd)
-            || remoteWorkspaceKey(current.sessionPath) !== remoteWorkspaceKey(path)) throw new Error(t('home.readOnlySwitch'));
+          return current?.sessionPath && remoteWorkspaceKey(current.cwd) === remoteWorkspaceKey(cwd)
+            && remoteWorkspaceKey(current.sessionPath) === remoteWorkspaceKey(path);
+        };
+        if (!state.scopes.includes('chat:operate')) {
+          if (!showingTarget()) throw new Error(t('home.readOnlySwitch'));
           return;
         }
         historyPagerRef.current.interrupt();
@@ -680,7 +683,9 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
           if (gen !== connectionGenRef.current) throw new Error(t('chat.sessionChanged'));
           await client.call('agent.switchSession', { path });
         }
-        if (gen !== connectionGenRef.current) throw new Error(t('chat.sessionChanged'));
+        // Another selection can replace the active transcript before the
+        // original switch replies, even on the same connection and session ID.
+        if (gen !== connectionGenRef.current || !showingTarget()) throw new Error(t('chat.sessionChanged'));
         setSessionsByCwd((prev) => clearSessionUnreadInCache(prev, cwd, path));
         void refreshWorkspaceSessions(cwd);
       });
