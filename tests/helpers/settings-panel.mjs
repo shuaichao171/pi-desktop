@@ -3,11 +3,12 @@ import { createRequire } from 'node:module';
 import vm from 'node:vm';
 
 const ts = createRequire(new URL('../../packages/ui/package.json', import.meta.url))('typescript');
-export const compilePanel = component => {
-  const source = ts.transpileModule(readFileSync(new URL(`../../packages/ui/src/components/${component}.tsx`, import.meta.url), 'utf8'), {
+export const compilePanel = (component, target = component) => {
+  const file = readFileSync(new URL(`../../packages/ui/src/components/${component}.tsx`, import.meta.url), 'utf8');
+  const source = ts.transpileModule(target === component ? file : file + `\nexport { ${target} };\n`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  return (state, modules = {}) => mountPanel(source, component, state, modules);
+  return (state, modules = {}) => mountPanel(source, target, state, modules);
 };
 
 function mountPanel(source, component, state, modules) {
@@ -40,9 +41,9 @@ function mountPanel(source, component, state, modules) {
   function nodes(node) {
     return node?.props ? [node, ...[node.props.children].flat(Infinity).flatMap(nodes)] : [];
   }
-  function render() {
+  function render(props = {}) {
     cursor = 0;
-    const tree = exports[component]({});
+    const tree = exports[component](props);
     for (const hook of hooks) if (hook.pending) {
       hook.pending = false;
       hook.cleanup?.();

@@ -117,6 +117,29 @@ test('a shared blob cannot replace a missing queue attachment owner', t => {
   assert.throws(() => store.read(to, parent.attachments[0].id), /不属于/);
 });
 
+test('an incomplete image reference blocks relocation before the original queue owner can be released', t => {
+  const f = fixture(t);
+  const { from, to, store, ledger } = f;
+  const source = openQueue(from, f);
+  source.queue.begin({ id: randomUUID(), sessionId: randomUUID(), text: 'question', attachments: [image] });
+  source.queue.dispose();
+  const original = readFileSync(ledger(from), 'utf8');
+  const damaged = JSON.parse(original);
+  const block = damaged.rows[0].message.content.find(part => part.type === 'image');
+  const id = block.desktopAttachmentId;
+  delete block.desktopAttachmentId;
+  writeFileSync(ledger(from), JSON.stringify(damaged));
+  assert.throws(() => copySideChatInputs(from, to), /排队图片引用/);
+  damaged.rows[0].message.content = 'text without the expected attachment';
+  writeFileSync(ledger(from), JSON.stringify(damaged));
+  assert.throws(() => copySideChatInputs(from, to), /排队图片引用/);
+  assert.equal(existsSync(ledger(to)), false);
+  assert.deepEqual(store.read(from, id), image);
+  writeFileSync(ledger(from), original);
+  copySideChatInputs(from, to);
+  assert.deepEqual(store.read(to, id), image);
+});
+
 test('main scopes, sibling scopes and an existing destination are rejected before writing', t => {
   const { from, to, main, store, draft } = fixture(t);
   draft(from, 'source');

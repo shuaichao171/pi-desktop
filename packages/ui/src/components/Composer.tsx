@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type Cl
 import { ExitPresence } from './ExitPresence';
 import { agentCapabilities, type UiAttachment, type UiContextRequest, type UiSlashCommand } from '@pidesktop/shared';
 import { inspectAttachmentFile, MAX_ATTACHMENTS } from '@pidesktop/shared/attachmentPolicy';
-import { clearSubmittedDraft, restoreSubmittedDraft, type ComposerDraft } from '../composerDrafts';
+import { clearSubmittedDraft, restoreSubmittedDraft, schedulePdfInput, type ComposerDraft } from '../composerDrafts';
 import { AttachmentRemovalHistory, canRestoreAttachmentText, insertAttachmentText } from '../composerAttachmentRecovery';
 import { useDraftPrewarm } from '../useDraftPrewarm';
 import { translate, useT, type Translate } from '../i18n';
@@ -138,9 +138,8 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 	const draftHydrations = useRef(new Map<string, { scope: UiInputScope; promise: ReturnType<PersistedComposerDrafts['load']>; textRevision: number; attachmentRevision: number }>());
 	const hydrationScopes = useRef(new Map<string, UiInputScope>());
 	const missingByKey = useRef(new Map<string, UiStoredAttachment[]>());
-	const pdfJobs = useRef(new Map<string, AttachmentTarget>());
-	const currentPdfJobs = [...pdfJobs.current].filter(([, target]) => target.key === draftKey && !target.retired);
-	const cancelledPdfJobs = useRef(new Set<string>());
+	const pdfJobs = useRef(new Set<{ target: AttachmentTarget; cancel(): void }>());
+	const currentPdfJobs = [...pdfJobs.current].filter(({ target }) => target.key === draftKey && !target.retired);
 	const sendRequest = useRef<{ key: string; scope: { cwd: string; sessionPath: string | null }; text: string; attachments: UiAttachment[]; id: string; behavior?: BusyBehavior; preparationRequestId?: number } | null>(null);
 	const handledDraftTransfers = useRef(new Set<number>());
 	const attachmentTargets = useRef(new Set<AttachmentTarget>());
@@ -663,16 +662,48 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		const target: AttachmentTarget = { key: currentKeyRef.current };
 		attachmentTargets.current.add(target);
 		setSubmissionError(null);
-		const queue = [...files];
+		let queue = [...files];
 		const readPdf = async (pdf: File) => {
-			if (!inputBridge?.processPdfInput) throw new Error(t('composer.pdfNotReady'));
 			if (pdf.size > 20 * 1024 * 1024) throw new Error(t('composer.pdfTooLarge'));
-			const data = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(',')[1] ?? ''); reader.onerror = () => reject(reader.error); reader.readAsDataURL(pdf); });
-			if (target.retired) throw new AttachmentCancelledError();
-			const requestId = crypto.randomUUID(); pdfJobs.current.set(requestId, target); refreshPdfJobs(value => value + 1);
-			try { const result = await inputBridge.processPdfInput({ requestId, name: pdf.name.toLowerCase().endsWith('.pdf') ? pdf.name.slice(-200) : `${pdf.name.slice(0, 196)}.pdf`, data }); return result.attachment; }
-			catch (error) { throw cancelledPdfJobs.current.has(requestId) ? new AttachmentCancelledError(error instanceof Error ? error.message : String(error)) : error; }
-			finally { cancelledPdfJobs.current.delete(requestId); pdfJobs.current.delete(requestId); refreshPdfJobs(value => value + 1); }
+			const controller = new AbortController(), requestId = crypto.randomUUID();
+			let submitted = false;
+			const job = { target, cancel() {
+				if (controller.signal.aborted) return;
+				// Drop only PDFs from the unstarted portion of this batch.
+				queue = queue.filter(file => {
+					const policy = inspectAttachmentFile(file);
+					return 'errorKey' in policy || policy.kind !== 'pdf';
+				});
+				controller.abort(new AttachmentCancelledError());
+				if (submitted) void inputBridge?.cancelPdfInput?.(requestId).catch(() => {});
+			} };
+			pdfJobs.current.add(job);
+			refreshPdfJobs(value => value + 1);
+			try {
+				return await schedulePdfInput(async () => {
+					if (target.retired) throw new AttachmentCancelledError();
+					if (!inputBridge?.processPdfInput) throw new Error(t('composer.pdfNotReady'));
+					const data = await new Promise<string>((resolve, reject) => {
+						const reader = new FileReader();
+						reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
+						reader.onerror = () => reject(reader.error);
+						reader.readAsDataURL(pdf);
+					});
+					controller.signal.throwIfAborted();
+					if (target.retired) throw new AttachmentCancelledError();
+					submitted = true;
+					const name = pdf.name.toLowerCase().endsWith('.pdf') ? pdf.name.slice(-200) : `${pdf.name.slice(0, 196)}.pdf`;
+					const result = await inputBridge.processPdfInput({ requestId, name, data });
+					controller.signal.throwIfAborted();
+					return result.attachment;
+				}, controller.signal);
+			} catch (error) {
+				controller.signal.throwIfAborted();
+				throw error;
+			} finally {
+				pdfJobs.current.delete(job);
+				refreshPdfJobs(value => value + 1);
+			}
 		};
 		let limitReported = false;
 		const worker = async () => {
@@ -917,7 +948,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 				</div>
 				<ExitPresence show={Boolean(contextPicker && !contextUnavailable && shellRef.current)} surface="pd-context-picker">{contextPicker && !contextUnavailable && shellRef.current && <ComposerContextPicker ref={pickerRef} anchor={shellRef.current} trigger={contextButtonRef.current} mode={contextPicker.mode} query={contextPicker.mode === 'mention' ? contextPicker.mention.query : ''} workspace={cwd} sessionPath={sessionPath} onSelect={(request) => void selectContext(request)} onUpload={() => { closeContext(); fileInputRef.current?.click(); }} onClose={closeContext} />}</ExitPresence>
 				<ExitPresence show={Boolean(slashTrigger && !contextUnavailable && shellRef.current)} surface="pd-slash-picker">{slashTrigger && !contextUnavailable && shellRef.current && <ComposerSlashPicker ref={slashPickerRef} anchor={shellRef.current} query={slashTrigger.query} commands={slashCatalog.key === slashCatalogKey ? slashCatalog.commands : []} loading={slashCatalog.key !== slashCatalogKey || slashCatalog.loading} error={slashCatalog.key === slashCatalogKey ? slashCatalog.error : null} busy={busy} onSelect={selectSlash} onClose={closeSlash} onRetry={() => setSlashRetry((value) => value + 1)} />}</ExitPresence>
-				{attaching && <p className="pd-composer-attachment-hint" role="status">{t('composer.readingAttachments')}{currentPdfJobs.length > 0 && <button type="button" onClick={() => { for (const [id] of currentPdfJobs) { cancelledPdfJobs.current.add(id); void inputBridge?.cancelPdfInput?.(id); } }}>{t('composer.cancelPdf')}</button>}</p>}
+				{attaching && <p className="pd-composer-attachment-hint" role="status">{t('composer.readingAttachments')}{currentPdfJobs.length > 0 && <button type="button" onClick={() => { for (const job of currentPdfJobs) job.cancel(); }}>{t('composer.cancelPdf')}</button>}</p>}
 				{historyIndex !== null && <p className="pd-composer-attachment-hint" role="status">{t('composer.historyBrowsing')}</p>}
 				{!queueEditing && attachments.some(item => item.mimeType === 'text/x-pi-pdf-extract') && <p className="pd-composer-attachment-hint">{t('composer.pdfAttachmentHint')}</p>}
 				{!queueEditing && attachments.length > 0 && !inputBridge?.getInputDraft && <p className="pd-composer-attachment-hint">{t('composer.attachmentPersistence')}</p>}

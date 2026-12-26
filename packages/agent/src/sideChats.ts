@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, mkdir, readdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, unlink } from 'node:fs/promises';
 import { basename, join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
 import { SessionManager, type SessionContext, type SessionEntry } from '@earendil-works/pi-coding-agent';
@@ -9,6 +9,7 @@ import { AGENT_APPROVAL_OPTION } from '../../shared/src/agentRuntimes.ts';
 import { MAX_ATTACHMENTS } from '../../shared/src/attachmentPolicy.ts';
 import { AGENT_BINDING_CUSTOM_TYPE, AGENT_SETTINGS_CUSTOM_TYPE, type AgentSettingsRecord } from './acp/handoff.ts';
 import type { PiImageContent, PiTextContent } from './acp/turnAssembler.ts';
+import { acquireTranscriptWrite } from './sessionWriter.ts';
 
 const SIDE_CHAT = 'pi-desktop-side-chat';
 export const SIDE_CONTEXT = 'pi-desktop-side-chat-context';
@@ -151,6 +152,20 @@ export async function sideDirectory(parent: UiSideChatParent, create: boolean): 
 	return path;
 }
 
+/** Cleanup also covers the final ownership check. An exclusive open keeps
+ * the failure path from removing a pre-existing transcript. */
+export async function writeNewTranscript(path: string, contents: string | string[], checkOwner?: () => void): Promise<void> {
+	const handle = await open(path, 'wx', 0o600);
+	try {
+		try { await handle.writeFile(contents); await handle.sync(); }
+		finally { await handle.close(); }
+		checkOwner?.();
+	} catch (error) {
+		await unlink(path);
+		throw error;
+	}
+}
+
 export async function createSideChatFile(parent: UiSideChatParent, title: string, seed: SideChatSeed,
 	messageText: MessageText, checkOwner: () => void): Promise<UiSideChat> {
 	title = title.trim() || '侧边聊天';
@@ -165,8 +180,9 @@ export async function createSideChatFile(parent: UiSideChatParent, title: string
 	// This offset is relative to the end of the metadata record. Relocation may rewrite the header.
 	const indexed = { ...meta, data: { ...meta.data as object, seedBytes: Buffer.byteLength(seedData) } };
 	const data = [JSON.stringify(header) + '\n' + JSON.stringify(indexed) + '\n', seedData];
-	await writeFile(sessionPath, data, { flag: 'wx', mode: 0o600 });
-	checkOwner();
+	const release = acquireTranscriptWrite(sessionPath);
+	try { await writeNewTranscript(sessionPath, data, checkOwner); }
+	finally { release(); }
 	return { id: header.id, title, sessionPath, createdAt: Date.parse(header.timestamp) };
 }
 
@@ -200,7 +216,10 @@ async function inspectFile(parent: UiSideChatParent, directory: string, sessionP
 		chat.title = meta.data.title;
 		start += Buffer.byteLength(line) + 1;
 		const bytes = meta.data.seedBytes;
-		if (Number.isSafeInteger(bytes) && bytes > 0 && start + bytes <= info.size) start += bytes;
+		if (bytes !== undefined) {
+			if (!Number.isSafeInteger(bytes) || bytes <= 0 || start + bytes > info.size) throw new Error('侧边聊天初始记录已更新或不完整，请先检查原会话');
+			start += bytes;
+		}
 		break;
 	}
 	if (!chat.title) throw invalid;

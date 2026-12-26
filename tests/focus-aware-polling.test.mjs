@@ -1,8 +1,75 @@
 // B6 未聚焦降频轮询：纯逻辑（聚焦双档间隔 + 空闲截止）+ 应用点约定。
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
 import { test } from 'node:test';
-import { FOCUS_AWARE_POLL_DEFAULTS, focusAwarePollDelayMs, focusRegainedDelayMs } from '../packages/ui/src/focusAwarePolling.ts';
+import * as polling from '../packages/ui/src/focusAwarePolling.ts';
+const { FOCUS_AWARE_POLL_DEFAULTS, focusAwarePollDelayMs, focusRegainedDelayMs } = polling;
+
+// Drive the real scheduler without changing process globals or waiting on wall time.
+function mountPoll(interval, options) {
+	const ts = createRequire(new URL('../packages/ui/package.json', import.meta.url))('typescript');
+	const source = ts.transpileModule(readFileSync(new URL('../packages/ui/src/focusStore.ts', import.meta.url), 'utf8'), {
+		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+	}).outputText;
+	let now = 0, timer, cleanup, calls = 0;
+	const events = {}, exports = {};
+	const react = { useRef: current => ({ current }), useEffect: effect => { cleanup = effect(); } };
+	runInNewContext(source, {
+		exports, require: name => name === 'react' ? react : polling,
+		window: { addEventListener(name, handler) { events[name] = handler; } }, document: { hasFocus: () => true },
+		Date: { now: () => now },
+		setTimeout(fn, delay) {
+			assert.ok(!timer, 'only one timer may be pending');
+			assert.ok(delay > 0 && delay <= 2 ** 31 - 1, 'delay must fit in a browser timer: ' + delay);
+			return timer = { fn, at: now + delay };
+		},
+		clearTimeout(id) { if (id === timer) timer = undefined; },
+	});
+	exports.useFocusAwarePoll(() => calls++, interval, options);
+	return {
+		...events, calls: () => calls, pending: () => Boolean(timer), dispose: cleanup,
+		advance(ms) {
+			const until = now + ms;
+			while (timer && timer.at <= until) {
+				const { fn, at } = timer;
+				timer = undefined;
+				now = at;
+				fn();
+			}
+			now = until;
+		},
+	};
+}
+
+test('long provider refresh intervals survive timer limits and refocusing without an early request', () => {
+	const interval = 100_800 * 60_000;
+	const poll = mountPoll(interval);
+	poll.advance(60_000);
+	poll.blur();
+	poll.advance(60_000);
+	poll.focus();
+	poll.advance(interval - 120_001);
+	assert.equal(poll.calls(), 0);
+	poll.advance(1);
+	assert.equal(poll.calls(), 1);
+	poll.dispose();
+	assert.equal(poll.pending(), false);
+});
+
+test('a scheduled tick beyond the idle cutoff stays paused until the next focus', () => {
+	const poll = mountPoll(5 * 60_000);
+	poll.blur();
+	poll.advance(15 * 60_000);
+	assert.equal(poll.calls(), 0);
+	assert.equal(poll.pending(), false);
+	poll.focus();
+	assert.equal(poll.calls(), 1);
+	poll.advance(5 * 60_000);
+	assert.equal(poll.calls(), 2);
+	poll.dispose();
+});
 
 test('focused windows poll at the base interval', () => {
 	assert.equal(focusAwarePollDelayMs(60_000, { focused: true, unfocusedMs: 0 }), 60_000);

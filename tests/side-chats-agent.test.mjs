@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { open, readdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -93,6 +94,43 @@ test('empty side chats are persistent, isolated by active parent and excluded fr
 	linkSync(second.sessionPath, linked);
 	await assert.rejects(pane.init(paneOptions(parent, second)), /不属于/);
 	assert.deepEqual(await main.listSideChats(next), [own]);
+});
+
+test('a parent switch while saving a side chat leaves no failed tab or transcript behind', async t => {
+	const { cwd, main, SessionManager } = await setup(t);
+	const { createSideChatFile, sideDirectory } = await import('../packages/agent/src/sideChats.ts');
+	await main.init({ cwd, fresh: true });
+	const parent = { cwd, sessionId: main.getSnapshot().sessionId };
+	const existing = await main.createSideChat(parent, 'existing');
+	let checks = 0;
+	await assert.rejects(createSideChatFile(parent, 'lost', {
+		manager: SessionManager.inMemory(cwd), attachments: () => [], thinkingLevel: 'off', agent: null,
+	}, () => '', () => {
+		if (++checks === 2) throw new Error('主会话已切换');
+	}), /主会话已切换/);
+	assert.deepEqual(await main.listSideChats(parent), [existing]);
+	assert.deepEqual(await readdir(await sideDirectory(parent, false)), [basename(existing.sessionPath)]);
+});
+
+test('an interrupted side chat write removes only its own unfinished file and allows retry', async t => {
+	const { cwd, main } = await setup(t);
+	await main.init({ cwd, fresh: true });
+	const parent = { cwd, sessionId: main.getSnapshot().sessionId };
+	const existing = await main.createSideChat(parent, 'existing');
+	const handle = await open(existing.sessionPath, 'r');
+	const prototype = Object.getPrototypeOf(handle);
+	await handle.close();
+	const write = prototype.writeFile;
+	const fault = t.mock.method(prototype, 'writeFile', async function (data, options) {
+		if (!Array.isArray(data)) return write.call(this, data, options);
+		await write.call(this, data[0]);
+		throw new Error('partial side chat save');
+	});
+	try { await assert.rejects(main.createSideChat(parent, 'partial'), /partial side chat save/); }
+	finally { fault.mock.restore(); }
+	assert.deepEqual(await readdir(dirname(existing.sessionPath)), [basename(existing.sessionPath)]);
+	const retry = await main.createSideChat(parent, 'retry');
+	assert.deepEqual(await main.listSideChats(parent), [existing, retry]);
 });
 
 test('a pane refuses slash and extension session replacement but still permits navigating its own tree', async t => {

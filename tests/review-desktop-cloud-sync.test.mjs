@@ -8,7 +8,16 @@ const stub = (source) => ({ url: `data:text/javascript,${encodeURIComponent(sour
 registerHooks({ resolve(specifier, context, nextResolve) {
   if (context.parentURL?.endsWith('/cloudSync/cloudSyncService.ts')) {
     if (specifier === '@earendil-works/pi-coding-agent') return stub('export const getAgentDir=()=>"/fixture";');
-    if (specifier === 'node:fs/promises') return stub(`import { basename } from 'node:path'; export const readFile=async(path)=>{const f=globalThis.${fixtureKey}; f.fileReads++; await f.fileReadGate; return f.fileContents?.[basename(path)] ?? JSON.stringify({providers:{fixture:{models:[]}}});};`);
+    if (specifier === 'node:fs/promises') return stub(`
+      import { basename } from 'node:path';
+      export const readFile = async path => {
+        const f = globalThis.${fixtureKey};
+        f.fileReads++;
+        await f.fileReadGate;
+        f.onFileRead?.(basename(path));
+        return f.fileContents?.[basename(path)] ?? JSON.stringify({providers:{fixture:{models:[]}}});
+      };
+    `);
     if (specifier === './cloudSyncStore.ts') return stub(`
       export const DEFAULT_REMOTE_PATH='pi-desktop/providers-backup.json';
       export const createCloudSyncStore=()=>globalThis.${fixtureKey}.store;
@@ -73,6 +82,19 @@ test('restore rejects changed credentials with identical backup metadata until t
   await f.service.restore(next);
   assert.equal(f.restore.mock.callCount(), 1);
   assert.equal(f.restore.mock.calls[0].arguments[0].authJson, '{"fixture":{"value":"two"}}');
+});
+
+test('preview and restore use the remote date when present and never invent an upload time', async t => {
+  const f = fixture(t);
+  const envelope = JSON.parse(backup('fixture').bytes.toString());
+  envelope.uploadedAt = 'unknown';
+  const bytes = Buffer.from(JSON.stringify(envelope));
+  for (const [lastModified, expected] of [[null, null], ['unknown', null], ['2026-02-01T12:00:00Z', '2026-02-01T12:00:00.000Z']]) {
+    f.download = { bytes, lastModified };
+    const preview = await f.service.inspect();
+    assert.equal(preview.uploadedAt, expected);
+    assert.equal((await f.service.restore(preview.revision)).uploadedAt, expected);
+  }
 });
 
 test('disabling automatic sync cancels a pending upload but keeps manual uploads usable', async (t) => {
@@ -179,6 +201,56 @@ for (const change of ['save', 'dispose']) {
     assert.equal((await f.service.getState()).status.pending, false);
   });
 }
+
+test('upload and preview reject malformed provider files before replacing a usable backup or offering restore', async t => {
+  const f = fixture(t);
+  for (const [file, text] of [
+    ['models.json', '{"providers":{}} /* unterminated'],
+    ['models.json', '{"providers":{"fixture":"not-a-provider"}}'],
+    ['models.json', '{"providers":{"fixture":{"models":[{"id":"  "}]}}}'],
+    ['models.json', '{"providers":{"fixture":{"models":{}}}}'],
+    ['models.json', '{"providers":{"fixture":{"baseUrl":false}}}'],
+    ['auth.json', '{"fixture":"partial'],
+    ['auth.json', '{"fixture":"not-an-object"}'],
+    ['model-prefs.json', '[]'],
+    ['model-prefs.json', '{"disabled":{"fixture":[42]}}'],
+  ]) {
+    f.fileContents = { [file]: text };
+    const failed = error => error.message.includes(file) && !error.message.includes(text);
+    await assert.rejects(f.service.upload(), failed);
+    assert.equal(f.uploads, 0);
+    assert.equal(f.config.lastUploadAt, null);
+    const envelope = JSON.parse(backup('fixture').bytes.toString());
+    envelope.files[file] = text;
+    f.download = { bytes: Buffer.from(JSON.stringify(envelope)), lastModified: null };
+    await assert.rejects(f.service.inspect(), failed);
+  }
+  f.fileContents = {
+    'models.json': '\uFEFF/* valid JSONC */ {"providers":{"fixture":{"models":[{"id":"m"}]}}}',
+    'auth.json': '{}',
+    'model-prefs.json': '{"disabled":{"fixture":["m"]}}',
+  };
+  const result = await f.service.upload();
+  assert.equal(result.models, 1);
+  assert.equal(f.uploads, 1);
+  assert.equal(f.config.lastError, null);
+});
+
+test('a provider change between local file reads prevents a mixed manual backup even with auto-sync off', async t => {
+  const f = fixture(t);
+  f.config.autoSync = false;
+  f.onFileRead = file => {
+    if (file !== 'auth.json') return;
+    f.onFileRead = undefined;
+    f.fileContents = { 'models.json': '{"providers":{}}', 'auth.json': '{}' };
+    f.service.onProviderDatabaseChanged();
+  };
+  await assert.rejects(f.service.upload(), /已更改|已变化/);
+  assert.equal(f.uploads, 0);
+  assert.equal(f.config.lastUploadAt, null);
+  assert.equal((await f.service.upload()).providers, 0);
+  assert.equal(f.uploads, 1);
+});
 
 test('upload rejects an oversized serialized backup before replacing a restorable remote backup', async (t) => {
   const f = fixture(t);

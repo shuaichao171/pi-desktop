@@ -3,6 +3,8 @@ import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type { UiPdfInputRequest, UiPdfInputResult } from '@pidesktop/shared';
 
+const MAX_EXTRACT_CHARS = 200_000;
+
 const WORKER = `
 const { parentPort, workerData } = require('node:worker_threads');
 (async () => {
@@ -12,18 +14,21 @@ const { parentPort, workerData } = require('node:worker_threads');
   try {
     pdf = await task.promise;
     if(pdf.numPages>100) throw new Error('PDF超过100页限制，请拆分后添加');
-    const pages=[], scannedPages=[]; let remaining=190000, truncated=false;
+    const pages=[], scannedPages=[]; let remaining=${MAX_EXTRACT_CHARS};
     for(let page=1;page<=pdf.numPages;page++) {
       const source=await pdf.getPage(page), content=await source.getTextContent();
-      const text=content.items.map(item=> typeof item.str==='string'?item.str+(item.hasEOL?'\\n':' '):'').join('').trim();
+      // PDF.js supplies spacing. A font change can split a single word into multiple runs.
+      const text=content.items.map(item=> typeof item.str==='string'?item.str+(item.hasEOL?'\\n':''):'').join('').trim();
       if(!text) scannedPages.push(page);
-      const header='[Page '+page+']\\n';
-      if(remaining>header.length) { const value=text.slice(0,remaining-header.length); pages.push(header+(value||'[No extractable text: image/scanned page]')); remaining-=header.length+value.length; if(value.length<text.length) truncated=true; }
-      else truncated=true;
+      if(remaining>0) {
+        const section=(page===1?'':'\\n\\n')+'[Page '+page+']\\n'+(text||'[No extractable text: image/scanned page]');
+        pages.push(section.slice(0,remaining));
+        remaining-=section.length;
+      }
       source.cleanup();
     }
     if(scannedPages.length===pdf.numPages) throw new Error('此PDF没有可提取文字（可能是扫描件）；首期不支持OCR，请先转换为文字PDF或添加页面图片');
-    parentPort.postMessage({ok:true,pageCount:pdf.numPages,scannedPages,truncated,text:pages.join('\\n\\n')});
+    parentPort.postMessage({ok:true,pageCount:pdf.numPages,scannedPages,text:pages.join('')});
   } finally { try { await task.destroy(); } catch {} }
 })().catch(error=>parentPort.postMessage({ok:false,error:error?.name==='PasswordException'?'加密PDF暂不支持，请先解密后添加':String(error?.message||error)}));
 `;
@@ -47,10 +52,16 @@ export class PdfInputProcessor {
 			const timer = setTimeout(() => finish(new Error(`PDF处理超过${Math.ceil(this.timeoutMs / 1000)}秒，已取消；请拆分文档后重试`)), this.timeoutMs);
 			this.jobs.set(request.requestId, { worker, cancel: () => finish(new Error('PDF处理已取消，原草稿已保留')) });
 			worker.once('error', (error) => finish(error instanceof Error ? error : new Error(String(error)))); worker.once('exit', (code) => { if (!finished) finish(new Error(`PDF解析进程退出 (${code})`)); });
-			worker.once('message', (result: { ok: boolean; error?: string; text: string; pageCount: number; scannedPages: number[]; truncated: boolean }) => {
+			worker.once('message', (result: { ok: boolean; error?: string; text: string; pageCount: number; scannedPages: number[] }) => {
 				if (!result.ok) { finish(new Error(`PDF无法读取：${result.error}`)); return; }
-				const note = [result.truncated ? '[Text truncated at 200,000 characters.]' : '', result.scannedPages.length ? `[Pages without extractable text: ${result.scannedPages.join(', ')}. OCR is not available.]` : ''].filter(Boolean).join('\n');
-				finish(undefined, { attachment: { kind: 'text', name: request.name, mimeType: 'text/x-pi-pdf-extract', text: `PDF: ${JSON.stringify(request.name)}\nPages: ${result.pageCount}\n${note}\n\n${result.text}` }, pageCount: result.pageCount, scannedPages: result.scannedPages, truncated: result.truncated });
+				const { pageCount, scannedPages } = result;
+				const scanNote = scannedPages.length ? `[Pages without extractable text: ${scannedPages.join(', ')}. OCR is not available.]` : '';
+				const header = `PDF: ${JSON.stringify(request.name)}\nPages: ${pageCount}\n`;
+				const truncated = header.length + scanNote.length + 2 + result.text.length > MAX_EXTRACT_CHARS;
+				const note = [truncated ? '[Text truncated at 200,000 characters.]' : '', scanNote].filter(Boolean).join('\n');
+				const prefix = `${header}${note}\n\n`;
+				const text = prefix + result.text.slice(0, MAX_EXTRACT_CHARS - prefix.length).replace(/[\uD800-\uDBFF]$/, '');
+				finish(undefined, { attachment: { kind: 'text', name: request.name, mimeType: 'text/x-pi-pdf-extract', text }, pageCount, scannedPages, truncated });
 			});
 		});
 	}

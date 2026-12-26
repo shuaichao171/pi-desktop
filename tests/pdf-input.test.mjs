@@ -3,15 +3,17 @@ import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { PdfInputProcessor } from '../packages/desktop/src/main/pdfInput.ts';
+import { schedulePdfInput } from '../packages/ui/src/composerDrafts.ts';
 
 function pdf(pages) {
   const objects = ['', '<< /Type /Catalog /Pages 2 0 R >>', '', '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
   const ids = [];
   for (const text of pages) {
     const id = objects.length; ids.push(id);
-    const stream = text ? `BT /F1 8 Tf 30 390 Td ${text.match(/.{1,80}/g).map(line => '(' + line + ') Tj 0 -9 Td').join(' ')} ET` : '0.5 g 30 30 80 80 re f';
-    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /Font << /F1 3 0 R >> >> /Contents ${id + 1} 0 R >>`, `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`);
+    const stream = text.stream ?? (text ? `BT /F1 8 Tf 30 390 Td ${text.match(/.{1,80}/g).map(line => '(' + line + ') Tj 0 -9 Td').join(' ')} ET` : '0.5 g 30 30 80 80 re f');
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /Font << /F1 3 0 R /F2 ${4 + 2 * pages.length} 0 R >> >> /Contents ${id + 1} 0 R >>`, `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`);
   }
+  objects.push('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>');
   objects[2] = `<< /Type /Pages /Kids [${ids.map(id => id + ' 0 R').join(' ')}] /Count ${ids.length} >>`;
   let text = '%PDF-1.4\n'; const offsets = [0];
   for (let id = 1; id < objects.length; id++) { offsets.push(Buffer.byteLength(text)); text += `${id} 0 obj\n${objects[id]}\nendobj\n`; }
@@ -20,6 +22,60 @@ function pdf(pages) {
   return Buffer.from(text).toString('base64');
 }
 const request = data => ({ requestId: randomUUID(), name: 'source.pdf', data });
+
+test('PDF extraction preserves contiguous identifiers split by font changes and real spaces', async t => {
+  const service = new PdfInputProcessor();
+  t.after(() => service.dispose());
+  const value = await service.process(request(pdf([{ stream: 'BT /F1 12 Tf 30 390 Td (Reference PI-) Tj /F2 12 Tf (1234) Tj /F1 12 Tf (.txt end) Tj ET' }])));
+  assert.match(value.attachment.text, /Reference PI-1234\.txt end/);
+});
+
+test('a PDF that still fits the full attachment budget retains its final paragraphs', async t => {
+  const service = new PdfInputProcessor();
+  t.after(() => service.dispose());
+  const result = await service.process(request(pdf([...Array(64).fill('x'.repeat(3000)), 'Last paragraph'])));
+  assert.equal(result.truncated, false);
+  assert.match(result.attachment.text.slice(-50), /Last paragraph/);
+  assert.ok(result.attachment.text.length <= 200_000);
+});
+
+test('three simultaneous PDF imports wait for the two available processor slots without losing any file', async t => {
+  const service = new PdfInputProcessor();
+  t.after(() => service.dispose());
+  const names = ['alpha', 'beta', 'gamma'];
+  const imports = names.map(name => schedulePdfInput(() => service.process(request(pdf([name])))));
+  assert.equal(service.jobs.size, 2);
+  const results = await Promise.all(imports);
+  assert.deepEqual(results.map(result => result.attachment.text.split('\n').at(-1)), names);
+});
+
+test('a failed PDF job hands its slot to the next import while another file is still running', async () => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const error = assert.rejects(schedulePdfInput(() => first.promise), /cancelled/);
+  const pending = schedulePdfInput(() => second.promise);
+  let started = false;
+  const waiting = schedulePdfInput(async () => { started = true; });
+  assert.equal(started, false);
+  first.reject(new Error('cancelled'));
+  await error;
+  assert.equal(started, true);
+  second.resolve();
+  await Promise.all([pending, waiting]);
+});
+
+test('a cancelled PDF drops out of the queue without waiting for other drafts or consuming a slot', async () => {
+  const release = Promise.withResolvers(), cancelled = new AbortController();
+  const active = [1, 2].map(() => schedulePdfInput(() => release.promise));
+  const waiting = schedulePdfInput(() => assert.fail('cancelled PDF was started'), cancelled.signal);
+  cancelled.abort(new Error('draft cancelled'));
+  await assert.rejects(waiting, /draft cancelled/);
+  let started = false;
+  const next = schedulePdfInput(async () => { started = true; });
+  assert.equal(started, false);
+  release.resolve();
+  await Promise.all([...active, next]);
+  assert.equal(started, true);
+});
 
 test('PDF text extraction preserves page provenance and explicitly identifies scanned pages', async () => {
   const service = new PdfInputProcessor();

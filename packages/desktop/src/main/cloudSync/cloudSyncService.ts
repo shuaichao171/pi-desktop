@@ -12,6 +12,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
+import { describeProviderDatabase, parseModelPrefsData } from '@pidesktop/shared/providerBackup';
 import type { UiCloudSyncBackupInfo, UiCloudSyncConfig, UiCloudSyncKind, UiCloudSyncRestoreResult, UiCloudSyncState, UiCloudSyncTestResult, UiCloudSyncUploadResult } from '@pidesktop/shared';
 import { testWebdavConnection, webdavDownload, webdavUpload, type WebdavTarget } from './webdav.ts';
 import { s3Download, s3Upload, testS3Connection, type CloudConnectionTest, type S3Target } from './s3.ts';
@@ -40,7 +41,7 @@ interface ProviderBackupEnvelope {
 	format: string;
 	version: number;
 	appVersion: string;
-	uploadedAt: string;
+	uploadedAt: string | null;
 	files: BackupFileSet;
 }
 
@@ -69,52 +70,14 @@ export interface CloudSyncService {
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** models.json tolerates JSONC comments; strip them before counting. */
-function stripJsonComments(text: string): string {
-	let result = '';
-	let index = 0;
-	let inString = false;
-	while (index < text.length) {
-		const char = text[index]!;
-		if (inString) {
-			if (char === '\\') { result += text.slice(index, index + 2); index += 2; continue; }
-			if (char === '"') inString = false;
-			result += char; index += 1; continue;
-		}
-		if (char === '"') { inString = true; result += char; index += 1; continue; }
-		if (char === '/' && text[index + 1] === '/') { while (index < text.length && text[index] !== '\n') index += 1; continue; }
-		if (char === '/' && text[index + 1] === '*') {
-			index += 2;
-			while (index < text.length && !(text[index] === '*' && text[index + 1] === '/')) index += 1;
-			index += 2;
-			continue;
-		}
-		result += char;
-		index += 1;
+/** Validate the same file structures accepted on restore without logging their contents. */
+function countDatabase(files: BackupFileSet) {
+	if (files['model-prefs.json'] !== null) {
+		try { parseModelPrefsData(files['model-prefs.json']); }
+		catch { throw new Error('备份中的 model-prefs.json 格式无效'); }
 	}
-	return result;
-}
-
-function countDatabase(modelsJson: string, authJson: string | null): { providers: number | null; models: number | null; credentials: number | null } {
-	let providers: number | null = null;
-	let models = 0;
-	try {
-		const parsed: unknown = JSON.parse(stripJsonComments(modelsJson.replace(/^\uFEFF/, '')));
-		if (isRecord(parsed) && isRecord(parsed.providers)) {
-			providers = Object.keys(parsed.providers).length;
-			for (const config of Object.values(parsed.providers)) {
-				if (isRecord(config) && Array.isArray(config.models)) models += config.models.length;
-			}
-		}
-	} catch { providers = null; }
-	let credentials: number | null = 0;
-	if (authJson !== null) {
-		try {
-			const parsed: unknown = JSON.parse(authJson.replace(/^\uFEFF/, ''));
-			credentials = isRecord(parsed) ? Object.values(parsed).filter(isRecord).length : 0;
-		} catch { credentials = null; }
-	}
-	return { providers, models: providers === null ? null : models, credentials };
+	try { return describeProviderDatabase(files['models.json'], files['auth.json']); }
+	catch { throw new Error('备份中的 models.json 或 auth.json 格式无效'); }
 }
 
 export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncService {
@@ -124,6 +87,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 	let uploadInFlight = false;
 	let disposed = false;
 	let autoSyncGeneration = 0;
+	let databaseRevision = 0;
 	let autoUploadController: AbortController | null = null;
 	const cancelPendingAutoSync = (): void => {
 		autoSyncGeneration += 1;
@@ -324,7 +288,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		const headerTime = lastModifiedHeader !== null && !Number.isNaN(Date.parse(lastModifiedHeader)) ? new Date(lastModifiedHeader).toISOString() : null;
 		const uploadedAt = typeof value.uploadedAt === 'string' && !Number.isNaN(Date.parse(value.uploadedAt)) ? new Date(value.uploadedAt).toISOString() : headerTime;
 		const appVersion = typeof value.appVersion === 'string' && value.appVersion.trim() ? value.appVersion : null;
-		return { format: BACKUP_FORMAT, version: BACKUP_VERSION, appVersion: appVersion ?? '', uploadedAt: uploadedAt ?? new Date().toISOString(), files: { 'models.json': modelsJson, 'auth.json': authJson, 'model-prefs.json': modelPrefsJson } };
+		return { format: BACKUP_FORMAT, version: BACKUP_VERSION, appVersion: appVersion ?? '', uploadedAt, files: { 'models.json': modelsJson, 'auth.json': authJson, 'model-prefs.json': modelPrefsJson } };
 	};
 
 	const performUpload = async (reason: 'manual' | 'auto', generation = autoSyncGeneration): Promise<UiCloudSyncUploadResult> => {
@@ -344,9 +308,12 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 				checkCancelled();
 			}
 			if (!isConfigured(config)) throw new Error('云同步尚未配置完整，请先保存连接信息');
+			// A manual upload also spans three asynchronous reads. Don't send a
+			// mix of two revisions if a provider was edited between those reads.
+			const revision = databaseRevision;
 			const files = await readLocalDatabase();
-			const counts = countDatabase(files['models.json'], files['auth.json']);
-			if (counts.providers === null) throw new Error('本地 models.json 无法解析，已取消上传');
+			checkCancelled();
+			if (revision !== databaseRevision) throw new Error('读取期间供应商配置已更改，已取消上传，请重试');
 			const envelope: ProviderBackupEnvelope = {
 				format: BACKUP_FORMAT,
 				version: BACKUP_VERSION,
@@ -356,6 +323,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 			};
 			const bytes = Buffer.from(JSON.stringify(envelope), 'utf8');
 			if (bytes.length > MAX_BACKUP_BYTES) throw new Error('本地备份超过大小限制（24 MB），已取消上传');
+			const counts = countDatabase(files);
 			const { webdav, s3 } = resolveTarget(config!);
 			// Config and database reads can yield to a settings save. Check at the
 			// last synchronous boundary before transport, and cancel active requests.
@@ -365,7 +333,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 			checkCancelled();
 			const uploadedAt = new Date().toISOString();
 			await persistStatus({ lastUploadAt: uploadedAt, lastError: null, ...(reason === 'auto' ? { lastAutoSyncAt: uploadedAt } : {}) });
-			return { uploadedAt, bytes: bytes.length, providers: counts.providers, models: counts.models ?? 0, credentials: counts.credentials ?? 0 };
+			return { uploadedAt, bytes: bytes.length, ...counts };
 		} catch (error) {
 			// Cancellation is expected and must not replace the saved sync status.
 			if (controller?.signal.aborted) throw controller.signal.reason;
@@ -395,8 +363,8 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		const downloaded = webdav ? await webdavDownload(webdav) : await s3Download(s3!);
 		if (!downloaded) return { revision: null, uploadedAt: null, size: null, providers: null, models: null, credentials: null, appVersion: null };
 		const envelope = parseEnvelope(downloaded.bytes, downloaded.lastModified);
-		const counts = countDatabase(envelope.files['models.json'], envelope.files['auth.json']);
-		return { revision: backupRevision(downloaded.bytes), uploadedAt: envelope.uploadedAt, size: downloaded.bytes.length, providers: counts.providers, models: counts.models, credentials: counts.credentials, appVersion: envelope.appVersion || null };
+		const counts = countDatabase(envelope.files);
+		return { revision: backupRevision(downloaded.bytes), uploadedAt: envelope.uploadedAt, size: downloaded.bytes.length, ...counts, appVersion: envelope.appVersion || null };
 	});
 
 	const restore = (revision: string): Promise<UiCloudSyncRestoreResult> => runQueued(async () => {
@@ -413,7 +381,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 			authJson: envelope.files['auth.json'],
 			modelPrefsJson: envelope.files['model-prefs.json'],
 		});
-		return { ...counts, uploadedAt: envelope.uploadedAt ?? null };
+		return { ...counts, uploadedAt: envelope.uploadedAt };
 	});
 
 	return {
@@ -446,6 +414,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		restore,
 		onProviderDatabaseChanged(): void {
 			if (disposed) return;
+			databaseRevision += 1;
 			cancelPendingAutoSync();
 			const generation = autoSyncGeneration;
 			void (async () => {

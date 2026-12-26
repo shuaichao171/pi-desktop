@@ -190,6 +190,28 @@ test('a foreign child blocks the copy without dropping conversations or publishi
 	}
 });
 
+for (const damage of ['truncated seed', 'malformed entry', 'invalid UTF-8 in child', 'invalid UTF-8 in parent']) {
+	test(`a move stops before publishing the parent despite a complete final line (${damage})`, async t => {
+		const { cwd, project, main, source, target, first, second, targetDir, store, scope } = await setup(t);
+		const path = damage === 'invalid UTF-8 in parent' ? source : first.sessionPath;
+		const original = await readFile(path);
+		const lines = original.toString('utf8').split('\n');
+		const damaged = damage === 'truncated seed' ? Buffer.from(lines.slice(0, 2).join('\n') + '\n')
+			: damage === 'malformed entry' ? Buffer.from(lines.map(line => line.includes('side question') ? '{"type":"message",' : line).join('\n'))
+			: Buffer.from(original);
+		if (damage.startsWith('invalid UTF-8')) damaged[damaged.indexOf(path === source ? 'filebody' : 'side question')] = 0xff;
+		assert.notDeepEqual(damaged, original);
+		await writeFile(path, damaged);
+		await assert.rejects(main.relocateSession(source, cwd, project), /不完整|损坏|编码/);
+		assert.deepEqual(await readFile(path), damaged);
+		assert.equal(store.getDraft(scope).text, 'pending');
+		assert.ok(existsSync(source) && !existsSync(target));
+		for (const chat of [first, second]) assert.equal(existsSync(join(targetDir, basename(chat.sessionPath))), false);
+		await writeFile(path, original);
+		assert.equal(await main.relocateSession(source, cwd, project), target);
+	});
+}
+
 test('copy failure rolls back new children and never overwrites an existing destination', async t => {
 	const { cwd, project, main, source, target, first, second, targetDir, store, scope } = await setup(t);
 	await writeFile(target, 'existing', { flag: 'wx' });

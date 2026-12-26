@@ -15,7 +15,7 @@
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createReadStream, existsSync, writeFileSync } from 'node:fs';
-import { mkdir, readdir, readFile } from 'node:fs/promises';
+import { mkdir, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -134,7 +134,7 @@ import { repeatToolGuardExtension } from './repeatToolGuard.ts';
 import { createPersonalizationService } from './personalization.ts';
 import { AttachmentStore } from './attachmentStore.ts';
 import { reserveParentInputDeletion } from './sideChatInputs.ts';
-import { relocatedTranscript, removeSideChats, reserveSideChatDeletion, reserveSideChatDirectory, SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
+import { readMoveTranscript, relocatedTranscript, removeSideChats, reserveSideChatDeletion, reserveSideChatDirectory, SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
 import { listSessionMoveIssues, resolveSessionMoveIssue, SessionMoveJournal } from './sessionMoveJournal.ts';
 import { SessionRecovery } from './sessionRecovery.ts';
 import { readSessionTail } from './sessionTail.ts';
@@ -4796,7 +4796,7 @@ export class AgentService {
 	}
 
 	private async copyForMove(path: string, cwd: string, targetCwd: string, target: string, assertAvailable: () => void, moveId: string) {
-		const text = await readFile(path, 'utf8');
+		const text = await readMoveTranscript(path);
 		const { id: sessionId, contents: copy } = relocatedTranscript(text, cwd, resolve(targetCwd));
 		for (const scope of [{ cwd, sessionPath: path }, { cwd: targetCwd, sessionPath: target }]) {
 			backgroundTaskManager.assertMovable(sessionId, dirname(scope.sessionPath));

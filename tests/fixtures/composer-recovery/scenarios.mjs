@@ -145,10 +145,11 @@ export default async function composerRecoveryScenarios(review) {
   await review.settle();
   await review.fill(editor, 'Independent draft');
   await review.assert('!document.querySelector(".pd-composer-attachment-job") && !document.querySelector(".pd-composer-attachment-hint button") && !document.querySelector(".pd-send-button").disabled', 'Other conversations can send while a PDF is pending or failed elsewhere');
-  await review.evaluate('window.__composerRecovery.upload(["cancel.pdf"])');
+  await review.evaluate('window.__composerRecovery.upload(["cancel.pdf", "queued.pdf", "waiting.pdf", "fourth.pdf"])');
   await review.waitFor('window.__composerRecovery.pdf.has("cancel.pdf") && !!document.querySelector(".pd-composer-attachment-hint button")');
   await review.click('.pd-composer-attachment-hint button');
-  await review.waitFor('!document.querySelector(".pd-composer-attachment-job")');
+  await review.waitFor('!document.querySelector(".pd-composer-attachment-job") || window.__composerRecovery.pdf.has("queued.pdf")');
+  await review.assert('!document.querySelector(".pd-composer-attachment-job") && window.__composerRecovery.pdf.size === 2', 'Cancelling a batch stops waiting PDFs before they reach the host');
   await review.assert('window.__composerRecovery.cancelled.length === 1 && window.__composerRecovery.cancelled[0] === window.__composerRecovery.pdf.get("cancel.pdf").requestId', 'Cancel only affects PDF reads owned by the visible draft');
   await review.evaluate('window.__composerRecovery.pdf.get("slow.pdf").finish()');
   await review.waitFor('window.__composerRecovery.saves.some(write => write.sessionPath === "composer-recovery-other" && write.attachmentIds.length === 1)');

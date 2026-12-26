@@ -59,9 +59,19 @@ export function copySideChatInputs(from: UiInputScope, to: UiInputScope): void {
 		ids.add(row.id);
 		if (row.state === 'consumed' || row.state === 'failed') continue;
 		if (row.state !== 'recovered' || !row.message || row.message.role !== 'user') throw new Error('侧边聊天排队输入损坏');
-		if (!Array.isArray(row.message.content)) continue;
+		const content = row.message.content;
+		if ((typeof content !== 'string' && !Array.isArray(content)) || !Array.isArray(row.attachments)) throw new Error('侧边聊天排队输入损坏');
 		const attachments = new Set<string>();
-		for (const part of row.message.content) if (typeof part.desktopAttachmentId === 'string') attachments.add(part.desktopAttachmentId);
+		let imageCount = 0;
+		for (const part of Array.isArray(content) ? content : []) {
+			if (part.type !== 'image') continue;
+			imageCount++;
+			if (typeof part.desktopAttachmentId === 'string' && part.desktopAttachmentId) attachments.add(part.desktopAttachmentId);
+			// Legacy messages may still carry the image inline. Otherwise a
+			// missing reference would drop its only owner when the source retires.
+			else if (typeof part.data !== 'string' || !part.data) throw new Error('侧边聊天排队图片引用缺失');
+		}
+		if (row.attachments.filter(file => file.kind === 'image').length > imageCount) throw new Error('侧边聊天排队图片引用缺失');
 		if (attachments.size) images.set(row.id, attachments);
 	}
 	const files = new Map<string, unknown>(store.planOwnerCopies(from, to, images));

@@ -1,4 +1,4 @@
-import { open, readFile, readdir, unlink } from 'node:fs/promises';
+import { readFile, readdir, unlink } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -9,7 +9,8 @@ import { copySideChatInputs, removeSideChatInputs, reserveSideChatInputs, sideCh
 import { acquireTranscriptWrite, matchesTranscript, transcriptSnapshot, type TranscriptSnapshot } from './sessionWriter.ts';
 import { readSessionTail } from './sessionTail.ts';
 import { presentationWorkspace } from './presentFiles.ts';
-import { requireSideChatFile, SIDE_FILE, sideDirectory } from './sideChats.ts';
+import { requireSideChatFile, SIDE_FILE, sideDirectory, writeNewTranscript } from './sideChats.ts';
+export { writeNewTranscript };
 
 type Child = { cwd: string; sessionPath: string };
 type Side = 'source' | 'target';
@@ -22,16 +23,12 @@ export function reserveSideChatDirectory(parent: UiSideChatParent): () => void {
 	return acquireTranscriptWrite(join(SessionManager.create(parent.cwd).getSessionDir(), key + '.children'));
 }
 
-/** Write only a newly created file. A failed write must not block a later retry. */
-export async function writeNewTranscript(path: string, contents: string): Promise<void> {
-	const handle = await open(path, 'wx', 0o600);
-	try {
-		try { await handle.writeFile(contents); await handle.sync(); }
-		finally { await handle.close(); }
-	} catch (error) {
-		await unlink(path);
-		throw error;
-	}
+/** The source snapshot must represent the exact bytes being retired. Lossy
+ * UTF-8 decoding would publish a damaged copy and later fail verification. */
+export async function readMoveTranscript(path: string): Promise<string> {
+	const bytes = await readFile(path);
+	try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+	catch { throw new Error('会话文件编码损坏，已停止转移，请先检查原会话'); }
 }
 
 // The new workspace must start a fresh ACP runtime from the saved branch.
@@ -44,14 +41,16 @@ export function relocatedTranscript(text: string, sourceCwd: string, cwd: string
 	const body = newline < 0 ? '' : text.slice(newline + 1);
 	if (body.includes('"presentedFiles"')) header.legacyPresentedWorkspace ??= presentationWorkspace(sourceCwd);
 	const prefix = JSON.stringify({ ...header, cwd }) + '\n';
-	if (!body.includes(AGENT_BINDING_CUSTOM_TYPE) && !body.includes('pi-desktop:file-changes-v1')) {
-		return { id: header.id, contents: prefix + body };
-	}
+	// The SDK skips malformed rows on open. A valid tail alone cannot
+	// establish that a moved copy will reopen with every turn intact.
 	const lines = body.split('\n');
 	for (let i = 0; i < lines.length; ++i) {
 		const line = lines[i]!;
-		if (!line.includes(AGENT_BINDING_CUSTOM_TYPE) && !line.includes('pi-desktop:file-changes-v1')) continue;
-		const entry = JSON.parse(line);
+		if (!line.trim()) continue;
+		let entry;
+		try { entry = JSON.parse(line); }
+		catch { throw new Error(`会话第 ${i + 2} 行记录损坏，已停止转移`); }
+		if (!entry || typeof entry.type !== 'string' || entry.type === 'session') throw new Error(`会话第 ${i + 2} 行记录损坏，已停止转移`);
 		if (entry.type !== 'custom') continue;
 		if (entry.customType === AGENT_BINDING_CUSTOM_TYPE && entry.data?.nativeSessionId) {
 			delete entry.data.nativeSessionId;
@@ -159,7 +158,7 @@ export class SideChatRelocation {
 				move.lockChild(source, true);
 				move.lockChild(target, true);
 				if (!readSessionTail(sessionPath)?.terminated) throw new Error('侧边聊天文件末尾不完整或无法读取，已停止转移，请先检查原会话');
-				const original = await readFile(sessionPath, 'utf8');
+				const original = await readMoveTranscript(sessionPath);
 				const { contents: text } = relocatedTranscript(original, source.cwd, target.cwd);
 				const inputs = sideChatInputDigest(source);
 				await writeNewTranscript(target.sessionPath, text);

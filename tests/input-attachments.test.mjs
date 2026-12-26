@@ -65,12 +65,34 @@ test('commit checks the original draft under its writer lock and retires only a 
   assert.throws(() => store.reserveDraftCommit(from, to, 0), /原会话草稿/);
   other.saveDraft({ ...from, ...draft, expectedVersion: 1 });
   const cancel = store.reserveDraftCommit(from, to, 0);
-  try { assert.throws(() => other.saveDraft({ ...from, ...draft, expectedVersion: 2 }), /正在写入/); }
+  try {
+    assert.throws(() => other.saveDraft({ ...from, ...draft, expectedVersion: 2 }), /正在写入/);
+    assert.throws(() => other.saveDraft({ ...to, ...draft, expectedVersion: 1, text: '', attachmentIds: [] }), /正在写入/);
+  }
   finally { cancel(false); }
   assert.equal(store.getDraft(from).text, 'same');
   store.reserveDraftCommit(from, to, 0)(true);
   assert.equal(other.getDraft(from).text, '');
   assert.deepEqual(other.getDraft(to).attachments.map(ref => other.read(to, ref.id)), files);
+});
+
+test('commit rechecks copied attachment content before retiring the source and releases both locks on failure', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-draft-copy-'));
+  t.after(() => rmSync(root, { recursive: true }));
+  const store = new AttachmentStore(root);
+  const from = { cwd: root, sessionPath: join(root, 'source.jsonl') };
+  const to = { cwd: root, sessionPath: join(root, 'target.jsonl') };
+  const file = { kind: 'text', name: 'draft.txt', mimeType: 'text/plain', text: 'original' };
+  const id = store.put(from, file).id;
+  store.put(to, file);
+  const draft = { text: 'same', expectedVersion: 0, attachmentIds: [id] };
+  store.saveDraft({ ...from, ...draft });
+  store.saveDraft({ ...to, ...draft, moveId: crypto.randomUUID() });
+  writeFileSync(join(root, 'blobs', id + '.json'), JSON.stringify({ ...file, text: 'replaced' }));
+  assert.throws(() => store.reserveDraftCommit(from, to, 1)(false), /校验失败/);
+  store.put(to, file);
+  assert.deepEqual(store.read(from, id), file);
+  store.reserveDraftCommit(from, to, 1)(false);
 });
 
 test('a matching independent draft cannot be claimed by a move and erased on rollback', t => {

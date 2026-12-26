@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { UiAgentQuota, UiSessionStats, UiUsageQueryResult } from '@pidesktop/shared';
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
@@ -33,11 +33,11 @@ export function ConversationMetrics({ onExplore }: { onExplore(): void }) {
 	const balanceVisible = balanceEnabled || balancePending || quotaAgentId !== null;
 	const enabled = Object.values(preferences).some(Boolean);
 	const scope = JSON.stringify([cwd, sessionPath, sessionId, generation]);
-	const [sample, setSample] = useState<{ scope: string; stats: UiSessionStats } | null>(null);
+	const [sample, setSample] = useState<{ bridge: typeof bridge; scope: string; stats: UiSessionStats } | null>(null);
 	const [now, setNow] = useState(Date.now);
 	const trigger = useRef<HTMLButtonElement>(null);
 	const [open, setOpen] = useState(false);
-	useEffect(() => { setOpen(false); }, [scope, navigating, enabled]);
+	useEffect(() => { setOpen(false); }, [bridge, scope, navigating, enabled]);
 	// Hooks 规则：轮询 hook 必须在组件顶层（effect 内调用会在 React 19.3 抛 Invalid hook call）。
 	// 经 ref 间接调用当前 effect 的 refresh，每次 effect 运行刷新闭包。
 	const refreshRef = useRef(() => {});
@@ -51,7 +51,10 @@ export function ConversationMetrics({ onExplore }: { onExplore(): void }) {
 			pending = true;
 			try {
 				const stats = await bridge!.getSessionStats();
-				if (active && stats.sessionId === sessionId) { setSample({ scope, stats }); setNow(Date.now()); }
+				if (active) {
+					setSample(stats.sessionId === sessionId ? { bridge, scope, stats } : null);
+					setNow(Date.now());
+				}
 			} catch { if (active) setSample(null); }
 			finally { pending = false; }
 		}
@@ -63,7 +66,7 @@ export function ConversationMetrics({ onExplore }: { onExplore(): void }) {
 	// A pending switch transiently clears runs/messages — keep the row mounted
 	// (showing em-dashes) so the composer dock never jumps while loading.
 	if (!enabled || (!navigating && runs.length === 0 && messageCount === 0 && status !== 'busy' && !balanceVisible)) return null;
-	const stats = !navigating && sample?.scope === scope ? sample.stats : null;
+	const stats = !navigating && sample?.scope === scope && sample.bridge === bridge ? sample.stats : null;
 	const metrics = conversationMetricsAt(stats, now, status === 'busy');
 	const latestRun = runs.at(-1);
 	const current = latestRun && stats?.timing?.latestRun?.id !== latestRun.id ? null : stats;
@@ -153,9 +156,14 @@ function ProviderBalance({ pending: switching = false }: { pending?: boolean }) 
 	const providerId = useChatStore(s => s.modelProvider);
 	const providers = useChatStore(s => s.modelProviders);
 	const status = useChatStore(s => s.status);
-	const usageQuery = providers.find((entry) => entry.provider === providerId)?.usageQuery;
+	const provider = providers.find((entry) => entry.provider === providerId);
+	const usageQuery = provider?.usageQuery;
 	const intervalMinutes = usageQuery?.enabled ? usageQuery.intervalMinutes ?? 10 : 0;
-	const [result, setResult] = useState<UiUsageQueryResult | null>(null);
+	// A provider ID can survive a change of endpoint, account or query template.
+	// Identical catalog refreshes must not issue another request.
+	const source = useMemo(() => JSON.stringify([providerId, provider?.baseUrl, usageQuery]), [providerId, provider?.baseUrl, usageQuery]);
+	const [reading, setReading] = useState<{ bridge: typeof bridge; source: string; value: UiUsageQueryResult } | null>(null);
+	const result = reading?.source === source && reading.bridge === bridge ? reading.value : null;
 	const [busy, setBusy] = useState(false);
 	const [tick, setTick] = useState(0);
 	const wasBusy = useRef(false);
@@ -176,14 +184,14 @@ function ProviderBalance({ pending: switching = false }: { pending?: boolean }) 
 			pending = true; setBusy(true);
 			try {
 				const next = await bridge!.queryProviderUsage(providerId);
-				if (active) setResult(next);
-			} catch { if (active) setResult(null); }
+				if (active) setReading({ bridge, source, value: next });
+			} catch { if (active) setReading(null); }
 			finally { pending = false; if (active) setBusy(false); }
 		};
 		queryRef.current = query;
 		void query();
 		return () => { active = false; queryRef.current = () => {}; };
-	}, [bridge, providerId, usageQuery?.enabled, intervalMinutes, tick, switching]);
+	}, [bridge, providerId, usageQuery?.enabled, source, tick, switching]);
 	if (switching) return <button type="button" className="pd-metric-group pd-metric-balance" data-action="refresh-balance" title={t('usage.refreshing')} aria-label={t('usage.refreshing')} disabled>—</button>;
 	if (!usageQuery?.enabled) return null;
 	const refresh = () => setTick((current) => current + 1);
@@ -204,7 +212,8 @@ function AgentQuotaMetric({ agentId }: { agentId: string }) {
 	const { t, locale } = useT();
 	const bridge = useChatStore(s => s.bridge);
 	const status = useChatStore(s => s.status);
-	const [quota, setQuota] = useState<UiAgentQuota | null>(null);
+	const [reading, setReading] = useState<{ bridge: typeof bridge; agentId: string; value: UiAgentQuota } | null>(null);
+	const quota = reading?.agentId === agentId && reading.bridge === bridge ? reading.value : null;
 	const [busy, setBusy] = useState(false);
 	// `refresh` bypasses the host cache (a click); turn ends and polls reuse a recent read.
 	const [request, setRequest] = useState({ tick: 0, refresh: false });
@@ -222,7 +231,7 @@ function AgentQuotaMetric({ agentId }: { agentId: string }) {
 		pollRef.current = () => setRequest((current) => ({ tick: current.tick + 1, refresh: false }));
 		setBusy(true);
 		bridge.readAgentQuota(agentId, request.refresh)
-			.then((next) => { if (active) setQuota(next); })
+			.then((next) => { if (active) setReading({ bridge, agentId, value: next }); })
 			.catch(() => { /* keep the last reading */ })
 			.finally(() => { if (active) setBusy(false); });
 		return () => { active = false; pollRef.current = () => {}; };

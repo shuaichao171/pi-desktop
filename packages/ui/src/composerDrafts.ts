@@ -3,6 +3,30 @@ import { MAX_ATTACHMENTS } from '@pidesktop/shared/attachmentPolicy';
 
 export type ComposerDraft = { text: string; attachments: UiAttachment[] };
 
+// Composer batches read three files at once, but the desktop parser admits only
+// two PDFs. Share these slots across overlapping drops and retries in this window.
+const waitingPdfs = new Set<() => void>();
+let runningPdfs = 0;
+export async function schedulePdfInput<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+	signal?.throwIfAborted();
+	if (runningPdfs >= 2) await new Promise<void>((resolve, reject) => {
+		const grant = () => { signal?.removeEventListener('abort', cancel); resolve(); };
+		const cancel = () => { waitingPdfs.delete(grant); reject(signal?.reason); };
+		waitingPdfs.add(grant);
+		signal?.addEventListener('abort', cancel, { once: true });
+	});
+	else runningPdfs++;
+	try {
+		signal?.throwIfAborted();
+		return await read();
+	}
+	finally {
+		const next = waitingPdfs.values().next().value;
+		if (next) { waitingPdfs.delete(next); next(); }
+		else runningPdfs--;
+	}
+}
+
 /** Check the live draft after each read: other drops and removals may finish first. */
 export async function appendFileAttachments(
 	files: File[],

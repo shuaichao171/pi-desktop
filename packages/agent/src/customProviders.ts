@@ -4,6 +4,9 @@ import { dirname, join } from 'node:path';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import type { UiCustomProviderModel, UiDiscoverProviderModelsRequest, UiProviderApi, UiProviderHeaders, UiProviderReadOnlyReason, UiSaveCustomProviderRequest, UiSaveProviderModelsRequest, UiThinkingLevel } from '@pidesktop/shared';
 import { normalizeUsageQueryConfig, type UiUsageQueryConfig } from '../../shared/src/managementFeatures.ts';
+import { describeProviderDatabase, parseModelPrefsData, parseProviderDocumentData, validProviderEntry } from '../../shared/src/providerBackup.ts';
+
+export { describeProviderDatabase };
 
 type JsonObject = Record<string, unknown>;
 /** `invalid` lists entries Pi's schema would reject; they stay readable but block every write. */
@@ -25,30 +28,6 @@ export function literalApiKey(key: string): string {
 	return escaped.startsWith('!') ? `$${escaped}` : escaped;
 }
 
-/** JSONC comments are accepted by Pi; strings and their escapes remain intact. */
-function withoutComments(input: string): string {
-	let result = ''; let quoted = false; let escaped = false;
-	for (let index = 0; index < input.length; index += 1) {
-		const char = input[index]!;
-		if (quoted) {
-			result += char;
-			if (escaped) escaped = false;
-			else if (char === '\\') escaped = true;
-			else if (char === '"') quoted = false;
-		} else if (char === '"') { quoted = true; result += char; }
-		else if (char === '/' && input[index + 1] === '/') {
-			while (index < input.length && input[index] !== '\n') index += 1;
-			result += '\n';
-		} else if (char === '/' && input[index + 1] === '*') {
-			index += 2;
-			while (index < input.length && !(input[index] === '*' && input[index + 1] === '/')) index += 1;
-			if (index >= input.length) throw new Error('Invalid comment');
-			index += 1; result += ' ';
-		} else result += char;
-	}
-	return result;
-}
-
 export async function readProviderDocument(path: string): Promise<ProviderDocument> {
 	let raw: string;
 	try { raw = await readFile(path, 'utf8'); }
@@ -68,33 +47,10 @@ export function assertWritableDocument(document: ProviderDocument): void {
 
 /** Validates models.json text (JSONC-tolerant) without touching the file. */
 export function parseProviderDocumentText(raw: string): ProviderDocument {
-	if (raw.length > 8_000_000) throw new Error('Too large');
-	const data: unknown = JSON.parse(withoutComments(raw.replace(/^﻿/, '')));
-	if (!record(data) || !record(data.providers)) throw new Error('Invalid document');
+	const data = parseProviderDocumentData(raw);
 	// One malformed entry must not hide every other provider from settings.
-	const invalid = Object.entries(data.providers as JsonObject).filter(([, provider]) => !record(provider)
-		|| (provider.models !== undefined && (!Array.isArray(provider.models) || provider.models.some((model) => !record(model) || typeof model.id !== 'string' || !model.id.trim())))
-		|| ['name', 'baseUrl', 'api', 'apiKey'].some((key) => provider[key] !== undefined && (typeof provider[key] !== 'string' || !provider[key]))).map(([id]) => id);
+	const invalid = Object.entries(data.providers).filter(([, provider]) => !validProviderEntry(provider)).map(([id]) => id);
 	return { raw, data: data as ProviderDocument['data'], invalid };
-}
-
-/** Counts providers, models, and credential-store entries for backup summaries. */
-export function describeProviderDatabase(modelsJson: string | null, authJson: string | null): { providers: number; models: number; credentials: number } {
-	const document = modelsJson === null ? { data: { providers: {} } } : parseProviderDocumentText(modelsJson);
-	let providers = 0, models = 0;
-	for (const config of Object.values(document.data.providers)) {
-		providers += 1;
-		if (Array.isArray(config.models)) models += config.models.length;
-	}
-	let credentials = 0;
-	if (authJson !== null) {
-		if (authJson.length > 8_000_000) throw new Error('Too large');
-		const data: unknown = JSON.parse(authJson);
-		if (!record(data) || Object.entries(data).some(([provider, credential]) =>
-			typeof provider !== 'string' || !provider.trim() || provider.length > 80 || !record(credential))) throw new Error('Invalid auth.json');
-		credentials = Object.keys(data).length;
-	}
-	return { providers, models, credentials };
 }
 
 export function safeProviderUrl(value: unknown): string | null {
@@ -402,17 +358,15 @@ let cachedModelPrefsPath: string | null = null;
 interface ModelPrefsFile { disabled: Record<string, string[]>; usageQueries: Record<string, UiUsageQueryConfig> }
 
 function parseModelPrefsFile(raw: string): ModelPrefsFile {
-	const data: unknown = JSON.parse(raw);
-	if (!record(data)) throw new Error('Invalid model prefs');
+	const data = parseModelPrefsData(raw);
 	const disabled: Record<string, string[]> = {};
-	for (const [provider, ids] of Object.entries(record(data.disabled) ? data.disabled : {})) {
-		if (!Array.isArray(ids) || ids.some((id) => typeof id !== 'string' || !id || id.length > 200 || /[\u0000-\u001f\u007f]/u.test(id))) throw new Error('Invalid model prefs');
+	for (const [provider, ids] of Object.entries(data.disabled)) {
 		const unique = [...new Set(ids)].filter(() => { try { validateProviderId(provider); return true; } catch { return false; } });
 		if (unique.length) disabled[provider] = unique;
 	}
 	// Usage-query prefs ride in the same file; entries Pi does not know are kept as-is.
 	const usageQueries: Record<string, UiUsageQueryConfig> = {};
-	for (const [provider, value] of Object.entries(record(data.usageQueries) ? data.usageQueries : {})) {
+	for (const [provider, value] of Object.entries(data.usageQueries)) {
 		try { validateProviderId(provider); } catch { continue; }
 		const config = normalizeUsageQueryConfig(value);
 		if (config) usageQueries[provider] = config;

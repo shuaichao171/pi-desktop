@@ -123,14 +123,21 @@ export class AttachmentStore {
 	 * saved the original during handoff, its text and ordered files must
 	 * already be present in the copy before the transcript is unlinked. */
 	reserveDraftCommit(from: UiInputScope, to: UiInputScope, initialVersion: number): (removed: boolean) => void {
-		const unlock = this.reserveDraftWrite(from);
+		const unlockSource = this.reserveDraftWrite(from);
+		let unlockTarget: (() => void) | undefined;
+		const unlock = () => { try { unlockTarget?.(); } finally { unlockSource(); } };
 		try {
+			// Hold the verified destination through the source unlink as well.
+			unlockTarget = this.reserveDraftWrite(to);
 			const source = this.getDraft(from), target = this.getDraft(to);
 			const copied = source.text === target.text && source.attachments.length === target.attachments.length
 				&& source.attachments.every((ref, i) => ref.id === target.attachments[i]?.id);
 			if (target.missing.length || (!copied && (source.version !== initialVersion || !target.version))) {
 				throw new Error('原会话草稿已变化或项目副本不完整，已保留两份会话，请核对');
 			}
+			// getDraft checks presence only. Verify each distinct blob once at commit,
+			// outside the ordinary autosave path.
+			for (const id of new Set(target.attachments.map(ref => ref.id))) this.readBlob(id);
 			return removed => {
 				try { if (removed && copied && source.version) this.release(`draft:${inputScopeKey(from)}`); }
 				finally { unlock(); }
