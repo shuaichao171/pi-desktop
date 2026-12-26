@@ -26,9 +26,15 @@ const source = compile('../src/runtime/remoteStore.tsx');
 // Exercise the provider's actual send and reconnect callbacks without mounting native views.
 function provider(call, setup, scopes = ['chat:read', 'chat:operate']) {
   const exports = {};
+  const slots = [];
+  let cursor;
   const react = {
     createContext: () => ({}), useCallback: fn => fn, useEffect() {}, useMemo: fn => fn(),
-    useRef: current => ({ current }), useState: value => [value, () => {}],
+    useRef: current => slots[cursor++] ??= { current },
+    useState(initial) {
+      const cell = slots[cursor++] ??= { value: initial };
+      return [cell.value, next => { cell.value = typeof next === 'function' ? next(cell.value) : next; }];
+    },
   };
   vm.runInNewContext(source, { exports, Error, setTimeout, clearTimeout, require(name) {
     if (name === 'react') return react;
@@ -48,7 +54,8 @@ function provider(call, setup, scopes = ['chat:read', 'chat:operate']) {
     if (name === '../i18n') return { t: key => key };
     return {};
   } });
-  return exports.RemoteProvider({});
+  const render = () => { cursor = 0; return exports.RemoteProvider({}); };
+  return { ...render(), render };
 }
 
 const receipt = { cwd: 'C:\\Project', sessionId: 'shared', sessionPath: 'C:\\Sessions\\source.jsonl' };
@@ -88,6 +95,37 @@ test('session selection only opens the requested transcript when the switch repl
   replacement = undefined;
   await store.selectSession('c:/project/', 'c:/sessions/source.jsonl');
   assert.deepEqual(refreshed, ['c:/project/']);
+});
+
+test('a list fetched before reading a chat cannot restore its unread flag if revalidation fails', async () => {
+  let count = 0;
+  const stale = Promise.withResolvers();
+  const unread = [{ path: receipt.sessionPath, unread: true, unreadAt: 123 }];
+  const store = provider(async (method, _params, hooks) => {
+    if (method === 'agent.switchSession') {
+      hooks.onEvent({
+        channel: 'agent-event', payload: { sequence: 1, event: { ...receipt, type: 'ready', messages: [], activities: [] } },
+      });
+      return { ok: true };
+    }
+    assert.equal(method, 'agent.listSessions');
+    if (++count === 1) return unread;
+    if (count === 2) return stale.promise;
+    throw new Error('Refresh unavailable');
+  });
+  const row = () => store.render().sessionsByCwd[receipt.cwd][0];
+  await store.refreshSessionsForCwds([receipt.cwd]);
+  assert.equal(row().unread, true);
+  const batch = store.refreshSessionsForCwds([receipt.cwd]);
+  await new Promise(setImmediate);
+  await store.selectSession('c:/project/', 'c:/sessions/source.jsonl');
+  assert.equal(row().unread, false, 'the selected Windows alias belongs to the same chat');
+  stale.resolve(unread);
+  await batch;
+  await new Promise(setImmediate);
+  assert.equal(count, 3);
+  assert.equal(row().unread, false);
+  assert.equal(row().unreadAt, undefined);
 });
 
 test('a late file picker, queued action or navigation from a previous computer cannot reach its replacement', async () => {

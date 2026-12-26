@@ -63,6 +63,18 @@ export class RemoteSessionListRequests<T> {
 
   hasLoaded(cwd: string): boolean { return this.loaded.has(this.keyOf(cwd)); }
 
+  /** A confirmed change supersedes both in-flight lists and delayed batch updates. */
+  invalidate(cwd: string): void {
+    const key = this.keyOf(cwd);
+    this.loaded.delete(key);
+    this.completed.delete(key);
+    const pending = this.pending.get(key);
+    if (pending) {
+      this.versions.set(key, (this.versions.get(key) ?? 0) + 1);
+      pending.dirty = true;
+    }
+  }
+
   isCurrent(result: SessionListResult<T>): boolean {
     return result.generation === this.generation && this.completed.get(result.key) === result.version;
   }
@@ -86,8 +98,10 @@ export class RemoteSessionListRequests<T> {
       if (generation !== this.generation) throw new Error('Connection changed');
       const list = await fetch();
       if (generation !== this.generation) throw new Error('Connection changed');
-      this.completed.set(key, version);
-      this.loaded.add(key);
+      if (this.versions.get(key) === version) {
+        this.completed.set(key, version);
+        this.loaded.add(key);
+      }
       return { cwd, key, generation, version, list };
     }).finally(() => {
       if (this.pending.get(key) !== entry) return;

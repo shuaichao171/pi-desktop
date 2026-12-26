@@ -6,6 +6,7 @@ import { stripVTControlCharacters } from 'node:util';
 import type { UiBackgroundTaskLog, UiBackgroundTaskPolicy } from '@pidesktop/shared';
 import { atomicInputJson } from './attachmentStore.ts';
 import { MAX_AUTO_WAKE_CHAIN, type BackgroundTaskManager } from './backgroundTasks.ts';
+import { decodeShellLog } from './winShellEncoding.ts';
 
 export const LOG_WINDOW_BYTES = 64 * 1024;
 
@@ -54,9 +55,15 @@ export async function readTaskLog(path: string): Promise<UiBackgroundTaskLog> {
 		const length = Math.min(stat.size, LOG_WINDOW_BYTES);
 		const buffer = Buffer.alloc(length);
 		const { bytesRead } = await file.read(buffer, 0, length, stat.size - length);
-		let start = 0;
-		while (start < bytesRead && (buffer[start]! & 0xc0) === 0x80) start++;
-		const text = stripVTControlCharacters(buffer.toString('utf8', start, bytesRead)).replace(/\r\n?/g, '\n');
+		const text = stripVTControlCharacters(decodeShellLog(buffer.subarray(0, bytesRead), length < stat.size)).replace(/\r\n?/g, '\n');
+		// GBK can expand when encoded as UTF-8. Keep the renderer payload within
+		// the same byte budget even if the raw log fit in one read.
+		if (Buffer.byteLength(text) > LOG_WINDOW_BYTES) {
+			const tail = Buffer.from(text).subarray(-LOG_WINDOW_BYTES);
+			let start = 0;
+			while ((tail[start]! & 0xc0) === 0x80) start++;
+			return { text: tail.toString('utf8', start), bytes: stat.size, truncated: true };
+		}
 		return { text, bytes: stat.size, truncated: length < stat.size };
 	} finally { await file.close(); }
 }

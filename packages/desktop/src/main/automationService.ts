@@ -7,6 +7,7 @@ import { readStateFileAsync, writeStateFileAsync } from './stateFiles';
 const MAX_TASKS = 100;
 const MAX_RUNS = 200;
 const MAX_CONCURRENT = 2;
+const SHUTDOWN = Symbol('automation shutdown');
 const THINKING_LEVELS: UiThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 export interface AutomationExecutionResult {
@@ -354,6 +355,7 @@ export class AutomationService {
   }
 
   private dispatchBlocker(): string | null {
+    if (this.closing) return '自动化服务正在关闭';
     const permission = this.options.canRun?.();
     if (typeof permission === 'string') return permission || '自动化暂时无法运行，请稍后再试';
     return permission === false ? '插件正在更新，请完成后再运行自动化' : null;
@@ -423,14 +425,15 @@ export class AutomationService {
       let result: Partial<AutomationExecutionResult> = {};
       let error: string | null = null;
       let dispatchDeferred = false;
+      let stoppedBeforeDispatch = false;
       let retryable = false;
       const checkDispatch = () => {
-        if (controller.signal.aborted) throw new Error('自动化已停止');
         const blocker = this.dispatchBlocker();
         if (blocker) {
           dispatchDeferred = true;
           throw new Error(blocker);
         }
+        if (controller.signal.aborted) throw new Error('自动化已停止');
       };
       try {
         await this.options.validateWorkspace?.(task.cwd);
@@ -448,6 +451,7 @@ export class AutomationService {
         if (result.error) error = result.error.slice(0, 4_000);
       } catch (caught) {
         error = message(caught);
+        stoppedBeforeDispatch = controller.signal.reason === SHUTDOWN && object(caught) && caught.executionStarted === false;
         retryable = object(caught) && caught.retryableDispatch === true && caught.executionStarted === false;
         if (object(caught)) result = caught as Partial<AutomationExecutionResult>;
       }
@@ -457,8 +461,14 @@ export class AutomationService {
         // A rejected pre-prompt callback guarantees the executor never sent it,
         // even when the dispatching marker already made it to disk.
         if (dispatchDeferred) entry.dispatchState = 'not-started';
-        const canRetry = this.active.get(run.id)?.retryAllowed !== false && !controller.signal.aborted;
-        const restoreSchedule = dispatchDeferred && canRetry && (trigger === 'schedule' || retry) ? {
+        // A normal exit can interrupt setup before the executor sends a prompt.
+        // Preserve that occurrence, but never replay an uncertain dispatch or
+        // undo a user's explicit stop, pause or replacement.
+        const retryAllowed = this.active.get(run.id)?.retryAllowed !== false;
+        const canRetry = retryAllowed && !controller.signal.aborted;
+        const unsent = dispatchDeferred || (stoppedBeforeDispatch && entry.dispatchState === 'not-started');
+        const canRestore = retryAllowed && (!controller.signal.aborted || controller.signal.reason === SHUTDOWN);
+        const restoreSchedule = unsent && canRestore && (trigger === 'schedule' || retry) ? {
           expected: structuredClone(storedTask),
           previous: { lastRunAt: task.lastRunAt, nextRunAt: task.nextRunAt, enabled: task.enabled },
         } : undefined;
@@ -496,9 +506,12 @@ export class AutomationService {
       const run = this.state.runs.find((item) => item.id === runId);
       if (!run) throw new Error('运行记录不存在');
       const running = this.active.get(runId);
-      const pendingRetry = this.pendingFinished.get(runId)?.run;
-      if (run.status === 'retrying' || pendingRetry?.status === 'retrying') {
-        const next = structuredClone(this.state), entry = structuredClone(pendingRetry ?? run);
+      const pending = this.pendingFinished.get(runId);
+      // A deferred schedule can still be waiting for a failed disk write.
+      // Replace that completion too, so the next successful save cannot
+      // put a stopped occurrence back on the schedule.
+      if (run.status === 'retrying' || pending?.run.status === 'retrying' || pending?.restoreSchedule) {
+        const next = structuredClone(this.state), entry = structuredClone(pending?.run ?? run);
         entry.status = 'cancelled'; entry.finishedAt = new Date(this.now()).toISOString(); entry.retryAt = null;
         next.runs[next.runs.findIndex(item => item.id === runId)] = entry;
         this.pendingFinished.set(runId, { run: structuredClone(entry) });
@@ -566,7 +579,7 @@ export class AutomationService {
       try { await this.initialization; } catch { return; }
       await this.queue;
       const running = [...this.active.values()];
-      for (const run of running) run.controller.abort();
+      for (const run of running) run.controller.abort(SHUTDOWN);
       const results = await Promise.allSettled(running.map((run) => run.done));
       await this.queue;
       if (this.pendingFinished.size || this.storageError) await this.serialize(() => this.commit(structuredClone(this.state)));

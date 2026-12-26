@@ -169,11 +169,13 @@ function clearSessionUnreadInCache(
   path: string,
 ): Record<string, UiSessionSummary[]> {
   const targetCwdKey = remoteWorkspaceKey(cwd);
+  const targetPath = remoteWorkspaceKey(path);
+  const isUnreadTarget = (session: UiSessionSummary) => session.unread && remoteWorkspaceKey(session.path) === targetPath;
   let changed = false;
   const next: Record<string, UiSessionSummary[]> = {};
   for (const [key, list] of Object.entries(prev)) {
-    if (remoteWorkspaceKey(key) === targetCwdKey && list.some((s) => s.path === path && s.unread)) {
-      next[key] = list.map((s) => (s.path === path ? { ...s, unread: false, unreadAt: undefined } : s));
+    if (remoteWorkspaceKey(key) === targetCwdKey && list.some(isUnreadTarget)) {
+      next[key] = list.map((s) => (isUnreadTarget(s) ? { ...s, unread: false, unreadAt: undefined } : s));
       changed = true;
     } else {
       next[key] = list;
@@ -694,6 +696,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         // Another selection can replace the active transcript before the
         // original switch replies, even on the same connection and session ID.
         if (gen !== connectionGenRef.current || !showingTarget()) throw new Error(t('chat.sessionChanged'));
+        sessionRequestsRef.current.invalidate(cwd);
         setSessionsByCwd((prev) => clearSessionUnreadInCache(prev, cwd, path));
         void refreshWorkspaceSessions(cwd);
       });

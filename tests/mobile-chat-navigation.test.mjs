@@ -190,6 +190,35 @@ for (const [setting, agentId, select] of [
   });
 }
 
+test('mixed history attachments retain their original order and download by their persisted index', async t => {
+  const runtime = hooks(), exports = {};
+  t.after(() => runtime.dispose());
+  vm.runInNewContext(source('../apps/mobile/src/screens/ChatScreen.tsx') + '\nexports.MessageRow = MessageRow;', { exports, require(specifier) {
+    if (specifier === 'react') return { ...runtime.react, memo: fn => fn };
+    if (specifier === 'react/jsx-runtime') return { jsx, jsxs: jsx };
+    if (specifier === 'react-native') return { StyleSheet: { create: styles => styles } };
+    if (specifier === '../theme') return { useTheme: () => ({}), space: {}, font: {}, radius: {} };
+    if (specifier === '../components/ChatAttachment') return { ChatAttachment: 'ChatAttachment' };
+    return {};
+  } });
+  const inline = name => ({ kind: 'text', name, text: name, mimeType: 'text/plain' });
+  const ref = index => ({ index, kind: 'image', name: 'image-' + index, mimeType: 'image/png', size: 123 });
+  const message = {
+    id: 'message', role: 'user', attachments: [inline('one'), inline('three')],
+    attachmentsOmitted: 3, attachmentReferences: [ref(2), ref(0), ref(4)],
+  };
+  const calls = [];
+  const row = runtime.render(() => exports.MessageRow({
+    message, sessionPath: '/session', getMessageAttachment: async (...args) => calls.push(args),
+  }));
+  const items = Array.from(row.props.children.flat()).filter(item => item?.type === 'ChatAttachment');
+  assert.deepEqual(items.map(item => item.props.attachment.name), ['image-0', 'one', 'image-2', 'three', 'image-4']);
+  const signal = new AbortController().signal;
+  for (const item of items) await item.props.loadAttachment?.(signal);
+  assert.deepEqual(calls, [0, 2, 4].map(index => ['/session', 'message', index, signal]));
+  assert.deepEqual(message.attachmentReferences.map(item => item.index), [2, 0, 4]);
+});
+
 async function workspace(t, overrides = {}) {
   const runtime = hooks(), exports = {};
   t.after(() => runtime.dispose());

@@ -40,6 +40,7 @@ export function WorkbenchLauncherView({
 }) {
 	const { t } = useT();
 	const bridge = useChatStore((s) => s.bridge);
+	const navigating = useChatStore(s => s.navigationPending || s.sessionLoading);
 	const [query, setQuery] = useState('');
 	const [results, setResults] = useState<WorkspaceEntry[]>([]);
 	const [loading, setLoading] = useState(false);
@@ -50,17 +51,17 @@ export function WorkbenchLauncherView({
 	const trimmed = query.trim();
 	const normalizedUrl = normalizeWebUrlInput(trimmed);
 
-	useEffect(() => {
+	// Enter must not activate a previous query's match during the debounce.
+	useLayoutEffect(() => {
 		setSelectedIndex(0);
-		if (!trimmed || !cwd || !bridge?.searchWorkspaceFiles) {
-			searchSeq.current += 1;
-			setResults([]);
+		setResults(previous => previous.length ? [] : previous);
+		if (!trimmed || !cwd || navigating || !bridge?.searchWorkspaceFiles) {
 			setLoading(false);
 			return;
 		}
 		const seq = ++searchSeq.current;
+		setLoading(true);
 		const timer = setTimeout(() => {
-			setLoading(true);
 			void bridge.searchWorkspaceFiles(trimmed, { includeDirectories: false }).then(
 				(res) => {
 					if (seq !== searchSeq.current) return;
@@ -78,7 +79,7 @@ export function WorkbenchLauncherView({
 			clearTimeout(timer);
 			searchSeq.current += 1;
 		};
-	}, [bridge, cwd, trimmed]);
+	}, [bridge, cwd, trimmed, navigating]);
 
 	const items: Array<{ kind: 'url'; url: string } | { kind: 'file'; entry: WorkspaceEntry }> = [
 		...(normalizedUrl ? [{ kind: 'url' as const, url: normalizedUrl }] : []),

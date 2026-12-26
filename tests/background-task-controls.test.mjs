@@ -5,8 +5,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { BackgroundTaskManager, backgroundTaskManager as bg, toUiBackgroundTask } from '../packages/agent/src/backgroundTasks.ts';
-import { LOG_WINDOW_BYTES } from '../packages/agent/src/backgroundTaskDetails.ts';
+import { BackgroundTaskManager, backgroundTaskManager as bg, readOutputTail, readTail, toUiBackgroundTask } from '../packages/agent/src/backgroundTasks.ts';
+import { LOG_WINDOW_BYTES, readTaskLog } from '../packages/agent/src/backgroundTaskDetails.ts';
+import { hasGbkSupport } from '../packages/agent/src/winShellEncoding.ts';
+
+test('Windows task logs and wake notifications decode mixed encodings without changing the byte count', async t => {
+	if (process.platform !== 'win32' || !hasGbkSupport()) return t.skip('Windows with GBK support only');
+	const root = mkdtempSync(join(tmpdir(), 'pi-task-log-mixed-'));
+	t.after(() => rmSync(root, { recursive: true }));
+	const path = join(root, 'output.log');
+	const gbk = Buffer.from([0xb2, 0xe2, 0xca, 0xd4]); // 测试
+	const bytes = Buffer.concat([gbk, Buffer.from('\r\n构建完成 ✔\n'), gbk]);
+	writeFileSync(path, bytes);
+	assert.equal(readOutputTail(path, 1000), '测试\n构建完成 ✔\n测试');
+	assert.equal(readTail(path, 1000), '测试\r\n构建完成 ✔\n测试');
+	assert.deepEqual(await readTaskLog(path), { text: '测试\n构建完成 ✔\n测试', bytes: bytes.length, truncated: false });
+	writeFileSync(path, Buffer.alloc(LOG_WINDOW_BYTES, gbk));
+	const log = await readTaskLog(path);
+	assert.equal(log.bytes, LOG_WINDOW_BYTES);
+	assert.equal(log.truncated, true);
+	assert.equal(log.text, '测试'.repeat(LOG_WINDOW_BYTES / 4).slice(-Math.floor(LOG_WINDOW_BYTES / 3)));
+});
 
 async function waitFor(predicate) {
 	const end = Date.now() + 5000;

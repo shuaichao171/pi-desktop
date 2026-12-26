@@ -579,15 +579,20 @@ export function WorkbenchSidePane({
 		return () => { listingRequest.current += 1; };
 	}, [bridge, cwd, open, tab, directory, listingRevision, searching]);
 
-	// Workspace-wide file search (zcode workspace-file-search): debounce, then
-	// reuse the bridge's bounded searchWorkspaceFiles service.
-	useEffect(() => {
-		if (!bridge || !cwd || !open || tab !== 'files') return;
+	// Invalidate clickable and keyboard-selectable rows before the next
+	// paint. The bridge searches its active workspace, so wait for navigation.
+	useLayoutEffect(() => {
 		const query = fileSearch.trim();
-		if (!query) { searchRequest.current += 1; setSearchEntries([]); setSearchError(null); setSearchLoading(false); setSearchTruncated(false); return; }
+		setSearchEntries(previous => previous.length ? [] : previous);
+		setSearchError(null);
+		setSearchTruncated(false);
+		if (!bridge || !cwd || !open || tab !== 'files' || !query || navigationPending || sessionLoading) {
+			setSearchLoading(false);
+			return;
+		}
 		const request = ++searchRequest.current;
+		setSearchLoading(true);
 		const timer = setTimeout(() => {
-			setSearchLoading(true);
 			void bridge.searchWorkspaceFiles(query, { includeDirectories: true }).then((result) => {
 				if (request !== searchRequest.current) return;
 				setSearchEntries([...result.files].sort((a, b) => Number(a.kind === 'file') - Number(b.kind === 'file') || a.name.localeCompare(b.name)));
@@ -601,7 +606,7 @@ export function WorkbenchSidePane({
 			}).finally(() => { if (request === searchRequest.current) setSearchLoading(false); });
 		}, 150);
 		return () => { clearTimeout(timer); searchRequest.current += 1; };
-	}, [bridge, cwd, open, tab, fileSearch]);
+	}, [bridge, cwd, open, tab, fileSearch, navigationPending, sessionLoading, listingRevision]);
 
 	useEffect(() => {
 		if (!bridge || !cwd || !open || (tab !== 'git' && tab !== 'launcher')) return;

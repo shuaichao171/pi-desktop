@@ -34,6 +34,7 @@ import { Type, type Static } from 'typebox';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { UiBackgroundTask, UiBackgroundTaskPolicy } from '@pidesktop/shared';
 import { atomicInputJson } from './attachmentStore.ts';
+import { decodeShellLog } from './winShellEncoding.ts';
 
 /** Per-session concurrent background task cap. */
 export const MAX_BACKGROUND_TASKS_PER_SESSION = 8;
@@ -254,7 +255,7 @@ export function isTaskProcessAlive(record: Pick<BackgroundTaskRecord, 'pid' | 's
 	return started !== null && Math.abs(started - record.startedAt) <= PROCESS_START_TOLERANCE_MS;
 }
 
-/** Read the last `maxChars` characters of a UTF-8 file (best effort). */
+/** Read the last `maxChars` characters of a shell log (best effort). */
 export function readTail(file: string, maxChars: number): string {
 	try {
 		const size = statSync(file).size;
@@ -263,7 +264,7 @@ export function readTail(file: string, maxChars: number): string {
 			const bytes = Math.min(size, maxChars * 4 + 1024);
 			const buffer = Buffer.alloc(bytes);
 			const read = readSync(fd, buffer, 0, bytes, Math.max(0, size - bytes));
-			return buffer.subarray(0, read).toString('utf8').slice(-maxChars);
+			return decodeShellLog(buffer.subarray(0, read), bytes < size).slice(-maxChars);
 		} finally {
 			closeSync(fd);
 		}
@@ -317,7 +318,7 @@ export function readOutputTail(file: string, maxChars: number): string {
 			const bytes = Math.min(size, Math.max(OUTPUT_SCAN_BYTES, maxChars * 4 + 1024));
 			const buffer = Buffer.alloc(bytes);
 			const read = readSync(fd, buffer, 0, bytes, size - bytes);
-			return cleanOutputTail(buffer.subarray(0, read).toString('utf8'), maxChars, bytes === size);
+			return cleanOutputTail(decodeShellLog(buffer.subarray(0, read), bytes < size), maxChars, bytes === size);
 		} finally {
 			closeSync(fd);
 		}

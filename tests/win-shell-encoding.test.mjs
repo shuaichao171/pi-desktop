@@ -50,6 +50,19 @@ test('OutputLineTranscoder splits on newlines and decides per line', t => {
 	assert.ok(chunks.length >= 2);
 });
 
+test('one output chunk can contain both UTF-8 and GBK lines with a split final line', t => {
+	if (!gbkSupported()) return t.skip('full ICU unavailable');
+	const { text, onData } = collect();
+	const transcoder = new OutputLineTranscoder(onData);
+	transcoder.push(Buffer.concat([
+		Buffer.from('构建开始\r\n'), GBK_BYTES, Buffer.from('\r\n完成 ✔\n'), GBK_BYTES.subarray(0, 1),
+	]));
+	assert.equal(text(), '构建开始\r\n中文输出\r\n完成 ✔\n');
+	transcoder.push(GBK_BYTES.subarray(1));
+	transcoder.finish();
+	assert.equal(text(), '构建开始\r\n中文输出\r\n完成 ✔\n中文输出');
+});
+
 test('OutputLineTranscoder keeps a partial line pending until finish', t => {
 	if (!gbkSupported()) return t.skip('full ICU unavailable');
 	const { text, onData } = collect();

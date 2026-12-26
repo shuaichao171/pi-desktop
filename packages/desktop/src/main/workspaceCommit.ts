@@ -47,6 +47,14 @@ export class WorkspaceCommitService {
       if (indexBytes) await writeFile(finalIndex, indexBytes);
       else await this.git(repository, ['read-tree', '--empty'], finalIndex);
       if ((await this.git(repository, ['ls-files', '--unmerged', '-z'], finalIndex)).stdout) throw new Error('索引包含未解决的冲突');
+      // write-tree omits intent-to-add entries. Materialize just those paths
+      // before the fresh tree loses their tracked status. A later ignore rule
+      // must not hide them or cause us to drop them from the published index.
+      if (scope === 'all') {
+        const intended = (await this.git(repository, ['diff', '--ita-invisible-in-index', '--diff-filter=A', '--no-renames',
+          '--no-ext-diff', '--no-textconv', '--name-only', '-z', '--', prefix || '.'], finalIndex)).stdout;
+        if (intended) await this.git(repository, ['add', '-u', '--pathspec-from-file=-', '--pathspec-file-nul'], finalIndex, intended);
+      }
       const stagedTree = (await this.git(repository, ['write-tree'], finalIndex)).stdout.trim();
       const candidate = join(directory, 'candidate');
       if (prefix) {

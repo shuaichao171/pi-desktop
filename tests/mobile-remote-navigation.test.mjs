@@ -102,6 +102,18 @@ test('cached folders survive screen remounts, while explicit refresh invalidates
   assert.equal(requests.isCurrent(first), false, 'a delayed bulk flush must not overwrite a completed refresh');
 });
 
+test('a confirmed read invalidates even a completed list waiting for a batch flush in that folder', async () => {
+  const requests = new RemoteSessionListRequests(remoteWorkspaceKey);
+  const old = await requests.load('C:\\Work', async () => ['unread']);
+  const other = await requests.load('C:\\Other', async () => ['other']);
+  requests.invalidate('c:/work/');
+  assert.equal(requests.isCurrent(old), false);
+  assert.equal(requests.hasLoaded(old.cwd), false);
+  assert.equal(requests.isCurrent(other), true);
+  const fresh = await requests.load('C:\\Work', async () => ['new notification']);
+  assert.equal(requests.isCurrent(fresh), true);
+});
+
 test('continuous change events still publish every successful list without parallel reads', async () => {
   const published = [];
   const requests = new RemoteSessionListRequests(remoteWorkspaceKey, (result) => published.push(result.list));

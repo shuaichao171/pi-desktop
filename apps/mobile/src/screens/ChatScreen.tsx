@@ -13,7 +13,7 @@ import {
   type LayoutRectangle,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ACP_AGENT_CAPABILITIES, PI_AGENT_ID, agentCapabilities, piAgentDescriptor, type UiAttachment, type UiMessage, type UiNewSessionReceipt, type UiThinkingLevel, type UiToolActivity } from '@pidesktop/shared';
+import { ACP_AGENT_CAPABILITIES, PI_AGENT_ID, agentCapabilities, piAgentDescriptor, type UiAttachment, type UiAttachmentReference, type UiMessage, type UiNewSessionReceipt, type UiThinkingLevel, type UiToolActivity } from '@pidesktop/shared';
 import { remoteDialogMatchesSnapshot, remoteWorkspaceKey } from '@pidesktop/shared/remoteClient';
 import { useRemote, type NewConversationSettings, type PromptAttempt } from '../runtime/remoteStore';
 import { font, radius, space, useTheme } from '../theme';
@@ -116,14 +116,19 @@ const MessageRow = memo(function MessageRow({ message, sessionPath, getMessageAt
 
   if (message.role === 'user') {
     const omitted = (message.attachmentsOmitted ?? 0) - (message.attachmentReferences?.length ?? 0);
+    // Older hosts can send small files inline and omit larger ones. Reference
+    // indices refer to the original list, before any files were omitted.
+    const attachments: (UiAttachment | UiAttachmentReference)[] = [...(message.attachments ?? [])];
+    for (const ref of [...(message.attachmentReferences ?? [])].sort((a, b) => a.index - b.index)) {
+      attachments.splice(ref.index, 0, ref);
+    }
     return (
       <Pressable onLongPress={copyMessage} style={[styles.userBubble, { backgroundColor: theme.userBubble }]}>
         {message.text ? <Text style={[styles.messageText, { color: theme.text }]}>{message.text}</Text> : null}
-        {message.attachments?.map((attachment, index) => <ChatAttachment key={`attached:${index}`} attachment={attachment} />)}
-        {message.attachmentReferences?.map((attachment) => (
-          <ChatAttachment key={`reference:${attachment.index}`} attachment={attachment}
-            loadAttachment={sessionPath ? (signal) => getMessageAttachment(sessionPath, message.id, attachment.index, signal) : undefined} />
-        ))}
+        {attachments.map((attachment, index) => 'index' in attachment
+          ? <ChatAttachment key={`reference:${attachment.index}`} attachment={attachment}
+              loadAttachment={sessionPath ? (signal) => getMessageAttachment(sessionPath, message.id, attachment.index, signal) : undefined} />
+          : <ChatAttachment key={`attached:${index}`} attachment={attachment} />)}
         {omitted > 0 ? <Text style={{ color: theme.textSubtle, fontSize: font.small }}>{t('chat.hiddenAttachments', { n: omitted })}</Text> : null}
       </Pressable>
     );

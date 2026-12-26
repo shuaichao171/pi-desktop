@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { compilePanel } from './helpers/settings-panel.mjs';
 import {
 	closeWorkbenchTab,
 	createInitialWorkbenchTabs,
@@ -25,6 +26,41 @@ import {
 	WorkbenchTabsStore,
 } from '../packages/ui/src/workbenchTabs.ts';
 import * as workbenchTabsModule from '../packages/ui/src/workbenchTabs.ts';
+
+const mountLauncher = compilePanel('WorkbenchTabViews', 'WorkbenchLauncherView');
+
+for (const change of ['query', 'workspace', 'navigation']) test('launcher does not open stale files after changing ' + change, async () => {
+	const opened = [];
+	const state = { navigationPending: false, bridge: {
+		searchWorkspaceFiles: async query => ({ files: [{ path: query + '.txt', name: query, kind: 'file' }] }),
+	} };
+	let timer;
+	const launch = mountLauncher(state, { '../workbenchTabs': workbenchTabsModule }, {
+		setTimeout(callback) { timer = callback; return callback; },
+		clearTimeout(callback) { if (timer === callback) timer = undefined; },
+	});
+	const props = { cwd: '/project', onOpenFile: path => opened.push(path) };
+	const input = () => {
+		launch(props);
+		return launch(props).find(node => node.type === 'input').props;
+	};
+	const enter = () => input().onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {}, stopPropagation() {} });
+	input().onChange({ target: { value: 'old' } });
+	input();
+	timer();
+	await new Promise(setImmediate);
+	assert.equal(launch(props).some(node => node.props.role === 'option'), true);
+	if (change === 'query') input().onChange({ target: { value: 'new' } });
+	if (change === 'workspace') props.cwd = '/other';
+	if (change === 'navigation') state.navigationPending = true;
+	enter();
+	assert.deepEqual(opened, [], 'the old match must be unavailable before the new search starts');
+	if (change === 'navigation') { state.navigationPending = false; input(); }
+	timer();
+	await new Promise(setImmediate);
+	enter();
+	assert.deepEqual(opened, [change === 'query' ? 'new.txt' : 'old.txt']);
+});
 
 test('a folder rename keeps the separate Save As destination and cannot overwrite the original', async () => {
 	const draft = { id: 'p', kind: 'page', title: 'docs/copy.md', path: 'docs/original.md', pathSaved: true,

@@ -597,7 +597,15 @@ export class WorkbenchTabsStore {
 			if (Array.isArray(parsed)) {
 				for (const pair of parsed) {
 					if (Array.isArray(pair) && typeof pair[0] === 'string') {
-						this.write(pair[0], sanitizeWorkbenchTabsState(pair[1], launcherTitle));
+						const state = sanitizeWorkbenchTabsState(pair[1], launcherTitle);
+						// Earlier versions could store separate D: and d: workspaces.
+						// Keep the newer layout and retain drafts from the other spelling.
+						const prior = this.entries.get(workspaceMemoryKey(pair[0]));
+						if (prior) {
+							const retained = prior.tabs.filter(tab => hasUnsavedPage(tab) && !state.tabs.some(item => item.id === tab.id));
+							state.tabs = trimReopenableTabs([...retained, ...state.tabs], state.activeId);
+						}
+						this.write(pair[0], state);
 					}
 				}
 			}

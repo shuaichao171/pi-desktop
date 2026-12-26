@@ -11,7 +11,10 @@ const initial: WorkbenchMemory = { tab: 'files', directory: '', selectedFile: nu
 export const WORKBENCH_MEMORY_KEY = 'pi-desktop.workbench-workspaces.v1';
 export function workspaceMemoryKey(cwd: string): string {
   const key = cwd.replace(/\\/g, '/').replace(/\/+$/, '');
-  return /^[a-z]:\//i.test(key) ? key.toLowerCase() : key;
+  // Keep the filesystem root distinct from "no workspace". Earlier builds
+  // stored a drive root without its final slash, so normalize that form too.
+  if (!key) return cwd ? '/' : '';
+  return /^[a-z]:(?:\/|$)/i.test(key) ? key.toLowerCase() : key;
 }
 function safeRelative(value: unknown): value is string { return typeof value === 'string' && value.length <= 4096 && !/^(?:[a-z]:|[\\/])|(?:^|[\\/])\.\.(?:[\\/]|$)|[\u0000-\u001f]/i.test(value); }
 function sanitize(value: Partial<WorkbenchMemory>): WorkbenchMemory {

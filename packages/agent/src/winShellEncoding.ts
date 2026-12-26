@@ -1,5 +1,5 @@
 /**
- * Windows console-encoding fallback for the bash tool.
+ * Windows console-encoding fallback for shell tools and detached task logs.
  *
  * The pi SDK decodes every tool-output byte stream as UTF-8. On Chinese
  * Windows the console codepage is GBK (cp936), so native commands invoked
@@ -7,19 +7,17 @@
  * GBK bytes that decode into U+FFFD replacement characters and show up in
  * the conversation as `������` mojibake.
  *
- * This module installs a Windows-only `bash` tool override (via the SDK's
- * `customTools`, which replace same-name builtins) that keeps pi's standard
- * local shell execution but re-encodes each output *line*: lines that are
+ * The Windows shell override re-encodes each output line. Lines that are
  * valid UTF-8 pass through untouched, invalid lines are decoded as GBK and
  * re-encoded as UTF-8. Line granularity is safe because neither UTF-8 nor
  * GBK multi-byte sequences ever contain the 0x0A byte, and it keeps mixed
  * output (UTF-8 from git + GBK from native tools) working.
  *
- * The SDK exports used here are resolved through a dynamic import so an
- * older custom Pi engine that lacks them simply keeps the built-in bash
- * tool instead of failing to load the whole agent host.
+ * Background tasks write raw logs directly and use the same fallback when
+ * reading previews and composing notifications.
  */
 
+import { isUtf8 } from 'node:buffer';
 import type { BashOperations } from '@earendil-works/pi-coding-agent';
 
 /** Settings surface consumed from the session's SettingsManager. */
@@ -41,43 +39,49 @@ export function hasGbkSupport(): boolean {
 	return gbkDecoder !== null;
 }
 
-const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
 let gbkDecoder: TextDecoder | null | undefined;
 
 /** Upper bound for buffering a stream that has not emitted a newline yet. */
 const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 
-function decodeGbk(data: Buffer): string | null {
-	if (gbkDecoder === undefined) {
-		try {
-			gbkDecoder = new TextDecoder('gbk');
-		} catch {
-			// Builds without full ICU have no GBK decoder; keep legacy behavior.
-			gbkDecoder = null;
+/** Re-encode a single line only if it is not already valid UTF-8. */
+export function transcodeLine(data: Buffer): Buffer {
+	return isUtf8(data) || !hasGbkSupport() ? data : Buffer.from(gbkDecoder!.decode(data));
+}
+
+/** One pipe read can combine lines from different commands. Keep the common
+ * UTF-8 case allocation-free and split only buffers that need a fallback. */
+function transcodeLines(data: Buffer): Buffer {
+	if (isUtf8(data) || !hasGbkSupport()) return data;
+	const chunks: Buffer[] = [];
+	let start = 0, unchanged = 0;
+	while (start < data.length) {
+		const newline = data.indexOf(0x0a, start);
+		const end = newline < 0 ? data.length : newline + 1;
+		const line = data.subarray(start, end), converted = transcodeLine(line);
+		if (converted !== line) {
+			if (unchanged < start) chunks.push(data.subarray(unchanged, start));
+			chunks.push(converted);
+			unchanged = end;
+		}
+		start = end;
+	}
+	if (unchanged < data.length) chunks.push(data.subarray(unchanged));
+	return Buffer.concat(chunks);
+}
+
+/** Detached tasks write raw shell bytes. A tail window can start partway
+ * through a UTF-8 code point, but a complete GBK line can also start with 0x80–BF. */
+export function decodeShellLog(data: Buffer, truncated: boolean): string {
+	if (truncated) {
+		let start = 0;
+		while (start < Math.min(3, data.length) && (data[start]! & 0xc0) === 0x80) start++;
+		if (start) {
+			const newline = data.indexOf(0x0a);
+			if (isUtf8(data.subarray(start, newline < 0 ? data.length : newline))) data = data.subarray(start);
 		}
 	}
-	if (gbkDecoder === null) return null;
-	return gbkDecoder.decode(data);
-}
-
-function isAscii(data: Buffer): boolean {
-	for (let i = 0; i < data.length; i++) {
-		if (data[i] >= 0x80) return false;
-	}
-	return true;
-}
-
-/** Re-encode one line-bounded slice: valid UTF-8 (or ASCII) passes through, GBK is transcoded. */
-export function transcodeLine(data: Buffer): Buffer {
-	if (data.length === 0 || isAscii(data)) return data;
-	try {
-		// Strict decode proves the bytes are well-formed UTF-8; re-encoding is
-		// then an identity transform, so genuine UTF-8 output is untouched.
-		return Buffer.from(strictUtf8.decode(data), 'utf8');
-	} catch {
-		const text = decodeGbk(data);
-		return text === null ? data : Buffer.from(text, 'utf8');
-	}
+	return (process.platform === 'win32' ? transcodeLines(data) : data).toString('utf8');
 }
 
 /**
@@ -138,7 +142,7 @@ export class OutputLineTranscoder {
 		this.pending = rest.length > 0 ? [rest] : [];
 		this.pendingBytes = rest.length;
 		const complete = buffered.subarray(0, lineEnd + 1);
-		if (complete.length > 0) this.emit(transcodeLine(complete));
+		if (complete.length > 0) this.emit(transcodeLines(complete));
 	}
 }
 

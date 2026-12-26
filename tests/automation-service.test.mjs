@@ -603,6 +603,56 @@ test('failure and cancellation keep result sessions, while shutdown waits for wo
   await assert.rejects(f.service.run(task.id), /关闭/);
 });
 
+test('shutdown during a durable claim leaves unsent schedules due and starts no further workers', async t => {
+  let shutdown;
+  const f = await fixture(t, { onChanged(snapshot) {
+    if (!shutdown && snapshot.runs.length) shutdown = f.service.dispose();
+  } });
+  const schedule = { kind: 'once', at: '2026-09-24T01:00:00Z' };
+  await f.service.save(f.input({ name: 'first', schedule }));
+  const original = await f.service.save(f.input({ name: 'second', schedule }));
+  f.advance(3600000);
+  await f.service.tick();
+  await shutdown;
+  const stopped = await f.service.snapshot();
+  assert.equal(f.calls.length, 0);
+  assert.equal(stopped.runs.length, 1);
+  assert.equal(stopped.runs[0].dispatchState, 'not-started');
+  assert.deepEqual(stopped.automations, original.automations);
+  const restarted = f.create();
+  await restarted.tick();
+  assert.deepEqual(f.calls.map(call => call.task.name).sort(), ['first', 'second']);
+  await restarted.dispose();
+});
+
+test('closing before worker dispatch preserves a one-shot retry, but explicit stop cancels it', async t => {
+  for (const stop of ['shutdown', 'cancel']) {
+    let attempts = 0;
+    const starting = deferred();
+    const f = await fixture(t, { execute: async (_task, signal) => {
+      if (++attempts === 1) throw transientFailure();
+      starting.resolve();
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      throw Object.assign(new Error('stopped during setup'), { executionStarted: false });
+    } });
+    await f.service.save(f.input({ schedule: { kind: 'once', at: '2026-09-24T01:00:00Z' }, dispatchRetryLimit: 1 }));
+    f.advance(3600000);
+    await f.service.tick();
+    const pending = (await f.waitFor(s => s.runs[0]?.status === 'retrying')).runs[0];
+    f.advance(5000);
+    await f.service.tick();
+    await starting.promise;
+    if (stop === 'cancel') await f.service.cancelRun(pending.id);
+    await f.service.dispose();
+    const restarted = f.create({ execute: async () => { attempts++; return { sessionId: null, sessionPath: null, summary: 'done' }; } });
+    const loaded = await restarted.initialize();
+    if (stop === 'shutdown') assert.deepEqual(loaded.runs[0], pending);
+    else assert.equal(loaded.runs[0].status, 'cancelled');
+    await restarted.tick();
+    assert.equal(attempts, stop === 'shutdown' ? 3 : 2);
+  }
+});
+
 test('restart records interrupted executions without replaying already claimed schedules', async (t) => {
   const f = await fixture(t);
   await f.service.save(f.input());
@@ -716,7 +766,7 @@ test('failed completion writes are visible and retry safely without executing th
 });
 
 test('deferred one-shot schedule recovery survives failed writes and later user changes take precedence', async (t) => {
-  for (const recovery of ['retry', 'edit', 'disable']) {
+  for (const recovery of ['retry', 'edit', 'disable', 'stop']) {
     const validation = deferred();
     const started = deferred();
     let checking = false;
@@ -746,12 +796,16 @@ test('deferred one-shot schedule recovery survives failed writes and later user 
       await f.service.save({ ...task, name: '用户修改后的计划', schedule: { kind: 'once', at: '2026-09-24T03:00:00Z' } });
     } else if (recovery === 'disable') {
       await f.service.setEnabled(task.id, false);
+    } else if (recovery === 'stop') {
+      // The durable snapshot still shows "running" until the failed write
+      // is repaired. Stop must also revoke the pending catch-up.
+      await f.service.cancelRun((await f.service.snapshot()).runs[0].id);
     } else {
       await f.service.tick();
     }
     const recovered = await f.service.snapshot();
     assert.equal(recovered.error, undefined);
-    assert.equal(recovered.runs[0].status, 'failed');
+    assert.equal(recovered.runs[0].status, recovery === 'stop' ? 'cancelled' : 'failed');
     assert.equal(f.calls.length, 0);
     const restoredTask = recovered.automations[0];
     const disk = JSON.parse(await readFile(f.filePath, 'utf8'));

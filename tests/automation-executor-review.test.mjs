@@ -207,8 +207,9 @@ test('automation IPC accepts only its current main renderer and starts schedulin
     `,
     './appLocale': `export const getAppLocale=()=>'en-US';export const setAppLocale=()=>{};`,
     './agentClient': `export const createIsolatedAgentService=()=>({onEvent(){},onBackgroundActivity(){},async dispose(){}});`,
-    './automationExecutor': `export const createAutomationExecutor=()=>({isSessionRunning:()=>false,sessionPaths:()=>[],async execute(){throw new Error('No plans may execute in this test')}});`,
-    './automationService': `export function createAutomationService(){
+    './automationExecutor': `export const createAutomationExecutor=()=>({hasUnreleasedWorkers:()=>false,isSessionRunning:()=>false,sessionPaths:()=>[],async execute(){throw new Error('No plans may execute in this test')}});`,
+    './automationService': `export function createAutomationService(options){
+      globalThis.__automationIpcReview.canRun=options.canRun;
       const calls=globalThis.__automationIpcReview.calls;
       return Object.fromEntries(['snapshot','save','setEnabled','delete','run','cancelRun','start','dispose'].map(method=>[method,(...args)=>{calls.push([method,...args]);return Promise.resolve({});}]));
     }`,
@@ -242,7 +243,11 @@ test('automation IPC accepts only its current main renderer and starts schedulin
     assert.deepEqual(calls, [['snapshot']]);
     handlers.get(IPC_CHANNELS.rendererReady)(event);
     assert.deepEqual(calls.at(-1), ['start']);
-    await ipc.disposeServices();
+    assert.equal(globalThis.__automationIpcReview.canRun(), true);
+    const cleanup = ipc.disposeServices();
+    const blockedDuringShutdown = globalThis.__automationIpcReview.canRun();
+    await cleanup;
+    assert.match(blockedDuringShutdown, /关闭/);
     assert.deepEqual(calls.at(-1), ['dispose']);
     assert.throws(() => handlers.get(IPC_CHANNELS.automationRun)(event, 'task'), /Invalid automation sender/);
   } finally {

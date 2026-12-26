@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 import * as contextMenu from '../packages/ui/src/contextMenuPosition.ts';
 import * as memory from '../packages/ui/src/workbenchMemory.ts';
+import * as listing from '../packages/ui/src/workbenchListing.ts';
 import * as reading from '../packages/ui/src/workbenchReading.ts';
 import * as tabs from '../packages/ui/src/workbenchTabs.ts';
 
@@ -63,6 +64,7 @@ function mountPane(bridge) {
 			if (id === '../workbenchTabs') return tabs;
 			if (id === '../workbenchReading') return reading;
 			if (id === '../workbenchMemory') return memory;
+			if (id === '../workbenchListing') return listing;
 			if (id === '../contextMenuPosition') return contextMenu;
 			if (id === '../useWorkbenchMemory') return { useWorkbenchMemory: () => ({ state: { directory: '', selectedFile: null, diffPath: null, diffSource: 'unstaged' }, update: noop }) };
 			if (id === './WorkbenchSubagentsContext') return { useWorkbenchSubagents: () => null };
@@ -86,12 +88,44 @@ function mountPane(bridge) {
 	};
 	return {
 		state, render,
+		openFiles() { props.tabRequest = { kind: 'files', requestId: props.tabRequest.requestId + 1 }; render(); },
+		fileSearch: () => find(node => node.props['aria-label'] === 'workbench.fileSearchLabel', tree),
+		firstMatch: () => find(node => node.props['data-file-path'], tree)?.props['data-file-path'],
 		openChanges() { props.tabRequest = { kind: 'git', requestId: props.tabRequest.requestId + 1 }; render(); },
 		async settle() { await tick(); await tick(); render(); },
 		fetchButton: () => find((node) => node.type === 'button' && node.props['aria-label'] === 'workbench.gitFetch', tree),
 		unmount() { for (const hook of hooks) hook.cleanup?.(); },
 	};
 }
+
+test('file browser search removes the previous match before the next debounce and during navigation', async t => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const pane = mountPane({
+		getWorkspaceGitStatus: async () => ({ isRepository: false, entries: [] }),
+		getWorkspaceGitGraph: async () => [], listWorkspaceEntries: async () => [],
+		onWorkspaceCommandEvent: () => () => {},
+		searchWorkspaceFiles: async query => ({ files: [{ kind: 'file', name: query, path: query + '.txt' }] }),
+	});
+	t.after(() => pane.unmount());
+	pane.openFiles();
+	await pane.settle();
+	const search = query => {
+		pane.fileSearch().props.onChange({ target: { value: query } });
+		pane.render();
+	};
+	search('old');
+	t.mock.timers.tick(150);
+	await pane.settle();
+	assert.equal(pane.firstMatch(), 'old.txt');
+	search('new');
+	assert.equal(pane.firstMatch(), undefined);
+	t.mock.timers.tick(150);
+	await pane.settle();
+	assert.equal(pane.firstMatch(), 'new.txt');
+	pane.state.navigationPending = true;
+	pane.render();
+	assert.equal(pane.firstMatch(), undefined);
+});
 
 test('switching projects during a Git sync clears the sync indicator', async (t) => {
 	let finish;

@@ -67,6 +67,32 @@ test('staged-only commit leaves intent-to-add files unstaged rather than committ
   assert.equal((await git('status', '--porcelain')).stdout, ' A src/draft.txt\n');
 });
 
+test('including unstaged changes keeps explicitly tracked intent-to-add files even after an ignore rule is added', async t => {
+  const { root, git } = await repository(t);
+  const project = join(root, 'src');
+  await mkdir(project);
+  await writeFile(join(project, 'fixture.log'), 'prepared fixture\n');
+  await writeFile(join(root, 'outside.log'), 'outside\n');
+  await git('add', '-N', 'src/fixture.log', 'outside.log');
+  await writeFile(join(root, '.gitignore'), '*.log\n');
+  await writeFile(join(project, 'skip.log'), 'untracked\n');
+  await writeFile(join(project, 'readme.txt'), 'readme\n');
+  let cwd = root;
+  const service = new WorkspaceCommitService(() => cwd);
+  t.after(() => service.dispose());
+  const all = await service.preview({ cwd, scope: 'all' });
+  assert.deepEqual(all.files.map(file => file.path), ['.gitignore', 'outside.log', 'src/fixture.log', 'src/readme.txt']);
+  cwd = project;
+  assert.deepEqual((await service.preview({ cwd, scope: 'stagedOnly' })).files, []);
+  const preview = await service.preview({ cwd, scope: 'all' });
+  assert.deepEqual(preview.files.map(file => file.path), ['fixture.log', 'readme.txt']);
+  assert.match(preview.context, /prepared fixture/);
+  await service.commit({ id: preview.id, message: 'commit the project' });
+  assert.equal((await git('show', 'HEAD:src/fixture.log')).stdout, 'prepared fixture\n');
+  assert.equal((await git('status', '--porcelain', '--', 'outside.log')).stdout, ' A outside.log\n');
+  assert.equal((await git('ls-files', '--', 'src/skip.log')).stdout, '');
+});
+
 test('preview version rejects changed index and handles unborn all-scope commits', async t => {
   const { root, git } = await repository(t), service = new WorkspaceCommitService(() => root);
   t.after(() => service.dispose());

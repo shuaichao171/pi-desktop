@@ -2049,7 +2049,8 @@ export function registerIpc(options: {
 	const automations = createAutomationService({
 		filePath: join(app.getPath('userData'), 'automations.json'),
 		execute: (task, signal, dispatch) => automationExecutor.execute(task, signal, dispatch),
-		canRun: () => pluginMutationActive || pluginInstallActive ? false : automationExecutor.hasUnreleasedWorkers()
+		// Teardown drains several queues before the scheduler itself is disposed.
+		canRun: () => disposingServices ? '自动化服务正在关闭' : pluginMutationActive || pluginInstallActive ? false : automationExecutor.hasUnreleasedWorkers()
 			? '上次自动化执行进程尚未退出，请重启应用后重试' : true,
 		validateWorkspace: async (cwd) => {
 			if (!(await listWorkspaces()).includes(cwd)) throw new Error('未知工作区，请先在侧栏打开项目');
