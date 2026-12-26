@@ -67,14 +67,17 @@ export const ConversationTurn = memo(function ConversationTurn({ entry, messages
   const processMessages = ownMessages.filter(message => message.id !== answer?.id && message.systemKind !== 'extension-notice');
   const foldMessages = processMessages;
   const hasProcess = ownTools.length > 0 || processMessages.some(message => message.text || (showReasoning && (message.thinking || message.thinkingStatus)) || message.status === 'error') || Boolean(showReasoning && (answer?.thinking || answer?.thinkingStatus));
-  const searchExpands = Boolean(query && (foldMessages.some(message => `${message.text}\n${message.thinking ?? ''}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))
-    || ownTools.some(tool => toolFindText(tool).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))));
+  // Reuse the rendered-text index. Raw Markdown and hidden thinking do not
+  // describe what the find bar counted. Output search expands only its active hit.
+  const searchExpands = Boolean(query.trim() && (findTurnIds.has(entry.id) || foldMessages.some(message => findIds.has(message.id))));
   const expanded = hasProcess && (Boolean(outputHit) || searchExpands || (choice ?? running));
   const mountedProcess = useRef(false);
   if (expanded) mountedProcess.current = true;
   useLayoutEffect(() => {
+    // Consume the find jump so it cannot replay on a virtual remount, but
+    // leave the reader's own disclosure choice intact after the query clears.
     if (reveal && ownMessages.some(message => message.id === reveal.id) && consumeReveal(reveal.request)
-      && foldMessages.some(message => message.id === reveal.id)) setChoice(true);
+      && !findIds.has(reveal.id) && foldMessages.some(message => message.id === reveal.id)) setChoice(true);
     // A new navigation request opens a folded result; terminal updates still fold the run.
   }, [reveal?.request]);
   const status = run?.status ?? (running ? 'running' : ownMessages.some(message => message.status === 'error') ? 'failed' : 'completed');

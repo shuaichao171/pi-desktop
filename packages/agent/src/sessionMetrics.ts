@@ -10,7 +10,13 @@ function usageOf(entry: SessionEntry) {
 	if (entry.type === 'usage') return entry.usage ?? null;
 	if (entry.type === 'compaction' || entry.type === 'branch_summary') return entry.usage ?? undefined;
 	if (entry.type === 'message') {
-		if (entry.message.role === 'assistant') return entry.message.usage ?? null;
+		if (entry.message.role === 'assistant') {
+			const { api, usage } = entry.message;
+			// AcpTurnAssembler supplies EMPTY_USAGE to satisfy Pi's message shape.
+			// The provider's actual counts and charges remain unknown.
+			if (api === 'acp' && usage?.cost?.total === 0 && fields.every(key => usage[key] === 0)) return null;
+			return usage ?? null;
+		}
 		if (entry.message.role === 'toolResult') return entry.message.usage ?? undefined;
 	}
 }
@@ -55,17 +61,17 @@ export class TurnUsage {
 			} else this.missingToolTime = true;
 		}
 		if (message.role !== 'assistant') return;
-		const output = message.usage?.output;
+		const measuredUsage = usageOf(entry);
+		const output = measuredUsage?.output;
 		if (measured(output)) this.outputTokens += output;
 		else this.partialOutput = true;
-		if (message.api === 'acp') return;
 		if (incompleteUsage(entry)) this.usageComplete = false;
-		if (message.usage && measured(message.usage.input)) {
+		if (measuredUsage && measured(measuredUsage.input)) {
 			const usage = this.usage ??= { input: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
-			usage.input += message.usage.input;
-			if (measured(message.usage.cacheRead)) usage.cacheRead += message.usage.cacheRead;
-			if (measured(message.usage.cacheWrite)) usage.cacheWrite += message.usage.cacheWrite;
-			if (measured(message.usage.cost?.total)) usage.cost += message.usage.cost.total;
+			usage.input += measuredUsage.input;
+			if (measured(measuredUsage.cacheRead)) usage.cacheRead += measuredUsage.cacheRead;
+			if (measured(measuredUsage.cacheWrite)) usage.cacheWrite += measuredUsage.cacheWrite;
+			if (measured(measuredUsage.cost?.total)) usage.cost += measuredUsage.cost.total;
 		}
 	}
 

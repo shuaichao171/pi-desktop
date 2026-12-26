@@ -17,7 +17,7 @@ export function toolFindText(activity: UiToolActivity): string {
 }
 
 /** Case-insensitive pure substring (escaped) — same matcher family as message find. */
-function findRegExp(query: string): RegExp | null {
+export function findRegExp(query: string): RegExp | null {
 	const needle = query.trim();
 	if (!needle) return null;
 	return new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');

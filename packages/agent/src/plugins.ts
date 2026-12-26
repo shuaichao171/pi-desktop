@@ -2,9 +2,10 @@ import { open, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { isDeepStrictEqual } from 'node:util';
+import semver from 'semver';
 import { DefaultPackageManager, parseFrontmatter, type PackageManager, type PackageSource, type ResolvedResource, type ResourceLoader, type SettingsManager } from '@earendil-works/pi-coding-agent';
 import type { UiPluginCatalog, UiPluginMutation, UiPluginResource, UiPluginResourceKind, UiPluginResourcePreview, UiPluginScope } from '@pidesktop/shared';
-import { installPluginUpdate } from './pluginUpdates.ts';
+import { installedVersion, installPluginUpdate } from './pluginUpdates.ts';
 import { flushSettings, refreshSettings, scopedSettings } from './pluginSettings.ts';
 
 const KINDS: UiPluginResourceKind[] = ['extensions', 'skills', 'prompts', 'themes'];
@@ -48,13 +49,24 @@ async function readText(path: string): Promise<{ text: string; truncated: boolea
     return { text, truncated: length > TEXT_LIMIT };
   } finally { await file.close(); }
 }
-async function metadata(path: string): Promise<Record<string, unknown>> {
+async function metadata(directory: string, npm: boolean): Promise<Record<string, unknown>> {
   try {
-    const contents = await readText(path);
-    if (contents.truncated) return {};
+    const contents = await readText(join(directory, 'package.json'));
+    // A manifest may declare its version beyond the text preview limit.
+    if (contents.truncated) return npm ? { version: await installedVersion(directory) } : {};
     const parsed: unknown = JSON.parse(contents.text.replace(/^\uFEFF/, ''));
     return isObject(parsed) ? parsed : {};
   } catch { return {}; }
+}
+function matchesInstalledVersion(source: string, version: unknown): boolean {
+  // Pi resolves project packages first and reports only the source on a miss.
+  // Check each scoped copy separately, including a shadowed user installation.
+  if (!source.startsWith('npm:')) return true;
+  if (typeof version !== 'string' || !version) return false;
+  const spec = source.slice(4).trim();
+  const at = spec.lastIndexOf('@');
+  const range = at > 0 ? semver.validRange(spec.slice(at + 1)) : null;
+  return !range || semver.satisfies(version, range);
 }
 function resourcePattern(services: PluginServices, item: ResolvedResource): string | null {
   const base = item.metadata.baseDir ?? (item.metadata.scope === 'project' ? join(services.cwd, '.pi') : services.agentDir);
@@ -85,8 +97,7 @@ export async function readPluginCatalog(services: PluginServices, dependencies?:
   const warnings = await refreshSettings(services, false);
   const manager = managerFor(services, dependencies);
   const configured = manager.listConfiguredPackages();
-  const missing = new Set<string>();
-  const resolved = await manager.resolve(async (source) => { missing.add(source); return 'skip'; });
+  const resolved = await manager.resolve(async () => 'skip');
   const extensions = services.resourceLoader.getExtensions();
   const skills = services.resourceLoader.getSkills();
   const prompts = services.resourceLoader.getPrompts();
@@ -120,8 +131,8 @@ export async function readPluginCatalog(services: PluginServices, dependencies?:
       scope: item.metadata.scope, source: item.metadata.source, origin: item.metadata.origin, ...(error ? { error: safeText(error, 2000) } : {}) });
   }
   const packages = await Promise.all(configured.map(async (item) => {
-    const info = item.installedPath ? await metadata(join(item.installedPath, 'package.json')) : {};
-    const installed = Boolean(item.installedPath) && !missing.has(item.source);
+    const info = item.installedPath ? await metadata(item.installedPath, item.source.startsWith('npm:')) : {};
+    const installed = Boolean(item.installedPath) && matchesInstalledVersion(item.source, info.version);
     if (!installed) warnings.push(`插件尚未安装或版本不匹配：${item.source}`);
     return { source: item.source, scope: item.scope, name: safeText(info.name, 160) || item.source,
       description: safeText(info.description), version: safeText(info.version, 100) || null,

@@ -115,6 +115,18 @@ test('structured tool cards, edit diffs and code blocks stay readable and access
       assert.doesNotMatch(unknown, /hljs-/);
     });
 
+    await t.test('transcript find exposes matching Mermaid source and uses the same Unicode folding as the index', () => {
+      const render = (code, language, value) => renderToStaticMarkup(createElement(
+        TranscriptSearchContext.Provider, { value }, createElement(CodeBlock, { code, language, defaultCollapsed: true }),
+      ));
+      const diagram = 'flowchart LR\nstart --> finish';
+      assert.match(render(diagram, 'mermaid', 'other'), /pd-mermaid-body/);
+      const match = render(diagram, 'mermaid', 'start -->');
+      assert.doesNotMatch(match, /pd-mermaid-body/);
+      assert.match(match, /pd-code-block-body.*start --&gt; finish/s);
+      assert.match(render('ς', 'text', 'Σ'), /pd-code-block-body/, 'Unicode simple folding includes the Greek final sigma');
+    });
+
     await t.test('markdown code renders as blocks while inline code stays inline', () => {
       const block = renderToStaticMarkup(createElement(MessageItem, { message: {
         id: 'm1', order: 1, role: 'assistant', text: 'Explanation\n```ts\nconst a = 1;\n```', status: 'done',

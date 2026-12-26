@@ -6,6 +6,7 @@ import { test } from 'node:test';
 const fixtureKey = '__reviewDesktopCloudSync';
 const stub = (source) => ({ url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true });
 registerHooks({ resolve(specifier, context, nextResolve) {
+  if (specifier === 'electron') return stub('export const safeStorage = undefined;');
   if (context.parentURL?.endsWith('/cloudSync/cloudSyncService.ts')) {
     if (specifier === '@earendil-works/pi-coding-agent') return stub('export const getAgentDir=()=>"/fixture";');
     if (specifier === 'node:fs/promises') return stub(`
@@ -19,7 +20,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
       };
     `);
     if (specifier === './cloudSyncStore.ts') return stub(`
-      export const DEFAULT_REMOTE_PATH='pi-desktop/providers-backup.json';
+      export { DEFAULT_REMOTE_PATH, isValidCloudSyncConfig } from '${new URL(specifier, context.parentURL).href}';
       export const createCloudSyncStore=()=>globalThis.${fixtureKey}.store;
     `);
     if (specifier === './webdav.ts') return stub(`
@@ -45,7 +46,7 @@ function fixture(t) {
     async write(value) { f.config = structuredClone(value); }, encrypt: (value) => value, decrypt: (value) => value };
   globalThis[fixtureKey] = f;
   f.restore = t.mock.fn(async () => ({ providers: 1, models: 0, credentials: 1 }));
-  f.service = createCloudSyncService({ userDataPath: '/fixture', appVersion: 'test', agent: { restoreProviderBackup: f.restore }, onChanged() {} });
+  f.service = createCloudSyncService({ userDataPath: '/fixture', appVersion: 'test', agent: { restoreProviderBackup: f.restore }, onChanged(state) { f.lastState = state; } });
   t.after(async () => { await f.service.dispose(); delete globalThis[fixtureKey]; });
   return f;
 }
@@ -95,6 +96,61 @@ test('preview and restore use the remote date when present and never invent an u
     assert.equal(preview.uploadedAt, expected);
     assert.equal((await f.service.restore(preview.revision)).uploadedAt, expected);
   }
+});
+
+test('provider edits during a restore download require a fresh preview before replacing local changes', async t => {
+  const f = fixture(t), gate = deferred();
+  f.config.autoSync = false;
+  f.download = backup('one');
+  const { revision } = await f.service.inspect();
+  f.downloadGate = gate.promise;
+  const restoring = f.service.restore(revision);
+  await settle();
+  f.service.onProviderDatabaseChanged();
+  gate.resolve();
+  await assert.rejects(restoring, /已更改.*重新预览/);
+  assert.equal(f.restore.mock.callCount(), 0);
+  await f.service.restore((await f.service.inspect()).revision);
+  assert.equal(f.restore.mock.callCount(), 1);
+});
+
+test('a completed restore invalidates its preview and drops only uploads for the replaced database', async t => {
+  const f = fixture(t);
+  f.download = backup('one');
+  f.service.onProviderDatabaseChanged();
+  await settle();
+  const { revision } = await f.service.inspect();
+  await f.service.restore(revision);
+  t.mock.timers.tick(2000); await settle();
+  assert.equal(f.uploads, 0);
+  assert.equal((await f.service.getState()).status.pending, false);
+  await assert.rejects(f.service.restore(revision), /重新预览/);
+  f.service.onProviderDatabaseChanged(); await settle();
+  t.mock.timers.tick(2000); await settle();
+  assert.equal(f.uploads, 1);
+});
+
+test('an incomplete or unreadable configuration cannot replace the working destination', async t => {
+  const f = fixture(t);
+  const original = structuredClone(f.config);
+  const draft = { kind: 's3', autoSync: true, remotePath: 'backup.json',
+    s3: { region: 'auto', bucket: 'fixture', accessKeyId: 'fixture' } };
+  f.service.onProviderDatabaseChanged(); await settle();
+  assert.equal(f.lastState.status.pending, true);
+  await assert.rejects(f.service.saveConfig(draft), /配置|连接信息/);
+  assert.equal(f.lastState.status.pending, false);
+  await assert.rejects(f.service.saveConfig({ ...draft, s3: { ...draft.s3, secretAccessKey: 'x'.repeat(8001) } }), /配置|连接信息/);
+  assert.deepEqual(f.config, original);
+});
+
+test('sync status follows its destination when saving settings', async t => {
+  const f = fixture(t);
+  f.config.lastUploadAt = f.config.lastAutoSyncAt = '2026-01-01T00:00:00.000Z';
+  f.config.lastError = 'previous error';
+  const same = await f.service.saveConfig({ ...f.config, autoSync: false });
+  assert.equal(same.status.lastUploadAt, '2026-01-01T00:00:00.000Z');
+  const changed = await f.service.saveConfig({ ...f.config, remotePath: 'elsewhere.json' });
+  assert.deepEqual(changed.status, { lastUploadAt: null, lastAutoSyncAt: null, lastError: null, pending: false });
 });
 
 test('disabling automatic sync cancels a pending upload but keeps manual uploads usable', async (t) => {

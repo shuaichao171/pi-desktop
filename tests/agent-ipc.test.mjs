@@ -59,6 +59,10 @@ const stubs = {
 };
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === './cloudSyncIpc' && context.parentURL?.endsWith('/ipc.ts?provider-sync')) {
+      const source = 'export const registerCloudSyncIpc = () => ({ service: globalThis.__ipcSync, dispose: async () => {} });';
+      return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
+    }
     if (stubs[specifier]) return { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true };
     if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL && new URL(context.parentURL).pathname.endsWith('.ts') && !/\.[cm]?[jt]s$/.test(specifier)) {
       return nextResolve(`${specifier}.ts`, context);
@@ -80,6 +84,39 @@ function createIpcWindow() {
   });
   return win;
 }
+
+test('provider usage changes and resets notify cloud sync only after a successful write', async (t) => {
+  const main = createIpcWindow();
+  const changed = t.mock.fn();
+  globalThis.__ipcSync = { onProviderDatabaseChanged: changed };
+  globalThis.__ipcWindows = [main];
+  globalThis.__ipcHandlers = new Map();
+  globalThis.__ipcUserData = tmpdir();
+  globalThis.__ipcRendererEvent = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
+  globalThis.__ipcAgent = {
+    onEvent() {}, onBackgroundActivity() {}, dispose: async () => {},
+    async saveProviderUsageQuery({ provider }) { if (provider === 'error') throw new Error('save failed'); },
+    async resetProvider(provider) { if (provider === 'error') throw new Error('reset failed'); },
+  };
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?provider-sync');
+  t.after(async () => {
+    await ipc.disposeServices();
+    delete globalThis.__ipcSync;
+    delete globalThis.__ipcWindows;
+    delete globalThis.__ipcRendererEvent;
+    delete globalThis.__ipcPreloadBridge;
+  });
+  ipc.registerIpc({ getDialogWindow: () => main });
+  await import('../packages/desktop/src/preload/index.ts?provider-sync');
+  const bridge = globalThis.__ipcPreloadBridge;
+  await bridge.saveProviderUsageQuery({ provider: 'fixture', usageQuery: null });
+  assert.equal(changed.mock.callCount(), 1);
+  await bridge.resetProvider('fixture');
+  assert.equal(changed.mock.callCount(), 2);
+  await assert.rejects(bridge.saveProviderUsageQuery({ provider: 'error', usageQuery: null }), /save failed/);
+  await assert.rejects(bridge.resetProvider('error'), /reset failed/);
+  assert.equal(changed.mock.callCount(), 2);
+});
 
 test('message file rewind selection crosses the preload and main IPC unchanged', async (t) => {
   const main = createIpcWindow();

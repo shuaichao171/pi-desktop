@@ -60,6 +60,33 @@ test('MCP enforces the read limit on the actual serialized bytes, including afte
   assert.deepEqual(await readFile(path), before);
 });
 
+for (const action of ['save', 'remove']) test(`an MCP ${action} cannot commit after the original session has been reloaded`, async t => {
+  const f = await fixture(t);
+  const request = target(f, 'kept', 'project');
+  await owner(f.manager, f.cwd, request.sessionId);
+  await f.manager.save({ ...request, config: config(request.id) });
+  const path = join(f.cwd, '.pi', 'mcp-servers.json');
+  const before = await readFile(path);
+  const read = Promise.withResolvers(), resume = Promise.withResolvers();
+  const configs = f.manager.configs.bind(f.manager);
+  t.mock.method(f.manager, 'configs', async (session, scope) => {
+    const list = await configs(session, scope);
+    if (scope === request.scope) { read.resolve(); await resume.promise; }
+    return list;
+  });
+  const pending = action === 'save'
+    ? f.manager.save({ ...request, config: { ...config(request.id), name: 'Stale edit' } })
+    : f.manager.remove(request);
+  await read.promise;
+  // Reloading can replace the owner without changing its workspace or session ID.
+  try { await owner(f.manager, f.cwd, request.sessionId); }
+  finally { resume.resolve(); }
+  await assert.rejects(pending, /会话/);
+  assert.deepEqual(await readFile(path), before);
+  const next = await f.manager.save({ ...request, config: { ...config(request.id), name: 'Current edit' } });
+  assert.equal(next.servers[0].name, 'Current edit');
+});
+
 test('failed MCP tests release their temporary connections', async t => {
   const f = await fixture(t);
   await owner(f.manager, f.cwd, 'session-one');

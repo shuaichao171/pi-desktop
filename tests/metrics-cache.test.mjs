@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AgentSession, SessionManager } from '@earendil-works/pi-coding-agent';
+import { AcpTurnAssembler } from '../packages/agent/src/acp/turnAssembler.ts';
 import { CONVERSATION_RUN_ENTRY } from '../packages/agent/src/conversationRuns.ts';
 import { SessionMetricsCache } from '../packages/agent/src/metricsCache.ts';
 import { statsDetails, statsPage } from '../packages/agent/src/metricsDetails.ts';
@@ -165,6 +166,43 @@ test('incomplete output cannot imply a whole-turn rate or hide a subsequent meas
   assert.equal(conversationMetricsAt(closed,2600).tokensPerSecond,10);
 });
 
+test('ACP placeholder counts are unknown in the session, latest run and trace, while measured usage survives', () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  const session = { sessionManager:manager, sessionId:manager.getSessionId(), getContextUsage() {},
+    getSessionStats() { return AgentSession.prototype.getSessionStats.call(this); } };
+  const cache = new SessionMetricsCache(), live = run('external');
+  const assembler = new AcpTurnAssembler({ cwd:process.cwd(), provider:'acp:fake', model:'Fake' });
+  assembler.update({ sessionUpdate:'agent_message_chunk', content:{ type:'text', text:'Response' } });
+  const [external] = assembler.finish('end_turn').persist;
+  mark(manager,live);
+  // The same numeric values can be an actual zero measurement in Pi.
+  manager.appendMessage({ ...reply(), usage:external.usage });
+  const zero = cache.read(session,live,1100);
+  assert.equal(zero.partialTokens, undefined);
+  assert.equal(zero.partialCost, undefined);
+  manager.appendMessage(external);
+  const unknown = cache.read(session,live,1200);
+  assert.equal(unknown.partialTokens, true);
+  assert.equal(unknown.partialCost, true);
+  assert.equal(unknown.timing.latestRun.partialOutput, true);
+  assert.deepEqual(unknown, new SessionMetricsCache().read(session,live,1200));
+  manager.appendMessage(reply());
+  finish(manager,live);
+  const mixed = cache.read(session,null,1600);
+  assert.deepEqual(mixed, new SessionMetricsCache().read(session,null,1600));
+  assert.equal(mixed.tokens.total, usage.totalTokens);
+  assert.equal(mixed.cost, usage.cost.total);
+  assert.equal(mixed.timing.latestRun.usageComplete, false);
+  assert.equal(conversationMetricsAt(mixed,1600).tokensPerSecond, null);
+  const turn = statsPage(manager.getBranch(),null,{trace:live.id}).turns[0];
+  assert.deepEqual(turn.tokens, mixed.tokens);
+  assert.equal(turn.cost, mixed.cost);
+  assert.equal(turn.partialTokens, true);
+  assert.equal(turn.partialCost, true);
+  assert.equal(turn.steps[1].tokens, undefined);
+  assert.equal(turn.steps[1].cost, undefined);
+});
+
 test('unrelated SDK statistics errors still surface', () => {
   const manager = SessionManager.inMemory(process.cwd());
   const error = new TypeError('SDK failed');
@@ -186,6 +224,35 @@ test('a previously billed descendant cannot stand in for a new sibling between p
   manager.branch(old);
   const { contextUsage, sessionFile, ...expected } = session.getSessionStats();
   assert.deepEqual(cache.read(session, null, 6000), { ...expected, timing:sessionTiming(manager.getBranch(), null, 6000) });
+});
+
+test('an interrupted branch can gain messages and a closing marker without keeping stale cached timing', () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  let scans = 0;
+  const session = { sessionManager:manager, sessionId:manager.getSessionId(), getContextUsage() {},
+    getSessionStats() { scans++; return AgentSession.prototype.getSessionStats.call(this); } };
+  const cache = new SessionMetricsCache(), first = run('first'), next = run('next', 3000);
+  mark(manager, first);
+  manager.appendMessage(reply());
+  finish(manager, first);
+  mark(manager, next);
+  const question = manager.appendMessage(user());
+  manager.appendMessage(reply());
+  finish(manager, next);
+  cache.read(session, null);
+  manager.branch(question);
+  assert.equal(cache.read(session, null).timing.durationMs, null);
+  cache.read(session, null);
+  assert.equal(scans, 2, 'unchanged interrupted histories still use the cache');
+  manager.appendMessage(reply());
+  const appended = cache.read(session, null, 4000);
+  assert.deepEqual(appended.timing, sessionTiming(manager.getBranch(), null, 4000));
+  assert.equal(appended.timing.latestRun.outputTokens, 5);
+  finish(manager, next);
+  const closed = cache.read(session, null, 5000);
+  assert.deepEqual(closed.timing, sessionTiming(manager.getBranch(), null, 5000));
+  assert.equal(closed.timing.durationMs, 1000);
+  assert.equal(closed.tokens.total, 138, 'all branches contribute once to the SDK session total');
 });
 
 test('missing start records never charge the previous run to a new live request', () => {

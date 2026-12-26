@@ -10,6 +10,7 @@ import { pluginTasks, runPluginMutationInBackground } from '../packages/ui/src/p
 import { gitTasks, OPEN_COMMIT_DIALOG_EVENT, runCreateWorktreeInBackground, runDeliveryPushInBackground, runDraftPrInBackground, runGitCommitInBackground, runGitPushOnlyInBackground } from '../packages/ui/src/gitTasks.ts';
 import { mcpTasks, runMcpRemoveInBackground, runMcpSaveInBackground } from '../packages/ui/src/mcpTasks.ts';
 import { cloudSyncTasks, OPEN_BACKUP_SETTINGS_EVENT, runCloudSyncInBackground } from '../packages/ui/src/cloudSyncTasks.ts';
+import { sameCloudSyncDestination } from '../packages/shared/src/cloudSync.ts';
 
 function clearNotices() {
 	for (const notice of operationFeedback.getSnapshot()) operationFeedback.dismiss(notice.id);
@@ -867,6 +868,7 @@ function mountCloudSyncPanel() {
 			if (specifier === '../store') return { useChatStore: Object.assign((select) => select(useChatStore.getState()), { getState: () => useChatStore.getState(), setState: (...a) => useChatStore.setState(...a) }) };
 			if (specifier === '../i18n') return { useT: () => ({ t: (key) => key, locale: 'zh-CN' }) };
 			if (specifier === '../cloudSyncTasks') return { cloudSyncTasks, runCloudSyncInBackground };
+			if (specifier === '@pidesktop/shared/cloudSync') return { sameCloudSyncDestination };
 			if (specifier === '../operationFeedback') return { operationFeedback };
 			if (specifier === '../dateFormat') return { formatDate: (value) => String(value) };
 			if (specifier === './modelSettingsPanel.css') return {};
@@ -926,6 +928,59 @@ test('CloudSyncPanel auto-expands on background error, presents locally only whi
 	assert.equal(operationFeedback.isPresentedLocally(cloudSyncTasks.noticeId), false);
 	unmount();
 	assert.ok(operationFeedback.getSnapshot().find((n) => n.id === cloudSyncTasks.noticeId), 'unmounting while collapsed does not swallow unseen error toast');
+});
+
+test('CloudSyncPanel offers a validated backup with no timestamp but never offers metadata alone', async (t) => {
+	const restored = [];
+	let info = { revision: 'undated', uploadedAt: null, size: 156, providers: 1, models: 2, credentials: 0 };
+	const bridge = installCloudSyncBridge({
+		inspectCloudSyncBackup: async () => info,
+		async restoreCloudSyncBackup(revision) { restored.push(revision); return info; },
+	});
+	const refresh = async () => {};
+	useChatStore.setState({ refreshModelProviders: refresh, refreshModels: refresh, refreshProviderAuth: refresh });
+	const { render, unmount } = mountCloudSyncPanel();
+	t.after(unmount);
+	const confirm = () => render().find(n => n.props?.['data-action'] === 'cloud-sync-restore');
+	await cloudSyncTasks.preview(bridge);
+	assert.equal(cloudSyncTasks.getSnapshot().lastFeedback, null);
+	assert.equal(confirm()?.props.disabled, false);
+	assert.equal(render().some(n => n.props?.children === 'settings.cloudSyncRemoteAt'), false);
+	confirm().props.onClick();
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(restored, ['undated']);
+	info = { revision: null, uploadedAt: '2026-10-01T00:00:00Z' };
+	await cloudSyncTasks.preview(bridge);
+	assert.equal(cloudSyncTasks.getSnapshot().remote, null);
+	assert.equal(confirm(), undefined);
+});
+
+test('CloudSyncPanel cannot send to a previously saved destination while displaying a different one', async t => {
+	const config = { kind: 'webdav', autoSync: true, remotePath: 'backup.json',
+		webdav: { url: 'https://example.invalid/dav', username: 'fixture', hasPassword: true } };
+	const bridge = installCloudSyncBridge({
+		getCloudSyncState: async () => ({ configured: true, config }),
+		inspectCloudSyncBackup: async () => ({ revision: 'first', uploadedAt: null, size: 100 }),
+		saveCloudSyncConfig: async draft => ({ configured: true, config: { ...config, remotePath: draft.remotePath } }),
+	});
+	const { render, unmount } = mountCloudSyncPanel();
+	t.after(unmount);
+	const button = action => render().find(n => n.props?.['data-action'] === 'cloud-sync-' + action);
+	render();
+	await new Promise(resolve => setImmediate(resolve));
+	render();
+	assert.equal(button('upload').props.disabled, false);
+	await cloudSyncTasks.preview(bridge);
+	const path = render().find(n => n.type === 'input' && n.props.value === 'backup.json');
+	path.props.onChange({ target: { value: 'new.json' } });
+	for (const action of ['upload', 'download', 'restore']) assert.ok(!button(action) || button(action).props.disabled, action);
+	button('save').props.onClick();
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(button('upload').props.disabled, false);
+	assert.equal(button('download').props.disabled, false);
+	assert.equal(button('restore'), undefined);
+	render().find(n => n.props?.['data-kind'] === 's3').props.onClick();
+	assert.equal(button('upload').props.disabled, true);
 });
 
 test('CloudSyncPanel inline restore retry only previews the replacement until it is confirmed', async (t) => {

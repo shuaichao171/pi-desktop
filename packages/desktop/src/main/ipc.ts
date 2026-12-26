@@ -1785,8 +1785,14 @@ export function registerIpc(options: {
 	handleRendererInvoke(MANAGEMENT_FEATURE_CHANNELS.getProjectDefaults, (event) => agentFor(event).getProjectDefaults());
 	handleRendererInvoke(MANAGEMENT_FEATURE_CHANNELS.saveProjectDefaults, (event, request: Parameters<typeof agentService.saveProjectDefaults>[0]) => agentFor(event).saveProjectDefaults(request));
 	handleRendererInvoke(MANAGEMENT_FEATURE_CHANNELS.queryProviderUsage, (event, provider: string) => agentFor(event).queryProviderUsage(provider));
-	handleRendererInvoke(MANAGEMENT_FEATURE_CHANNELS.saveProviderUsageQuery, (event, request: Parameters<typeof agentService.saveProviderUsageQuery>[0]) => agentFor(event).saveProviderUsageQuery(request));
-	handleRendererInvoke(MANAGEMENT_FEATURE_CHANNELS.resetProvider, (event, provider: string) => agentFor(event).resetProvider(provider));
+	handleRendererInvoke(MANAGEMENT_FEATURE_CHANNELS.saveProviderUsageQuery, async (event, request: Parameters<typeof agentService.saveProviderUsageQuery>[0]) => {
+		await agentFor(event).saveProviderUsageQuery(request);
+		cloudSync?.service.onProviderDatabaseChanged();
+	});
+	handleRendererInvoke(MANAGEMENT_FEATURE_CHANNELS.resetProvider, async (event, provider: string) => {
+		await agentFor(event).resetProvider(provider);
+		cloudSync?.service.onProviderDatabaseChanged();
+	});
 	handleRendererInvoke(IPC_CHANNELS.personalizationRead, (event) => {
 		requireTrustedSender(event);
 		return agentFor(event).getPersonalization();

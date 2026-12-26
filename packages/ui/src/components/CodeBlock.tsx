@@ -1,5 +1,6 @@
-import { isValidElement, useContext, useId, useMemo, useState, type ReactNode } from 'react';
+import { isValidElement, useContext, useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { TranscriptSearchContext } from '../transcriptSearch';
+import { findRegExp } from '../transcriptFind';
 import { useHighlighter } from '../codeHighlighter';
 import { useWorkerHighlight, WORKER_HIGHLIGHT_LINE_LIMIT } from '../codeHighlightWorkerPool';
 import { StreamingContentContext } from '../streamingContent';
@@ -49,13 +50,19 @@ export function CodeBlock({ code, language, defaultCollapsed, openLineCount }: {
 	const source = useMemo(() => openLineCount === undefined ? code.replace(/\n$/, '') : code, [code, openLineCount]);
 	const lineCount = useMemo(() => openLineCount ?? (source ? source.split('\n').length : 0), [source, openLineCount]);
 	const isMermaid = (language ?? '').trim().toLowerCase() === 'mermaid';
-	const [view, setView] = useState<'chart' | 'source'>('chart');
+	const findQuery = useContext(TranscriptSearchContext).trim();
+	const findExpands = Boolean(findRegExp(findQuery)?.test(source));
+	// The index searches diagram source, not the generated SVG. Temporarily
+	// reveal that source without changing the view chosen before searching.
+	const [preferredView, setPreferredView] = useState<'chart' | 'source'>('chart');
+	const [searchView, setSearchView] = useState<'chart' | 'source'>('source');
+	useEffect(() => { if (isMermaid) setSearchView('source'); }, [findQuery, isMermaid]);
+	const view = findExpands ? searchView : preferredView;
+	const setView = findExpands ? setSearchView : setPreferredView;
 	const foldable = !isMermaid || view === 'source';
 	const autoCollapsed = shouldDefaultCollapse(source, lineCount);
 	const initialCollapsed = defaultCollapsed ?? autoCollapsed;
 	const [userCollapsed, setUserCollapsed] = useState<boolean | null>(null);
-	const findQuery = useContext(TranscriptSearchContext).trim().toLocaleLowerCase();
-	const findExpands = Boolean(findQuery && source.toLocaleLowerCase().includes(findQuery));
 	const collapsed = foldable && !findExpands && (userCollapsed ?? initialCollapsed);
 	const needsBody = foldable && !collapsed;
 	const streaming = useContext(StreamingContentContext);

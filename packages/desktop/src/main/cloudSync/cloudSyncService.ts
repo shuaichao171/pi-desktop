@@ -12,11 +12,12 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
+import { sameCloudSyncDestination } from '@pidesktop/shared/cloudSync';
 import { describeProviderDatabase, parseModelPrefsData } from '@pidesktop/shared/providerBackup';
 import type { UiCloudSyncBackupInfo, UiCloudSyncConfig, UiCloudSyncKind, UiCloudSyncRestoreResult, UiCloudSyncState, UiCloudSyncTestResult, UiCloudSyncUploadResult } from '@pidesktop/shared';
 import { testWebdavConnection, webdavDownload, webdavUpload, type WebdavTarget } from './webdav.ts';
 import { s3Download, s3Upload, testS3Connection, type CloudConnectionTest, type S3Target } from './s3.ts';
-import { createCloudSyncStore, DEFAULT_REMOTE_PATH, type CloudSyncStore, type StoredCloudSyncConfig } from './cloudSyncStore.ts';
+import { createCloudSyncStore, DEFAULT_REMOTE_PATH, isValidCloudSyncConfig, type CloudSyncStore, type StoredCloudSyncConfig } from './cloudSyncStore.ts';
 import { MAX_BACKUP_BYTES } from './responseBody.ts';
 
 const BACKUP_FORMAT = 'pi-desktop.provider-backup';
@@ -126,8 +127,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		return { kind: config.kind, autoSync: config.autoSync, remotePath };
 	};
 
-	const snapshotState = async (): Promise<UiCloudSyncState> => {
-		const config = await readConfig();
+	const stateFor = (config: StoredCloudSyncConfig | null): UiCloudSyncState => {
 		return {
 			configured: isConfigured(config),
 			config: toUiConfig(config),
@@ -139,12 +139,14 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 			},
 		};
 	};
+	const snapshotState = async (): Promise<UiCloudSyncState> => stateFor(await readConfig());
 
 	const persistStatus = async (patch: Partial<Pick<StoredCloudSyncConfig, 'lastUploadAt' | 'lastAutoSyncAt' | 'lastError'>>): Promise<void> => {
 		const config = await readConfig();
 		if (!config) return;
-		await store.write({ ...config, ...patch });
-		deps.onChanged(await snapshotState());
+		const next = { ...config, ...patch };
+		await store.write(next);
+		deps.onChanged(stateFor(next));
 	};
 
 	const normalizeRemotePath = (value: unknown): string => {
@@ -170,9 +172,9 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 			kind,
 			autoSync: draft.autoSync === true,
 			remotePath: normalizeRemotePath(draft.remotePath),
-			lastUploadAt: stored?.kind === kind ? stored.lastUploadAt : null,
-			lastAutoSyncAt: stored?.kind === kind ? stored.lastAutoSyncAt : null,
-			lastError: stored?.kind === kind ? stored.lastError : null,
+			lastUploadAt: null,
+			lastAutoSyncAt: null,
+			lastError: null,
 		};
 		if (kind === 'webdav') {
 			const webdav: Record<string, unknown> = isRecord(draft.webdav) ? draft.webdav : {};
@@ -351,10 +353,10 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		return runQueued(() => performUpload(reason, generation));
 	};
 
-	// Bind confirmation to the exact bytes without retaining credentials or
-	// exposing a reusable fingerprint of the backup to the renderer.
+	// Confirmation covers both the remote bytes and the local configuration
+	// being replaced, including edits from another window during download.
 	const revisionKey = randomBytes(32);
-	const backupRevision = (bytes: Uint8Array) => createHmac('sha256', revisionKey).update(bytes).digest('hex');
+	const backupRevision = (bytes: Uint8Array) => createHmac('sha256', revisionKey).update(String(databaseRevision)).update(':').update(bytes).digest('hex');
 
 	const inspect = (): Promise<UiCloudSyncBackupInfo> => runQueued(async () => {
 		const config = await readConfig();
@@ -374,13 +376,21 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		const { webdav, s3 } = resolveTarget(config!);
 		const downloaded = webdav ? await webdavDownload(webdav) : await s3Download(s3!);
 		if (!downloaded) throw new Error('云端没有备份可下载');
-		if (backupRevision(downloaded.bytes) !== revision) throw new Error('云端备份已更改，请重新预览并确认');
+		if (backupRevision(downloaded.bytes) !== revision) throw new Error('云端备份或本地配置已更改，请重新预览并确认');
+		const previousRevision = databaseRevision;
 		const envelope = parseEnvelope(downloaded.bytes, downloaded.lastModified);
 		const counts = await deps.agent.restoreProviderBackup({
 			modelsJson: envelope.files['models.json'],
 			authJson: envelope.files['auth.json'],
 			modelPrefsJson: envelope.files['model-prefs.json'],
 		});
+		// The old debounce timer must not upload the restored files back to
+		// the cloud. Keep a new edit made while the agent was finishing up.
+		if (previousRevision === databaseRevision) {
+			databaseRevision += 1;
+			cancelPendingAutoSync();
+			deps.onChanged(stateFor(config));
+		}
 		return { ...counts, uploadedAt: envelope.uploadedAt };
 	});
 
@@ -389,11 +399,23 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		async saveConfig(draft: UiCloudSyncConfig): Promise<UiCloudSyncState> {
 			// A pending change belongs to the old destination/settings. Invalidate
 			// both its timer and any configuration read still in flight.
+			const hadTimer = autoSyncTimer !== null;
 			cancelPendingAutoSync();
 			return runQueued(async () => {
 				const stored = await readConfig();
-				await store.write(mergeConfig(stored, draft));
-				const state = await snapshotState();
+				// Show the cancellation even when draft validation or writing fails.
+				if (hadTimer) deps.onChanged(stateFor(stored));
+				const next = mergeConfig(stored, draft);
+				// Never replace a working config with one that the store would
+				// immediately treat as a corrupt file on its next read.
+				if (!isValidCloudSyncConfig(next) || !isConfigured(next)) throw new Error('云同步配置无效，请检查连接信息和必填项');
+				if (stored && sameCloudSyncDestination(stored, next)) {
+					next.lastUploadAt = stored.lastUploadAt;
+					next.lastAutoSyncAt = stored.lastAutoSyncAt;
+					next.lastError = stored.lastError;
+				}
+				await store.write(next);
+				const state = stateFor(next);
 				deps.onChanged(state);
 				return state;
 			});
@@ -429,7 +451,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 						await performUpload('auto', generation);
 					}).catch((error) => { if (!(error instanceof AutoSyncCancelledError)) console.error('自动同步上传失败：', error); });
 				}, AUTO_SYNC_DEBOUNCE_MS);
-				deps.onChanged(await snapshotState());
+				deps.onChanged(stateFor(config));
 			})().catch((error) => { console.error('准备自动同步失败：', error); });
 		},
 		async dispose(): Promise<void> {

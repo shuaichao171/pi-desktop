@@ -61,6 +61,23 @@ export interface UiCloudSyncConfig {
   r2?: UiCloudSyncR2Config;
 }
 
+type CloudSyncDestination = Pick<UiCloudSyncConfig, 'kind' | 'remotePath'> & {
+  webdav?: Pick<UiCloudSyncWebdavConfig, 'url' | 'username'>;
+  s3?: Pick<UiCloudSyncS3Config, 'endpoint' | 'region' | 'bucket' | 'accessKeyId'>;
+  r2?: Pick<UiCloudSyncR2Config, 'accountId' | 'bucket' | 'accessKeyId'>;
+};
+
+/** An auto-sync toggle or a rotated password does not move the backup. */
+export function sameCloudSyncDestination(a: CloudSyncDestination, b: CloudSyncDestination): boolean {
+  if (a.kind !== b.kind || a.remotePath !== b.remotePath) return false;
+  switch (a.kind) {
+    case 'webdav': return a.webdav?.url === b.webdav?.url && a.webdav?.username === b.webdav?.username;
+    case 's3': return a.s3?.endpoint === b.s3?.endpoint && a.s3?.region === b.s3?.region
+      && a.s3?.bucket === b.s3?.bucket && a.s3?.accessKeyId === b.s3?.accessKeyId;
+    case 'r2': return a.r2?.accountId === b.r2?.accountId && a.r2?.bucket === b.r2?.bucket && a.r2?.accessKeyId === b.r2?.accessKeyId;
+  }
+}
+
 /** Result of a connection test; includes the remote backup's upload time when present. */
 export interface UiCloudSyncTestResult {
   ok: boolean;
@@ -70,7 +87,7 @@ export interface UiCloudSyncTestResult {
 
 /** Summary of the backup currently stored in the cloud. */
 export interface UiCloudSyncBackupInfo {
-  /** Opaque content identifier from a full preview, null for metadata-only checks or missing backups. */
+  /** Identifies the previewed backup and local revision, null for metadata-only checks or missing backups. */
   revision: string | null;
   /** ISO-8601 upload timestamp reported by the cloud copy; null when unknown. */
   uploadedAt: string | null;

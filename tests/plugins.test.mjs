@@ -180,6 +180,32 @@ test('catalog retains missing and version-mismatched packages without requesting
   assert.equal(catalog.warnings.length, 2);
 });
 
+test('npm packages configured in both scopes report the installed version of each copy independently', async t => {
+  const f = await fixture(t);
+  const source = 'npm:@example/duplicate@^1.0.0';
+  const install = async (base, version, description) => {
+    const dir = join(base, 'npm', 'node_modules', '@example', 'duplicate');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: '@example/duplicate', description, version }));
+  };
+  await install(f.agentDir, '1.2.0');
+  f.settingsManager.setPackages([source]);
+  f.settingsManager.setProjectPackages([source]);
+  await f.settingsManager.flush();
+  const states = async () => Object.fromEntries((await readPluginCatalog(f.services)).packages.map(pkg => [pkg.scope, pkg.installed]));
+  assert.deepEqual(await states(), { user: true, project: false });
+  const projectDir = join(f.cwd, '.pi');
+  await install(projectDir, '2.0.0');
+  assert.deepEqual(await states(), { user: true, project: false });
+  await install(projectDir, '1.1.0');
+  await install(f.agentDir, '2.0.0');
+  assert.deepEqual(await states(), { user: false, project: true });
+  await install(f.agentDir, '2.0.0', 'x'.repeat(70_000));
+  assert.deepEqual(await states(), { user: false, project: true }, 'large manifests still use their own installed version');
+  await writeFile(join(f.agentDir, 'npm', 'node_modules', '@example', 'duplicate', 'package.json'), '{ broken');
+  assert.deepEqual(await states(), { user: false, project: true });
+});
+
 test('malformed or unwritable settings produce errors instead of false mutation success', async (t) => {
   const f = await fixture(t);
   await writeFile(join(f.agentDir, 'settings.json'), '{ invalid');

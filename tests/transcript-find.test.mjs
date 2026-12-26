@@ -74,7 +74,22 @@ test('a folded turn keeps an sr-only data-find-omitted placeholder that disappea
     assert.ok(!expanded.includes('data-find-omitted'), 'an expanded turn drops the placeholder');
     assert.match(expanded, /aria-expanded="true"/, 'a tool-title hit expands the fold so the original is visible');
     assert.ok(expanded.includes('pd-turn-steps'), 'the process content mounts once expanded');
-    const { createToolOutputIndex } = await server.ssrLoadModule('/src/transcriptFind.ts');
+    const { createToolOutputIndex, transcriptFindMatches } = await server.ssrLoadModule('/src/transcriptFind.ts');
+    const process = { ...messages[1], id: 'process', order: 0.5, text: 'check **the** result', thinking: 'private thought' };
+    const history = [messages[0], process, messages[1]];
+    const entries = buildConversationTimeline(history, activities, runs);
+    const renderFind = query => {
+      const matches = transcriptFindMatches(entries, history, activities, query);
+      return renderToStaticMarkup(createElement(ConversationTurn, {
+        ...props(query), entry: entries.find(row => row.kind === 'turn'), messages: history,
+        findIds: new Set(matches.filter(match => match.kind === 'message').map(match => match.messageId)),
+        findTurnIds: new Set(matches.filter(match => match.kind === 'tool').map(match => match.turnId)),
+      }));
+    };
+    assert.match(renderFind('check the result'), /data-message-id="process"/, 'a match spanning inline Markdown opens the original process message');
+    for (const query of ['private thought', '**', '   ', 'done']) {
+      assert.match(renderFind(query), /data-find-omitted/, 'thinking, markup, whitespace and the visible answer do not force a disclosure');
+    }
     activities[0].detail = 'a'.repeat(13000) + 'TS2322 details TS2322';
     const hit = createToolOutputIndex('TS2322')(timeline, activities).at(1);
     const match = renderToStaticMarkup(createElement(ConversationTurn, { ...props(''), outputHit: hit }));

@@ -15,7 +15,7 @@ function parse(source: string): { name: string; constraint: string } {
   if (!match) throw new Error('仅支持标准 npm 包来源'); return { name: match[1], constraint: match[2] || 'latest' };
 }
 const configured = (services: PluginServices, scope: 'user' | 'project') => scopedSettings(services, scope).packages ?? [];
-async function installedVersion(path: string | undefined): Promise<string | null> {
+export async function installedVersion(path: string | undefined): Promise<string | null> {
   if (!path) return null;
   try {
     const raw = await readFile(join(path, 'package.json'), 'utf8');

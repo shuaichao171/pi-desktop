@@ -65,7 +65,7 @@ function safeError(error: unknown): string {
 	const code = object(error) && typeof error.code === 'number' ? ` (${error.code})` : '';
 	return `MCP 连接或调用失败${code}，请检查地址、程序、凭据引用和服务器状态`;
 }
-async function atomicWrite(path: string, value: ConfigFile): Promise<void> {
+async function atomicWrite(path: string, value: ConfigFile, beforeCommit: () => void): Promise<void> {
 	// Always apply the reader's byte limit to the exact representation written.
 	// A valid compact file near the cap can exceed it simply by adding indentation.
 	let contents = JSON.stringify(value, null, 2);
@@ -73,7 +73,12 @@ async function atomicWrite(path: string, value: ConfigFile): Promise<void> {
 	if (Buffer.byteLength(contents) > MAX_CONFIG_BYTES) throw new McpLocalError('MCP 配置超过 512 KiB');
 	await mkdir(dirname(path), { recursive: true });
 	const temp = `${path}.${randomUUID()}.tmp`;
-	try { const file = await open(temp, 'wx', 0o600); try { await file.writeFile(contents); await file.sync(); } finally { await file.close(); } await rename(temp, path); }
+	try {
+		const file = await open(temp, 'wx', 0o600);
+		try { await file.writeFile(contents); await file.sync(); } finally { await file.close(); }
+		beforeCommit();
+		await rename(temp, path);
+	}
 	finally { await rm(temp, { force: true }); }
 }
 
@@ -162,24 +167,31 @@ export class McpManager {
 	}
 	async save(request: UiMcpSaveRequest): Promise<UiMcpSnapshot> {
 		const owner = this.target(request), config = validateMcpConfig(request.config);
-		await this.enqueue(async () => {
-			const list = await this.configs(owner, request.scope), index = list.findIndex((server) => server.id === config.id);
-			if (index < 0) list.push(config); else list[index] = config;
-			if (list.length > 50) throw new McpLocalError('MCP 每个作用域最多保存 50 个服务器');
-			await atomicWrite(this.configPath(owner, request.scope), { version: 1, servers: list });
-			// A configuration change invalidates old credentials/tool schemas in all
-			// affected sessions. Reconnection always requires another explicit click.
-			for (const other of this.owners.values()) if (request.scope === 'user' || resolve(other.cwd) === resolve(owner.cwd)) await this.disconnectOwner(other, key(request.scope, config.id));
-		});
-		return this.snapshot(owner.sessionId);
+		return this.changeConfig(owner, request.scope, config.id, config);
 	}
 	async remove(request: UiMcpTarget): Promise<UiMcpSnapshot> {
-		const owner = this.target(request);
+		return this.changeConfig(this.target(request), request.scope, request.id);
+	}
+	private async changeConfig(owner: Owner, scope: McpScope, id: string, config?: UiMcpServerConfig): Promise<UiMcpSnapshot> {
+		// A reload can replace the extension while keeping both cwd and session ID.
+		const checkOwner = () => {
+			if (this.owner(owner.sessionId) !== owner) throw new McpLocalError('此会话已重新加载，请刷新后重试');
+			if (scope === 'project' && !owner.trusted) throw new McpLocalError('项目尚未受信任，无法管理或连接项目 MCP');
+		};
 		await this.enqueue(async () => {
-			const list = await this.configs(owner, request.scope);
-			await atomicWrite(this.configPath(owner, request.scope), { version: 1, servers: list.filter((config) => config.id !== request.id) });
-			for (const other of this.owners.values()) if (request.scope === 'user' || resolve(other.cwd) === resolve(owner.cwd)) await this.disconnectOwner(other, key(request.scope, request.id));
+			checkOwner();
+			const list = await this.configs(owner, scope), index = list.findIndex((server) => server.id === id);
+			checkOwner();
+			if (config) {
+				if (index < 0) list.push(config); else list[index] = config;
+			} else if (index >= 0) list.splice(index, 1);
+			if (list.length > 50) throw new McpLocalError('MCP 每个作用域最多保存 50 个服务器');
+			await atomicWrite(this.configPath(owner, scope), { version: 1, servers: list }, checkOwner);
+			// A configuration change invalidates old credentials/tool schemas in all
+			// affected sessions. Reconnection always requires another explicit click.
+			for (const other of this.owners.values()) if (scope === 'user' || resolve(other.cwd) === resolve(owner.cwd)) await this.disconnectOwner(other, key(scope, id));
 		});
+		checkOwner();
 		return this.snapshot(owner.sessionId);
 	}
 	private resolvedReferences(values?: Record<string, string>): Record<string, string> {

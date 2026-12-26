@@ -149,7 +149,8 @@ test('find wiring keeps folded turns findable: placeholders, turn rows and reset
 	const turn = readFileSync(new URL('../packages/ui/src/components/ConversationTurn.tsx', import.meta.url), 'utf8');
 	assert.ok(turn.includes('data-find-omitted'), 'folded turns render the sr-only omitted placeholder');
 	assert.ok(turn.includes('omittedFindText('), 'placeholder text comes from the shared pure helper');
-	assert.ok(turn.includes('toolFindText(tool)'), 'a tool-title hit expands the folded turn');
+	assert.ok(turn.includes('findTurnIds.has(entry.id)'), 'the turn consults the tool-title match index');
+	assert.ok(turn.includes('!findIds.has(reveal.id)'), 'temporary find jumps do not persist a manual disclosure choice');
 	assert.ok(turn.includes('data-turn-id={entry.id}'), 'turn sections expose a jumpable row id');
 	const find = readFileSync(new URL('../packages/ui/src/components/TranscriptFind.tsx', import.meta.url), 'utf8');
 	assert.ok(find.includes('focusRequest'), 'the bar re-focuses on rising focus requests');

@@ -16,6 +16,14 @@ test('find counts every rendered occurrence without matching Markdown destinatio
   assert.equal(after[2].key, matches[1].key, 'prepending history preserves the current occurrence key');
 });
 
+test('find uses the backslashes displayed in Windows paths without indexing hidden link destinations', () => {
+  const path = 'C:\\docs\\_draft\\.cache\\notes.md';
+  const message = { role: 'assistant', id: 'path', text: 'Open ' + path + ' or [notes](' + path + ')' };
+  assert.equal(searchableMessageText(message), 'Open ' + path + ' or notes');
+  assert.equal(findOccurrences([message], path).length, 1);
+  assert.equal(findOccurrences([message], 'docs_draft.cache').length, 0);
+});
+
 test('find follows rendered GFM deletion, tables, task lists and automatic links', () => {
   const find = (text, query) => findOccurrences([{ id: 'gfm', role: 'assistant', text }], query);
   assert.equal(find('~~old~~ new', 'old').length, 1);

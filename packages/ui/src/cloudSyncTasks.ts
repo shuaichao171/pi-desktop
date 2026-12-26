@@ -65,9 +65,9 @@ export const cloudSyncTasks = {
 			failureTitle: translate('settings.cloudSyncDownload'),
 			run: async () => {
 				const info = await bridge.inspectCloudSyncBackup();
-				return { value: info, feedback: info.uploadedAt === null ? translate('settings.cloudSyncNoBackup') : undefined };
+				return { value: info, feedback: info.revision ? undefined : translate('settings.cloudSyncNoBackup') };
 			},
-			onSuccess: (info) => { if (info.uploadedAt !== null) cloudSyncTasks.setRemote(info); },
+			onSuccess: (info) => { if (info.revision) cloudSyncTasks.setRemote(info); },
 		});
 	},
 	clearFeedback() {

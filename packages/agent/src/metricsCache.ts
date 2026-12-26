@@ -48,6 +48,9 @@ function totals(session: Session, entries: SessionEntry[]): UiSessionStats {
 /** A descendant is append-only only if its exact parent chain accounts for every new entry. */
 function additions(manager: SessionManager, old: Sample, count: number, leaf: string | null): SessionEntry[] | null {
 	if (count < old.count) return null;
+	// A branch can end between a run's start and finish. Its next messages or
+	// closing marker belong to that same run, whose start is no longer pending.
+	if (count > old.count && !old.liveId && old.timing.latestRun?.durationMs === null) return null;
 	const entries: SessionEntry[] = [];
 	for (let i = old.count; i < count; ++i) {
 		const entry = leaf && manager.getEntry(leaf);

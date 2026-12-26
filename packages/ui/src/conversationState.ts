@@ -3,6 +3,7 @@ import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown } from 'mdast-util-gfm';
 import { toHast } from 'mdast-util-to-hast';
 import { gfm } from 'micromark-extension-gfm';
+import { remarkWindowsPathEscapes } from './windowsPathEscapes.ts';
 
 export interface FindOccurrence { kind: 'message'; messageId: string; start: number; end: number; ordinal: number; key: string }
 export function searchableMessageText(message: Pick<UiMessage, 'text'> & Partial<Pick<UiMessage, 'role'>>): string {
@@ -16,6 +17,7 @@ export function searchableMessageText(message: Pick<UiMessage, 'text'> & Partial
 	};
 	// Match react-markdown's GFM → HAST path, including the actual block separators.
 	const tree = fromMarkdown(message.text, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] });
+	remarkWindowsPathEscapes()(tree, message.text);
 	return read(toHast(tree, { allowDangerousHtml: true }));
 }
 export function findOccurrences(messages: (Pick<UiMessage, 'id' | 'text'> & Partial<Pick<UiMessage, 'role'>>)[], query: string): FindOccurrence[] {

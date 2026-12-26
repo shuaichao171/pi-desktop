@@ -171,7 +171,7 @@ export function statsPage(entries: SessionEntry[], live: UiConversationRun | nul
 					if (measured(clock.durationMs)) step.durationMs = clock.durationMs;
 					if (measured(clock.firstTokenMs)) step.firstTokenMs = clock.firstTokenMs;
 				}
-				if (message.api !== 'acp') charge(turn, step, entry);
+				charge(turn, step, entry);
 				append(turn, step);
 			} else if (message.role === 'toolResult') {
 				const step: UiStatsStep = { kind: 'tool', label: toolName(message.toolName), error: message.isError };

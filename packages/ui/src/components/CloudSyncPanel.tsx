@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { UiCloudSyncConfig, UiCloudSyncKind, UiCloudSyncState } from '@pidesktop/shared';
+import { sameCloudSyncDestination } from '@pidesktop/shared/cloudSync';
 import { useChatStore } from '../store';
 import { useT, type Locale } from '../i18n';
 import { cloudSyncTasks, runCloudSyncInBackground } from '../cloudSyncTasks';
@@ -179,6 +180,8 @@ export function CloudSyncPanel({ disabled }: { disabled: boolean }) {
 	};
 
 	const locked = disabled || !bridge || busy !== null;
+	const destinationChanged = Boolean(stored && !sameCloudSyncDestination(stored, buildConfig()));
+	const transferDisabled = locked || !state?.configured || destinationChanged;
 	const inputProps = { disabled: locked, autoComplete: 'off' as const };
 	const status = state?.status;
 	const summaryMeta = state?.configured
@@ -217,12 +220,13 @@ export function CloudSyncPanel({ disabled }: { disabled: boolean }) {
 			<div className="pd-cloud-sync-actions">
 				<button type="button" data-action="cloud-sync-test" className="pd-btn pd-model-settings-button" disabled={locked} onClick={() => void test()}>{busy === 'test' ? t('settings.cloudSyncTesting') : t('settings.cloudSyncTest')}</button>
 				<button type="button" data-action="cloud-sync-save" className="pd-btn is-primary pd-settings-primary" disabled={locked} onClick={() => void save()}>{busy === 'save' ? t('personalization.saving') : t('settings.cloudSyncSave')}</button>
-				<button type="button" data-action="cloud-sync-upload" className="pd-btn pd-model-settings-button" disabled={locked || !state?.configured} onClick={() => void upload()}>{busy === 'upload' ? t('settings.cloudSyncUploading') : t('settings.cloudSyncUpload')}</button>
-				<button type="button" data-action="cloud-sync-download" className="pd-btn pd-model-settings-button" disabled={locked || !state?.configured} onClick={() => { if (bridge) void cloudSyncTasks.preview(bridge); }}>{busy === 'download' ? t('settings.cloudSyncDownloading') : t('settings.cloudSyncDownload')}</button>
+				<button type="button" data-action="cloud-sync-upload" className="pd-btn pd-model-settings-button" disabled={transferDisabled} onClick={() => void upload()}>{busy === 'upload' ? t('settings.cloudSyncUploading') : t('settings.cloudSyncUpload')}</button>
+				<button type="button" data-action="cloud-sync-download" className="pd-btn pd-model-settings-button" disabled={transferDisabled} onClick={() => { if (bridge) void cloudSyncTasks.preview(bridge); }}>{busy === 'download' ? t('settings.cloudSyncDownloading') : t('settings.cloudSyncDownload')}</button>
 			</div>
-			{remote && remote.uploadedAt !== null && (
+			{destinationChanged && <p className="pd-settings-hint">{t('personalization.unsaved')}</p>}
+			{remote?.revision && !destinationChanged && (
 				<div className="pd-cloud-sync-remote" role="region" aria-label={t('settings.cloudSyncDownload')}>
-					<p className="pd-cloud-sync-remote-time">{t('settings.cloudSyncRemoteAt', { time: formatTime(remote.uploadedAt, locale) })}</p>
+					{remote.uploadedAt && <p className="pd-cloud-sync-remote-time">{t('settings.cloudSyncRemoteAt', { time: formatTime(remote.uploadedAt, locale) })}</p>}
 					<p className="pd-cloud-sync-remote-meta">{t('settings.cloudSyncCounts', { providers: dash(remote.providers), models: dash(remote.models), credentials: dash(remote.credentials) })}{remote.size !== null ? ` · ${formatSize(remote.size)}` : ''}{remote.appVersion ? ` · v${remote.appVersion}` : ''}</p>
 					<p className="pd-settings-hint">{t('settings.cloudSyncRestoreConfirm')}</p>
 					<p className="pd-settings-hint">{t('settings.cloudSyncRestoreHint')}</p>
