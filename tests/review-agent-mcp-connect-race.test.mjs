@@ -8,8 +8,8 @@ import { McpManager } from '../packages/agent/src/mcpManager.ts';
 
 const fixturePath = fileURLToPath(new URL('./fixtures/mcp/stdio-server.mjs', import.meta.url));
 
-for (const action of ['disconnect', 'disable', 'dispose']) {
-  test(`MCP ${action} during final config validation cannot reactivate tools`, { timeout: 10_000 }, async t => {
+for (const action of ['disconnect', 'disable', 'dispose', 'reconnect']) {
+  test(`MCP ${action} during final config validation cannot reactivate stale tools`, { timeout: 10_000 }, async t => {
     const root = await mkdtemp(join(tmpdir(), 'pi-mcp-connect-race-'));
     const cwd = join(root, 'workspace');
     await mkdir(cwd);
@@ -44,14 +44,24 @@ for (const action of ['disconnect', 'disable', 'dispose']) {
     const connecting = manager.connect(target);
     const outcome = connecting.then(value => ({ value }), error => ({ error }));
     await paused.promise;
-    let disposing;
+    let disposing, retry;
     if (action === 'dispose') disposing = manager.disposeOwner('session');
     else if (action === 'disable') await manager.save({ ...target, config: { ...config, enabled: false } });
-    else await manager.disconnect(target);
+    else {
+      await manager.disconnect(target);
+      if (action === 'reconnect') retry = manager.connect(target);
+    }
     resume.resolve();
     const result = await outcome;
     await disposing;
 
+    if (retry) {
+      const [server] = (await retry).servers;
+      assert.equal(server.status, 'connected', 'a new explicit connect must not join the cancelled operation');
+      assert.equal(server.tools.length, 1);
+      assert.deepEqual(active, ['read', server.tools[0].registeredName]);
+      return;
+    }
     assert.equal(tools.size, 0, 'cancelled connections must not register stale tool definitions');
     assert.deepEqual(active, ['read']);
     if (action !== 'dispose') {

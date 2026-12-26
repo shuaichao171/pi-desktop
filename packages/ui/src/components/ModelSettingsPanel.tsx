@@ -98,6 +98,16 @@ function connectionIdentity(provider: UiModelProvider): string {
 	return JSON.stringify([provider.name, provider.baseUrl, provider.api, [...(provider.headerNames ?? [])].sort(), provider.useSystemProxy]);
 }
 
+/** A catalog refresh can replace a connection or a model while its dialog is open. */
+function sameCatalogTarget(original: UiModelProvider, current: UiModelProvider | undefined, modelId?: string): current is UiModelProvider {
+	if (!current || current.provider !== original.provider || current.custom !== original.custom || connectionIdentity(current) !== connectionIdentity(original)) return false;
+	if (!modelId) return true;
+	const before = original.models.find(model => model.id === modelId);
+	const now = current.models.find(model => model.id === modelId);
+	return Boolean(before && now && modelsEditable(current) && configModelIds(current).has(modelId)
+		&& JSON.stringify(serializeModel(before)) === JSON.stringify(serializeModel(now)));
+}
+
 function modelSize(value: number): string {
 	if (!Number.isFinite(value) || value <= 0) return '—';
 	return value >= 1_000_000 ? `${Number((value / 1_000_000).toFixed(1))}M` : value >= 1000 ? `${Number((value / 1000).toFixed(1))}K` : String(value);
@@ -398,7 +408,7 @@ export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftSta
 	const [search, setSearch] = useState('');
 	const [modelSearch, setModelSearch] = useState('');
 	const [editor, setEditor] = useState<SettingsEditor | null>(initialTarget?.kind === 'add-provider' ? { kind: 'templates' } : null);
-	const [confirmRemove, setConfirmRemove] = useState<{ kind: 'provider'; provider: UiModelProvider } | { kind: 'reset'; provider: UiModelProvider } | { kind: 'model'; model: string } | null>(null);
+	const [confirmRemove, setConfirmRemove] = useState<{ kind: 'provider'; provider: UiModelProvider } | { kind: 'reset'; provider: UiModelProvider } | { kind: 'model'; provider: UiModelProvider; model: string } | null>(null);
 	const [usageQueryTarget, setUsageQueryTarget] = useState<UiModelProvider | null>(null);
 	const [pending, setPending] = useState(false);
 	const pendingRef = useRef(false);
@@ -413,21 +423,25 @@ export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftSta
 	const [credentialRevision, setCredentialRevision] = useState(0);
 	const [modelTests, setModelTests] = useState<Record<string, { requestId: string; status: 'busy' | 'ok' | 'error'; message: string }>>({});
 	const activeTestIds = useRef<Set<string>>(new Set());
-	useEffect(() => {
+	useLayoutEffect(() => {
+		// Test results belong to the connection and credential snapshot that started them.
 		const ids = activeTestIds.current;
-		return () => { const current = useChatStore.getState().bridge; for (const id of ids) void current?.cancelProviderModelTest(id); };
-	}, []);
+		setModelTests(previous => Object.keys(previous).length ? {} : previous);
+		return () => {
+			for (const id of ids) void bridge?.cancelProviderModelTest(id)?.catch(() => {});
+			ids.clear();
+		};
+	}, [bridge, cwd, providers, providerAuth]);
 	async function runModelTest(provider: string, model: string) {
-		const activeBridge = useChatStore.getState().bridge;
+		if (!bridge || bridge !== useChatStore.getState().bridge) return;
 		const key = `${provider}/${model}`;
 		const active = modelTests[key];
-		if (active?.status === 'busy') { void activeBridge?.cancelProviderModelTest(active.requestId); return; }
-		if (!activeBridge) return;
+		if (active?.status === 'busy') { void bridge.cancelProviderModelTest(active.requestId)?.catch(() => {}); return; }
 		const requestId = crypto.randomUUID();
 		activeTestIds.current.add(requestId);
 		setModelTests((previous) => ({ ...previous, [key]: { requestId, status: 'busy', message: t('settings.modelTestRunning') } }));
 		try {
-			const result = await activeBridge.testProviderModel({ requestId, provider, model });
+			const result = await bridge.testProviderModel({ requestId, provider, model });
 			setModelTests((previous) => previous[key]?.requestId === requestId ? { ...previous, [key]: result.ok ? { requestId, status: 'ok', message: t('settings.modelTestOk', { ms: result.elapsedMs }) } : { requestId, status: 'error', message: result.error ?? t('settings.modelTestFailed') } } : previous);
 		} catch (reason) {
 			setModelTests((previous) => previous[key]?.requestId === requestId ? { ...previous, [key]: { requestId, status: 'error', message: reason instanceof Error ? reason.message : String(reason) } } : previous);
@@ -510,7 +524,7 @@ export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftSta
 	const setupAuth = setupProvider ? authByProvider.get(setupProvider.provider) ?? { provider: setupProvider.provider, configured: configured(setupProvider), supportsApiKey: setupProvider.custom && setupProvider.editable } : undefined;
 	const editProvider = editor?.kind === 'edit' ? providers.find((item) => item.provider === editor.provider) : undefined;
 	const editAuth = editProvider ? authByProvider.get(editProvider.provider) ?? { provider: editProvider.provider, configured: configured(editProvider), supportsApiKey: editProvider.custom && editProvider.editable } : undefined;
-	const removalProvider = confirmRemove?.kind === 'provider' ? confirmRemove.provider : selected;
+	const removalProvider = confirmRemove?.provider;
 	const filteredModels = selected?.models.filter((item) => `${item.id} ${item.name}`.toLocaleLowerCase().includes(modelSearch.trim().toLocaleLowerCase())) ?? [];
 	const availableIds = new Set(availableModels.map((item) => `${item.provider}/${item.id}`));
 	const disabledIds = new Set(selected?.disabledModels ?? []);
@@ -593,9 +607,8 @@ export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftSta
 	async function saveModel(value: UiCustomProviderModel): Promise<boolean> {
 		if (!canChange || editor?.kind !== 'model') return false;
 		const current = latestProvider(editor.provider.provider);
-		if (!current) { setError(t('settings.modelCatalogChanged')); return false; }
 		const originalId = editor.model?.id;
-		if (originalId && !current.models.some((item) => item.id === originalId)) { setError(t('settings.modelCatalogChanged')); return false; }
+		if (!sameCatalogTarget(editor.provider, current, originalId) || !modelsEditable(current)) { setError(t('settings.modelCatalogChanged')); return false; }
 		if (current.models.some((item) => item.id === value.id && item.id !== originalId)) { setError(t('settings.customModelDuplicate')); return false; }
 		const request: UiSaveProviderModelsRequest = { provider: current.provider, upsert: [value], ...(originalId && originalId !== value.id ? { remove: [originalId] } : {}) };
 		if (!await run(() => saveProviderModels(request), 'settings.customModelSaved')) return false;
@@ -614,7 +627,7 @@ export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftSta
 	async function saveImport(request: UiSaveCustomProviderRequest) {
 		if (!canChange || editor?.kind !== 'discover') return false;
 		const current = latestProvider(editor.provider.provider);
-		if (!current) { setError(t('settings.modelCatalogChanged')); return false; }
+		if (!sameCatalogTarget(editor.provider, current)) { setError(t('settings.modelCatalogChanged')); return false; }
 		const originalIds = new Set(editor.provider.models.map((item) => item.id));
 		const currentIds = new Set(current.models.map((item) => item.id));
 		const additions = request.models.filter((item) => !originalIds.has(item.id) && !currentIds.has(item.id));
@@ -624,6 +637,11 @@ export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftSta
 	}
 	async function confirmRemoval() {
 		if (!removalProvider || !canChange || !confirmRemove) return;
+		const current = latestProvider(removalProvider.provider);
+		if (!sameCatalogTarget(removalProvider, current, confirmRemove.kind === 'model' ? confirmRemove.model : undefined)
+			|| (confirmRemove.kind === 'provider' && !current.editable) || (confirmRemove.kind === 'reset' && !current.resettable)) {
+			setError(t('settings.modelCatalogChanged')); return;
+		}
 		if (confirmRemove.kind === 'provider') {
 			if (await run(() => removeProvider(removalProvider.provider), 'settings.providerRemoved')) { resetDrafts(); setSelectedId(''); }
 		} else if (confirmRemove.kind === 'reset') {
@@ -632,8 +650,7 @@ export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftSta
 			// keeps the reset provider in the configured group until the next change.
 			if (await run(() => resetProviderStore(removalProvider.provider), 'settings.providerResetDone')) { resetDrafts(); setSelectedId(''); }
 		} else {
-			const current = latestProvider(removalProvider.provider);
-			if (!current || current.models.length < 2) { setError(t('settings.customModelLast')); return; }
+			if (current.models.length < 2) { setError(t('settings.customModelLast')); return; }
 			if (await run(() => saveProviderModels({ provider: current.provider, remove: [confirmRemove.model] }), 'settings.customModelRemoved')) setConfirmRemove(null);
 		}
 	}
@@ -680,7 +697,7 @@ export function ModelSettingsPanel({ initialTarget, renderCredential, onDraftSta
 									<div className="pd-model-settings-model-tools">
 										{!current && <HoverTooltip title={t('settings.customModelUse')}><button type="button" data-action="use-model" className="pd-icon-button" disabled={!canChange || !available} aria-label={`${t('settings.customModelUse')} ${item.name || item.id}`} onClick={() => navigate(() => { void run(() => setModel(item.provider, item.id)); })}><Icon name="check" width="15" height="15" /></button></HoverTooltip>}
 									{selectedModelsEditable && selectedConfigIds.has(item.id) && <><HoverTooltip title={t('settings.customModelEdit')}><button type="button" data-action="edit-model" className="pd-icon-button" disabled={!canChange} aria-label={`${t('settings.customModelEdit')} ${item.name || item.id}`} onClick={() => openEditor({ kind: 'model', provider: selected, model: item })}><Icon name="pencil" width="15" height="15" /></button></HoverTooltip>
-											<HoverTooltip title={t(selected.models.length < 2 ? 'settings.customModelLast' : 'settings.customModelRemove')}><button type="button" data-action="remove-model" className="pd-icon-button is-danger" disabled={!canChange || selected.models.length < 2} aria-label={`${t('settings.customModelRemove')} ${item.name || item.id}`} onClick={() => navigate(() => setConfirmRemove({ kind: 'model', model: item.id }))}><Icon name="trash" width="15" height="15" /></button></HoverTooltip></>}
+											<HoverTooltip title={t(selected.models.length < 2 ? 'settings.customModelLast' : 'settings.customModelRemove')}><button type="button" data-action="remove-model" className="pd-icon-button is-danger" disabled={!canChange || selected.models.length < 2} aria-label={`${t('settings.customModelRemove')} ${item.name || item.id}`} onClick={() => navigate(() => setConfirmRemove({ kind: 'model', provider: selected, model: item.id }))}><Icon name="trash" width="15" height="15" /></button></HoverTooltip></>}
 											<HoverTooltip title={t(testState?.status === 'busy' ? 'settings.modelTestCancel' : 'settings.modelTest')}><button type="button" data-action="test-model" className="pd-icon-button" disabled={!bridge} aria-busy={testState?.status === 'busy'} aria-label={`${t(testState?.status === 'busy' ? 'settings.modelTestCancel' : 'settings.modelTest')} ${item.name || item.id}`} onClick={() => { void runModelTest(item.provider, item.id); }}><Icon name={testState?.status === 'busy' ? 'loader' : 'spark'} width="15" height="15" /></button></HoverTooltip>
 									</div>
 									<label className="pd-model-switch" title={t(current ? 'settings.modelDisableCurrent' : 'settings.modelShowInPicker')}><input type="checkbox" role="switch" data-action="toggle-model" checked={!disabledIds.has(item.id)} disabled={!canChange || current} aria-label={`${t('settings.modelShowInPicker')} ${item.name || item.id}`} onChange={(event) => { const checked = event.target.checked; navigate(() => { void run(() => setModelEnabled(selected.provider, item.id, checked)); }); }} /><span className="pd-model-switch-track" aria-hidden="true"><span className="pd-model-switch-thumb" /></span></label>

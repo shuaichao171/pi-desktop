@@ -27,6 +27,103 @@ function config(id, args = []) { return { id, name: `Server ${id}`, enabled: tru
 function target(f, id, scope = 'user', sessionId = 'session-one') { return { cwd: f.cwd, sessionId, scope, id }; }
 const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
+for (const [reason, fields, expected] of [
+  ['blank display names', { name: '   ' }, /配置无效/],
+  ['overlong encoded URLs', { transport: 'http', url: 'https://example.invalid/' + '路'.repeat(500) }, /HTTP 地址无效/],
+  ['sparse argument arrays', { args: new Array(1) }, /参数无效/],
+]) test(`MCP rejects ${reason} without making an existing file unreadable`, async t => {
+  const f = await fixture(t);
+  await owner(f.manager, f.cwd, 'session-one');
+  const request = target(f, 'kept'), server = config('kept');
+  await f.manager.save({ ...request, config: server });
+  const path = join(f.agentDir, 'mcp-servers.json'), before = await readFile(path);
+  await assert.rejects(f.manager.save({ ...request, config: { ...server, ...fields } }), expected);
+  assert.equal((await readFile(path)).equals(before), true, 'invalid data must be rejected before replacing the file');
+  assert.equal((await f.manager.snapshot(request.sessionId)).servers[0].name, server.name);
+});
+
+test('MCP enforces the read limit on the actual serialized bytes, including after removal', async t => {
+  const f = await fixture(t);
+  await owner(f.manager, f.cwd, 'session-one');
+  const request = target(f, 'large'), max = 512 * 1024;
+  const path = join(f.agentDir, 'mcp-servers.json');
+  const server = { ...config('large'), args: [...Array(63).fill('x'.repeat(8192)), ''] };
+  const value = { version: 1, servers: [server] };
+  server.args[63] = 'y'.repeat(max - Buffer.byteLength(JSON.stringify(value)) - 16);
+  assert.ok(Buffer.byteLength(JSON.stringify(value, null, 2)) > max);
+  const saved = await f.manager.save({ ...request, config: server });
+  assert.deepEqual(saved.servers[0].args, server.args);
+  assert.ok((await readFile(path)).length <= max);
+  await f.manager.remove(target(f, 'absent'));
+  const before = await readFile(path);
+  await assert.rejects(f.manager.save({ ...target(f, 'extra'), config: config('extra') }), /512 KiB/);
+  assert.deepEqual(await readFile(path), before);
+});
+
+test('failed MCP tests release their temporary connections', async t => {
+  const f = await fixture(t);
+  await owner(f.manager, f.cwd, 'session-one');
+  const request = target(f, 'missing');
+  await f.manager.save({ ...request, config: { ...config('missing'), command: join(f.root, 'missing-executable') } });
+  await assert.rejects(f.manager.test(request), /MCP/);
+  const state = f.manager.owners.get(request.sessionId);
+  assert.equal(state.operations.size, 0);
+  assert.equal(state.connections.size, 0);
+});
+
+test('a late MCP call failure cannot overwrite a disconnect or a replacement connection', async t => {
+  const f = await fixture(t), first = await owner(f.manager, f.cwd, 'session-one');
+  const request = target(f, 'echo');
+  await f.manager.save({ ...request, config: config('echo') });
+  for (const reconnect of [false, true]) {
+    const snapshot = await f.manager.connect(request);
+    const tool = snapshot.servers[0].tools[0].registeredName;
+    const pending = Promise.withResolvers();
+    f.manager.owners.get(request.sessionId).connections.get('user:echo').client.callTool = () => pending.promise;
+    const result = first.invoke(tool, { text: 'slow' });
+    await f.manager.disconnect(request);
+    if (reconnect) await f.manager.connect(request);
+    pending.reject(new Error('old call ended'));
+    await assert.rejects(result, /MCP/);
+    const [current] = (await f.manager.snapshot(request.sessionId)).servers;
+    assert.equal(current.status, reconnect ? 'connected' : 'disconnected');
+    assert.equal(current.error, undefined);
+    assert.equal(current.tools.length, reconnect ? 1 : 0);
+  }
+});
+
+test('an MCP server closing during final validation is not published as connected', async t => {
+  const f = await fixture(t), first = await owner(f.manager, f.cwd, 'session-one');
+  const request = target(f, 'echo');
+  await f.manager.save({ ...request, config: config('echo') });
+  const configs = f.manager.configs.bind(f.manager);
+  let closed = false;
+  t.mock.method(f.manager, 'configs', async (session, scope) => {
+    const result = await configs(session, scope);
+    const pending = session.connections.get('user:echo');
+    if (!closed && pending) {
+      closed = true;
+      await pending.client.close();
+    }
+    return result;
+  });
+  await assert.rejects(f.manager.connect(request), /关闭/);
+  assert.equal(closed, true);
+  assert.equal((await f.manager.snapshot(request.sessionId)).servers[0].status, 'error');
+  assert.equal(first.tools.size, 0);
+  assert.deepEqual(first.active(), ['read', 'bash']);
+});
+
+test('MCP discovery cannot deactivate another extension tool with the same registered name', async t => {
+  const f = await fixture(t), first = await owner(f.manager, f.cwd, 'session-one');
+  const request = target(f, 'echo'), conflict = mcpToolName('user', 'echo', 'echo.test');
+  first.tools.set(conflict, { name: conflict });
+  first.pi.setActiveTools(['read', conflict]);
+  await f.manager.save({ ...request, config: config('echo') });
+  await assert.rejects(f.manager.connect(request), /冲突/);
+  assert.deepEqual(first.active(), ['read', conflict]);
+});
+
 test('stdio tools register into a specific session, calls execute, disable/disconnect prevent calls and owned processes exit', async t => {
   const f = await fixture(t), first = await owner(f.manager, f.cwd, 'session-one'), second = await owner(f.manager, f.cwd, 'session-two');
   const pidPath = join(f.root, 'pid.json'), server = config('echo', ['tree', pidPath]);

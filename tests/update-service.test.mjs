@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { registerHooks } from 'node:module';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 
 const updater = new EventEmitter();
 const feedConfigurations = [];
@@ -29,13 +29,20 @@ registerHooks({
 });
 const { updateService } = await import('../packages/desktop/src/main/updateService.ts');
 
+function fakeLayout(prefix, installed = true) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const names = installed ? ['Pi Desktop.exe', 'Uninstall Pi Desktop.exe'] : ['Pi Desktop.exe'];
+  for (const name of names) writeFileSync(join(dir, name), '');
+  after(() => {
+    for (const name of names) unlinkSync(join(dir, name));
+    rmdirSync(dir);
+  });
+  return dir;
+}
 // Simulated NSIS install layout: the uninstaller sits next to the app executable.
-const fakeInstallDir = mkdtempSync(join(tmpdir(), 'pi-update-install-'));
-writeFileSync(join(fakeInstallDir, 'Pi Desktop.exe'), '');
-writeFileSync(join(fakeInstallDir, 'Uninstall Pi Desktop.exe'), '');
+const fakeInstallDir = fakeLayout('pi-update-install-');
 // A build-output folder ships the app but no uninstaller.
-const fakeBuildDir = mkdtempSync(join(tmpdir(), 'pi-update-build-'));
-writeFileSync(join(fakeBuildDir, 'Pi Desktop.exe'), '');
+const fakeBuildDir = fakeLayout('pi-update-build-', false);
 
 function createService(feedUrl = 'https://updates.example.com/', exePath = join(fakeInstallDir, 'Pi Desktop.exe')) {
   updater.removeAllListeners();
@@ -413,6 +420,45 @@ test('an installer error during shutdown prevents a later installer invocation',
   } finally { shutdown.resolve(); service.stop(); }
 });
 
+test('ordinary shutdown prevents pending checks and downloads from starting an installation', async () => {
+  for (const stage of ['metadata', 'cache', 'transfer']) {
+    const service = createService();
+    const gate = deferred();
+    const calls = [];
+    service.setBeforeInstall(async () => { calls.push('shutdown'); });
+    updater.quitAndInstall = () => calls.push('install');
+    updater.checkForUpdates = async () => {
+      if (stage === 'metadata') await gate.promise;
+      updater.emit('update-available', { version: '0.2.0' });
+      return {};
+    };
+    if (stage === 'cache') service.cacheCleanup = gate.promise;
+    updater.downloadUpdate = async () => {
+      calls.push('download');
+      if (stage === 'transfer') await gate.promise;
+      updater.emit('update-downloaded', { version: '0.2.0' });
+    };
+    const checking = service.check(true);
+    await flush();
+    service.stop();
+    gate.resolve();
+    await checking;
+    await flush();
+    assert.deepEqual(calls, stage === 'transfer' ? ['download'] : [], stage);
+  }
+});
+
+test('an intentional installation can stop the update service while closing the app', async () => {
+  const service = createService();
+  const calls = [];
+  service.setBeforeInstall(async () => { calls.push('shutdown'); service.stop(); });
+  updater.quitAndInstall = () => calls.push('install');
+  updater.checkForUpdates = async () => { updater.emit('update-downloaded', { version: '0.2.0' }); return {}; };
+  await service.check();
+  await service.install();
+  assert.deepEqual(calls, ['shutdown', 'install']);
+});
+
 test('automatic checks start after 5 seconds and repeat every four hours', (context) => {
   context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const service = createService();
@@ -520,9 +566,7 @@ test('on windows the updater always reinstalls into the running exe directory', 
   // InstallLocation is missing must not strand a second copy in the default
   // %LOCALAPPDATA%\Programs dir: the installer is forced back to the current
   // directory through /D.
-  const customDir = mkdtempSync(join(tmpdir(), 'pi-update-custom-'));
-  writeFileSync(join(customDir, 'Pi Desktop.exe'), '');
-  writeFileSync(join(customDir, 'Uninstall Pi Desktop.exe'), '');
+  const customDir = fakeLayout('pi-update-custom-');
   const service = createService('https://updates.example.com/', join(customDir, 'Pi Desktop.exe'));
   updater.checkForUpdates = async () => { updater.emit('update-not-available'); return {}; };
   // createService restores PI_DESKTOP_EXEC_PATH before check() resolves, but

@@ -80,6 +80,7 @@ class UpdateService {
 	private interval: ReturnType<typeof setInterval> | null = null;
 	private beforeInstall: (() => Promise<void>) | null = null;
 	private autoInstallSource: (() => boolean) | null = null;
+	private stopped = false;
 	private installing = false;
 	private servicesClosedForInstall = false;
 	private cacheCleanup: Promise<void> | null = null;
@@ -97,6 +98,7 @@ class UpdateService {
 	setAutoInstallSource(source: () => boolean): void { this.autoInstallSource = source; }
 	start(): void {
 		if (!this.feedUrl || this.servicesClosedForInstall || this.firstCheck || this.interval) return;
+		this.stopped = false;
 		this.cacheCleanup ??= this.cleanInstalledUpdateCache();
 		// A slow updater import or network request must never delay splash or first paint.
 		this.firstCheck = setTimeout(() => { this.firstCheck = null; void this.check(this.autoInstallSource?.() ?? false); }, FIRST_CHECK_DELAY_MS);
@@ -119,6 +121,13 @@ class UpdateService {
 		if (this.interval) clearInterval(this.interval);
 		this.firstCheck = null;
 		this.interval = null;
+		// Ordinary quit can overlap a metadata request or download. Retire its
+		// callbacks without interrupting an installation already closing services.
+		this.stopped = true;
+		if (this.checkAttempt) this.checkAttempt.failed = true;
+		if (this.feedUrl && !this.installing && !this.servicesClosedForInstall) {
+			this.state = { phase: 'idle', currentVersion: this.state.currentVersion };
+		}
 	}
 
 	private publish(patch: Partial<UiUpdateState>): void {
@@ -211,6 +220,7 @@ class UpdateService {
 			// Never let the startup cleanup race a download writing into the same "pending" folder.
 			await this.cacheCleanup;
 			const updater = await this.getUpdater();
+			if (attempt !== this.checkAttempt || !this.acceptsUpdateEvents() || this.state.phase !== 'downloading') return;
 			await updater.downloadUpdate();
 		} catch (error) {
 			// 同一次失败可能先触发 error 事件、稍后才拒绝 Promise；旧下载不能取消已经开始的新重试。
@@ -281,7 +291,7 @@ class UpdateService {
 	}
 
 	async check(autoInstall = false): Promise<UiUpdateState> {
-		if (!this.feedUrl || this.installing || this.servicesClosedForInstall || this.state.phase === 'ready' || this.state.phase === 'downloading') return this.getState();
+		if (!this.feedUrl || this.stopped || this.installing || this.servicesClosedForInstall || this.state.phase === 'ready' || this.state.phase === 'downloading') return this.getState();
 		if (this.checkPromise) return this.checkPromise;
 		const attempt: CheckAttempt = { failed: false };
 		this.checkAttempt = attempt;
@@ -289,6 +299,7 @@ class UpdateService {
 			this.publish({ phase: 'checking', error: undefined, progressPercent: undefined, ...(autoInstall ? { installRequested: true } : {}) });
 			try {
 				const updater = await this.getUpdater();
+				if (attempt.failed) return this.getState();
 				const result = await updater.checkForUpdates();
 				// Metadata checking resolves before the automatic download. Its separate promise
 				// still rejects after the updater emits "error", so it needs its own handler.
@@ -312,6 +323,7 @@ class UpdateService {
 	async download(): Promise<void> {
 		if (this.installing || this.state.installRequested) return;
 		if (this.servicesClosedForInstall) throw new Error(this.state.error || 'Restart the app before retrying.');
+		if (this.stopped) return;
 		if (this.state.phase === 'downloading' || this.state.phase === 'ready') return;
 		if (this.state.phase !== 'available' && !(['checking', 'error'].includes(this.state.phase) && this.state.availableVersion)) {
 			throw new Error('No available update is ready to download.');
@@ -330,6 +342,7 @@ class UpdateService {
 	async install(): Promise<void> {
 		if (this.installing || this.state.installRequested) return;
 		if (this.servicesClosedForInstall) throw new Error(this.state.error || 'Restart the app before retrying.');
+		if (this.stopped) return;
 		if (!this.beforeInstall) throw new Error('Update installation is unavailable.');
 		const phase = this.state.phase;
 		if (phase !== 'ready' && phase !== 'downloading' && phase !== 'available' && !(['checking', 'error'].includes(phase) && this.state.availableVersion)) {

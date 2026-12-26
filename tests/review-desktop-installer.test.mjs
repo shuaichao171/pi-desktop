@@ -16,6 +16,28 @@ registerHooks({ resolve(specifier, context, nextResolve) {
 } });
 const { AgentInstallService } = await import('../packages/desktop/src/main/agentInstaller.ts');
 
+test('an error from a live installer retains its slot until the process and its output close', () => {
+  const child = Object.assign(new EventEmitter(), { pid: 12345, stdout: new EventEmitter() });
+  const events = [];
+  const service = new AgentInstallService(state => events.push(state), {
+    findAgent: () => ({ installer: { kind: 'npm', package: 'fixture' } }),
+    startInstall: () => ({ child, display: 'fixture installer' }),
+  });
+  try {
+    service.start('fixture');
+    child.emit('error', new Error('could not signal installer'));
+    assert.throws(() => service.start('other'), /另一个 Agent/);
+    child.stdout.emit('data', Buffer.from('final output'));
+    child.emit('close', 1);
+    assert.equal(events.at(-1).phase, 'failed');
+    assert.match(events.at(-1).output, /final output/);
+    assert.match(events.at(-1).error, /could not signal installer/);
+  } finally {
+    child.emit('close', 1);
+    service.dispose();
+  }
+});
+
 test('failed Windows taskkill falls back to the owned child handle so cancellation settles', { skip: process.platform !== 'win32' }, async () => {
   const child = new EventEmitter();
   Object.assign(child, { pid: 12345, exitCode: null, signalCode: null });

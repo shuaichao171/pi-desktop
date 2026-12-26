@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { checkPluginUpdate, installPluginUpdate } from '../packages/agent/src/pluginUpdates.ts';
+import { applyPluginMutation } from '../packages/agent/src/plugins.ts';
 
 async function fixture(t, source = 'npm:example-plugin@^1.0.0', installed = '1.0.0') {
   const cwd = await mkdtemp(join(tmpdir(), 'pi-plugin-update-')), path = join(cwd, 'installed');
@@ -11,6 +12,7 @@ async function fixture(t, source = 'npm:example-plugin@^1.0.0', installed = '1.0
   if (installed) await writeFile(join(path, 'package.json'), JSON.stringify({ name: 'example-plugin', version: installed }));
   const state = { user: [source], project: [], calls: [], sets: 0, flushes: 0, install: null, fetch: null };
   const settingsManager = {
+    drainErrors: () => [],
     reload: async () => {}, getGlobalSettings: () => ({ packages: structuredClone(state.user) }), getProjectSettings: () => ({ packages: structuredClone(state.project) }),
     setPackages: value => { state.sets++; state.user = structuredClone(value); }, setProjectPackages: value => { state.sets++; state.project = structuredClone(value); }, flush: async () => { state.flushes++; },
   };
@@ -46,6 +48,51 @@ test('newer installed versions are never offered as downgrades; current and prer
   const newer = await fixture(t, 'npm:example-plugin@1.0.0', '2.0.0'), preview = await newer.check(); assert.equal(preview.kind, 'current'); await assert.rejects(newer.install(preview), /没有可安装目标/);
   const current = await fixture(t, 'npm:example-plugin@^1.0.0', '1.5.0'); assert.equal((await current.check()).kind, 'current');
   const next = await fixture(t, 'npm:example-plugin@next'); assert.equal((await next.check()).target, '2.1.0-beta.1');
+});
+
+test('an external upgrade invalidates a pending preview even when the configured range is unchanged', async t => {
+  const f = await fixture(t);
+  const preview = await f.check();
+  await writeFile(join(f.path, 'package.json'), JSON.stringify({ version: '2.0.0' }));
+  await assert.rejects(f.install(preview), /已安装版本.*变化/);
+  assert.equal(f.state.calls.length, 0);
+  assert.equal(f.state.sets, 0);
+});
+
+test('settings read errors block checks and installation instead of using stale in-memory packages', async t => {
+  const f = await fixture(t);
+  const preview = await f.check();
+  let checks = 0;
+  f.state.fetch = () => { checks++; throw new Error('unexpected registry check'); };
+  f.services.settingsManager.drainErrors = () => [{ error: new Error('broken settings') }];
+  await assert.rejects(f.check(), /配置读取失败/);
+  await assert.rejects(f.install(preview), /配置读取失败/);
+  assert.equal(checks, 0);
+  assert.equal(f.state.calls.length, 0);
+});
+
+test('retrying a failed settings save pins the verified target without repeating the install', async t => {
+  const f = await fixture(t);
+  const preview = await f.check();
+  const original = structuredClone(f.state.user);
+  const settings = f.services.settingsManager;
+  const pending = [];
+  settings.drainErrors = () => pending.splice(0);
+  settings.flush = async () => {
+    if (++f.state.flushes === 1) {
+      pending.push({ error: new Error('fixture save failed') });
+      f.state.user = original;
+    }
+  };
+  const confirm = () => applyPluginMutation(f.services, {
+    cwd: f.cwd, scope: 'user', action: 'update-target', previewId: preview.id,
+  }, f.dependencies);
+  await assert.rejects(confirm(), /配置保存失败/);
+  assert.deepEqual(f.state.user, original);
+  await confirm();
+  assert.equal(f.state.calls.length, 1);
+  assert.deepEqual(f.state.user, [preview.targetSource]);
+  await assert.rejects(confirm(), /已过期/);
 });
 
 test('unsupported sources and network failure have no install or configuration side effects', async t => {

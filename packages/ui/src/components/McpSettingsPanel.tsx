@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import type { McpFeaturesBridge, McpScope, UiMcpCliServer, UiMcpServer, UiMcpServerConfig, UiMcpSnapshot } from '../../../shared/src/mcpFeatures';
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
@@ -41,45 +41,64 @@ export function McpSettingsPanel() {
 	) > 0;
 	const anyBusy = busy || backgroundBusy;
 	const supported = typeof bridge?.getMcpSnapshot === 'function';
-	useEffect(() => {
-		const version = ++generation.current; setEditing(null); setRemoving(null); setError(null); setLoading(true);
-		if (!supported) { setLoading(false); return; }
-		void bridge!.getMcpSnapshot().then((value) => { if (generation.current === version) setSnapshot(value); }, (failure) => { if (generation.current === version) setError(errorText(failure)); }).finally(() => { if (generation.current === version) setLoading(false); });
-		return () => { generation.current++; };
+	function currentScope() {
+		const state = useChatStore.getState();
+		return Boolean(activeSession && cwd && state.bridge === (bridge as unknown) && state.cwd === cwd && state.sessionId === activeSession);
+	}
+	const matchesScope = (value: UiMcpSnapshot) => value.cwd === cwd && value.sessionId === activeSession;
+	function acceptSnapshot(value: UiMcpSnapshot) {
+		if (!currentScope()) return;
+		if (matchesScope(value)) setSnapshot(value);
+		else { setSnapshot(emptySnapshot); setError(t('operation.connectionChanged')); }
+	}
+	useLayoutEffect(() => {
+		const version = ++generation.current;
+		setSnapshot(emptySnapshot); setEditing(null); setRemoving(null); setError(null); setNotice(null);
+		busyRef.current = false; setBusy(false);
+		if (!supported || !activeSession || !cwd) { setLoading(false); return; }
+		setLoading(true);
+		// A background save may finish while the initial read is still pending.
+		let updated = false;
+		const unsubscribe = mcpTasks.onSnapshotUpdated((updatedBridge, next) => {
+			if (version !== generation.current || updatedBridge !== bridge || !currentScope() || !matchesScope(next)) return;
+			updated = true; setSnapshot(next); setError(null); setLoading(false);
+		});
+		void bridge!.getMcpSnapshot().then((value) => {
+			if (generation.current === version && !updated) acceptSnapshot(value);
+		}, (failure) => {
+			if (generation.current === version && !updated) setError(errorText(failure));
+		}).finally(() => { if (generation.current === version) setLoading(false); });
+		return () => { generation.current++; unsubscribe(); };
 	}, [bridge, cwd, activeSession]);
-	useEffect(() => mcpTasks.onSnapshotUpdated((updatedBridge, next) => {
-		if (updatedBridge !== bridge) return;
-		if (activeSession && next.sessionId && next.sessionId !== activeSession) return;
-		setSnapshot((current) => (!current.sessionId || current.sessionId === next.sessionId) ? next : current);
-	}), [bridge, activeSession]);
 	useEffect(() => { if (removing) removeDialog.current?.showModal(); else removeDialog.current?.close(); }, [removing]);
 	const editorOpen = editing !== null;
 	useEffect(() => { const node = editorDialog.current; if (editorOpen) { if (!node?.open) node?.showModal(); } else node?.close(); }, [editorOpen]);
 	async function run(action: () => Promise<UiMcpSnapshot | string | void>) {
-		if (busyRef.current || !bridge) return;
+		if (busyRef.current || !bridge || !currentScope()) return;
 		const release = mcpTasks.tryAcquireLocal(bridge);
 		if (!release) return;
 		const version = generation.current; busyRef.current = true; setBusy(true); setError(null); setNotice(null);
 		try {
 			const result = await action();
 			if (version !== generation.current) return;
-			if (typeof result === 'string') setNotice(result); else if (result) setSnapshot(result);
+			if (typeof result === 'string') setNotice(result); else if (result) acceptSnapshot(result);
 		} catch (failure) {
 			if (version !== generation.current) return;
 			setError(errorText(failure));
-			try { const value = await bridge.getMcpSnapshot(); if (version === generation.current) setSnapshot(value); } catch { /* Keep the actionable first error. */ }
-		} finally { release(); busyRef.current = false; setBusy(false); }
+			try { const value = await bridge.getMcpSnapshot(); if (version === generation.current && matchesScope(value)) setSnapshot(value); } catch { /* Keep the actionable first error. */ }
+		} finally { release(); if (version === generation.current) { busyRef.current = false; setBusy(false); } }
 	}
 	function edit(server?: UiMcpServer) {
+		if (!currentScope() || !matchesScope(snapshot)) return;
 		const config = server ?? { id: crypto.randomUUID(), name: '', enabled: true, transport: 'stdio', command: '', args: [], requestTimeoutMs: 30_000 } as UiMcpServerConfig;
 		setEditing(config); setScope(server?.scope ?? 'user'); setArgs((config.args ?? []).join('\n')); setReferences(refsText(config.transport === 'stdio' ? config.environment : config.headers)); setError(null);
 	}
 	const target = (server: UiMcpServer) => ({ cwd: snapshot.cwd, sessionId: snapshot.sessionId, scope: server.scope, id: server.id });
 	async function toggleConnection(server: UiMcpServer) {
-		if (!bridge) return;
+		if (!bridge || !currentScope() || !matchesScope(snapshot)) return;
 		if (server.status === 'connecting') {
 			const version = generation.current;
-			try { const result = await bridge.disconnectMcpServer(target(server)); if (generation.current === version) setSnapshot(result); }
+			try { const result = await bridge.disconnectMcpServer(target(server)); if (generation.current === version) acceptSnapshot(result); }
 			catch (failure) { if (generation.current === version) setError(errorText(failure)); }
 			return;
 		}
@@ -91,22 +110,25 @@ export function McpSettingsPanel() {
 	}
 	const status = (server: UiMcpServer) => ({ disconnected: t('mcp.statusDisconnected'), connecting: t('mcp.statusConnecting'), connected: t('mcp.statusConnected'), error: t('mcp.statusError') })[server.status];
 	const isNew = editing !== null && !snapshot.servers.some((server) => server.id === editing.id);
-	const canAdd = supported && !anyBusy && !loading && Boolean(snapshot.sessionId);
+	const hasSnapshot = supported && !loading && Boolean(snapshot.sessionId) && matchesScope(snapshot);
+	const canAdd = hasSnapshot && !anyBusy;
 	const addButton = <button type="button" className="pd-btn pd-mcp-button is-primary" disabled={!canAdd} onClick={() => edit()}><Icon name="plus" width="15" height="15" />{t('mcp.addServer')}</button>;
 
 	function submitEditor(event: FormEvent) {
 		event.preventDefault();
-		if (!editing || !bridge || anyBusy || mcpTasks.isBusy(bridge) || useChatStore.getState().bridge !== (bridge as unknown)) return;
+		if (!editing || !bridge || anyBusy || mcpTasks.isBusy(bridge) || !currentScope() || !matchesScope(snapshot)) return;
 		if (!editing.name.trim()) return;
 		if (editing.transport === 'stdio' ? !editing.command?.trim() : !editing.url?.trim()) return;
 		if (scope === 'project' && !snapshot.projectTrusted) { setError(t('mcp.untrustedNotice')); return; }
 		let values: Record<string, string>;
 		try { values = refsFromText(references); }
 		catch (failure) { setError(errorText(failure)); return; }
+		// One line per argument cannot represent every argv. Keep untouched values lossless.
+		const originalArgs = editing.args ?? [];
 		const config: UiMcpServerConfig = {
 			...editing,
 			...(editing.transport === 'stdio'
-				? { args: args.split(/\r?\n/u).filter((value) => value.length), environment: values }
+				? { args: args === originalArgs.join('\n') ? originalArgs : args.split(/\r?\n/u).filter(Boolean), environment: values }
 				: { headers: values }),
 		};
 		const targetScope = scope;
@@ -117,13 +139,13 @@ export function McpSettingsPanel() {
 		setError(null);
 		setNotice(null);
 		setEditing(null);
-		// Optimistically reflect saving/connecting state on the list while the host connects in background.
+		// Saving invalidates the old connection. Only an explicit connect starts a server.
 		setSnapshot((current) => {
 			const existing = current.servers.some((item) => item.id === config.id && item.scope === targetScope);
-			const nextStatus = config.enabled ? 'connecting' as const : 'disconnected' as const;
+			const pending = { ...config, scope: targetScope, status: 'disconnected' as const, tools: [], error: undefined };
 			const nextServers = existing
-				? current.servers.map((item) => item.id === config.id && item.scope === targetScope ? { ...item, ...config, status: nextStatus, error: undefined } : item)
-				: [...current.servers, { ...config, scope: targetScope, status: nextStatus, tools: [] }];
+				? current.servers.map((item) => item.id === config.id && item.scope === targetScope ? pending : item)
+				: [...current.servers, pending];
 			return { ...current, servers: nextServers };
 		});
 		void runMcpSaveInBackground({
@@ -138,7 +160,7 @@ export function McpSettingsPanel() {
 	}
 
 	function confirmRemove() {
-		if (!removing || !bridge || anyBusy || mcpTasks.isBusy(bridge) || useChatStore.getState().bridge !== (bridge as unknown)) return;
+		if (!removing || !bridge || anyBusy || mcpTasks.isBusy(bridge) || !currentScope() || !matchesScope(snapshot)) return;
 		const server = removing;
 		const previousSnapshot = snapshot;
 		const version = generation.current;
@@ -168,7 +190,7 @@ export function McpSettingsPanel() {
 			</div>
 			<div className="pd-mcp-toolbar">
 				<HoverTooltip title={t('mcp.refresh')} align="end">
-					<button type="button" className="pd-mcp-icon-button" disabled={!supported || anyBusy || loading} aria-label={t('mcp.refresh')} onClick={() => void run(() => bridge!.getMcpSnapshot())}><Icon name="refresh" width="15" height="15" /></button>
+					<button type="button" className="pd-mcp-icon-button" disabled={!supported || !activeSession || !cwd || anyBusy || loading} aria-label={t('mcp.refresh')} onClick={() => void run(() => bridge!.getMcpSnapshot())}><Icon name="refresh" width="15" height="15" /></button>
 				</HoverTooltip>
 				{addButton}
 			</div>
@@ -180,14 +202,15 @@ export function McpSettingsPanel() {
 			{snapshot.sessionId && <span className="pd-mcp-chip" title={snapshot.sessionId}>{t('mcp.conversation')}<code className="pd-mcp-chip-id">{snapshot.sessionId.slice(0, 8)}</code></span>}
 			<span className={`pd-mcp-chip ${snapshot.projectTrusted ? 'is-success' : 'is-warning'}`}>{snapshot.projectTrusted ? t('mcp.projectTrusted') : t('mcp.projectUntrusted')}</span>
 		</div>}
-		{!loading && supported && !snapshot.projectTrusted && <p className="pd-mcp-callout is-warning">{t('mcp.untrustedNotice')}</p>}
+		{hasSnapshot && !snapshot.projectTrusted && <p className="pd-mcp-callout is-warning">{t('mcp.untrustedNotice')}</p>}
+		{supported && (!activeSession || !cwd) && <p className="pd-mcp-callout">{t('mcp.sessionRequired')}</p>}
 
 		{error && !editorOpen && <p className="pd-mcp-callout pd-mcp-error" role="alert">{error}</p>}
 		{notice && <p className="pd-mcp-callout pd-mcp-notice" role="status"><Icon name="check" width="14" height="14" />{notice}</p>}
 		{loading && <p className="pd-mcp-loading" role="status">{t('mcp.loading')}</p>}
 		{!supported && <p className="pd-mcp-callout">{t('mcp.unsupported')}</p>}
 
-		{supported && !loading && !snapshot.servers.length && <div className="pd-mcp-empty">
+		{hasSnapshot && !snapshot.servers.length && <div className="pd-mcp-empty">
 			<Icon name="plugins" width="24" height="24" />
 			<strong>{t('mcp.emptyTitle')}</strong>
 			<p>{t('mcp.emptyDescription')}</p>

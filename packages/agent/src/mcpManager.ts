@@ -15,7 +15,16 @@ const MAX_TOOL_BYTES = 256 * 1024;
 const MAX_RESULT_BYTES = 2 * 1024 * 1024;
 type ConfigFile = { version: 1; servers: UiMcpServerConfig[] };
 type Connection = { client: Client; transport: Transport; config: UiMcpServerConfig; tools: UiMcpTool[]; definitions: Tool[]; active: boolean; controller: AbortController; close?: Promise<void> };
-type Owner = { cwd: string; sessionId: string; pi: ExtensionAPI; trusted: boolean; connections: Map<string, Connection>; states: Map<string, Pick<UiMcpServer, 'status' | 'error' | 'tools'>>; registered: Set<string>; operations: Map<string, Promise<unknown>>; generations: Map<string, number> };
+type Owner = {
+	cwd: string; sessionId: string; pi: ExtensionAPI; trusted: boolean;
+	connections: Map<string, Connection>;
+	states: Map<string, Pick<UiMcpServer, 'status' | 'error' | 'tools'>>;
+	registered: Set<string>;
+	// Only current connection attempts can be joined. Disposal also waits for
+	// cancelled attempts and temporary test connections to finish closing.
+	connecting: Map<string, Promise<void>>;
+	operations: Set<Promise<unknown>>;
+};
 class McpLocalError extends Error {}
 function text(value: unknown, max: number): value is string { return typeof value === 'string' && value.length > 0 && value.length <= max && !/[\u0000-\u001f]/u.test(value); }
 function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value); }
@@ -26,15 +35,19 @@ function refs(value: unknown, header = false): Record<string, string> | undefine
 	return { ...value } as Record<string, string>;
 }
 export function validateMcpConfig(value: unknown): UiMcpServerConfig {
-	if (!object(value) || !text(value.id, 100) || !/^[A-Za-z0-9_-]+$/u.test(value.id) || !text(value.name, 80) || typeof value.enabled !== 'boolean'
+	if (!object(value) || !text(value.id, 100) || !/^[A-Za-z0-9_-]+$/u.test(value.id) || !text(value.name, 80) || !value.name.trim() || typeof value.enabled !== 'boolean'
 		|| value.transport !== 'stdio' && value.transport !== 'http' || typeof value.requestTimeoutMs !== 'number' || !Number.isInteger(value.requestTimeoutMs) || value.requestTimeoutMs < 1000 || value.requestTimeoutMs > 120_000) throw new McpLocalError('MCP 服务器配置无效；超时范围为 1–120 秒');
 	const config: UiMcpServerConfig = { id: value.id, name: value.name.trim(), enabled: value.enabled, transport: value.transport, requestTimeoutMs: value.requestTimeoutMs };
 	if (value.transport === 'stdio') {
-		if (!text(value.command, 32768) || value.args !== undefined && (!Array.isArray(value.args) || value.args.length > 100 || value.args.some((arg) => typeof arg !== 'string' || arg.length > 8192 || arg.includes('\0')))) throw new McpLocalError('MCP 启动命令或参数无效');
-		config.command = value.command; config.args = (value.args ?? []) as string[]; config.environment = refs(value.environment);
+		if (!text(value.command, 32768) || value.args !== undefined && (!Array.isArray(value.args) || value.args.length > 100)) throw new McpLocalError('MCP 启动命令或参数无效');
+		// Copy before queuing the write. Array iteration also exposes holes that JSON would turn into null.
+		const args: unknown[] = [...(value.args ?? [])];
+		if (!args.every((arg): arg is string => typeof arg === 'string' && arg.length <= 8192 && !arg.includes('\0'))) throw new McpLocalError('MCP 启动命令或参数无效');
+		config.command = value.command; config.args = args; config.environment = refs(value.environment);
 	} else {
 		if (!text(value.url, 4096)) throw new McpLocalError('MCP HTTP 地址无效');
 		const url = new URL(value.url);
+		if (url.href.length > 4096) throw new McpLocalError('MCP HTTP 地址无效');
 		if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash) throw new McpLocalError('MCP 地址仅支持不含内嵌凭据的 HTTP/HTTPS');
 		config.url = url.href; config.headers = refs(value.headers, true);
 	}
@@ -53,9 +66,14 @@ function safeError(error: unknown): string {
 	return `MCP 连接或调用失败${code}，请检查地址、程序、凭据引用和服务器状态`;
 }
 async function atomicWrite(path: string, value: ConfigFile): Promise<void> {
+	// Always apply the reader's byte limit to the exact representation written.
+	// A valid compact file near the cap can exceed it simply by adding indentation.
+	let contents = JSON.stringify(value, null, 2);
+	if (Buffer.byteLength(contents) > MAX_CONFIG_BYTES) contents = JSON.stringify(value);
+	if (Buffer.byteLength(contents) > MAX_CONFIG_BYTES) throw new McpLocalError('MCP 配置超过 512 KiB');
 	await mkdir(dirname(path), { recursive: true });
 	const temp = `${path}.${randomUUID()}.tmp`;
-	try { const file = await open(temp, 'wx', 0o600); try { await file.writeFile(JSON.stringify(value, null, 2)); await file.sync(); } finally { await file.close(); } await rename(temp, path); }
+	try { const file = await open(temp, 'wx', 0o600); try { await file.writeFile(contents); await file.sync(); } finally { await file.close(); } await rename(temp, path); }
 	finally { await rm(temp, { force: true }); }
 }
 
@@ -70,7 +88,7 @@ export class McpManager {
 		return async (pi) => {
 			if (this.disposed) throw new McpLocalError('MCP 管理器已经关闭');
 			await this.disposeOwner(sessionId);
-			const owner: Owner = { cwd, sessionId, pi, trusted: false, connections: new Map(), states: new Map(), registered: new Set(), operations: new Map(), generations: new Map() };
+			const owner: Owner = { cwd, sessionId, pi, trusted: false, connections: new Map(), states: new Map(), registered: new Set(), connecting: new Map(), operations: new Set() };
 			this.owners.set(sessionId, owner);
 			pi.on('session_start', (_event, context) => { owner.trusted = context.isProjectTrusted(); });
 			pi.on('session_shutdown', async () => { if (this.owners.get(sessionId) === owner) await this.disposeOwner(sessionId); });
@@ -148,9 +166,7 @@ export class McpManager {
 			const list = await this.configs(owner, request.scope), index = list.findIndex((server) => server.id === config.id);
 			if (index < 0) list.push(config); else list[index] = config;
 			if (list.length > 50) throw new McpLocalError('MCP 每个作用域最多保存 50 个服务器');
-			const payload: ConfigFile = { version: 1, servers: list };
-			if (Buffer.byteLength(JSON.stringify(payload)) > MAX_CONFIG_BYTES) throw new McpLocalError('MCP 配置超过 512 KiB');
-			await atomicWrite(this.configPath(owner, request.scope), payload);
+			await atomicWrite(this.configPath(owner, request.scope), { version: 1, servers: list });
 			// A configuration change invalidates old credentials/tool schemas in all
 			// affected sessions. Reconnection always requires another explicit click.
 			for (const other of this.owners.values()) if (request.scope === 'user' || resolve(other.cwd) === resolve(owner.cwd)) await this.disconnectOwner(other, key(request.scope, config.id));
@@ -221,36 +237,52 @@ export class McpManager {
 		})();
 		return connection.close;
 	}
-	private removeActiveTools(owner: Owner, tools: UiMcpTool[]): void {
-		const removed = new Set(tools.map((tool) => tool.registeredName));
+	private deactivate(owner: Owner, connection: Connection): void {
+		// Discovered names are not ours until the collision check has succeeded.
+		if (!connection.active) return;
+		connection.active = false;
+		const removed = new Set(connection.tools.map((tool) => tool.registeredName));
 		try { owner.pi.setActiveTools(owner.pi.getActiveTools().filter((name) => !removed.has(name))); } catch { /* SDK may already be disposing this runtime. */ }
 	}
 	private async disconnectOwner(owner: Owner, serverKey: string): Promise<void> {
-		owner.generations.set(serverKey, (owner.generations.get(serverKey) ?? 0) + 1);
+		owner.connecting.delete(serverKey);
 		const connection = owner.connections.get(serverKey);
 		owner.connections.delete(serverKey);
-		owner.states.set(serverKey, { status: 'disconnected', tools: [] });
-		if (connection) { this.removeActiveTools(owner, connection.tools); await this.closeConnection(connection); }
+		owner.states.delete(serverKey);
+		if (connection) { this.deactivate(owner, connection); await this.closeConnection(connection); }
 	}
 	async connect(request: UiMcpTarget): Promise<UiMcpSnapshot> {
 		const owner = this.target(request), serverKey = key(request.scope, request.id);
-		const previous = owner.operations.get(serverKey);
+		const previous = owner.connecting.get(serverKey);
 		if (previous) { await previous; return this.snapshot(owner.sessionId); }
-		const operation = (async () => {
-			const closing = this.disconnectOwner(owner, serverKey), generation = owner.generations.get(serverKey);
+		const closing = this.disconnectOwner(owner, serverKey);
+		const isCurrent = (): boolean => this.owners.get(owner.sessionId) === owner && owner.connecting.get(serverKey) === operation;
+		const operation: Promise<void> = (async () => {
 			await closing;
+			if (!isCurrent()) return;
 			const config = (await this.configs(owner, request.scope)).find((server) => server.id === request.id);
-			if (owner.generations.get(serverKey) !== generation || this.owners.get(owner.sessionId) !== owner) return;
+			if (!isCurrent()) return;
 			if (!config || !config.enabled) throw new McpLocalError('服务器不存在或已禁用');
 			owner.states.set(serverKey, { status: 'connecting', tools: [] });
 			let connection: Connection | undefined;
 			try {
-				connection = await this.createConnection(owner, request.scope, config, (pending) => { owner.connections.set(serverKey, pending); });
-				if (this.owners.get(owner.sessionId) !== owner || owner.generations.get(serverKey) !== generation || owner.states.get(serverKey)?.status !== 'connecting') throw new McpLocalError('MCP 连接已取消');
+				connection = await this.createConnection(owner, request.scope, config, (pending) => {
+					owner.connections.set(serverKey, pending);
+					// The transport may close after discovery while we re-read the config.
+					pending.client.onclose = () => {
+						pending.controller.abort();
+						if (!pending.active || owner.connections.get(serverKey) !== pending) return;
+						this.deactivate(owner, pending);
+						owner.connections.delete(serverKey);
+						owner.states.set(serverKey, { status: 'error', tools: [], error: 'MCP 服务器连接已关闭，请手动重新连接' });
+					};
+				});
+				if (!isCurrent()) throw new McpLocalError('MCP 连接已取消');
 				const currentConfig = (await this.configs(owner, request.scope)).find((server) => server.id === request.id);
 				// Disconnect, configuration changes, or session disposal can run while
 				// the final disk read is pending. Recheck ownership before activating tools.
-				if (this.owners.get(owner.sessionId) !== owner || owner.generations.get(serverKey) !== generation || owner.states.get(serverKey)?.status !== 'connecting') throw new McpLocalError('MCP 连接已取消');
+				if (!isCurrent()) throw new McpLocalError('MCP 连接已取消');
+				if (connection.controller.signal.aborted) throw new McpLocalError('MCP 服务器连接已关闭，请手动重新连接');
 				if (!currentConfig?.enabled || JSON.stringify(currentConfig) !== JSON.stringify(config)) throw new McpLocalError('MCP 配置已改变，请重新连接');
 				const known = new Set(owner.pi.getAllTools().map((tool) => tool.name));
 				for (const tool of connection.tools) if (known.has(tool.registeredName) && !owner.registered.has(tool.registeredName)) throw new McpLocalError(`工具名称冲突：${tool.registeredName}`);
@@ -267,21 +299,20 @@ export class McpManager {
 					owner.registered.add(tool.registeredName);
 				}
 				owner.pi.setActiveTools([...new Set([...owner.pi.getActiveTools(), ...connection.tools.map((tool) => tool.registeredName)])]);
-				connection.client.onclose = () => {
-					if (owner.connections.get(serverKey) !== captured) return;
-					captured.active = false; this.removeActiveTools(owner, captured.tools); owner.connections.delete(serverKey);
-					owner.states.set(serverKey, { status: 'error', tools: [], error: 'MCP 服务器连接已关闭，请手动重新连接' });
-				};
 				owner.states.set(serverKey, { status: 'connected', tools: connection.tools });
 			} catch (error) {
-				if (connection) { this.removeActiveTools(owner, connection.tools); await this.closeConnection(connection); }
-				if (owner.generations.get(serverKey) !== generation || this.owners.get(owner.sessionId) !== owner) return;
+				if (connection) { this.deactivate(owner, connection); await this.closeConnection(connection); }
+				if (!isCurrent()) return;
 				owner.connections.delete(serverKey); owner.states.set(serverKey, { status: 'error', tools: [], error: safeError(error) });
 				throw new McpLocalError(safeError(error));
 			}
 		})();
-		owner.operations.set(serverKey, operation);
-		try { await operation; } finally { if (owner.operations.get(serverKey) === operation) owner.operations.delete(serverKey); }
+		owner.connecting.set(serverKey, operation);
+		owner.operations.add(operation);
+		try { await operation; } finally {
+			if (owner.connecting.get(serverKey) === operation) owner.connecting.delete(serverKey);
+			owner.operations.delete(operation);
+		}
 		return this.snapshot(owner.sessionId);
 	}
 	private async call(owner: Owner, serverKey: string, connection: Connection, name: string, args: unknown, signal?: AbortSignal) {
@@ -301,7 +332,13 @@ export class McpManager {
 			}
 			if (result.isError) throw new McpLocalError('MCP 服务器报告工具执行失败');
 			return { content: content.length ? content : [{ type: 'text' as const, text: 'MCP tool completed.' }], details: { serverId: connection.config.id, tool: name } };
-		} catch (error) { owner.states.set(serverKey, { status: connection.active ? 'connected' : 'error', tools: connection.tools, error: safeError(error) }); throw new McpLocalError(safeError(error)); }
+		} catch (error) {
+			const message = safeError(error);
+			if (connection.active && owner.connections.get(serverKey) === connection) {
+				owner.states.set(serverKey, { status: 'connected', tools: connection.tools, error: message });
+			}
+			throw new McpLocalError(message);
+		}
 	}
 	async disconnect(request: UiMcpTarget): Promise<UiMcpSnapshot> {
 		const owner = this.target(request); await this.disconnectOwner(owner, key(request.scope, request.id)); return this.snapshot(owner.sessionId);
@@ -316,16 +353,20 @@ export class McpManager {
 				owner.connections.set(testKey, pending);
 			});
 			try { return { tools: connection.tools, elapsedMs: Date.now() - started }; }
-			finally { owner.connections.delete(testKey); await this.closeConnection(connection); }
+			finally { await this.closeConnection(connection); }
 		})();
-		owner.operations.set(testKey, operation);
-		try { return await operation; } finally { owner.operations.delete(testKey); }
+		owner.operations.add(operation);
+		try { return await operation; } finally {
+			// Handshake failures also leave a temporary transport in the owner map.
+			owner.connections.delete(testKey);
+			owner.operations.delete(operation);
+		}
 	}
 	async disposeOwner(sessionId: string): Promise<void> {
 		const owner = this.owners.get(sessionId); if (!owner) return;
 		this.owners.delete(sessionId);
 		for (const serverKey of new Set([...owner.states.keys(), ...owner.connections.keys()])) await this.disconnectOwner(owner, serverKey);
-		await Promise.allSettled([...owner.operations.values()]);
+		await Promise.allSettled(owner.operations);
 	}
 	async dispose(): Promise<void> {
 		this.disposed = true;

@@ -2313,6 +2313,7 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'mcp.projectUntrusted': { 'zh-CN': '项目未受信任', 'en-US': 'Untrusted project' },
   'mcp.untrustedNotice': { 'zh-CN': '项目尚未受信任，项目级 MCP 配置与连接不可用。用户级服务器仍需手动连接。', 'en-US': 'Project MCP configuration is unavailable until the project is trusted. User servers still require manual connection.' },
   'mcp.loading': { 'zh-CN': '正在读取服务器…', 'en-US': 'Loading servers…' },
+  'mcp.sessionRequired': { 'zh-CN': '请先打开会话，再管理 MCP 服务器。', 'en-US': 'Open a conversation to manage MCP servers.' },
   'mcp.unsupported': { 'zh-CN': '当前连接不支持 MCP。', 'en-US': 'MCP is unavailable on this connection.' },
   'mcp.emptyTitle': { 'zh-CN': '尚未配置服务器', 'en-US': 'No servers configured' },
   'mcp.emptyDescription': { 'zh-CN': '支持 stdio 与 Streamable HTTP；OAuth 尚未支持。', 'en-US': 'stdio and Streamable HTTP are supported; OAuth is not yet supported.' },

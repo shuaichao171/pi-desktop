@@ -1,9 +1,11 @@
 import { open, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { isDeepStrictEqual } from 'node:util';
 import { DefaultPackageManager, parseFrontmatter, type PackageManager, type PackageSource, type ResolvedResource, type ResourceLoader, type SettingsManager } from '@earendil-works/pi-coding-agent';
 import type { UiPluginCatalog, UiPluginMutation, UiPluginResource, UiPluginResourceKind, UiPluginResourcePreview, UiPluginScope } from '@pidesktop/shared';
 import { installPluginUpdate } from './pluginUpdates.ts';
+import { flushSettings, refreshSettings, scopedSettings } from './pluginSettings.ts';
 
 const KINDS: UiPluginResourceKind[] = ['extensions', 'skills', 'prompts', 'themes'];
 const TEXT_LIMIT = 65_536;
@@ -12,7 +14,6 @@ export interface PluginDependencies { createManager?: (services: PluginServices)
 const managerFor = (services: PluginServices, dependencies?: PluginDependencies): PackageManager => dependencies?.createManager?.(services) ?? new DefaultPackageManager(services);
 const key = (path: string): string => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
 const safeText = (value: unknown, limit = 600): string => typeof value === 'string' ? value.replaceAll('\0', '').slice(0, limit) : '';
-const describeError = (error: unknown): string => safeText(error instanceof Error ? error.message : String(error), 2000);
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 function inputText(value: unknown, label: string, max = 4096): string {
   if (typeof value !== 'string' || !value.trim() || value.length > max || /[\0-\x1f\x7f]/.test(value)) throw new Error(`${label}无效`);
@@ -68,7 +69,7 @@ async function canToggle(services: PluginServices, item: ResolvedResource, manag
   if (item.metadata.scope === 'temporary' || (item.metadata.scope === 'project' && !services.settingsManager.isProjectTrusted())) return false;
   if (!resourcePattern(services, item)) return false;
   if (item.metadata.origin === 'package') {
-    const entry = (item.metadata.scope === 'project' ? services.settingsManager.getProjectSettings() : services.settingsManager.getGlobalSettings()).packages
+    const entry = scopedSettings(services, item.metadata.scope).packages
       ?.find((entry) => (typeof entry === 'string' ? entry : entry.source) === item.metadata.source);
     if (!entry) return false;
     // Pi ignores resource filters for local single-file package sources.
@@ -80,13 +81,6 @@ async function canToggle(services: PluginServices, item: ResolvedResource, manag
   }
   return true;
 }
-async function refreshSettings(services: PluginServices, strict: boolean): Promise<string[]> {
-  await services.settingsManager.reload();
-  const warnings = services.settingsManager.drainErrors().map((entry) => describeError(entry.error));
-  if (strict && warnings.length) throw new Error(`插件配置读取失败：${warnings.join('；')}`);
-  return warnings;
-}
-
 export async function readPluginCatalog(services: PluginServices, dependencies?: PluginDependencies): Promise<UiPluginCatalog> {
   const warnings = await refreshSettings(services, false);
   const manager = managerFor(services, dependencies);
@@ -172,14 +166,6 @@ function writePaths(services: PluginServices, kind: UiPluginResourceKind, scope:
   if (kind === 'prompts') scope === 'project' ? settings.setProjectPromptTemplatePaths(paths) : settings.setPromptTemplatePaths(paths);
   if (kind === 'themes') scope === 'project' ? settings.setProjectThemePaths(paths) : settings.setThemePaths(paths);
 }
-async function flushSettings(services: PluginServices): Promise<void> {
-  await services.settingsManager.flush();
-  const failures = services.settingsManager.drainErrors();
-  if (failures.length) {
-    await services.settingsManager.reload();
-    throw new Error(`插件配置保存失败：${failures.map((entry) => describeError(entry.error)).join('；')}`);
-  }
-}
 
 export async function applyPluginMutation(services: PluginServices, input: UiPluginMutation, dependencies?: PluginDependencies): Promise<void> {
   if (!isObject(input)) throw new Error('插件操作格式无效');
@@ -188,7 +174,19 @@ export async function applyPluginMutation(services: PluginServices, input: UiPlu
   if (input.action === 'reload') return;
   checkScope(input.scope);
   requireTrust(services, input.scope);
+  if (input.action === 'update-target') return installPluginUpdate(services, input, dependencies);
   const manager = managerFor(services, dependencies);
+  // SDK writes replace the whole packages or resource array. Other windows
+  // may have changed it during an install, removal or resource scan.
+  const current = scopedSettings(services, input.scope);
+  const recheck = async (kind?: UiPluginResourceKind) => {
+    await refreshSettings(services, true);
+    requireTrust(services, input.scope);
+    const latest = scopedSettings(services, input.scope);
+    if (!isDeepStrictEqual(current.packages, latest.packages) || (kind && !isDeepStrictEqual(current[kind], latest[kind]))) {
+      throw new Error('操作期间插件配置被外部修改，未覆盖新配置，请刷新后核对安装状态');
+    }
+  };
   if (input.action === 'set-enabled') {
     checkKind(input.kind);
     if (typeof input.enabled !== 'boolean') throw new Error('插件启用状态无效');
@@ -198,10 +196,10 @@ export async function applyPluginMutation(services: PluginServices, input: UiPlu
     const item = resources[input.kind].find((item) => key(item.path) === key(path) && item.metadata.scope === input.scope);
     if (!item) throw new Error('未找到此项目中的插件资源');
     if (!await canToggle(services, item, manager)) throw new Error('此资源不支持单独启用或停用，请管理所属插件');
+    await recheck(input.kind);
     if (item.enabled === input.enabled) return;
     const pattern = resourcePattern(services, item)!;
     const settings = services.settingsManager;
-    const current = input.scope === 'project' ? settings.getProjectSettings() : settings.getGlobalSettings();
     if (item.metadata.origin === 'package') {
       const packages = [...(current.packages ?? [])];
       const index = packages.findIndex((entry) => (typeof entry === 'string' ? entry : entry.source) === item.metadata.source);
@@ -214,15 +212,15 @@ export async function applyPluginMutation(services: PluginServices, input: UiPlu
     await flushSettings(services);
     return;
   }
-  if (input.action === 'update-target') {
-    await installPluginUpdate(services, input, dependencies);
-    await flushSettings(services);
-    return;
-  }
   if (!['install', 'remove', 'update'].includes(input.action)) throw new Error('插件操作无效');
   const source = inputText(input.source, '插件来源');
-  if (input.action === 'install') await manager.installAndPersist(await validateInstallSource(source), { local: input.scope === 'project' });
-  else {
+  const options = { local: input.scope === 'project' };
+  if (input.action === 'install') {
+    const installSource = await validateInstallSource(source);
+    await manager.install(installSource, options);
+    await recheck();
+    manager.addSourceToSettings(installSource, options);
+  } else {
     const configured = manager.listConfiguredPackages().find((item) => item.scope === input.scope && item.source === source);
     if (!configured) throw new Error('未找到此作用域中的已配置插件');
     if (input.action === 'remove') {
@@ -231,7 +229,9 @@ export async function applyPluginMutation(services: PluginServices, input: UiPlu
       // removal input relative to cwd. Pass their absolute identity instead.
       const remote = /^(?:npm:|git:|https?:\/\/|ssh:\/\/)/.test(source);
       const removalSource = remote ? source : configured.installedPath ?? resolve(input.scope === 'project' ? join(services.cwd, '.pi') : services.agentDir, source);
-      const removed = await manager.removeAndPersist(removalSource, { local: input.scope === 'project' });
+      await manager.remove(removalSource, options);
+      await recheck();
+      const removed = manager.removeSourceFromSettings(removalSource, options);
       if (!removed) throw new Error('插件配置未移除，请刷新后重试');
     }
     else {

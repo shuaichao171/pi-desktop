@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -155,7 +156,7 @@ test('preview is restricted to discovered text resources and bounds large UTF-8 
 test('remote source validation rejects options and credential URLs before any manager mutation', async (t) => {
   const f = await fixture(t);
   const calls = [];
-  const dependencies = { createManager: () => ({ installAndPersist: async (...args) => calls.push(args), listConfiguredPackages: () => [] }) };
+  const dependencies = { createManager: () => ({ install: async (...args) => calls.push(args), addSourceToSettings: () => true }) };
   for (const source of ['npm:--global', 'npm:../../escape', 'npm:valid@--prefix=x', 'npm:valid@file:./secret', 'git:https://user:password@example.com/org/repo', 'http://example.com/org/repo', 'git:github.com/org/repo', 'https://example.com/org/../repo', 'https://example.com/org/repo?token=x', 'https://example.com/org/repo@--bad']) {
     await assert.rejects(f.change({ action: 'install', source }, dependencies), undefined, source);
   }
@@ -187,14 +188,35 @@ test('malformed or unwritable settings produce errors instead of false mutation 
   const g = await fixture(t);
   const calls = [];
   const dependencies = { createManager: () => ({
-    installAndPersist: async () => {
-      calls.push('install');
-      await mkdir(join(g.agentDir, 'settings.json'));
+    install: async () => { calls.push('install'); },
+    addSourceToSettings: () => {
+      mkdirSync(join(g.agentDir, 'settings.json'));
       g.settingsManager.setPackages([g.plugin]);
+      return true;
     },
   }) };
   await assert.rejects(g.change({ action: 'install', source: g.plugin }, dependencies), /配置保存失败/);
   assert.deepEqual(calls, ['install']);
+});
+
+for (const action of ['install', 'remove', 'set-enabled']) test(`a concurrent package edit is not lost during ${action}`, async t => {
+  const f = await fixture(t);
+  const file = join(f.agentDir, 'settings.json');
+  await writeFile(file, JSON.stringify({ packages: action === 'install' ? [] : [f.plugin] }));
+  const newer = { packages: [{ source: f.plugin, skills: ['-skills/second/SKILL.md'] }] };
+  const replace = () => writeFile(file, JSON.stringify(newer));
+  const manager = new DefaultPackageManager(f.services);
+  manager.install = manager.remove = replace;
+  manager.resolve = async () => {
+    await replace();
+    return { ...emptyPaths(), skills: [{ path: f.skill, enabled: true, metadata: {
+      origin: 'package', source: f.plugin, scope: 'user', baseDir: f.plugin,
+    } }] };
+  };
+  await assert.rejects(f.change({ action, source: f.plugin, path: f.skill, kind: 'skills', enabled: false },
+    { createManager: () => manager }), /配置.*改变|外部修改/);
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), newer);
+  assert.deepEqual(f.settingsManager.getGlobalSettings().packages, newer.packages);
 });
 
 test('update and remove reject sources outside the selected registered scope', async (t) => {
@@ -203,7 +225,7 @@ test('update and remove reject sources outside the selected registered scope', a
   const dependencies = { createManager: () => ({
     listConfiguredPackages: () => [{ source: 'npm:known', scope: 'user', filtered: false }],
     update: async (source) => calls.push(source),
-    removeAndPersist: async () => { throw new Error('must not be called'); },
+    remove: async () => { throw new Error('must not be called'); },
   }) };
   await assert.rejects(f.change({ action: 'update', source: 'npm:unknown' }, dependencies), /未找到/);
   await assert.rejects(f.change({ action: 'remove', source: 'npm:known', scope: 'project' }, dependencies), /未找到/);

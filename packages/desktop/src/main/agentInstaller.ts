@@ -86,7 +86,7 @@ export class AgentInstallService {
 		};
 		this.jobs.set(agentId, job);
 		const append = (text: string) => {
-			if (!text) return;
+			if (!text || job.state.phase !== 'running') return;
 			job.raw = (job.raw + text).slice(-OUTPUT_LIMIT * 2);
 			this.schedule(job);
 		};
@@ -96,8 +96,14 @@ export class AgentInstallService {
 			stream?.on('end', () => append(decoder.end()));
 		}
 		job.timer = setTimeout(() => { job.timedOut = true; killTree(child); }, this.deps.timeoutMs);
-		child.once('error', (error) => this.finish(job, null, error.message));
-		child.once('close', (code) => this.finish(job, code));
+		// A failed signal also emits error while the installer can still be
+		// writing global packages. Only a spawn failure has no process to await.
+		let processError: string | undefined;
+		child.on('error', (error) => {
+			processError ??= error.message;
+			if (!child.pid) this.finish(job, null, processError);
+		});
+		child.once('close', (code) => this.finish(job, code, processError));
 		this.publish(job);
 		return this.snapshot(job);
 	}
