@@ -51,6 +51,7 @@ pnpm dev
 | --- | --- |
 | `pnpm typecheck` | 类型检查 |
 | `pnpm test` | 自动化测试 |
+| `pnpm test:replay` | 离线回放会话分支引用、移动端重试和跨项目切换，使用临时会话与预设模型回答 |
 | `pnpm build` | 生产构建 |
 | `pnpm dev -- --multi` | 打开额外测试窗口（[共享数据说明](docs/USAGE.md#多窗口测试)） |
 

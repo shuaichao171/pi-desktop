@@ -816,6 +816,9 @@ const store = createStore<ChatState>((set, get) => ({
 				|| event.sessionId === preparing.ready.sessionId && event.sessionPath === preparing.ready.sessionPath)) preparing.widgetEvent = event;
 			return;
 		}
+		// Until ready binds the new runtime, unscoped events still belong to the
+		// previous one. Message/tool ids can be identical in the two sessions.
+		const setLive = showingSessionPreview(get()) ? updateSettledConversation : set;
 		switch (event.type) {
 			case 'reset': {
 				resetSettingsRequests();
@@ -866,7 +869,7 @@ modelProviders: [...get().modelProviders],
 				const pending = currentPreparedInput();
 				if (pending?.dispatched) pending.runtimeStatus = event.status;
 				const previousStatus = get().status;
-				set((state) => {
+				setLive((state) => {
 					const next: Partial<ChatState> = {
 						status: event.status, statusMessage: event.message, retryAttempt: event.attempt, retryMaxAttempts: event.maxAttempts,
 						...(event.status === 'error' ? {
@@ -908,6 +911,19 @@ modelProviders: [...get().modelProviders],
 				return;
 			}
 			case 'ready': {
+				// A turn can settle just before the host processes a switch. Its
+				// resync replaces the source's transient ids, not the clicked session.
+				if (event.resync && showingSessionPreview(get()) && settledConversation
+					&& (event.cwd !== get().cwd || event.sessionPath !== get().sessionPath)
+					&& event.cwd === settledConversation.cwd && event.sessionPath === settledConversation.sessionPath
+					&& event.sessionId === settledConversation.sessionId) {
+					updateSettledConversation({
+						...event, runs: event.runs ?? [], historyTotal: event.historyTotal ?? event.messages.length + event.activities.length,
+						fileChanges: event.fileChanges ?? [], fileChangeTurns: event.fileChangeTurns ?? [],
+						fileChangeActiveRunId: event.fileChangeActiveRunId ?? null,
+					});
+					return;
+				}
 				peekInvalidator += 1;
 				sessionOpenMetrics.snapshot(event.cwd, event.sessionPath, event.sessionId, event.resumeKind);
 				const previous = get();
@@ -1029,7 +1045,7 @@ modelProviders: [...get().modelProviders],
 				return;
 			}
 			case 'model':
-				set({
+				setLive({
 					model: event.model,
 					modelName: event.modelName ?? null,
 					modelProvider: event.modelProvider,
@@ -1040,17 +1056,17 @@ modelProviders: [...get().modelProviders],
 				});
 				return;
 			case 'context-usage':
-				set({ contextUsage: event.contextUsage ? { ...event.contextUsage } : null });
+				setLive({ contextUsage: event.contextUsage ? { ...event.contextUsage } : null });
 				return;
 			case 'thinking-level':
-				set({ thinkingLevel: event.level });
+				setLive({ thinkingLevel: event.level });
 				return;
 			case 'run':
-				set(state => ({ runs: mergeConversationRuns(state.runs, [event.run]) }));
+				setLive(state => ({ runs: mergeConversationRuns(state.runs, [event.run]) }));
 				return;
 			case 'system-message': {
 				// Live system rows (subagent completion notices) append in transcript order.
-				set(s => ({
+				setLive(s => ({
 					messages: [...s.messages, { id: event.id, order: event.order, runId: event.runId, role: 'system', systemKind: event.systemKind, text: event.text, status: 'done' }],
 					historyTotal: s.historyTotal + 1,
 					timelineRevision: s.timelineRevision + 1,
@@ -1063,7 +1079,7 @@ modelProviders: [...get().modelProviders],
 				// template may expand its text, so use the submission lifecycle.
 				const replacesPending = Boolean(pending?.dispatched && !pending.echoed);
 				if (replacesPending) pending!.echoed = true;
-				set((s) => ({
+				setLive((s) => ({
 					...acceptedSessionTitle(s, event.text),
 					messages: [...s.messages.filter(message => !replacesPending || message.id !== pending!.message.id), { id: event.id, order: event.order, runId: event.runId, timestamp: event.timestamp, role: 'user', text: event.text, attachments: event.attachments, attachmentsOmitted: event.attachmentsOmitted, attachmentReferences: event.attachmentReferences, status: 'done' }],
 					historyTotal: s.historyTotal + (replacesPending ? 0 : 1),
@@ -1075,7 +1091,7 @@ modelProviders: [...get().modelProviders],
 				return;
 			}
 			case 'assistant-start':
-				set((s) => ({
+				setLive((s) => ({
 					messages: [...s.messages, { id: event.id, order: event.order, runId: event.runId, timestamp: event.timestamp, role: 'assistant', text: '', status: 'streaming' }],
 					historyTotal: s.historyTotal + 1,
 					timelineRevision: s.timelineRevision + 1,
@@ -1083,21 +1099,21 @@ modelProviders: [...get().modelProviders],
 				}));
 				return;
 			case 'assistant-delta':
-				set((s) => ({
+				setLive((s) => ({
 					messages: s.messages.map((m) =>
 						m.id === event.id ? { ...m, text: m.text + event.delta } : m,
 					),
 				}));
 				return;
 			case 'assistant-thinking':
-				set((s) => ({
+				setLive((s) => ({
 					messages: s.messages.map((message) => message.id === event.id && message.status === 'streaming'
 						? { ...message, thinking: event.thinking, thinkingStatus: event.thinkingStatus, thinkingTruncated: event.thinkingTruncated }
 						: message),
 				}));
 				return;
 			case 'assistant-end':
-				set((s) => ({
+				setLive((s) => ({
 					messages: s.messages.map((m) =>
 						m.id === event.id
 							? {
@@ -1118,7 +1134,7 @@ modelProviders: [...get().modelProviders],
 				return;
 			case 'tool': {
 				const incoming: UiToolActivity = event.activity;
-				set((s) => {
+				setLive((s) => {
 					const index = s.activities.findIndex((a) => a.id === incoming.id);
 					const activities = [...s.activities];
 					if (index >= 0 && event.replacedPosition === undefined) {
@@ -1133,10 +1149,10 @@ modelProviders: [...get().modelProviders],
 				return;
 			}
 			case 'queue':
-				set({ queuedCount: event.count, queuedMessages: event.items ?? [] });
+				setLive({ queuedCount: event.count, queuedMessages: event.items ?? [] });
 				return;
 			case 'file-changes':
-				set({ fileChanges: event.items, fileChangeTurns: event.turns, fileChangeActiveRunId: event.activeRunId });
+				setLive({ fileChanges: event.items, fileChangeTurns: event.turns, fileChangeActiveRunId: event.activeRunId });
 				return;
 			case 'sessions-changed':
 				if (!get().workspaces.includes(event.cwd) && !get().conversationWorkspaces.includes(event.cwd)) void get().refreshWorkspaces();
@@ -1212,7 +1228,7 @@ modelProviders: [...get().modelProviders],
 				set({ extensionWidgets: event.widgets });
 				return;
 			case 'error':
-				set({ error: event.message, errorInfo: event.error ?? null });
+				setLive({ error: event.message, errorInfo: event.error ?? null });
 				return;
 		}
 	},
@@ -1990,7 +2006,10 @@ modelProviders: [...get().modelProviders],
 			const selected = await bridge.activateResidentSession({ cwd, sessionId, sessionPath });
 			sessionOpenMetrics.rpc(request);
 			if (!currentSessionNavigation(bridge, request)) return false;
-			if (!selected) sessionOpenMetrics.cancel(request);
+			if (!selected) {
+				sessionOpenMetrics.cancel(request);
+				if (sessionPath && showingSessionPreview(get())) restoreSettledConversation(set);
+			}
 			if (selected) void Promise.all([get().refreshWorkspaces(), get().refreshWorkspaceSessions(cwd)]);
 			return selected;
 		} catch (error) {
@@ -3212,7 +3231,7 @@ async function applyDeferredSettings(preparing: SessionPreparation): Promise<str
 	return failure;
 }
 
-function conversationView(state: ChatState): Partial<ChatState> {
+function conversationView(state: ChatState) {
 	const { cwd, sessionId, sessionPath, conversationPreviewPath, transcriptOwner, status, statusMessage, messages, activities, runs, fileChanges,
 		fileChangeTurns, fileChangeActiveRunId,
 		contextUsage, queuedMessages, queuedCount, historyTotal, agent, model, modelName, modelProvider, thinkingLevel,
@@ -3735,17 +3754,23 @@ function takeSessionConversationPreview(cwd: string, path: string): SessionConve
  * A failed navigation restores this view: when the switch RPC rejects, the host
  * is still on this session, so the renderer must land back on it too.
  */
-type SettledConversation = Pick<ChatState, 'cwd' | 'sessionId' | 'sessionPath' | 'messages' | 'activities' | 'runs'
-	| 'fileChanges' | 'fileChangeTurns' | 'fileChangeActiveRunId' | 'historyTotal'>;
-let settledConversation: SettledConversation | null = null;
+let settledConversation: ReturnType<typeof conversationView> | null = null;
 function captureSettledConversation(): void {
-	const state = store.getState();
-	settledConversation = {
-		cwd: state.cwd, sessionId: state.sessionId, sessionPath: state.sessionPath,
-		messages: state.messages, activities: state.activities, runs: state.runs,
-		fileChanges: state.fileChanges, fileChangeTurns: state.fileChangeTurns,
-		fileChangeActiveRunId: state.fileChangeActiveRunId, historyTotal: state.historyTotal,
-	};
+	settledConversation = conversationView(store.getState());
+}
+
+function showingSessionPreview(state: ChatState): boolean {
+	// A retained unsaved draft has no preview path, but still owns the old rows.
+	return state.navigationPending && (state.conversationPreviewPath !== null ||
+		(state.transcriptOwner !== null && (state.transcriptOwner.cwd !== state.cwd || state.transcriptOwner.sessionPath !== state.sessionPath)));
+}
+
+/** Keep the source current for rollback without buffering a stream of deltas. */
+function updateSettledConversation(patch: Partial<ChatState> | ((state: ChatState) => Partial<ChatState>)): void {
+	// After reset the host is initializing the destination, with no bound session.
+	if (!settledConversation || store.getState().sessionId === null) return;
+	const source = { ...store.getState(), ...settledConversation };
+	settledConversation = conversationView({ ...source, ...(typeof patch === 'function' ? patch(source) : patch) });
 }
 
 /**
@@ -3780,23 +3805,19 @@ function readyMatchesPaintedPreview(previous: ChatState, event: ReadyEvent): boo
 function restoreSettledConversation(set: (partial: Partial<ChatState>) => void): void {
 	peekInvalidator += 1;
 	const state = store.getState();
+	// The host may have already reactivated the source with a fresh ready/status.
+	if (state.sessionId && !showingSessionPreview(state)) return;
 	const settled = settledConversation;
 	set({
-		cwd: settled?.cwd ?? state.cwd,
-		sessionId: settled?.sessionId ?? null,
-		sessionPath: settled?.sessionPath ?? null,
+		...(settled ?? {
+			sessionId: null, sessionPath: null, messages: [], activities: [], runs: [], historyTotal: 0,
+			fileChanges: [], fileChangeTurns: [], fileChangeActiveRunId: null,
+		}),
 		conversationPreviewPath: null,
 		transcriptOwner: settled ? { cwd: settled.cwd, sessionPath: settled.sessionPath, sessionId: settled.sessionId } : null,
-		messages: settled?.messages ?? [],
-		activities: settled?.activities ?? [],
-		runs: settled?.runs ?? [],
-		fileChanges: settled?.fileChanges ?? [],
-		fileChangeTurns: settled?.fileChangeTurns ?? [],
-		fileChangeActiveRunId: settled?.fileChangeActiveRunId ?? null,
 		// Rollback returns to a conversation whose host runtime may be gone; a live-
 		// looking fleet card with dead action buttons would be worse than no card.
 		subagentFleet: null, subagentInspect: null, backgroundTasks: [], extensionWidgets: [],
-		historyTotal: settled?.historyTotal ?? 0,
 		loadingOlder: false,
 		timelineRevision: state.timelineRevision + 1,
 	});
@@ -3825,6 +3846,8 @@ function beginOptimisticSessionSwitch(set: (partial: Partial<ChatState>) => void
 	// Re-selecting the loaded conversation keeps its transcript and live fleet.
 	const identityChanged = nextCwd !== state.cwd || target.sessionPath !== state.sessionPath;
 	if (!identityChanged && nextSessionId === state.sessionId) return;
+	// Include output since the last ready, but never capture a superseded preview.
+	if (!showingSessionPreview(state) && state.sessionId) captureSettledConversation();
 	const preview = identityChanged && target.sessionPath !== null ? takeSessionConversationPreview(nextCwd, target.sessionPath) : undefined;
 	const retainedOwner = state.transcriptOwner ?? { cwd: state.cwd, sessionPath: state.sessionPath, sessionId: state.sessionId };
 	const displayCwd = displayWorkspaceForSession(state.pendingSessionMoves, nextCwd, target.sessionPath, nextSessionId);
@@ -3839,6 +3862,7 @@ function beginOptimisticSessionSwitch(set: (partial: Partial<ChatState>) => void
 		// anchors on the conversation being left too: closing it here keeps a keep-over
 		// view from submitting an ask into a session it no longer shows.
 		...(identityChanged ? { subagentFleet: null, subagentInspect: null, backgroundTasks: [], extensionWidgets: [], sideQuestionTarget: null, sideQuestions: [] } : {}),
+		queuedCount: 0, queuedMessages: [],
 		...(preview ? {
 			messages: preview.messages,
 			activities: preview.activities,
@@ -3855,7 +3879,6 @@ function beginOptimisticSessionSwitch(set: (partial: Partial<ChatState>) => void
 			// though the sidebar and the pending runtime already name the target.
 			conversationPreviewPath: retainedOwner.sessionPath,
 			transcriptOwner: retainedOwner,
-			queuedCount: 0, queuedMessages: [],
 			loadingOlder: false,
 		}),
 	});

@@ -5307,17 +5307,23 @@ export class AgentService {
 			.then(() => service.prompt(text, behavior, attachments))
 			.finally(() => { void this.trimContexts(); });
 	}
-	remotePrompt(text: string, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[], sessionId?: string, scope?: UiInputQueueScope): Promise<void> {
+	remotePrompt(text: string, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[], sessionId?: string, scope?: UiInputQueueScope, inputId?: string): Promise<void | UiInputReceipt> {
 		const service = this.requireRemote(sessionId, scope);
 		const snapshot = service.getSnapshot();
-		if (!this.awaitsProviderResync(service, snapshot.modelProvider)) return service.prompt(text, behavior, attachments).finally(() => { void this.trimContexts(); });
+		// Keep mobile delivery on the checked remote runtime even when the desktop is viewing another session.
+		const send = (remote: SingleAgentService): Promise<void | UiInputReceipt> => {
+			if (inputId === undefined) return remote.prompt(text, behavior, attachments);
+			if (!scope || scope.sessionId !== sessionId) throw new Error('输入所属会话信息不一致');
+			return remote.submitInput({ id: inputId, sessionId, scope, text, behavior, attachments });
+		};
+		if (!this.awaitsProviderResync(service, snapshot.modelProvider)) return send(service).finally(() => { void this.trimContexts(); });
 		const expected = sessionId ?? snapshot.sessionId ?? undefined;
 		const target = scope ?? (expected ? { sessionId: expected, cwd: snapshot.cwd, sessionPath: snapshot.sessionPath } : undefined);
 		const generation = this.remoteFocusGeneration;
 		return this.waitForProviderResync(service, snapshot.modelProvider)
 			.then(() => {
 				this.checkRemoteFocus(generation);
-				return this.requireRemote(expected, target).prompt(text, behavior, attachments);
+				return send(this.requireRemote(expected, target));
 			})
 			.finally(() => { void this.trimContexts(); });
 	}

@@ -12,7 +12,7 @@ type SearchMethods = {
  setProjectSearchRules: typeof setProjectSearchRules;
 	searchSessions: (workspaces: string[], query: string) => ReturnType<typeof searchSessions>;
 	searchWorkspaceFiles: typeof searchWorkspaceFiles;
-	readSessionContext: (cwd: string, path: string) => ReturnType<typeof readSessionContext>;
+	readSessionContext: (cwd: string, path: string, branchHead?: string | null) => ReturnType<typeof readSessionContext>;
 	readSessionPreview: (cwd: string, path: string, branchHead?: string | null) => ReturnType<typeof readSessionPreview>;
 };
 

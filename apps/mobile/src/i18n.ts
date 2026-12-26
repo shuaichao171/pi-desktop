@@ -80,6 +80,8 @@ const MESSAGES = {
   'chat.notConnected': { zh: '还没连上电脑', en: 'Not connected to a computer' },
   'chat.newSessionUnavailable': { zh: '电脑未返回新对话标识，请检查桌面端后重试。', en: 'The desktop did not return a new chat ID. Check the desktop and try again.' },
   'chat.sessionChanged': { zh: '电脑已切换对话，请回到目标对话后重试。', en: 'The desktop switched chats. Reopen the intended chat and try again.' },
+  'chat.deliveryUnconfirmed': { zh: '无法确认电脑是否收到消息，草稿已保留。请先核对对话和排队消息。', en: 'Delivery is unconfirmed. Your draft was kept. Check the conversation and queued messages first.' },
+  'chat.pendingSettingsChanged': { zh: '上次发送结果未知。请恢复原设置重试，或先核对电脑上的对话和队列，再编辑消息重新发送。', en: 'Delivery is unconfirmed. Restore the previous settings to retry, or check the desktop chat and queue before editing and resending.' },
   'chat.placeholder': { zh: '给 Pi 发消息', en: 'Message Pi' },
   'chat.placeholderSteer': { zh: '插话，立即调整当前任务', en: 'Steer the running turn' },
   'chat.placeholderQueue': { zh: '排队，等这轮结束后发送', en: 'Queue a follow-up' },

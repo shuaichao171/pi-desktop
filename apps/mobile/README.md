@@ -5,6 +5,8 @@ Companion mobile app for controlling Pi Desktop. New directory pairings use elig
 ## Architecture
 
 - Shares wire protocol types and the multi-route connection runtime directly from `../../packages/shared/src/remoteAccess.ts` and `../../packages/shared/src/remoteClient.ts`.
+- Each submission gets a `mobile-` input ID. If a reply is lost, retrying the unchanged draft in the same composer reuses the ID, session and queue mode. Reconnection alone never sends the draft. A matching accepted or consumed receipt clears it. Check the conversation and queue before editing or retyping an unconfirmed prompt.
+- The desktop keeps receipts in the session input ledger across restarts. The phone keeps the pending ID in memory until the draft changes, the send succeeds or the composer unmounts. Older peers can still chat, but retry deduplication requires both updates.
 - Learns eligible LAN & Tailscale routes advertised by the desktop host. HTTPS-paired credentials are never downgraded to plain HTTP LAN routes.
 - Stores per-environment session tokens in OS secure storage (`expo-secure-store`) and exchanges them for 60-second single-use WebSocket tickets before opening `/ws`.
 - Directory pairings pin the desktop's Ed25519 key and keep the independent lookup token in secure storage. A fresh signed nonce proof precedes any pairing code or business token. The desktop renews its address every 45 seconds with a maximum 120-second lease; the phone queries only while pairing/reconnecting, at most once per device per 10 seconds, and does not poll the directory while connected.

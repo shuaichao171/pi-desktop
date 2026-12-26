@@ -30,7 +30,7 @@ import type {
 } from './index.ts';
 import { normalizeDirectoryRoute, type RemoteDirectoryRoute } from './remoteDirectoryRoute.ts';
 import type { UiAgentDescriptor, UiAgentStatus } from './agentRuntimes.ts';
-import type { UiInputQueue, UiInputQueueScope, UiPdfInputRequest, UiPdfInputResult } from './inputFeatures.ts';
+import type { UiInputQueue, UiInputQueueScope, UiInputReceipt, UiPdfInputRequest, UiPdfInputResult } from './inputFeatures.ts';
 import { normalizeWebRtcSignalingUrl, WEBRTC_KEY_PATTERN, WEBRTC_ROOM_PATTERN, webRtcRemoteOrigin, type RemoteWebRtcRoute } from './remoteWebRtc.ts';
 import { normalizeRelayUrl, relayRemoteOrigin, type RemoteRelayRoute } from './remoteRelay.ts';
 
@@ -333,7 +333,11 @@ export interface RemoteRpcMethodMap {
   'agent.getToolResultImage': { params: { sessionPath: string; toolCallId: string; index: number }; result: UiAttachment };
   'agent.getToolResultThumbnail': { params: { sessionPath: string; toolCallId: string; index: number }; result: UiAttachment };
 
-  'agent.prompt': { params: RemoteSessionTarget & { text: string; behavior?: 'steer' | 'followUp'; attachments?: UiAttachment[] }; result: { ok: true } };
+  /** One mobile- prefixed ID per submission, stable across RPC retries in the same scope. Older peers omit the ID or receipt. */
+  'agent.prompt': {
+    params: RemoteSessionTarget & { inputId?: string; text: string; behavior?: 'steer' | 'followUp'; attachments?: UiAttachment[] };
+    result: { ok: true; receipt?: UiInputReceipt };
+  };
   'agent.processPdfInput': { params: UiPdfInputRequest; result: UiPdfInputResult };
   'agent.abort': { params: RemoteSessionTarget | void; result: { ok: true } };
   'agent.newSession': { params: { cwd?: string } | void; result: UiNewSessionReceipt | null };

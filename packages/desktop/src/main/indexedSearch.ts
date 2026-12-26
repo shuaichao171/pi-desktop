@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, opendir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { IndexedSessionResult, ProjectSearchMatch, ProjectSearchPage, ProjectSearchRequest, ProjectSearchRules, SessionSearchMetadata, SessionSearchPage, SessionSearchRequest, UiSessionPreview } from '@pidesktop/shared';
-import { readSessionForIndex, type ParsedSession, type SearchMessage } from './searchService.ts';
+import { readSessionForIndex, sessionBranch, type ParsedSession, type SearchMessage } from './searchService.ts';
 import { writeStateFileAsync } from './stateFiles.ts';
 
 const MAX_SESSION_BYTES = 64 * 1024 * 1024;
@@ -118,20 +118,8 @@ async function cachedSessionFor(sessionsRoot: string, cwd: string, path: string)
 /** Messages of the branch the sidebar is viewing; the latest leaf chain when no branch is selected. */
 export function messagesForBranchHead(parsed: ParsedSession, branchHead?: string | null): SearchMessage[] {
 	if (branchHead == null || branchHead === parsed.branchLeafId) return parsed.messages;
-	const nodes = new Map(parsed.nodes);
-	// A remembered head that is no longer in the transcript (stale record) previews
-	// the latest chain, as if no branch were remembered, instead of an empty card.
-	if (!nodes.has(branchHead)) return parsed.messages;
-	const seen = new Set<string>(), messages: SearchMessage[] = [];
-	let cursor: string | null = branchHead;
-	while (cursor && !seen.has(cursor)) {
-		seen.add(cursor);
-		const node = nodes.get(cursor);
-		if (!node) break;
-		if (node.message) messages.unshift(node.message);
-		cursor = node.parentId;
-	}
-	return messages;
+	const selected = sessionBranch(new Map(parsed.nodes), branchHead);
+	return selected.branchLeafId ? selected.messages : parsed.messages;
 }
 /** Single collapsed line for a hover-card summary; never splits a surrogate pair at the cut. */
 function previewLine(text: string): string {

@@ -1881,11 +1881,18 @@ export function registerIpc(options: {
 		},
 		'agent.prompt': async (params) => {
 			if (!isRecord(params) || typeof params.text !== 'string') throw new Error('消息内容无效');
+			const [sessionId, scope] = requireRemoteTarget(params);
+			const inputId = params.inputId;
+			if (inputId !== undefined) {
+				// The ledger also holds desktop inputs and special background notifications.
+				if (typeof inputId !== 'string' || !/^mobile-[a-zA-Z0-9_-]{8,121}$/.test(inputId)) throw new Error('移动端输入请求 ID 无效');
+				if (!scope) throw new Error('缺少输入所属会话信息');
+			}
 			const text = params.text;
 			const behavior = params.behavior === 'steer' || params.behavior === 'followUp' ? params.behavior : undefined;
 			const attachments = Array.isArray(params.attachments) ? params.attachments : undefined;
-			await agentService.remotePrompt(text, behavior, attachments, ...requireRemoteTarget(params));
-			return { ok: true as const };
+			const receipt = await agentService.remotePrompt(text, behavior, attachments, sessionId, scope, inputId);
+			return receipt ? { ok: true as const, receipt } : { ok: true as const };
 		},
 		'agent.processPdfInput': (params) => {
 			if (!inputFeatures) throw new Error('附件处理服务不可用');
@@ -2633,8 +2640,9 @@ export function registerIpc(options: {
 		// the main window keeps the registered-workspace rule.
 		if (hosted ? workspaceKey(request.workspace) !== workspaceKey(hosted) : !(await listWorkspaces()).includes(request.workspace)) throw new Error('未知工作区');
 		if (request.kind !== 'session') return readWorkspaceContext(request);
-		if (await requireSessionOwner(request.path) !== request.workspace) throw new Error('会话不属于此工作区');
-		return agentFor(event).readSessionContext(request.workspace, request.path);
+		const target = normalizeSessionPath(request.path);
+		if (await requireSessionOwner(target) !== request.workspace) throw new Error('会话不属于此工作区');
+		return agentFor(event).readSessionContext(request.workspace, target, conversationBranchStore().get(target));
 	});
 	// zcode session context menu: reveal the conversation file in the OS file
 	// manager. Only an existing file on disk is revealed; nothing is opened.

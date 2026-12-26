@@ -6,6 +6,7 @@ import { MAX_ATTACHMENTS } from '@pidesktop/shared/attachmentPolicy';
 import { t } from '../i18n';
 import { cleanPickedFiles, pickChatFiles, promptFitsRemote, readChatAttachment } from '../runtime/chatAttachments';
 import type { AttachmentSource, PickedFile, ProcessPdf } from '../runtime/chatAttachments';
+import type { PromptAttempt } from '../runtime/remoteStore';
 import { useChatDictation } from '../runtime/useChatDictation';
 import { font, radius, space, useTheme } from '../theme';
 import { ChatAttachment } from './ChatAttachment';
@@ -25,7 +26,7 @@ interface ChatComposerProps {
   modelLabel: string;
   thinkingLabel?: string;
   onOpenModelSettings?: () => void;
-  onSend: (text: string, attachments: UiAttachment[]) => Promise<void>;
+  onSend: (text: string, attachments: UiAttachment[], attempt: PromptAttempt) => Promise<void>;
   processPdf: ProcessPdf;
 }
 
@@ -33,6 +34,9 @@ export function ChatComposer({ active, editable, connected, placeholder, modelLa
   const theme = useTheme();
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<UiAttachment[]>([]);
+  // Keep the retry identity through transport changes, never through an edit or a new composer.
+  const attempt = useRef<PromptAttempt>({});
+  useLayoutEffect(() => { attempt.current = {}; }, [draft, attachments]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [operation, setOperation] = useState<'sending' | 'picking' | null>(null);
   const operationRef = useRef<typeof operation>(null);
@@ -98,7 +102,7 @@ export function ChatComposer({ active, editable, connected, placeholder, modelLa
         }
       }
       if (isCurrent()) {
-        setAttachments(next);
+        if (next.length !== attachments.length) setAttachments(next);
         setError(problem);
       }
     } catch (err) {
@@ -121,8 +125,9 @@ export function ChatComposer({ active, editable, connected, placeholder, modelLa
     setMenuOpen(false);
     setError(null);
     try {
-      await onSend(text, attachments);
-      if (generation.current !== currentGeneration) return;
+      const sending = attempt.current;
+      await onSend(text, attachments, sending);
+      if (generation.current !== currentGeneration || sending !== attempt.current) return;
       setDraft('');
       setAttachments([]);
     } catch (err) {

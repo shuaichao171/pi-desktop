@@ -27,7 +27,8 @@ const stubs = {
     export class CorruptStateFileError extends Error {}
     export const backupCorruptStateFile = () => '';
     export const backupCorruptStateFileAsync = async () => '';
-    export const readStateFile = () => globalThis.__searchWorkspaces;
+    export const readStateFile = (path) => path.endsWith('conversation-branches.json')
+      ? { version: 1, selections: {} } : globalThis.__searchWorkspaces;
     export async function readStateFileAsync(path) {
       if (path.endsWith('sessions-meta.json')) return globalThis.__searchMeta;
       if (globalThis.__searchWorkspaceGate) {
@@ -71,7 +72,7 @@ test('search IPC uses registered workspaces, preserves metadata and does not dis
     },
     async searchWorkspaceFiles(cwd, query, options) { fileSearchCalls.push({ cwd, query, options }); return { files: [{ name: query, path: cwd, kind: 'file' }], truncated: false }; },
     async listSessions(cwd) { return cwd === second ? [{ path, id: 'session' }] : []; },
-    async readSessionContext(cwd, sessionPath) { contextCalls.push({ cwd, path: sessionPath }); return { kind: 'text', name: 'context.txt', mimeType: 'text/x-pi-session-context', text: 'Visible context', source: { kind: 'session', workspace: cwd, path: sessionPath } }; },
+    async readSessionContext(cwd, sessionPath, branchHead) { contextCalls.push({ cwd, path: sessionPath, branchHead }); return { kind: 'text', name: 'context.txt', mimeType: 'text/x-pi-session-context', text: 'Visible context', source: { kind: 'session', workspace: cwd, path: sessionPath } }; },
   };
   const ipc = await import('../packages/desktop/src/main/ipc.ts?search-ipc');
   const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
@@ -80,6 +81,7 @@ test('search IPC uses registered workspaces, preserves metadata and does not dis
   globalThis.__reviewWindow = win;
   const event = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
   ipc.registerIpc();
+  t.after(() => ipc.disposeServices());
   const search = globalThis.__searchHandlers.get(IPC_CHANNELS.agentSearchSessions);
   const result = await search(event, 'needle');
   assert.deepEqual(calls[0], { workspaces: [first, second], query: 'needle' });
@@ -104,13 +106,17 @@ test('search IPC uses registered workspaces, preserves metadata and does not dis
   await assert.rejects(context(event, { kind: 'session', workspace: first, path }), /不属于/);
   await assert.rejects(context(event, { kind: 'session', workspace: second, path: join(root, 'unknown.jsonl') }), /未找到会话/);
   assert.equal(contextCalls.length, 0, 'unregistered and mismatched owners must be rejected before dispatch');
-  const sessionContext = await context(event, { kind: 'session', workspace: second, path });
-  assert.deepEqual(contextCalls, [{ cwd: second, path }]);
+  const selectBranch = globalThis.__searchHandlers.get(IPC_CHANNELS.agentSetBranchSelection);
+  await selectBranch(event, path, 'remembered');
+  const sessionContext = await context(event, { kind: 'session', workspace: second, path, branchHead: 'ignored' });
+  assert.deepEqual(contextCalls, [{ cwd: second, path, branchHead: 'remembered' }]);
+  await selectBranch(event, path, null);
+  await context(event, { kind: 'session', workspace: second, path });
+  assert.deepEqual(contextCalls.at(-1), { cwd: second, path, branchHead: null });
   assert.equal(sessionContext.source.workspace, second, 'context from an inactive workspace must not switch the active workspace');
   await writeFile(join(first, 'known.txt'), 'not read into context');
   const fileContext = await context(event, { kind: 'file', workspace: first, path: 'known.txt' });
   assert.equal(fileContext.source.path, 'known.txt');
   assert.doesNotMatch(fileContext.text, /not read into context/);
   assert.equal((await globalThis.__searchHandlers.get(IPC_CHANNELS.workspaceSearchFiles)(event, 'after.txt')).files[0].path, first);
-  await ipc.disposeServices();
 });

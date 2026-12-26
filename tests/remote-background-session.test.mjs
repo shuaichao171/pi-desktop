@@ -213,6 +213,7 @@ test('mobile prompts, settings and controls cannot follow a same-id copy, even w
     service.awaitsProviderResync = () => true;
     service.waitForProviderResync = () => gate.promise;
     const pending = service.remotePrompt('delayed', undefined, undefined, sessionId, scope);
+    const pendingWithId = service.remotePrompt('delayed input', undefined, undefined, sessionId, scope, 'mobile-stale-001');
     const pendingModel = service.remoteSetModel('fixture', 'delayed', sessionId, scope);
     service.awaitsProviderResync = () => false;
     await service.remoteSwitchSession(copy, cwd);
@@ -226,7 +227,7 @@ test('mobile prompts, settings and controls cannot follow a same-id copy, even w
       service.remote[key] = () => effects.push(key);
     }
     gate.resolve();
-    await Promise.all([pending, pendingModel].map(promise => assert.rejects(promise, /当前会话已变化/)));
+    await Promise.all([pending, pendingWithId, pendingModel].map(promise => assert.rejects(promise, /当前会话已变化/)));
     for (const operation of [
       () => service.getRemoteHistoryPage(0, 2, sessionId, scope),
       () => service.getRemoteFileChangeDiffs({ kind: 'conversation' }, sessionId, scope),
@@ -243,6 +244,7 @@ test('mobile prompts, settings and controls cannot follow a same-id copy, even w
     await service.remoteAbort(sessionId, { ...scope, sessionPath: copy });
     assert.deepEqual(effects, ['abort']);
     assert.throws(() => service.remotePrompt('stale', undefined, undefined, sessionId, scope), /当前会话已变化/);
+    assert.throws(() => service.remotePrompt('stale retry', undefined, undefined, sessionId, scope, 'mobile-stale-001'), /当前会话已变化/);
     assert.throws(() => service.remotePrompt('stale project', undefined, undefined, sessionId,
       { ...scope, sessionPath: copy, cwd: join(root, 'another') }), /当前会话已变化/);
     assert.deepEqual(deliveries, ['original']);

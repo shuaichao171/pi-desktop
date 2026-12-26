@@ -1,0 +1,13 @@
+{
+  "first": { "inputId": "mobile-first-001", "text": "Check the report." },
+  "queued": {
+    "inputId": "mobile-followup-002",
+    "text": "Check the appendix.",
+    "behavior": "followUp",
+    "attachments": [{ "kind": "text", "name": "notes.txt", "mimeType": "text/plain", "text": "Appendix A" }]
+  },
+  "intentionalRepeatId": "mobile-repeat-003",
+  "interrupted": { "inputId": "mobile-interrupted-004", "text": "Wait for confirmation." },
+  "replies": ["Report checked.", "Appendix checked.", "Checked again."],
+  "expectedUsers": ["Check the report.", "Check the appendix.", "Check the report."]
+}

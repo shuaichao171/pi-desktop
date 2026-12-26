@@ -1,0 +1,7 @@
+{
+  "question": "Which directory should we use?",
+  "selected": "Use the blue directory.",
+  "latest": "Use the green directory.",
+  "followUp": "Summarize the selected answer.",
+  "reply": "Blue."
+}

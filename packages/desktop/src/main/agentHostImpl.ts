@@ -80,7 +80,7 @@ const methods = createAgentHostMethods(agent, {
  rebuildSearchIndex: workspaces => rebuildSearchIndex(join(getAgentDir(), 'sessions'), workspaces),
 	searchSessions: (workspaces, query) => searchSessions(join(getAgentDir(), 'sessions'), workspaces, query),
 	searchWorkspaceFiles,
-	readSessionContext: (cwd, path) => readSessionContext(join(getAgentDir(), 'sessions'), cwd, path),
+	readSessionContext: (cwd, path, branchHead) => readSessionContext(join(getAgentDir(), 'sessions'), cwd, path, branchHead),
 	readSessionPreview: (cwd, path, branchHead) => readSessionPreview(join(getAgentDir(), 'sessions'), cwd, path, branchHead),
 });
 parent.on('message', (event) => {

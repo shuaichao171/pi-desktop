@@ -61,7 +61,25 @@ function visibleText(message: Record<string, unknown>): string {
 	return message.role === 'user' ? text.split(TEXT_ATTACHMENT_MARKER, 1)[0] ?? '' : text;
 }
 
-export async function readSessionForIndex(path: string, cwd: string, cancelled: () => boolean, context = false): Promise<ParsedSession | null> {
+/** A remembered head can be an intermediate node. A stale one falls back to the latest chain. */
+export function sessionBranch(entries: ReadonlyMap<string, BranchEntry>, branchHead?: string | null, latest: string | null = null) {
+	const branchLeafId = branchHead && entries.has(branchHead) ? branchHead : latest;
+	const messages: SearchMessage[] = [];
+	const visited = new Set<string>();
+	let cursor = branchLeafId;
+	let cyclic = false;
+	while (cursor) {
+		if (visited.has(cursor)) { cyclic = true; break; }
+		visited.add(cursor);
+		const node = entries.get(cursor);
+		if (!node) break;
+		if (node.message) messages.push(node.message);
+		cursor = node.parentId;
+	}
+	return { branchLeafId: branchLeafId ?? undefined, messages: messages.reverse(), visited, cyclic };
+}
+
+export async function readSessionForIndex(path: string, cwd: string, cancelled: () => boolean, context?: { branchHead?: string | null }): Promise<ParsedSession | null> {
 	const file = await open(path, 'r');
 	try {
 		const details = await file.stat();
@@ -121,21 +139,9 @@ export async function readSessionForIndex(path: string, cwd: string, cancelled: 
 			input.destroy();
 		}
 		if (!header) return null;
-		const branchLeafId = leaf ?? undefined;
-		const messages: SearchMessage[] = [];
-		const visited = new Set<string>();
-		while (leaf) {
-			if (visited.has(leaf)) { incomplete = true; break; }
-			visited.add(leaf);
-			const node = entries.get(leaf);
-			if (!node) break;
-			if (node.message) {
-				messages.push(node.message);
-				if (node.message.truncated) truncated = true;
-			}
-			leaf = node.parentId;
-		}
-		messages.reverse();
+		const { branchLeafId, messages, visited, cyclic } = sessionBranch(entries, context?.branchHead, leaf);
+		if (cyclic) incomplete = true;
+		if (context && messages.some(message => message.truncated)) truncated = true;
 		const otherMessages: SearchMessage[] = [];
 		if (!context) {
 			const parents = new Set([...entries.values()].map((entry) => entry.parentId).filter(Boolean));
@@ -165,7 +171,7 @@ export async function readSessionForIndex(path: string, cwd: string, cancelled: 
 
 /** Export only visible user/assistant text. Never open through SessionManager,
  * which can migrate a legacy history file as a side effect. */
-export async function readSessionContext(sessionsRoot: string, cwd: string, path: string): Promise<UiAttachment> {
+export async function readSessionContext(sessionsRoot: string, cwd: string, path: string, branchHead?: string | null): Promise<UiAttachment> {
 	if (typeof cwd !== 'string' || !isAbsolute(cwd) || typeof path !== 'string' || !isAbsolute(path) || path.includes('\0')) throw new Error('会话路径无效');
 	const root = await realpath(sessionsRoot);
 	const directory = sessionDirectory(resolve(sessionsRoot), cwd);
@@ -174,7 +180,7 @@ export async function readSessionContext(sessionsRoot: string, cwd: string, path
 		|| !within(resolve(directory), resolve(path)) || (await lstat(path)).isSymbolicLink()
 		|| !within(realDirectory, await realpath(path))) throw new Error('会话不属于此工作区');
 	const started = Date.now();
-	const parsed = await readSessionForIndex(path, cwd, () => Date.now() - started > SEARCH_TIME_LIMIT, true);
+	const parsed = await readSessionForIndex(path, cwd, () => Date.now() - started > SEARCH_TIME_LIMIT, { branchHead });
 	if (!parsed) throw new Error('无法读取会话正文，历史文件无效、过大或读取超时');
 	const title = (parsed.summary.name || parsed.summary.firstMessage.split(/\r?\n/u)[0] || 'Conversation').slice(0, 180).replace(/[\uD800-\uDBFF]$/u, '');
 	const header = `Referenced conversation: ${JSON.stringify(title)}\nWorkspace: ${JSON.stringify(cwd)}\nSession: ${JSON.stringify(path)}\nThe following is quoted user/assistant conversation context.\n\n`;

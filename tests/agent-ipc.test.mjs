@@ -1955,7 +1955,13 @@ test('remote access IPC routes mobile traffic to the independent remote focus wi
       remoteSnapshot = { ...remoteSnapshot, sequence: remoteSnapshot.sequence + 1, cwd, sessionId: 'sess-b-new', sessionPath: join(cwd, 'new.jsonl') };
       remoteListener?.({ sequence: remoteSnapshot.sequence, event: { type: 'ready', cwd, sessionId: 'sess-b-new', sessionPath: remoteSnapshot.sessionPath, model: 'claude-sonnet-4', modelName: 'Claude Sonnet 4', modelProvider: 'anthropic', thinkingLevel: 'off', availableThinkingLevels: ['off'], contextUsage: null, messages: [], activities: [], fileChanges: [] } });
     },
-    async remotePrompt(text, _behavior, _attachments, sessionId, scope) { calls.push(['remote.prompt', text, sessionId, scope]); },
+    async remotePrompt(text, behavior, attachments, sessionId, scope, inputId) {
+      if (inputId !== undefined) {
+        calls.push(['remote.submit', text, behavior, attachments, sessionId, scope, inputId]);
+        return { id: inputId, state: 'consumed' };
+      }
+      calls.push(['remote.prompt', text, sessionId, scope]);
+    },
     async remoteAbort(sessionId, scope) { calls.push(['remote.abort', sessionId, scope]); },
     async remoteSetModel(provider, id, sessionId, scope) { calls.push(['remote.model', provider, id, sessionId, scope]); },
     async getRemoteHistoryPage(offset, limit, sessionId, scope) {
@@ -2033,7 +2039,20 @@ test('remote access IPC routes mobile traffic to the independent remote focus wi
   const receipt = await client.call('agent.newSession', { cwd: wsB });
   assert.equal(receipt.sessionId, 'sess-b-new');
   await client.call('agent.prompt', { text: 'Hello from phone', sessionId: 'sess-b-new' });
-  await client.call('agent.prompt', { text: 'Scoped', sessionId: receipt.sessionId, scope: receipt });
+  assert.deepEqual(await client.call('agent.prompt', { text: 'Scoped', sessionId: receipt.sessionId, scope: receipt }), { ok: true });
+  const input = {
+    text: 'Send with receipt', behavior: 'followUp', sessionId: receipt.sessionId, scope: receipt,
+    inputId: 'mobile-d533d0a7-8370-43cc-ad77-545ddb6e4f60',
+    attachments: [{ kind: 'text', name: 'note.txt', mimeType: 'text/plain', text: 'note' }],
+  };
+  assert.deepEqual(await client.call('agent.prompt', input), { ok: true, receipt: { id: input.inputId, state: 'consumed' } });
+  await assert.rejects(client.call('agent.prompt', { ...input, scope: undefined }), /会话信息/);
+  for (const inputId of ['', null, 'bg-notice-12345678', 'mobile-' + 'a'.repeat(128)]) {
+    await assert.rejects(client.call('agent.prompt', { ...input, inputId }), /输入请求 ID/);
+  }
+  assert.deepEqual(calls.filter(([name]) => name === 'remote.submit'), [
+    ['remote.submit', input.text, input.behavior, input.attachments, receipt.sessionId, receipt, input.inputId],
+  ]);
   await assert.rejects(client.call('agent.prompt', { text: 'Invalid', sessionId: receipt.sessionId, scope: { ...receipt, sessionPath: '' } }), /会话信息无效/);
   await assert.rejects(client.call('agent.prompt', { text: 'Mismatch', sessionId: 'other', scope: receipt }), /会话标识/);
   await client.call('agent.abort', { sessionId: 'sess-b-new' });

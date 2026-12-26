@@ -150,6 +150,122 @@ test('a peek painted before a failed switch rolls back with the navigation', asy
   assert.equal(restored.error, 'load failed');
 });
 
+test('a failed disk preview restores the source including updates before and during navigation', async () => {
+  const target = 'target.jsonl';
+  const peeked = peekPayload([userMessage('1', 'target')]);
+  const host = createHost({ peek: async () => peeked });
+  const switchReply = Promise.withResolvers();
+  host.bridge.switchSession = () => switchReply.promise;
+  const state = useChatStore.getState;
+  state().setBridge(host.bridge);
+  await settle();
+  host.emit(2, { type: 'status', status: 'busy' });
+  host.emit(3, { type: 'assistant-start', id: '1', order: 0 });
+  host.emit(4, { type: 'assistant-delta', id: '1', delta: 'original' });
+  const switching = state().switchSession(target);
+  await settle();
+  assert.equal(state().conversationPreviewPath, target);
+  host.emit(5, { type: 'assistant-delta', id: '1', delta: ' reply' });
+  host.emit(6, { type: 'assistant-thinking', id: '1', thinking: 'source thought', thinkingStatus: 'streaming' });
+  host.emit(7, { type: 'tool', activity: { id: 'tool', order: 1, tool: 'read', title: 'Source', status: 'running' } });
+  host.emit(8, { type: 'queue', count: 1, items: [{ id: 'pending', text: 'source question' }] });
+  host.emit(9, { type: 'file-changes', items: [{ path: 'source.txt' }], turns: [], activeRunId: 'source-run' });
+  assert.deepEqual(state().messages, [userMessage('1', 'target')]);
+  assert.deepEqual(state().activities, []);
+  assert.equal(state().queuedCount, 0);
+  assert.deepEqual(state().fileChanges, []);
+  switchReply.reject(new Error('load failed'));
+  await assert.rejects(switching, /load failed/);
+  assert.equal(state().sessionPath, baseSnapshot.sessionPath);
+  assert.equal(state().status, 'busy');
+  assert.equal(state().messages[0].text, 'original reply');
+  assert.equal(state().messages[0].thinking, 'source thought');
+  assert.equal(state().activities[0].title, 'Source');
+  assert.equal(state().historyTotal, 2);
+  assert.equal(state().queuedMessages[0].text, 'source question');
+  assert.equal(state().fileChanges[0].path, 'source.txt');
+  host.emit(10, { type: 'assistant-delta', id: '1', delta: ' continues' });
+  assert.equal(state().messages[0].text, 'original reply continues');
+});
+
+test('a cold selection accepts sidebar updates immediately and live output as soon as ready arrives', async () => {
+  const target = 'target.jsonl';
+  const host = createHost({ snapshot: { ...baseSnapshot, messages: [userMessage('1', 'source')] } });
+  const state = useChatStore.getState;
+  state().setBridge(host.bridge);
+  await settle();
+  const switching = state().switchSession(target);
+  host.emit(2, { type: 'session-runtime', cwd: baseSnapshot.cwd, path: baseSnapshot.sessionPath, runtime: { phase: 'running' } });
+  assert.deepEqual(Object.values(state().sessionRuntimes), [{ phase: 'running' }]);
+  host.emit(3, { type: 'reset', cwd: baseSnapshot.cwd });
+  host.emit(4, { type: 'assistant-start', id: 'late', order: 1 });
+  assert.deepEqual(state().messages, [userMessage('1', 'source')]);
+  host.emit(5, ready(baseSnapshot.cwd, target, [userMessage('1', 'target')]));
+  host.emit(6, { type: 'status', status: 'busy' });
+  host.emit(7, { type: 'assistant-start', id: 'late', order: 1 });
+  host.emit(8, { type: 'assistant-delta', id: 'late', delta: 'new answer' });
+  assert.equal(state().navigationPending, true);
+  assert.deepEqual(state().messages.map(row => row.text), ['target', 'new answer']);
+  host.replies.get(target)();
+  await switching;
+  assert.equal(state().historyTotal, 2);
+  assert.equal(state().status, 'busy');
+});
+
+test('a missing resident session releases the preview and leaves the source active', async () => {
+  const host = createHost({ snapshot: { ...baseSnapshot, messages: [userMessage('1', 'source')] } });
+  host.bridge.activateResidentSession = async () => false;
+  const state = useChatStore.getState;
+  state().setBridge(host.bridge);
+  await settle();
+  assert.equal(await state().selectResidentSession(baseSnapshot.cwd, 'missing-id', 'missing.jsonl'), false);
+  assert.equal(state().sessionPath, baseSnapshot.sessionPath);
+  assert.equal(state().conversationPreviewPath, null);
+  assert.deepEqual(state().messages, [userMessage('1', 'source')]);
+});
+
+test('a settling source resync keeps the clicked selection and supplies persisted ids on rollback', async () => {
+  const source = { ...baseSnapshot, status: 'busy', messages: [userMessage('1', 'before')] };
+  const host = createHost({ snapshot: source });
+  const switchReply = Promise.withResolvers();
+  host.bridge.switchSession = () => switchReply.promise;
+  const state = useChatStore.getState;
+  state().setBridge(host.bridge);
+  await settle();
+  const switching = state().switchSession('target.jsonl');
+  const persisted = [{ ...source.messages[0], id: 'persisted-id' }];
+  host.emit(2, { ...ready(source.cwd, source.sessionPath, persisted, source.sessionId), resync: true });
+  host.emit(3, { type: 'status', status: 'idle' });
+  assert.equal(state().sessionPath, 'target.jsonl');
+  assert.deepEqual(state().messages, source.messages);
+  host.emit(4, { type: 'reset', cwd: source.cwd });
+  host.emit(5, { type: 'status', status: 'starting' });
+  switchReply.reject(new Error('cannot open'));
+  await assert.rejects(switching, /cannot open/);
+  assert.equal(state().sessionPath, source.sessionPath);
+  assert.deepEqual(state().messages, persisted);
+  assert.equal(state().status, 'idle');
+});
+
+test('a host rollback snapshot and its following live events win over the earlier preview', async () => {
+  const host = createHost({ snapshot: { ...baseSnapshot, messages: [userMessage('1', 'before')] } });
+  const state = useChatStore.getState;
+  host.bridge.switchSession = async () => {
+    host.emit(2, { type: 'reset', cwd: baseSnapshot.cwd });
+    host.emit(3, ready(baseSnapshot.cwd, baseSnapshot.sessionPath, [userMessage('1', 'after')], baseSnapshot.sessionId));
+    host.emit(4, { type: 'status', status: 'busy' });
+    host.emit(5, { type: 'assistant-start', id: 'reply', order: 1 });
+    host.emit(6, { type: 'assistant-delta', id: 'reply', delta: 'still running' });
+    throw new Error('cannot open');
+  };
+  state().setBridge(host.bridge);
+  await settle();
+  await assert.rejects(state().switchSession('target.jsonl'), /cannot open/);
+  assert.equal(state().sessionPath, baseSnapshot.sessionPath);
+  assert.deepEqual(state().messages.map(row => row.text), ['after', 'still running']);
+  assert.equal(state().status, 'busy');
+});
+
 test('a warm switch-back whose ready matches the painted preview repaints nothing', async () => {
   const host = createHost({ snapshot: { ...baseSnapshot, messages: [userMessage('1', 'question')] } });
   useChatStore.getState().setBridge(host.bridge);

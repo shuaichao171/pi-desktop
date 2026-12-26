@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, Platform } from 'react-native';
-import { getRandomBytes } from 'expo-crypto';
+import { getRandomBytes, randomUUID } from 'expo-crypto';
 import NetInfo from '@react-native-community/netinfo';
 import type {
   AgentSnapshot,
@@ -25,6 +25,7 @@ import { PI_AGENT_ID } from '@pidesktop/shared';
 import { httpToWsUrl } from '@pidesktop/shared/remoteAccess';
 import {
   RemoteConnectionClient,
+  RemoteRpcCallError,
   classifyEndpointKind,
   mergeRemotePendingDialog,
   pairWithDesktop,
@@ -55,9 +56,26 @@ export interface NewConversationSettings {
   readonly agentOptions?: Readonly<Record<string, string>>;
 }
 
+/** Lives with one composer revision. No prompt text or attachment data is retained here. */
+export interface PromptAttempt {
+  firstSettings?: string;
+  pending?: {
+    readonly inputId: string;
+    readonly scope: UiInputQueueScope;
+    readonly environmentId: string | null;
+    readonly behavior?: 'steer' | 'followUp';
+  };
+}
+
+function samePromptScope(scope: UiInputQueueScope, target: UiNewSessionReceipt): boolean {
+  // Match the host's exact runtime identity. Display path aliases can refer to distinct ledgers.
+  return scope.sessionId === target.sessionId && scope.cwd === target.cwd && scope.sessionPath === target.sessionPath;
+}
+
 interface FirstPrompt {
   readonly text: string;
   readonly attachments?: UiAttachment[];
+  readonly attempt: PromptAttempt;
   readonly cwd?: string;
   readonly receipt?: UiNewSessionReceipt;
   readonly settings: NewConversationSettings;
@@ -93,7 +111,7 @@ interface RemoteContextValue {
   readonly switchSession: (path: string) => Promise<void>;
   readonly selectSession: (cwd: string, path: string) => Promise<void>;
   readonly sendFirstPrompt: (input: FirstPrompt, rememberSession: (receipt: UiNewSessionReceipt) => void) => Promise<void>;
-  readonly sendPrompt: (text: string, scope: UiInputQueueScope, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[]) => Promise<void>;
+  readonly sendPrompt: (text: string, scope: UiInputQueueScope, attempt: PromptAttempt, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[]) => Promise<void>;
   readonly processPdfInput: (request: UiPdfInputRequest) => Promise<UiPdfInputResult>;
   readonly abortTurn: (scope: UiInputQueueScope) => Promise<void>;
   readonly interruptShellTools: (scope: UiInputQueueScope, toolCallId?: string) => Promise<void>;
@@ -657,14 +675,45 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     [refreshWorkspaceSessions, runAction],
   );
 
+  // A reconnect can change the busy state. Resubmit only on a user action,
+  // with the original queue choice and exact target until the desktop confirms it.
+  const dispatchPrompt = useCallback(async (
+    client: RemoteConnectionClient, attempt: PromptAttempt, scope: UiInputQueueScope,
+    text: string, attachments?: UiAttachment[], behavior?: 'steer' | 'followUp',
+  ) => {
+    if (activeEnvId !== activeEnvIdRef.current) throw new Error(t('chat.sessionChanged'));
+    const pending = attempt.pending ??= { inputId: `mobile-${randomUUID()}`, scope, environmentId: activeEnvId, behavior };
+    if (pending.environmentId !== activeEnvId || !samePromptScope(pending.scope, scope)) {
+      throw new Error(t('chat.sessionChanged'));
+    }
+    const result = await client.call('agent.prompt', {
+      inputId: pending.inputId, text, behavior: pending.behavior, attachments,
+      sessionId: pending.scope.sessionId, scope: pending.scope,
+    });
+    // Older hosts return only { ok: true }. An explicit receipt must match and confirm delivery.
+    if (result?.ok !== true || (result.receipt !== undefined && (result.receipt?.id !== pending.inputId
+      || (result.receipt.state !== 'accepted' && result.receipt.state !== 'consumed')))) {
+      throw new Error(t('chat.deliveryUnconfirmed'));
+    }
+  }, [activeEnvId]);
+
   const sendFirstPrompt = useCallback(
     (input: FirstPrompt, rememberSession: (receipt: UiNewSessionReceipt) => void) => runAction(async (client) => {
       const gen = connectionGenRef.current;
-      const { cwd, text, attachments, settings } = input;
+      const { cwd, text, attachments, settings, attempt } = input;
       const checkHost = () => {
-        if (gen !== connectionGenRef.current) throw new Error(t('chat.sessionChanged'));
+        if (gen !== connectionGenRef.current || activeEnvId !== activeEnvIdRef.current) throw new Error(t('chat.sessionChanged'));
       };
-      const receipt = input.receipt ?? (await client.call('agent.newSession', cwd ? { cwd } : undefined));
+      checkHost();
+      if (attempt.pending && (attempt.pending.environmentId !== activeEnvId
+        || (cwd && remoteWorkspaceKey(cwd) !== remoteWorkspaceKey(attempt.pending.scope.cwd))
+        || (input.receipt && !samePromptScope(attempt.pending.scope, input.receipt)))) throw new Error(t('chat.sessionChanged'));
+      const settingsKey = JSON.stringify(settings);
+      if (attempt.pending && attempt.firstSettings !== undefined && attempt.firstSettings !== settingsKey) {
+        throw new Error(t('chat.pendingSettingsChanged'));
+      }
+      const original = attempt.pending?.scope ?? input.receipt;
+      const receipt = original ?? (await client.call('agent.newSession', cwd ? { cwd } : undefined));
       checkHost();
       const sessionId = receipt?.sessionId;
       if (!receipt || !sessionId) throw new Error(t('chat.newSessionUnavailable'));
@@ -677,7 +726,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       let displayed = snapshotRef.current;
       let current = await client.call('agent.getSnapshot');
       checkHost();
-      if (!matchesReceipt(current) && input.receipt && receipt.sessionPath) {
+      if (!matchesReceipt(current) && original && receipt.sessionPath) {
         // A failed first send may be retried after another client has changed focus.
         await client.call('agent.switchSession', { cwd: receipt.cwd, path: receipt.sessionPath });
         checkHost();
@@ -693,32 +742,51 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       };
       checkFocus();
       const scope = { cwd: current.cwd, sessionPath: current.sessionPath, sessionId };
-      if (settings.agentId && (current.agent?.id ?? PI_AGENT_ID) !== settings.agentId) {
-        await client.call('agent.setSessionAgent', { agentId: settings.agentId, sessionId, scope });
-        checkFocus();
+      if (attempt.pending && !samePromptScope(attempt.pending.scope, scope)) throw new Error(t('chat.sessionChanged'));
+      if (!samePromptScope(scope, receipt)) rememberSession(scope);
+      // After dispatch the agent may already be running and reject configuration changes.
+      // Until dispatch, a failed setting must still block the first prompt and be retried.
+      if (!attempt.pending || attempt.firstSettings === undefined) {
+        if (settings.agentId && (current.agent?.id ?? PI_AGENT_ID) !== settings.agentId) {
+          await client.call('agent.setSessionAgent', { agentId: settings.agentId, sessionId, scope });
+          checkFocus();
+        }
+        if (settings.model) {
+          await client.call('agent.setModel', { ...settings.model, sessionId, scope });
+          checkFocus();
+        }
+        if (settings.thinkingLevel) {
+          await client.call('agent.setThinkingLevel', { level: settings.thinkingLevel, sessionId, scope });
+          checkFocus();
+        }
+        for (const [optionId, value] of Object.entries(settings.agentOptions ?? {})) {
+          await client.call('agent.setAgentOption', { optionId, value, sessionId, scope });
+          checkFocus();
+        }
       }
-      if (settings.model) {
-        await client.call('agent.setModel', { ...settings.model, sessionId, scope });
-        checkFocus();
+      attempt.firstSettings = settingsKey;
+      try {
+        await dispatchPrompt(client, attempt, scope, text, attachments);
+      } catch (error) {
+        // A desktop rejection permits correcting the model before retrying the same input.
+        // A lost reply may already have started a run, so leave its configuration alone.
+        if (error instanceof RemoteRpcCallError) attempt.firstSettings = undefined;
+        throw error;
       }
-      if (settings.thinkingLevel) {
-        await client.call('agent.setThinkingLevel', { level: settings.thinkingLevel, sessionId, scope });
-        checkFocus();
-      }
-      for (const [optionId, value] of Object.entries(settings.agentOptions ?? {})) {
-        await client.call('agent.setAgentOption', { optionId, value, sessionId, scope });
-        checkFocus();
-      }
-      await client.call('agent.prompt', { text, attachments, sessionId, scope });
       checkHost();
+      attempt.pending = undefined;
+      attempt.firstSettings = undefined;
     }),
-    [runAction],
+    [activeEnvId, dispatchPrompt, runAction],
   );
 
   const sendPrompt = useCallback(
-    (text: string, scope: UiInputQueueScope, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[]) =>
-      runAction((c) => c.call('agent.prompt', { text, behavior, attachments, sessionId: scope.sessionId, scope }).then(() => undefined)),
-    [runAction],
+    (text: string, scope: UiInputQueueScope, attempt: PromptAttempt, behavior?: 'steer' | 'followUp', attachments?: UiAttachment[]) =>
+      runAction(async (client) => {
+        await dispatchPrompt(client, attempt, scope, text, attachments, behavior);
+        attempt.pending = undefined;
+      }),
+    [dispatchPrompt, runAction],
   );
 
   const processPdfInput = useCallback(

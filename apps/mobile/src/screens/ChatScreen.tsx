@@ -14,8 +14,8 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ACP_AGENT_CAPABILITIES, PI_AGENT_ID, agentCapabilities, piAgentDescriptor, type UiAttachment, type UiMessage, type UiNewSessionReceipt, type UiThinkingLevel, type UiToolActivity } from '@pidesktop/shared';
-import { remoteDialogMatchesSnapshot } from '@pidesktop/shared/remoteClient';
-import { useRemote, type NewConversationSettings } from '../runtime/remoteStore';
+import { remoteDialogMatchesSnapshot, remoteWorkspaceKey } from '@pidesktop/shared/remoteClient';
+import { useRemote, type NewConversationSettings, type PromptAttempt } from '../runtime/remoteStore';
 import { font, radius, space, useTheme } from '../theme';
 import { t, thinkingLabel } from '../i18n';
 import { ApprovalCard } from '../components/ApprovalCard';
@@ -286,7 +286,7 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
   // Distinct copies can retain one id. A new conversation keeps its draft while
   // creation changes the underlying snapshot, until its first send succeeds.
   const sessionKey = JSON.stringify(isNew ? [environmentId, true, newConversation.cwd]
-    : [environmentId, false, sessionId, snapshot?.cwd, snapshot?.sessionPath]);
+    : [environmentId, false, sessionId, remoteWorkspaceKey(snapshot?.cwd ?? ''), remoteWorkspaceKey(snapshot?.sessionPath ?? '')]);
   const snapshotError = isNew ? null : snapshot?.error ?? null;
 
   useLayoutEffect(() => {
@@ -343,13 +343,14 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
     }
   };
 
-  const handleSend = async (text: string, attachments: UiAttachment[]) => {
+  const handleSend = async (text: string, attachments: UiAttachment[], attempt: PromptAttempt) => {
     const effectiveBehavior = isBusy ? (supportsSteer ? busyMode : 'followUp') : undefined;
     if (newConversation) {
       const saved = createdConversationRef.current;
       await sendFirstPrompt(
         {
           text,
+          attempt,
           attachments: attachments.length ? attachments : undefined,
           cwd: newConversation.cwd,
           receipt: saved?.draft === newConversation && saved.environmentId === environmentId ? saved.receipt : undefined,
@@ -361,7 +362,7 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
     } else {
       if (!snapshot || !sessionId) throw new Error(t('chat.sessionChanged'));
       const list = listRef.current;
-      await sendPrompt(text, { cwd: snapshot.cwd, sessionPath: snapshot.sessionPath, sessionId }, effectiveBehavior, attachments.length ? attachments : undefined);
+      await sendPrompt(text, { cwd: snapshot.cwd, sessionPath: snapshot.sessionPath, sessionId }, attempt, effectiveBehavior, attachments.length ? attachments : undefined);
       if (list && list === listRef.current) {
         timelineOffset.current = 0;
         list.scrollToOffset({ offset: 0, animated: false });

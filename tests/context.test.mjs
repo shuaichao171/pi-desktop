@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { readWorkspaceContext, validateContextRequest } from '../packages/desktop/src/main/contextService.ts';
-import { readSessionContext } from '../packages/desktop/src/main/searchService.ts';
+import { readSessionContext, readSessionPreview } from '../packages/desktop/src/main/searchService.ts';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'pi-context-test-'));
@@ -96,6 +96,52 @@ test('session context reads only the visible user/assistant branch and excludes 
   assert.match(result.text, /\[Assistant\]\n可见回答/);
   assert.doesNotMatch(result.text, /attachment-private|discarded-private|thought-private|argument-private|result-private/);
   assert.deepEqual(await readFile(path), original);
+});
+
+test('session context follows the preview through a remembered intermediate node and falls back for stale selections', async (t) => {
+  const { workspace, sessionsRoot } = await fixture(t);
+  const path = await history(sessionsRoot, workspace, [
+    message('question', null, 'user', 'Original question'),
+    message('answer', 'question', 'assistant', [{ type: 'thinking', thinking: 'hidden' }, { type: 'text', text: 'Original answer' }]),
+    message('tool', 'answer', 'toolResult', 'tool output'),
+    message('later', 'tool', 'user', 'Later question'),
+    message('revised', null, 'user', 'Revised question'),
+    message('latest', 'revised', 'assistant', 'Revised answer'),
+  ]);
+  const original = await readFile(path);
+  const selected = await readSessionContext(sessionsRoot, workspace, path, 'tool');
+  assert.equal(selected.name, 'Original question.txt');
+  assert.match(selected.text, /\[User\]\nOriginal question\n\n\[Assistant\]\nOriginal answer/);
+  assert.doesNotMatch(selected.text, /hidden|tool output|Later|Revised/);
+  assert.deepEqual(await readSessionPreview(sessionsRoot, workspace, path, 'tool'), {
+    lastUser: 'Original question', lastAssistant: 'Original answer',
+  });
+  for (const head of [null, 'missing', 'latest']) {
+    const latest = await readSessionContext(sessionsRoot, workspace, path, head);
+    assert.equal(latest.name, 'Revised question.txt');
+    assert.match(latest.text, /Revised answer/);
+    assert.doesNotMatch(latest.text, /Original|Later/);
+  }
+  assert.deepEqual(await readFile(path), original);
+});
+
+test('only the selected branch contributes to the context budget and truncation notice', async (t) => {
+  const { workspace, sessionsRoot } = await fixture(t);
+  const path = await history(sessionsRoot, workspace, [
+    message('root', null, 'user', 'Shared question'),
+    message('long', 'root', 'assistant', 'x'.repeat(110_000) + ' selected tail'),
+    message('short', 'root', 'assistant', 'Short answer'),
+    message('latest', 'root', 'assistant', 'y'.repeat(110_000) + ' excluded tail'),
+  ]);
+  const short = await readSessionContext(sessionsRoot, workspace, path, 'short');
+  assert.equal(short.source.truncated, undefined);
+  assert.match(short.text, /Short answer/);
+  assert.doesNotMatch(short.text, /Conversation truncated|tail/);
+  const long = await readSessionContext(sessionsRoot, workspace, path, 'long');
+  assert.ok(long.text.length <= 100_000);
+  assert.equal(long.source.truncated, true);
+  assert.match(long.text, /selected tail/);
+  assert.doesNotMatch(long.text, /excluded tail|Short answer/);
 });
 
 test('session context is capped at 100k characters and keeps latest visible turns even beyond search budgets', async (t) => {

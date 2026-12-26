@@ -1,0 +1,30 @@
+{
+  "startAlpha": [
+    { "type": "status", "status": "busy" },
+    { "type": "user-message", "id": "user-1", "order": 0, "text": "Inspect Alpha" },
+    { "type": "assistant-start", "id": "assistant-2", "order": 1 },
+    { "type": "assistant-delta", "id": "assistant-2", "delta": "Alpha" },
+    { "type": "tool", "activity": { "id": "read-1", "order": 2, "tool": "read", "title": "Read Alpha", "status": "running" } }
+  ],
+  "startBeta": [
+    { "type": "status", "status": "busy" },
+    { "type": "user-message", "id": "user-1", "order": 0, "text": "Inspect Beta" },
+    { "type": "assistant-start", "id": "assistant-2", "order": 1 },
+    { "type": "assistant-delta", "id": "assistant-2", "delta": "Beta" }
+  ],
+  "finishAlphaInBackground": [
+    { "type": "assistant-delta", "id": "assistant-2", "delta": " finished" },
+    { "type": "assistant-end", "id": "assistant-2", "text": "Alpha finished" },
+    { "type": "tool", "activity": { "id": "read-1", "order": 2, "tool": "read", "title": "Read Alpha", "status": "done", "detail": "Alpha file" } },
+    { "type": "status", "status": "idle" }
+  ],
+  "duringSwitchBack": [
+    { "type": "assistant-delta", "id": "assistant-2", "delta": " continued" },
+    { "type": "tool", "activity": { "id": "read-1", "order": 2, "tool": "read", "title": "Read Beta", "status": "running" } }
+  ],
+  "finishBetaInBackground": [
+    { "type": "assistant-end", "id": "assistant-2", "text": "Beta continued" },
+    { "type": "tool", "activity": { "id": "read-1", "order": 2, "tool": "read", "title": "Read Beta", "status": "done", "detail": "Beta file" } },
+    { "type": "status", "status": "idle" }
+  ]
+}
