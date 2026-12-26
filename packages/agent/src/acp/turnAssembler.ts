@@ -129,7 +129,7 @@ function toolOutput(call: AcpToolCall): ToolOutput | undefined {
 	return parts.length ? parts : [{ type: 'text', text: '' }];
 }
 
-function rawOutputText(value: unknown): string | undefined {
+export function rawOutputText(value: unknown): string | undefined {
 	if (typeof value === 'string') return value;
 	if (!value || typeof value !== 'object') return undefined;
 	const record = value as Record<string, unknown>;

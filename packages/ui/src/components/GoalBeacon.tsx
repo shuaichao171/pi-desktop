@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { UiGoalRecord, UiGoalSnapshot, UiGoalTask } from '@pidesktop/shared';
-import { useChatStore } from '../store';
+import type { AgentBridge, UiGoalRecord, UiGoalSnapshot, UiGoalTask } from '@pidesktop/shared';
+import { useChatStore, useChatStoreInstance } from '../store';
 import { useT } from '../i18n';
 import { operationFeedback } from '../operationFeedback';
 import { Icon } from './Icons';
@@ -15,8 +15,13 @@ import './goalBeacon.css';
  * its action buttons only appear when the plugin's slash commands exist.
  */
 
-const GOAL_COMMAND_NAMES = ['goal-pause', 'goal-resume', 'goal-focus', 'goal-status'] as const;
-type GoalCommandName = (typeof GOAL_COMMAND_NAMES)[number];
+const GOAL_COMMANDS = [
+	{ name: 'goal-pause', label: 'goal.pause' },
+	{ name: 'goal-resume', label: 'goal.resume' },
+	{ name: 'goal-focus', label: 'goal.focus' },
+	{ name: 'goal-status', label: 'goal.statusCommand' },
+] as const;
+type GoalCommandName = (typeof GOAL_COMMANDS)[number]['name'];
 
 function formatTokens(value: number): string {
 	if (value < 1000) return String(value);
@@ -100,6 +105,12 @@ function GoalTaskRow({ task, current }: { task: UiGoalTask; current: boolean }) 
 function GoalCard({ goal, actions }: { goal: UiGoalRecord; actions: GoalActions }) {
 	const { t } = useT();
 	const budgetShare = goal.tokenBudget ? goal.tokensUsed / goal.tokenBudget : 0;
+	const commands = GOAL_COMMANDS.filter(({ name }) => {
+		if (!actions.available.has(name)) return false;
+		if (name === 'goal-pause') return goal.status === 'active' && goal.autoContinue;
+		if (name === 'goal-resume') return goal.status === 'paused' || goal.status === 'blocked';
+		return true;
+	});
 	return (
 		<section className="pd-goal-card" data-goal-status={goal.status}>
 			<header className="pd-goal-card-head">
@@ -125,12 +136,11 @@ function GoalCard({ goal, actions }: { goal: UiGoalRecord; actions: GoalActions 
 					{goal.tasks.map((task) => <GoalTaskRow key={task.id} task={task} current={task.id === goal.currentTaskId && task.status === 'pending'} />)}
 				</ul>
 			)}
-			{actions.available && (
+			{commands.length > 0 && (
 				<div className="pd-goal-actions">
-					{goal.status === 'active' && goal.autoContinue && <button type="button" onClick={() => void actions.run('goal-pause')} disabled={!actions.enabled || actions.pending === 'goal-pause'}>{t('goal.pause')}</button>}
-					{(goal.status === 'paused' || goal.status === 'blocked') && <button type="button" onClick={() => void actions.run('goal-resume')} disabled={!actions.enabled || actions.pending === 'goal-resume'}>{t('goal.resume')}</button>}
-					<button type="button" onClick={() => void actions.run('goal-focus')} disabled={!actions.enabled || actions.pending === 'goal-focus'}>{t('goal.focus')}</button>
-					<button type="button" onClick={() => void actions.run('goal-status')} disabled={!actions.enabled || actions.pending === 'goal-status'}>{t('goal.statusCommand')}</button>
+					{commands.map(({ name, label }) => (
+						<button key={name} type="button" onClick={() => void actions.run(name)} disabled={!actions.enabled}>{t(label)}</button>
+					))}
 				</div>
 			)}
 		</section>
@@ -138,9 +148,8 @@ function GoalCard({ goal, actions }: { goal: UiGoalRecord; actions: GoalActions 
 }
 
 interface GoalActions {
-	available: boolean;
+	available: ReadonlySet<string>;
 	enabled: boolean;
-	pending: string | null;
 	run(name: GoalCommandName): Promise<void>;
 }
 
@@ -150,116 +159,127 @@ interface OtherWorkspaceGoals {
 	goals: UiGoalRecord[];
 }
 
+function openGoalsFor(snapshot: UiGoalSnapshot | null) {
+	return snapshot?.available ? snapshot.goals.filter(goal => goal.status !== 'complete') : [];
+}
+
+function useOtherWorkspaceGoals(bridge: AgentBridge, cwd: string, visible: boolean) {
+	const workspaces = useChatStore(s => s.workspaces);
+	const [others, setOthers] = useState<OtherWorkspaceGoals[]>([]);
+	useEffect(() => {
+		setOthers([]);
+		if (!visible) return;
+		let active = true;
+		const paths = workspaces.filter(path => path !== cwd);
+		const pending = new Map<string, number>();
+		const results = new Map<string, OtherWorkspaceGoals>();
+		const load = async (path: string) => {
+			const ticket = (pending.get(path) ?? 0) + 1;
+			pending.set(path, ticket);
+			const other = await bridge.getGoalSnapshot(path).catch(() => null);
+			if (!active || pending.get(path) !== ticket) return;
+			const goals = openGoalsFor(other);
+			if (goals.length) results.set(path, { cwd: path, name: path.split(/[\\/]/).filter(Boolean).pop() ?? path, goals });
+			else results.delete(path);
+			setOthers(paths.flatMap(key => results.get(key) ?? []));
+		};
+		// Keep the initial scan sequential. A later event only rereads the affected workspace.
+		void (async () => {
+			for (const path of paths) {
+				if (!active) return;
+				if (!pending.has(path)) await load(path);
+			}
+		})();
+		const unsubscribe = bridge.onGoalChanged?.(path => { if (paths.includes(path)) void load(path); });
+		return () => { active = false; unsubscribe?.(); };
+	}, [visible, bridge, cwd, workspaces]);
+	return others;
+}
+
 export function GoalBeacon() {
+	const bridge = useChatStore(s => s.bridge);
+	const cwd = useChatStore(s => s.cwd);
+	const sessionId = useChatStore(s => s.sessionId);
+	if (!bridge || typeof bridge.getGoalSnapshot !== 'function' || !cwd) return null;
+	// Never carry the previous session's controls into a new session while its requests are pending.
+	return <WorkspaceGoals key={JSON.stringify([cwd, sessionId])} bridge={bridge} cwd={cwd} sessionId={sessionId} />;
+}
+
+function WorkspaceGoals({ bridge, cwd, sessionId }: { bridge: AgentBridge; cwd: string; sessionId: string | null }) {
 	const { t } = useT();
-	const bridge = useChatStore((s) => s.bridge);
-	const cwd = useChatStore((s) => s.cwd);
-	const sessionId = useChatStore((s) => s.sessionId);
-	const agentStatus = useChatStore((s) => s.status);
-	const workspaces = useChatStore((s) => s.workspaces);
+	const store = useChatStoreInstance();
+	const idle = useChatStore(s => s.status === 'idle' && !s.navigationPending && !s.sessionLoading);
 	const [snapshot, setSnapshot] = useState<UiGoalSnapshot | null>(null);
 	const [expanded, setExpanded] = useState(false);
 	const [availableCommands, setAvailableCommands] = useState<Set<string>>(new Set());
-	const [actionPending, setActionPending] = useState<string | null>(null);
-	const [otherWorkspaces, setOtherWorkspaces] = useState<OtherWorkspaceGoals[]>([]);
+	const [actionPending, setActionPending] = useState(false);
 	const refreshTimer = useRef<number | undefined>(undefined);
+	const refresh = useRef<(() => Promise<void>) | null>(null);
+	const openGoals = openGoalsFor(snapshot);
+	const otherWorkspaces = useOtherWorkspaceGoals(bridge, cwd, expanded && openGoals.length > 0);
 
-	// Load the current workspace snapshot and follow watcher broadcasts.
+	// Watcher broadcasts and command fallbacks must use the same request order.
 	useEffect(() => {
-		if (!bridge || typeof bridge.getGoalSnapshot !== 'function' || !cwd) { setSnapshot(null); return; }
-		let active = true;
 		let reload = 0;
 		const load = async () => {
 			const ticket = ++reload;
-			try {
-				const next = await bridge.getGoalSnapshot(cwd);
-				if (active && ticket === reload && useChatStore.getState().cwd === cwd) setSnapshot(next);
-			} catch {
-				if (active && ticket === reload) setSnapshot(null); // unknown workspace or transient failure — stay silent
-			}
+			const next = await bridge.getGoalSnapshot(cwd).catch(() => null);
+			if (refresh.current === load && ticket === reload) setSnapshot(next);
 		};
+		refresh.current = load;
+		setSnapshot(null);
+		setActionPending(false);
 		void load();
-		const unsubscribe = typeof bridge.onGoalChanged === 'function'
-			? bridge.onGoalChanged((changed) => { if (changed === cwd) void load(); })
-			: undefined;
-		return () => { active = false; unsubscribe?.(); };
+		const unsubscribe = bridge.onGoalChanged?.(changed => { if (changed === cwd) void load(); });
+		return () => {
+			refresh.current = null;
+			unsubscribe?.();
+			window.clearTimeout(refreshTimer.current);
+		};
 	}, [bridge, cwd]);
 
-	// Phase 2: the action buttons only exist while the plugin's slash commands
-	// are registered; re-check when the session or bridge changes (plugin reload).
 	useEffect(() => {
-		if (!bridge || typeof bridge.listSlashCommands !== 'function') { setAvailableCommands(new Set()); return; }
+		setAvailableCommands(new Set());
+		if (!expanded || !sessionId || typeof bridge.listSlashCommands !== 'function') return;
 		let active = true;
-		bridge.listSlashCommands()
-			.then((commands) => { if (active) setAvailableCommands(new Set(commands.map((command) => command.name))); })
-			.catch(() => { if (active) setAvailableCommands(new Set()); });
+		void bridge.listSlashCommands().then(commands => {
+			if (active) setAvailableCommands(new Set(commands.filter(command => command.source === 'extension').map(command => command.name)));
+		}).catch(() => { /* plugin unavailable */ });
 		return () => { active = false; };
-	}, [bridge, sessionId, cwd]);
-
-	// Phase 3: cross-workspace overview, loaded only while expanded.
-	useEffect(() => {
-		if (!expanded || !bridge || typeof bridge.getGoalSnapshot !== 'function') { setOtherWorkspaces([]); return; }
-		let active = true;
-		void (async () => {
-			const results: OtherWorkspaceGoals[] = [];
-			for (const workspace of workspaces) {
-				if (workspace === cwd) continue;
-				try {
-					const other = await bridge.getGoalSnapshot(workspace);
-					if (other.available && other.goals.length > 0) results.push({ cwd: workspace, name: workspace.split(/[\\/]/).filter(Boolean).pop() ?? workspace, goals: other.goals });
-				} catch {
-					// workspace not registered or transient — skip silently
-				}
-			}
-			if (active) setOtherWorkspaces(results);
-		})();
-		return () => { active = false; };
-	}, [expanded, bridge, cwd, workspaces, snapshot]);
-
-	useEffect(() => () => { if (refreshTimer.current !== undefined) window.clearTimeout(refreshTimer.current); }, []);
+	}, [expanded, bridge, sessionId, cwd]);
 
 	const runCommand = useCallback(async (name: GoalCommandName) => {
-		const currentBridge = useChatStore.getState().bridge;
-		const currentCwd = useChatStore.getState().cwd;
-		const currentSessionId = useChatStore.getState().sessionId;
-		if (!currentBridge || !currentCwd || !currentSessionId || actionPending) return;
-		setActionPending(name);
+		const current = store.getState();
+		const load = refresh.current;
+		if (!load || !sessionId || actionPending || !availableCommands.has(name) || current.bridge !== bridge
+			|| current.cwd !== cwd || current.sessionId !== sessionId || current.status !== 'idle'
+			|| current.navigationPending || current.sessionLoading) return;
+		setActionPending(true);
 		try {
-			await currentBridge.executeSlashCommand({ cwd: currentCwd, sessionId: currentSessionId, name, control: true });
-			// The command mutates goal state asynchronously; the watcher broadcast
-			// refreshes the snapshot, with a slow fallback in case files did not change.
-			if (refreshTimer.current !== undefined) window.clearTimeout(refreshTimer.current);
-			refreshTimer.current = window.setTimeout(() => { refreshTimer.current = undefined; window.dispatchEvent(new CustomEvent('pd:goal-refresh')); }, 1200);
+			await bridge.executeSlashCommand({ cwd, sessionId, name, control: true });
+			if (refresh.current !== load) return;
+			window.clearTimeout(refreshTimer.current);
+			refreshTimer.current = window.setTimeout(() => void load(), 1200);
 		} catch (error) {
+			if (refresh.current !== load) return;
 			operationFeedback.show({ id: `goal-command:${name}`, kind: 'error', title: t('goal.actionFailed'), detail: error instanceof Error ? error.message : String(error) });
 		} finally {
-			setActionPending(null);
+			if (refresh.current === load) setActionPending(false);
 		}
-	}, [actionPending, t]);
+	}, [actionPending, availableCommands, bridge, cwd, sessionId, store, t]);
 
-	// Watcher broadcasts are the primary refresh path; the fallback event covers
-	// commands whose file writes land before the broadcast debounce.
-	useEffect(() => {
-		const handler = () => { if (bridge && cwd && typeof bridge.getGoalSnapshot === 'function') void bridge.getGoalSnapshot(cwd).then((next) => { if (useChatStore.getState().cwd === cwd) setSnapshot(next); }).catch(() => {}); };
-		window.addEventListener('pd:goal-refresh', handler);
-		return () => window.removeEventListener('pd:goal-refresh', handler);
-	}, [bridge, cwd]);
-
-	if (!snapshot?.available || snapshot.goals.length === 0) return null;
-
-	const openGoals = snapshot.goals.filter((goal) => goal.status !== 'complete');
+	if (!snapshot || openGoals.length === 0) return null;
 	const activeCount = openGoals.filter((goal) => goal.status === 'active').length;
-	const headline = openGoals[0] ?? snapshot.goals[0];
+	const headline = openGoals[0];
 	const totalTasks = taskTotal(headline);
 	const actions: GoalActions = {
-		available: GOAL_COMMAND_NAMES.some((name) => availableCommands.has(name)),
-		enabled: Boolean(sessionId) && agentStatus === 'idle',
-		pending: actionPending,
+		available: availableCommands,
+		enabled: Boolean(sessionId) && idle && !actionPending,
 		run: runCommand,
 	};
 
 	return (
-		<div className={`pd-goal-beacon${expanded ? ' is-expanded' : ''}`} data-goal-count={snapshot.goals.length}>
+		<div className={`pd-goal-beacon${expanded ? ' is-expanded' : ''}`} data-goal-count={openGoals.length}>
 			<button type="button" className="pd-goal-strip" onClick={() => setExpanded(!expanded)} aria-expanded={expanded} aria-label={t(expanded ? 'goal.collapse' : 'goal.expand')}>
 				<GoalRing goal={headline} />
 				<span className="pd-goal-strip-title">{t('goal.title')}</span>
@@ -273,7 +293,7 @@ export function GoalBeacon() {
 			</button>
 			{expanded && (
 				<div className="pd-goal-panel">
-					{snapshot.goals.map((goal) => <GoalCard key={goal.id} goal={goal} actions={actions} />)}
+					{openGoals.map((goal) => <GoalCard key={goal.id} goal={goal} actions={actions} />)}
 					{snapshot.recentEvents.length > 0 && (
 						<section className="pd-goal-activity">
 							<h4>{t('goal.recentActivity')}</h4>

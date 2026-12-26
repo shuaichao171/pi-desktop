@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState, type ComponentPropsWithoutRef } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type ComponentPropsWithoutRef } from 'react';
 import type { ResultFilesBridge } from '@pidesktop/shared';
 import { useT } from '../i18n';
 import { parseResultFileReference } from '../resultFileReferences';
@@ -13,8 +13,9 @@ type ImageProps = ComponentPropsWithoutRef<'img'> & { node?: unknown };
 type LoadedImage = { mimeType: string; data: string };
 
 const INLINE_IMAGE = /^data:(image\/(?:png|jpeg|gif|webp|bmp|avif));base64,([A-Za-z0-9+/=]+)$/i;
-/** Streaming re-renders share successful reads, but failures must remain retryable. */
-const workspaceImages = new WeakMap<ResultFilesBridge, Map<string, Promise<LoadedImage | null>>>();
+type ImageCache = WeakMap<ResultFilesBridge, Map<string, Promise<LoadedImage | null>>>;
+/** Streaming replies share reads. File previews provide their own cache for each document read. */
+export const MarkdownImageCacheContext = createContext<ImageCache>(new WeakMap());
 
 export function classifyMarkdownImage(src: string | undefined): 'remote' | 'inline' | 'local' | 'none' {
 	if (!src) return 'none';
@@ -23,7 +24,7 @@ export function classifyMarkdownImage(src: string | undefined): 'remote' | 'inli
 	return parseResultFileReference(src) ? 'local' : 'none';
 }
 
-function loadWorkspaceImage(bridge: ResultFilesBridge, cwd: string, path: string, refresh: boolean): Promise<LoadedImage | null> {
+function loadWorkspaceImage(workspaceImages: ImageCache, bridge: ResultFilesBridge, cwd: string, path: string, refresh: boolean): Promise<LoadedImage | null> {
 	const key = `${cwd}\n${path}`;
 	let cache = workspaceImages.get(bridge);
 	if (!cache) { cache = new Map(); workspaceImages.set(bridge, cache); }
@@ -59,6 +60,7 @@ export function MarkdownImage(props: ImageProps) {
 
 function MarkdownImageContent({ node: _node, src, alt, title, cwd }: ImageProps & { cwd: string }) {
 	const { t } = useT();
+	const workspaceImages = useContext(MarkdownImageCacheContext);
 	const bridge = useChatStore((state) => state.bridge);
 	const kind = classifyMarkdownImage(src);
 	const label = alt?.trim() || title?.trim() || '';
@@ -75,11 +77,11 @@ function MarkdownImageContent({ node: _node, src, alt, title, cwd }: ImageProps 
 		setLoaded(undefined);
 		setError(null);
 		if (!bridge || !cwd) { setLoaded(null); return; }
-		void loadWorkspaceImage(bridge, cwd, reference.path, retry > 0).then((image) => { if (current) setLoaded(image); }).catch((cause: unknown) => {
+		void loadWorkspaceImage(workspaceImages, bridge, cwd, reference.path, retry > 0).then((image) => { if (current) setLoaded(image); }).catch((cause: unknown) => {
 			if (current) { setLoaded(null); setError(cause instanceof Error ? cause.message : String(cause)); }
 		});
 		return () => { current = false; };
-	}, [kind, reference?.path, cwd, bridge, retry]);
+	}, [workspaceImages, kind, reference?.path, cwd, bridge, retry]);
 
 	if (kind === 'remote' && src) {
 		let host = '';

@@ -197,6 +197,7 @@ interface PaiWindowEntry {
 	revealed: boolean;
 	closing: boolean;
 	disposed: boolean;
+	disposal?: Promise<void>;
 }
 const pendingPaiWindowRequests: PaiWindowRequest[] = [];
 let paiWindowsReady = false;
@@ -235,13 +236,21 @@ function updateKeepAwakeBusy(): void {
 }
 
 async function disposePaiEntry(entry: PaiWindowEntry): Promise<void> {
-	if (entry.disposed) return;
+	if (entry.disposed) return entry.disposal;
 	entry.disposed = true;
 	// A pai window closed on purpose ends its conversations; during app shutdown the record is frozen.
 	trackRuntime(paiRuntimeSource(entry), null);
-	try { await entry.agent.dispose(); }
-	catch (error) { console.error('pai agent disposal failed:', error); }
-	updateKeepAwakeBusy();
+	// Closing the native window does not stop its writer. Keep ownership until
+	// the host exits, and let app shutdown join an already pending disposal.
+	return entry.disposal = (async () => {
+		try { await entry.agent.dispose(); }
+		catch (error) {
+			console.error('pai agent disposal failed:', error);
+			if (error instanceof Error && 'workerStillRunning' in error && error.workerStillRunning) return;
+		}
+		unregisterPaiWindowSlot(entry.win);
+		updateKeepAwakeBusy();
+	})();
 }
 
 function closePaiWindow(entry: PaiWindowEntry): void {
@@ -263,14 +272,13 @@ function closePaiWindow(entry: PaiWindowEntry): void {
 				if (response !== 1) { entry.closing = false; return; }
 			}
 		} catch { /* A failed confirm still allows closing the window. */ }
-		unregisterPaiWindowSlot(entry.win);
 		await disposePaiEntry(entry);
 		if (!entry.win.isDestroyed()) entry.win.destroy();
 	})().catch((error: unknown) => console.error('pai window close failed:', error));
 }
 
 async function recoverPaiAgent(entry: PaiWindowEntry): Promise<void> {
-	if (entry.win.isDestroyed() || disposingServices) return;
+	if (entry.disposed || entry.win.isDestroyed() || disposingServices) return;
 	const held = new Set(paiHeldSessionPaths());
 	held.delete(entry.liveSessionPath ?? '');
 	const excludeSessionPaths = [...automationExecutor.sessionPaths(entry.cwd), ...held];
@@ -323,7 +331,7 @@ function notifyPaiRendererReady(win: BrowserWindow): void {
 }
 
 function revealPaiWindow(entry: PaiWindowEntry): void {
-	if (entry.revealed || entry.win.isDestroyed()) return;
+	if (entry.disposed || entry.revealed || entry.win.isDestroyed()) return;
 	if (!entry.loaded || !entry.firstPaintReady || !entry.rendererReady) return;
 	entry.revealed = true;
 	entry.win.show();
@@ -354,6 +362,9 @@ function createPaiWindow(request: PaiWindowRequest): void {
 		for (const slot of paiWindowSlots()) {
 			const entry = slot as PaiWindowEntry;
 			if (entry.sessionPath === sessionPath || entry.liveSessionPath === sessionPath) {
+				if (entry.disposed || entry.win.isDestroyed()) throw new Error(getAppLocale() === 'en-US'
+					? 'The previous window is still closing. Try again later or restart the app.'
+					: '原小窗仍在关闭，请稍后重试或重启应用');
 				if (entry.win.isMinimized()) entry.win.restore();
 				entry.win.show();
 				entry.win.focus();
@@ -429,22 +440,22 @@ function createPaiWindow(request: PaiWindowRequest): void {
 	// system browser, and a dead localhost address keeps the window on its own document.
 	guardExternalNavigation(win.webContents);
 	win.on('close', (event) => {
-		if (entry.closing) return;
+		// A second close must not bypass an outstanding confirmation.
 		event.preventDefault();
 		closePaiWindow(entry);
 	});
 	win.on('closed', () => {
-		unregisterPaiWindowSlot(win);
 		void disposePaiEntry(entry);
 	});
 	entry.agent.onEvent((envelope: AgentEventEnvelope) => {
 		const event = envelope.event;
-		if (event.type === 'ready') entry.liveSessionPath = event.sessionPath;
 		// A conversation persisted by a hosted window lands in the same session
 		// directory as the main agent's listing; its per-cwd change event must
 		// invalidate the shared listing cache too, or the sidebar would keep
 		// serving the stale snapshot.
 		if (event.type === 'sessions-changed') invalidateSessionListing(entry.cwd);
+		if (entry.disposed) return;
+		if (event.type === 'ready') entry.liveSessionPath = event.sessionPath;
 		if (event.type === 'status') {
 			entry.busy = event.status === 'busy';
 			updateKeepAwakeBusy();
@@ -454,7 +465,7 @@ function createPaiWindow(request: PaiWindowRequest): void {
 		if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(IPC_CHANNELS.agentEvent, envelope);
 	});
 	entry.agent.onBackgroundActivity((_cwd, path) => {
-		if (entry.liveSessionPath === path || pendingUnreadPaths.has(path)) return;
+		if (entry.disposed || entry.liveSessionPath === path || pendingUnreadPaths.has(path)) return;
 		pendingUnreadPaths.add(path);
 		void (async () => {
 			await withSessionMeta(async (meta) => {
@@ -488,6 +499,7 @@ function createPaiWindow(request: PaiWindowRequest): void {
 	void entry.agent.init({ cwd, ...(sessionPath ? { sessionPath } : { fresh: true }) })
 		.then(() => { startLoad(); })
 		.catch((error: unknown) => {
+			if (entry.disposed) return;
 			console.error('pai agent failed to initialize:', error);
 			showPaiErrorDialog(win, error instanceof Error ? error.message : String(error));
 			closePaiWindow(entry);
@@ -509,11 +521,8 @@ export function openPaiWindow(request: PaiWindowRequest): void {
 
 async function disposeAllPaiWindows(): Promise<void> {
 	const entries = paiWindowSlots() as PaiWindowEntry[];
-	for (const entry of entries) {
-		entry.closing = true;
-		unregisterPaiWindowSlot(entry.win);
-	}
 	await Promise.allSettled(entries.map(async (entry) => {
+		entry.closing = true;
 		if (!entry.win.isDestroyed()) entry.win.destroy();
 		await disposePaiEntry(entry);
 	}));
@@ -2886,6 +2895,7 @@ export function registerIpc(options: {
 		for (const slot of paiWindowSlots()) {
 			const entry = slot as PaiWindowEntry;
 			if (entry.sessionPath === path || entry.liveSessionPath === path) {
+				if (entry.disposed || entry.win.isDestroyed()) return false;
 				if (entry.win.isMinimized()) entry.win.restore();
 				entry.win.show();
 				entry.win.focus();

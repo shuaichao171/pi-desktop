@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -62,6 +62,10 @@ const stubs = {
 };
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === './remote/remoteAccessIpc' && context.parentURL?.includes('/ipc.ts?pai-lifecycle-')) {
+      const source = 'export const registerRemoteAccessIpc = () => ({ dispose: async () => {} });';
+      return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
+    }
     if (specifier === './cloudSyncIpc' && context.parentURL?.endsWith('/ipc.ts?provider-sync')) {
       const source = 'export const registerCloudSyncIpc = () => ({ service: globalThis.__ipcSync, dispose: async () => {} });';
       return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
@@ -408,6 +412,106 @@ test('switching workspaces waits for in-flight crash recovery and keeps the chos
   assert.equal(active, second);
   assert.equal(ipc.defaultWorkspace(), second);
   await ipc.disposeServices();
+});
+
+async function paiLifecycleFixture(t, name) {
+  const temp = await realpath(tmpdir());
+  const cwd = await mkdtemp(join(temp, 'pi-pai-lifetime-'));
+  const sessionPath = join(cwd, 'chat.jsonl');
+  await writeFile(sessionPath, JSON.stringify({ type: 'session', cwd, id: 'chat' }) + '\n');
+  const request = { cwd, sessionPath };
+  const main = createIpcWindow(), pai = createIpcWindow();
+  pai.webContents = Object.assign(new EventEmitter(), pai.webContents, { setWindowOpenHandler() {} });
+  pai.loadFile = pai.loadURL = async () => {};
+  pai.destroy = pai.close;
+  pai.isMinimized = () => false;
+  pai.focus = t.mock.fn();
+  const close = () => {
+    let prevented = false;
+    pai.emit('close', { preventDefault() { prevented = true; } });
+    if (!prevented) pai.destroy();
+  };
+  globalThis.__ipcCreateWindow = () => pai;
+  globalThis.__ipcWindows = [main, pai];
+  globalThis.__ipcHandlers = new Map();
+  globalThis.__ipcUserData = cwd;
+  globalThis.__ipcAgent = { onEvent() {}, onBackgroundActivity() {}, async dispose() {} };
+  const ipc = await import(`../packages/desktop/src/main/ipc.ts?pai-lifecycle-${name}`);
+  const { paiHeldSessionPaths, unregisterPaiWindowSlot } = await import('../packages/desktop/src/main/paiWindows.ts');
+  const { dialog } = await import('electron');
+  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  const gate = Promise.withResolvers();
+  t.after(async () => {
+    gate.resolve();
+    await ipc.disposeServices();
+    unregisterPaiWindowSlot(pai);
+    delete dialog.showMessageBox;
+    delete globalThis.__ipcCreateWindow;
+    delete globalThis.__ipcWindows;
+    assert.equal(dirname(cwd), temp);
+    await rm(sessionPath);
+    await rmdir(cwd);
+    assert.equal(existsSync(cwd), false);
+  });
+  ipc.registerIpc({ windowMode: 'multi', getDialogWindow: () => main });
+  let send;
+  const dispose = t.mock.fn(() => gate.promise);
+  globalThis.__ipcAgent = {
+    async init() {}, dispose, onBackgroundActivity() {}, onEvent(listener) { send = event => listener({ event }); },
+  };
+  const open = () => ipc.openPaiWindow(request);
+  open();
+  send({ type: 'ready', sessionPath });
+  const event = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
+  const focus = () => globalThis.__ipcHandlers.get(IPC_CHANNELS.focusHostedSession)(event, sessionPath);
+  return { ipc, pai, open, close, send, focus, dispose, gate, dialog, sessionPath, held: paiHeldSessionPaths };
+}
+
+test('pai lifecycle keeps a closing writer reserved and shutdown waits for it', async t => {
+  const f = await paiLifecycleFixture(t, 'closing');
+  f.open();
+  assert.equal(f.pai.focus.mock.callCount(), 1, 'a duplicate request focuses the open window');
+  f.close();
+  f.send({ type: 'ready', sessionPath: join(dirname(f.sessionPath), 'late.jsonl') });
+  assert.deepEqual(f.held(), [f.sessionPath]);
+  assert.throws(f.open, /closing|关闭/i);
+  assert.equal(await f.focus(), false);
+  let stopped = false;
+  const shutdown = f.ipc.disposeServices().then(() => { stopped = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stopped, false);
+  f.gate.resolve();
+  await shutdown;
+  assert.equal(f.dispose.mock.callCount(), 1);
+  assert.deepEqual(f.held(), []);
+});
+
+test('pai lifecycle prevents a second close from bypassing the busy confirmation', async t => {
+  const f = await paiLifecycleFixture(t, 'prompt');
+  const choice = Promise.withResolvers();
+  f.dialog.showMessageBox = t.mock.fn(() => choice.promise);
+  f.send({ type: 'status', status: 'busy' });
+  f.close();
+  f.close();
+  choice.resolve({ response: 0 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.dialog.showMessageBox.mock.callCount(), 1);
+  assert.equal(f.pai.isDestroyed(), false);
+  assert.equal(f.dispose.mock.callCount(), 0);
+  f.send({ type: 'status', status: 'idle' });
+  f.close();
+  assert.equal(f.dispose.mock.callCount(), 1, 'the next close works after cancelling');
+});
+
+test('pai lifecycle retains ownership when the worker has not confirmed its exit', async t => {
+  const f = await paiLifecycleFixture(t, 'worker');
+  t.mock.method(console, 'error', () => {});
+  f.pai.destroy();
+  f.gate.reject(Object.assign(new Error('worker still running'), { workerStillRunning: true }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.held(), [f.sessionPath]);
+  assert.equal(await f.focus(), false);
+  assert.throws(f.open, /closing|关闭/i);
 });
 
 test('hosted pai windows route to their own agent and lose main-window-only features', async (t) => {

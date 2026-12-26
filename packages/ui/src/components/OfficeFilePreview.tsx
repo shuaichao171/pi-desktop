@@ -17,16 +17,30 @@ export default function OfficeFilePreview({ bytesBase64, format, onPreviewError 
   useEffect(() => {
     let active = true, worker: Worker | undefined;
     setPreview(null); setError(null); setSheetIndex(0); setRowLimit(100);
-    const timeout = setTimeout(() => { if (active) setError(t('officePreview.timeout')); worker?.terminate(); }, 15_000);
+    // Termination cannot retract callbacks already queued on the renderer.
+    const stop = () => {
+      if (!active) return false;
+      active = false;
+      clearTimeout(timeout);
+      worker?.terminate();
+      return true;
+    };
+    const fail = (message: string) => { if (stop()) setError(message); };
+    const timeout = setTimeout(() => fail(t('officePreview.timeout')), 15_000);
     try {
       if (bytesBase64.length > 14 * 1024 * 1024) throw new Error('File is too large');
       const bytes = Uint8Array.from(atob(bytesBase64), char => char.charCodeAt(0));
       worker = new Worker(new URL('../officePreview.worker.ts', import.meta.url), { type: 'module' });
-      worker.onmessage = (event: MessageEvent<{ preview?: OfficePreview; error?: string }>) => { if (!active) return; clearTimeout(timeout); setPreview(event.data.preview ?? null); setError(event.data.error ?? null); worker?.terminate(); };
-      worker.onerror = () => { if (active) setError(t('officePreview.processFailed')); clearTimeout(timeout); worker?.terminate(); };
+      worker.onmessage = (event: MessageEvent<{ preview?: OfficePreview; error?: string }>) => {
+        if (!stop()) return;
+        const { preview, error } = event.data ?? {};
+        if (error || preview?.format !== format) setError(error || t('officePreview.processFailed'));
+        else setPreview(preview);
+      };
+      worker.onerror = worker.onmessageerror = () => fail(t('officePreview.processFailed'));
       worker.postMessage({ bytes, format }, [bytes.buffer]);
-    } catch (cause) { clearTimeout(timeout); setError(cause instanceof Error ? cause.message : String(cause)); worker?.terminate(); }
-    return () => { active = false; clearTimeout(timeout); worker?.terminate(); };
+    } catch (cause) { fail(cause instanceof Error ? cause.message : String(cause)); }
+    return () => { stop(); };
   }, [bytesBase64, format, locale]);
   useEffect(() => { if (error) onPreviewError?.(); }, [error, onPreviewError]);
   if (error) return <div className="pd-result-file-preview-state" role="alert"><strong>{t('officePreview.unavailable')}</strong><p>{error}</p></div>;

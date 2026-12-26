@@ -14,6 +14,8 @@ export interface PaiWindowSlot {
 	/** Folder this window was opened for; every read-only surface stays inside it. */
 	cwd: string;
 	agent: unknown;
+	/** Requested conversation, reserved before the agent's first ready event. */
+	sessionPath?: string;
 	/** Session the slot's agent currently has open; null while switching or fresh. */
 	liveSessionPath: string | null;
 	busy: boolean;
@@ -53,7 +55,8 @@ export function isPaiSender(event: IpcMainInvokeEvent): boolean {
 export function paiHeldSessionPaths(): string[] {
 	const paths: string[] = [];
 	for (const slot of slots.values()) {
-		if (slot.liveSessionPath) paths.push(slot.liveSessionPath);
+		if (slot.sessionPath) paths.push(slot.sessionPath);
+		if (slot.liveSessionPath && slot.liveSessionPath !== slot.sessionPath) paths.push(slot.liveSessionPath);
 	}
 	return paths;
 }

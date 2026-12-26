@@ -189,6 +189,57 @@ test('replay can recover terminal history while saved live activity retains only
 	assert.deepEqual(saved.fleet.runs[0].activity, { turnCount: 3, toolCount: 7, lastActivityAt: 456 });
 });
 
+test('replay keeps reused child message IDs in separate turns, including a later live reply', () => {
+	const { tree, state, chunk, notices } = setup();
+	const finish = { state: { state: 'idle', stopReason: 'end_turn' } };
+	for (const word of ['First', 'Second']) {
+		state('child', 'running', {}, 'root', true);
+		chunk('child', 'agent', word, 'answer', true);
+		chunk('child', 'agent', ' reply', 'answer', true);
+		state('child', 'idle', finish, 'root', true);
+	}
+	const detail = tree.inspect('read', 'child');
+	assert.deepEqual(detail.messages.map(message => message.text), ['First reply', 'Second reply']);
+	assert.equal(detail.finalOutput, 'Second reply');
+	assert.deepEqual(notices, []);
+	state('child', 'running');
+	chunk('child', 'agent', 'Live reply', 'answer');
+	state('child', 'idle', finish);
+	assert.deepEqual(tree.inspect('read', 'child').messages.map(message => message.text), ['First reply', 'Second reply', 'Live reply']);
+	assert.deepEqual(notices, ['子代理 child：\nLive reply']);
+});
+
+test('an unfinished or empty replay turn never borrows a previous child answer', () => {
+	const { tree, state, chunk } = setup();
+	const finish = { state: { state: 'idle', stopReason: 'end_turn' } };
+	state('child', 'running', {}, 'root', true);
+	chunk('child', 'agent', 'Earlier answer', undefined, true);
+	state('child', 'idle', finish, 'root', true);
+	state('child', 'running', {}, 'root', true);
+	const partial = tree.inspect('read', 'child');
+	assert.equal(partial.status, 'paused');
+	assert.equal(partial.finalOutput, undefined);
+	assert.equal(tree.hasWork, false);
+	state('child', 'idle', finish, 'root', true);
+	const detail = tree.inspect('read', 'child');
+	assert.equal(detail.status, 'complete');
+	assert.equal(detail.finalOutput, undefined);
+	assert.equal(detail.messages[0].text, 'Earlier answer');
+});
+
+test('a live reply does not extend an unfinished historical stream without message IDs', () => {
+	const { tree, state, chunk } = setup();
+	state('child', 'running', {}, 'root', true);
+	chunk('child', 'agent', 'Unfinished', undefined, true);
+	state('child', 'running');
+	chunk('child', 'agent', 'Live ');
+	chunk('child', 'agent', 'answer');
+	state('child', 'idle', { state: { state: 'idle', stopReason: 'end_turn' } });
+	const detail = tree.inspect('read', 'child');
+	assert.deepEqual(detail.messages.map(message => message.text), ['Unfinished', 'Live answer']);
+	assert.equal(detail.finalOutput, 'Live answer');
+});
+
 test('replayed unfinished tools are historical until a live tool update resumes them', () => {
 	const { tree, state, send } = setup();
 	state('history', 'running', {}, 'root', true);
@@ -235,6 +286,37 @@ test('tool updates preserve the ordered activity, command, title, output and chi
 	assert.equal(tree.inspect('read', 'child').messages[1].tool.title, 'Measure eyes');
 	assert.deepEqual(tree.inspect('read', 'child').messages[1].tool.files, ['eyes.png']);
 	assert.equal(tree.inspect('read', 'child').messages[1].images[0].data, 'aW1hZ2U=');
+});
+
+test('child tool history keeps diagnostics and prefers combined output over separate streams', () => {
+	for (const [rawOutput, expected] of [
+		[{ stderr: 'missing file' }, 'missing file'],
+		[{ stdout: 'checking', stderr: 'missing file' }, 'checking\nmissing file'],
+		[{ stdout: 'checking\n', stderr: 'missing file', aggregated_output: 'combined report' }, 'combined report'],
+		[{ content: [{ type: 'text', text: 'error details' }] }, 'error details'],
+	]) {
+		const { tree, state, send } = setup();
+		state('child', 'running');
+		send('child', { sessionUpdate: 'tool_call', toolCallId: 'check', title: 'Check', kind: 'execute', status: 'failed', rawOutput });
+		const message = tree.inspect('read', 'child').messages[0];
+		assert.equal(message.tool.output, expected);
+		assert.equal(message.text, 'Check\n' + expected);
+	}
+});
+
+test('child tool completion preserves streamed text on metadata-only updates and honors explicit clearing', () => {
+	for (const [update, expected] of [[{ rawOutput: { exitCode: 1 } }, 'diagnostic'], [{ rawOutput: '' }, ''], [{ content: [] }, '']]) {
+		const { tree, state, send } = setup();
+		state('child', 'running');
+		send('child', { sessionUpdate: 'tool_call', toolCallId: 'check', title: 'Check', kind: 'execute', status: 'in_progress', rawOutput: 'diagnostic' });
+		send('child', { sessionUpdate: 'tool_call_update', toolCallId: 'check', status: 'failed', ...update });
+		const restored = new CodexSubagents();
+		restored.restore(JSON.parse(JSON.stringify(tree.history)));
+		const message = restored.inspect('read', 'child').messages[0];
+		assert.equal(message.tool.output, expected);
+		assert.equal(message.tool.status, 'error');
+		assert.equal(message.text, expected ? 'Check\n' + expected : 'Check');
+	}
 });
 
 test('image-only child messages and explicit model effort survive history without live tool authority', () => {

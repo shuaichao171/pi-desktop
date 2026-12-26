@@ -1,4 +1,4 @@
-import { createContext, Fragment, memo, useContext, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { createContext, Fragment, memo, useContext, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
 import Markdown, { defaultUrlTransform, type ExtraProps } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { parseResultFileReference, remarkResultFiles } from '../resultFileReferences';
@@ -6,7 +6,7 @@ import { StreamingContentContext } from '../streamingContent';
 import { advanceStreamingMarkdown, splitStreamingMarkdown, type OpenCode, type StreamingMarkdown } from '../streamingMarkdown';
 import { remarkWindowsPathEscapes } from '../windowsPathEscapes';
 import { renderMarkdownPre } from './CodeBlock';
-import { MarkdownImage } from './MarkdownImage';
+import { MarkdownImage, MarkdownImageCacheContext } from './MarkdownImage';
 import { MarkdownTable } from './MarkdownTable';
 import { ResultFileLink } from './ResultFileLink';
 import { FilePreviewBaseContext } from './FilePreviewBaseContext';
@@ -36,6 +36,7 @@ const MarkdownPiece = memo(function MarkdownPiece({ children }: { children: stri
 export const ConversationMarkdown = memo(function ConversationMarkdown({ children, baseFilePath }: { children: string; baseFilePath?: string }) {
   // A streamed reply keeps its pieces once it settles: merging them would remount finished blocks.
   const streaming = useContext(StreamingContentContext);
+  const documentImages = useMemo(() => baseFilePath ? new WeakMap() : null, [baseFilePath]);
   const committed = useRef<StreamingMarkdown | 'settled' | null>(null);
   const previous = committed.current;
   const next = streaming ? advanceStreamingMarkdown(children, previous && previous !== 'settled' ? previous : undefined) : null;
@@ -52,5 +53,7 @@ export const ConversationMarkdown = memo(function ConversationMarkdown({ childre
       </OpenCodeContext.Provider>
     </Fragment>
   ));
-  return baseFilePath ? <FilePreviewBaseContext.Provider value={baseFilePath}>{markdown}</FilePreviewBaseContext.Provider> : <>{markdown}</>;
+  return baseFilePath && documentImages ? <FilePreviewBaseContext.Provider value={baseFilePath}>
+    <MarkdownImageCacheContext.Provider value={documentImages}>{markdown}</MarkdownImageCacheContext.Provider>
+  </FilePreviewBaseContext.Provider> : <>{markdown}</>;
 });

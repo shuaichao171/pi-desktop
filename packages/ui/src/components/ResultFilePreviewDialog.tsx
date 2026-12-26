@@ -248,7 +248,7 @@ export function ResultFilePreviewDialog({ target, resolvedPath, onResolved, onCl
 				<div className="pd-result-file-preview-state" role="status"><p>{t('filePreview.loading')}</p></div> : markdown ? <>
 					<div className="pd-result-file-preview-view is-rendered" hidden={sourceView}>
 						{preview?.truncated && <p className="pd-result-file-preview-note" role="status">{t('textView.truncated')}</p>}
-						<article className="pd-result-file-preview-markdown pd-markdown" tabIndex={0} aria-label={name}><ConversationMarkdown baseFilePath={preview?.path}>{preview?.text ?? ''}</ConversationMarkdown></article>
+						<article className="pd-result-file-preview-markdown pd-markdown" tabIndex={0} aria-label={name}><ConversationMarkdown key={result?.requestId} baseFilePath={preview?.path}>{preview?.text ?? ''}</ConversationMarkdown></article>
 					</div>
 					<div className="pd-result-file-preview-view is-source" hidden={!sourceView}>{(sourceView || sourceVisitedKey === readKey) && sourceReader}</div>
 				</> : preview?.kind === 'text' || preview?.kind === 'html' && sourceView ?

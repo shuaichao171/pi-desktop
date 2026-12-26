@@ -1,6 +1,6 @@
 import type { UiSubagentFleetActivity, UiSubagentFleetNode, UiSubagentFleetSnapshot, UiSubagentFleetState, UiSubagentInspectImage, UiSubagentInspectMessage, UiSubagentInspectReply, UiSubagentInspectTool } from '@pidesktop/shared';
 import type { AcpContentBlock, AcpSessionNotification, AcpToolCall } from './protocol.ts';
-import { contentText, piToolName, toolCommand } from './turnAssembler.ts';
+import { contentText, piToolName, rawOutputText, toolCommand } from './turnAssembler.ts';
 import { boundSubagentImages, cloneSubagentMessage, projectSubagentImages, projectSubagentMessage, SUBAGENT_IMAGE_LIMITS } from '../subagentTranscript.ts';
 
 export interface CodexSubagentRecord {
@@ -68,10 +68,12 @@ function toolOutput(call: AcpToolCall): string | undefined {
 		return '';
 	}).filter(Boolean).join('\n') : '';
 	if (content) return content.slice(0, MAX_TRANSCRIPT_CHARS);
-	if (typeof call.rawOutput === 'string') return call.rawOutput.slice(0, MAX_TRANSCRIPT_CHARS);
-	const raw = object(call.rawOutput);
-	for (const key of ['output', 'stdout', 'formatted_output', 'aggregated_output', 'content', 'result']) if (typeof raw?.[key] === 'string') return raw[key].slice(0, MAX_TRANSCRIPT_CHARS);
-	return '';
+	const raw = rawOutputText(call.rawOutput);
+	if (raw !== undefined) return raw.slice(0, MAX_TRANSCRIPT_CHARS);
+	const blocks = object(call.rawOutput)?.content;
+	if (Array.isArray(blocks)) return contentList(blocks);
+	// An exit code alone leaves previously streamed text intact. An empty payload clears it.
+	return Array.isArray(call.content) ? '' : undefined;
 }
 
 interface Child {
@@ -93,6 +95,8 @@ export class CodexSubagents {
 	/** Display history is separate from live associations and never grants permission or cancellation. */
 	private readonly records = new Map<string, CodexSubagentRecord>();
 	private readonly streams = new Map<string, string>();
+	/** Only the current replay turn may supply its ending. Never feed it into live notices. */
+	private readonly replayReplies = new WeakMap<CodexSubagentRecord, UiSubagentInspectMessage>();
 	private readonly observedTools = new Map<string, Set<string>>();
 	private readonly restoredRecords = new Set<string>();
 	private omittedRecords = 0;
@@ -201,6 +205,7 @@ export class CodexSubagents {
 		this.children.clear();
 		this.streams.clear(); this.observedTools.clear();
 		for (const record of this.records.values()) {
+			this.replayReplies.delete(record);
 			if (record.state === 'queued' || record.state === 'running') record.state = 'paused';
 			for (const message of record.messages) if (message.tool?.status === 'running') message.tool.status = 'interrupted';
 			// Reconnecting replays the same session into this instance. Retained
@@ -347,12 +352,13 @@ export class CodexSubagents {
 		}
 		return false;
 	}
-	private append(r: CodexSubagentRecord, role: string, value: string, id?: string, stream = false): UiSubagentInspectMessage {
+	private append(r: CodexSubagentRecord, role: string, value: string, id?: string, stream?: 'live' | 'replay'): UiSubagentInspectMessage {
 		const last = r.messages.at(-1);
+		const key = stream && id ? `${stream}:${id}` : undefined;
 		let message: UiSubagentInspectMessage;
-		if (stream && this.streams.get(r.id) === id && last?.role === role) { last.text += value; message = last; }
+		if (key && this.streams.get(r.id) === key && last?.role === role) { last.text += value; message = last; }
 		else { message = { role, text: value, ...(id ? { id } : {}) }; r.messages.push(message); }
-		if (stream && id) this.streams.set(r.id, id); else this.streams.delete(r.id);
+		if (key) this.streams.set(r.id, key); else this.streams.delete(r.id);
 		r.updatedAt = Date.now(); this.trim(r);
 		return message;
 	}
@@ -374,6 +380,7 @@ export class CodexSubagents {
 			r.parentId = parent; r.title = text(u.title, 300) ?? r.title; r.task = text(u.task) ?? r.task; r.model = text(u.model, 300) ?? r.model;
 			r.effort = text(u.effort ?? u.reasoningEffort, 100) ?? r.effort;
 			if (!replay) {
+				this.replayReplies.delete(r);
 				if (child.running) { r.state = 'running'; r.endedAt = undefined; }
 				else if (child.awaitingTurn) { r.state = 'queued'; r.endedAt = undefined; }
 				else if (u.state?.state === 'unknown') r.state = 'paused';
@@ -388,10 +395,18 @@ export class CodexSubagents {
 				}
 				if (r.state === 'running' && before !== 'running') { r.activity = { ...r.activity, turnCount: (r.activity?.turnCount ?? 0) + 1 }; r.finalOutput = undefined; }
 				r.updatedAt = Date.now();
-			} else if (!this.restoredRecords.has(r.id) && u.state?.state === 'idle' && u.state.stopReason) {
-				// A replay can confirm a historical ending without activating live work or capabilities.
-				r.state = u.state.stopReason === 'cancelled' ? 'stopped' : u.state.stopReason === 'error' ? 'failed' : 'complete';
-				r.finalOutput = [...r.messages].reverse().find(message => message.role === 'assistant')?.text;
+			} else if (!this.restoredRecords.has(r.id)) {
+				if (u.state?.state === 'running' || u.state?.state === 'requires_action') {
+					// The historical turn has no confirmed ending yet and is not live work.
+					r.state = 'paused';
+					r.finalOutput = undefined;
+				} else if (u.state?.state === 'idle' && u.state.stopReason) {
+					r.state = u.state.stopReason === 'cancelled' ? 'stopped' : u.state.stopReason === 'error' ? 'failed' : 'complete';
+					const reply = this.replayReplies.get(r);
+					if (reply) r.finalOutput = reply.text.trim() || undefined;
+					this.replayReplies.delete(r);
+					this.streams.delete(r.id);
+				}
 			}
 			this.changed(); return;
 		}
@@ -414,7 +429,8 @@ export class CodexSubagents {
 			const chunk = update as { messageId?: string; content?: AcpContentBlock }, value = contentText(chunk.content), images = contentImages([chunk.content]);
 			if (!value && !images.images?.length && !images.truncated) return;
 			const role = update.sessionUpdate === 'agent_message_chunk' ? 'assistant' : update.sessionUpdate === 'agent_thought_chunk' ? 'thinking' : 'user';
-			const message = this.append(r, role, value, `${role}:${chunk.messageId ?? ''}`, true);
+			const message = this.append(r, role, value, `${role}:${chunk.messageId ?? ''}`, replay ? 'replay' : 'live');
+			if (replay && role === 'assistant') this.replayReplies.set(r, message);
 			if (images.images) message.images = [...message.images ?? [], ...images.images];
 			if (images.truncated) r.truncated = true;
 			if (role === 'user' && r.messages.find(message => message.role === 'user') === r.messages.at(-1)) r.task = r.messages.at(-1)!.text.slice(0, 4000);

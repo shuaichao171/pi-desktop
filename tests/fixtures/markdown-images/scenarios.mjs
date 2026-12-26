@@ -102,6 +102,41 @@ export default async function markdownImagesScenarios(review) {
   await review.assert(`document.documentElement.scrollWidth<=innerWidth && document.querySelector(${q(image('切换图片'))}).getBoundingClientRect().right<=innerWidth`, 'Inline local images fit in a narrow conversation');
   await review.screenshot('markdown-images-source-update-narrow');
   await review.record('markdown-image-calls', 'window.__markdownImages.calls');
+
+  // The file and both image URLs stay identical while the file's image bytes change.
+  await review.viewport(1440, 1000);
+  await review.evaluate(`(() => {
+    const state = window.__markdownImages;
+    const base = 'E:/renderer-review/docs/';
+    state.revision = 0;
+    state.reads = [];
+    window.piDesktop.previewResultFile = async ({ path }) => {
+      if (path === base + 'report.md') {
+        state.revision++;
+        return { kind: 'text', path, name: 'report.md', size: 120, text: '# 项目概览\\n\\n文档中有两处引用了同一张图片。\\n\\n![示意图一](chart.png) ![示意图二](chart.png)' };
+      }
+      if (path !== base + 'chart.png') throw new Error('Unexpected document image ' + path);
+      state.reads.push(state.revision);
+      const image = { kind: 'image', path, name: 'chart.png', size: 104, dataUrl: 'data:image/png;base64,' + (state.revision === 3 ? state.png : state.otherPng) };
+      if (state.revision === 2) return new Promise(resolve => { state.resolvePending = () => resolve(image); });
+      return image;
+    };
+    state.setMarkdown('[查看项目概览](E:/renderer-review/docs/report.md)');
+  })()`);
+  const documentImages = `[...document.querySelectorAll('.pd-result-file-preview-markdown .pd-md-image img')]`;
+  const pair = width => `${documentImages}.length === 2 && ${documentImages}.every(img => img.complete && img.naturalWidth === ${width})`;
+  const refresh = '.pd-result-file-preview-refresh:not(:disabled)';
+  await review.click(`${body} .pd-result-file-link[data-result-file="E:/renderer-review/docs/report.md"]`);
+  await review.waitFor(pair(1));
+  await review.click(refresh);
+  await review.waitFor('typeof window.__markdownImages.resolvePending === "function"');
+  await review.assert(`${documentImages}.length === 0`, 'Refreshing a document clears same-path thumbnails while replacement bytes are pending');
+  await review.click(refresh);
+  await review.waitFor(pair(32));
+  await review.evaluate('window.__markdownImages.resolvePending()');
+  await review.settle();
+  await review.assert(`(${pair(32)}) && window.__markdownImages.reads.join(',') === '1,2,3'`, 'Each refresh reads duplicate images once and ignores late data for the previous revision');
+  await review.screenshot('markdown-images-document-refresh');
 }
 
 if (process.argv.includes('--check')) {

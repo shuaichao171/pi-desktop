@@ -24,6 +24,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
 const { closeSideChatsForDeletion, closeSplitPane, disposeAllPanes, initSplitPanes, openSplitPane, paneById,
   paneIdsFor, prepareSideChatsForMove, setPaneBounds } = await import('../packages/desktop/src/main/splitPanes.ts');
 const { paneHeldSessionPaths, paneSlots, unregisterPaneSlot } = await import('../packages/desktop/src/main/paneRegistry.ts');
+const { paiHeldSessionPaths, registerPaiWindowSlot, unregisterPaiWindowSlot } = await import('../packages/desktop/src/main/paiWindows.ts');
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture(t, sideChat = false) {
@@ -58,7 +59,7 @@ function fixture(t, sideChat = false) {
       return agent;
     },
   };
-  initSplitPanes({ updateKeepAwakeBusy() {}, isAutomationRunning: () => false, isHeldElsewhere: () => false,
+  initSplitPanes({ updateKeepAwakeBusy() {}, isAutomationRunning: () => false, isHeldElsewhere: path => paiHeldSessionPaths().includes(path),
     trackRuntime: (_source, event) => tracking.push(event) });
   t.after(async () => {
     gate.resolve();
@@ -70,6 +71,18 @@ function fixture(t, sideChat = false) {
   const entry = paneById(parent, open());
   return { gate, open, entry, parent, notices, tracking, agents, sideChatParent, adapter };
 }
+
+test('a split pane cannot take a conversation while its pai window is still starting', t => {
+  const { parent, agents } = fixture(t);
+  const request = { cwd: '/work', sessionPath: '/starting.jsonl' };
+  const slot = { ...request, win: {}, liveSessionPath: null, busy: false };
+  registerPaiWindowSlot(slot);
+  t.after(() => unregisterPaiWindowSlot(slot.win));
+  assert.throws(() => openSplitPane(parent, request), /pai/);
+  slot.liveSessionPath = request.sessionPath;
+  assert.deepEqual(paiHeldSessionPaths(), [request.sessionPath]);
+  assert.equal(agents.length, 1, 'no second agent was created for the starting session');
+});
 
 for (const origin of ['pane', 'parent']) {
   test(`closing the ${origin} keeps its writer reserved and shutdown waits for it`, async t => {
