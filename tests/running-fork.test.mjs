@@ -138,7 +138,13 @@ test('selectMessageForkBranch closes completed conversation runs and rejects inv
 
 test('sanitizeForkEntry and forkSessionFileFromDisk strip ACP nativeSessionId without mutating inputs and keep full tree on idle fork', async (t) => {
 	const root = mkdtempSync(join(tmpdir(), 'pi-session-fork-unit-'));
-	t.after(() => { try { rmSync(root, { recursive: true, force: true }); } catch { /* ignore */ } });
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+	t.after(() => {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		rmSync(root, { recursive: true, maxRetries: 3 });
+	});
 
 	const binding = {
 		type: 'custom',

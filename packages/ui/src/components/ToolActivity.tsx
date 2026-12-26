@@ -96,7 +96,7 @@ export function ToolActivityItem({ activity, onInteract, outputHit }: { activity
 	const copy = activityCopy(locale);
 	const presentation = activityPresentation(activity, locale);
 	const previewLength = 12000;
-	const isLong = detail.length > previewLength;
+	const isLong = !activity.outputArchived && detail.length > previewLength;
 	const duration = useDurationLabel(activity);
 	// Keep the newest output visible during execution; allow access to all retained content.
 	const showingTail = !outputHit && !showAll && isLong && activity.status === 'running';
@@ -175,7 +175,8 @@ export function ToolActivityItem({ activity, onInteract, outputHit }: { activity
 							if (node) followsOutput.current = node.scrollHeight - node.scrollTop - node.clientHeight < 32;
 						}}>{outputText(visibleDetail, outputHit)}</pre>
 						{isLong && !outputHit && <button type="button" className="pd-activity-show-all" onClick={() => setShowAll((value) => !value)}>{showAll ? t('chat.tool.collapseOutput') : t('chat.tool.expandOutput', { count: detail.length.toLocaleString(locale) })}</button>}
-						{activity.detailTruncated && <p className="pd-activity-note is-warning">{t('chat.tool.truncated')}</p>}
+						{activity.outputArchived ? <p className="pd-activity-note">{t('chat.tool.archived')}</p>
+							: activity.detailTruncated && <p className="pd-activity-note is-warning">{t('chat.tool.truncated')}</p>}
 						{copyStatus && <span className="pd-activity-copy-status" role="status">{copyStatus}</span>}
 					</> : <p className="pd-activity-no-output">{t(activity.status === 'running' ? 'chat.tool.waiting' : 'chat.tool.noOutput')}</p>}
 				</div>

@@ -260,3 +260,97 @@ test('detailed context counts only selected input, splits user attachments and r
   assert.deepEqual(read().compaction, { before:1600,nextInput:41 });
   assert.equal(statsDetails(session,null,request,undefined,'----').context, undefined, 'no Pi context estimates for ACP');
 });
+
+test('context separates declared tools from prompts, ranks sources and never exposes raw content', () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  const tool = name => ({ name, description: 'private docs', parameters: { type:'object', description:'private schema' } });
+  const active = [tool('read'), tool('shell')];
+  const session = {
+    sessionManager:manager, sessionId:manager.getSessionId(), systemPrompt:'unselected prompt',
+    messages:[
+      { role:'system', timestamp:1, content:'base', sections:{ role:'old version' }, toolsAdded:[tool('removed'), active[0]] },
+      { role:'system', timestamp:2, content:'', sections:{ role:'done' }, toolsRemoved:[{ name:'removed' }], toolsAdded:[active[1]] },
+      { ...user(), content:'abcd----' + 'private'.repeat(8) },
+      { ...user(), content:[{ type:'image', mimeType:'image/png', data:'private bytes' }] },
+      { role:'toolResult', toolName:'read', content:[{type:'text',text:'private log'}] },
+      { role:'toolResult', toolName:'read', content:[{type:'text',text:'raw!'}] },
+      { role:'toolResult', toolName:'/private/path', content:[{type:'text',text:'raw!'}] },
+      { role:'compactionSummary', summary:'private summary' },
+      { role:'bashExecution', command:'private command', output:'private', excludeFromContext:true },
+    ],
+  };
+  const request = { sessionId:session.sessionId, sessionPath:null };
+  const read = () => statsDetails(session,null,request,null,'----', message =>
+    typeof message.content === 'string'
+      ? [{kind:'text',text:'private text',source:{kind:'session',path:'/private/path'}}]
+      : [{kind:'image',data:'private bytes',mimeType:'image/png'}]).context;
+  const ctx = read();
+  assert.equal(ctx.usage,null);
+  assert.equal(ctx.reportedInput,undefined);
+  assert.equal(ctx.estimate.system,2);
+  assert.equal(ctx.estimate.definitions,Math.ceil(JSON.stringify(active).length/4));
+  assert.equal(ctx.estimate.tools,5);
+  assert.deepEqual(ctx.parts.tools[0],{kind:'tool',name:'read',tokens:4,count:2});
+  assert.deepEqual(ctx.parts.attachments.map(p => p.kind), ['image','metadata','session']);
+  assert.equal(ctx.parts.attachments[0].tokens,1200);
+  for (const [category, parts] of Object.entries(ctx.parts)) {
+    assert.equal(parts.reduce((n,part) => n + part.tokens, 0), ctx.estimate[category]);
+  }
+  assert.doesNotMatch(JSON.stringify(ctx), /private|removed|unselected|schema/);
+  // A pending loadout supersedes recorded declarations. A malformed schema cannot hide valid tools.
+  const broken = tool('broken');
+  broken.parameters.circular = broken.parameters;
+  session.agent = { state: { tools: [...Array.from({length:16}, (_, i) => tool('active_' + i)), broken] } };
+  const updated = read();
+  assert.equal(updated.partialDefinitions,true);
+  assert.equal(updated.parts.definitions.length,9);
+  assert.equal(updated.parts.definitions.at(-1).kind,'otherTools');
+  assert.equal(updated.parts.definitions.reduce((sum,part) => sum + part.tokens,0),updated.estimate.definitions);
+  assert.doesNotMatch(JSON.stringify(updated.parts.definitions), /read|shell|private/);
+});
+
+test('reported input tracks the selected branch and forgets pre-compaction usage until the next measurement', () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  const session = { sessionManager:manager, sessionId:manager.getSessionId(), systemPrompt:'', messages:[] };
+  const read = () => statsDetails(session,null,{sessionId:session.sessionId,sessionPath:null},null,'----').context;
+  manager.appendMessage(reply());
+  const root = manager.getLeafId();
+  assert.equal(read().reportedInput,41);
+  manager.appendMessage({...reply(), usage:{...usage,input:1000}});
+  assert.equal(read().reportedInput,1030);
+  manager.branch(root);
+  assert.equal(read().reportedInput,41);
+  manager.appendCompaction('summary',null,1600);
+  manager.appendMessage({...reply(),api:'acp'});
+  manager.appendMessage({...reply(),stopReason:'aborted'});
+  manager.appendMessage({...reply(),usage:{...usage,input:NaN}});
+  assert.equal(read().reportedInput,undefined);
+  manager.appendMessage(reply());
+  manager.appendMessage({...reply(),usage:{...usage,input:333}});
+  assert.equal(read().reportedInput,363);
+  assert.deepEqual(read().compaction,{before:1600,nextInput:41});
+});
+
+test('tool spill savings are per turn across step pages and reject malformed persisted metadata', () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  const first = run('plain'), second = run('spill',3000);
+  const result = (id,savedTokens) => manager.appendMessage({
+    role:'toolResult', toolCallId:String(id), toolName:'read', isError:false, timestamp:3000,
+    content:[{type:'text',text:'private preview'}],
+    details:{ desktopSpill:{ savedTokens, path:'/private/file' } },
+  });
+  mark(manager,first);
+  for (const bad of [-3,0,1.25,'120',NaN,Infinity,null,Number.MAX_SAFE_INTEGER + 1]) result('bad',bad);
+  finish(manager,first);
+  mark(manager,second);
+  for (let i = 0; i < 61; i++) result(i, i === 0 ? 123 : i === 60 ? 456 : undefined);
+  finish(manager,second);
+  const read = offset => statsPage(manager.getBranch(),null,{trace:'spill',stepOffset:offset});
+  assert.equal(statsPage(manager.getBranch(),null,{}).turns[0].savedTokens,579);
+  assert.equal(read(0).turns[1].savedTokens,undefined);
+  assert.equal(read(0).turns[0].steps[0].savedTokens,123);
+  assert.equal(read(0).turns[0].steps[1].savedTokens,undefined);
+  assert.equal(read(60).turns[0].savedTokens,579);
+  assert.equal(read(60).turns[0].steps[0].savedTokens,456);
+  assert.doesNotMatch(JSON.stringify(read(60)),/private/);
+});

@@ -153,6 +153,7 @@ import { requestDesktopConfirmation } from './extensionApproval.ts';
 import { ExtensionWidgets } from './extensionWidgets.ts';
 import { toolResultThumbnail } from './toolResultThumbnail.ts';
 import { createPresentTool, presentedFilesFromResult } from './presentFiles.ts';
+import { archivedToolPreview, createToolOutputReader, toolOutputExtension } from './toolOutput.ts';
 export type { DesktopApprovalOptions } from './extensionApproval.ts';
 import { requireInputQueueScope, type UiInputQueue, type UiInputQueueScope, type UiInputQueueMutation, type UiInputReceipt, type UiNextInputRequest, type UiSubmitInput } from '../../shared/src/inputFeatures.ts';
 import type { UiSideQuestionAskRequest, UiSideQuestionAnswer } from '../../shared/src/sideQuestions.ts';
@@ -519,6 +520,7 @@ function createRuntimeFactory(
 				{ name: 'desktop-mcp', hidden: true, factory: mcp.extension(cwd, sessionManager.getSessionId()) },
 				{ name: 'desktop-repeat-tool-guard', hidden: true, factory: repeatToolGuardExtension },
 				{ name: 'desktop-file-changes', hidden: true, factory: fileChanges.extension },
+				{ name: 'desktop-tool-output', hidden: true, factory: toolOutputExtension(agentDir) },
 			] },
 			resourceLoaderReloadOptions: shouldPrompt && nativeNeedsTrust ? {
 				resolveProjectTrust: async () => {
@@ -545,7 +547,7 @@ function createRuntimeFactory(
 					try { return sdkExports.getShellConfig(settingsManager.getShellPath() ?? undefined); } catch { return null; }
 				}, () => settingsManager.getShellCommandPrefix())
 			: null;
-		const customTools = [...shellToolOverrides, ...(backgroundTool ? [backgroundTool] : []), createPresentTool()];
+		const customTools = [...shellToolOverrides, ...(backgroundTool ? [backgroundTool] : []), createPresentTool(), createToolOutputReader(agentDir)];
 		markInitPhase('shellTools');
 		const created = await createAgentSessionFromServices({
 			services,
@@ -1024,7 +1026,7 @@ class SingleAgentService {
 		const live = this.conversationRuns?.active ?? null;
 		const stats = this.statsCache.read(session, live);
 		if (request) stats.details = statsDetails(session, live, request,
-			request.before || request.trace || this.agentBinding ? undefined : contextUsage(session), TEXT_ATTACHMENT_MARKER);
+			request.before || request.trace || this.agentBinding ? undefined : contextUsage(session), TEXT_ATTACHMENT_MARKER, userAttachments);
 		return stats;
 	}
 
@@ -4019,7 +4021,7 @@ class SingleAgentService {
 						endedAt: Date.now(),
 						files: previous?.files ?? null,
 						command: previous?.command ?? null,
-						...toolResultText(rawText),
+						...toolResultText(rawText, event.result),
 						...toolResultImages(event.result),
 						...presentedFilesFromResult(event.toolName, event.isError, event.result, this.cwd),
 						...toolResultMeta(event.toolName, event.isError, rawText),
@@ -6669,7 +6671,7 @@ function historyTimeline(entries: SessionEntry[], manager: SessionManager, liveR
 					endedAt: timestampOf(entry.timestamp),
 					files: previous?.files ?? null,
 					command: previous?.command ?? null,
-					...toolResultText(rawText),
+					...toolResultText(rawText, message),
 					...toolResultImages(message),
 					...presentedFilesFromResult(message.toolName, message.isError, message, cwd, legacyWorkspace),
 					...toolResultMeta(message.toolName, message.isError, rawText),
@@ -6762,10 +6764,12 @@ function toolResultRawText(value: unknown): string {
 		.join('\n');
 }
 
-function toolResultText(text: string): Pick<UiToolActivity, 'detail' | 'detailTruncated'> {
+function toolResultText(text: string, result?: unknown): Pick<UiToolActivity, 'detail' | 'detailTruncated' | 'outputArchived'> {
+	const preview = archivedToolPreview(result, text);
 	return text ? {
-		detail: text.slice(0, MAX_TOOL_DETAIL_CHARS),
-		detailTruncated: text.length > MAX_TOOL_DETAIL_CHARS,
+		detail: (preview ?? text).slice(0, MAX_TOOL_DETAIL_CHARS),
+		detailTruncated: preview !== undefined || text.length > MAX_TOOL_DETAIL_CHARS,
+		...(preview !== undefined && { outputArchived: true }),
 	} : {};
 }
 

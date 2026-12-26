@@ -756,6 +756,8 @@ export interface UiToolActivity {
   detail?: string;
   /** True when a very large tool result was capped before crossing IPC. */
   detailTruncated?: boolean;
+  /** The result has a head/tail preview with a separate, session-scoped log. */
+  outputArchived?: boolean;
   /** Wall-clock start in epoch milliseconds. Null when unknown, e.g. legacy history. */
   startedAt?: number | null;
   /** Wall-clock end in epoch milliseconds. Null while running or unknown. */
@@ -937,6 +939,8 @@ export interface UiStatsStep {
   label?: string;
   durationMs?: number;
   firstTokenMs?: number;
+  /** Estimated tokens omitted by storing a large tool result separately. */
+  savedTokens?: number;
   error?: boolean;
   tokens?: UiSessionStats['tokens'];
   cost?: number;
@@ -953,8 +957,27 @@ export interface UiStatsTurn {
   partialTokens?: boolean;
   partialCost?: boolean;
   toolMs?: number;
+  /** All steps in this turn, including those outside the requested trace page. */
+  savedTokens?: number;
   stepCount: number;
   steps?: UiStatsStep[];
+}
+
+export interface UiContextEstimate {
+  system: number;
+  definitions?: number;
+  messages: number;
+  tools: number;
+  attachments: number;
+}
+
+/** Only public tool identifiers and aggregated counts may cross the statistics channel. */
+export interface UiContextPart {
+  kind: 'base' | 'sections' | 'tool' | 'otherTools' | 'commands' | 'user' | 'assistant' | 'summary' | 'background'
+    | 'other' | 'image' | 'text' | 'file' | 'directory' | 'session' | 'metadata';
+  name?: string;
+  tokens: number;
+  count: number;
 }
 
 export interface UiStatsDetails {
@@ -963,7 +986,11 @@ export interface UiStatsDetails {
   before?: string;
   context?: {
     usage: UiContextUsage | null;
-    estimate: { system: number; messages: number; tools: number; attachments: number };
+    /** Most recent successful model input, including cache reads and writes, since a context reset. */
+    reportedInput?: number;
+    estimate: UiContextEstimate;
+    parts?: Partial<Record<keyof UiContextEstimate, UiContextPart[]>>;
+    partialDefinitions?: boolean;
     compaction?: { before: number; nextInput?: number };
   };
 }

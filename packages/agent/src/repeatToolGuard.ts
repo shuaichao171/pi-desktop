@@ -49,6 +49,18 @@ export class RepeatToolGuard {
 	}
 }
 
+/** Ignore the per-call locator but keep changes anywhere in the original text significant. */
+function comparableResult(content: unknown, details: unknown) {
+	if (details && typeof details === 'object' && 'desktopLog' in details && 'desktopSpill' in details) {
+		const { desktopLog: _log, desktopSpill, ...original } = details;
+		if (desktopSpill && typeof desktopSpill === 'object' && 'contentHash' in desktopSpill
+			&& typeof desktopSpill.contentHash === 'string' && /^[0-9a-f]{64}$/.test(desktopSpill.contentHash)) {
+			return [desktopSpill.contentHash, original];
+		}
+	}
+	return [content, details];
+}
+
 export const repeatToolGuardExtension: ExtensionFactory = pi => {
 	const guard = new RepeatToolGuard();
 	const pending = new Map<string, unknown>();
@@ -71,7 +83,7 @@ export const repeatToolGuardExtension: ExtensionFactory = pi => {
 		if (message.role !== 'toolResult' || !pending.has(message.toolCallId)) return;
 		const input = pending.get(message.toolCallId);
 		pending.delete(message.toolCallId);
-		const count = guard.observe(message.toolName, input, [message.content, message.details], message.isError);
+		const count = guard.observe(message.toolName, input, comparableResult(message.content, message.details), message.isError);
 		if (count) notices.set(message.toolCallId, `[Pi Desktop] 已连续 ${count} 次以相同参数调用同一工具并得到相同结果。${reminders.get(count)}`);
 	});
 	// Annotate only the next request's copy. Never modify tool returns, history or the user's input.

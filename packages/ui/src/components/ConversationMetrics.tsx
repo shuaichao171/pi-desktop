@@ -6,14 +6,13 @@ import { useFocusAwarePoll } from '../focusStore';
 import { useConversationMetricsPreferences } from '../conversationMetricsPreferences';
 import { conversationMetricsAt, formatMetricDuration, formatMetricTokens, generationRate } from '../conversationMetrics';
 import { SidebarPopover } from './SidebarPopover';
-import { SessionMetricsDialog } from './SessionMetricsDialog';
 import { formatUsageBalance, usageBalanceTooltip } from '../usageDisplay';
 import { agentQuotaTooltip, mainAgentQuotaWindows } from '../agentQuotaDisplay';
 import { AgentQuotaBars } from './AgentQuotaBars';
 import { Icon } from './Icons';
 import './conversationMetrics.css';
 
-export function ConversationMetrics() {
+export function ConversationMetrics({ onExplore }: { onExplore(): void }) {
 	const { t, locale } = useT();
 	const [preferences] = useConversationMetricsPreferences();
 	const bridge = useChatStore(s => s.bridge);
@@ -38,8 +37,7 @@ export function ConversationMetrics() {
 	const [now, setNow] = useState(Date.now);
 	const trigger = useRef<HTMLButtonElement>(null);
 	const [open, setOpen] = useState(false);
-	const [explore, setExplore] = useState(false);
-	useEffect(() => { setOpen(false); setExplore(false); }, [scope, navigating, enabled]);
+	useEffect(() => { setOpen(false); }, [scope, navigating, enabled]);
 	// Hooks 规则：轮询 hook 必须在组件顶层（effect 内调用会在 React 19.3 抛 Invalid hook call）。
 	// 经 ref 间接调用当前 effect 的 refresh，每次 effect 运行刷新闭包。
 	const refreshRef = useRef(() => {});
@@ -96,14 +94,13 @@ export function ConversationMetrics() {
 			{open && trigger.current && stats && <SidebarPopover anchor={trigger.current} dialog placement="top" align="start" className="pd-metrics-panel"
 				label={t('metrics.details')} onClose={() => setOpen(false)}>
 				<MetricsDetails stats={stats} now={now} running={status === 'busy'} showLatest={!!current} />
-				<button className="pd-metrics-explore" type="button" onClick={() => { setOpen(false); setExplore(true); }}>
+				<button className="pd-metrics-explore" type="button" onClick={() => { setOpen(false); onExplore(); }}>
 					{t('metrics.explore')} <Icon name="chevronRight" width="14" height="14" />
 				</button>
 				<button type="button" className="pd-metrics-close" aria-label={t('settings.close')} onClick={() => setOpen(false)}><Icon name="close" width="14" height="14" /></button>
 			</SidebarPopover>}
 			{providerBalance && <ProviderBalance key={providerId} pending={balancePending} />}
 		</div>
-		{explore && <SessionMetricsDialog onClose={() => setExplore(false)} />}
 		{quota}
 	</>;
 }

@@ -3,6 +3,7 @@ import { TranscriptSearchContext } from '../transcriptSearch';
 import { useHighlighter } from '../codeHighlighter';
 import { useWorkerHighlight, WORKER_HIGHLIGHT_LINE_LIMIT } from '../codeHighlightWorkerPool';
 import { StreamingContentContext } from '../streamingContent';
+import type { OpenCode } from '../streamingMarkdown';
 import { useT } from '../i18n';
 import { Icon } from './Icons';
 import { MermaidDiagram } from './MermaidDiagram';
@@ -41,12 +42,12 @@ export function codePreviewLine(source: string): string | null {
 }
 
 /** Fenced code block with a language label, copy action, and compact folding. */
-export function CodeBlock({ code, language, defaultCollapsed }: { code: string; language?: string; defaultCollapsed?: boolean }) {
+export function CodeBlock({ code, language, defaultCollapsed, openLineCount }: { code: string; language?: string; defaultCollapsed?: boolean; openLineCount?: number }) {
 	const { t, locale } = useT();
 	const bodyId = useId();
-	const source = useMemo(() => code.replace(/\n$/, ''), [code]);
-	const lines = useMemo(() => (source ? source.split('\n') : []), [source]);
-	const lineCount = lines.length;
+	// A live fence already holds the literal source without HAST's extra newline.
+	const source = useMemo(() => openLineCount === undefined ? code.replace(/\n$/, '') : code, [code, openLineCount]);
+	const lineCount = useMemo(() => openLineCount ?? (source ? source.split('\n').length : 0), [source, openLineCount]);
 	const isMermaid = (language ?? '').trim().toLowerCase() === 'mermaid';
 	const [view, setView] = useState<'chart' | 'source'>('chart');
 	const foldable = !isMermaid || view === 'source';
@@ -60,7 +61,8 @@ export function CodeBlock({ code, language, defaultCollapsed }: { code: string; 
 	const streaming = useContext(StreamingContentContext);
 	const trimmedLanguage = (language ?? '').trim();
 	// Plain text first: the highlighter chunk loads on demand (codeHighlighter.ts), and stays idle while folded.
-	const hljs = useHighlighter(needsBody && Boolean(trimmedLanguage) && lineCount <= HIGHLIGHT_LINE_LIMIT);
+	const deferHighlight = openLineCount !== undefined && autoCollapsed;
+	const hljs = useHighlighter(needsBody && !deferHighlight && Boolean(trimmedLanguage) && lineCount <= HIGHLIGHT_LINE_LIMIT);
 	const resolved = trimmedLanguage && hljs?.getLanguage(trimmedLanguage) ? trimmedLanguage : '';
 	// Over-limit blocks highlight in a worker — only when expanded and settled;
 	// re-highlighting every streamed token would flicker.
@@ -71,6 +73,7 @@ export function CodeBlock({ code, language, defaultCollapsed }: { code: string; 
 	);
 	const html = useMemo(() => {
 		if (!needsBody) return '';
+		if (deferHighlight) return escapeHtml(source);
 		if (!hljs || !resolved || lineCount > HIGHLIGHT_LINE_LIMIT) {
 			// Worker markup wraps the same text in spans, so replacing the escaped
 			// plain text never changes line heights; '' keeps the plain rendering.
@@ -81,7 +84,7 @@ export function CodeBlock({ code, language, defaultCollapsed }: { code: string; 
 		} catch {
 			return escapeHtml(source);
 		}
-	}, [needsBody, hljs, source, resolved, lineCount, workerHtml]);
+	}, [needsBody, deferHighlight, hljs, source, resolved, lineCount, workerHtml]);
 	const previewLine = useMemo(() => (collapsed ? codePreviewLine(source) : null), [collapsed, source]);
 	const [copied, setCopied] = useState(false);
 	const [wrap, setWrap] = useCodeWrap();
@@ -142,12 +145,12 @@ export function CodeBlock({ code, language, defaultCollapsed }: { code: string; 
 }
 
 /** Extract fenced-block source from react-markdown's `<pre>` children. */
-export function extractCodeBlock(children: ReactNode): { code: string; language?: string } | null {
+export function extractCodeBlock(children: ReactNode, liveSource?: string): { code: string; language?: string } | null {
 	const child = Array.isArray(children) ? children.find((item) => isValidElement(item)) : children;
 	if (!isValidElement<{ className?: string; children?: ReactNode }>(child)) return null;
 	const className = child.props.className ?? '';
 	const language = /language-([^\s]+)/.exec(className)?.[1];
-	const raw = child.props.children;
+	const raw = liveSource ?? child.props.children;
 	const text = typeof raw === 'string'
 		? raw
 		: Array.isArray(raw) && raw.every((part) => typeof part === 'string')
@@ -158,7 +161,7 @@ export function extractCodeBlock(children: ReactNode): { code: string; language?
 }
 
 /** Shared react-markdown renderer: fenced blocks become CodeBlock, inline stays. */
-export function renderMarkdownPre({ children }: { children?: ReactNode }): ReactNode {
-	const block = extractCodeBlock(children);
-	return block ? <CodeBlock code={block.code} language={block.language} /> : <pre>{children}</pre>;
+export function renderMarkdownPre({ children, open }: { children?: ReactNode; open?: OpenCode | null }): ReactNode {
+	const block = extractCodeBlock(children, open?.source);
+	return block ? <CodeBlock code={block.code} language={block.language} openLineCount={open?.lineCount} /> : <pre>{children}</pre>;
 }

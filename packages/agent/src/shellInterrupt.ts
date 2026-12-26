@@ -254,7 +254,7 @@ export function withShellRunTracking(definition: ToolDefinition, agentDir?: stri
 	const tracked = (toolCallId: string, params: unknown, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback<never> | undefined, ctx: ExtensionToolContext | undefined) => {
 		const sessionId = ctx?.sessionManager?.getSessionId?.() ?? '';
 		const result = execScope.run({ sessionId, toolCallId }, () => (execute as (id: string, args: unknown, sig: AbortSignal | undefined, update: AgentToolUpdateCallback<never> | undefined, context: ExtensionToolContext | undefined) => unknown).call(definition, toolCallId, params, signal, onUpdate, ctx));
-		return agentDir ? Promise.resolve(result).then(value => retainShellOutput(value, agentDir)) : result;
+		return agentDir ? Promise.resolve(result).then(value => retainShellOutput(value, agentDir, sessionId || undefined)) : result;
 	};
 	return { ...definition, execute: tracked } as ToolDefinition;
 }

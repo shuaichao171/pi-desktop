@@ -14,33 +14,66 @@ const MAX_ARCHIVE = 128 * 1024 * 1024;
 const directory = (agentDir: string) => join(agentDir, 'desktop-tool-outputs');
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object';
 
+/** Derive the directory locally. An imported transcript cannot supply a directory or filename. */
+export async function outputDirectory(agentDir: string, sessionId: string | undefined, create: boolean) {
+	const root = directory(agentDir);
+	if (create) await mkdir(root, { recursive: true, mode: 0o700 });
+	if (!(await lstat(root)).isDirectory()) throw new Error('工具输出目录不可用');
+	if (sessionId === undefined) return root; // Legacy shell logs.
+	if (!sessionId) throw new Error('会话标识无效');
+	const folder = join(root, createHash('sha256').update(sessionId).digest('hex'));
+	if (create) await mkdir(folder, { recursive: true, mode: 0o700 });
+	if (!(await lstat(folder)).isDirectory()) throw new Error('会话工具输出目录不可用');
+	return folder;
+}
+
+export async function archiveToolText(agentDir: string, sessionId: string, text: string) {
+	if (Buffer.byteLength(text) > MAX_ARCHIVE) throw new Error('工具输出过大');
+	const root = await outputDirectory(agentDir, sessionId, true);
+	const id = randomUUID();
+	await writeFile(join(root, id + '.log'), text, { flag: 'wx', mode: 0o600, flush: true });
+	return { id, bytes: Buffer.byteLength(text), scoped: true };
+}
+
+// A tool_result extension may redact content while leaving the old details intact.
+// Only the exact text returned by our shell wrapper may expose its pre-hook archive to the model.
+const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+const liveShellLogs = new WeakMap<object, { id: string; hash: string }>();
+export function matchesShellResult(log: object, id: unknown, content: string) {
+	const source = liveShellLogs.get(log);
+	return source !== undefined && source.id === id && source.hash === digest(content);
+}
+
 /** Only the live built-in shell tool can supply a Pi temporary file. Never follow
  * a fullOutputPath from history, imported transcripts, extensions or IPC. */
-export async function retainShellOutput(result: unknown, agentDir: string): Promise<unknown> {
+export async function retainShellOutput(result: unknown, agentDir: string, sessionId?: string): Promise<unknown> {
 	if (!object(result) || !object(result.details)) return result;
 	const file = result.details.fullOutputPath;
 	if (typeof file !== 'string' || dirname(file) !== tmpdir() || !/^pi-(bash|powershell)-[a-f0-9]{16}\.log$/.test(basename(file))) return result;
 	try {
 		const info = await lstat(file);
 		if (!info.isFile() || info.size > MAX_ARCHIVE) return result;
-		const root = directory(agentDir);
-		await mkdir(root, { recursive: true, mode: 0o700 });
-		if (!(await lstat(root)).isDirectory()) return result;
+		const root = await outputDirectory(agentDir, sessionId, true);
 		const id = randomUUID();
 		await copyFile(file, join(root, id + '.log'), constants.COPYFILE_EXCL);
-		return { ...result, details: { ...result.details, desktopLog: { id, bytes: info.size } } };
+		const desktopLog = { id, bytes: info.size, ...(sessionId && { scoped: true }) };
+		if (sessionId && Array.isArray(result.content) && result.content.length === 1 && result.content[0]?.type === 'text') {
+			liveShellLogs.set(desktopLog, { id, hash: digest(result.content[0].text) });
+		}
+		return { ...result, details: { ...result.details, desktopLog } };
 	} catch { return result; } // A failed secondary copy must never repeat a command.
 }
 
 type Output = { text: string; path?: string; revision?: string; partial: boolean };
-async function output(message: { content: unknown; details?: unknown }, agentDir: string): Promise<Output> {
+export async function output(message: { content: unknown; details?: unknown }, agentDir: string, sessionId: string): Promise<Output> {
 	const details = object(message.details) ? message.details : {};
 	const record = details.desktopLog;
 	if (object(record) && typeof record.id === 'string' && /^[0-9a-f-]{36}$/.test(record.id)) {
-		const root = directory(agentDir), path = join(root, record.id + '.log');
 		try {
+			const root = await outputDirectory(agentDir, record.scoped === true ? sessionId : undefined, false);
+			const path = join(root, record.id + '.log');
 			const info = await lstat(path, { bigint: true });
-			if (info.isFile() && Number(info.size) === record.bytes && info.size <= MAX_ARCHIVE && (await lstat(root)).isDirectory()) {
+			if (info.isFile() && Number(info.size) === record.bytes && info.size <= MAX_ARCHIVE) {
 				// Keep the path and filesystem identifiers out of renderer responses.
 				const revision = createHash('sha256').update([path, info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':')).digest('hex');
 				return { text: '', path, revision, partial: false };
@@ -84,6 +117,49 @@ async function* chunks(source: Output, offset: number) {
 
 function safeStart(text: string, index: number) {
 	return index > 0 && /[\uDC00-\uDFFF]/.test(text.charAt(index)) ? index - 1 : index;
+}
+
+/** Seek across decoded chunks, including logs with a single line larger than a page. */
+async function lineOffset(source: Output, line: number, signal?: AbortSignal) {
+	if (line === 1) return 0;
+	let offset = 0;
+	for await (const piece of chunks(source, 0)) {
+		signal?.throwIfAborted();
+		let index = -1;
+		while ((index = piece.indexOf('\n', index + 1)) !== -1) {
+			if (--line === 1) return offset + index + 1;
+		}
+		offset += piece.length;
+	}
+	return offset;
+}
+
+/** The caller selects a branch-owned reference. This reader never resolves an SDK or model-supplied path. */
+export async function readToolArchive(agentDir: string, sessionId: string, record: unknown, size: number,
+	request: { line?: number; offset?: number; limit?: number; query?: string }, signal?: AbortSignal) {
+	if (!object(record) || record.scoped !== true) throw new Error('该工具输出不属于此会话');
+	signal?.throwIfAborted();
+	const message = { content: [], details: { desktopLog: record } };
+	const source = await output(message, agentDir, sessionId);
+	if (!source.path) throw new Error('完整工具输出不可用，请参考会话中的预览');
+	const offset = request.offset ?? await lineOffset(source, request.line ?? 1, signal);
+	const part = await readWindow(source, offset, literal(request.query), size, () => {
+		signal?.throwIfAborted();
+		return true;
+	});
+	if ((await output(message, agentDir, sessionId)).revision !== source.revision) throw new Error('日志副本已变化，请重新读取');
+	if (request.limit !== undefined) {
+		let end = -1;
+		for (let n = 0; n < request.limit; n++) {
+			end = part.text.indexOf('\n', end + 1);
+			if (end < 0) break;
+		}
+		if (end >= 0 && end + 1 < part.text.length) {
+			part.text = part.text.slice(0, end + 1);
+			part.next = part.offset + part.text.length;
+		}
+	}
+	return part;
 }
 
 /** UTF-16 offsets match renderer ranges. Keep the overlap when a match spans stream chunks. */
@@ -164,7 +240,7 @@ export async function sessionRecords(manager: SessionManager, agentDir: string, 
 			const files = await Promise.all(matches.map(async file => file.moved || await fileAvailable(cwd, file.path) ? file : { ...file, missing: true as const }));
 			rows.push({ ...row, files, turn, snippet: '' });
 		} else {
-			const source = await output(message, agentDir);
+			const source = await output(message, agentDir, manager.getSessionId());
 			if (source.partial) partialCount++;
 			const part = await readWindow(source, 0, pattern, 380, current);
 			if (!part.text || (pattern && part.match === undefined)) continue;
@@ -192,20 +268,20 @@ function verifySource(request: UiOutputRequest, source: Output, current: () => b
 
 export async function sessionOutput(manager: SessionManager, agentDir: string, request: UiOutputRequest, current: () => boolean): Promise<UiOutputPage> {
 	const { id, message } = selectOutput(manager.getBranch(), request);
-	const source = await output(message, agentDir);
+	const source = await output(message, agentDir, manager.getSessionId());
 	verifySource(request, source, current);
 	const before = request.before;
 	if (before !== undefined && (!Number.isSafeInteger(before) || before < 1 || request.offset !== undefined || request.query)) throw new Error('日志位置无效');
 	const offset = before === undefined ? request.offset ?? 0 : Math.max(0, before - PAGE);
 	if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('日志位置无效');
 	const part = await readWindow(source, offset, literal(request.query), PAGE, current, before);
-	if (source.path && (await output(message, agentDir)).revision !== source.revision) throw new Error('日志副本已变化，请返回列表重新打开');
+	if (source.path && (await output(message, agentDir, manager.getSessionId())).revision !== source.revision) throw new Error('日志副本已变化，请返回列表重新打开');
 	return { ...part, entryId: id, tool: message.toolName, partial: source.partial, revision: source.revision };
 }
 
 export async function exportOutput(manager: SessionManager, agentDir: string, request: UiOutputRequest, destination: string, current = () => true): Promise<void> {
 	const { message } = selectOutput(manager.getBranch(), request);
-	const source = await output(message, agentDir);
+	const source = await output(message, agentDir, manager.getSessionId());
 	verifySource(request, source, current);
 	if (source.path) await copyFile(source.path, destination, constants.COPYFILE_EXCL);
 	else await writeFile(destination, source.text, { flag: 'wx', mode: 0o600 });

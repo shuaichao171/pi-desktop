@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { remarkResultFiles } from '../packages/ui/src/resultFileReferences.ts';
-import { splitStreamingMarkdown } from '../packages/ui/src/streamingMarkdown.ts';
+import { advanceStreamingMarkdown, splitStreamingMarkdown } from '../packages/ui/src/streamingMarkdown.ts';
 import { remarkWindowsPathEscapes } from '../packages/ui/src/windowsPathEscapes.ts';
 
 const uiRequire = createRequire(new URL('../packages/ui/package.json', import.meta.url));
@@ -74,6 +74,92 @@ test('finished pieces never change while the reply grows, unless a definition ar
 	}
 });
 
+test('800 streamed code lines keep one Markdown header and scan each complete line once', t => {
+	let lineReads = 0, changedInput = 0;
+	class TrackedReply extends String {
+		indexOf(needle, start) {
+			if (needle === '\n') lineReads++;
+			return super.indexOf(needle, start);
+		}
+	}
+	const header = '~~~ts\n';
+	const lines = Array.from({ length: 800 }, (_, i) => `const value${i} = ${i};\n`);
+	let text = '';
+	for (const delta of [header, ...lines]) {
+		text += delta;
+		splitStreamingMarkdown(new TrackedReply(text));
+	}
+	const fullReads = lineReads;
+	lineReads = 0;
+	text = header;
+	let frame = advanceStreamingMarkdown(new TrackedReply(text));
+	for (const [i, line] of lines.entries()) {
+		text += line;
+		const next = advanceStreamingMarkdown(new TrackedReply(text), frame);
+		// The memoized MarkdownPiece only receives the header while the block is open.
+		if (frame.pieces.at(-1) !== next.pieces.at(-1)) changedInput += next.pieces.at(-1).length;
+		assert.equal(next.openCode.lineCount, i + 1);
+		assert.equal(next.openCode.source, text.slice(header.length, -1));
+		assert.equal(next.checkpoint.offset, text.length);
+		frame = next;
+	}
+	assert.equal(lineReads, 801);
+	assert.ok(fullReads > lineReads * 300);
+	assert.equal(changedInput, 0);
+	assert.deepEqual(frame.pieces, [header]);
+	const closed = advanceStreamingMarkdown(text + '~~~', frame);
+	assert.equal(closed.openCode, null);
+	assert.deepEqual(closed.pieces, [text + '~~~']);
+	const prose = advanceStreamingMarkdown(closed.text + '\nNext step', closed);
+	assert.deepEqual(prose.pieces, [closed.text + '\n', 'Next step']);
+	t.diagnostic(`Opener and 800 updates: ${fullReads} full-scan vs ${lineReads} incremental line lookups, ${header.length} stable Markdown characters`);
+});
+
+test('a partial close can become code, and competing appends never mutate the committed cursor', () => {
+	const header = 'A paragraph. '.repeat(60) + '\n\n~~~~ts\r\n';
+	const initial = advanceStreamingMarkdown(header + 'first\r');
+	const unfinished = advanceStreamingMarkdown(initial.text + '\n~~~~', initial);
+	assert.equal(unfinished.openCode, null);
+	const continued = advanceStreamingMarkdown(unfinished.text + 'x\r\n\tlast\r\n', unfinished);
+	assert.equal(continued.openCode.source, 'first\r\n~~~~x\r\n\tlast');
+	assert.equal(continued.openCode.lineCount, 3);
+	assert.equal(initial.openCode.source, 'first');
+	assert.deepEqual(advanceStreamingMarkdown(initial.text + '\nsecond', initial), advanceStreamingMarkdown(initial.text + '\nsecond'));
+	assert.equal(advanceStreamingMarkdown(initial.text, initial), initial);
+	const replacement = 'A different answer.\n\n~~~js\nnew line\n';
+	assert.deepEqual(advanceStreamingMarkdown(replacement, continued), advanceStreamingMarkdown(replacement));
+	const closed = advanceStreamingMarkdown(continued.text + '  ~~~~~\t\n\nAfter.', continued);
+	assert.equal(closed.openCode, null);
+	assert.equal(closed.pieces.join(''), closed.text);
+});
+
+test('late definitions invalidate completed pieces and ambiguous code stays with the grammar', () => {
+	const prose = '[two words] E:\\proj\\.github\\ci.yml\n\n' + 'More text. '.repeat(64) + '\n\nAfter.\n\n';
+	const prefix = advanceStreamingMarkdown(prose);
+	assert.ok(prefix.frozen > 0);
+	const partial = advanceStreamingMarkdown(prose + '[two\nwor', prefix);
+	const definition = advanceStreamingMarkdown(partial.text + 'ds]: /resolved\n', partial);
+	assert.deepEqual(definition.pieces, [definition.text]);
+	assert.match(render(definition.text), /href="\/resolved"/);
+	for (const input of ['- item\n  ~~~js\n  x', '> ~~~\n> x', '<pre>\n~~~\nx', '~~~js\nx\0y', '~~~ts\nx\ry']) {
+		const frame = advanceStreamingMarkdown(input, prefix);
+		assert.equal(frame.openCode, null);
+		assert.deepEqual(frame.pieces, [input]);
+	}
+});
+
+test('incremental cuts match a fresh scan across partial Markdown syntax and mixed line endings', () => {
+	for (let seed = 1; seed <= 180; seed++) {
+		const text = 'Prefix. '.repeat(80) + '\n\n' + randomDocument(seed);
+		let frame = advanceStreamingMarkdown(text.slice(0, 641));
+		for (let end = 642; end <= text.length; end += 5) {
+			const current = text.slice(0, end);
+			frame = advanceStreamingMarkdown(current, frame);
+			assert.deepEqual(frame, advanceStreamingMarkdown(current), `seed ${seed}, offset ${end}`);
+		}
+	}
+});
+
 test('a growing reply re-parses only its last piece and keeps its blocks when it settles', async () => {
 	const { createServer } = await import(pathToFileURL(desktopRequire.resolve('vite')).href);
 	const server = await createServer({ root: fileURLToPath(new URL('../packages/ui', import.meta.url)), configFile: false, server: { middlewareMode: true, hmr: false, ws: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom' });
@@ -83,6 +169,14 @@ test('a growing reply re-parses only its last piece and keeps its blocks when it
 		const reply = Array.from({ length: 40 }, (_, index) => `## Part ${index}\n\nText for \`src/file${index}.ts\` with **emphasis** and a longer explanation of the change.\n\n- first\n- second\n`).join('\n');
 		const markup = (streaming) => renderToStaticMarkup(createElement(StreamingContentContext.Provider, { value: streaming }, createElement(ConversationMarkdown, null, reply)));
 		assert.equal(markup(true), markup(false));
+		const renderReply = (text, streaming) => renderToStaticMarkup(createElement(StreamingContentContext.Provider, { value: streaming }, createElement(ConversationMarkdown, null, text)));
+		for (const text of [
+			'~~~js\nconst x = "<tag>&";\n',
+			'~~~ts\nconst a = 1\n~~~\n\n~~~sh\n\tcat "E:\\proj\\.github\\ci.yml"\n',
+			'E:\\proj\\.github\\ci.yml\r\n\r\n~~~ts\r\nfirst\r\nsecond\r\n\r\n',
+			'- a list\n- another item\n\n~~~text\n- not a list\n\n[not]: /a',
+			'~~~\n\n\n', '~~~ts\nx\n~~~\nAfter', '~~~ts\nx\n~~~abc', '~~~js\n' + 'let x = 123;\n'.repeat(800),
+		]) assert.equal(renderReply(text, true), renderReply(text, false), text.slice(0, 100));
 	} finally { await server.close(); }
 	const reply = 'A paragraph of ordinary reply text that is long enough.\n\n'.repeat(400);
 	const pieces = splitStreamingMarkdown(reply);

@@ -20,12 +20,21 @@ export default async function metrics(review) {
         generation:{samples:1,firstTokenTotalMs:1000,decodeMs:2000,decodedTokens:100},
       }}, details: {
         total:2,
-        context:{usage:{tokens:32000,contextWindow:128000,percent:25},estimate:{system:1200,messages:18000,tools:9200,attachments:3600},compaction:{before:98000,nextInput:26341}},
-        turns:[{run,ordinal:2,trigger:'user',toolMs:18000,cost:0.005,tokens:{input:1200,output:100,cacheRead:420,cacheWrite:12,total:1732},
-          stepCount:4,steps:[{kind:'user'},{kind:'assistant',label:'test-model',durationMs:3000,firstTokenMs:1000,tokens:{input:1200,cacheRead:420,cacheWrite:12,output:100},cost:0.005},{kind:'retry',label:'1'},{kind:'tool',label:'bash',durationMs:18000}]},
+        context:{usage:{tokens:32000,contextWindow:128000,percent:25},reportedInput:30215,
+          estimate:{system:1200,definitions:1600,messages:18000,tools:9200,attachments:3600},compaction:{before:98000,nextInput:26341},
+          parts:{
+            system:[{kind:'base',tokens:1200,count:1}],
+            definitions:[{kind:'tool',name:'read',tokens:920,count:1},{kind:'tool',name:'bash',tokens:680,count:1}],
+            messages:[{kind:'assistant',tokens:14200,count:8},{kind:'user',tokens:3800,count:3}],
+            tools:[{kind:'tool',name:'bash',tokens:5700,count:3},{kind:'tool',name:'read',tokens:3500,count:1}],
+            attachments:[{kind:'session',tokens:2400,count:1},{kind:'image',tokens:1200,count:1}],
+          }},
+        turns:[{run,ordinal:2,trigger:'user',toolMs:18000,cost:0.005,savedTokens:12345,tokens:{input:1200,output:100,cacheRead:420,cacheWrite:12,total:1732},
+          stepCount:4,steps:[{kind:'user'},{kind:'assistant',label:'test-model',durationMs:3000,firstTokenMs:1000,tokens:{input:1200,cacheRead:420,cacheWrite:12,output:100},cost:0.005},{kind:'retry',label:'1'},{kind:'tool',label:'bash',durationMs:18000,savedTokens:12345}]},
           {run:{...run,id:'background',status:'failed'},ordinal:1,trigger:'background',stepCount:1,steps:[{kind:'background'}]}]
       } };
     fixture.sessionStats.details.turns[0].run.generation = fixture.sessionStats.timing.latestRun.generation;
+    window.piDesktop.executeSlashCommand = async command => { fixture.compactRequest = command; };
     fixture.emitAgent({...structuredClone(snapshot),type:'ready'});
     fixture.emitAgent({type:'status',status:'idle'});
   })()`);
@@ -36,13 +45,37 @@ export default async function metrics(review) {
   await review.screenshot('metrics');
   await review.click('.pd-metrics-panel .pd-metrics-explore');
   await review.waitFor('document.querySelectorAll(".pd-stat-summary").length === 2');
+  await review.assert('["32,000","33,600","30,215"].every(t => document.querySelector(".pd-stat-context").textContent.includes(t))', 'Pi window estimate, local estimate and reported input are presented separately');
+  await review.evaluate('document.querySelector(".pd-stat-legend [data-category=tools] summary").click()');
+  await review.waitFor('document.querySelector(".pd-stat-legend details[open] dl")?.textContent.includes("5,700")');
+  await review.screenshot('metrics-context');
+  await review.evaluate('document.querySelector(".pd-stat-legend [data-category=tools] summary").click()');
   await review.click('.pd-stat-summary');
   await review.waitFor('document.querySelectorAll(".pd-stat-trace li").length === 4');
   await review.screenshot('metrics-trace');
-  await review.assert('new Set(Array.from(document.querySelectorAll(".pd-stat-bar i"), i => getComputedStyle(i).backgroundColor).filter(color => color !== "rgba(0, 0, 0, 0)")).size === 4', 'Context size legend colors are all present');
+  await review.assert('new Set(Array.from(document.querySelectorAll(".pd-stat-bar i"), i => getComputedStyle(i).backgroundColor).filter(color => color !== "rgba(0, 0, 0, 0)")).size === 5', 'Context size legend colors are all present');
+  await review.assert('document.querySelectorAll(".pd-stat-saved").length === 2 && document.querySelector(".pd-stat-trace .pd-stat-saved").textContent.includes("12,345")', 'Savings are shown only on the relevant turn and tool');
   await review.assert('["自动重试","32,000","26,341","后台通知","50 t/s"].every(t => document.querySelector(".pd-stats-page").textContent.includes(t))', 'The trace and estimates expose observed data');
   await review.key('Escape');
   await review.waitFor('!document.querySelector(".pd-stats-page")');
+  await review.evaluate(`(() => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['private '.repeat(500)], 'draft.txt', {type:'text/plain'}));
+    const input = document.querySelector('.pd-composer-file-input');
+    input.files = transfer.files;
+    input.dispatchEvent(new Event('change', { bubbles:true }));
+  })()`);
+  await review.waitFor('!!document.querySelector(".pd-composer-attachment")');
+  await review.click('.pd-context-trigger');
+  await review.click('.pd-context-panel .pd-context-analyze');
+  await review.waitFor('!!document.querySelector(".pd-stat-draft button") && !!document.querySelector(".pd-stat-context")');
+  await review.assert('document.querySelector(".pd-stat-draft").textContent.includes("1,000") && document.querySelector(".pd-stat-draft bdi").title === "draft.txt" && !document.querySelector(".pd-stats-page").textContent.includes("private")', 'Only draft names and estimated sizes appear');
+  await review.screenshot('metrics-draft');
+  await review.click('.pd-stat-draft button');
+  await review.waitFor('!document.querySelector(".pd-stat-draft, .pd-composer-attachment")');
+  await review.click('.pd-stat-context .pd-context-compact');
+  await review.waitFor('!document.querySelector(".pd-stats-page") && window.__modelReview.compactRequest?.name === "compact"');
+  await review.assert('window.__modelReview.compactRequest.sessionId === "metrics-review"', 'Compaction targets the displayed conversation');
   await review.viewport(450, 630);
   await review.click('.pd-metrics-trigger');
   await review.waitFor('Boolean(document.querySelector(".pd-metrics-panel"))');

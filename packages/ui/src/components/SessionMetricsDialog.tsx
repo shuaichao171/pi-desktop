@@ -1,8 +1,8 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { UiSessionStats, UiStatsDetails, UiStatsStep, UiStatsTurn } from '@pidesktop/shared';
+import type { UiAttachment, UiContextEstimate, UiSessionStats, UiStatsDetails, UiStatsStep, UiStatsTurn } from '@pidesktop/shared';
 import { useT } from '../i18n';
-import { useChatStore } from '../store';
+import { useChatStore, useChatStoreInstance } from '../store';
 import { Icon } from './Icons';
 import './sessionMetricsDialog.css';
 
@@ -18,32 +18,113 @@ function useFormats() {
 	return { t, locale, number, time, currency, tokens, subtotal };
 }
 
-function ContextBreakdown({ data }: { data: NonNullable<UiStatsDetails['context']> }) {
+/** Use the owning pane's bridge even when the dialog is rendered into document.body. */
+export function CompactContextButton({ onDone }: { onDone(): void }) {
+	const { t } = useT();
+	const store = useChatStoreInstance();
+	const { cwd, sessionId, sessionPath, historyGeneration, bridge } = store.getState();
+	const available = useChatStore(s => s.status === 'idle' && !s.navigationPending && !s.sessionLoading
+		&& !s.sessionPreparation && s.agent?.kind !== 'acp' && !!s.sessionId && !!s.cwd && !!s.bridge?.executeSlashCommand);
+	const [pending, setPending] = useState(false);
+	const [failure, setFailure] = useState<string>();
+	async function compact() {
+		const current = store.getState();
+		if (!available || !bridge || !sessionId || pending || current.status !== 'idle' || current.navigationPending
+			|| current.bridge !== bridge || current.cwd !== cwd || current.sessionPath !== sessionPath
+			|| current.sessionId !== sessionId || current.historyGeneration !== historyGeneration) return;
+		setPending(true);
+		setFailure(undefined);
+		try {
+			await bridge.executeSlashCommand({ cwd, sessionId, name: 'compact' });
+			onDone();
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			setFailure(/compaction cancelled/i.test(message) ? t('composer.compactionTakenOver') : message);
+		} finally { setPending(false); }
+	}
+	return <>
+		<button data-picker-option type="button" className="pd-context-compact" disabled={!available || pending} onClick={() => void compact()}>
+			{t(pending ? 'composer.contextCompacting' : 'composer.contextCompact')}
+		</button>
+		{failure && <span className="pd-composer-picker-error" role="alert">{failure}</span>}
+	</>;
+}
+
+const categories: Record<keyof UiContextEstimate, string> = {
+	system: 'metrics.system', definitions: 'metrics.definitions', messages: 'metrics.messages',
+	tools: 'metrics.toolOutput', attachments: 'metrics.attachments',
+};
+
+export function ContextBreakdown({ data, action }: { data: NonNullable<UiStatsDetails['context']>; action?: ReactNode }) {
 	const { t, number } = useFormats();
-	const { estimate, usage, compaction } = data;
-	const items = [ ['system', estimate.system], ['messages', estimate.messages], ['toolOutput', estimate.tools], ['attachments', estimate.attachments] ] as const;
-	const sum = Math.max(1, items.reduce((n, pair) => n + pair[1], 0));
+	const { estimate, usage, compaction, parts, reportedInput } = data;
+	const items = (Object.keys(categories) as (keyof UiContextEstimate)[])
+		.filter(key => estimate[key] !== undefined)
+		.map(key => ({ key, tokens: estimate[key] ?? 0, sources: parts?.[key] }))
+		.sort((a, b) => b.tokens - a.tokens);
+	const sum = items.reduce((n, item) => n + item.tokens, 0);
 	return <section className="pd-stat-context">
-		<h3>{t('metrics.context')}
-			{usage && <span>{number(usage.tokens ?? undefined)} / {number(usage.contextWindow)} Token</span>}
-		</h3>
-		<div className="pd-stat-bar" aria-hidden="true">
-			{items.map(([label, count]) => <i key={label} data-group={label} style={{ width: count * 100 / sum + '%' }} />)}
+		<h3>{t('metrics.context')}{action}</h3>
+		<div className="pd-stat-window">
+			<div>{t('metrics.window')}<strong>{usage ? <>{number(usage.tokens ?? undefined)} / {number(usage.contextWindow)}
+				{usage.percent !== null && <span> · {number(usage.percent)}%</span>}</> : '—'}</strong></div>
+			<div>{t('metrics.reported')}<strong>{number(reportedInput)}</strong></div>
 		</div>
-		<div className="pd-stat-legend">{items.map(([label, count]) => <span key={label}>
-			<i data-group={label} />{t('metrics.' + label)} ≈ {number(count)}
-		</span>)}</div>
+		{usage?.tokens === null && <p>{t('composer.contextPending')}</p>}
+		<div className="pd-stat-composition"><strong>{t('metrics.composition')}</strong><span>{data.partialDefinitions ? '≥' : '≈'} {number(sum)} Token</span></div>
+		<div className="pd-stat-bar" aria-hidden="true">
+			{items.filter(item => item.tokens > 0).map(({ key, tokens }) => <i key={key} data-group={key} style={{ flex: tokens }} />)}
+		</div>
+		<div className="pd-stat-legend">{items.map(({ key, tokens, sources }) => {
+			const row = <>
+				<i data-group={key} /><span>{t(categories[key])}</span>
+				<span>{sum ? number(tokens * 100 / sum) + '%' : '—'}</span>
+				<strong>{key === 'definitions' && data.partialDefinitions && '≥'}{number(tokens)}</strong>
+			</>;
+			return sources?.length ? <details key={key} data-category={key}>
+				<summary>{row}<Icon name="chevronRight" width="12" height="12" /></summary>
+				<dl>{sources.map(part => <div key={part.kind + ':' + part.name}>
+					<dt>{part.name ?? t('metrics.source.' + part.kind)}{part.count > 1 && <span> × {number(part.count)}</span>}</dt>
+					<dd>{number(part.tokens)}</dd>
+				</div>)}</dl>
+			</details> : <div key={key}>{row}</div>;
+		})}</div>
 		<p>{t('metrics.contextNote')}</p>
+		{data.partialDefinitions && <p>{t('metrics.partialDefinitions')}</p>}
 		{compaction && <p>{t('metrics.compacted', { before: number(compaction.before), after: number(compaction.nextInput) })}</p>}
 	</section>;
 }
 
+type DraftProps = { attachments?: UiAttachment[]; onRemove?(attachment: UiAttachment): void };
+
+/** Estimate only when requested. Pi counts an image as 4,800 characters and estimates four characters per token. */
+export function DraftAttachments({ attachments, onRemove }: DraftProps) {
+	const { t, number } = useFormats();
+	if (!attachments?.length) return null;
+	const rows = attachments.map((item, index) => ({
+		item, index, tokens: item.kind === 'image' ? 1200 : Math.ceil(item.text.length / 4),
+		name: item.name.split(/[\\/]/).at(-1)?.replace(/^[A-Za-z]:/, '') || '#' + (index + 1),
+		label: t('metrics.source.' + (item.kind === 'text' ? item.source?.kind ?? 'text' : 'image')),
+	}));
+	return <section className="pd-stat-draft">
+		<h3>{t('metrics.draft')}<span>≈ {number(rows.reduce((n, row) => n + row.tokens, 0))} Token</span></h3>
+		{rows.map(({ item, index, tokens, label, name }) => <div key={index}>
+			<span className="pd-stat-draft-entry"><span>#{index + 1}　{label}</span><bdi title={name}>{name}</bdi></span>
+			<strong>{number(tokens)}</strong>
+			<button type="button" disabled={!onRemove} onClick={() => onRemove?.(item)}
+				aria-label={t('composer.removeAttachment', { name: '#' + (index + 1) + ' ' + name })}>{t('metrics.remove')}</button>
+		</div>)}
+		<p>{t('metrics.draftNote')}</p>
+	</section>;
+}
+
 function TraceStep({ step, index }: { step: UiStatsStep; index: number }) {
-	const { t, tokens, time, currency } = useFormats();
+	const { t, tokens, time, currency, number } = useFormats();
 	return <li className={step.error ? 'is-error' : ''}>
 		<span>{index}</span>
 		<div>
 			<strong>{t('metrics.' + step.kind)}</strong> {step.label} {step.error && t('metrics.failed')}
+			{step.savedTokens !== undefined && <small className="pd-stat-saved">{t('metrics.saved', { count: number(step.savedTokens) })}</small>}
 			{(step.tokens || step.firstTokenMs !== undefined || !!step.cost) && <small>
 				{tokens(step.tokens, step.partialTokens)} {step.firstTokenMs !== undefined && ' · ' + t('metrics.ttft') + ' ' + time(step.firstTokenMs)}
 				{!!step.cost && ' · ' + currency(step.cost)}
@@ -53,7 +134,7 @@ function TraceStep({ step, index }: { step: UiStatsStep; index: number }) {
 	</li>;
 }
 
-function Turn({ turn, expanded, toggle, offset, page }: {
+export function Turn({ turn, expanded, toggle, offset, page }: {
 	turn: UiStatsTurn; expanded: boolean; toggle(): void; offset: number; page(value: number): void;
 }) {
 	const { t, locale, time, currency, tokens, number, subtotal } = useFormats();
@@ -67,7 +148,9 @@ function Turn({ turn, expanded, toggle, offset, page }: {
 			<span>#{turn.ordinal}　{turn.trigger && t('metrics.' + turn.trigger)} <small>{t('metrics.' + run.status)}</small>
 				<small>{new Date(run.startedAt).toLocaleString(locale)}</small>
 			</span>
-			<span>{tokens(counts, turn.partialTokens)}<small>{t('metrics.cache')} {!turn.partialTokens && input && counts ? number(counts.cacheRead / input * 100) + '%' : '—'}</small></span>
+			<span>{tokens(counts, turn.partialTokens)}<small>{t('metrics.cache')} {!turn.partialTokens && input && counts ? number(counts.cacheRead / input * 100) + '%' : '—'}</small>
+				{turn.savedTokens !== undefined && <small className="pd-stat-saved">{t('metrics.saved', { count: number(turn.savedTokens) })}</small>}
+			</span>
 			<span>{time(run.finishedAt === null ? undefined : run.finishedAt - run.startedAt)}<small>{currency(turn.cost, turn.partialCost)}</small></span>
 			<Icon name={expanded ? 'chevronDown' : 'chevronRight'} width="14" height="14" />
 		</button>
@@ -93,11 +176,12 @@ function Turn({ turn, expanded, toggle, offset, page }: {
 type StatsQuery = { history: string[]; trace?: string; stepOffset?: number };
 
 /** A bounded page is fetched on demand. Keep diagnostic data out of background polling. */
-export function SessionMetricsDialog({ onClose }: { onClose(): void }) {
+export function SessionMetricsDialog({ onClose, attachments, onRemove }: DraftProps & { onClose(): void }) {
 	const { t } = useT();
 	const bridge = useChatStore(s => s.bridge);
 	const sessionId = useChatStore(s => s.sessionId);
 	const sessionPath = useChatStore(s => s.sessionPath);
+	const external = useChatStore(s => s.agent?.kind === 'acp');
 	const [request, setRequest] = useState<StatsQuery>({ history: [] });
 	const [page, setPage] = useState<{ details: UiStatsDetails; query: StatsQuery }>();
 	// Keep the visible steps and their numbering together while the next
@@ -138,12 +222,14 @@ export function SessionMetricsDialog({ onClose }: { onClose(): void }) {
 		onCancel={e => { e.preventDefault(); onClose(); }} onKeyDown={e => e.stopPropagation()}>
 		<header>
 			<h2 id={heading}>{t('metrics.explore')}</h2>
-			<button type="button" autoFocus className="pd-icon-button" aria-label={t('settings.close')} onClick={onClose}><Icon name="close" width="17" height="17" /></button>
+			<button type="button" className="pd-icon-button" disabled={pending} aria-label={t('metrics.refresh')} title={t('metrics.refresh')} onClick={() => navigate([])}><Icon name="refresh" width="15" height="15" /></button>
+			<button type="button" autoFocus className="pd-icon-button" aria-label={t('metrics.close')} onClick={onClose}><Icon name="close" width="17" height="17" /></button>
 		</header>
 		<div className="pd-stat-scroll" ref={viewport} aria-busy={pending}>
 			{error && <p role="alert">{t('metrics.loadFailed')}</p>}
 			{!details && pending && <p role="status">{t('chat.stats.loading')}</p>}
-			{details?.context && <ContextBreakdown data={details.context} />}
+			{details?.context && !external && <ContextBreakdown data={details.context} action={<CompactContextButton onDone={onClose} />} />}
+			{!external && <DraftAttachments attachments={attachments} onRemove={onRemove} />}
 			{details && <>
 				<h3>{t('metrics.scope', { count: details.total })}</h3>
 				{details.turns.some(turn => turn.partialTokens || turn.partialCost) && <p>{t('metrics.partialUsage')}</p>}

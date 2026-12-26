@@ -28,6 +28,7 @@ import type { InputFeatureBridge, UiInputScope, UiStoredAttachment } from '../..
 import { draftStorageKey, PersistedComposerDrafts } from '../persistedDrafts';
 import { useBusyInputBehavior, type BusyInputBehavior as BusyBehavior } from '../busyInputBehavior';
 import { ConversationMetrics } from './ConversationMetrics';
+import { SessionMetricsDialog } from './SessionMetricsDialog';
 import { PromptHistoryCursor, promptHistoryDirection, readPromptHistory, savePromptHistory } from '../promptHistory';
 
 /** Per-item attachment read state (attachments task): 'reading' blocks send, 'failed' offers retry or dismiss. */
@@ -99,6 +100,9 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 	const cwd = useChatStore((s) => s.cwd);
 	const sessionPath = useChatStore((s) => s.sessionPath);
 	const sessionId = useChatStore((s) => s.sessionId);
+	const historyGeneration = useChatStore((s) => s.historyGeneration);
+	const [metricsOpen, setMetricsOpen] = useState(false);
+	useLayoutEffect(() => { setMetricsOpen(false); }, [cwd, sessionPath, sessionId, historyGeneration, navigating, agent?.kind]);
 	const send = useChatStore((s) => s.send);
 	const abort = useChatStore((s) => s.abort);
 	const retryAgent = useChatStore((s) => s.retryAgent);
@@ -488,7 +492,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 	}
 
 	function removeAttachment(attachment: UiAttachment) {
-		if (sendingRef.current || queueEditing || currentKeyRef.current !== draftKey) return;
+		if (sendingRef.current || queueEditing || currentKeyRef.current !== draftKey || !attachmentsRef.current.includes(attachment)) return;
 		changeAttachments(attachmentHistory.current.history.remove(attachmentsRef.current, attachment));
 		refreshAttachmentHistory(value => value + 1);
 		textareaRef.current?.focus({ preventScroll: true });
@@ -882,7 +886,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 							<HoverTooltip title={t('composer.contextAddTitle')} shortcut="@"><button ref={contextButtonRef} type="button" className="pd-composer-add-attachment" onMouseDown={(event) => event.preventDefault()} onClick={() => { closeSlash(); setContextPicker((current) => current?.mode === 'menu' ? null : { mode: 'menu' }); }} disabled={contextUnavailable || attaching || restoringDraft || attachments.length >= MAX_ATTACHMENTS} aria-label={t('composer.contextAddTitle')} aria-haspopup="dialog" aria-expanded={contextPicker !== null}><Icon name="plus" width="16" height="16" /></button></HoverTooltip>
 						</div>
 						<div className="pd-composer-actions">
-							<ComposerControls onOpenModelManagement={onOpenModelManagement} hasImages={attachments.some((item) => item.kind === 'image')} />
+							<ComposerControls onOpenModelManagement={onOpenModelManagement} hasImages={attachments.some((item) => item.kind === 'image')} onExplore={() => setMetricsOpen(true)} />
 							{status === 'error' || retrying
 								? <button type="button" className="pd-send-button pd-composer-retry" onClick={() => void retryConnection()} disabled={retrying}><Icon name="refresh" width="15" height="15" /><span>{t(retrying ? 'composer.retryingConnection' : 'composer.retryConnection')}</span></button>
 								: <button type="button" className="pd-send-button" data-action={showStop ? 'stop' : 'send'} onClick={() => void (showStop ? stopCurrentTask() : submit())} disabled={showStop ? stopping || navigating && !sessionPreparation : !canSubmit} title={!showStop && unavailable && hasContent ? t('composer.connecting') : undefined} aria-label={primaryActionLabel} aria-busy={showStop ? stopping : sending}><Icon name={showStop ? 'square' : 'arrowUp'} width="16" height="16" /></button>}
@@ -896,7 +900,9 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 				{!queueEditing && attachments.some(item => item.mimeType === 'text/x-pi-pdf-extract') && <p className="pd-composer-attachment-hint">{t('composer.pdfAttachmentHint')}</p>}
 				{!queueEditing && attachments.length > 0 && !inputBridge?.getInputDraft && <p className="pd-composer-attachment-hint">{t('composer.attachmentPersistence')}</p>}
 				{imagePreview && <ImagePreviewDialog images={attachments.flatMap((attachment, index) => attachment.kind === 'image' ? [{ id: `pending:${index}`, name: attachment.name, attachment }] : [])} initialIndex={imagePreview.index} returnFocus={imagePreview.trigger} onClose={() => setImagePreview(null)} />}
-				<ConversationMetrics />
+				<ConversationMetrics onExplore={() => setMetricsOpen(true)} />
+				{metricsOpen && <SessionMetricsDialog onClose={() => setMetricsOpen(false)} attachments={attachments}
+					onRemove={sending || queueEditing || inputLocked || navigating || restoringDraft ? undefined : removeAttachment} />}
 			</div>
 		</div>
 	);

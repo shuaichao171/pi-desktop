@@ -75,6 +75,29 @@ test('real SDK preserves whole runs across token waits, tool turns, follow-up co
   assert.throws(() => f.service.getSessionStats({ ...detailsRequest, sessionPath:'stale' }), /会话/);
 });
 
+test('context analysis separates Pi tool schemas, draft reference payloads and provider usage after sending', async t => {
+  const f = await fixture(t);
+  f.session.agent.streamFunction = async () => {
+    const message = assistant([{ type:'text', text:'private answer' }]);
+    return { async *[Symbol.asyncIterator]() { yield { type:'done', reason:message.stopReason, message }; }, async result() { return message; } };
+  };
+  const attachments = ['file', 'directory', 'session'].map(kind => ({
+    kind:'text', name:'private-reference.txt', text:'private payload for ' + kind,
+    mimeType:kind === 'session' ? 'text/x-pi-session-context' : 'text/x-pi-' + kind + '-reference',
+    source:{kind,workspace:f.cwd,path:join(f.cwd,'private-source')},
+  }));
+  await f.service.prompt('private prompt', undefined, attachments);
+  await f.session.waitForIdle();
+  await tick();
+  const {sessionId,sessionPath} = f.service.getSnapshot();
+  const context = f.service.getSessionStats({sessionId,sessionPath}).details.context;
+  assert.ok(context.estimate.system > 0 && context.estimate.definitions > 0);
+  assert.equal(context.reportedInput,1);
+  assert.deepEqual(context.parts.attachments.map(part => part.kind).sort(), ['directory','file','metadata','session']);
+  assert.doesNotMatch(JSON.stringify(context), /private|pi-conversation-runs-|attached-file/);
+  assert.equal(f.service.getSessionStats().details,undefined,'polling remains aggregate-only');
+});
+
 test('native present tool retains only successful declarations across JSONL restart', async t => {
   const f = await fixture(t);
   await writeFile(join(f.cwd, 'report.txt'), 'fixture');

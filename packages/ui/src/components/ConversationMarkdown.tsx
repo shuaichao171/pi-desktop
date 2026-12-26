@@ -1,9 +1,9 @@
-import { Fragment, memo, useContext, useRef } from 'react';
-import Markdown, { defaultUrlTransform } from 'react-markdown';
+import { createContext, Fragment, memo, useContext, useLayoutEffect, useRef, type ReactNode } from 'react';
+import Markdown, { defaultUrlTransform, type ExtraProps } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { parseResultFileReference, remarkResultFiles } from '../resultFileReferences';
 import { StreamingContentContext } from '../streamingContent';
-import { splitStreamingMarkdown } from '../streamingMarkdown';
+import { advanceStreamingMarkdown, splitStreamingMarkdown, type OpenCode, type StreamingMarkdown } from '../streamingMarkdown';
 import { remarkWindowsPathEscapes } from '../windowsPathEscapes';
 import { renderMarkdownPre } from './CodeBlock';
 import { MarkdownImage } from './MarkdownImage';
@@ -13,7 +13,13 @@ import { FilePreviewBaseContext } from './FilePreviewBaseContext';
 
 // Windows path recovery must run before linkification reads the parsed paths.
 const plugins = [remarkGfm, remarkWindowsPathEscapes, remarkResultFiles];
-const components = { pre: renderMarkdownPre, a: ResultFileLink, table: MarkdownTable, img: MarkdownImage };
+const components = { pre: MarkdownPre, a: ResultFileLink, table: MarkdownTable, img: MarkdownImage };
+const OpenCodeContext = createContext<OpenCode | null>(null);
+
+function MarkdownPre({ children, node }: ExtraProps & { children?: ReactNode }) {
+  const open = useContext(OpenCodeContext);
+  return renderMarkdownPre({ children, open: open && node?.position?.start.offset === open.offset ? open : null });
+}
 
 /** Local file links/images and inline raster images survive; everything else uses react-markdown's safe defaults. */
 function urlTransform(url: string, key: string): string {
@@ -30,9 +36,21 @@ const MarkdownPiece = memo(function MarkdownPiece({ children }: { children: stri
 export const ConversationMarkdown = memo(function ConversationMarkdown({ children, baseFilePath }: { children: string; baseFilePath?: string }) {
   // A streamed reply keeps its pieces once it settles: merging them would remount finished blocks.
   const streaming = useContext(StreamingContentContext);
-  const streamed = useRef(streaming);
-  if (streaming) streamed.current = true;
-  const pieces = streamed.current ? splitStreamingMarkdown(children) : [children];
-  const markdown = pieces.map((piece, index) => <Fragment key={index}>{index > 0 && '\n'}<MarkdownPiece>{piece}</MarkdownPiece></Fragment>);
+  const committed = useRef<StreamingMarkdown | 'settled' | null>(null);
+  const previous = committed.current;
+  const next = streaming ? advanceStreamingMarkdown(children, previous && previous !== 'settled' ? previous : undefined) : null;
+  useLayoutEffect(() => {
+    committed.current = next ?? (previous ? 'settled' : null);
+  }, [next, previous]);
+  // A settled but unterminated fence goes through the same grammar as saved history.
+  const pieces = next?.pieces ?? (previous ? splitStreamingMarkdown(children) : [children]);
+  const markdown = pieces.map((piece, index) => (
+    <Fragment key={index}>
+      {index > 0 && '\n'}
+      <OpenCodeContext.Provider value={index === pieces.length - 1 ? next?.openCode ?? null : null}>
+        <MarkdownPiece>{piece}</MarkdownPiece>
+      </OpenCodeContext.Provider>
+    </Fragment>
+  ));
   return baseFilePath ? <FilePreviewBaseContext.Provider value={baseFilePath}>{markdown}</FilePreviewBaseContext.Provider> : <>{markdown}</>;
 });

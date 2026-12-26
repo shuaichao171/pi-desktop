@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { constants, copyFile, mkdir, readFile } from 'node:fs/promises';
+import { basename, join, resolve } from 'node:path';
 import {
 	CURRENT_SESSION_VERSION,
+	getAgentDir,
 	migrateSessionEntries,
 	parseSessionEntries,
 	SessionManager,
@@ -12,6 +13,7 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { AGENT_BINDING_CUSTOM_TYPE } from './acp/handoff.ts';
 import { activeRunIdFromEntries, isConversationRunEntry } from './conversationRuns.ts';
+import { output, outputDirectory } from './sessionRecords.ts';
 import { writeNewTranscript } from './sideChatRelocation.ts';
 
 function generateEntryId(existingIds: ReadonlySet<string>): string {
@@ -196,6 +198,29 @@ export function defaultForkTitle(
 	return `${base.slice(0, 200 - suffix.length)}${suffix}`;
 }
 
+/** Give the fork its own references to inherited logs. Legacy logs already share a flat directory. */
+async function inheritToolLogs(entries: readonly SessionEntry[], sourceId: string, targetId: string): Promise<void> {
+	const agentDir = getAgentDir();
+	const inherited = new Set<string>();
+	let directory: string | undefined;
+	for (const entry of entries) {
+		if (entry.type !== 'message' || entry.message?.role !== 'toolResult') continue;
+		const log = (entry.message.details as { desktopLog?: { scoped?: unknown; id?: unknown } } | undefined)?.desktopLog;
+		if (log?.scoped !== true || typeof log.id !== 'string' || inherited.has(log.id)) continue;
+		try {
+			const source = await output(entry.message, agentDir, sourceId);
+			if (!source.path) continue;
+			directory ??= await outputDirectory(agentDir, targetId, true);
+			const target = join(directory, basename(source.path));
+			// A hard link would change the source ctime, invalidating open output pages.
+			await copyFile(source.path, target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+			inherited.add(log.id);
+		} catch {
+			// A missing archive leaves the transcript preview usable, just like an imported session.
+		}
+	}
+}
+
 export async function writeForkedSessionFile(options: {
 	sourcePath?: string;
 	targetCwd: string;
@@ -237,6 +262,8 @@ export async function writeForkedSessionFile(options: {
 	}
 	const payload = [header, ...sanitized].map((item) => JSON.stringify(item)).join('\n') + '\n';
 	await writeNewTranscript(targetPath, payload);
+	const sourceId = options.sourceHeader?.id;
+	if (typeof sourceId === 'string' && sourceId) await inheritToolLogs(sanitized, sourceId, newSessionId);
 	return targetPath;
 }
 

@@ -10,6 +10,7 @@ import type { ModelManagementTarget } from '../modelManagement';
 import { HoverTooltip } from './HoverTooltip';
 import { providerInitial, providerMarkStyle } from '../providerMark';
 import { Icon } from './Icons';
+import { CompactContextButton } from './SessionMetricsDialog';
 import { ModelControlPanel, modelEffortLabel, fastModeEnabled, FastIcon } from './ModelControlPanel';
 import { ReasoningControl } from './ReasoningControl';
 import { imageCapability } from '../modelCapabilities';
@@ -44,7 +45,7 @@ function StableChoiceLabel({ label, choices }: { label: string; choices: string[
 }
 
 /** Model, reasoning and context controls share one mutually exclusive picker. */
-export function ComposerControls({ onOpenModelManagement, hasImages = false }: { onOpenModelManagement(target: ModelManagementTarget): void; hasImages?: boolean }) {
+export function ComposerControls({ onOpenModelManagement, hasImages = false, onExplore }: { onOpenModelManagement(target: ModelManagementTarget): void; hasImages?: boolean; onExplore(): void }) {
 	const { t, locale } = useT();
 	const model = useChatStore((s) => s.model);
 	const modelName = useChatStore((s) => s.modelName);
@@ -55,7 +56,6 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 	const thinking = useChatStore((s) => s.thinkingLevel);
 	const levels = useChatStore((s) => s.availableThinkingLevels);
 	const usage = useChatStore((s) => s.contextUsage);
-	const status = useChatStore((s) => s.status);
 	const preparingSession = useChatStore((s) => s.sessionPreparation !== null);
 	const navigating = useChatStore((s) => s.sessionLoading || (s.navigationPending && s.sessionPreparation === null));
 	const sessionPath = useChatStore((s) => s.sessionPath);
@@ -97,8 +97,6 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 	const providerListRef = useRef<HTMLDivElement>(null);
 	const modelListRef = useRef<HTMLDivElement>(null);
 	const contextRef = useRef<HTMLButtonElement>(null);
-	const [compacting, setCompacting] = useState(false);
-	const [compactError, setCompactError] = useState<string | null>(null);
 	const focusModelsAfterProviderChange = useRef(false);
 	const pickerId = useId();
 	const generation = useRef(0);
@@ -203,21 +201,6 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 			focusModelsAfterProviderChange.current = false;
 		}
 		setOpen((current) => current === picker ? null : picker);
-	}
-
-	/** Actionable context panel (context-panel task): compact runs /compact like the recovery bar. */
-	async function runCompact() {
-		const state = useChatStore.getState();
-		if (!state.bridge || !cwd || !sessionId || compacting) return;
-		setCompacting(true);
-		setCompactError(null);
-		try {
-			await state.bridge.executeSlashCommand({ cwd, sessionId, name: 'compact' });
-			close('input');
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			setCompactError(/compaction cancelled/i.test(message) ? t('composer.compactionTakenOver') : message);
-		} finally { setCompacting(false); }
 	}
 
 	function openManagement(target: ModelManagementTarget) {
@@ -497,8 +480,9 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false }: {
 				<div className="pd-context-panel-row"><span>{t('composer.contextPercent')}</span><strong>{percentLabel}{percent === null ? '' : '%'}</strong></div>
 				<div className="pd-context-progress" aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(100, percent ?? 0))}%` }} /></div>
 				{amount === null && percent === null ? <p className="pd-context-panel-note">{t('composer.contextPending')}</p> : null}
-				<button data-picker-option type="button" className="pd-context-compact" disabled={compacting || status !== 'idle' || preparingSession || !bridge || !cwd || !sessionId} onClick={() => void runCompact()}>{t(compacting ? 'composer.contextCompacting' : 'composer.contextCompact')}</button>
-				{compactError && <p className="pd-composer-picker-error" role="alert">{compactError}</p>}
+				<button data-picker-option type="button" className="pd-context-analyze" disabled={navigating || preparingSession || !bridge?.getSessionStats || !sessionId}
+					onClick={() => { close('trigger'); onExplore(); }}>{t('metrics.analyze')}<Icon name="chevronRight" width="14" height="14" /></button>
+				<CompactContextButton onDone={() => close('input')} />
 			</div>}
 			{error && <p className="pd-composer-picker-error" role="alert">{error}{open === 'model' && catalogFailed && <button type="button" className="pd-composer-catalog-retry" onClick={() => { setError(null); setCatalogFailed(false); setCatalogLoading(true); setShowCatalogProgress(false); setRevealCatalog(false); setCatalogReload((value) => value + 1); }}>{t('composer.pickerRetry')}</button>}</p>}
 		</div>, document.body)}</ExitPresence>

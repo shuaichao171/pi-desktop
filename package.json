@@ -19,7 +19,7 @@
     "dist:mac": "pnpm --filter @pidesktop/desktop dist:mac",
     "dist:linux": "pnpm --filter @pidesktop/desktop dist:linux",
     "test": "node scripts/run-tests.mjs",
-    "test:replay": "node scripts/run-tests.mjs tests/session-replay.test.mjs tests/session-replay-desktop.test.mjs",
+    "test:replay": "node scripts/run-tests.mjs tests/session-replay.test.mjs tests/session-replay-desktop.test.mjs tests/tool-output-replay.test.mjs",
     "typecheck": "pnpm -r --if-present typecheck",
     "typecheck:mobile": "npm --prefix apps/mobile run typecheck",
     "clean": "pnpm -r --if-present clean",
