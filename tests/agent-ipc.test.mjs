@@ -1204,6 +1204,49 @@ test('session switches and shutdown wait for an accepted asynchronous deletion',
   assert.equal(releases, 2);
 });
 
+test('archive-only deletion rechecks membership after preparation and leaves restored sessions alone', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-archive-recheck-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = ['restored', 'active-list', 'archived'].map(name => join(root, name + '.jsonl'));
+  const [restored, ordinary, archived] = paths;
+  await writeFile(join(root, 'workspace.json'), JSON.stringify({ cwd: root, workspaces: [root] }));
+  await writeFile(join(root, 'sessions-meta.json'), JSON.stringify({
+    [restored]: { archived: true, pinned: true }, [archived]: { archived: true },
+  }));
+  for (const path of paths) await writeFile(path, 'fixture');
+  const main = createIpcWindow();
+  globalThis.__ipcUserData = root;
+  globalThis.__ipcWindows = [main];
+  globalThis.__ipcHandlers = new Map();
+  const released = [], prepared = [];
+  const valid = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
+  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  globalThis.__ipcAgent = {
+    onEvent() {}, onBackgroundActivity() {}, dispose() {},
+    listSessions: async () => paths.map(path => ({ path })),
+    getSnapshot: async () => ({ cwd: root, sessionPath: null }),
+    prepareSessionDeletion: async path => {
+      prepared.push(path);
+      // Another window restores this conversation after the renderer preflight.
+      if (path === restored) await globalThis.__ipcHandlers.get(IPC_CHANNELS.agentUpdateSessionMeta)(valid, path, { archived: false });
+    },
+    releaseSessionDeletion: async (path, removed) => { released.push([path, removed]); },
+  };
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?archive-recheck');
+  ipc.registerIpc();
+  t.after(() => ipc.disposeServices());
+  const result = await globalThis.__ipcHandlers.get(IPC_CHANNELS.sessionDeleteBatch)(valid, [...paths, restored], true);
+  assert.deepEqual(result.deleted, [archived]);
+  assert.deepEqual(result.failed, {});
+  assert.deepEqual(Object.keys(result.skipped).sort(), [ordinary, restored].sort());
+  assert.deepEqual(prepared, [restored, archived]);
+  assert.deepEqual(released, [[restored, false], [archived, true]]);
+  assert.deepEqual(paths.map(path => existsSync(path)), [true, true, false]);
+  assert.deepEqual(JSON.parse(await readFile(join(root, 'sessions-meta.json'), 'utf8')), {
+    [restored]: { archived: false, pinned: true },
+  });
+});
+
 test('sessionDeleteBatch runs without blocking workspace navigation, updates metadata/groups once, and drains cleanly before shutdown', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pi-ipc-delete-batch-'));
   t.after(() => rm(root, { recursive: true, force: true }));

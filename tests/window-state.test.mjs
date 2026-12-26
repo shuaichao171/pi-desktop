@@ -112,6 +112,10 @@ test('small work areas keep the startup window and its title bar in reach', () =
 		{ x: 43, y: 0, width: 1280, height: 720 });
 	assert.deepEqual(defaultWindowState({ x: 10, y: 32, width: 640, height: 480 }).bounds,
 		{ x: 10, y: 32, width: 680, height: 520 }, 'anchor at the top left when even the minimum size does not fit');
+	const compact = { x: 10, y: 32, width: 640, height: 480 };
+	const normal = defaultWindowState(compact);
+	assert.deepEqual(resolveStartupWindowState('', { displays: [compact], primaryWorkArea: compact }, normal), normal,
+		'restoring on a small desktop retains the same minimum size as a fresh launch');
 });
 
 test('only a reachable title bar can restore a window after a display change', () => {

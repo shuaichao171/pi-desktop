@@ -5,13 +5,17 @@ import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 
-// Real temporary files exercise reads/writes. Only native rename failure is
-// injected to check that an atomic-write error never damages the original.
+// Real temporary files exercise reads/writes. Hook the final rename to
+// reproduce write failures and edits at the commit boundary deterministically.
 const io = `
   import * as fs from 'node:fs/promises';
   export const { chmod, lstat, mkdir, open, realpath, stat, unlink } = fs;
-  export const rename = (...args) => globalThis.__instructionRenameFailure
-    ? Promise.reject(new Error('Simulated rename failure')) : fs.rename(...args);
+  export const rename = async (...args) => {
+    if (globalThis.__instructionRenameFailure) throw new Error('Simulated rename failure');
+    await globalThis.__instructionBeforeRename?.(...args);
+    await fs.rename(...args);
+    await globalThis.__instructionAfterRename?.(...args);
+  };
 `;
 registerHooks({ resolve(specifier, context, nextResolve) {
   if (specifier === 'node:fs/promises' && context.parentURL?.endsWith('/personalization.ts')) {
@@ -86,6 +90,45 @@ test('external edits, additions and deletions return conflicts instead of overwr
     assert.equal(added.document.content, 'created externally');
     assert.deepEqual(await readdir(f.userDirectory), ['AGENTS.md']);
   } finally { await f.cleanup(); }
+});
+
+test('instruction saves report a conflict if an editor replaces the result before readback', async () => {
+  const f = await fixture();
+  try {
+    globalThis.__instructionAfterRename = async (_, path) => writeFile(path, 'external text');
+    const result = await f.service.save({ id: 'user', content: 'my draft', revision: null });
+    assert.equal(result.status, 'conflict');
+    assert.equal(result.document.content, 'external text');
+  } finally { delete globalThis.__instructionAfterRename; await f.cleanup(); }
+});
+
+test('instruction saves recheck Pi override priority on readback', async () => {
+  const f = await fixture();
+  try {
+    await writeFile(join(f.agentDirectory, 'AGENTS.md'), 'original');
+    const before = (await f.service.list()).find(document => document.id === 'pi');
+    const override = join(f.agentDirectory, 'AGENTS.override.md');
+    globalThis.__instructionAfterRename = async () => writeFile(override, 'same content');
+    const result = await f.service.save({ id: 'pi', content: 'same content', revision: before.revision });
+    assert.equal(result.status, 'conflict');
+    assert.equal(result.document.path, override);
+  } finally { delete globalThis.__instructionAfterRename; await f.cleanup(); }
+});
+
+test('instruction saves from a second service cannot overwrite a concurrent save from the same revision', async () => {
+  const f = await fixture();
+  try {
+    const second = createPersonalizationService(f);
+    globalThis.__instructionBeforeRename = async () => {
+      delete globalThis.__instructionBeforeRename;
+      await assert.rejects(second.save({ id: 'user', content: 'second', revision: null }), /正在写入/);
+    };
+    const first = await f.service.save({ id: 'user', content: 'first', revision: null });
+    assert.equal(first.status, 'saved');
+    assert.equal(await readFile(f.userPath, 'utf8'), 'first');
+    assert.deepEqual(await readdir(f.userDirectory), ['AGENTS.md']);
+    assert.equal((await second.save({ id: 'user', content: 'retry', revision: first.document.revision })).status, 'saved');
+  } finally { delete globalThis.__instructionBeforeRename; await f.cleanup(); }
 });
 
 test('Pi revision binds the selected path even when an override has identical content, and deleted Pi files are never created', async () => {

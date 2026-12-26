@@ -364,20 +364,28 @@ function stablePaths(previous: string[], next: string[]): string[] {
  */
 export function createChatStore(): StoreApi<ChatState> {
 const sessionListRequests = new Map<string, number>();
-/** Sessions whose host-side deletion is in flight (refcounted); listings must not bring them back. */
-const pendingSessionDeletions = new Map<string, number>();
+/** Overlapping requests hide one row. Only the last failure can restore it, and only if none succeeded. */
+type PendingDeletion = { count: number; removed: boolean; hidden?: HiddenSessionRows; fresh?: UiSessionSummary };
+const pendingSessionDeletions = new Map<string, PendingDeletion>();
 /** Workspaces whose host-side removal is in flight (refcounted by workspace key); refreshes must not bring them back. */
 const pendingWorkspaceRemovals = new Map<string, number>();
-function retainPendingSessionDeletion(path: string): void {
-	pendingSessionDeletions.set(path, (pendingSessionDeletions.get(path) ?? 0) + 1);
-}
-function releasePendingSessionDeletion(path: string): void {
-	const next = (pendingSessionDeletions.get(path) ?? 0) - 1;
-	if (next > 0) pendingSessionDeletions.set(path, next);
-	else pendingSessionDeletions.delete(path);
+function retainPendingSessionDeletion(path: string, hidden?: HiddenSessionRows) {
+	const bridge = store.getState().bridge;
+	const pending: PendingDeletion = pendingSessionDeletions.get(path) ?? { count: 0, removed: false };
+	pending.hidden ??= hidden;
+	pending.count++;
+	pendingSessionDeletions.set(path, pending);
+	return (removed: boolean, fresh?: UiSessionSummary) => {
+		if (pendingSessionDeletions.get(path) !== pending) return;
+		pending.removed ||= removed;
+		if (fresh) pending.fresh = fresh;
+		if (--pending.count) return;
+		pendingSessionDeletions.delete(path);
+		if (!pending.removed && pending.hidden && store.getState().bridge === bridge) restoreSessionRows(pending.hidden, pending.fresh);
+	};
 }
 function isPendingSessionDeletion(path: string): boolean {
-	return (pendingSessionDeletions.get(path) ?? 0) > 0;
+	return pendingSessionDeletions.has(path);
 }
 function retainPendingWorkspaceRemoval(cwd: string): void {
 	const key = sidebarWorkspaceKey(cwd);
@@ -1479,18 +1487,15 @@ modelProviders: [...get().modelProviders],
 		// Hide the row at once: the host resolves ownership and evicts cached runtimes
 		// before unlinking, which takes seconds on projects with large transcripts.
 		// Listings that land meanwhile keep it hidden; a failure puts it back.
-		retainPendingSessionDeletion(path);
-		let released = false;
-		const release = () => {
-			if (released) return;
-			released = true;
-			releasePendingSessionDeletion(path);
-		};
 		const hidden = hideSessionRows(path);
+		const release = retainPendingSessionDeletion(path, hidden);
+		let removed = false;
 		try {
 			// The main process rejects deleting the open session; switch to a fresh one first.
 			if (get().sessionPath === path) await get().newSession();
+			if (get().bridge !== bridge) throw new Error(translate('operation.connectionChanged'));
 			await bridge.deleteSession(path);
+			removed = true;
 			if (get().bridge !== bridge) return;
 			forgetDeletedDrafts(new Set([path]), get().forgetLiveDrafts);
 			// Deleted conversations must not resurface from the keep-warm cache.
@@ -1500,14 +1505,10 @@ modelProviders: [...get().modelProviders],
 				return remaining.length === state.pendingSessionMoves.length ? {} : { pendingSessionMoves: remaining };
 			});
 		} catch (error) {
-			release();
-			if (get().bridge === bridge) {
-				if (!isPendingSessionDeletion(path)) restoreSessionRows(hidden);
-				set({ error: errorMessage(error) });
-			}
+			if (get().bridge === bridge) set({ error: errorMessage(error) });
 			throw error;
 		} finally {
-			release();
+			release(removed);
 		}
 		// The row is already gone, so the confirming refresh need not hold the caller.
 		// A newer request also discards any listing read before the unlink.
@@ -1529,32 +1530,26 @@ modelProviders: [...get().modelProviders],
 		const deleted: string[] = [];
 		const cleanupWarnings = new Set<string>();
 		const deletedSet = new Set<string>();
-		const cachedWorkspaces = get().sessionsByWorkspace;
-		const owners = new Map(targets.map((path) => [path, Object.entries(cachedWorkspaces)
-			.filter(([, sessions]) => sessions.some((session) => session.path === path)).map(([workspace]) => workspace)]));
+		const initialCwd = get().cwd;
 		const deletedWorkspaces = new Set<string>();
 		// Optimistically hide every selected row in a single store update while
 		// capturing each row's pre-removal index so multi-row restores keep order.
 		const hiddenByPath = hideSessionRowsBatch(targets);
-		const retained = new Set<string>();
-		for (const path of targets) {
-			retainPendingSessionDeletion(path);
-			retained.add(path);
+		// Another request may already have hidden the only copy of a foreign row.
+		// Its original owner must still be used for archive checks and refreshes.
+		const owners = new Map<string, string[]>();
+		for (const [path, hidden] of hiddenByPath) {
+			const original = pendingSessionDeletions.get(path)?.hidden ?? hidden;
+			hiddenByPath.set(path, original);
+			owners.set(path, original.workspaces.map(item => item.workspace));
 		}
-		const releasePending = (path: string) => {
-			if (retained.delete(path)) releasePendingSessionDeletion(path);
+		const retained = new Map(targets.map(path => [path, retainPendingSessionDeletion(path, hiddenByPath.get(path))]));
+		const releasePending = (path: string, removed: boolean, fresh?: UiSessionSummary) => {
+			const release = retained.get(path);
+			retained.delete(path);
+			release?.(removed, fresh);
 		};
-		const releaseAndRestore = (path: string, fresh?: UiSessionSummary) => {
-			releasePending(path);
-			const hidden = hiddenByPath.get(path);
-			if (!hidden || get().bridge !== bridge || isPendingSessionDeletion(path)) return;
-			if (!fresh) { restoreSessionRows(hidden); return; }
-			restoreSessionRows({
-				...hidden,
-				workspaces: hidden.workspaces.map((item) => ({ ...item, entry: fresh })),
-				current: hidden.current ? { ...hidden.current, entry: fresh } : null,
-			});
-		};
+		const releaseAndRestore = (path: string, fresh?: UiSessionSummary) => releasePending(path, false, fresh);
 		const originalOrder = (path: string): number => {
 			const hidden = hiddenByPath.get(path);
 			return hidden?.current?.index ?? hidden?.workspaces[0]?.index ?? Number.MAX_SAFE_INTEGER;
@@ -1567,7 +1562,7 @@ modelProviders: [...get().modelProviders],
 		const commitDeleted = (path: string) => {
 			deleted.push(path);
 			deletedSet.add(path);
-			releasePending(path);
+			releasePending(path, true);
 			if (get().bridge !== bridge) return;
 			// Archive selections span projects. Invalidate each owning project's
 			// pending pages before dropping the row, including during a long batch.
@@ -1586,7 +1581,7 @@ modelProviders: [...get().modelProviders],
 			// archive view aggregates conversations from every workspace, so validating only
 			// the active cwd would mark every foreign-workspace selection stale.
 			if (options?.expectArchived) {
-				const workspaceOf = (path: string) => owners.get(path)?.[0] ?? get().cwd;
+				const workspaceOf = (path: string) => owners.get(path)?.[0] ?? initialCwd;
 				const snapshots = new Map<string, Map<string, UiSessionSummary>>();
 				for (const workspace of [...new Set(targets.map(workspaceOf))].filter(Boolean)) {
 					if (get().bridge !== bridge) break;
@@ -1608,7 +1603,7 @@ modelProviders: [...get().modelProviders],
 						// Already deleted externally: release the pending guard without
 						// resurrecting a ghost row back into the cached sidebar lists.
 						skipped[path] = '会话已不存在';
-						releasePending(path);
+						releasePending(path, true);
 						sessionConversationPreviews.delete(path);
 						return false;
 					}
@@ -1643,7 +1638,7 @@ modelProviders: [...get().modelProviders],
 					if (get().bridge !== bridge) break;
 					const chunk = candidates.slice(start, start + CHUNK_SIZE);
 					try {
-						const batch = await bridge.deleteSessionsBatch(chunk);
+						const batch = await bridge.deleteSessionsBatch(chunk, options?.expectArchived);
 						for (const warning of batch.cleanupWarnings ?? []) cleanupWarnings.add(warning);
 						const accounted = new Set<string>();
 						const toRestore: string[] = [];
@@ -1655,6 +1650,13 @@ modelProviders: [...get().modelProviders],
 							accounted.add(path);
 							failed[path] = reason;
 							toRestore.push(path);
+						}
+						for (const [path, reason] of Object.entries(batch.skipped ?? {})) {
+							accounted.add(path);
+							skipped[path] = reason;
+							const hidden = hiddenByPath.get(path);
+							const row = hidden?.current?.entry ?? hidden?.workspaces[0]?.entry;
+							releaseAndRestore(path, row && { ...row, archived: false });
 						}
 						for (const path of chunk) {
 							if (accounted.has(path)) continue;
@@ -1707,7 +1709,7 @@ modelProviders: [...get().modelProviders],
 				}
 			}
 		} finally {
-			restoreMany([...retained]);
+			restoreMany([...retained.keys()]);
 			if (get().bridge === bridge) forgetDeletedDrafts(deletedSet, get().forgetLiveDrafts);
 		}
 		return { deleted, failed, skipped, ...(cleanupWarnings.size ? { cleanupWarnings: [...cleanupWarnings] } : {}) };
@@ -3091,7 +3093,8 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 				});
 			}
 		}
-		retainPendingSessionDeletion(source);
+		const releaseSource = retainPendingSessionDeletion(source);
+		let sourceRemoved = false;
 		completePendingMoveState(moveId, source, moved, { requestId: -(++relocateDraftTransferSequence), from, to, relocatedDraft });
 		try {
 			if (openInForeground) {
@@ -3105,7 +3108,7 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 				}
 			}
 			await syncMovedLoadedSession(bridge, source, moved);
-			try { await finishMove(bridge, source, moved.moveId, 'commit'); }
+			try { await finishMove(bridge, source, moved.moveId, 'commit'); sourceRemoved = true; }
 			catch {
 				// The handoff already took effect. Keep the current workspace and
 				// expose both listings for review, without suggesting another move.
@@ -3114,7 +3117,7 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 				return;
 			}
 		} finally {
-			releasePendingSessionDeletion(source);
+			releaseSource(sourceRemoved);
 		}
 		operationFeedback.show({ id: 'project-offer', kind: 'success', title: translate('store.projectMoved', { project: projectLeaf(moved.cwd) }) });
 		void store.getState().refreshWorkspaceSessions(moved.cwd);
@@ -3506,7 +3509,7 @@ async function refreshSessionCache(cwd: string, reportError = true): Promise<voi
 	}
 }
 /** Rows an optimistic deletion removed, with their positions, so a failed delete restores them in place. */
-type HiddenSessionRows = { path: string; workspaces: { workspace: string; index: number; entry: UiSessionSummary }[]; current: { index: number; entry: UiSessionSummary } | null };
+type HiddenSessionRows = { path: string; workspaces: { workspace: string; index: number; entry: UiSessionSummary }[]; current: { workspace: string; index: number; entry: UiSessionSummary } | null };
 
 function hideSessionRowsBatch(paths: readonly string[]): Map<string, HiddenSessionRows> {
 	const state = store.getState();
@@ -3526,7 +3529,7 @@ function hideSessionRowsBatch(paths: readonly string[]): Map<string, HiddenSessi
 		const entry = state.sessions[index]!;
 		if (!targetSet.has(entry.path)) continue;
 		anyFound = true;
-		hiddenByPath.get(entry.path)!.current = { index, entry };
+		hiddenByPath.get(entry.path)!.current = { workspace: currentDisplayCwd(state), index, entry };
 	}
 	if (anyFound) {
 		store.setState((current) => ({
@@ -3542,18 +3545,19 @@ function hideSessionRows(path: string): HiddenSessionRows {
 	return hideSessionRowsBatch([path]).get(path)!;
 }
 
-function restoreSessionRows(hidden: HiddenSessionRows): void {
+function restoreSessionRows(hidden: HiddenSessionRows, fresh?: UiSessionSummary): void {
 	// A listing that already returned the row wins; only re-insert what is missing.
 	const insert = (sessions: UiSessionSummary[], index: number, entry: UiSessionSummary) => sessions.some((session) => session.path === hidden.path)
-		? sessions : [...sessions.slice(0, index), entry, ...sessions.slice(index)];
+		? sessions : [...sessions.slice(0, index), fresh ?? entry, ...sessions.slice(index)];
 	store.setState((state) => {
 		const sessionsByWorkspace = { ...state.sessionsByWorkspace };
 		for (const { workspace, index, entry } of hidden.workspaces) {
 			if (Object.hasOwn(sessionsByWorkspace, workspace)) sessionsByWorkspace[workspace] = insert(sessionsByWorkspace[workspace], index, entry);
 		}
-		const sessions = state.cwd && Object.hasOwn(sessionsByWorkspace, state.cwd) && hidden.workspaces.some(({ workspace }) => workspace === state.cwd)
-			? sessionsByWorkspace[state.cwd]
-			: hidden.current ? insert(state.sessions, hidden.current.index, hidden.current.entry) : state.sessions;
+		const displayCwd = currentDisplayCwd(state);
+		const sessions = displayCwd && Object.hasOwn(sessionsByWorkspace, displayCwd) && hidden.workspaces.some(({ workspace }) => workspace === displayCwd)
+			? sessionsByWorkspace[displayCwd]
+			: hidden.current?.workspace === displayCwd ? insert(state.sessions, hidden.current.index, hidden.current.entry) : state.sessions;
 		return { sessionsByWorkspace, sessions };
 	});
 }

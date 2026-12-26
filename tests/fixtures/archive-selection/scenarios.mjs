@@ -24,7 +24,8 @@ function installArchiveSelectionFixture() {
     if (state.injectLate) { state.injectLate = false; state.rows[workspaces[0]].push(clone(late)); }
   };
   state.batches = [];
-  bridge.deleteSessionsBatch = async paths => {
+  bridge.deleteSessionsBatch = async (paths, expectArchived) => {
+    if (expectArchived !== true) throw new Error('Archive selections and retries must request an archive-only deletion');
     state.batches.push([...paths]);
     const deleted = [], failed = {};
     for (const path of paths) {

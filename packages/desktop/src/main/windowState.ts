@@ -142,8 +142,9 @@ export function resolveStartupWindowState(
 		const maxWidth = Math.max(...displays.map((display) => display.x + display.width)) - Math.min(...displays.map((display) => display.x));
 		const maxHeight = Math.max(...displays.map((display) => display.y + display.height)) - Math.min(...displays.map((display) => display.y));
 		const clamped = clampWindowBounds(saved.bounds);
-		clamped.width = Math.min(clamped.width, maxWidth);
-		clamped.height = Math.min(clamped.height, maxHeight);
+		// The native minimum also applies when a scaled display is smaller than it.
+		clamped.width = Math.max(MAIN_WINDOW_MIN_WIDTH, Math.min(clamped.width, maxWidth));
+		clamped.height = Math.max(MAIN_WINDOW_MIN_HEIGHT, Math.min(clamped.height, maxHeight));
 		// A damaged window may only touch the display before the size cap.
 		if (isVisibleOnDisplays(clamped, displays)) return { bounds: clamped, maximized: saved.maximized };
 	}

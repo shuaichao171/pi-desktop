@@ -3117,21 +3117,27 @@ export function registerIpc(options: {
 			}
 		}
 	}
-	handleRendererInvoke(IPC_CHANNELS.sessionDeleteBatch, async (event, paths: unknown) => {
+	handleRendererInvoke(IPC_CHANNELS.sessionDeleteBatch, async (event, paths: unknown, expectArchived: unknown = false) => {
 		const win = invokingWindow(event);
 		if (event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid session-delete sender');
-		if (!Array.isArray(paths) || paths.length === 0 || paths.length > 200
+		if (typeof expectArchived !== 'boolean' || !Array.isArray(paths) || paths.length === 0 || paths.length > 200
 			|| !paths.every((entry): entry is string => typeof entry === 'string' && entry.length > 0)) throw new Error('删除会话参数无效');
 		return queueSessionDeleteBatch<UiSessionDeleteBatchResult>(async () => {
 			const deleted: string[] = [];
 			const deletedNormalized: string[] = [];
 			const failed: Record<string, string> = {};
+			const skipped: Record<string, string> = {};
 			const cleanupWarnings: string[] = [];
 			const warn = (step: string, cause: unknown) => {
 				cleanupWarnings.push(`${step}: ${cause instanceof Error ? cause.message : String(cause)}`);
 			};
 			const affectedOwners = new Set<string>();
-			const outcomesByKey = new Map<string, { ok: true } | { ok: false; reason: string }>();
+			const outcomesByKey = new Map<string, { ok: true } | { ok: false; reason: string; skipped?: boolean }>();
+			const skipRestored = (key: string, raw: string) => {
+				const reason = '会话已移出归档';
+				skipped[raw] = reason;
+				outcomesByKey.set(key, { ok: false, skipped: true, reason });
+			};
 			for (const raw of paths) {
 				let target: string;
 				try { target = normalizeSessionPath(raw); }
@@ -3140,6 +3146,7 @@ export function registerIpc(options: {
 				const previous = outcomesByKey.get(key);
 				if (previous) {
 					if (previous.ok) deleted.push(raw);
+					else if (previous.skipped) skipped[raw] = previous.reason;
 					else failed[raw] = previous.reason;
 					continue;
 				}
@@ -3150,6 +3157,10 @@ export function registerIpc(options: {
 					continue;
 				}
 				try {
+					if (expectArchived && !await withSessionMeta(meta => meta[target]?.archived === true)) {
+						skipRestored(key, raw);
+						continue;
+					}
 					// Re-check held sessions per item because this batch runs outside
 					// queueWorkspaceActivation and the user may open a queued session mid-batch.
 					requireSessionNotHosted(target, '再删除');
@@ -3163,7 +3174,21 @@ export function registerIpc(options: {
 						requireSessionNotHosted(target, '再删除');
 						if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再删除会话');
 						if (sessionId) await closeSideChatsForDeletion({ cwd: owner, sessionId });
-						await rm(target, { force: true });
+						// An unarchive can land while preparing this item or closing a side chat.
+						// Serialize the last check and unlink with metadata changes, not the whole batch.
+						const unlink = async () => {
+							requireSessionNotHosted(target, '再删除');
+							if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再删除会话');
+							await rm(target, { force: true });
+						};
+						if (expectArchived) {
+							const stillArchived = await withSessionMeta(async meta => {
+								if (!meta[target]?.archived) return false;
+								await unlink();
+								return true;
+							});
+							if (!stillArchived) { skipRestored(key, raw); continue; }
+						} else await unlink();
 						removed = true;
 						// The unlink is irreversible, even if cleanup or releasing the reservation fails.
 						affectedOwners.add(owner);
@@ -3206,7 +3231,7 @@ export function registerIpc(options: {
 					warn(getAppLocale() === 'en-US' ? 'Conversation groups' : '会话分组', cause);
 				}
 			}
-			return { deleted, failed, ...(cleanupWarnings.length ? { cleanupWarnings } : {}) };
+			return { deleted, failed, ...(Object.keys(skipped).length ? { skipped } : {}), ...(cleanupWarnings.length ? { cleanupWarnings } : {}) };
 		});
 	});
 	handleRendererInvoke(IPC_CHANNELS.agentUpdateSessionOrders, async (_event, entries: { path: string; order: number | null }[]) => {

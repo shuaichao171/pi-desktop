@@ -33,13 +33,23 @@ export function createWorkerTaskPool<I, O>(options: WorkerTaskPoolOptions<I, O>)
 	const idleMs = options.idleMs ?? 5_000;
 	const queueLimit = options.queueLimit ?? 32;
 	const queue: Job<I, O>[] = [];
-	const slots = new Set<{ worker: Worker; job: Job<I, O> | null; timer?: ReturnType<typeof setTimeout> }>();
-	const dispose = (slot: { worker: Worker; job: Job<I, O> | null; timer?: ReturnType<typeof setTimeout> }) => {
+	type Slot = { worker: Worker; job: Job<I, O> | null; timer?: ReturnType<typeof setTimeout> };
+	const slots = new Set<Slot>();
+	const dispose = (slot: Slot) => {
 		clearTimeout(slot.timer);
 		slot.worker.terminate();
 		slots.delete(slot);
 	};
 	const answer = (job: Job<I, O> | null) => { if (job && !job.cancelled) job.done(options.fallback(job.input)); };
+	const fail = (slot: Slot) => {
+		if (!slots.has(slot)) return;
+		const job = slot.job;
+		slot.job = null;
+		dispose(slot);
+		// A failed fallback or consumer must not block unrelated queued work.
+		try { answer(job); }
+		finally { pump(); }
+	};
 	const pump = () => {
 		while (queue.length) {
 			let slot = [...slots].find((value) => !value.job);
@@ -60,18 +70,16 @@ export function createWorkerTaskPool<I, O>(options: WorkerTaskPoolOptions<I, O>)
 						try { if (job && !job.cancelled) job.done(event.data); }
 						finally { pump(); }
 					};
-					slot.worker.onerror = () => {
-						if (!slots.has(currentSlot)) return;
-						const job = currentSlot.job;
-						currentSlot.job = null;
-						dispose(currentSlot);
-						answer(job);
-						pump();
-					};
+					slot.worker.onerror = slot.worker.onmessageerror = () => fail(currentSlot);
 				} catch {
 					// Construction failed (broken build or no worker support): answer
 					// everything pending on the main thread and let the next call retry.
-					for (const pending of queue.splice(0)) answer(pending);
+					const errors: unknown[] = [];
+					for (const pending of queue.splice(0)) {
+						try { answer(pending); } catch (error) { errors.push(error); }
+					}
+					if (errors.length === 1) throw errors[0];
+					if (errors.length) throw new AggregateError(errors, 'Worker fallback callbacks failed');
 					return;
 				}
 			}
@@ -79,8 +87,8 @@ export function createWorkerTaskPool<I, O>(options: WorkerTaskPoolOptions<I, O>)
 			if (job.cancelled) continue;
 			clearTimeout(slot.timer);
 			slot.job = job;
-			slot.timer = setTimeout(() => { dispose(slot); answer(job); pump(); }, options.timeoutMs);
-			try { slot.worker.postMessage(job.input); } catch { dispose(slot); answer(job); }
+			slot.timer = setTimeout(() => fail(slot), options.timeoutMs);
+			try { slot.worker.postMessage(job.input); } catch { fail(slot); }
 		}
 	};
 	return {

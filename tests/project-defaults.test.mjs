@@ -1,9 +1,80 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ProjectDefaultsService } from '../packages/agent/src/projectDefaults.ts';
+
+async function defaultsFixture(t, contents) {
+  const root = await mkdtemp(join(tmpdir(), 'pi-defaults-')), agent = join(root, 'agent'), cwd = join(root, 'project');
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(cwd, '.pi', 'settings.json');
+  await mkdir(join(cwd, '.pi'), { recursive: true });
+  await mkdir(agent);
+  await writeFile(path, contents);
+  const service = new ProjectDefaultsService();
+  return { agent, path, snapshot: () => service.snapshot(cwd, agent, true),
+    save: (expectedVersion, values) => service.save(cwd, agent, true, { cwd, expectedVersion, values }) };
+}
+
+test('project defaults reject oversized serialized settings before replacing the readable file', async t => {
+  const original = JSON.stringify({ note: 'a'.repeat(1024 * 1024 - 160) });
+  const f = await defaultsFixture(t, original);
+  const { version } = await f.snapshot();
+  await assert.rejects(f.save(version, { defaultModel: '中'.repeat(60) }), /1 MiB/);
+  assert.ok((await readFile(f.path, 'utf8')) === original);
+  assert.equal((await f.save(version, { defaultModel: 'ok' })).project.defaultModel, 'ok');
+});
+
+test('project defaults reject malformed UTF-8 instead of rewriting unrelated settings', async t => {
+  const original = Buffer.concat([Buffer.from('{"note":"'), Buffer.from([0xff]), Buffer.from('"}')]);
+  const f = await defaultsFixture(t, original);
+  await assert.rejects(f.snapshot(), /UTF-8/);
+  assert.deepEqual(await readFile(f.path), original);
+});
+
+test('project defaults handle UTF-8 BOM settings like Pi and keep the project line endings', async t => {
+  const f = await defaultsFixture(t, '\ufeff{\r\n  "note": "原文"\r\n}\r\n');
+  await writeFile(join(f.agent, 'settings.json'), '\ufeff{"defaultProvider":"one"}');
+  const saved = await f.save((await f.snapshot()).version, { defaultModel: 'two' });
+  assert.deepEqual(saved.effective, { defaultProvider: 'one', defaultModel: 'two' });
+  assert.equal(await readFile(f.path, 'utf8'), '\ufeff{\r\n  "note": "原文",\r\n  "defaultModel": "two"\r\n}\r\n');
+});
+
+test('project defaults respect active Pi settings writes and allow retry after release', async t => {
+  const { lockSync } = createRequire(new URL('../packages/agent/package.json', import.meta.url))('proper-lockfile');
+  const f = await defaultsFixture(t, '{}');
+  const { version } = await f.snapshot();
+  const release = lockSync(f.path, { realpath: false });
+  try {
+    await assert.rejects(f.save(version, { defaultModel: 'busy' }), /正在写入/);
+    assert.equal(await readFile(f.path, 'utf8'), '{}');
+  } finally { release(); }
+  assert.equal((await f.save(version, { defaultModel: 'ok' })).project.defaultModel, 'ok');
+});
+
+test('project defaults created concurrently from a missing file have a single winning version', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'pi-defaults-create-')), agent = join(cwd, 'agent');
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const windows = [new ProjectDefaultsService(), new ProjectDefaultsService()];
+  const { version } = await windows[0].snapshot(cwd, agent, true);
+  const writes = await Promise.allSettled(windows.map((service, i) => service.save(cwd, agent, true, {
+    cwd, expectedVersion: version, values: { defaultModel: 'model-' + i },
+  })));
+  const saved = writes.filter(result => result.status === 'fulfilled');
+  assert.equal(saved.length, 1);
+  assert.match(writes.find(result => result.status === 'rejected').reason.message, /外部修改|正在写入/);
+  assert.deepEqual(await windows[0].snapshot(cwd, agent, true), saved[0].value);
+});
+
+test('project defaults refuse to replace the project if global settings became unreadable', async t => {
+  const f = await defaultsFixture(t, '{}');
+  const { version } = await f.snapshot();
+  await writeFile(join(f.agent, 'settings.json'), '{');
+  await assert.rejects(f.save(version, { defaultModel: 'draft' }), SyntaxError);
+  assert.equal(await readFile(f.path, 'utf8'), '{}');
+});
 
 test('project defaults preserve unrelated settings, enforce trust/CAS, and restore inheritance independently per project', async t => {
   const root = await mkdtemp(join(tmpdir(), 'pi-project-defaults-')), agent = join(root, 'agent'), a = join(root, 'A'), b = join(root, 'B');

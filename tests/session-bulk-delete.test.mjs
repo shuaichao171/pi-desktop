@@ -47,6 +47,99 @@ beforeEach(() => {
   for (const notice of operationFeedback.getSnapshot()) operationFeedback.dismiss(notice.id);
 });
 
+test('archive-only deletion forwards its condition and reports late restorations without offering retry', async () => {
+  const target = row(PROJECT_A, 'restored', { archived: true });
+  let passed, reads = 0;
+  const bridge = {
+    listSessions: async () => ++reads === 1 ? [target] : [{ ...target, archived: false }],
+    deleteSessionsBatch: async (paths, expectArchived) => {
+      passed = expectArchived;
+      return { deleted: [], failed: {}, skipped: { [paths[0]]: '会话已移出归档' } };
+    },
+  };
+  useChatStore.setState({ bridge, cwd: PROJECT_A, sessions: [target], sessionsByWorkspace: { [PROJECT_A]: [target] } });
+  const result = await deleteSessionsInBackground({ targets: [{ path: target.path, title: target.name }], expectArchived: true });
+  assert.equal(passed, true);
+  assert.deepEqual(result, { deleted: [], failed: {}, skipped: { [target.path]: '会话已移出归档' } });
+  const notice = operationFeedback.getSnapshot().at(-1);
+  assert.equal(notice.kind, 'warning');
+  assert.equal(notice.retry, undefined);
+  assert.equal(useChatStore.getState().sessions[0].archived, false);
+});
+
+test('a failed delete restores its row only in the original workspace after navigation', async () => {
+  const target = row(PROJECT_A, 'failed'), other = row(PROJECT_B, 'current');
+  const pending = Promise.withResolvers();
+  const bridge = { deleteSession: () => pending.promise };
+  useChatStore.setState({ bridge, cwd: PROJECT_A, sessions: [target], sessionsByWorkspace: { [PROJECT_A]: [target], [PROJECT_B]: [other] } });
+  const request = useChatStore.getState().deleteSession(target.path);
+  useChatStore.setState({ cwd: PROJECT_B, sessions: [other] });
+  pending.reject(new Error('locked'));
+  await assert.rejects(request, /locked/);
+  assert.deepEqual(useChatStore.getState().sessionsByWorkspace[PROJECT_A], [target]);
+  assert.deepEqual(useChatStore.getState().sessions, [other]);
+});
+
+test('a single deletion cannot continue on a detached host after switching away from the current session', async () => {
+  const target = row(PROJECT_A, 'current');
+  const calls = [];
+  const bridge = { deleteSession: async path => { calls.push(path); } };
+  useChatStore.setState({ bridge, cwd: PROJECT_A, sessionPath: target.path, sessions: [target], sessionsByWorkspace: { [PROJECT_A]: [target] },
+    newSession: async () => { useChatStore.setState({ bridge: {} }); } });
+  await assert.rejects(useChatStore.getState().deleteSession(target.path), /连接已切换/);
+  assert.deepEqual(calls, []);
+});
+
+test('overlapping failed single and bulk deletions restore the original row exactly once', async () => {
+  const target = row(PROJECT_A, 'overlap');
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const bridge = { deleteSession: () => first.promise, deleteSessionsBatch: () => second.promise };
+  useChatStore.setState({ bridge, cwd: PROJECT_A, sessions: [target], sessionsByWorkspace: { [PROJECT_A]: [target] } });
+  const single = useChatStore.getState().deleteSession(target.path);
+  const bulk = useChatStore.getState().deleteSessions([target.path]);
+  first.reject(new Error('locked'));
+  await assert.rejects(single, /locked/);
+  assert.deepEqual(useChatStore.getState().sessions, []);
+  second.resolve({ deleted: [], failed: { [target.path]: 'locked' } });
+  await bulk;
+  assert.deepEqual(useChatStore.getState().sessions, [target]);
+});
+
+test('an overlapping archive precheck still finds the workspace of an already hidden row', async () => {
+  const target = row(PROJECT_B, 'hidden', { archived: true });
+  const first = Promise.withResolvers(), reads = [];
+  const bridge = {
+    deleteSession: () => first.promise,
+    listSessions: async cwd => { reads.push(cwd); return cwd === PROJECT_B ? [target] : []; },
+    deleteSessionsBatch: async () => ({ deleted: [], failed: { [target.path]: 'locked' } }),
+  };
+  useChatStore.setState({ bridge, cwd: PROJECT_A, sessions: [], sessionsByWorkspace: { [PROJECT_A]: [], [PROJECT_B]: [target] } });
+  const single = useChatStore.getState().deleteSession(target.path);
+  const batch = await useChatStore.getState().deleteSessions([target.path], { expectArchived: true });
+  first.reject(new Error('locked'));
+  await assert.rejects(single, /locked/);
+  assert.deepEqual(reads, [PROJECT_B]);
+  assert.deepEqual(batch.failed, { [target.path]: 'locked' });
+  assert.deepEqual(useChatStore.getState().sessionsByWorkspace[PROJECT_B], [target]);
+});
+
+test('an old deletion failure cannot bring back a row already deleted by another batch', async () => {
+  const target = row(PROJECT_A, 'gone');
+  const first = Promise.withResolvers();
+  const bridge = {
+    deleteSession: () => first.promise,
+    deleteSessionsBatch: async paths => ({ deleted: paths, failed: {} }),
+    listSessions: async () => [],
+  };
+  useChatStore.setState({ bridge, cwd: PROJECT_A, sessions: [target], sessionsByWorkspace: { [PROJECT_A]: [target] } });
+  const single = useChatStore.getState().deleteSession(target.path);
+  await useChatStore.getState().deleteSessions([target.path]);
+  first.reject(new Error('missing'));
+  await assert.rejects(single, /missing/);
+  assert.deepEqual(useChatStore.getState().sessions, []);
+  assert.deepEqual(useChatStore.getState().sessionsByWorkspace[PROJECT_A], []);
+});
+
 test('bulk cleanup warnings survive chunking without restoring deleted rows or retrying their paths', async () => {
   const rows = Array.from({ length: 10 }, (_, i) => row(PROJECT_A, String(i)));
   const retained = rows.at(-1);

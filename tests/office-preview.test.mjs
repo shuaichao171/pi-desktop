@@ -13,6 +13,63 @@ test('Word preview preserves paragraph order, emphasis, heading and table text w
   assert.deepEqual(preview.blocks[0].runs, [{ text: '中文 & <script>', bold: true, italic: false, underline: false }]);
   assert.equal(preview.blocks[1].rows[0][0][0].runs[0].text, 'Cell');
 });
+
+test('Word content controls retain the paragraph and table text, not layout tab stops or placeholder data', () => {
+  const control = body => `<w:sdt><w:sdtPr><w:alias w:val="Internal"/></w:sdtPr><w:sdtContent>${body}</w:sdtContent></w:sdt>`;
+  const paragraph = '<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="1440"/></w:tabs></w:pPr><w:r><w:t>Item</w:t><w:tab/><w:t>A</w:t><w:cr/><w:t>B</w:t></w:r></w:p>';
+  const table = `<w:tbl><w:tr><w:tc>${control(paragraph)}</w:tc></w:tr></w:tbl>`;
+  const document = `<w:document xmlns:w="word"><w:body>${control(paragraph + control(table))}${paragraph}</w:body></w:document>`;
+  const preview = parseOfficePreview(zip({ 'word/document.xml': document }), 'docx');
+  assert.deepEqual(preview.blocks.map(block => block.type), ['paragraph', 'table', 'paragraph']);
+  for (const block of [preview.blocks[0], preview.blocks[1].rows[0][0][0], preview.blocks[2]]) {
+    assert.equal(block.runs.map(run => run.text).join(''), 'Item\tA\nB');
+  }
+});
+
+test('Word indentation between paragraphs does not consume the block budget', () => {
+  const paragraphs = '\n  <w:p><w:r><w:t>text</w:t></w:r></w:p>'.repeat(OFFICE_LIMITS.blocks);
+  const document = `<w:document xmlns:w="word"><w:body>${paragraphs}\n  <w:sectPr/></w:body></w:document>`;
+  const preview = parseOfficePreview(zip({ 'word/document.xml': document }), 'docx');
+  assert.equal(preview.blocks.length, OFFICE_LIMITS.blocks);
+  assert.equal(preview.truncated, false);
+});
+
+test('the Word character limit keeps the visible prefix of the final run, counting line breaks and tabs', () => {
+  const text = 'a'.repeat(OFFICE_LIMITS.characters - 4);
+  const document = `<w:document xmlns:w="word"><w:body><w:p><w:r><w:t>${text}</w:t><w:br/><w:tab/><w:t>tail</w:t></w:r></w:p></w:body></w:document>`;
+  const preview = parseOfficePreview(zip({ 'word/document.xml': document }), 'docx');
+  const shown = preview.blocks[0].runs.map(run => run.text).join('');
+  assert.equal(shown.length, OFFICE_LIMITS.characters);
+  assert.equal(shown.slice(-4), '\n\tta');
+  assert.equal(preview.truncated, true);
+});
+
+function excelSheet(rows) {
+  return parseOfficePreview(zip({
+    'xl/workbook.xml': '<workbook><sheets><sheet name="Data" r:id="sheet"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="sheet" Target="worksheets/sheet1.xml"/></Relationships>',
+    'xl/sharedStrings.xml': '<sst><si><t>First string</t></si></sst>',
+    'xl/worksheets/sheet1.xml': `<worksheet><sheetData>${rows}</sheetData></worksheet>`,
+  }), 'xlsx').sheets[0];
+}
+
+test('Excel blank values never borrow shared string zero or invent FALSE and uncached formulas remain visible', () => {
+  const sheet = excelSheet(`<row r="1">
+    <c r="A1" t="s"><v/></c><c r="B1" t="b"/><c r="C1"><f>1+2</f><v/></c>
+    <c r="D1" t="s"><v>0</v></c><c r="E1" t="b"><v>0</v></c><c r="F1"><f>1-1</f><v>0</v></c>
+    <c r="G1" t="str"><f>IF(1,"","other")</f><v/></c>
+  </row>`);
+  assert.deepEqual(sheet.rows[0].cells, ['', '', '=1+2', 'First string', 'FALSE', '0', '']);
+});
+
+test('Excel omitted coordinates follow the previous explicit row and column without collapsing blanks', () => {
+  const sheet = excelSheet(`<row r="9"><c><v>1</v></c><c/><c><v>3</v></c><c r="E9"><v>5</v></c><c><v>6</v></c></row>
+    <row><c><v>10</v></c></row><row><c r="C15"><v>15</v></c><c><v>16</v></c></row>`);
+  assert.deepEqual(sheet.rows.map(row => row.number), [9, 10, 15]);
+  assert.deepEqual([...sheet.rows[0].cells], ['1', '', '3', undefined, '5', '6']);
+  assert.equal(sheet.rows[2].cells[3], '16');
+  assert.equal(sheet.truncated, false);
+});
 test('Excel preview resolves shared strings, sparse positions, cached formulas and selectable sheets', () => {
   const preview = parseOfficePreview(zip({
     'xl/workbook.xml': '<workbook><sheets><sheet name="数据" r:id="r1"/><sheet name="Empty" r:id="r2"/></sheets></workbook>',

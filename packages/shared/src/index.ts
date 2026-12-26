@@ -1100,6 +1100,8 @@ export interface UiSessionMoveIssue {
 export interface UiSessionDeleteBatchResult {
   deleted: string[];
   failed: Record<string, string>;
+  /** No longer archived when the host reached the file. Do not retry these paths. */
+  skipped?: Record<string, string>;
   /** Post-deletion cleanup problems. Only failed paths may be retried. */
   cleanupWarnings?: string[];
 }
@@ -1759,7 +1761,7 @@ export interface AgentBridge extends AgentRuntimeFeaturesBridge, InputFeatureBri
   /** Permanently deletes a conversation file (native pi semantics) and clears its desktop metadata. */
   deleteSession(path: string, cleanup?: UiSessionMoveCleanup): Promise<void>;
   /** Permanently deletes a batch of conversation files in one metadata write without locking workspace navigation. */
-  deleteSessionsBatch?(paths: string[]): Promise<UiSessionDeleteBatchResult>;
+  deleteSessionsBatch?(paths: string[], expectArchived?: boolean): Promise<UiSessionDeleteBatchResult>;
   listSessionGroups(): Promise<UiSessionGroup[]>;
   updateSessionGroups(change: UiSidebarGroupChange): Promise<UiSessionGroup[]>;
   /** Persist manual sidebar positions for many sessions in one write. */

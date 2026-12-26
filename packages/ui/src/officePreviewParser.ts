@@ -22,6 +22,27 @@ function columnIndex(reference: string): number {
   let result = 0; for (const char of reference.match(/^[A-Z]+/i)?.[0].toUpperCase() ?? '') result = result * 26 + char.charCodeAt(0) - 64;
   return result - 1;
 }
+/** Word content controls can wrap paragraphs, tables, rows, cells or inline runs. */
+function* wordContent(nodes: Node[]): Generator<Node> {
+  for (const node of nodes) {
+    if (!node['w:sdt']) { yield node; continue; }
+    for (const child of node['w:sdt']) if (child['w:sdtContent']) yield* wordContent(child['w:sdtContent']);
+  }
+}
+
+function cellValue(cell: Node, strings: string[]): string {
+  const value = textValue(cell.v);
+  const formula = textValue(cell.f);
+  // An empty <v/> is a valid cached string, but is not a numeric result.
+  if (!value && formula && (cell.v === undefined || cell['@_t'] !== 'str')) return `=${formula}`;
+  if (cell['@_t'] === 'inlineStr') return richText(cell.is);
+  if (cell['@_t'] === 's') return value.trim() ? strings[Number(value)] ?? '' : '';
+  if (cell['@_t'] === 'b') {
+    if (value === '1' || value === 'true') return 'TRUE';
+    if (value === '0' || value === 'false') return 'FALSE';
+  }
+  return value;
+}
 const PPT_NAMESPACES = ['http://schemas.openxmlformats.org/presentationml/2006/main', 'http://purl.oclc.org/ooxml/presentationml/main'];
 const DRAWING_NAMESPACES = ['http://schemas.openxmlformats.org/drawingml/2006/main', 'http://purl.oclc.org/ooxml/drawingml/main'];
 const RELATIONSHIP_NAMESPACES = ['http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'http://purl.oclc.org/ooxml/officeDocument/relationships'];
@@ -86,8 +107,18 @@ export function parseOfficePreview(bytes: Uint8Array, format: 'docx' | 'xlsx' | 
     let truncated = false, count = 0, characters = 0, cellsRead = 0;
     function paragraph(nodes: Node[]): OfficeParagraph {
       const runs: OfficeRun[] = []; let heading: number | undefined;
+      const append = (text: string, style: Omit<OfficeRun, 'text'>) => {
+        const remaining = OFFICE_LIMITS.characters - characters;
+        if (text.length > remaining) {
+          text = text.slice(0, remaining).replace(/[\uD800-\uDBFF]$/, '');
+          characters = OFFICE_LIMITS.characters;
+          truncated = true;
+        } else characters += text.length;
+        if (text) runs.push({ text, ...style });
+      };
       const walk = (children: Node[], style: Omit<OfficeRun, 'text'> = {}) => {
-        for (const node of children) {
+        for (const node of wordContent(children)) {
+          if (node['w:tabs'] || node['w:rPr']) continue;
           if (node['w:pStyle']) { const value = node[':@']?.['@_w:val']; const match = /heading\s*([1-6])/i.exec(String(value)); if (match) heading = Number(match[1]); }
           if (node['w:r']) {
             const properties = (node['w:r'] as Node[]).find(child => child['w:rPr'])?.['w:rPr'] ?? [];
@@ -95,10 +126,9 @@ export function parseOfficePreview(bytes: Uint8Array, format: 'docx' | 'xlsx' | 
             walk(node['w:r'], { bold: enabled('w:b'), italic: enabled('w:i'), underline: enabled('w:u') });
           } else if (node['w:t']) {
             const value = node['w:t'].map((item: Node) => item['#text'] ?? '').join('');
-            characters += value.length;
-            if (characters <= OFFICE_LIMITS.characters) runs.push({ text: value, ...style }); else truncated = true;
-          } else if ('w:tab' in node) runs.push({ text: '\t' });
-          else if ('w:br' in node) runs.push({ text: '\n' });
+            append(value, style);
+          } else if ('w:tab' in node) append('\t', style);
+          else if ('w:br' in node || 'w:cr' in node) append('\n', style);
           else for (const [key, value] of Object.entries(node)) if (key !== ':@' && Array.isArray(value)) walk(value, style);
         }
       };
@@ -107,19 +137,21 @@ export function parseOfficePreview(bytes: Uint8Array, format: 'docx' | 'xlsx' | 
     const blocks: (OfficeParagraph | OfficeTable)[] = [];
     const body = document.find((item: Node) => item['w:document'])?.['w:document']?.find((item: Node) => item['w:body'])?.['w:body'];
     if (!Array.isArray(body)) throw new Error('Word document body is invalid');
-    for (const node of body) {
+    for (const node of wordContent(body)) {
+      if (!node['w:p'] && !node['w:tbl']) continue;
       if (count++ >= OFFICE_LIMITS.blocks || characters >= OFFICE_LIMITS.characters) { truncated = true; break; }
       if (node['w:p']) blocks.push(paragraph(node['w:p']));
       if (node['w:tbl']) {
         const rows: OfficeParagraph[][][] = [];
-        for (const row of node['w:tbl'].filter((child: Node) => child['w:tr'])) {
+        for (const row of wordContent(node['w:tbl'])) {
+          if (!row['w:tr']) continue;
           if (rows.length >= OFFICE_LIMITS.rows || characters >= OFFICE_LIMITS.characters || cellsRead >= OFFICE_LIMITS.cells) { truncated = true; break; }
-          const cells = row['w:tr'].filter((child: Node) => child['w:tc']);
+          const cells = [...wordContent(row['w:tr'])].filter(child => child['w:tc']);
           if (cells.length > OFFICE_LIMITS.columns) truncated = true;
           const limited = cells.slice(0, Math.min(OFFICE_LIMITS.columns, OFFICE_LIMITS.cells - cellsRead));
           cellsRead += limited.length;
           if (limited.length < cells.length) truncated = true;
-          rows.push(limited.map((cell: Node) => cell['w:tc'].filter((child: Node) => child['w:p']).map((child: Node) => paragraph(child['w:p']))));
+          rows.push(limited.map(cell => [...wordContent(cell['w:tc'])].filter(child => child['w:p']).map(child => paragraph(child['w:p']))));
         }
         blocks.push({ type: 'table', rows });
       }
@@ -192,20 +224,22 @@ export function parseOfficePreview(bytes: Uint8Array, format: 'docx' | 'xlsx' | 
     for (const row of rows) {
       if (sheet.rows.length >= OFFICE_LIMITS.rows || count >= OFFICE_LIMITS.cells || characters >= OFFICE_LIMITS.characters) { sheet.truncated = true; break; }
       const cells: string[] = [];
+      let rowNumber = Number(row['@_r']), nextColumn = 0;
       for (const cell of array(row.c)) {
-        const index = columnIndex(String(cell['@_r'] ?? ''));
+        const reference = cell['@_r'];
+        // Omitted coordinates follow the last physical cell, including an empty one.
+        const index = reference === undefined ? nextColumn : columnIndex(String(reference));
+        nextColumn = index + 1;
+        if (!rowNumber && reference) rowNumber = Number(String(reference).match(/\d+$/)?.[0]);
         if (index < 0 || index >= OFFICE_LIMITS.columns || count >= OFFICE_LIMITS.cells) { sheet.truncated = true; continue; }
-        let value = cell['@_t'] === 's' ? strings[Number(textValue(cell.v))] ?? '' : cell['@_t'] === 'inlineStr' ? richText(cell.is) : textValue(cell.v);
-        if (cell['@_t'] === 'b') value = value === '1' ? 'TRUE' : 'FALSE';
-        // Cached formula results are displayed; no formula or external connection is executed.
-        if (cell.f !== undefined && cell.v === undefined) value = `=${textValue(cell.f)}`;
+        let value = cellValue(cell, strings);
         if (value.length > 32_000) { value = value.slice(0, 32_000) + '…'; sheet.truncated = true; }
         characters += value.length; count++;
         if (characters > OFFICE_LIMITS.characters) { sheet.truncated = true; break; }
         cells[index] = value;
       }
       sheet.columns = Math.max(sheet.columns, cells.length);
-      sheet.rows.push({ number: Number(row['@_r']) || sheet.rows.length + 1, cells });
+      sheet.rows.push({ number: rowNumber || (sheet.rows.at(-1)?.number ?? 0) + 1, cells });
     }
     sheets.push(sheet); truncated ||= sheet.truncated;
   }

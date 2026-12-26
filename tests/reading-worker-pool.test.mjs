@@ -1,6 +1,49 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { requestReadingAnalysis } from '../packages/ui/src/readingWorkerPool.ts';
+import { createWorkerTaskPool } from '../packages/ui/src/workerTaskPool.ts';
+
+test('a failed replacement worker still delivers every queued fallback after cancellation', () => {
+  let created = false;
+  const pool = createWorkerTaskPool({
+    limit: 1, timeoutMs: 10_000, fallback: value => value,
+    create() {
+      if (created) throw new Error('worker unavailable');
+      created = true;
+      return { postMessage() {}, terminate() {} };
+    },
+  });
+  const received = [];
+  const cancel = pool.request('cancelled', value => received.push(value));
+  pool.request('broken', () => { throw new Error('consumer failed'); });
+  pool.request('last', value => received.push(value));
+  assert.throws(cancel, /consumer failed/);
+  assert.deepEqual(received, ['last']);
+});
+
+for (const failure of ['error', 'timeout', 'messageerror']) test(`a worker ${failure} cannot strand queued reads when its fallback consumer throws`, t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const workers = [], received = [];
+  const pool = createWorkerTaskPool({
+    limit: 1, timeoutMs: 20, fallback: input => input,
+    create() {
+      const worker = { postMessage(input) { this.input = input; }, terminate() { this.closed = true; } };
+      workers.push(worker);
+      return worker;
+    },
+  });
+  pool.request('first', () => { throw new Error('consumer failed'); });
+  pool.request('second', result => received.push(result));
+  assert.throws(() => {
+    if (failure === 'timeout') t.mock.timers.tick(20);
+    else workers[0][`on${failure}`]?.();
+  }, /consumer failed/);
+  assert.equal(workers[0].closed, true);
+  assert.equal(workers[1]?.input, 'second');
+  workers[0].onmessage({ data: 'obsolete' });
+  workers[1].onmessage({ data: 'ready' });
+  assert.deepEqual(received, ['ready']);
+});
 
 test('background reader caps workers, cancels stale work, reuses workers and falls back on failure', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

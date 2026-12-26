@@ -36,6 +36,8 @@ const releasedChats = new WeakMap<PaiPaneSlot, NodeJS.Timeout | null>();
 const sideChatTasks = new WeakSet<PaiPaneSlot>();
 const sideChatSubagents = new WeakSet<PaiPaneSlot>();
 const idleWaiters = new WeakMap<PaiPaneSlot, Set<() => void>>();
+const closePrompts = new WeakMap<PaiPaneSlot, Promise<void>>();
+const paneClosures = new WeakMap<PaiPaneSlot, Promise<void>>();
 
 function sideChatWorking(entry: PaiPaneSlot): boolean {
 	return entry.busy || sideChatTasks.has(entry) || sideChatSubagents.has(entry);
@@ -49,14 +51,15 @@ function wakeMoves(entry: PaiPaneSlot): void {
 }
 
 function sideChatPanes(parent: UiSideChatParent): PaiPaneSlot[] {
-	return paneSlots().filter(pane => !pane.closing && !pane.disposed && pane.sideChatParent?.sessionId === parent.sessionId
+	// Detached views still own their files until the agent process exits.
+	return paneSlots().filter(pane => pane.sideChatParent?.sessionId === parent.sessionId
 		&& workspaceKey(pane.sideChatParent.cwd) === workspaceKey(parent.cwd));
 }
 
 /** Deleting a conversation deletes its side chats, so their writers have to be gone first. */
 export async function closeSideChatsForDeletion(parent: UiSideChatParent): Promise<void> {
 	const panes = sideChatPanes(parent);
-	if (panes.some(sideChatWorking)) {
+	if (panes.some(pane => !pane.closing && !pane.disposed && sideChatWorking(pane))) {
 		throw new Error(getAppLocale() === 'en-US'
 			? 'A side chat of this conversation is still running. Wait for it to finish or stop it, then delete the conversation.'
 			: '此对话的侧边聊天仍在运行，请等待完成或停止后再删除');
@@ -69,7 +72,14 @@ export async function closeSideChatsForDeletion(parent: UiSideChatParent): Promi
 export async function prepareSideChatsForMove(parent: UiSideChatParent): Promise<{ wait: Promise<void> } | null> {
 	const siblings = sideChatPanes(parent);
 	if (!siblings.length) return null;
-	const snapshots = await Promise.all(siblings.map(pane => pane.agent.getSnapshot()));
+	const snapshots = await Promise.all(siblings.map(async pane => {
+		if (pane.closing || pane.disposed) return null;
+		try { return await pane.agent.getSnapshot(); }
+		catch (error) {
+			if (pane.closing || pane.disposed) return null;
+			throw error;
+		}
+	}));
 	// Replies end on their own; a development server does not. Refuse instead of waiting forever.
 	if (siblings.some(pane => !pane.closing && !pane.disposed && sideChatTasks.has(pane))) {
 		throw new Error(getAppLocale() === 'en-US'
@@ -85,7 +95,7 @@ export async function prepareSideChatsForMove(parent: UiSideChatParent): Promise
 		}))).then(() => {}) };
 	}
 	// A turn may have started or ended while the snapshot crossed the process boundary.
-	if (snapshots.some(snapshot => snapshot.status === 'busy')) return { wait: new Promise<void>(resolve => setTimeout(resolve, 250)) };
+	if (snapshots.some(snapshot => snapshot?.status === 'busy')) return { wait: new Promise<void>(resolve => setTimeout(resolve, 250)) };
 	await Promise.all(siblings.map(pane => closeSplitPane(pane)));
 	return null;
 }
@@ -102,7 +112,7 @@ export function releaseSideChatPane(entry: PaiPaneSlot): void {
 	entry.view.setVisible(false);
 	const timer = sideChatWorking(entry) ? null : setTimeout(() => {
 		if (sideChatWorking(entry) || entry.disposed || entry.closing) return;
-		void closeSplitPane(entry);
+		closeDetachedPane(entry);
 	}, 30_000).unref();
 	releasedChats.set(entry, timer);
 }
@@ -155,9 +165,12 @@ export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; 
 	if (sessionPath) {
 		const existing = paneSlots().find((slot) => slot.sessionPath === sessionPath || slot.liveSessionPath === sessionPath);
 		if (existing) {
+			if (existing.closing || existing.disposed) throw new Error(getAppLocale() === 'en-US'
+				? 'The previous pane is still closing. Try again later or restart the app.'
+				: '原窗格仍在关闭，请稍后重试或重启应用');
 			if (existing.sideChatParent || request.sideChatParent) {
 				if (existing.parentWin !== parentWin || !request.sideChatParent || existing.sideChatParent?.sessionId !== request.sideChatParent.sessionId
-					|| existing.sideChatParent.cwd !== request.sideChatParent.cwd || existing.closing || existing.disposed) throw new Error('侧边聊天已在其他窗口中打开');
+					|| existing.sideChatParent.cwd !== request.sideChatParent.cwd) throw new Error('侧边聊天已在其他窗口中打开');
 				// The workbench selects the tab and positions its view before it receives focus.
 				retainSideChat(existing);
 				return existing.paneId;
@@ -226,7 +239,7 @@ export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; 
 		failureReported = true;
 		console.error('split pane renderer failed:', reason);
 		paneErrorDialog(parentWin, reason);
-		void closeSplitPane(entry, { skipConfirm: true });
+		closeDetachedPane(entry);
 	};
 	entry.webContents.on('render-process-gone', (_event, details) => {
 		if (details.reason !== 'clean-exit') reportFailure(details.reason);
@@ -238,6 +251,7 @@ export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; 
 	// system browser, and a dead localhost address keeps the pane on its own document.
 	guardExternalNavigation(entry.webContents);
 	entry.agent.onEvent((envelope: AgentEventEnvelope) => {
+		if (entry.closing || entry.disposed) return;
 		const event = envelope.event;
 		if (event.type === 'ready' && entry.liveSessionPath !== event.sessionPath) {
 			entry.liveSessionPath = event.sessionPath;
@@ -266,7 +280,7 @@ export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; 
 		entry.webContents.send(IPC_CHANNELS.agentEvent, envelope);
 	});
 	entry.agent.onBackgroundActivity((_paneCwd, path) => {
-		if (entry.sideChatParent) return;
+		if (entry.closing || entry.disposed || entry.sideChatParent) return;
 		if (entry.liveSessionPath === path || pendingUnreadPaths.has(path)) return;
 		pendingUnreadPaths.add(path);
 		hooks?.markBackgroundActivity(path);
@@ -287,9 +301,10 @@ export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; 
 	void entry.agent.init({ cwd, ...(sessionPath ? { sessionPath } : { fresh: true }), ...sideChatInit(entry) })
 		.then(() => { startLoad(); })
 		.catch((error: unknown) => {
+			if (entry.closing || entry.disposed) return;
 			console.error('split pane agent failed to initialize:', error);
 			paneErrorDialog(parentWin, error instanceof Error ? error.message : String(error));
-			void closeSplitPane(entry, { skipConfirm: true });
+			closeDetachedPane(entry);
 		});
 	return entry.paneId;
 }
@@ -320,11 +335,7 @@ function watchParentWindow(parentWin: BrowserWindow): void {
 	});
 	parentWin.once('closed', () => {
 		for (const entry of paneSlots().filter((slot) => slot.parentWin === parentWin)) {
-			entry.closing = true;
-			unregisterPaneSlot(entry.webContents);
-			void disposePaneEntry(entry).finally(() => {
-				try { if (!entry.webContents.isDestroyed()) entry.webContents.close(); } catch { /* Already gone. */ }
-			});
+			closeDetachedPane(entry);
 		}
 	});
 }
@@ -361,23 +372,20 @@ export function notifyPaneRendererReady(webContents: WebContents): void {
 export function setPaneBounds(parentWin: BrowserWindow, paneId: number, rect: { x: number; y: number; width: number; height: number }): void {
 	const entry = paneById(parentWin, paneId);
 	if (!entry || entry.webContents.isDestroyed()) return;
-	const visible = !entry.hidden && rect.width >= 1 && rect.height >= 1;
-	if (entry.sideChatParent && visible) retainSideChat(entry);
-	if (entry.sideChatParent && !visible && entry.webContents.isFocused()) parentWin.webContents.focus();
-	entry.view.setVisible(visible);
-	if (!visible) return;
 	// Round inward (ceil the top-left corner, floor the bottom-right one) so the
 	// view stays strictly inside its reported region: rounding x and width
 	// independently can push both edges outward, letting two adjacent panes
 	// fully cover the 1px divider column between them.
 	const x = Math.max(0, Math.ceil(rect.x));
 	const y = Math.max(0, Math.ceil(rect.y));
-	entry.view.setBounds({
-		x,
-		y,
-		width: Math.max(0, Math.floor(rect.x + rect.width) - x),
-		height: Math.max(0, Math.floor(rect.y + rect.height) - y),
-	});
+	const width = Math.floor(rect.x + rect.width) - x;
+	const height = Math.floor(rect.y + rect.height) - y;
+	// A fractional sliver can round to zero. Hide it without freezing the native view's load.
+	const visible = !entry.hidden && width > 0 && height > 0;
+	if (entry.sideChatParent && visible) retainSideChat(entry);
+	if (entry.sideChatParent && !visible && entry.webContents.isFocused()) parentWin.webContents.focus();
+	entry.view.setVisible(visible);
+	if (visible) entry.view.setBounds({ x, y, width, height });
 }
 
 export function paneById(parentWin: BrowserWindow, paneId: number): PaiPaneSlot | undefined {
@@ -425,11 +433,17 @@ export function paneIdsFor(parentWin: BrowserWindow): number[] {
 	return paneSlots().filter((slot) => slot.parentWin === parentWin && !slot.sideChatParent && !slot.disposed && !slot.closing && !slot.hidden).map((slot) => slot.paneId);
 }
 
+function closeDetachedPane(entry: PaiPaneSlot): void {
+	void closeSplitPane(entry, { skipConfirm: true }).catch(error => console.error('split pane close failed:', error));
+}
+
 export async function closeSplitPane(entry: PaiPaneSlot, options?: { skipConfirm?: boolean }): Promise<void> {
-	if (entry.closing || entry.disposed) return;
+	if (entry.closing || entry.disposed) return paneClosures.get(entry);
 	if (!options?.skipConfirm && entry.busy) {
+		const existing = closePrompts.get(entry);
+		if (existing) return existing;
 		const english = getAppLocale() === 'en-US';
-		const { response } = await dialog.showMessageBox(entry.parentWin, {
+		const prompt = dialog.showMessageBox(entry.parentWin, {
 			type: 'warning',
 			message: english ? 'Tasks are still running' : '仍有任务在运行',
 			detail: english ? 'Closing this pane interrupts its conversation.' : '关闭窗格会中断其中正在运行的会话。',
@@ -437,38 +451,49 @@ export async function closeSplitPane(entry: PaiPaneSlot, options?: { skipConfirm
 			defaultId: 0,
 			cancelId: 0,
 			noLink: true,
-		});
-		if (response !== 1) return;
+		}).then(({ response }) => response === 1 ? closeSplitPane(entry, { skipConfirm: true }) : undefined)
+			.finally(() => closePrompts.delete(entry));
+		closePrompts.set(entry, prompt);
+		return prompt;
 	}
 	entry.closing = true;
+	const closing = disposePaneEntry(entry);
+	paneClosures.set(entry, closing);
+	return closing;
+}
+
+async function disposePaneEntry(entry: PaiPaneSlot): Promise<void> {
 	try {
 		if (!entry.parentWin.isDestroyed() && entry.parentWin.contentView.children.includes(entry.view)) {
 			entry.parentWin.contentView.removeChildView(entry.view);
 		}
 	} catch { /* The parent may already be gone. */ }
-	unregisterPaneSlot(entry.webContents);
-	if (!entry.parentWin.isDestroyed() && !entry.parentWin.webContents.isDestroyed()) {
-		entry.parentWin.webContents.send(IPC_CHANNELS.splitPaneClosed, entry.paneId);
-	}
-	notifyPaneState(entry);
-	await disposePaneEntry(entry);
-	try { if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close(); } catch { /* Already gone. */ }
-}
-
-async function disposePaneEntry(entry: PaiPaneSlot): Promise<void> {
-	if (entry.disposed) return;
+	try {
+		if (!entry.parentWin.isDestroyed() && !entry.parentWin.webContents.isDestroyed()) {
+			entry.parentWin.webContents.send(IPC_CHANNELS.splitPaneClosed, entry.paneId);
+		}
+		notifyPaneState(entry);
+	} catch { /* A disappearing renderer must not prevent worker shutdown. */ }
 	entry.disposed = true;
 	wakeMoves(entry);
 	retainSideChat(entry);
+	paneStartupNotices.delete(entry.webContents);
+	try { if (!entry.webContents.isDestroyed()) entry.webContents.close(); } catch { /* Already gone. */ }
 	// Closing a pane on purpose ends its conversations; during app shutdown the record is frozen.
 	hooks?.trackRuntime?.(`pane:${entry.paneId}`, null);
 	try { await entry.agent.dispose(); }
-	catch (error) { console.error('split pane agent disposal failed:', error); }
+	catch (error) {
+		// The host reports a shutdown RPC error even after a confirmed exit.
+		// Only an unconfirmed exit must keep the writer reserved until restart.
+		if (error instanceof Error && 'workerStillRunning' in error && error.workerStillRunning) throw error;
+		console.error('split pane agent disposal failed:', error);
+	}
+	unregisterPaneSlot(entry.webContents);
 	hooks?.updateKeepAwakeBusy();
 }
 
 export async function disposeAllPanes(): Promise<void> {
-	await Promise.allSettled(paneSlots().map((entry) => disposePaneEntry(entry)));
+	await Promise.allSettled(paneSlots().map((entry) => closeSplitPane(entry, { skipConfirm: true })));
 }
 
 function sideChatInit(entry: PaiPaneSlot) {

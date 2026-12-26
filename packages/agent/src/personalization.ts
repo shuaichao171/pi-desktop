@@ -1,6 +1,8 @@
+/// <reference path="./types/proper-lockfile.d.ts" />
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, open, realpath, rename, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
+import { lockSync } from 'proper-lockfile';
 import type { UiInstructionDocument, UiSaveInstructionRequest, UiSaveInstructionResult } from '@pidesktop/shared';
 
 const MAX_BYTES = 128 * 1024;
@@ -10,6 +12,9 @@ type LoadedDocument = { document: UiInstructionDocument; mode?: number; bom?: bo
 
 function message(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 function absent(error: unknown): boolean { return (error as NodeJS.ErrnoException)?.code === 'ENOENT'; }
+function revisionFor(path: string, parent: string, bytes: Buffer): string {
+	return createHash('sha256').update(path).update('\0').update(parent).update('\0').update(bytes).digest('hex');
+}
 
 /** Windows can report ENOENT rather than ENOTDIR for a file used as a parent. */
 async function verifyMissingParent(path: string): Promise<void> {
@@ -91,7 +96,7 @@ export function createPersonalizationService(options: { userDirectory: string; a
 			const bytes = buffer.subarray(0, length);
 			try { document.content = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
 			catch { throw new Error('指令文件不是有效的 UTF-8 文本'); }
-			document.revision = createHash('sha256').update(path).update('\0').update(parent).update('\0').update(bytes).digest('hex');
+			document.revision = revisionFor(path, parent, bytes);
 			return { document, parent, mode: opened.mode & 0o777,
 				bom: bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf,
 				crlf: document.content.includes('\r\n') && !/(^|[^\r])\n/.test(document.content) };
@@ -129,6 +134,7 @@ export function createPersonalizationService(options: { userDirectory: string; a
 		const parent = await realpath(dirname(current.path));
 		const temporary = join(parent, `.${basename(current.path)}.pi-${randomUUID()}.tmp`);
 		let temporaryExists = false;
+		let release: (() => void) | undefined;
 		try {
 			const file = await open(temporary, 'wx', loaded.mode ?? 0o600);
 			temporaryExists = true;
@@ -137,8 +143,12 @@ export function createPersonalizationService(options: { userDirectory: string; a
 				if (loaded.mode !== undefined) await file.chmod(loaded.mode);
 				await file.sync();
 			} finally { await file.close(); }
-			// Resolve priority and revision again after writing the temporary file,
-			// so external edits or a new override never get replaced by stale text.
+			// Keep other windows out between the final revision check and rename.
+			try { release = lockSync(current.path, { realpath: false }); }
+			catch (error) {
+				if ((error as NodeJS.ErrnoException).code === 'ELOCKED') throw new Error('其他窗口正在写入指令文件，请稍后重试');
+				throw error;
+			}
 			const latest = await currentDocument(request.id);
 			if (latest.document.error || latest.document.path !== current.path || latest.document.exists !== current.exists ||
 				latest.document.revision !== current.revision || parent !== await realpath(dirname(current.path))) {
@@ -147,9 +157,13 @@ export function createPersonalizationService(options: { userDirectory: string; a
 			if (latest.mode !== undefined && latest.mode !== loaded.mode) await chmod(temporary, latest.mode);
 			await rename(temporary, current.path);
 			temporaryExists = false;
-			return { status: 'saved', document: (await readDocument(request.id, current.path)).document };
+			// External editors can change the file or Pi priority without taking our lock.
+			const saved = (await currentDocument(request.id)).document;
+			if (saved.revision !== revisionFor(current.path, parent, bytes)) return { status: 'conflict', document: saved };
+			return { status: 'saved', document: saved };
 		} finally {
-			if (temporaryExists) await unlink(temporary).catch(() => {});
+			try { release?.(); }
+			finally { if (temporaryExists) await unlink(temporary).catch(() => {}); }
 		}
 	}
 
