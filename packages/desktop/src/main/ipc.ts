@@ -112,7 +112,7 @@ const notificationReadyWindows = new WeakSet<BrowserWindow>();
 const MAX_STARTUP_NOTIFICATIONS = 100;
 let getDialogWindow: () => BrowserWindow | undefined = () => undefined;
 /** Set by registerIpc: OS notification for approvals/questions while unfocused. */
-let notifyInputRequest: ((request: UiExtensionDialogRequest) => void) | null = null;
+let notifyInputRequest: ((request: UiExtensionDialogRequest, owner: BrowserWindow) => void) | null = null;
 /** Set by registerIpc: powerSaveBlocker while tasks run and the preference is on. */
 let keepAwake: KeepAwakeController | null = null;
 let fileClipboard: FileClipboardController | null = null;
@@ -573,7 +573,7 @@ function extensionDialogFor(owner: BrowserWindow | null, request: UiExtensionDia
 		if (isMain) remoteAccess?.broadcastExtensionDialog(request);
 		// A window that was never revealed is still behind the splash; startup
 		// requests reveal it themselves instead of notifying.
-		if (owner && notificationReadyWindows.has(owner)) notifyInputRequest?.(request);
+		if (owner && notificationReadyWindows.has(owner)) notifyInputRequest?.(request, owner);
 	});
 }
 
@@ -1638,9 +1638,14 @@ export function registerIpc(options: {
 	const notifier = createDesktopNotifier({
 		settingsPath: desktopSettingsPath,
 		getMainWindow: () => getDialogWindow() ?? null,
-		revealSession: (path, cwd) => sendAppCommand({ type: 'switch-session', path, cwd }),
+		revealSession: (path, cwd, owner) => broadcastToRenderers(IPC_CHANNELS.appCommand,
+			{ type: 'switch-session', path, cwd } satisfies UiAppCommand, (win) => win === owner),
 	});
-	notifyInputRequest = (request) => notifier.handleInputRequest(request, activeSessionPath, agentService.cwd || activeWorkspace);
+	notifyInputRequest = (request, owner) => {
+		const pai = paiSlotForSender(owner.webContents);
+		if (pai) notifier.handleInputRequest(request, pai.liveSessionPath, pai.cwd, owner);
+		else notifier.handleInputRequest(request, activeSessionPath, agentService.cwd || activeWorkspace, owner);
+	};
 	keepAwake = createKeepAwakeController({ settingsPath: desktopSettingsPath, defaultStorageDirectory: join(app.getPath('home'), 'PiDesktopWorkspace') });
 	updateService.setAutoInstallSource(() => readCurrentDesktopSettings().autoInstallUpdates === true);
 	appearancePath = appearanceStatePath(options.baseUserData ?? app.getPath('userData'));

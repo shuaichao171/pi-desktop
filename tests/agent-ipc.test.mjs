@@ -17,12 +17,16 @@ const stubs = {
     export const nativeImage = { createFromPath: () => ({ isEmpty: () => true }) };
     export const Tray = class {};
     export const WebContentsView = class { constructor() { return globalThis.__ipcCreatePaneView?.() ?? this; } };
-    export const BrowserWindow = {
-      getAllWindows: () => globalThis.__ipcWindows ?? [],
-      fromWebContents: (sender) => globalThis.__ipcWindows?.find((win) => win.webContents === sender),
+    export const BrowserWindow = class {
+      constructor() { return globalThis.__ipcCreateWindow(); }
+      static getAllWindows() { return globalThis.__ipcWindows ?? []; }
+      static fromWebContents(sender) { return globalThis.__ipcWindows?.find((win) => win.webContents === sender); }
     };
     export const dialog = { showErrorBox: () => {}, showOpenDialog: (...args) => globalThis.__ipcOpenDialog(...args) };
-    export const Notification = class { static isSupported() { return false; } on() { return this; } show() {} };
+    export const Notification = class extends EventEmitter {
+      static isSupported() { return !!globalThis.__ipcNotifications; }
+      show() { globalThis.__ipcNotifications.push(this); }
+    };
     export const ipcMain = { handle: (channel, handler) => {
       if (globalThis.__ipcHandlers.has(channel)) throw new Error(\`Attempted to register a second handler for '\${channel}'\`);
       globalThis.__ipcHandlers.set(channel, handler);
@@ -147,6 +151,67 @@ test('startup IPC routes extension dialogs to the main renderer and authenticate
   main.close();
   assert.throws(() => ready(eventFor(main)), /no longer available/);
   await ipc.disposeServices();
+});
+
+test('input notifications target only the requesting conversation and its live window', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-notification-'));
+  const main = createIpcWindow();
+  const pai = createIpcWindow();
+  const focused = [];
+  for (const win of [main, pai]) {
+    win.isFocused = () => false;
+    win.focus = () => focused.push(win);
+  }
+  pai.webContents = Object.assign(new EventEmitter(), pai.webContents, { setWindowOpenHandler() {} });
+  pai.loadFile = pai.loadURL = async () => {};
+  pai.destroy = pai.close;
+  globalThis.__ipcCreateWindow = () => pai;
+  globalThis.__ipcWindows = [main, pai];
+  globalThis.__ipcHandlers = new Map();
+  globalThis.__ipcUserData = root;
+  globalThis.__ipcNotifications = [];
+  globalThis.__ipcAgent = { cwd: root, onEvent() {}, onBackgroundActivity() {}, init: async () => {}, dispose: async () => {} };
+  const ipc = await import('../packages/desktop/src/main/ipc.ts?input-notifications');
+  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  t.after(async () => {
+    await ipc.disposeServices();
+    delete globalThis.__ipcWindows;
+    delete globalThis.__ipcCreateWindow;
+    delete globalThis.__ipcNotifications;
+    await rm(root, { recursive: true, force: true });
+  });
+  ipc.registerIpc({ windowMode: 'multi', getDialogWindow: () => main });
+  const mainUi = globalThis.__ipcAgentUi;
+  ipc.openPaiWindow({ cwd: root });
+  const paiUi = globalThis.__ipcAgentUi;
+  for (const win of [main, pai]) {
+    win.show();
+    globalThis.__ipcHandlers.get(IPC_CHANNELS.rendererReady)({ sender: win.webContents, senderFrame: win.webContents.mainFrame });
+  }
+  const commands = (win) => win.sent.filter(([channel]) => channel === IPC_CHANNELS.appCommand).map(([, command]) => command);
+  const ask = (ui, id) => ui.requestExtensionDialog({ id, kind: 'input', title: 'Name?',
+    scope: { cwd: root, sessionPath: join(root, id + '.jsonl'), sessionId: id } });
+  const pendingMain = ask(mainUi, 'background');
+  assert.equal(globalThis.__ipcNotifications.length, 1);
+  globalThis.__ipcNotifications[0].emit('click');
+  assert.deepEqual(commands(main), [{ type: 'switch-session', path: join(root, 'background.jsonl'), cwd: root }]);
+  assert.deepEqual(commands(pai), []);
+  main.isFocused = () => true;
+  const pendingPai = ask(paiUi, 'pai');
+  assert.equal(globalThis.__ipcNotifications.length, 2, 'a focused main window does not suppress a pai request');
+  globalThis.__ipcNotifications[1].emit('click');
+  assert.deepEqual(commands(pai), [{ type: 'switch-session', path: join(root, 'pai.jsonl'), cwd: root }]);
+  assert.equal(commands(main).length, 1);
+  assert.deepEqual(focused, [main, pai]);
+  pai.close();
+  await pendingPai;
+  globalThis.__ipcNotifications[1].emit('click');
+  main.close();
+  await pendingMain;
+  globalThis.__ipcNotifications[0].emit('click');
+  assert.deepEqual(focused, [main, pai], 'notifications from closed windows cannot redirect');
+  assert.equal(commands(main).length, 1);
+  assert.equal(commands(pai).length, 1);
 });
 
 test('startup notifications wait for their own ready, visible window and retain a bounded queue', async (t) => {

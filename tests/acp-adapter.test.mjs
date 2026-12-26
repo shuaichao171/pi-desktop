@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
 const { AcpTurnAssembler, piToolName, planText, toolCommand } = await import('../packages/agent/src/acp/turnAssembler.ts');
+const { AcpConnection } = await import('../packages/agent/src/acp/connection.ts');
 const { AcpConversation, parseConfigOption, LEGACY_MODE_OPTION } = await import('../packages/agent/src/acp/conversation.ts');
 const { renderHandoffContext, readAgentBinding, readAgentSettings, readIncomingHandoff, hasConversation, AGENT_BINDING_CUSTOM_TYPE, AGENT_SETTINGS_CUSTOM_TYPE, HANDOFF_CUSTOM_TYPE } = await import('../packages/agent/src/acp/handoff.ts');
 const { AgentRegistry, BUILTIN_AGENTS } = await import('../packages/agent/src/acp/agentRegistry.ts');
@@ -644,6 +645,60 @@ test('spawnResolved injects AGY_CLI_DISABLE_AUTO_UPDATE=true only for hidden Win
 	} finally {
 		await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 	}
+});
+
+function sessionFixture(t, sessions, overrides = {}) {
+	let active;
+	const writes = [], variants = [];
+	const r = recorder({ onVariantModels: models => variants.push(models), ...overrides });
+	t.mock.method(AcpConnection, 'start', hooks => {
+		const session = sessions.shift();
+		active = hooks;
+		return {
+			alive: true,
+			async request(method, params) {
+				if (method === 'initialize') return { protocolVersion: 1 };
+				if (method === 'session/new') return session;
+				if (method === 'session/set_model') { writes.push(params.modelId); return {}; }
+				if (method === 'session/prompt') {
+					hooks.onNotification('session/update', { sessionId: session.sessionId,
+						update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'reply' } } });
+					return { stopReason: 'end_turn' };
+				}
+				throw new Error('Unexpected method ' + method);
+			},
+			async close() {},
+		};
+	});
+	const conversation = new AcpConversation(fakeConfig(), process.cwd(), null, r.hooks);
+	t.after(() => conversation.dispose());
+	return { ...r, conversation, writes, variants, disconnect: () => active.onExit({ expected: false, code: 1, stderr: '' }) };
+}
+
+test('ACP model metadata is cleared when a replacement session no longer advertises models', async t => {
+	const r = sessionFixture(t, [
+		{ sessionId: 'first', models: { availableModels: [{ modelId: 'old', name: 'Old' }], currentModelId: 'old' } },
+		{ sessionId: 'replacement' },
+	]);
+	await r.conversation.prompt({ text: 'first' });
+	r.disconnect();
+	await r.conversation.prompt({ text: 'again' });
+	assert.deepEqual(r.persisted.filter(item => item.role === 'assistant').map(item => item.model), ['old', 'Fake Agent']);
+	assert.deepEqual(r.state.models, { models: [], current: null });
+	assert.deepEqual(r.variants.at(-1), []);
+});
+
+test('ACP non-model config options leave the legacy model list usable for restoring the saved choice', async t => {
+	const r = sessionFixture(t, [{
+		sessionId: 'mixed',
+		models: { currentModelId: 'first', availableModels: [{ modelId: 'first', name: 'One' }, { modelId: 'second', name: 'Two' }] },
+		configOptions: [{ id: 'effort', name: 'Effort', type: 'select', currentValue: 'low', options: [{ value: 'low' }, { value: 'high' }] }],
+	}], { savedSettings: () => ({ model: 'second', options: {} }) });
+	await r.conversation.prompt({ text: 'restore' });
+	assert.deepEqual(r.writes, ['second']);
+	assert.equal(r.state.models.current, 'second');
+	assert.equal(r.state.options[0].id, 'effort');
+	assert.equal(r.persisted.at(-1).model, 'second');
 });
 
 test('config options replace the flat model list: model menu, reasoning effort and other settings', async () => {

@@ -21,7 +21,7 @@ let rebuildMenu: (() => void) | null = null;
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
 let trayOptions: AppTrayOptions | null = null;
 let lastStatus: TrayStatus | null = null;
-let refreshInFlight: Promise<void> | null = null;
+let refreshInFlight: { revision: number; again: boolean } | null = null;
 let dataRevision = 0;
 let refreshedRevision = -1;
 let refreshedAt = 0;
@@ -34,25 +34,31 @@ export function appIconPath(): string {
 	return app.isPackaged ? join(process.resourcesPath, 'icon.ico') : join(here, '../../build/icon.ico');
 }
 
-function refreshTrayData(): Promise<void> {
-	if (refreshInFlight) return refreshInFlight;
+async function refreshTrayData(): Promise<void> {
+	if (refreshInFlight) {
+		// Coalesce opens after an invalidation without querying on every event.
+		if (refreshInFlight.revision !== dataRevision) refreshInFlight.again = true;
+		return;
+	}
 	const options = trayOptions;
-	if (!options || (dataRevision === refreshedRevision && Date.now() - refreshedAt < REFRESH_INTERVAL_MS)) return Promise.resolve();
-	const revision = dataRevision;
-	const pending = (async () => {
-		try {
-			const status = await options.getStatus?.();
-			// Ignore a refresh that finished after destruction or replacement of the tray.
-			if (trayOptions !== options) return;
-			if (status) lastStatus = status;
-			refreshedRevision = revision;
-			refreshedAt = Date.now();
-		} catch { /* keep the last known state and retry on the next menu open */ }
-		if (trayOptions === options) rebuildMenu?.();
-	})();
-	refreshInFlight = pending;
-	void pending.finally(() => { if (refreshInFlight === pending) refreshInFlight = null; });
-	return pending;
+	if (!options?.getStatus || (dataRevision === refreshedRevision && Date.now() - refreshedAt < REFRESH_INTERVAL_MS)) return;
+	const request = { revision: dataRevision, again: false };
+	refreshInFlight = request;
+	try {
+		const status = await options.getStatus();
+		// A destroyed or invalidated request cannot update the current tray.
+		if (!status || refreshInFlight !== request || request.revision !== dataRevision) return;
+		lastStatus = status;
+		refreshedRevision = request.revision;
+		refreshedAt = Date.now();
+		rebuildMenu?.();
+	} catch { /* keep the last known state and retry on the next menu open */ }
+	finally {
+		if (refreshInFlight === request) {
+			refreshInFlight = null;
+			if (request.again) void refreshTrayData();
+		}
+	}
 }
 
 /** Session events invalidate the cached tooltip status. */
@@ -67,6 +73,7 @@ export function invalidateAppTrayData(): void { dataRevision += 1; }
 export function createAppTray(options: AppTrayOptions): Tray | null {
 	if (process.platform !== 'win32') return null;
 	if (appTray && !appTray.isDestroyed()) return appTray;
+	if (appTray) destroyAppTray();
 	try {
 		// An empty image would register an invisible (ghost) tray entry, so bail
 		// out explicitly instead of creating a tray nobody can see or click.
@@ -96,12 +103,19 @@ export function createAppTray(options: AppTrayOptions): Tray | null {
 		];
 		trayMenu = Menu.buildFromTemplate(template);
 	};
-	appTray.on('click', () => { void refreshTrayData(); options.showMainWindow(); });
-	appTray.on('double-click', () => { void refreshTrayData(); options.showMainWindow(); });
+	const tray = appTray;
+	const show = (): void => {
+		if (appTray !== tray || tray.isDestroyed()) return;
+		void refreshTrayData();
+		options.showMainWindow();
+	};
+	tray.on('click', show);
+	tray.on('double-click', show);
 	// Always expose all three actions immediately, even if the agent is unresponsive.
 	// Refresh the tooltip without a delayed popup stealing focus.
-	appTray.on('right-click', () => {
-		if (appTray && !appTray.isDestroyed() && trayMenu) appTray.popUpContextMenu(trayMenu);
+	tray.on('right-click', () => {
+		if (appTray !== tray || tray.isDestroyed()) return;
+		if (trayMenu) tray.popUpContextMenu(trayMenu);
 		void refreshTrayData();
 	});
 	rebuildMenu();

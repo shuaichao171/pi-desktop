@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useT } from '../i18n';
-import { parseKeys, type ShortcutBinding, type ShortcutScope } from '../shortcuts/bindings';
+import { shortcutFromEvent, shortcutKeycaps, type ShortcutBinding, type ShortcutScope } from '../shortcuts/bindings';
 import { useShortcutBindings } from '../shortcuts/useShortcutBindings';
 import { useBusyInputBehavior } from '../busyInputBehavior';
 import { HoverTooltip } from './HoverTooltip';
@@ -12,20 +12,6 @@ const SCOPES: Array<{ scope: ShortcutScope; labelKey: string }> = [
 	{ scope: 'transcript', labelKey: 'settings.shortcutScopeTranscript' },
 	{ scope: 'composer', labelKey: 'settings.shortcutScopeComposer' },
 ];
-
-const KEY_GLYPHS: Record<string, string> = { ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', Escape: 'Esc', ' ': 'Space' };
-
-/** Splits a 'Ctrl+Shift+X' spec into display keycaps (a trailing '+' key stays intact). */
-function keycaps(keys: string, isMac: boolean): string[] {
-	const parts = keys.split('+').map((part) => part.trim());
-	if (keys.endsWith('+')) parts.splice(parts.length - 2, 2, '+');
-	return parts.filter(Boolean).map((part) => {
-		if (part === 'Ctrl') return isMac ? '⌘' : 'Ctrl';
-		if (part === 'Alt') return isMac ? '⌥' : 'Alt';
-		if (part === 'Shift') return isMac ? '⇧' : 'Shift';
-		return KEY_GLYPHS[part] ?? part;
-	});
-}
 
 /**
  * Settings shortcuts page body (4.3): renders the declarative registry grouped
@@ -42,18 +28,11 @@ export function ShortcutSettings({ isMac }: { isMac: boolean }) {
 	useEffect(() => {
 		if (!capturing) return;
 		const onKeyDown = (event: KeyboardEvent): void => {
+			const spec = shortcutFromEvent(event);
+			if (!spec) return;
 			event.preventDefault();
 			event.stopPropagation();
-			if (event.isComposing || event.keyCode === 229) return;
-			if (event.key === 'Escape') { setCapturing(null); return; }
-			if (event.key === 'Control' || event.key === 'Shift' || event.key === 'Alt' || event.key === 'Meta') return;
-			const parts: string[] = [];
-			if (event.ctrlKey || event.metaKey) parts.push('Ctrl');
-			if (event.altKey) parts.push('Alt');
-			if (event.shiftKey) parts.push('Shift');
-			parts.push(event.key.length === 1 ? event.key.toUpperCase() : event.key);
-			const spec = parts.join('+');
-			if (parseKeys(spec)) setOverride(capturing, spec);
+			if (event.key !== 'Escape') setOverride(capturing, spec);
 			setCapturing(null);
 		};
 		window.addEventListener('keydown', onKeyDown, true);
@@ -61,7 +40,7 @@ export function ShortcutSettings({ isMac }: { isMac: boolean }) {
 	}, [capturing, setOverride]);
 
 	const renderKeys = (keys: string) => keys.trim()
-		? keycaps(keys, isMac).map((cap, index) => <kbd key={index}>{cap}</kbd>)
+		? shortcutKeycaps(keys, isMac).map((cap, index) => <kbd key={index}>{cap}</kbd>)
 		: <span className="pd-shortcut-unassigned">{t('settings.shortcutUnassigned')}</span>;
 
 	const label = (binding: ShortcutBinding): string => {

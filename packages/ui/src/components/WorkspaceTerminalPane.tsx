@@ -3,12 +3,19 @@ import { createPortal } from 'react-dom';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import type { WorkbenchFeaturesBridge, WorkspaceTerminalEvent, WorkspaceTerminalSnapshot } from '@pidesktop/shared/workbenchFeatures';
-import { useChatStore } from '../store';
+import { useChatStore, useChatStoreInstance } from '../store';
 import '@xterm/xterm/css/xterm.css';
 import './workbenchFeatures.css';
 export function WorkspaceTerminalPane({ active }: { active: boolean }) {
+  const store = useChatStoreInstance();
   const cwd = useChatStore(state => state.cwd), bridge = useChatStore(state => state.bridge);
-  const api = bridge as (typeof bridge & WorkbenchFeaturesBridge);
+  const features = bridge as (typeof bridge & WorkbenchFeaturesBridge) | null;
+  const api = typeof features?.getWorkspaceTerminal === 'function' && typeof features.onWorkspaceTerminalEvent === 'function'
+    ? features : null;
+  const isCurrentPane = () => {
+    const state = store.getState();
+    return state.cwd === cwd && state.bridge === bridge;
+  };
   const host = useRef<HTMLDivElement>(null), term = useRef<Terminal | null>(null), fit = useRef<FitAddon | null>(null), snapshot = useRef<WorkspaceTerminalSnapshot | null>(null);
   const [terminal, setTerminal] = useState<WorkspaceTerminalSnapshot | null>(null), [error, setError] = useState(''), [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -20,9 +27,8 @@ export function WorkspaceTerminalPane({ active }: { active: boolean }) {
     // Clipboard reads are asynchronous. A workspace switch or terminal restart
     // must not redirect the pending text (possibly a command) to a new shell.
     void navigator.clipboard.readText().then(text => {
-      const current = useChatStore.getState();
       if (text && generation.current === token && term.current === target && snapshot.current?.id === id &&
-          snapshot.current?.running && current.cwd === cwd && current.bridge === bridge) target.paste(text);
+          snapshot.current?.running && !operation.current && isCurrentPane()) target.paste(text);
     }).catch(() => {});
   };
   useEffect(() => { generation.current++; operation.current = null; setBusy(false); setMenu(null); return () => { generation.current++; }; }, [cwd, api]);
@@ -33,10 +39,13 @@ export function WorkspaceTerminalPane({ active }: { active: boolean }) {
     return () => window.removeEventListener('keydown', onKey, true);
   }, [menu]);
   useEffect(() => {
-    if (!host.current || !api) return;
+    snapshot.current = null;
+    setTerminal(null);
+    setError('');
+    if (!host.current || !api || !cwd) return;
     let alive = true, initialized = false; const waiting: WorkspaceTerminalEvent[] = [];
     const xterm = new Terminal({ cursorBlink: true, scrollback: 1500, fontSize: 13, convertEol: false, allowProposedApi: false, theme: { background: '#14161b', foreground: '#e3e5eb' } });
-    const addon = new FitAddon(); xterm.loadAddon(addon); xterm.open(host.current); term.current = xterm; fit.current = addon; snapshot.current = null; setTerminal(null); setError('');
+    const addon = new FitAddon(); xterm.loadAddon(addon); xterm.open(host.current); term.current = xterm; fit.current = addon;
     // zcode terminal clipboard semantics: Ctrl+C copies when a selection
     // exists and falls through to the PTY (SIGINT) otherwise; Ctrl+V writes
     // the clipboard once — returning false alone does not cancel the native
@@ -64,30 +73,82 @@ export function WorkspaceTerminalPane({ active }: { active: boolean }) {
     };
     const unsubscribe = api.onWorkspaceTerminalEvent(event => { if (event.cwd !== cwd) return; if (initialized) receive(event); else waiting.push(event); });
     void api.getWorkspaceTerminal(cwd).then(value => {
-      if (!alive) return; snapshot.current = value; setTerminal(value);
+      if (!alive || !isCurrentPane()) return;
+      // Live events advance the local cursor while xterm may still be writing the history.
+      snapshot.current = value ? { ...value } : null;
+      setTerminal(value);
       if (value) xterm.write(value.output, () => ack(value.id, value.sequence));
       initialized = true; waiting.forEach(receive);
-    }).catch(reason => { if (alive) setError(String(reason)); });
+      waiting.length = 0;
+      if (snapshot.current?.running) resize();
+    }).catch(reason => {
+      // A failed snapshot has no cursor to resume from. Drop queued events until retry.
+      initialized = true;
+      waiting.length = 0;
+      if (alive && isCurrentPane()) setError(String(reason));
+    });
     let input = Promise.resolve();
     const data = xterm.onData(value => {
-      const current = snapshot.current; if (!current?.running) return;
-      for (let offset = 0; offset < value.length; offset += 16 * 1024) { const chunk = value.slice(offset, offset + 16 * 1024); input = input.then(() => api.writeWorkspaceTerminal({ id: current.id, data: chunk })).catch(reason => { if (alive) setError(String(reason)); }); }
+      const current = snapshot.current;
+      if (!current?.running || operation.current) return;
+      // Keep one paste together: the tail must not be sent if its prefix failed.
+      input = input.then(async () => {
+        for (let offset = 0; offset < value.length;) {
+          if (!alive || !isCurrentPane() || operation.current || snapshot.current !== current || !current.running) return;
+          let end = Math.min(offset + 16 * 1024, value.length);
+          if (end < value.length && /[\uD800-\uDBFF]/.test(value[end - 1]!)) end--;
+          await api.writeWorkspaceTerminal({ id: current.id, data: value.slice(offset, end) });
+          offset = end;
+        }
+      }).catch(reason => { if (alive && isCurrentPane()) setError(String(reason)); });
     });
-    const resize = () => { if (!host.current?.clientWidth || !host.current?.clientHeight) return; addon.fit(); const current = snapshot.current; if (current?.running && xterm.cols >= 10 && xterm.rows >= 2) void api.resizeWorkspaceTerminal({ id: current.id, cols: Math.min(xterm.cols, 500), rows: Math.min(xterm.rows, 300) }).catch(reason => { if (alive) setError(String(reason)); }); };
+    const resize = () => {
+      if (!alive || !isCurrentPane() || !host.current?.clientWidth || !host.current?.clientHeight) return;
+      addon.fit();
+      const current = snapshot.current;
+      if (!current?.running || xterm.cols < 10 || xterm.rows < 2) return;
+      void api.resizeWorkspaceTerminal({ id: current.id, cols: Math.min(xterm.cols, 500), rows: Math.min(xterm.rows, 300) })
+        .catch(reason => { if (alive && isCurrentPane()) setError(String(reason)); });
+    };
     const observer = new ResizeObserver(resize); observer.observe(host.current); resize();
     return () => { alive = false; unsubscribe(); observer.disconnect(); data.dispose(); xterm.dispose(); term.current = null; fit.current = null; };
-  }, [cwd, api, revision]);
+  }, [cwd, api, revision, store]);
   useEffect(() => { if (active) { fit.current?.fit(); term.current?.focus(); } }, [active]);
-  async function start() {
-    if (!api || busy || operation.current) return; const token = generation.current; operation.current = Symbol(); const current = () => generation.current === token && useChatStore.getState().cwd === cwd && useChatStore.getState().bridge === bridge; setBusy(true); setError('');
-    try { fit.current?.fit(); await api.openWorkspaceTerminal({ cwd, cols: Math.max(10, Math.min(term.current?.cols ?? 80, 500)), rows: Math.max(2, Math.min(term.current?.rows ?? 24, 300)) }); if (current()) setRevision(value => value + 1); }
-    catch (reason) { if (current()) setError(String(reason)); } finally { if (current()) { operation.current = null; setBusy(false); } }
+  async function changeTerminal(action: 'start' | 'close') {
+    if (!api || !cwd || busy || operation.current || !isCurrentPane()) return;
+    const token = generation.current;
+    const current = () => generation.current === token && isCurrentPane();
+    operation.current = Symbol();
+    setBusy(true);
+    setError('');
+    try {
+      if (action === 'close') {
+        if (!terminal || terminal.id !== snapshot.current?.id) return;
+        await api.closeWorkspaceTerminal(terminal.id);
+      } else {
+        fit.current?.fit();
+        await api.openWorkspaceTerminal({
+          cwd, cols: Math.max(10, Math.min(term.current?.cols ?? 80, 500)),
+          rows: Math.max(2, Math.min(term.current?.rows ?? 24, 300)),
+        });
+      }
+      if (current()) setRevision(value => value + 1);
+    } catch (reason) {
+      if (current()) setError(String(reason));
+    } finally {
+      if (current()) { operation.current = null; setBusy(false); }
+    }
   }
-  async function close() { if (!api || !terminal || busy || operation.current) return; const token = generation.current; operation.current = Symbol(); const current = () => generation.current === token && useChatStore.getState().cwd === cwd && useChatStore.getState().bridge === bridge; setBusy(true); try { await api.closeWorkspaceTerminal(terminal.id); if (current()) setRevision(value => value + 1); } catch (reason) { if (current()) setError(String(reason)); } finally { if (current()) { operation.current = null; setBusy(false); } } }
   return <section className="pd-terminal-pane" hidden={!active} aria-label="交互终端">
-    <div className="pd-feature-toolbar"><strong>交互终端</strong>{terminal?.running ? <button type="button" disabled={busy} onClick={() => void close()}>终止终端</button> : <button type="button" disabled={busy || !cwd} onClick={() => void start()}>启动终端</button>}<button type="button" onClick={() => term.current?.clear()}>清空显示</button></div>
+    <div className="pd-feature-toolbar">
+      <strong>交互终端</strong>
+      {terminal?.running
+        ? <button type="button" disabled={busy || !api} onClick={() => void changeTerminal('close')}>终止终端</button>
+        : <button type="button" disabled={busy || !cwd || !api} onClick={() => void changeTerminal('start')}>启动终端</button>}
+      <button type="button" onClick={() => term.current?.clear()}>清空显示</button>
+    </div>
     <p className="pd-feature-note" title={terminal?.running ? 'Ctrl+C 中断前台命令' : undefined}>{terminal ? `${terminal.shell} · ${terminal.running ? '运行中' : `已结束 (${terminal.exitCode ?? '—'})`}` : '在当前工作区启动一个交互 Shell。切换面板保持运行，关闭应用会终止它。'}</p>
-    {terminal?.truncated && <p role="status">较早显示已裁剪；进程仍在运行。</p>}{error && <p role="alert" className="pd-workbench-error">{error}</p>}
+    {terminal?.truncated && <p role="status">较早的终端输出已裁剪。</p>}{error && <p role="alert" className="pd-workbench-error">{error}</p>}
     <div className="pd-terminal-screen" ref={host} onContextMenu={event => { event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY }); }} />
     {menu && createPortal(<div className="pd-terminal-menu-backdrop" onPointerDown={() => setMenu(null)} onContextMenu={event => { event.preventDefault(); setMenu(null); }}>
       <div className="pd-terminal-menu" role="menu" style={{ left: Math.min(menu.x, window.innerWidth - 168), top: Math.min(menu.y, window.innerHeight - 108) }} onPointerDown={event => event.stopPropagation()}>

@@ -91,19 +91,55 @@ test('tray refreshes tooltip status on invalidated menu opens or a five-minute f
   assert.equal(reads, 3);
 });
 
+test('an unavailable status keeps the last tooltip but retries on the next menu open', { skip: process.platform !== 'win32' }, async (t) => {
+  t.after(destroyAppTray);
+  const responses = [{ running: true }, null, { running: false }];
+  const tray = createAppTray({ showMainWindow() {}, onOpenSettings() {}, quitApp() {}, getStatus: async () => responses.shift() });
+  await settle();
+  invalidateAppTrayData();
+  tray.emit('right-click');
+  await settle();
+  assert.equal(tray.tooltip, 'Pi Desktop — running');
+  tray.emit('right-click');
+  await settle();
+  assert.equal(tray.tooltip, 'Pi Desktop');
+});
+
+test('menu opens during a stale refresh coalesce into one read of the new status', { skip: process.platform !== 'win32' }, async (t) => {
+  t.after(destroyAppTray);
+  let reads = 0;
+  let resolveStatus;
+  const pending = new Promise((resolve) => { resolveStatus = resolve; });
+  const tray = createAppTray({ showMainWindow() {}, onOpenSettings() {}, quitApp() {},
+    getStatus: async () => ++reads === 1 ? pending : { running: true } });
+  invalidateAppTrayData();
+  tray.emit('right-click');
+  tray.emit('right-click');
+  assert.equal(reads, 1);
+  resolveStatus({ running: false });
+  await settle();
+  assert.equal(reads, 2);
+  assert.equal(tray.tooltip, 'Pi Desktop — running');
+  assert.equal(tray.menus.length, 2);
+});
+
 test('a tray refresh completing after destruction cannot open a menu or replace new tray data', { skip: process.platform !== 'win32' }, async (t) => {
   t.after(destroyAppTray);
   let resolveStatus;
   const pending = new Promise((resolve) => { resolveStatus = resolve; });
-  const old = createAppTray({ showMainWindow() {}, onOpenSettings() {}, quitApp() {}, getStatus: () => pending });
+  let reads = 0;
+  const options = { showMainWindow() {}, onOpenSettings() {}, quitApp() {}, getStatus: async () => ++reads === 1 ? pending : { running: false } };
+  const old = createAppTray(options);
   old.emit('right-click');
   assert.deepEqual(old.menus[0].map((item) => item.label), ['Show window', 'Settings', 'Quit'], 'an unresponsive agent cannot block menu actions');
   destroyAppTray();
-  const current = createAppTray({ showMainWindow() {}, onOpenSettings() {}, quitApp() {}, getStatus: async () => ({ running: false }) });
+  const current = createAppTray(options);
   await settle();
   resolveStatus({ running: true });
   await settle();
   assert.equal(old.menus.length, 1, 'a completed refresh cannot open a delayed popup');
+  old.emit('right-click');
+  assert.equal(current.menus.length, 0, 'an event from the destroyed tray cannot open the replacement menu');
   current.emit('right-click');
   await settle();
   assert.equal(current.tooltip, 'Pi Desktop', 'a stale refresh cannot overwrite the current tooltip');

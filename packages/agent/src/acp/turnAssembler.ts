@@ -34,7 +34,7 @@ export interface PiToolResultMessage {
 	role: 'toolResult';
 	toolCallId: string;
 	toolName: string;
-	content: PiTextContent[];
+	content: (PiTextContent | PiImageContent)[];
 	isError: boolean;
 	timestamp: number;
 }
@@ -49,8 +49,8 @@ export type PiShapedEvent =
 	| { type: 'message_update'; message: PiAssistantMessage; assistantMessageEvent: AssistantEvent }
 	| { type: 'message_end'; message: PiMessage }
 	| { type: 'tool_execution_start'; toolCallId: string; toolName: string; args: Record<string, unknown> }
-	| { type: 'tool_execution_update'; toolCallId: string; toolName: string; args: Record<string, unknown>; partialResult: { content: PiTextContent[] } }
-	| { type: 'tool_execution_end'; toolCallId: string; toolName: string; result: { content: PiTextContent[] }; isError: boolean; repeatCount?: number };
+	| { type: 'tool_execution_update'; toolCallId: string; toolName: string; args: Record<string, unknown>; partialResult: Pick<PiToolResultMessage, 'content'> }
+	| { type: 'tool_execution_end'; toolCallId: string; toolName: string; result: Pick<PiToolResultMessage, 'content'>; isError: boolean; repeatCount?: number };
 
 export interface AssemblerOutput {
 	events: PiShapedEvent[];
@@ -91,39 +91,60 @@ export function contentText(block: AcpContentBlock | undefined): string {
 	return '';
 }
 
-function toolContentText(content: AcpToolCallContent[] | null | undefined): string {
-	if (!Array.isArray(content)) return '';
-	const parts: string[] = [];
-	for (const item of content) {
+type ToolOutput = PiToolResultMessage['content'];
+
+/** A missing display payload (including an exit-code-only update) leaves the
+ * previous result intact. An explicit empty string or content array clears it. */
+function toolOutput(call: AcpToolCall): ToolOutput | undefined {
+	const parts: ToolOutput = [];
+	let length = 0;
+	const appendText = (text: string) => {
+		if (!text || length > MAX_TOOL_TEXT) return;
+		if (length) length += 1; // The newline between displayed text blocks.
+		const shown = capped(text, MAX_TOOL_TEXT - length);
+		const last = parts.at(-1);
+		if (last?.type === 'text') last.text += '\n' + shown;
+		else parts.push({ type: 'text', text: shown });
+		length += text.length;
+	};
+	const content = Array.isArray(call.content) ? call.content : undefined;
+	for (const item of content ?? []) {
 		if (!item || typeof item !== 'object') continue;
-		if (item.type === 'content') parts.push(contentText(item.content));
-		else if (item.type === 'diff') {
+		if (item.type === 'content') {
+			const block = item.content;
+			if (block?.type === 'image' && typeof block.data === 'string' && block.data && typeof block.mimeType === 'string' && block.mimeType) {
+				parts.push({ type: 'image', data: block.data, mimeType: block.mimeType });
+			} else appendText(contentText(block));
+		} else if (item.type === 'diff' && typeof item.newText === 'string') {
 			const added = item.newText.split('\n').length;
-			const removed = item.oldText ? item.oldText.split('\n').length : 0;
-			parts.push(`${item.path}: +${added} -${removed}`);
-		} else if (item.type === 'terminal') parts.push(`[terminal ${item.terminalId}]`);
+			const removed = typeof item.oldText === 'string' && item.oldText ? item.oldText.split('\n').length : 0;
+			appendText(`${item.path}: +${added} -${removed}`);
+		} else if (item.type === 'terminal') appendText(`[terminal ${item.terminalId}]`);
 	}
-	return parts.filter(Boolean).join('\n');
+	if (!length) {
+		const raw = rawOutputText(call.rawOutput);
+		if (!content && raw === undefined) return undefined;
+		if (raw) appendText(raw);
+	}
+	return parts.length ? parts : [{ type: 'text', text: '' }];
 }
 
-function rawOutputText(value: unknown): string {
+function rawOutputText(value: unknown): string | undefined {
 	if (typeof value === 'string') return value;
-	if (!value || typeof value !== 'object') return '';
+	if (!value || typeof value !== 'object') return undefined;
 	const record = value as Record<string, unknown>;
-	for (const key of ['output', 'stdout', 'formatted_output', 'aggregated_output', 'content', 'result']) {
-		if (typeof record[key] === 'string' && record[key]) return record[key] as string;
+	const combined = ['output', 'formatted_output', 'aggregated_output', 'content', 'result'];
+	for (const key of combined) {
+		if (typeof record[key] === 'string' && record[key]) return record[key];
 	}
-	return '';
+	const stdout = typeof record.stdout === 'string' ? record.stdout : '';
+	const stderr = typeof record.stderr === 'string' ? record.stderr : '';
+	if (stdout || stderr) return stdout + (stdout && stderr && !stdout.endsWith('\n') ? '\n' : '') + stderr;
+	return [...combined, 'stdout', 'stderr'].some((key) => record[key] === '') ? '' : undefined;
 }
 
-function capped(text: string): string {
-	return text.length > MAX_TOOL_TEXT ? `${text.slice(0, MAX_TOOL_TEXT)}\n…` : text;
-}
-
-/** Null/omitted output is unchanged; an explicit empty output replaces it. */
-function toolOutputText(call: AcpToolCall): string | undefined {
-	if (call.content == null && call.rawOutput == null) return undefined;
-	return capped(toolContentText(call.content) || rawOutputText(call.rawOutput));
+function capped(text: string, limit = MAX_TOOL_TEXT): string {
+	return text.length > limit ? `${text.slice(0, Math.max(0, limit))}\n…` : text;
 }
 
 function displayPath(cwd: string, path: string): string {
@@ -142,7 +163,7 @@ export function toolCommand(rawInput: unknown): string | undefined {
 	return undefined;
 }
 
-interface OpenTool { name: string; args: Record<string, unknown>; call: AcpToolCall; output: string; priorPrompt?: boolean }
+interface OpenTool { name: string; args: Record<string, unknown>; call: AcpToolCall; output: ToolOutput; displayedRaw?: unknown; priorPrompt?: boolean }
 
 export class AcpTurnAssembler {
 	private readonly cwd: string;
@@ -224,7 +245,10 @@ export class AcpTurnAssembler {
 			: stopReason === 'max_tokens' ? 'length'
 			: stopReason === 'refusal' || stopReason === 'error' ? 'error' : 'stop';
 		const message = stopReason === 'refusal' ? (errorMessage ?? 'Agent 拒绝了此请求') : errorMessage;
-		for (const [id, tool] of this.tools) this.endTool(out, id, tool, stopReason === 'cancelled' ? '已取消' : '未完成', true);
+		for (const [id, tool] of this.tools) {
+			const status = stopReason === 'cancelled' ? '已取消' : '未完成';
+			this.endTool(out, id, tool, true, undefined, status);
+		}
 		this.tools.clear();
 		if (this.assistant || reason === 'error') {
 			this.ensureAssistant(out);
@@ -294,21 +318,20 @@ export class AcpTurnAssembler {
 		const message = this.ensureAssistant(out);
 		message.content.push({ type: 'toolCall', id: call.toolCallId, name, arguments: args });
 		this.closeAssistant(out, 'toolUse');
-		this.tools.set(call.toolCallId, { name, args, call, output: toolOutputText(call) ?? '' });
+		this.tools.set(call.toolCallId, { name, args, call, output: [] });
 		out.events.push({ type: 'tool_execution_start', toolCallId: call.toolCallId, toolName: name, args });
-		if (call.status === 'completed' || call.status === 'failed') this.updateTool(out, call);
+		this.updateTool(out, call);
 	}
 
 	private updateTool(out: AssemblerOutput, call: AcpToolCall): void {
 		if (typeof call.toolCallId !== 'string' || !call.toolCallId) return;
-		let tool = this.tools.get(call.toolCallId);
+		const tool = this.tools.get(call.toolCallId);
 		if (!tool) {
 			// A late update for a call that already ended changes nothing.
 			if (this.ended.has(call.toolCallId)) return;
 			// Some agents send an update for a call they never announced.
-			this.startTool(out, { ...call, status: 'in_progress' });
-			tool = this.tools.get(call.toolCallId);
-			if (!tool) return;
+			this.startTool(out, call);
+			return;
 		}
 		// Updates are partial snapshots: a status-only completion must retain
 		// output already received. Null raw values also mean "unchanged" in ACP.
@@ -320,15 +343,18 @@ export class AcpTurnAssembler {
 		};
 		// Select from this update before falling back: older content must not
 		// shadow newer rawOutput (or vice versa), including status-only finishes.
-		const output = toolOutputText(call);
-		const text = tool.output = output ?? tool.output;
+		const output = toolOutput(call);
+		if (output) {
+			tool.output = output;
+			tool.displayedRaw = call.rawOutput;
+		}
 		if (call.status === 'completed' || call.status === 'failed') {
 			const failed = call.status === 'failed';
-			this.endTool(out, call.toolCallId, tool, text || (failed ? '执行失败' : ''), failed, this.observeRepeat(tool, failed));
+			this.endTool(out, call.toolCallId, tool, failed, this.observeRepeat(tool, failed));
 			this.tools.delete(call.toolCallId);
 			return;
 		}
-		if (text || output !== undefined) out.events.push({ type: 'tool_execution_update', toolCallId: call.toolCallId, toolName: tool.name, args: tool.args, partialResult: { content: [{ type: 'text', text }] } });
+		if (output) out.events.push({ type: 'tool_execution_update', toolCallId: call.toolCallId, toolName: tool.name, args: tool.args, partialResult: { content: output } });
 	}
 
 	private observeRepeat(tool: OpenTool, failed: boolean): number | undefined {
@@ -340,13 +366,24 @@ export class AcpTurnAssembler {
 			return;
 		}
 		const command = toolCommand(rawInput);
-		return this.repeats.observe(tool.name, command ? { rawInput, command } : rawInput, [rawOutput, content], failed);
+		// A metadata-only completion must not hide differences beyond the preview cap.
+		const result = tool.displayedRaw != null && tool.displayedRaw !== rawOutput ? [rawOutput, content, tool.displayedRaw] : [rawOutput, content];
+		return this.repeats.observe(tool.name, command ? { rawInput, command } : rawInput, result, failed);
 	}
 
-	private endTool(out: AssemblerOutput, id: string, tool: OpenTool, text: string, isError: boolean, repeatCount?: number): void {
+	private endTool(out: AssemblerOutput, id: string, tool: OpenTool, isError: boolean, repeatCount?: number, status?: string): void {
 		this.ended.add(id);
 		if (this.ended.size > MAX_ENDED_TOOLS) this.ended.delete(this.ended.values().next().value!);
-		const result = { content: [{ type: 'text' as const, text }] };
+		let content = tool.output;
+		if (!content.length || (content.length === 1 && content[0]?.type === 'text' && !content[0].text)) {
+			content = [{ type: 'text', text: status ?? (isError ? '执行失败' : '') }];
+		} else if (status) {
+			const first = content[0];
+			content = first?.type === 'text'
+				? [{ type: 'text', text: capped(`${status}\n${first.text}`) }, ...content.slice(1)]
+				: [{ type: 'text', text: status }, ...content];
+		}
+		const result = { content };
 		out.events.push({ type: 'tool_execution_end', toolCallId: id, toolName: tool.name, result, isError, ...(repeatCount ? { repeatCount } : {}) });
 		out.persist.push({ role: 'toolResult', toolCallId: id, toolName: tool.name, content: result.content, isError, timestamp: Date.now() });
 	}

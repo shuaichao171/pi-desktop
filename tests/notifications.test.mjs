@@ -39,7 +39,7 @@ test('assistant errors survive a final idle status and notification clicks retai
   assert.match(notifications[0].options.title, /Task failed/);
   assert.equal(notifications[0].options.body, 'Provider quota exhausted');
   notifications[0].emit('click');
-  assert.deepEqual(revealed, [['/sessions/task.jsonl', '/work/project']]);
+  assert.deepEqual(revealed, [['/sessions/task.jsonl', '/work/project', null]]);
   emit({ type: 'status', status: 'busy' });
   emit({ type: 'status', status: 'idle' });
   assert.match(notifications[1].options.title, /Task finished/);
@@ -53,7 +53,7 @@ test('automation notifications reveal their own workspace and cancelled runs sta
   const run = { status: 'succeeded', summary: 'Done', error: null, sessionPath: '/sessions/automation.jsonl' };
   notifier.handleAutomationRun(run, 'Review', '/work/other');
   notifications[0].emit('click');
-  assert.deepEqual(revealed, [[run.sessionPath, '/work/other']]);
+  assert.deepEqual(revealed, [[run.sessionPath, '/work/other', null]]);
   notifier.handleAutomationRun({ ...run, status: 'cancelled' }, 'Review', '/work/other');
   assert.equal(notifications.length, 1);
 });
@@ -81,6 +81,50 @@ test('switching from a running conversation to an idle one is not a task complet
   assert.equal(notifications.length, 1);
 });
 
+test('a session reset clears the previous task even before the next ready event', () => {
+  notifications.length = 0;
+  const notifier = createDesktopNotifier({ settingsPath: () => '', getMainWindow: () => null, revealSession() {} });
+  const emit = (event) => notifier.handleAgentEvent({ event }, '/sessions/previous.jsonl');
+  emit({ type: 'status', status: 'busy' });
+  emit({ type: 'reset', cwd: '/work/next' });
+  emit({ type: 'status', status: 'starting' });
+  emit({ type: 'status', status: 'error', message: 'Could not initialize workspace' });
+  assert.equal(notifications.length, 0);
+});
+
+test('a cancelled turn stays silent and a failed turn without assistant output never reports success', () => {
+  notifications.length = 0;
+  const notifier = createDesktopNotifier({ settingsPath: () => '', getMainWindow: () => null, revealSession() {} });
+  const emit = (event) => notifier.handleAgentEvent({ event }, '/sessions/task.jsonl');
+  const finish = (status) => {
+    emit({ type: 'status', status: 'busy' });
+    emit({ type: 'run', run: { status } });
+    if (status === 'failed') emit({ type: 'error', message: 'Provider unavailable' });
+    emit({ type: 'ready', resync: true });
+    emit({ type: 'status', status: 'idle' });
+  };
+  finish('cancelled');
+  assert.equal(notifications.length, 0);
+  finish('failed');
+  assert.match(notifications[0].options.title, /Task failed/);
+  assert.equal(notifications[0].options.body, 'Provider unavailable');
+  finish('interrupted');
+  assert.match(notifications[1].options.title, /Task failed/);
+  finish('completed');
+  assert.match(notifications[2].options.title, /Task finished/);
+});
+
+test('an unsaved scoped request cannot redirect to an unrelated foreground conversation', () => {
+  notifications.length = 0;
+  const revealed = [];
+  const notifier = createDesktopNotifier({ settingsPath: () => '', getMainWindow: () => null,
+    revealSession: (...args) => revealed.push(args) });
+  notifier.handleInputRequest({ id: 'q', kind: 'input', title: 'Name?',
+    scope: { cwd: '/work/other', sessionPath: null, sessionId: 'unsaved' } }, '/sessions/main.jsonl', '/work/main');
+  notifications[0].emit('click');
+  assert.deepEqual(revealed, []);
+});
+
 test('approvals and questions notify once while unfocused; notices and focused windows stay silent', () => {
   const revealed = [];
   let focused = false;
@@ -96,7 +140,7 @@ test('approvals and questions notify once while unfocused; notices and focused w
   assert.match(notifications[0].options.title, /Approval needed/);
   assert.equal(notifications[0].options.body, 'Run npm test? — bash');
   notifications[0].emit('click');
-  assert.deepEqual(revealed, [['/sessions/s.jsonl', '/work/p']]);
+  assert.deepEqual(revealed, [['/sessions/s.jsonl', '/work/p', win]]);
   notifier.handleInputRequest({ id: 'q1', kind: 'select', title: 'Pick a branch', options: ['a'] }, null);
   assert.match(notifications[1].options.title, /Input needed/);
   focused = true;

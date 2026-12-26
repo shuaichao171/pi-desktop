@@ -25,11 +25,11 @@ registerHooks({
 });
 const { createKeepAwakeController } = await import('../packages/desktop/src/main/keepAwake.ts');
 
-function freshController() {
+function freshController(overrides = {}) {
   started.length = 0;
   stopped.length = 0;
   settings = { keepAwakeWhileRunning: false };
-  return createKeepAwakeController({ settingsPath: () => 'test-settings.json', log: () => {} });
+  return createKeepAwakeController({ settingsPath: () => 'test-settings.json', log: () => {}, ...overrides });
 }
 
 test('no blocker while the preference is off, even with active work', () => {
@@ -65,7 +65,7 @@ test('automation activity alone holds the blocker and toggling the preference re
 });
 
 test('a stop failure on an already-invalid id never wedges the controller', () => {
-  const controller = freshController();
+  const controller = freshController({ startBlocker: () => 42 });
   settings = { keepAwakeWhileRunning: true };
   controller.setAgentBusy(true);
   controller.setAgentBusy(false);
@@ -74,6 +74,35 @@ test('a stop failure on an already-invalid id never wedges the controller', () =
   assert.equal(controller.isBlocking(), true);
   controller.dispose();
   assert.equal(controller.isBlocking(), false);
+});
+
+test('late agent and automation callbacks cannot restart a disposed blocker', () => {
+  const controller = freshController();
+  settings = { keepAwakeWhileRunning: true };
+  controller.setAgentBusy(true);
+  controller.dispose();
+  controller.setAutomationActive(true);
+  controller.setAgentBusy(true);
+  controller.settingsChanged();
+  assert.equal(controller.isBlocking(), false);
+  controller.dispose();
+  assert.deepEqual(started, [1]);
+  assert.deepEqual(stopped, [1]);
+});
+
+test('a blocker start failure cannot interrupt agent events or prevent a later retry', () => {
+  let attempts = 0;
+  const controller = freshController({ startBlocker() {
+    if (++attempts === 1) throw new Error('Power manager unavailable');
+    return 5;
+  } });
+  settings = { keepAwakeWhileRunning: true };
+  assert.doesNotThrow(() => controller.setAgentBusy(true));
+  assert.equal(controller.isBlocking(), false);
+  controller.settingsChanged();
+  assert.equal(controller.isBlocking(), true);
+  controller.dispose();
+  assert.deepEqual(stopped, [5]);
 });
 
 test('repeated transitions do not churn the blocker', () => {

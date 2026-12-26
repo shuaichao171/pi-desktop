@@ -14,8 +14,9 @@ const source = typescript.transpileModule(readFileSync(new URL('../packages/ui/s
   compilerOptions: { module: typescript.ModuleKind.CommonJS, jsx: typescript.JsxEmit.ReactJSX, target: typescript.ScriptTarget.ES2022 },
 }).outputText;
 
-function mountShell(storage, chatState = { appInfo: { platform: 'win32' } }) {
+function mountShell(storage, chatState = { appInfo: { platform: 'win32' } }, navigation = {}) {
   const effects = [];
+  const keydowns = [];
   const state = [];
   const styles = new Map();
   const document = { documentElement: { dataset: {}, style: {
@@ -23,7 +24,8 @@ function mountShell(storage, chatState = { appInfo: { platform: 'win32' } }) {
   } }, querySelector: () => null, hasFocus: () => false };
   const context = {
     exports: {}, document, URLSearchParams, navigator: { userAgent: 'Windows' }, localStorage: storage,
-    window: { location: { search: '' }, localStorage: storage, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }), addEventListener() {}, removeEventListener() {} },
+    window: { location: { search: '' }, localStorage: storage, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener(type, listener) { if (type === 'keydown') keydowns.push(listener); }, removeEventListener() {} },
     require: (specifier) => {
       if (specifier === 'react') return {
         useEffect: (callback) => effects.push(callback), useLayoutEffect: (callback) => effects.push(callback),
@@ -40,11 +42,14 @@ function mountShell(storage, chatState = { appInfo: { platform: 'win32' } }) {
       if (specifier === './splitPaneRegions') return { useSplitPaneRegions: () => ({ paneIds: [], hostRef: { current: null } }), SPLIT_PANE_OPENED_EVENT: 'pi-split-pane-opened' };
       if (specifier === './useSideChats') return { useSideChats: () => ({ sideChats: [], sideChatRequest: null, openSideChat() {} }) };
       if (specifier === '../useInterruptedRunResume') return { useInterruptedRunResume: () => {} };
-      if (specifier === '../useSessionNavigation') return { useSessionNavigation: () => ({}) };
+      if (specifier === '../useSessionNavigation') return { useSessionNavigation: () => navigation };
       if (specifier === '../sidebarSections') return { useSidebarSectionVisible: () => true };
       if (specifier === './useSidebarPeek') return { useSidebarPeek: () => ({ peekView: null, closePeek() {}, onRailActivate() {}, surfaceFor: () => ({ active: false }) }) };
       if (specifier === '../workbenchReading') return workbenchReading;
-      if (specifier === '../shortcuts/bindings') return shortcutBindings;
+      if (specifier === '../shortcuts/bindings') return {
+        ...shortcutBindings,
+        bindingKeysFor: id => shortcutBindings.bindingKeysFor(id, JSON.parse(storage.getItem(shortcutBindings.SHORTCUT_STORAGE_KEY) ?? '{}')),
+      };
       if (specifier === '../taskNotificationSound') return taskNotificationSound;
       if (specifier === './ExtensionDialogHost') return { ExtensionDialogHost: 'ExtensionDialogHost', useExtensionRequestPending: () => false, useAnyExtensionRequestPending: () => false };
       if (specifier === '../resultFilePressRescue') return { installResultFilePressRescue: () => {} };
@@ -64,8 +69,30 @@ function mountShell(storage, chatState = { appInfo: { platform: 'win32' } }) {
   context.exports.AppShell();
   const cleanups = effects.map((effect) => effect());
   for (const cleanup of cleanups) if (typeof cleanup === 'function') cleanup();
-  return { state, theme: document.documentElement.dataset.theme, styles };
+  return { state, theme: document.documentElement.dataset.theme, styles, keydowns };
 }
+
+test('history navigation honors rebound modifiers and leaves IME and consumed keys alone', () => {
+  const overrides = { historyBack: 'Ctrl+Shift+U', historyForward: 'Alt+ArrowRight' };
+  const calls = [];
+  const { keydowns } = mountShell({
+    getItem: key => key === shortcutBindings.SHORTCUT_STORAGE_KEY ? JSON.stringify(overrides) : null, setItem() {},
+  }, undefined, { goBack: () => calls.push('back'), goForward: () => calls.push('forward') });
+  function press(keys) {
+    const event = { ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; }, ...keys };
+    for (const listener of keydowns) listener(event);
+    return event.defaultPrevented;
+  }
+  const back = { ctrlKey: true, shiftKey: true, key: 'U' };
+  assert.equal(press({ ...back, isComposing: true }), false);
+  assert.equal(press({ ...back, keyCode: 229 }), false);
+  press({ ...back, defaultPrevented: true });
+  assert.equal(press({ ctrlKey: true, key: '[' }), false);
+  assert.equal(press(back), true);
+  assert.equal(press({ altKey: true, key: 'ArrowRight' }), true);
+  assert.deepEqual(calls, ['back', 'forward']);
+});
 
 test('AppShell remains mountable when preference storage is blocked or full', () => {
   const unavailable = () => { throw new DOMException('Storage is blocked', 'SecurityError'); };

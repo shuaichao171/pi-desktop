@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { readShortcutOverrides, writeShortcutOverrides, SHORTCUT_BINDINGS } from './bindings';
+import { readShortcutOverrides, writeShortcutOverrides, SHORTCUT_BINDINGS, SHORTCUT_STORAGE_KEY } from './bindings';
 import { findShortcutConflicts } from './conflicts';
 
 /**
@@ -12,20 +12,19 @@ export function useShortcutBindings() {
 
 	useEffect(() => {
 		const onStorage = (event: StorageEvent): void => {
-			if (event.key === null || event.key === 'pi-desktop.shortcuts.v1') setOverrides(readShortcutOverrides());
+			if (event.key === null || event.key === SHORTCUT_STORAGE_KEY) setOverrides(readShortcutOverrides());
 		};
 		window.addEventListener('storage', onStorage);
 		return () => window.removeEventListener('storage', onStorage);
 	}, []);
 
 	const setOverride = useCallback((id: string, keys: string | null) => {
-		setOverrides((current) => {
-			const next = { ...current };
-			if (keys === null) delete next[id];
-			else next[id] = keys;
-			writeShortcutOverrides(next);
-			return next;
-		});
+		// Another window's storage event may still be queued. Edit only this binding.
+		const next = readShortcutOverrides();
+		if (keys === null) delete next[id];
+		else next[id] = keys;
+		writeShortcutOverrides(next);
+		setOverrides(next);
 	}, []);
 
 	const resetAll = useCallback(() => {

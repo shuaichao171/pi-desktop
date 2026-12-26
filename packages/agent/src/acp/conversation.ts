@@ -568,6 +568,12 @@ export class AcpConversation {
 		this.connection = connection;
 		this.codexChildren?.clear();
 		this.restoringSettings = true;
+		// A replacement process may expose a different catalog or no models at all.
+		// Clear the old labels before accepting any settings replayed during load.
+		this.modelOptionId = null;
+		this.currentModel = null;
+		this.models = [];
+		this.assembler.model = this.config.displayName;
 		try {
 			this.initialize = await connection.request<AcpInitializeResult>('initialize', {
 				protocolVersion: ACP_PROTOCOL_VERSION,
@@ -605,7 +611,7 @@ export class AcpConversation {
 				options: { ...Object.fromEntries(this.options.map((option) => [option.id, option.currentValue])), ...saved?.options },
 			});
 			this.restoringSettings = false;
-			if (this.models.length) this.publishModels();
+			this.publishModels();
 			this.hooks.onConfigOptions(this.options);
 		} catch (error) {
 			this.connection = null;
@@ -634,16 +640,16 @@ export class AcpConversation {
 			? models.availableModels.filter((model) => model && typeof model.modelId === 'string')
 				.map((model) => ({ id: model.modelId, name: model.name || model.modelId, ...(model.description ? { description: model.description } : {}) }))
 			: null;
-		if (variantList) this.hooks.onVariantModels?.(variantList);
-		if (Array.isArray(session.configOptions) && this.applyConfigOptions(session.configOptions)) return;
-		this.modelOptionId = null;
-		if (variantList) {
+		this.hooks.onVariantModels?.(variantList ?? []);
+		// A select for effort or mode alone does not supersede session.models.
+		// Only a model option (including one replayed during load) takes precedence.
+		if (variantList && !this.modelOptionId) {
 			const current = typeof models!.currentModelId === 'string' ? models!.currentModelId : null;
 			if (current) this.assembler.model = current;
 			this.models = variantList;
 			this.currentModel = current;
-			this.publishModels();
 		}
+		if (Array.isArray(session.configOptions) && this.applyConfigOptions(session.configOptions)) return;
 		this.publishOptions([]);
 	}
 

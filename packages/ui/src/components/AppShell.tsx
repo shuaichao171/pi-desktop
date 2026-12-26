@@ -286,7 +286,7 @@ export function AppShell() {
 
 	useEffect(() => {
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey)) return;
+			if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
 			const direction = matchesShortcut(event, bindingKeysFor('historyBack')) ? 'back' : matchesShortcut(event, bindingKeysFor('historyForward')) ? 'forward' : null;
 			if (!direction || hasBlockingModal()) return;
 			event.preventDefault();

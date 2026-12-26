@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
-import { registerHooks } from 'node:module';
+import { readFileSync } from 'node:fs';
+import { createRequire, registerHooks } from 'node:module';
 import { test } from 'node:test';
+import vm from 'node:vm';
+import { compilePanel } from './helpers/settings-panel.mjs';
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -10,7 +13,8 @@ registerHooks({
 });
 
 test('shortcut registry parsing, matching and conflicts (4.3)', async (t) => {
-  const { parseKeys, matchesShortcut, bindingKeysFor, readShortcutOverrides, writeShortcutOverrides, SHORTCUT_BINDINGS } = await import('../packages/ui/src/shortcuts/bindings.ts');
+  const bindings = await import('../packages/ui/src/shortcuts/bindings.ts');
+  const { parseKeys, matchesShortcut, shortcutFromEvent, bindingKeysFor, readShortcutOverrides, writeShortcutOverrides, SHORTCUT_BINDINGS } = bindings;
   const { findShortcutConflicts, isShortcutTaken } = await import('../packages/ui/src/shortcuts/conflicts.ts');
 
   await t.test('parseKeys handles modifiers, aliases and rejects empty specs', () => {
@@ -37,6 +41,53 @@ test('shortcut registry parsing, matching and conflicts (4.3)', async (t) => {
 
   await t.test('registry defaults are conflict-free', () => {
     assert.deepEqual(findShortcutConflicts({}), []);
+  });
+
+  await t.test('captured plus, space and punctuation keys round trip through the matcher', () => {
+    const ctrl = { ctrlKey: true, metaKey: false, shiftKey: false, altKey: false };
+    for (const [event, spec] of [
+      [{ ...ctrl, key: '+', shiftKey: true }, 'Ctrl+Shift++'],
+      [{ ...ctrl, key: ' ' }, 'Ctrl+Space'],
+      [{ ...ctrl, key: 'Spacebar' }, 'Ctrl+Space'],
+      [{ ...ctrl, key: ']', code: 'BracketLeft' }, 'Ctrl+]'],
+      [{ ...ctrl, key: '{', code: 'BracketLeft', shiftKey: true }, 'Ctrl+Shift+['],
+      [{ ...ctrl, key: 'Dead', code: 'Backquote' }, 'Ctrl+`'],
+    ]) {
+      assert.equal(matchesShortcut(event, spec), true, spec);
+      assert.equal(shortcutFromEvent(event), spec);
+    }
+    assert.equal(parseKeys('Ctrl+U+K'), null);
+  });
+
+  await t.test('IME, AltGraph and plain text entry never trigger window commands', () => {
+    const ctrl = { ctrlKey: true, metaKey: false, shiftKey: false, altKey: false, key: 'k' };
+    for (const event of [{ ...ctrl, isComposing: true }, { ...ctrl, keyCode: 229 },
+      { ...ctrl, altKey: true, getModifierState: key => key === 'AltGraph' }]) {
+      assert.equal(matchesShortcut(event, event.altKey ? 'Ctrl+Alt+K' : 'Ctrl+K'), false);
+      assert.equal(shortcutFromEvent(event), null);
+    }
+    const typing = { ...ctrl, ctrlKey: false, target: { closest: () => ({}) } };
+    assert.equal(matchesShortcut(typing, 'K'), false);
+    assert.equal(matchesShortcut({ ...typing, key: 'Escape' }, 'Escape'), true);
+    assert.equal(matchesShortcut({ ...typing, target: null }, 'K'), true);
+    assert.equal(matchesShortcut({ ...typing, altKey: true, getModifierState: key => key === 'AltGraph', key: 'ArrowUp' }, 'Alt+ArrowUp'), true);
+  });
+
+  await t.test('conflicts use the same modifier aliases, order and case as the matcher', () => {
+    const spec = 'Shift + Cmd + p';
+    assert.equal(isShortcutTaken('search', spec), true);
+    assert.deepEqual(findShortcutConflicts({ search: spec }), [{ keys: 'ctrl+shift+p', ids: ['search', 'commandPalette'] }]);
+  });
+
+  await t.test('history tooltips display the configured keys on Windows and macOS', () => {
+    const mount = compilePanel('HistoryNavigation');
+    const overrides = { historyBack: 'Ctrl+Shift+U', historyForward: 'Alt+ArrowRight' };
+    for (const [platform, expected] of [['win32', ['Ctrl+Shift+U', 'Alt+ArrowRight']], ['darwin', ['⌘⇧U', '⌥→']]]) {
+      const render = mount({ appInfo: { platform } }, {
+        '../shortcuts/bindings': { ...bindings, bindingKeysFor: id => bindingKeysFor(id, overrides) },
+      });
+      assert.deepEqual(render().map(node => node.props.shortcut).filter(Boolean), expected);
+    }
   });
 
   await t.test('new session, project and terminal shortcuts support user overrides and keyboard layouts', () => {
@@ -85,6 +136,52 @@ test('shortcut registry parsing, matching and conflicts (4.3)', async (t) => {
     assert.deepEqual([...conflicts[0].ids].sort(), ['search', 'toggleSidebar']);
     assert.equal(isShortcutTaken('search', 'Ctrl+K', overrides), false);
     assert.equal(isShortcutTaken('historyBack', 'Ctrl+B', overrides), true);
+  });
+
+  await t.test('invalid and fixed overrides are ignored and failed writes remain effective until storage changes', () => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    let raw = JSON.stringify({ stopGeneration: 'Ctrl+Z', search: 'Ctrl+G', oldAction: 'F1', historyBack: 'Ctrl+U+K' });
+    const storage = { getItem: () => raw, setItem() { throw new Error('storage full'); } };
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage });
+    try {
+      assert.deepEqual(readShortcutOverrides(), { search: 'Ctrl+G' });
+      assert.equal(bindingKeysFor('stopGeneration'), 'Escape');
+      writeShortcutOverrides({ search: 'Ctrl+H' });
+      assert.equal(bindingKeysFor('search'), 'Ctrl+H');
+      writeShortcutOverrides({});
+      assert.equal(bindingKeysFor('search'), 'Ctrl+K');
+      raw = JSON.stringify({ search: 'Alt+F' });
+      assert.equal(bindingKeysFor('search'), 'Alt+F');
+    } finally {
+      if (previous) Object.defineProperty(globalThis, 'localStorage', previous);
+      else delete globalThis.localStorage;
+    }
+  });
+
+  await t.test('editing one binding preserves another window’s change before the storage event arrives', () => {
+    const ts = createRequire(new URL('../packages/ui/package.json', import.meta.url))('typescript');
+    const source = ts.transpileModule(readFileSync(new URL('../packages/ui/src/shortcuts/useShortcutBindings.ts', import.meta.url), 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    let stored = {};
+    const exports = {};
+    vm.runInNewContext(source, { exports, require: id => {
+      if (id === 'react') return {
+        useEffect() {}, useCallback: cb => cb, useState(initial) {
+          let value = initial();
+          return [value, update => { value = typeof update === 'function' ? update(value) : update; }];
+        },
+      };
+      if (id === './bindings') return { ...bindings, readShortcutOverrides: () => ({ ...stored }), writeShortcutOverrides: value => { stored = { ...value }; } };
+      return { findShortcutConflicts };
+    } });
+    const local = exports.useShortcutBindings();
+    stored = { search: 'Alt+S' };
+    local.setOverride('historyBack', 'Ctrl+Shift+U');
+    assert.deepEqual(stored, { search: 'Alt+S', historyBack: 'Ctrl+Shift+U' });
+    stored.search = 'Ctrl+G';
+    local.setOverride('historyBack', null);
+    assert.deepEqual(stored, { search: 'Ctrl+G' });
   });
 
   await t.test('composer entries never collide with window-level bindings', () => {

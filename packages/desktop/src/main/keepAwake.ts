@@ -34,6 +34,7 @@ export function createKeepAwakeController(options: KeepAwakeControllerOptions): 
 	const log = options.log ?? ((message: string) => console.log(message));
 	let agentBusy = false;
 	let automationActive = false;
+	let disposed = false;
 	let blockerId: number | null = null;
 
 	const readPreference = (): boolean => {
@@ -47,9 +48,15 @@ export function createKeepAwakeController(options: KeepAwakeControllerOptions): 
 	};
 
 	const reconcile = (): void => {
-		const shouldBlock = readPreference() && (agentBusy || automationActive);
+		const shouldBlock = !disposed && (agentBusy || automationActive) && readPreference();
 		if (shouldBlock && blockerId === null) {
-			blockerId = startBlocker();
+			try {
+				blockerId = startBlocker();
+			} catch (error) {
+				// A platform failure must not interrupt agent or automation events.
+				log(`[keep-awake] powerSaveBlocker start failed: ${String(error)}`);
+				return;
+			}
 			log(`[keep-awake] powerSaveBlocker started id=${blockerId}`);
 		} else if (!shouldBlock && blockerId !== null) {
 			const stopped = blockerId;
@@ -81,8 +88,8 @@ export function createKeepAwakeController(options: KeepAwakeControllerOptions): 
 			return blockerId !== null;
 		},
 		dispose(): void {
-			agentBusy = false;
-			automationActive = false;
+			// Agent and automation callbacks can still arrive during shutdown.
+			disposed = true;
 			reconcile();
 		},
 	};
