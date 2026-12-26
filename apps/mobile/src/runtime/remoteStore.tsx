@@ -72,6 +72,14 @@ function samePromptScope(scope: UiInputQueueScope, target: UiNewSessionReceipt):
   return scope.sessionId === target.sessionId && scope.cwd === target.cwd && scope.sessionPath === target.sessionPath;
 }
 
+function firstPromptSettingsKey({ agentId, model, thinkingLevel, agentOptions = {} }: NewConversationSettings): string {
+  // Restoring the same choices in a different order must reuse the original input ID.
+  return JSON.stringify([
+    agentId, model?.provider, model?.id, thinkingLevel,
+    Object.keys(agentOptions).sort().map(key => [key, agentOptions[key]]),
+  ]);
+}
+
 interface FirstPrompt {
   readonly text: string;
   readonly attachments?: UiAttachment[];
@@ -725,7 +733,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       checkHost();
       if (attempt.pending && (attempt.pending.environmentId !== activeEnvId
         || (input.receipt && !samePromptScope(attempt.pending.scope, input.receipt)))) throw new Error(t('chat.sessionChanged'));
-      const settingsKey = JSON.stringify(settings);
+      const settingsKey = firstPromptSettingsKey(settings);
       if (attempt.pending && attempt.firstSettings !== undefined && attempt.firstSettings !== settingsKey) {
         throw new Error(t('chat.pendingSettingsChanged'));
       }

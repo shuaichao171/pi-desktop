@@ -1,6 +1,6 @@
 import type { UiAttachment } from '@pidesktop/shared';
 import type { InputFeatureBridge, UiInputScope, UiStoredAttachment } from '../../shared/src/inputFeatures';
-import type { ComposerDraft } from './composerDrafts';
+import { mergeDraftAttachments, type ComposerDraft } from './composerDrafts.ts';
 import { translate } from './i18n.ts';
 
 const DRAFT_PREFIX = 'pi-desktop:draft:';
@@ -26,11 +26,39 @@ export function forgetDeletedDrafts(paths: ReadonlySet<string>, forgetLive?: (ma
 }
 
 type DraftWrite = { draft: ComposerDraft; moveId?: string };
-type Entry = { version: number; refs: WeakMap<UiAttachment, string>; loading?: Promise<{ draft: ComposerDraft; missing: UiStoredAttachment[] }>; requested?: DraftWrite; saving?: Promise<void> };
+type Entry = { version: number; committedIds: string[]; refs: WeakMap<UiAttachment, string>; loading?: Promise<{ draft: ComposerDraft; missing: UiStoredAttachment[] }>; requested?: DraftWrite; saving?: Promise<void> };
+
+// Immutable content identities survive a bridge change. Never reuse these for
+// writes: authorization and temporary ownership remain scoped to entry.refs.
+const contentIds = new WeakMap<UiAttachment, string>();
+type DraftFiles = { attachments: UiAttachment[]; missing: UiStoredAttachment[] };
+
+/** Replay only unsaved local additions/removals on the replacement host's
+ * snapshot. Consume occurrences individually: repeated uploads are allowed. */
+export function recoverDraftFiles(saved: DraftFiles, local: DraftFiles, previous?: string[]): DraftFiles {
+	if (!previous) return { attachments: mergeDraftAttachments(saved.attachments, local.attachments), missing: saved.missing };
+	const consume = (ids: string[], id?: string) => {
+		const index = id ? ids.indexOf(id) : -1;
+		if (index < 0) return false;
+		ids.splice(index, 1);
+		return true;
+	};
+	const removed = [...previous];
+	const added = local.attachments.filter(file => !consume(removed, contentIds.get(file)));
+	for (const ref of local.missing) consume(removed, ref.id);
+	const retained = saved.attachments.filter(file => !consume(removed, contentIds.get(file)));
+	const missing = saved.missing.filter(ref => !consume(removed, ref.id));
+	// A lost save acknowledgment may have committed a staged addition already.
+	const incoming = retained.map(file => contentIds.get(file)!).filter(Boolean);
+	for (const id of previous) consume(incoming, id);
+	return { attachments: mergeDraftAttachments(retained, added.filter(file => !consume(incoming, contentIds.get(file)))), missing };
+}
+
 export class PersistedComposerDrafts {
 	private readonly entries = new Map<string, Entry>();
 	private readonly bridge: InputFeatureBridge;
 	constructor(bridge: InputFeatureBridge) { this.bridge = bridge; }
+	committedIds(key: string): string[] | undefined { return this.entries.get(key)?.committedIds; }
 	/** The host removed the staged transcript, including its draft owner. */
 	forget(scope: UiInputScope): void { this.entries.delete(draftStorageKey(scope.cwd, scope.sessionPath)); }
 	forgetMatching(matches: (key: string) => boolean): void {
@@ -39,7 +67,7 @@ export class PersistedComposerDrafts {
 	private entry(scope: UiInputScope): Entry {
 		const key = draftStorageKey(scope.cwd, scope.sessionPath);
 		let entry = this.entries.get(key);
-		if (!entry) { entry = { version: 0, refs: new WeakMap() }; this.entries.set(key, entry); }
+		if (!entry) { entry = { version: 0, committedIds: [], refs: new WeakMap() }; this.entries.set(key, entry); }
 		return entry;
 	}
 	load(scope: UiInputScope): Promise<{ draft: ComposerDraft; missing: UiStoredAttachment[] }> {
@@ -47,9 +75,10 @@ export class PersistedComposerDrafts {
 		return entry.loading ??= this.bridge.getInputDraft(scope).then(async (snapshot) => {
 			entry.version = snapshot.version; const attachments: UiAttachment[] = [], missing: UiStoredAttachment[] = [];
 			for (const ref of snapshot.attachments) {
-				try { const attachment = await this.bridge.readInputAttachment(scope, ref.id); entry.refs.set(attachment, ref.id); attachments.push(attachment); }
+				try { const attachment = await this.bridge.readInputAttachment(scope, ref.id); entry.refs.set(attachment, ref.id); contentIds.set(attachment, ref.id); attachments.push(attachment); }
 				catch { missing.push(ref); }
 			}
+			entry.committedIds = snapshot.attachments.map(ref => ref.id);
 			return { draft: { text: snapshot.text, attachments }, missing };
 		}).catch((error: unknown) => { entry.loading = undefined; throw error; });
 	}
@@ -108,6 +137,7 @@ export class PersistedComposerDrafts {
 				const ref = await this.bridge.putInputAttachment(scope, attachment);
 				if (retired()) return;
 				id = ref.id;
+				contentIds.set(attachment, id);
 				entry.refs.set(attachment, id);
 				storedNewAttachment = true;
 			}
@@ -128,6 +158,7 @@ export class PersistedComposerDrafts {
 		}
 		// Only the committed attachments still belong to the draft. Undo must
 		// re-stage removed files because their temporary references can expire.
+		entry.committedIds = attachmentIds;
 		entry.refs = new WeakMap(draft.attachments.map((attachment, i) => [attachment, attachmentIds[i]!]));
 	}
 }

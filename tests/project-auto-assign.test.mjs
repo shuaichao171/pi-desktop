@@ -358,6 +358,25 @@ test('switching away during a pending move routes re-selection to sourceCwd and 
 	assert.equal(useChatStore.getState().pendingSessionMoves.length, 0);
 });
 
+test('moving a draft during recovery combines the original files with local additions only once', async t => {
+	const { bridge, calls } = fixture();
+	const storage = attachDraftStorage(t, bridge);
+	const added = { ...note, name: 'pasted.txt' };
+	let merges = 0;
+	useChatStore.setState({ readMoveDraft: async (_scope, saved) => {
+		if (!saved) return;
+		if (++merges > 2) throw new Error('A new array containing the same files is already verified');
+		return { ...saved, attachments: [...saved.attachments, added] };
+	} });
+	await useChatStore.getState().send(project + ' 审查项目');
+	await tick();
+	useChatStore.getState().acceptProjectOffer();
+	await tick();
+	assert.equal(merges, 2);
+	assert.deepEqual(storage.getDraft(to).attachments.map(ref => storage.read(to, ref.id)), [picture, note, added]);
+	assert.deepEqual(calls.at(-1), ['delete', source]);
+});
+
 test('foreground handoff includes edits made while the previous draft is being verified', async t => {
 	const { bridge, calls } = fixture();
 	const storage = attachDraftStorage(t, bridge);

@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 
 const { AntigravityUpdater, isAntigravityAutoUpdateDisabled } = await import('../packages/agent/src/acp/antigravityUpdater.ts');
@@ -15,7 +19,12 @@ async function makeFakeAgy(root, logFile, name = 'agy') {
 		`const logFile = ${JSON.stringify(logFile)};`,
 		'const mode = process.env.FAKE_UPDATE_MODE || "latest";',
 		'appendFileSync(logFile, JSON.stringify({ argv: process.argv.slice(2), proxy: process.env.HTTPS_PROXY ?? null, disableAutoUpdate: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null, mode }) + "\\n");',
-		'if (mode === "hang") { setInterval(() => {}, 1000); }',
+		// Exit on a closed pipe if only the Windows wrapper can be killed.
+		'if (mode === "hang") {',
+		'  process.stdout.on("error", () => process.exit(1));',
+		'  setInterval(() => process.stdout.write("."), 100);',
+		'  setTimeout(() => process.exit(1), 10000);',
+		'}',
 		'else if (mode === "slow") { setTimeout(() => { process.stdout.write("✓ You are already on the latest version.\\n"); process.exit(0); }, 250); }',
 		'else if (mode === "slow-compromise") { setTimeout(() => { process.stdout.write("✓ You are already on the latest version.\\n"); process.exit(0); }, 1500); }',
 		'else if (mode === "fail") { process.stderr.write("network error\\n"); process.exit(1); }',
@@ -217,6 +226,44 @@ test('AntigravityUpdater deduplicates during stagger delay and dispose cancels p
 		await hanging.whenIdle();
 	} finally {
 		await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+	}
+});
+
+test('updater cancellation closes inherited pipes without killing a shim that already exited', async t => {
+	const root = await mkdtemp(join(tmpdir(), 'pi-agy-updater-pipes-'));
+	t.after(() => rm(root, { recursive: true }));
+	const cmd = await makeFakeAgy(root, join(root, 'runs.jsonl'));
+	let child;
+	let kills = 0;
+	const spawn = t.mock.method(childProcess, 'spawn', () => {
+		child = Object.assign(new EventEmitter(), {
+			exitCode: 0, signalCode: null, stdout: new PassThrough(), stderr: new PassThrough(),
+			kill: () => { kills++; },
+		});
+		return child;
+	});
+	syncBuiltinESMExports();
+	t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
+
+	for (const mode of ['dispose', 'timeout']) {
+		const updater = new AntigravityUpdater({
+			workDir: join(root, mode), enabled: true, env: cleanHostEnv(),
+			startDelayMs: 0, timeoutMs: 20, resolveProxy: async () => null,
+		});
+		assert.equal(updater.schedule(agyAgent(cmd)), true);
+		await new Promise(resolve => setImmediate(resolve));
+		// A grandchild still owns the pipes, so 'close' need not follow 'exit'.
+		child.emit('exit', 0);
+		if (mode === 'dispose') updater.dispose();
+		else await new Promise(resolve => setTimeout(resolve, 40));
+		try {
+			assert.equal(kills, 0);
+			assert.equal(child.stdout.destroyed, true);
+			assert.equal(child.stderr.destroyed, true);
+		} finally {
+			child.emit('close', 0);
+			await updater.whenIdle();
+		}
 	}
 });
 

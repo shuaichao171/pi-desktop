@@ -166,4 +166,32 @@ export default async function composerRecoveryScenarios(review) {
   await review.waitFor('window.__composerRecovery.pdf.has("failed.pdf")');
   await review.evaluate('window.__composerRecovery.pdf.get("failed.pdf").finish()');
   await review.waitFor('document.querySelectorAll(".pd-composer-attachment").length === 2 && !document.querySelector(".pd-composer-attachment-job")');
+
+  // A paste can finish before a slow conversation's stored files arrive.
+  await review.evaluate(`(() => {
+    const state = window.__composerRecovery, bridge = window.piDesktop;
+    const read = bridge.getInputDraft;
+    bridge.getInputDraft = async scope => {
+      if (scope.sessionPath !== 'composer-delayed') return read(scope);
+      bridge.getInputDraft = read;
+      const refs = await Promise.all(Array.from({ length: 12 }, (_, i) =>
+        bridge.putInputAttachment(scope, { kind: 'text', name: 'stored-' + i + '.txt', text: 'saved', mimeType: 'text/plain' })));
+      const snapshot = await read(scope);
+      snapshot.text = '保存的草稿';
+      snapshot.attachments = refs;
+      state.drafts.set(JSON.stringify([scope.cwd, scope.sessionPath]), snapshot);
+      return new Promise(resolve => { state.finishRead = () => resolve(structuredClone(snapshot)); });
+    };
+    state.ready('composer-delayed');
+  })()`);
+  await review.waitFor('!!window.__composerRecovery.finishRead');
+  await review.evaluate('window.__composerRecovery.upload(["local.txt"])');
+  await review.waitFor('document.querySelector(".pd-composer-attachments")?.textContent.includes("local.txt")');
+  await review.evaluate('window.__composerRecovery.finishRead()');
+  await review.waitFor('document.querySelectorAll(".pd-composer-attachment").length === 13');
+  await review.assert('document.querySelector(".pd-send-button").disabled && document.querySelector(".pd-composer-error")?.textContent.includes("12")', 'All files remain visible and the limit is explained before sending');
+  await review.screenshot('composer-delayed-attachments');
+  await review.click('.pd-composer-attachment button[aria-label="移除附件 stored-0.txt"]');
+  await review.waitFor('!document.querySelector(".pd-send-button").disabled && window.__composerRecovery.saves.some(write => write.sessionPath === "composer-delayed" && write.attachmentIds.length === 12)');
+  await review.assert('!document.querySelector(".pd-composer-error") && document.querySelector(".pd-composer-attachments").textContent.includes("local.txt")', 'Removing a stored file retains the local addition and clears the warning');
 }

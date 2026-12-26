@@ -13,7 +13,7 @@ import { sessionOpenMetrics } from './sessionOpenMetrics.ts';
 import { readSessionTree } from './sessionTree.ts';
 import { translate } from './i18n.ts';
 import { parseSlashCommand } from './composerSlash.ts';
-import type { ComposerDraft } from './composerDrafts.ts';
+import { sameDraft, type ComposerDraft } from './composerDrafts.ts';
 import { forgetDeletedDrafts, PersistedComposerDrafts } from './persistedDrafts.ts';
 import { mergeRuntimeStates, sessionRuntimeKey, type WorkspaceSessionRequest } from './managementState.ts';
 import { mergeConversationRuns } from './conversationRuns.ts';
@@ -2970,18 +2970,21 @@ async function copyMoveDraft(bridge: AgentBridge, from: UiInputScope, to: UiInpu
 	if (!moveId) throw new Error(translate('store.projectMoveUncertain'));
 	const persistence = new PersistedComposerDrafts(bridge);
 	let draft = await store.getState().readMoveDraft?.(from);
+	let stored: ComposerDraft | undefined;
 	if (!draft) {
 		// The composer may have unmounted or left before hydration completed.
 		const saved = await persistence.load(from);
 		if (saved.missing.length) throw new Error(translate('store.projectDraftFailed'));
-		draft = await store.getState().readMoveDraft?.(from, saved.draft) ?? saved.draft;
+		stored = saved.draft;
+		draft = await store.getState().readMoveDraft?.(from, stored) ?? stored;
 	}
 	for (;;) {
 		if (store.getState().bridge !== bridge) return;
 		await persistence.saveForMove(to, draft, moveId);
-		// An edit or file read may have completed while IPC was in flight.
-		const latest: ComposerDraft | undefined = await store.getState().readMoveDraft?.(from, draft);
-		if (!latest || latest.text === draft.text && latest.attachments === draft.attachments) return draft;
+		// Reapply local edits to the original snapshot, never to the previous
+		// merge (which may already contain a file that was removed meanwhile).
+		const latest: ComposerDraft | undefined = await store.getState().readMoveDraft?.(from, stored ?? draft);
+		if (!latest || sameDraft(latest, draft)) return draft;
 		draft = latest;
 	}
 }

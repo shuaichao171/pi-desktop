@@ -2,9 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { SessionManager } from '@earendil-works/pi-coding-agent';
 import type { UiQueuedAttachment } from '@pidesktop/shared';
 import type { UiInputQueue, UiInputQueueItem, UiInputQueueMutation, UiInputReceipt, UiInputScope, UiSubmitInput } from '../../shared/src/inputFeatures.ts';
 import { AttachmentStore, atomicInputJson, inputScopeKey } from './attachmentStore.ts';
+import { acquireSessionWrite } from './sessionWriter.ts';
 
 type Message = { role: string; content: string | Record<string, unknown>[]; [key: string]: unknown };
 type Queue = { messages: Message[]; enqueue(message: Message): void; drain(): Message[]; clear(): void; hasItems(): boolean; peek(): Message[] };
@@ -12,13 +14,17 @@ type ImagePart = { type: 'image'; data: string; mimeType: string };
 /** Pi ≤1.3 starts a run from a prepared message list; Pi 1.4+ builds it from a trigger. */
 type RunTrigger = { messageType: 'user'; prompt: string; images?: ImagePart[] } | { messageType: 'custom'; message: Message };
 type SessionPort = { isIdle: boolean; agent: { steeringQueue: Queue; followUpQueue: Queue }; _steeringMessages: string[]; _followUpMessages: string[]; _queuedMessagesWithImages?: WeakSet<Message>; _emitQueueUpdate(): void; _runAgentPrompt?(messages: Message[]): Promise<void>; _startRun?(trigger: RunTrigger, onStarted?: () => void): Promise<void> };
-type Row = { id: string; fingerprint?: string; behavior: 'steer' | 'followUp'; state: UiInputQueueItem['state']; version: number; text: string; attachments: UiQueuedAttachment[]; message?: Message; enqueued?: boolean; reason?: string; retryable?: boolean };
+type Row = { id: string; fingerprint?: string; behavior: 'steer' | 'followUp'; state: UiInputQueueItem['state']; version: number; text: string; attachments: UiQueuedAttachment[]; message?: Message; enqueued?: boolean; reason?: string; retryable?: boolean; delivery?: { parentId: string | null; digest: string } };
 type DiskState = { version: number; paused: boolean; rows: Row[]; mutations: Record<string, { fingerprint: string }> };
 const rawText = (message: Message) => typeof message.content === 'string' ? message.content : message.content.filter((part) => part.type === 'text').map((part) => part.text ?? '').join('');
 const imageParts = (message: Message): ImagePart[] => Array.isArray(message.content) ? message.content.filter((part): part is ImagePart => part?.type === 'image' && typeof part.data === 'string' && typeof part.mimeType === 'string') : [];
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const pending = (row: Row) => row.state === 'accepted' || row.state === 'recovered' || row.state === 'editing';
 const validId = (id: string) => typeof id === 'string' && /^[a-zA-Z0-9_-]{8,128}$/.test(id);
+function markConsumed(row: Row): void {
+	row.state = 'consumed'; row.version++; row.message = undefined; row.text = ''; row.attachments = [];
+	row.delivery = undefined; row.reason = undefined;
+}
 
 function readInputQueue(file: string): DiskState {
 	const saved = JSON.parse(readFileSync(file, 'utf8')) as DiskState;
@@ -58,6 +64,7 @@ function recoverInputQueue(saved: DiskState): DiskState {
 export class DurableInputQueue {
 	private state: DiskState = { version: 0, paused: false, rows: [], mutations: {} };
 	private readonly messages = new Map<string, Message>();
+	private readonly deferredReleases = new Set<string>();
 	private readonly identities = new WeakMap<object, string>();
 	private readonly resumedInput = new AsyncLocalStorage<string>();
 	/** Raw SDK queue inserts captured before the ledger wrapper replaced `enqueue`. */
@@ -99,6 +106,14 @@ export class DurableInputQueue {
 		this.assertCurrent();
 		atomicInputJson(this.file, state);
 		this.diskVersion = state.version;
+		// A later transaction can commit a previously failed receipt. Release
+		// those images only after the updated ledger is durable.
+		for (const id of this.deferredReleases) {
+			try {
+				this.storage.release(`queue:${inputScopeKey(this.scope)}:${id}`);
+				this.deferredReleases.delete(id);
+			} catch (error) { this.options.error(`排队附件清理失败：${String(error)}`); }
+		}
 	}
 	private transaction(change: (next: DiskState) => void, apply?: () => void): void {
 		const next = structuredClone(this.state); change(next); next.version++; this.save(next); apply?.(); this.state = next; this.options.changed();
@@ -187,7 +202,7 @@ export class DurableInputQueue {
 	notificationWritten(id: string): boolean {
 		return id.startsWith('bg-notice-') && this.options.notificationWritten?.(id) === true;
 	}
-	/** An interrupted all-mode drain may leave later inputs without a message_start.
+	/** An interrupted all-mode drain may leave later inputs without a transcript entry.
 	 * Exclude direct submissions that are still in preflight for a different call. */
 	recoverDrainedInputs(): void {
 		this.recoverReservations(row => row.enqueued === true);
@@ -253,8 +268,54 @@ export class DurableInputQueue {
 	consumed(message: unknown, directId?: string): void {
 		const id = this.inputId(message, directId);
 		if (!id || !this.state.rows.some((row) => row.id === id && row.state !== 'consumed')) return;
-		this.transaction((next) => { const row = next.rows.find((item) => item.id === id)!; row.state = 'consumed'; row.version++; row.message = undefined; row.text = ''; row.attachments = []; }, () => this.messages.delete(id));
+		this.transaction(next => markConsumed(next.rows.find(item => item.id === id)!), () => this.messages.delete(id));
 		this.storage.release(`queue:${inputScopeKey(this.scope)}:${id}`);
+	}
+	/** Fingerprint the actual user message after Pi's image processing, without
+	 * putting any local ledger identifiers into the model's context. */
+	finishDelivery(message: object, manager: SessionManager): void {
+		const input = this.describeInput(message);
+		if (!input?.queued) return;
+		try {
+			const delivery = { parentId: manager.getLeafId(), digest: hash(message) };
+			this.transaction(next => { next.rows.find(row => row.id === input.id)!.delivery = delivery; });
+		} catch (error) { this.options.error(`输入投递记录无法保存：${String(error)}。重启后需核对再恢复。`); }
+		queueMicrotask(() => {
+			// Pi persists the same object synchronously after message_end. Another
+			// listener can append metadata, so the user entry need not be the leaf.
+			const leaf = manager.getLeafEntry();
+			if (leaf?.type === 'message' && leaf.message === message
+				|| manager.getEntries().some(entry => entry.type === 'message' && entry.message === message)) {
+				this.confirmDelivery(input.id, manager);
+			}
+		});
+	}
+	/** A crash may have left the transcript one write ahead of the ledger.
+	 * Require both the same branch parent and the complete message (including timestamp). */
+	reconcileDeliveries(manager: SessionManager): void {
+		const pending = this.state.rows.flatMap(row => row.state === 'recovered' && row.enqueued && row.delivery
+			? [{ id: row.id, ...row.delivery }] : []);
+		if (!pending.length) return;
+		const parents = new Set(pending.map(row => row.parentId));
+		for (const entry of manager.getEntries()) {
+			if (!parents.has(entry.parentId) || entry.type !== 'message' || entry.message.role !== 'user') continue;
+			const digest = hash(entry.message);
+			const row = pending.find(row => row.parentId === entry.parentId && row.digest === digest);
+			if (row) this.confirmDelivery(row.id, manager);
+		}
+	}
+	private confirmDelivery(id: string, manager: SessionManager): void {
+		try {
+			const release = acquireSessionWrite(manager);
+			try { this.consumed(undefined, id); } finally { release(); }
+		} catch (error) {
+			// A read-only viewer or a failed receipt write must never offer a replay.
+			// The durable reservation can be reconciled again on the next open.
+			const row = this.state.rows.find(item => item.id === id);
+			if (row && row.state !== 'consumed') { markConsumed(row); this.messages.delete(id); }
+			this.deferredReleases.add(id);
+			this.options.error(`消息已写入会话，输入消费回执暂时无法保存：${String(error)}`);
+		}
 	}
 	private inputId(message: unknown, directId?: string): string | undefined {
 		const known = message && typeof message === 'object' ? this.identities.get(message) ?? directId : directId;
@@ -281,11 +342,11 @@ export class DurableInputQueue {
 			const written = row.state === 'recovered' && this.notificationWritten(row.id);
 			if (request.action === 'remove' || request.action === 'confirm' && written) {
 				row.state = written ? 'consumed' : 'failed'; row.reason = written ? undefined : '用户移除';
-				row.message = undefined; row.text = ''; row.attachments = [];
+				row.message = undefined; row.text = ''; row.attachments = []; row.delivery = undefined;
 				apply = () => { if (original) queue.messages = queue.messages.filter((message) => message !== original); this.messages.delete(row.id); };
 			} else if (request.action === 'confirm') {
 				if (row.state !== 'recovered' || !row.message) throw new Error('该输入不需要恢复确认');
-				replacement = this.restoreMessage(row.message); row.state = 'accepted'; row.reason = undefined; row.enqueued = true;
+				replacement = this.restoreMessage(row.message); row.state = 'accepted'; row.reason = undefined; row.enqueued = true; row.delivery = undefined;
 				apply = () => this.insertAtPosition(row, replacement!, next, queue);
 			} else if (row.state === 'recovered') throw new Error('请先确认恢复或移除此输入');
 			else if (request.action === 'beginEdit') {
@@ -362,7 +423,7 @@ export class DurableInputQueue {
 			? { messageType: 'user', prompt: rawText(start), ...(images.length ? { images } : {}) }
 			: { messageType: 'custom', message: start };
 		// Pi builds a fresh user message from the trigger. Carry its ledger identity
-		// until message_start acknowledges it, without attaching it to later inputs.
+		// until the transcript append is acknowledged, without attaching it to later inputs.
 		const id = this.identities.get(start);
 		if (id) await this.resumedInput.run(id, () => this.port._startRun!(trigger));
 		else await this.port._startRun(trigger);

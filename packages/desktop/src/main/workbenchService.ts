@@ -475,7 +475,9 @@ export class WorkbenchService {
 	}
 
 	static validatePageContent(content: unknown): asserts content is string {
-		if (typeof content !== 'string') throw new Error('文件内容无效');
+		// NUL is treated as binary on reopen. UTF-8 encoding would silently
+		// replace an unpaired surrogate (but valid pairs such as emoji are fine).
+		if (typeof content !== 'string' || /[\0\uD800-\uDFFF]/u.test(content)) throw new Error('文件内容无效');
 		if (Buffer.byteLength(content, 'utf8') > MAX_PREVIEW_BYTES) throw new Error('文件内容超过保存限制（1 MB）');
 	}
 
@@ -525,9 +527,18 @@ export class WorkbenchService {
 			if (expectedRevision === null) return { saved: false, reason: 'conflict', revision };
 			if (overwrite === false || expectedRevision === undefined) return { saved: false, reason: 'exists', revision };
 			if (revision !== expectedRevision) return { saved: false, reason: 'conflict', revision };
+			// TextDecoder consumes the BOM and the textarea normalizes line
+			// breaks to LF. Recover the original format from the locked bytes.
+			const previous = original.toString('utf8');
+			if (previous.includes('\r\n') && !/(?<!\r)\n|\r(?!\n)/.test(previous) && !content.includes('\r')) {
+				content = content.replaceAll('\n', '\r\n');
+			}
+			if (previous.startsWith('\uFEFF') && !content.startsWith('\uFEFF')) content = '\uFEFF' + content;
+			WorkbenchService.validatePageContent(content);
+			const bytes = Buffer.from(content, 'utf8');
 			guard();
-			await replace(Buffer.from(content, 'utf8'));
-			return { saved: true, revision: fileRevision(content) };
+			await replace(bytes);
+			return { saved: true, revision: fileRevision(bytes) };
 		});
 		return result ?? { saved: false, reason: 'save-as' };
 	}

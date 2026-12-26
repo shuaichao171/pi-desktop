@@ -154,9 +154,19 @@ export class AntigravityUpdater {
 		const child = this.activeChild;
 		if (child) {
 			this.activeChild = null;
+			this.stopChild(child);
+		}
+	}
+
+	private stopChild(child: ChildProcess): void {
+		// A shim may have exited while a descendant still holds its pipes.
+		// Don't target the old PID or keep the host alive waiting for EOF.
+		if (child.exitCode === null && child.signalCode === null) {
 			if (child.pid) killProcessTree(child.pid, child);
 			else child.kill();
 		}
+		child.stdout?.destroy();
+		child.stderr?.destroy();
 	}
 
 	private ensureWorkDir(): void {
@@ -266,8 +276,7 @@ export class AntigravityUpdater {
 					resolve({ code, output });
 				};
 				const timer = setTimeout(() => {
-					if (child.pid) killProcessTree(child.pid, child);
-					else child.kill();
+					if (this.activeChild === child) this.stopChild(child);
 					finish(null);
 				}, this.deps.timeoutMs);
 				timer.unref?.();

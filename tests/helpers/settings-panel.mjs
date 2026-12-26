@@ -8,10 +8,10 @@ export const compilePanel = (component, target = component) => {
   const source = ts.transpileModule(target === component ? file : file + `\nexport { ${target} };\n`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  return (state, modules = {}) => mountPanel(source, target, state, modules);
+  return (state, modules = {}, globals = {}) => mountPanel(source, target, state, modules, globals);
 };
 
-function mountPanel(source, component, state, modules) {
+function mountPanel(source, component, state, modules, globals) {
   const hooks = [];
   let cursor = 0;
   const slot = () => hooks[cursor++] ?? (hooks[cursor - 1] = {});
@@ -31,10 +31,10 @@ function mountPanel(source, component, state, modules) {
   };
   const jsx = (type, props) => ({ type, props });
   const exports = {};
-  vm.runInNewContext(source, { exports, crypto, require(name) {
+  vm.runInNewContext(source, { exports, crypto, ...globals, require(name) {
     if (name === 'react') return react;
     if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx };
-    if (name === '../store') return { useChatStore: Object.assign(select => select(state), { getState: () => state }) };
+    if (name === '../store') return { useChatStore: Object.assign(select => select(state), { getState: () => state }), ...modules[name] };
     if (name === '../i18n') return { useT: () => ({ t: key => key }) };
     return modules[name] ?? {};
   } });

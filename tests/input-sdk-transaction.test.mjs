@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { copyFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -92,6 +92,7 @@ test('real pinned SDK keeps duplicate-text images and rejects consumed targets w
     mutate({ action: 'resume' }); const [delivered] = session.agent.followUpQueue.drain();
     assert.throws(() => mutate({ action: 'edit', id: second.id, text: 'too late' }), /已经消费/);
     await session._handleAgentEvent({ type: 'message_start', message: delivered });
+    await session._handleAgentEvent({ type: 'message_end', message: delivered });
     assert.equal((await service.submitInput(second)).state, 'consumed'); assert.equal(service.getInputQueue().items.length, 0);
   } finally {
     if (session) { delete session.isStreaming; delete session.isIdle; }
@@ -100,6 +101,63 @@ test('real pinned SDK keeps duplicate-text images and rejects consumed targets w
     if (saved.offline === undefined) delete process.env.PI_OFFLINE; else process.env.PI_OFFLINE = saved.offline;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('a failed SDK transcript append keeps a drained input and its original image recoverable', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-sdk-append-failure-')), cwd = join(root, 'workspace');
+  mkdirSync(cwd);
+  const previous = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map(key => [key, process.env[key]]));
+  process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+  process.env.PI_OFFLINE = '1';
+  seedTestModel(process.env.PI_CODING_AGENT_DIR);
+  let service, session;
+  t.after(async () => {
+    if (session) { delete session.isStreaming; delete session.isIdle; }
+    await service?.dispose();
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, maxRetries: 3 });
+  });
+  const { AgentService } = await import('../packages/agent/src/index.ts');
+  service = new AgentService();
+  await service.init({ cwd });
+  session = service.active.runtime.session;
+  Object.defineProperties(session, { isStreaming: { configurable: true, get: () => true }, isIdle: { configurable: true, get: () => false } });
+  const request = { id: randomUUID(), sessionId: session.sessionId, behavior: 'steer', text: 'Keep me',
+    attachments: [{ kind: 'image', name: 'upload.png', mimeType: 'image/png', data: 'YQ==' }] };
+  await service.submitInput(request);
+  const [message] = session.agent.steeringQueue.drain();
+  await session._handleAgentEvent({ type: 'message_start', message });
+  const manager = session.sessionManager, append = manager.appendMessage;
+  manager.appendMessage = () => { throw new Error('injected write failure'); };
+  try { await assert.rejects(session._handleAgentEvent({ type: 'message_end', message }), /injected write failure/); }
+  finally { manager.appendMessage = append; }
+  service.active.onSessionEvent({ type: 'agent_settled', aborted: true });
+  const snapshot = service.getInputQueue();
+  assert.deepEqual(snapshot.items.map(row => [row.id, row.state]), [[request.id, 'recovered']]);
+  assert.deepEqual(session.agent.steeringQueue.drain(), [], 'no automatic retry');
+  service.mutateInputQueue({ action: 'confirm', id: request.id, requestId: randomUUID(), expectedVersion: snapshot.version });
+  const [restored] = session.agent.steeringQueue.drain();
+  assert.equal(restored.content[1].data, request.attachments[0].data);
+  await session._handleAgentEvent({ type: 'message_start', message: restored });
+  // Simulate a crash after Pi appends the user entry but before its receipt commits.
+  const queue = service.active.inputQueue;
+  queue.consumed = () => { throw new Error('injected lost receipt'); };
+  await session._handleAgentEvent({ type: 'message_end', message: restored });
+  service.active.onSessionEvent({ type: 'agent_settled', aborted: false });
+  assert.deepEqual(service.getInputQueue().items, []);
+  const sessionPath = manager.getSessionFile();
+  assert.equal(JSON.parse(readFileSync(queue.file, 'utf8')).rows.find(row => row.id === request.id).state, 'reserved');
+  assert.ok(!readFileSync(sessionPath, 'utf8').includes(request.id), 'ledger IDs do not enter the transcript');
+  delete session.isStreaming; delete session.isIdle;
+  await service.dispose();
+  service = new AgentService();
+  await service.init({ cwd, sessionPath });
+  assert.deepEqual(service.getInputQueue().items, []);
+  assert.equal((await service.submitInput(request)).state, 'consumed');
+  assert.equal(service.getSnapshot().messages.filter(row => row.role === 'user').length, 1);
+  assert.equal(JSON.parse(readFileSync(queue.file, 'utf8')).rows.find(row => row.id === request.id).state, 'consumed');
 });
 
 test('queue scopes reject stale reads and writes after navigation and preserve held edits in cached sessions', async () => {

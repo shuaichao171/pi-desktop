@@ -27,6 +27,38 @@ async function fixture(t) {
 
 const ordered = page => [...page.messages, ...page.activities].sort((a, b) => a.order - b.order);
 
+test('visible SDK custom messages survive live delivery and history rebuilds without leaking hidden context', async t => {
+  const { service, manager, host } = await fixture(t);
+  const session = host.runtime.session;
+  const blocks = [
+    { type: 'text', text: 'Progress' },
+    { type: 'image', mimeType: 'image/png', data: 'YQ==' },
+    { type: 'text', text: 'Done' },
+  ];
+  await session.sendCustomMessage({ customType: 'note', display: true, content: 'Ready' });
+  await session.sendCustomMessage({ customType: 'note', display: true, content: blocks });
+  await session.sendCustomMessage({ customType: 'context', display: false, content: blocks });
+  // Boundary drafts use entry_appended instead of message_start/message_end.
+  for (const [type, display, content] of [
+    ['pi-goal-audit-event', true, blocks], ['subagent-notify', false, 'Finished'],
+    ['note', true, 'Boundary'], ['context', false, 'Hidden'], ['note', true, '  '],
+  ]) {
+    const id = manager.appendCustomMessageEntry(type, content, display);
+    host.onSessionEvent({ type: 'entry_appended', entry: manager.getEntry(id) });
+  }
+  const visible = page => page.messages.filter(message => message.role === 'system').map(message => [message.systemKind, message.text]);
+  const expected = [
+    ['custom', 'Ready'], ['custom', 'Progress\nDone'], ['goal-audit', 'Progress\nDone'],
+    ['subagent-notify', 'Finished'], ['custom', 'Boundary'],
+  ];
+  const live = service.getSnapshot();
+  assert.deepEqual(visible(live), expected);
+  host.fireReady(true);
+  assert.deepEqual(service.getSnapshot().messages.map(row => row.id), live.messages.map(row => row.id));
+  assert.deepEqual(visible(service.getHistoryPage(0, 100)), expected);
+  assert.deepEqual(visible(service.getRemoteHistoryPage(0, 100)), expected);
+});
+
 test('in-flight full log reads follow the active branch and allow ordinary live appends', async t => {
   const { service, manager } = await fixture(t);
   const root = manager.appendMessage({role:'user', content:'Inspect', timestamp:Date.now()});

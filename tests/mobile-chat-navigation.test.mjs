@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import * as agentRuntimes from '../packages/shared/src/agentRuntimes.ts';
 import * as remoteClient from '../packages/shared/src/remoteClient.ts';
 
 const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
@@ -146,6 +147,48 @@ test('opening and leaving the file browser retains the same mounted chat that ow
     assert.equal(find(render(), 'ChatScreen'), null, 'leaving the chat stack still unmounts it');
   } finally { runtime.dispose(); }
 });
+
+for (const [setting, agentId, select] of [
+  ['model', 'pi', sheet => sheet.onSelectModel('provider', 'chosen')],
+  ['thinking level', 'pi', sheet => sheet.onSelectThinking('high')],
+  ['agent option', 'external', sheet => sheet.onSelectAgentOption('speed', 'fast')],
+]) {
+  test(`a new chat keeps the agent that owns its chosen ${setting} when desktop defaults change`, async t => {
+    const runtime = hooks(), exports = {};
+    t.after(() => runtime.dispose());
+    let sent;
+    const remote = {
+      connection: { phase: 'connected' }, canOperate: true, models: [], agents: [],
+      snapshot: {
+        defaultAgentId: agentId, agent: { id: agentId }, modelProvider: 'provider', model: 'initial',
+        availableThinkingLevels: ['off', 'high'], messages: [], activities: [],
+      },
+      async sendFirstPrompt(input) { sent = input.settings; },
+    };
+    vm.runInNewContext(source('../apps/mobile/src/screens/ChatScreen.tsx'), { exports, require(specifier) {
+      if (specifier === 'react') return { ...runtime.react, memo: fn => fn };
+      if (specifier === 'react/jsx-runtime') return { jsx, jsxs: jsx };
+      if (specifier === 'react-native') return { StyleSheet: { create: styles => styles }, Platform: { OS: 'android' } };
+      if (specifier === 'react-native-safe-area-context') return { useSafeAreaInsets: () => ({}) };
+      if (specifier === '@pidesktop/shared') return agentRuntimes;
+      if (specifier === '@pidesktop/shared/remoteClient') return remoteClient;
+      if (specifier === '../runtime/remoteStore') return { useRemote: () => remote };
+      if (specifier === '../theme') return { useTheme: () => ({}), space: {}, font: {}, radius: {} };
+      if (specifier === '../i18n') return { t: key => key, thinkingLabel: level => level };
+      if (specifier === '../components/ModelAgentSheet') return { ModelAgentSheet: 'ModelAgentSheet' };
+      if (specifier === '../components/ChatComposer') return { ChatComposer: 'ChatComposer' };
+      return {};
+    } });
+    const props = { newConversation: {}, active: true, onFirstPromptSent() {} };
+    const render = () => runtime.render(() => exports.ChatScreen(props));
+    await select(find(render(), 'ModelAgentSheet').node.props);
+    remote.snapshot = { ...remote.snapshot, defaultAgentId: 'other' };
+    const tree = render();
+    await find(tree, 'ChatComposer').node.props.onSend('hello', [], {});
+    assert.equal(sent.agentId, agentId);
+    assert.equal(find(tree, 'ModelAgentSheet').node.props.currentAgentId, agentId);
+  });
+}
 
 async function workspace(t, overrides = {}) {
   const runtime = hooks(), exports = {};

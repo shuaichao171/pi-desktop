@@ -929,6 +929,45 @@ test('exclusive page writes use byte lengths and can grow or truncate to empty',
   } finally { await service.dispose(); removeSafeTemp(root); }
 });
 
+test('editing a UTF-8 page preserves its BOM and consistent CRLFs across repeated saves', { skip: process.platform !== 'win32' }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-page-format-'));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => root, () => {});
+  const file = join(root, 'notes.md');
+  try {
+    writeFileSync(file, '\uFEFF第一行\r\n第二行\r\n');
+    let snapshot = await service.readFileSnapshot('notes.md');
+    assert.equal(snapshot.content, '第一行\r\n第二行\r\n');
+    // A textarea reports LF after the first keystroke, even for a CRLF file.
+    for (const content of ['改动\n第二行\n', '再次\r\n改动\r\n', '末次\n']) {
+      const result = await service.writeWorkspaceFile('notes.md', content, { overwrite: true, expectedRevision: snapshot.revision });
+      assert.equal(result.saved, true);
+      const expected = content.replace(/\r?\n/g, '\r\n');
+      assert.equal(readFileSync(file, 'utf8'), '\uFEFF' + expected);
+      snapshot = await service.readFileSnapshot('notes.md');
+      assert.deepEqual(snapshot, { content: expected, revision: result.revision });
+    }
+    const original = readFileSync(file);
+    await assert.rejects(service.writeWorkspaceFile('notes.md', 'a'.repeat(1024 * 1024 - 4) + '\n',
+      { overwrite: true, expectedRevision: snapshot.revision }), /保存限制/);
+    assert.deepEqual(readFileSync(file), original);
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
+test('page save rejects content that cannot be reopened as the same UTF-8 text', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-page-text-'));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => root, () => {});
+  try {
+    for (const content of ['one\0two', 'a\uD800', '\uDC00b']) {
+      await assert.rejects(service.writeWorkspaceFile('draft.md', content), /文件内容无效/);
+      assert.equal(existsSync(join(root, 'draft.md')), false);
+    }
+    assert.equal((await service.writeWorkspaceFile('draft.md', '🌱\n')).saved, true);
+    assert.equal(await service.readFile('draft.md'), '🌱\n');
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
 test('a concurrent creator wins even when the editor was authorized to recreate a missing page', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-desktop-page-create-'));
   const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');

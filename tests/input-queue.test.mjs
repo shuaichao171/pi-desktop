@@ -325,6 +325,48 @@ test('restarting with an edit hold requires recovery confirmation and restores t
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('the next successful ledger write releases images retained by a lost delivery receipt', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-input-release-'));
+  t.after(() => rmSync(root, { recursive: true }));
+  const { queue, submit, session, storage, mutate } = setup(root);
+  const request = submit('once', 'YQ==');
+  const [message] = session.agent.followUpQueue.drain();
+  queue.finishDelivery(message, {
+    getLeafId: () => 'parent', getLeafEntry: () => ({ type: 'message', message }), getSessionFile: () => undefined,
+  });
+  const save = queue.save;
+  queue.save = () => { throw new Error('receipt write failed'); };
+  await Promise.resolve();
+  queue.save = save;
+  assert.equal(queue.receipt(request.id).state, 'consumed');
+  assert.equal(storage.collect(Date.now() + 2 * 86400000).removed, 0);
+  mutate({ action: 'pause' });
+  assert.equal(storage.collect(Date.now() + 2 * 86400000).removed, 1);
+  assert.equal(setup(root).queue.receipt(request.id).state, 'consumed');
+});
+
+test('recovery never treats the same text on another branch or an earlier turn as a delivery receipt', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-input-receipt-'));
+  t.after(() => rmSync(root, { recursive: true }));
+  const first = setup(root);
+  const request = first.submitContent('same request');
+  const [message] = first.session.agent.followUpQueue.drain();
+  const manager = {
+    getLeafId: () => 'parent', getLeafEntry: () => undefined, isPersisted: () => false, getSessionFile: () => undefined,
+    getEntries: () => [
+      { type: 'message', parentId: 'sibling', message: structuredClone(message) },
+      { type: 'message', parentId: 'parent', message: { ...message, timestamp: message.timestamp - 1 } },
+    ],
+  };
+  first.queue.finishDelivery(message, manager);
+  await Promise.resolve();
+  first.queue.dispose();
+  const restarted = setup(root);
+  restarted.queue.reconcileDeliveries(manager);
+  assert.equal(restarted.queue.receipt(request.id).state, 'recovered');
+  assert.deepEqual(restarted.session.agent.followUpQueue.drain(), []);
+});
+
 test('confirming recovered inputs in reverse order keeps accepted display order equal to SDK delivery order', () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-input-recovery-order-'));
   try {

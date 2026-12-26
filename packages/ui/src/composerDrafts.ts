@@ -1,7 +1,21 @@
 import type { UiAttachment } from '@pidesktop/shared';
 import { MAX_ATTACHMENTS } from '@pidesktop/shared/attachmentPolicy';
+import { hasContextSource } from './composerContext.ts';
 
 export type ComposerDraft = { text: string; attachments: UiAttachment[] };
+
+export function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
+	return a.text === b.text && a.attachments.length === b.attachments.length
+		&& a.attachments.every((file, index) => file === b.attachments[index]);
+}
+
+/** Files pasted before the first read are additions. A fresh context read
+ * replaces the older snapshot of that source, but uploads can share names. */
+export function mergeDraftAttachments(stored: UiAttachment[], added: UiAttachment[]): UiAttachment[] {
+	if (!added.length) return stored;
+	if (!stored.length) return added;
+	return [...stored.filter(file => !(file.kind === 'text' && file.source && hasContextSource(added, file.source))), ...added];
+}
 
 // Composer batches read three files at once, but the desktop parser admits only
 // two PDFs. Share these slots across overlapping drops and retries in this window.

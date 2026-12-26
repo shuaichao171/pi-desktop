@@ -404,6 +404,8 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
     : (sameAgent && (snapshot.modelName || snapshot.model)) || t('model.default');
   const agentLabel = agent?.kind === 'acp' ? agent.displayName : undefined;
 
+  // The desktop default can change while composing. A model, thinking level or
+  // agent option belongs to the agent shown when the user chose it.
   const selectModel = async (provider: string, id: string) => {
     if (!isNew) {
       if (provider !== currentProvider || id !== currentModelId) await setModel(controlScope, provider, id);
@@ -414,6 +416,7 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
       : models.find((model) => model.provider === provider && model.id === id)?.thinkingLevels;
     setNewConversationSettings((prev) => ({
       ...prev,
+      agentId,
       model: { provider, id },
       thinkingLevel: prev.thinkingLevel && levels?.includes(prev.thinkingLevel) ? prev.thinkingLevel : undefined,
     }));
@@ -425,7 +428,7 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
       return;
     }
     // Apply the draft's thinking level to the model shown here, even if the new project has a different default.
-    setNewConversationSettings((prev) => ({ ...prev, model: { provider: currentProvider, id: currentModelId }, thinkingLevel }));
+    setNewConversationSettings((prev) => ({ ...prev, agentId, model: { provider: currentProvider, id: currentModelId }, thinkingLevel }));
   };
   const placeholder = !canOperate
     ? t('chat.readOnly')
@@ -628,7 +631,7 @@ export function ChatScreen({ active, onBack, onOpenFiles, newConversation, onFir
         onSelectModel={selectModel}
         onSelectThinking={selectThinking}
         onSelectAgentOption={isNew ? async (optionId, value) => setNewConversationSettings((prev) => ({
-          ...prev, agentOptions: { ...prev.agentOptions, [optionId]: value },
+          ...prev, agentId, agentOptions: { ...prev.agentOptions, [optionId]: value },
         })) : (optionId, value) => setAgentOption(controlScope, optionId, value)}
       />
     </KeyboardAvoidingView>

@@ -3103,6 +3103,7 @@ class SingleAgentService {
 				notificationWritten: (id) => session.sessionManager.getEntries().some(entry => entry.type === 'message' && backgroundNotificationId(entry.message) === id),
 				reconcileNotification: (id) => this.backgroundManager.reconcile(session.sessionId, id),
 			});
+			this.inputQueue.reconcileDeliveries(session.sessionManager);
 		}
 		// Extension callbacks inherit the running prompt's async context. A
 		// pi.sendUserMessage call is a new input, even when its text is identical.
@@ -3862,15 +3863,9 @@ class SingleAgentService {
 					const session = this.runtime?.session;
 					if (session) this.fire({ type: 'model', ...this.selection(session) });
 				}
-				// pi-subagents completion notices (custom_message, display:false) are invisible
-				// without a TUI renderer; project them live so the wake is visible in the UI.
-				// pi-goal-x audit messages (display:true) would otherwise only surface after
-				// the settle resync; project them live so audits are visible mid-run.
-				if (event.entry.type === 'custom_message'
-					&& (event.entry.customType === 'subagent-notify' || event.entry.customType === 'pi-goal-audit-event')
-					&& typeof event.entry.content === 'string' && event.entry.content.trim()) {
-					this.fire({ type: 'system-message', id: event.entry.id, order: this.timelineOrder++,
-						text: event.entry.content, systemKind: event.entry.customType === 'pi-goal-audit-event' ? 'goal-audit' : 'subagent-notify', runId: this.conversationRuns?.active?.id });
+				if (event.entry.type === 'custom_message') {
+					const notice = customMessageNotice(event.entry);
+					if (notice) this.fire({ type: 'system-message', id: event.entry.id, order: this.timelineOrder++, ...notice, runId: this.conversationRuns?.active?.id });
 				}
 				return;
 			}
@@ -3890,8 +3885,9 @@ class SingleAgentService {
 					if (followUp) this.conversationRuns?.finish();
 					const run = this.conversationRuns?.begin(followUp);
 					if (this.conversationRuns) this.conversationRuns.hasMessages = true;
-					// The notification's queue row stays reserved until the user entry has actually been appended.
-					if (!backgroundNotificationId(message)) {
+					// Drained messages and synthetic notifications retain their attachments
+					// and reservation until Pi actually appends the user entry.
+					if (!input?.queued && !backgroundNotificationId(message)) {
 						try { this.inputQueue?.consumed(message, this.inputRequest.getStore()?.id); } catch (error) { this.fireError(`输入消费回执无法保存：${errorMessage(error)}。重启后需核对再恢复。`); }
 					}
 					if (queuedMessageText(message) === '') {
@@ -3935,11 +3931,26 @@ class SingleAgentService {
 				return;
 			}
 			case 'message_end': {
+				// sendCustomMessage emits message events instead of entry_appended.
+				// An idle notification may never have an agent_settled resync.
+				if (event.message.role === 'custom') {
+					const notice = customMessageNotice(event.message);
+					if (!notice) return;
+					const session = this.runtime?.session;
+					// Idle sends append before emitting. In-run sends can be emitted
+					// before append and get their stable ids on the settle resync.
+					const leaf = session?.isIdle && session.sessionManager.getLeafEntry();
+					const id = leaf && leaf.type === 'custom_message' && leaf.customType === event.message.customType && leaf.content === event.message.content
+						? leaf.id : this.nextId('system');
+					this.fire({ type: 'system-message', id, order: this.timelineOrder++, ...notice, runId: this.conversationRuns?.active?.id });
+					return;
+				}
 				const id = backgroundNotificationId(event.message);
 				const sessionId = this.attachedBackgroundSessionId;
 				// Pi appends synchronously after this listener returns. Verify the actual entry.
 				const manager = this.backgroundManager;
 				if (id && sessionId) queueMicrotask(() => manager.reconcile(sessionId, id));
+				else if (event.message.role === 'user' && this.runtime) this.inputQueue?.finishDelivery(event.message, this.runtime.session.sessionManager);
 				if (event.message.role === 'assistant') this.conversationRuns?.assistantEnd(event.message.stopReason, event.message.usage?.output, performance.now(), event.message.timestamp);
 				if (event.message.role === 'assistant' && this.assistantId) {
 					const id = this.assistantId;
@@ -6536,6 +6547,17 @@ function assistantThinking(message: MessageLike, thinkingStatus: UiThinkingStatu
 	return found ? { thinking, thinkingStatus, thinkingTruncated } : undefined;
 }
 
+/** Pi extensions can send a plain string or a list of content blocks.
+ * Keep the two desktop-specific notices visible even without a TUI renderer. */
+function customMessageNotice(message: Pick<Extract<SessionEntry, { type: 'custom_message' }>, 'customType' | 'display' | 'content'>) {
+	const systemKind = message.customType === 'subagent-notify' ? 'subagent-notify'
+		: message.customType === 'pi-goal-audit-event' ? 'goal-audit' : 'custom';
+	if (systemKind === 'custom' && !message.display) return;
+	const text = typeof message.content === 'string' ? message.content : Array.isArray(message.content)
+		? message.content.filter(part => part?.type === 'text').map(part => part.text).join('\n') : '';
+	return text.trim() ? { text, systemKind } as const : undefined;
+}
+
 /** Index one selected branch, resolving visibility and call/result pairs before
  * cutting pages. Only the initial window needs display text, images and tool data. */
 function historyTimeline(entries: SessionEntry[], manager: SessionManager, liveRun?: UiConversationRun | null) {
@@ -6563,22 +6585,16 @@ function historyTimeline(entries: SessionEntry[], manager: SessionManager, liveR
 			continue;
 		}
 		if (runId && receiptRuns.has(runId)) continue;
-		// Project compaction/branch summaries and visible extension notices into system rows (3.6).
-		// pi-goal-x audit streams arrive as display:true custom messages; give them their own
-		// system-row flavor so the timeline labels them as goal audits.
-		if (entry.type === 'compaction' || entry.type === 'branch_summary'
-			|| (entry.type === 'custom_message' && (entry.display || entry.customType === 'subagent-notify' || entry.customType === 'pi-goal-audit-event'))) {
-			const text = entry.type === 'custom_message'
-				? (typeof entry.content === 'string' ? entry.content : '')
-				: entry.summary;
+		if (entry.type === 'compaction' || entry.type === 'branch_summary' || entry.type === 'custom_message') {
+			const notice = entry.type === 'custom_message' ? customMessageNotice(entry)
+				: { text: entry.summary, systemKind: entry.type === 'compaction' ? 'compaction' : 'branch-summary' } as const;
 			const order = rows.length;
-			if (text.trim()) rows.push({ runId, message: () => ({
+			if (notice?.text.trim()) rows.push({ runId, message: () => ({
 				id: entry.id,
 				runId,
 				order,
 				role: 'system',
-				systemKind: entry.type === 'compaction' ? 'compaction' : entry.type === 'branch_summary' ? 'branch-summary' : (entry.type === 'custom_message' && entry.customType === 'subagent-notify') ? 'subagent-notify' : (entry.type === 'custom_message' && entry.customType === 'pi-goal-audit-event') ? 'goal-audit' : 'custom',
-				text,
+				...notice,
 				status: 'done',
 			}) });
 			continue;

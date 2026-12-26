@@ -215,6 +215,32 @@ test('changing first prompt settings after a lost reply cannot silently use a di
   assert.deepEqual(calls, ['agent.getSnapshot', 'agent.setModel', 'agent.prompt']);
 });
 
+test('restoring first prompt settings in a different order retries only the unconfirmed input', async () => {
+  const calls = [], ids = [];
+  const store = provider(async (method, params) => {
+    calls.push(method);
+    if (method === 'agent.getSnapshot') return { ...receipt, agent: { id: 'external' } };
+    if (method === 'agent.prompt') {
+      ids.push(params.inputId);
+      if (ids.length === 1) throw new Error('Lost reply');
+      return { ok: true, receipt: { id: params.inputId, state: 'accepted' } };
+    }
+    return { ok: true };
+  });
+  const draft = input();
+  const model = { provider: 'acp:external', id: 'chosen' };
+  draft.settings = { agentId: 'external', model, agentOptions: { speed: 'fast', effort: 'high' } };
+  const send = () => store.sendFirstPrompt(draft, () => {});
+  await assert.rejects(send(), /Lost reply/);
+  draft.settings = { agentId: 'external', agentOptions: { effort: 'low', speed: 'fast' }, model };
+  await assert.rejects(send(), /chat.pendingSettingsChanged/);
+  draft.settings.agentOptions.effort = 'high';
+  await send();
+  assert.deepEqual(calls, ['agent.getSnapshot', 'agent.setModel', 'agent.setAgentOption', 'agent.setAgentOption',
+    'agent.prompt', 'agent.getSnapshot', 'agent.prompt']);
+  assert.equal(ids[1], ids[0]);
+});
+
 test('a failed first prompt setting still blocks dispatch and must succeed before retrying', async () => {
   const calls = [];
   const store = provider(async method => {
