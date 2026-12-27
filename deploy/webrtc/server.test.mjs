@@ -89,6 +89,17 @@ async function expectClose(socket, message, code = 1008) {
   assert.equal((await closed)[0], code);
 }
 
+test('signaling acknowledges optional host heartbeats and answers their JSON pings', async (t) => {
+  const { token, connect } = await fixture(t);
+  const host = await connect();
+  host.send(JSON.stringify({
+    type: 'host', token, room: randomBytes(16).toString('hex'), joinToken: randomBytes(32).toString('hex'), heartbeat: true,
+  }));
+  assert.deepEqual(await read(host), { type: 'registered', heartbeat: true });
+  host.send(JSON.stringify({ type: 'ping' }));
+  assert.deepEqual(await read(host), { type: 'pong' });
+});
+
 test('signaling requires host registration, scopes answers to one attempt, and provides short-lived TURN credentials', async (t) => {
   const { token, turnSecret, port, connect } = await fixture(t);
   const room = randomBytes(16).toString('hex');

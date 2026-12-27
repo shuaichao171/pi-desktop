@@ -1338,8 +1338,8 @@ export class RemoteConnectionClient {
     const epoch = this.handoffEpoch;
     const generation = this.connectGeneration;
     this.handoffRunning = true;
+    let peer = this.auxiliary;
     try {
-      let peer = this.auxiliary;
       if (!peer) {
         const route = env.routes.find((item) => active.kind === 'relay'
           ? item.kind === 'webrtc' && item.webRtc?.key && item.webRtc.hostPublicKey

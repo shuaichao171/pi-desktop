@@ -26,8 +26,8 @@ async function until(predicate) {
 const sdp = (fragment) => `v=0\r\na=ice-ufrag:${fragment}\r\na=ice-pwd:test-password\r\n`;
 const candidate = (fragment) => normalizeWebRtcIceCandidate({ candidate: `candidate:1 1 udp 2122260223 192.0.2.1 5000 typ host ufrag ${fragment}`, sdpMid: '0', sdpMLineIndex: 0, usernameFragment: fragment });
 
-async function harness(t) {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+async function harness(t, { heartbeat } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now() });
   const peers = [], sockets = [], offers = [], onlineListeners = [];
   class Channel extends EventEmitter {
     label = WEBRTC_CHANNEL_LABEL;
@@ -89,7 +89,7 @@ async function harness(t) {
         return;
       }
       sockets.push(this);
-      queueMicrotask(() => { this.readyState = 1; this.onopen?.({}); this.receive({ type: 'registered' }); });
+      queueMicrotask(() => { this.readyState = 1; this.onopen?.({}); this.receive({ type: 'registered', heartbeat }); });
     }
     send(raw) { assert.equal(this.readyState, 1); this.sent.push(JSON.parse(raw)); }
     receive(value) { this.onmessage?.({ data: JSON.stringify(value) }); }
@@ -144,8 +144,36 @@ async function harness(t) {
   const pc = peers[0];
   pc.connected();
   await flush();
-  return { pc, peers, signal, offer, answered, offers, publicKey, room, attempt, sendMobileCandidate, triggerOnline };
+  return { pc, peers, signal, sockets, offer, answered, offers, publicKey, room, attempt, sendMobileCandidate, triggerOnline };
 }
+
+test('legacy signaling does not receive unsupported JSON pings on network changes or idle intervals', async (t) => {
+  const h = await harness(t);
+  h.triggerOnline();
+  t.mock.timers.tick(90_000);
+  assert.equal(h.signal.sent.some((message) => message.type === 'ping'), false);
+  assert.equal(h.signal.readyState, 1);
+  assert.equal(h.sockets.length, 1);
+});
+
+test('negotiated signaling heartbeats probe on network changes and reconnect only after prolonged silence', async (t) => {
+  const h = await harness(t, { heartbeat: true });
+  assert.equal(h.signal.sent.find((message) => message.type === 'host').heartbeat, true);
+  const pings = () => h.signal.sent.filter((message) => message.type === 'ping').length;
+  h.triggerOnline();
+  assert.equal(pings(), 1);
+  t.mock.timers.tick(25_000);
+  assert.equal(pings(), 2);
+  h.signal.receive({ type: 'pong' });
+  t.mock.timers.tick(50_000);
+  assert.equal(h.signal.readyState, 1);
+  t.mock.timers.tick(25_000);
+  assert.equal(h.signal.readyState, 3);
+  t.mock.timers.tick(1_000);
+  await flush();
+  assert.equal(h.sockets.length, 2);
+  assert.equal(h.pc.connectionState, 'connected');
+});
 
 test('host does not sign old native candidates or end markers into a pending restart generation', async (t) => {
   const h = await harness(t);

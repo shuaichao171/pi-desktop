@@ -183,7 +183,7 @@ export function createSignalingServer({ registrationToken, turnSecret, turnUrls,
             iceProtocol: msg.iceProtocol === ICE_PROTOCOL ? ICE_PROTOCOL : undefined,
           });
           clearTimeout(timeout);
-          send(client, { type: 'registered' });
+          send(client, { type: 'registered', ...(msg.heartbeat === true ? { heartbeat: true } : {}) });
           return;
         }
         const room = rooms.get(msg.room);
@@ -219,6 +219,11 @@ export function createSignalingServer({ registrationToken, turnSecret, turnUrls,
           type: 'joined', attempt: attemptId, iceServers: iceServers(attemptId, 'mobile', publicRoom),
           ...(iceProtocol ? { iceProtocol } : {}),
         });
+        return;
+      }
+
+      if (msg.type === 'ping') {
+        send(client, { type: 'pong' });
         return;
       }
 

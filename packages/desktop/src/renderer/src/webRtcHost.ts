@@ -384,36 +384,68 @@ async function start(config: WebRtcHostConfig): Promise<void> {
     } catch { current.close(); }
   }
 
+  let activeSignal: WebSocket | null = null;
+  let activeHeartbeat: ReturnType<typeof setInterval> | null = null;
+
   // Browser online events cover desktop interface changes; ICE state changes
   // also request recovery when an interface disappears without an online event.
+  // Also probe the signaling socket so a silent NAT/IP change does not leave it zombie 'online'.
   globalThis.addEventListener('online', () => {
     for (const [attempt, session] of peers) requestRestart(attempt, session, true);
+    if (activeHeartbeat !== null && activeSignal?.readyState === WebSocket.OPEN) {
+      try { activeSignal.send(JSON.stringify({ type: 'ping' })); } catch { activeSignal.close(); }
+    }
   });
 
   function connect(): void {
     const signal = new WebSocket(config.signalingUrl);
+    activeSignal = signal;
     const deadline = setTimeout(() => signal.close(), 10_000);
+    let lastReceived = Date.now();
+    const clearHeartbeat = () => {
+      if (activeHeartbeat !== null) {
+        clearInterval(activeHeartbeat);
+        activeHeartbeat = null;
+      }
+    };
     signal.onopen = () => {
+      lastReceived = Date.now();
       signal.send(JSON.stringify({
         type: 'host', room: config.room, token: config.registrationToken, joinToken: config.joinToken,
-        iceProtocol: WEBRTC_ICE_PROTOCOL,
+        iceProtocol: WEBRTC_ICE_PROTOCOL, heartbeat: true,
       }));
     };
     signal.onclose = () => {
       clearTimeout(deadline);
+      clearHeartbeat();
+      if (activeSignal === signal) activeSignal = null;
       worker.piWebRtcHostStatus = { status: 'error', error: 'WebRTC signaling disconnected' };
       setTimeout(connect, retryDelay);
       retryDelay = Math.min(retryDelay * 2, 15_000);
     };
     const processing = new Map<string, Promise<void>>();
     signal.onmessage = (event) => {
+      lastReceived = Date.now();
       try {
         if (typeof event.data !== 'string') return;
         const msg = JSON.parse(event.data);
+        if (msg.type === 'pong') return;
         if (msg.type === 'registered') {
           clearTimeout(deadline);
+          clearHeartbeat();
           worker.piWebRtcHostStatus = { status: 'online', error: null };
           retryDelay = 1_000;
+          // Older servers reject JSON pings as invalid negotiations.
+          if (msg.heartbeat !== true) return;
+          activeHeartbeat = setInterval(() => {
+            if (signal.readyState !== WebSocket.OPEN) { clearHeartbeat(); return; }
+            if (Date.now() - lastReceived > 70_000) {
+              clearHeartbeat();
+              signal.close();
+              return;
+            }
+            try { signal.send(JSON.stringify({ type: 'ping' })); } catch { signal.close(); }
+          }, 25_000);
           return;
         }
         const attempt = msg.attempt;
