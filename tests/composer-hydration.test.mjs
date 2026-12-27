@@ -4,6 +4,7 @@ import { compilePanel } from './helpers/settings-panel.mjs';
 import * as attachmentPolicy from '../packages/shared/src/attachmentPolicy.ts';
 import * as composerDrafts from '../packages/ui/src/composerDrafts.ts';
 import * as composerContext from '../packages/ui/src/composerContext.ts';
+import * as composerSlash from '../packages/ui/src/composerSlash.ts';
 import * as transfer from '../packages/ui/src/workspaceContextTransfer.ts';
 import * as composerAttachmentRecovery from '../packages/ui/src/composerAttachmentRecovery.ts';
 import * as persistedDrafts from '../packages/ui/src/persistedDrafts.ts';
@@ -40,6 +41,7 @@ function fixture({ navigating = false, retry = false } = {}) {
     '@pidesktop/shared/attachmentPolicy': attachmentPolicy,
     '../composerDrafts': composerDrafts,
     '../composerContext': composerContext,
+    '../composerSlash': composerSlash,
     '../workspaceContextTransfer': transfer,
     '../composerAttachmentRecovery': composerAttachmentRecovery,
     '../persistedDrafts': persistedDrafts,
@@ -63,16 +65,22 @@ function fixture({ navigating = false, retry = false } = {}) {
     await tick();
   };
   render();
-  const reconnect = async (...names) => {
+  const reconnectWithText = async (text, ...names) => {
     state.bridge = { ...state.bridge, getInputDraft: async () => ({
-      version: 3, text: 'Old draft', attachments: names.map(name => ({ id: name, name })), missing: names.filter(name => name === 'missing.txt'),
+      version: 3, text, attachments: names.map(name => ({ id: name, name })), missing: names.filter(name => name === 'missing.txt'),
     }) };
     render();
     await tick();
     render();
     await tick();
   };
-  return { editor, send, state, paste, restore, saves, sends, render, reconnect, window, retryRead: () => retryRead() };
+  const reconnect = (...names) => reconnectWithText('Old draft', ...names);
+  const edit = async value => {
+    editor().onChange({ target: { value } });
+    render();
+    await tick();
+  };
+  return { editor, edit, send, state, paste, restore, saves, sends, render, reconnect, reconnectWithText, window, retryRead: () => retryRead() };
 }
 
 test('clearing text during navigation before the draft read starts does not resurrect it', async () => {
@@ -119,10 +127,65 @@ test('a background retry cannot add stale files after a send has been submitted'
   assert.equal(f.render().some(node => node.props['aria-label'] === 'composer.removeAttachment'), false);
 });
 
+test('revisiting an unchanged draft never writes a stale snapshot over another window', async () => {
+  const f = fixture();
+  await f.restore('old.txt');
+  assert.deepEqual(f.saves, []);
+  await f.edit('Saved in this window');
+  const writes = f.saves.length;
+  f.state.navigationPending = true;
+  f.render();
+  f.state.navigationPending = false;
+  f.render();
+  await tick();
+  assert.equal(f.saves.length, writes);
+});
+
+test('reverting to the last known text still saves after losing an acknowledgment', async () => {
+  const f = fixture();
+  await f.restore();
+  const save = f.state.bridge.saveInputDraft;
+  f.state.bridge.saveInputDraft = async request => {
+    await save(request);
+    throw new Error('Disconnected after save');
+  };
+  await f.edit('Changed');
+  f.state.bridge.saveInputDraft = save;
+  await f.edit('Old draft');
+  assert.deepEqual(f.saves.map(write => write.text), ['Changed', 'Old draft']);
+});
+
+test('reconnecting adopts newer host text and clears once local edits have been committed', async () => {
+  const f = fixture();
+  await f.restore('old.txt');
+  await f.edit('Saved in this window');
+  assert.equal(f.saves.at(-1).text, 'Saved in this window');
+  const writes = f.saves.length;
+  await f.reconnectWithText('Revised elsewhere', 'later.txt');
+  assert.equal(f.editor().value, 'Revised elsewhere');
+  await f.reconnectWithText('');
+  assert.equal(f.editor().value, '');
+  assert.equal(f.saves.length, writes);
+});
+
+for (const text of ['Unsaved local edit', '']) test('reconnecting preserves an unsaved ' + (text ? 'edit' : 'clear'), async () => {
+  const f = fixture();
+  await f.restore('old.txt');
+  const save = f.state.bridge.saveInputDraft;
+  f.state.bridge.saveInputDraft = async () => { throw new Error('Disconnected'); };
+  await f.edit(text);
+  f.state.bridge.saveInputDraft = save;
+  await f.reconnectWithText('Older on disk', 'later.txt');
+  assert.equal(f.editor().value, text);
+  assert.equal(f.saves.at(-1).text, text);
+  assert.deepEqual(f.saves.at(-1).attachmentIds, ['later.txt']);
+});
+
 test('reconnecting after an empty attachment list still restores files saved on disk', async () => {
   const f = fixture();
   await f.restore();
   await f.reconnect('later.txt');
+  await f.edit('New text');
   assert.deepEqual(f.saves.at(-1).attachmentIds, ['later.txt']);
 });
 
@@ -130,6 +193,7 @@ test('reconnecting keeps new host files without duplicating old files or revivin
   const f = fixture();
   await f.restore('old.txt', 'removed.txt');
   await f.reconnect('old.txt', 'later.txt');
+  await f.edit('New text');
   assert.deepEqual(f.saves.at(-1).attachmentIds, ['old.txt', 'later.txt']);
 });
 
@@ -142,6 +206,7 @@ test('reconnecting refreshes missing file warnings even with a non-empty compose
   assert.equal(f.saves.length, count);
   await f.reconnect('old.txt', 'fixed.txt');
   assert.equal(f.send().disabled, false);
+  await f.edit('New text');
   assert.deepEqual(f.saves.at(-1).attachmentIds, ['old.txt', 'fixed.txt']);
 });
 
@@ -154,7 +219,8 @@ test('reconnecting keeps unsaved local additions and removals while importing ot
   await f.paste();
   await tick();
   f.state.bridge.saveInputDraft = save;
-  await f.reconnect('old.txt', 'keep.txt', 'later.txt');
+  await f.reconnectWithText('Newer host text', 'old.txt', 'keep.txt', 'later.txt');
+  assert.equal(f.saves.at(-1).text, 'Newer host text');
   assert.deepEqual(f.saves.at(-1).attachmentIds, ['keep.txt', 'later.txt', 'new.txt']);
 });
 
@@ -167,6 +233,7 @@ test('a paste whose acknowledgment was lost is not added twice after reconnect',
   await tick();
   f.state.bridge.saveInputDraft = save;
   await f.reconnect('old.txt', 'new.txt');
+  await f.edit('New text');
   assert.deepEqual(f.saves.at(-1).attachmentIds, ['old.txt', 'new.txt']);
 });
 

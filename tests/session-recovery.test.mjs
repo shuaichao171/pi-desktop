@@ -54,6 +54,31 @@ test('valid native SDK conversations with system instructions, tools and branche
 	assert.deepEqual(await service.scanDamagedSessions(cwd), []);
 });
 
+test('disk previews never repair, migrate or invalidate a scanned transcript', async t => {
+	const { cwd, service, path, original } = await fixture(t);
+	const [head, ...entries] = original.split('\n');
+	const legacy = [JSON.stringify({ ...JSON.parse(head), version: 2 }), ...entries].join('\n');
+	await writeFile(path, legacy);
+	assert.equal((await service.peekSession(cwd, path)).messages.at(-1).text, '完整问题');
+	assert.equal(await readFile(path, 'utf8'), legacy);
+	const interrupted = original.trimEnd();
+	await writeFile(path, interrupted);
+	assert.equal((await service.scanDamagedSessions(cwd))[0].recoverable, true);
+	await service.peekSession(cwd, path);
+	assert.equal(await readFile(path, 'utf8'), interrupted);
+	assert.ok(await service.recoverDamagedSession(cwd, path));
+});
+
+test('renaming an unloaded conversation cannot turn a recoverable tail into interior damage', async t => {
+	const { cwd, service, path, original } = await fixture(t);
+	for (const damaged of [original + '{"type":"message",', original.trimEnd()]) {
+		await writeFile(path, damaged);
+		await assert.rejects(service.renameSession(path, '改名', cwd), /会话文件末尾不完整/);
+		assert.equal(await readFile(path, 'utf8'), damaged);
+		assert.equal((await service.scanDamagedSessions(cwd))[0].recoverable, true);
+	}
+});
+
 test('a torn tail cannot hide an incomplete image, thought or tool call in the recovery prefix', async t => {
 	const { cwd, service, manager, path, original } = await fixture(t);
 	const parts = [

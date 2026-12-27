@@ -25,6 +25,7 @@ import {
 	type AgentSessionEvent,
 	type CreateAgentSessionRuntimeFactory,
 	type ExtensionUIContext,
+	type FileEntry,
 	type ResolvedResource,
 	type SessionEntry,
 	type SessionTreeNode,
@@ -443,13 +444,17 @@ async function readSessionHeader(path: string, options?: { failOnReadError?: boo
 	try {
 		for await (const line of lines) {
 			if (!line.trim()) continue;
-			const entry = JSON.parse(line) as { type?: unknown; id?: unknown; cwd?: unknown };
-			return entry?.type === 'session' ? entry : null;
+			// The SDK and the listing skip malformed prefixes. A listed copy
+			// still owns its side chats even when its first line is damaged.
+			let entry: { type?: unknown; id?: unknown; cwd?: unknown };
+			try { entry = JSON.parse(line); }
+			catch { continue; }
+			if (entry && typeof entry === 'object') return entry.type === 'session' ? entry : null;
 		}
 		return null;
 	} catch (error) {
 		// A transient read error cannot establish who owns the side chats.
-		if (options?.failOnReadError && !(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+		if (options?.failOnReadError && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
 		return null;
 	} finally {
 		lines.close();
@@ -465,6 +470,40 @@ async function readSessionHeaderOwner(path: string): Promise<string | null> {
 /** Same workspace test Pi's own listing applies, kept in one place. */
 function sameWorkspace(owner: string, cwd: string): boolean {
 	return relative(resolve(owner), resolve(cwd)) === '';
+}
+
+/** SessionManager.open can migrate the file or append a missing newline.
+ * A speculative preview must leave even an interrupted transcript untouched. */
+async function readSessionPreview(path: string, cwd: string): Promise<SessionManager | null> {
+	const stream = createReadStream(path, { encoding: 'utf8' });
+	const lines = createInterface({ input: stream, crlfDelay: Infinity });
+	try {
+		const entries: FileEntry[] = [];
+		for await (const line of lines) {
+			if (line.trim()) entries.push(JSON.parse(line));
+		}
+		const header = entries[0];
+		if (header?.type !== 'session' || !header.id || !header.cwd || !sameWorkspace(header.cwd, cwd)) return null;
+		return SessionManager.inMemory(cwd, undefined, entries);
+	} finally {
+		lines.close();
+		stream.destroy();
+	}
+}
+
+/** Cold metadata appends bypass the live manager's writer guard. Check the
+ * original identity and tail under the lock before the SDK can alter the file. */
+function appendSessionMetadata(path: string, cwd: string, expectedId: string | null | undefined, append: (manager: SessionManager) => void): void {
+	const release = acquireTranscriptWrite(path);
+	try {
+		const tail = readSessionTail(path);
+		if (!tail?.terminated) throw new Error('会话文件末尾不完整或无法读取，已停止写入，请检查文件后重新打开会话。');
+		if (expectedId && tail.sessionId !== expectedId) throw new Error('会话已变化，请重新打开会话。');
+		const manager = SessionManager.open(path, undefined, cwd);
+		const header = manager.getHeader();
+		if (!header?.cwd || !sameWorkspace(header.cwd, cwd) || header.id !== tail.sessionId) throw new Error('会话已变化，请重新打开会话。');
+		append(manager);
+	} finally { release(); }
 }
 
 /**
@@ -2955,7 +2994,7 @@ class SingleAgentService {
 	}
 
 	/** This conversation's context for continuing in another agent. */
-	handoffSource(): { sessionPath: string; agentName: string; context: string } {
+	handoffSource(): { sessionPath: string; sessionId: string; agentName: string; context: string } {
 		const session = this.runtime?.session;
 		if (!session || this.lifecycleOperation) throw new Error('会话正在切换，请稍后再试');
 		if (this.activePromptCalls > 0 || this.acp?.busy || !session.isIdle) throw new Error('会话正在运行，请结束后再交接');
@@ -2963,7 +3002,7 @@ class SingleAgentService {
 		const branch = session.sessionManager.getBranch();
 		if (!path || !hasConversation(branch)) throw new Error('当前会话还没有内容，可直接切换 Agent');
 		const agentName = this.agentName();
-		return { sessionPath: path, agentName, context: renderHandoffContext(branch, agentName) };
+		return { sessionPath: path, sessionId: session.sessionId, agentName, context: renderHandoffContext(branch, agentName) };
 	}
 
 	/** Run `hook` once this conversation has been written to disk. */
@@ -2975,9 +3014,9 @@ class SingleAgentService {
 	}
 
 	/** Link this conversation to the one that continues it. */
-	recordHandoff(record: HandoffRecord): void {
+	recordHandoff(record: HandoffRecord, expectedId: string): void {
 		const session = this.runtime?.session;
-		if (!session) return;
+		if (!session || session.sessionId !== expectedId) throw new Error('会话已变化，请重新打开会话。');
 		session.sessionManager.appendCustomEntry(HANDOFF_CUSTOM_TYPE, record);
 		this.fireReady(true);
 	}
@@ -4703,7 +4742,8 @@ export class AgentService {
 		if (this.isSessionReserved(path)) return null;
 		if (!(await sessionBelongsToWorkspace(path, cwd))) return null;
 		try {
-			const manager = SessionManager.open(path, undefined, cwd);
+			const manager = await readSessionPreview(path, cwd);
+			if (!manager || this.closing || this.isSessionReserved(path)) return null;
 			const branch = manager.getBranch();
 			const { recent, entryRuns } = historyTimeline(branch, manager);
 			const changes = new SessionFileChanges(cwd, manager, () => {}, { branch, entryRuns }).view(branch);
@@ -4746,10 +4786,7 @@ export class AgentService {
 		}
 		// Appending from an outdated copy would branch off before the turns another host added.
 		if (loaded && !this.isStaleContext(loaded)) loaded.renameSession(path, name);
-		else {
-			const release = acquireTranscriptWrite(path);
-			try { SessionManager.open(path, undefined, cwd).appendSessionInfo(name); } finally { release(); }
-		}
+		else appendSessionMetadata(path, cwd, loaded?.getSnapshot().sessionId, manager => manager.appendSessionInfo(name));
 		this.fireGlobal({ type: 'sessions-changed', cwd });
 	}
 
@@ -4920,14 +4957,18 @@ export class AgentService {
 			if (entries.some(([, context]) => context === this.active)) throw new Error('请先切换到其他会话再删除');
 			if (entries.some(([, context]) => !context.canEvict)) throw new Error('会话仍在后台运行，请等待完成或停止后再删除');
 			const detachedRemote = Boolean(this.remote && entries.some(([, context]) => context === this.remote));
-			// The id is gone with the file, so note now whose side chats go with it.
-			const id = (await readSessionHeader(path, { failOnReadError: true }))?.id ?? entries[0]?.[1].getSnapshot().sessionId;
-			sessionId = typeof id === 'string' && id ? id : null;
 			const release = acquireTranscriptWrite(path);
 			this.deletionWriters.set(key, release);
 			this.deletingSessionPaths.set(key, cwd);
-			if (sessionId) this.deletingSideChats.set(key, { cwd, sessionId });
 			try {
+				// Establish the side-chat owner under the same lock as the removal.
+				const header = await readSessionHeader(path, { failOnReadError: true });
+				const loadedId = entries[0]?.[1].getSnapshot().sessionId;
+				if (!move && header && ((loadedId && header.id !== loadedId)
+					|| typeof header.cwd !== 'string' || !sameWorkspace(header.cwd, cwd))) throw new Error('会话已变化，请重新打开会话。');
+				const id = header?.id ?? loadedId;
+				sessionId = typeof id === 'string' && id ? id : null;
+				if (sessionId) this.deletingSideChats.set(key, { cwd, sessionId });
 				if (!move) {
 					SessionMoveJournal.assertNotMoving(path);
 					const finishInputs = reserveParentInputDeletion({ cwd, sessionPath: path });
@@ -5569,12 +5610,8 @@ export class AgentService {
 			continuation.onFirstPersist(() => {
 				const loaded = [...this.contexts.values()].find((service) => service.getSnapshot().sessionPath === origin.sessionPath);
 				try {
-					if (loaded) loaded.recordHandoff(record);
-					else {
-						const release = acquireTranscriptWrite(origin.sessionPath);
-						try { SessionManager.open(origin.sessionPath, undefined, cwd).appendCustomEntry(HANDOFF_CUSTOM_TYPE, record); }
-						finally { release(); }
-					}
+					if (loaded) loaded.recordHandoff(record, origin.sessionId);
+					else appendSessionMetadata(origin.sessionPath, cwd, origin.sessionId, manager => manager.appendCustomEntry(HANDOFF_CUSTOM_TYPE, record));
 				} catch (error) {
 					console.warn('[pi-desktop] handoff link was not recorded in the source conversation:', errorMessage(error));
 				}

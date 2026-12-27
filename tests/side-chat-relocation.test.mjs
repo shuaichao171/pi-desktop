@@ -444,6 +444,20 @@ for (const unreadable of ['parent', 'child']) test(`an unavailable ${unreadable}
 	assert.equal(store.getDraft(scope).text, '');
 });
 
+test('a listed copy after a malformed prefix still owns its side chats and drafts', async t => {
+	const { cwd, main, source, project, first, store, scope, parent } = await setup(t);
+	const sibling = join(dirname(source), 'legacy.jsonl');
+	await writeFile(sibling, 'damaged prefix\n' + await readFile(source, 'utf8'), { flag: 'wx' });
+	await main.switchWorkspace(project);
+	assert.equal((await main.listSessions(cwd)).find(item => item.path === sibling).id, parent.sessionId);
+	await removeParent(main, source, cwd);
+	assert.ok(existsSync(first.sessionPath));
+	assert.equal(store.getDraft(scope).text, 'pending');
+	await removeParent(main, sibling, cwd);
+	assert.equal(existsSync(first.sessionPath), false);
+	assert.equal(store.getDraft(scope).text, '');
+});
+
 test('an unreadable duplicate parent cannot lose its shared side chats and drafts', async t => {
 	const { cwd, main, source, project, first, store, scope } = await setup(t);
 	const sibling = join(dirname(source), 'copy.jsonl');

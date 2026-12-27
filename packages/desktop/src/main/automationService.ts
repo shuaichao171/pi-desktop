@@ -445,7 +445,13 @@ export class AutomationService {
           const next = structuredClone(this.state), entry = next.runs.find(item => item.id === run.id)!;
           entry.dispatchState = phase;
           if (phase === 'accepted') this.countScheduled(next, entry);
-          await this.commit(next);
+          try { await this.commit(next); }
+          catch (error) {
+            // The executor waits for this marker before sending the prompt.
+            // An accepted receipt may already have side effects, so never replay it.
+            if (phase === 'dispatching') dispatchDeferred = true;
+            throw error;
+          }
           if (phase === 'dispatching') checkDispatch();
         }));
         if (result.error) error = result.error.slice(0, 4_000);
@@ -473,11 +479,12 @@ export class AutomationService {
           previous: { lastRunAt: task.lastRunAt, nextRunAt: task.nextRunAt, enabled: task.enabled },
         } : undefined;
         if (retry && restoreSchedule) {
-          // The gate closed before dispatch. Retain the original attempt.
+          // Dispatch was deferred before sending. Retain the original attempt.
           this.pendingFinished.set(entry.id, { run: structuredClone(retry), restoreSchedule });
           await this.commit(finished); return;
         }
-        const shouldRetry = retryable && canRetry && entry.dispatchState === 'not-started' && (entry.attempts ?? 1) <= (task.dispatchRetryLimit ?? 2);
+        const shouldRetry = !restoreSchedule && retryable && canRetry && entry.dispatchState === 'not-started'
+          && (entry.attempts ?? 1) <= (task.dispatchRetryLimit ?? 2);
         if (shouldRetry) {
           entry.status = 'retrying'; entry.error = error; entry.retryAt = new Date(this.now() + Math.min(300000, 5000 * 2 ** ((entry.attempts ?? 1) - 1))).toISOString();
           this.pendingFinished.set(entry.id, { run: structuredClone(entry) });

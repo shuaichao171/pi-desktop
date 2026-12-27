@@ -141,6 +141,21 @@ test('renaming from an outdated copy keeps the turns another window added', asyn
   assert.equal((await service.listSessions(cwd)).find((session) => session.path === path).name, 'Renamed');
 });
 
+test('a cached conversation cannot rename or delete a replacement at the same path', async t => {
+  const { service, cwd, path } = await harness(t);
+  await service.init({ cwd, sessionPath: path });
+  await service.newSession();
+  const [head, ...entries] = readFileSync(path, 'utf8').split('\n');
+  const replacement = [JSON.stringify({ ...JSON.parse(head), id: crypto.randomUUID() }), ...entries].join('\n');
+  writeFileSync(path, replacement);
+  await assert.rejects(service.renameSession(path, 'Wrong session', cwd), /会话已变化/);
+  await assert.rejects(service.prepareSessionDeletion(path, cwd), /会话已变化/);
+  assert.equal(readFileSync(path, 'utf8'), replacement);
+  await service.switchSession(path);
+  await service.renameSession(path, 'Reopened', cwd);
+  assert.equal(service.active.runtime.session.sessionName, 'Reopened');
+});
+
 const moveId = crypto.randomUUID();
 const commit = { moveId, action: 'commit' }, rollback = { moveId, action: 'rollback' };
 

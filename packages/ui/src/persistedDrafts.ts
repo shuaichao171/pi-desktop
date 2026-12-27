@@ -26,7 +26,16 @@ export function forgetDeletedDrafts(paths: ReadonlySet<string>, forgetLive?: (ma
 }
 
 type DraftWrite = { draft: ComposerDraft; moveId?: string };
-type Entry = { version: number; committedIds: string[]; refs: WeakMap<UiAttachment, string>; loading?: Promise<{ draft: ComposerDraft; missing: UiStoredAttachment[] }>; requested?: DraftWrite; saving?: Promise<void> };
+type Entry = {
+	version: number;
+	committedText?: string;
+	committedIds: string[];
+	unconfirmed?: boolean;
+	refs: WeakMap<UiAttachment, string>;
+	loading?: Promise<{ draft: ComposerDraft; missing: UiStoredAttachment[] }>;
+	requested?: DraftWrite;
+	saving?: Promise<void>;
+};
 
 // Immutable content identities survive a bridge change. Never reuse these for
 // writes: authorization and temporary ownership remain scoped to entry.refs.
@@ -58,6 +67,7 @@ export class PersistedComposerDrafts {
 	private readonly entries = new Map<string, Entry>();
 	private readonly bridge: InputFeatureBridge;
 	constructor(bridge: InputFeatureBridge) { this.bridge = bridge; }
+	committedText(key: string): string | undefined { return this.entries.get(key)?.committedText; }
 	committedIds(key: string): string[] | undefined { return this.entries.get(key)?.committedIds; }
 	/** The host removed the staged transcript, including its draft owner. */
 	forget(scope: UiInputScope): void { this.entries.delete(draftStorageKey(scope.cwd, scope.sessionPath)); }
@@ -78,6 +88,7 @@ export class PersistedComposerDrafts {
 				try { const attachment = await this.bridge.readInputAttachment(scope, ref.id); entry.refs.set(attachment, ref.id); contentIds.set(attachment, ref.id); attachments.push(attachment); }
 				catch { missing.push(ref); }
 			}
+			entry.committedText = snapshot.text;
 			entry.committedIds = snapshot.attachments.map(ref => ref.id);
 			return { draft: { text: snapshot.text, attachments }, missing };
 		}).catch((error: unknown) => { entry.loading = undefined; throw error; });
@@ -101,7 +112,14 @@ export class PersistedComposerDrafts {
 		}
 	}
 	save(scope: UiInputScope, draft: ComposerDraft, moveId?: string): Promise<void> {
-		const entry = this.entry(scope); entry.requested = { draft, moveId };
+		const entry = this.entry(scope);
+		// Returning to a cached conversation also runs autosave. Do not retry
+		// a stale, unchanged snapshot over another window's newer version.
+		// An edit queued behind a pending write may be an intentional revert.
+		if (!moveId && !entry.saving && !entry.unconfirmed && entry.committedText === draft.text
+			&& entry.committedIds.length === draft.attachments.length
+			&& draft.attachments.every((file, i) => entry.refs.get(file) === entry.committedIds[i])) return Promise.resolve();
+		entry.requested = { draft, moveId };
 		// A rollback can retire this worker while IPC is pending. The next
 		// move may already own a fresh draft at the exact same path.
 		const key = draftStorageKey(scope.cwd, scope.sessionPath);
@@ -147,6 +165,10 @@ export class PersistedComposerDrafts {
 		if (!moveId && storedNewAttachment) entry.version = (await this.bridge.getInputDraft(scope)).version;
 		if (retired()) return;
 		const save = () => this.bridge.saveInputDraft({ ...scope, text: draft.text, attachmentIds, expectedVersion: entry.version, ...(moveId ? { moveId } : {}) });
+		// If the acknowledgment is lost, a later revert must still write.
+		// A file-only save leaves the text baseline valid for reconnection.
+		entry.unconfirmed = true;
+		if (entry.committedText !== draft.text) entry.committedText = undefined;
 		try {
 			entry.version = (await save()).version;
 		} catch (error) {
@@ -158,7 +180,9 @@ export class PersistedComposerDrafts {
 		}
 		// Only the committed attachments still belong to the draft. Undo must
 		// re-stage removed files because their temporary references can expire.
+		entry.committedText = draft.text;
 		entry.committedIds = attachmentIds;
+		entry.unconfirmed = false;
 		entry.refs = new WeakMap(draft.attachments.map((attachment, i) => [attachment, attachmentIds[i]!]));
 	}
 }

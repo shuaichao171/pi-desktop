@@ -229,6 +229,48 @@ test('a retry whose persistence failed can still be explicitly cancelled without
   f.advance(600000); await f.service.tick(); assert.equal(attempts, 1);
 });
 
+test('a failed pre-prompt write preserves a one-shot or its pending retry until storage recovers', async t => {
+  for (const retry of [false, true]) {
+    let failSetup = retry, failWrite = true, prompts = 0;
+    const f = await fixture(t, { execute: async (_task, _signal, dispatch) => {
+      if (failSetup) { failSetup = false; throw transientFailure(); }
+      if (failWrite) f.service.options.filePath = join(f.root, 'blocked');
+      await dispatch('dispatching');
+      prompts++;
+      await dispatch('accepted');
+      return { sessionId: null, sessionPath: null, summary: 'done' };
+    } });
+    await mkdir(join(f.root, 'blocked'));
+    const [task] = (await f.service.save(f.input({
+      schedule: { kind: 'once', at: '2026-09-24T01:00:00Z' }, maxScheduledRuns: 1, dispatchRetryLimit: retry ? 1 : 0,
+    }))).automations;
+    f.advance(3600000);
+    let pending;
+    if (retry) {
+      await f.service.tick();
+      pending = (await f.waitFor(s => s.runs[0]?.status === 'retrying')).runs[0];
+      f.advance(5000);
+    }
+    await f.service.tick();
+    await assert.rejects([...f.service.active.values()][0].done);
+    assert.equal(prompts, 0);
+    failWrite = false;
+    f.service.options.filePath = f.filePath;
+    await f.service.dispose();
+    const restarted = f.create();
+    const restored = await restarted.initialize();
+    if (retry) assert.deepEqual(restored.runs[0], pending);
+    else assert.deepEqual(restored.automations[0], task);
+    await restarted.tick();
+    await Promise.all([...restarted.active.values()].map(run => run.done));
+    await restarted.tick();
+    assert.equal(prompts, 1);
+    const result = await restarted.snapshot();
+    assert.equal(result.runs[0].status, 'succeeded');
+    assert.equal(result.automations[0].scheduledRunCount, 1);
+  }
+});
+
 test('failed accepted-receipt and completion writes preserve quota and never replay after recovery or restart', async t => {
   const accepted = deferred(), resume = deferred(); let attempts = 0;
   const f = await fixture(t, { execute: async (_task, _signal, dispatch) => {

@@ -790,19 +790,19 @@ export class WorkbenchService {
 	// Filtering status to a rename destination makes Git report a plain add.
 	// Recover the pair from the same workspace scope as the changes pane. A
 	// copy, in contrast, must leave the source's staged content alone.
-	private async includeStagedRenameSources(root: string, prefix: string[], paths: string[]): Promise<string[]> {
+	private async stagedSelection(root: string, prefix: string[], paths: string[]) {
 		const [repo, status] = await Promise.all([
 			execFileAsync('git', [...prefix, 'rev-parse', '--show-toplevel'], { timeout: 8000, env: SAFE_GIT_ENV }),
 			this.gitReadOutput([...prefix, 'status', '--porcelain=v1', '-z', '--untracked-files=no', '--', '.'], 32 * 1024 * 1024, false, 30000),
 		]);
 		const renames = new Map<string, string>();
-		this.parseGitStatus(status.stdout, root, repo.stdout.replace(/\r?\n$/, ''), renames);
+		const entries = this.parseGitStatus(status.stdout, root, repo.stdout.replace(/\r?\n$/, ''), renames);
 		const selected = new Set(paths);
 		for (const path of paths) {
 			const source = renames.get(path);
 			if (source) selected.add(source);
 		}
-		return [...selected];
+		return { paths: [...selected], entries, renames };
 	}
 
 	/** Local branches plus the checked-out ref for the composer branch picker. */
@@ -853,7 +853,9 @@ export class WorkbenchService {
 		if (typeof input !== 'string' || input.length === 0 || input.length > 4096 || input.includes('\0') || isAbsolute(input)) throw new Error('文件路径无效');
 		const candidate = resolve(root, input);
 		if (!isBeneath(root, candidate)) throw new Error('文件不属于当前工作区');
-		return relative(root, candidate).split(sep).join('/');
+		const path = relative(root, candidate);
+		if (!path) throw new Error('请选择文件');
+		return path.split(sep).join('/');
 	}
 
 	private static execDetail(error: unknown): string {
@@ -863,6 +865,51 @@ export class WorkbenchService {
 
 	private static gitPushDetail(error: unknown, url: string): string {
 		return redactGitDetail(WorkbenchService.execDetail(error), url);
+	}
+
+	// A literal pathspec still selects an entire directory. In particular a
+	// file replaced by a folder appears as one deletion plus separate new files.
+	private async gitStageArgs(root: string, prefix: string[], paths: string[], staged: boolean): Promise<string[]> {
+		const conflict = () => new Error('所选路径涉及其他文件，请刷新并分别处理文件和目录的更改');
+		if (!staged) {
+			const selection = await this.stagedSelection(root, prefix, paths);
+			const selected = new Set(selection.paths);
+			// Restoring a child from HEAD can silently evict a staged file at
+			// its parent, even if the parent did not match the pathspec.
+			let restoresChildren = false;
+			for (const { path, status } of selection.entries) {
+				if (selected.has(path) || status[0] === ' ') continue;
+				if (status[0] !== 'D' && selection.paths.some(item => item.startsWith(path + '/') || path.startsWith(item + '/'))) throw conflict();
+				if (status[0] === 'D' && selection.paths.some(item => path.startsWith(item + '/'))) restoresChildren = true;
+			}
+			for (const source of selection.renames.values()) {
+				if (!selected.has(source) && selection.paths.some(item => source.startsWith(item + '/'))) restoresChildren = true;
+			}
+			if (restoresChildren) {
+				// Unstage just the newly added file, leaving the former folder's
+				// staged deletions for their own rows. Never touch the worktree.
+				if (selected.size !== 1 || !selection.entries.some(entry => selected.has(entry.path) && entry.status[0] === 'A')) throw conflict();
+				return ['update-index', '--force-remove', '--', ...selection.paths];
+			}
+			return ['reset', '--quiet', '--', ...selection.paths];
+		}
+		const selected = new Set(paths);
+		const result = await this.gitReadOutput([...prefix, 'ls-files', '--cached', '-z', '--', ...paths], MAX_GIT_STATUS_BYTES, false);
+		const indexed = new Set(result.stdout.split('\0').filter(Boolean));
+		for (const path of indexed) if (!selected.has(path)) throw conflict();
+		// -u stages only the tracked deletion, even if new children appeared.
+		if (paths.every(path => indexed.has(path))) return ['add', '-u', '--', ...paths];
+		for (const path of paths) {
+			const info = await lstat(join(root, path)).catch((error: NodeJS.ErrnoException) => {
+				if (error.code === 'ENOENT' && indexed.has(path)) return null;
+				throw error;
+			});
+			if (info?.isDirectory()) throw conflict();
+		}
+		// Adding a child can also remove an indexed file at its parent path.
+		const blocked = await this.gitReadOutput([...prefix, 'ls-files', '--killed', '-z', '--', ...paths], MAX_GIT_STATUS_BYTES, false);
+		if (blocked.stdout) throw conflict();
+		return ['add', '--', ...paths];
 	}
 
 	/** Stage or unstage specific paths (4.5). */
@@ -875,11 +922,10 @@ export class WorkbenchService {
 		const prefix = this.gitPrefix(root);
 		// Path-scoped reset also handles an unborn HEAD as an empty tree; restore
 		// --staged requires an existing commit and cannot unstage initial files.
-		const selected = staged ? relativePaths : await this.includeStagedRenameSources(root, prefix, relativePaths);
-		const args = staged ? [...prefix, 'add', '--', ...selected] : [...prefix, 'reset', '--quiet', '--', ...selected];
+		const args = await this.gitStageArgs(root, prefix, relativePaths, staged);
 		await this.mutateGuard(generation, approvedCwd, root);
 		try {
-			await execFileAsync('git', args, { timeout: 30000, maxBuffer: 1024 * 1024, env: SAFE_GIT_ENV });
+			await execFileAsync('git', [...prefix, ...args], { timeout: 30000, maxBuffer: 1024 * 1024, env: SAFE_GIT_ENV });
 		} catch (error) {
 			throw new Error(`${staged ? '暂存' : '取消暂存'}失败：${WorkbenchService.execDetail(error)}`);
 		}
@@ -1110,15 +1156,19 @@ export class WorkbenchService {
 			timeout: 8000, maxBuffer: MAX_PREVIEW_BYTES, env: SAFE_GIT_ENV,
 		});
 		if (!status.stdout) return '';
-		if (status.stdout.startsWith('?? ')) {
-			if (source === 'staged') return '';
+		// After rm --cached, porcelain emits both "D " and "??" for the
+		// same repository-relative path. A replacement directory ends in "/"
+		// and must never be opened as the new contents of the deleted file.
+		const [first, second] = status.stdout.split('\0', 2);
+		const replacement = first?.startsWith('D  ') && second === `?? ${first.slice(3)}`;
+		const untrackedDiff = async (maximumBytes: number) => {
 			// The selection may change while Git runs. Resolve against the root
 			// captured for this diff, including the same symlink boundary checks.
 			const { path } = await this.resolveEntry(safePath, root);
 			const details = await stat(path);
 			if (!details.isFile()) throw new Error('不是文件');
 			const file = await open(path, 'r');
-			const bytes = Buffer.alloc(Math.min(details.size, MAX_PREVIEW_BYTES));
+			const bytes = Buffer.alloc(Math.min(details.size, maximumBytes));
 			let bytesRead = 0;
 			try {
 				while (bytesRead < bytes.length) {
@@ -1139,10 +1189,12 @@ export class WorkbenchService {
 			const lines = content ? content.replace(/\n$/, '').split('\n') : [];
 			const diff = `--- /dev/null\n+++ b/${safePath}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((line) => `+${line}`).join('\n')}\n`;
 			const preview = Buffer.from(diff, 'utf8');
-			return details.size > bytesRead || preview.length > MAX_PREVIEW_BYTES
-				? new TextDecoder().decode(preview.subarray(0, MAX_PREVIEW_BYTES), { stream: true }) + DIFF_TRUNCATED_NOTICE
+			return details.size > bytesRead || preview.length > maximumBytes
+				? new TextDecoder().decode(preview.subarray(0, maximumBytes), { stream: true }) + this.diffTruncatedNotice(maximumBytes)
 				: diff;
-		}
+		};
+		if (status.stdout.startsWith('?? ')) return source === 'staged' ? '' : untrackedDiff(MAX_PREVIEW_BYTES);
+		if (replacement && source === 'unstaged') return untrackedDiff(MAX_PREVIEW_BYTES);
 		let base: string;
 		try {
 			const result = await execFileAsync('git', [...prefix, 'rev-parse', '--verify', '--quiet', 'HEAD'], {
@@ -1164,15 +1216,17 @@ export class WorkbenchService {
 		const diffArgs = [...prefix, 'diff', '--full-index', '--no-ext-diff', '--no-textconv'];
 		if (source !== 'unstaged' && status.stdout[0] !== ' ') {
 			const paths = status.stdout[0] === 'A' || status.stdout[0] === 'R'
-				? await this.includeStagedRenameSources(root, prefix, [safePath]) : [safePath];
+				? (await this.stagedSelection(root, prefix, [safePath])).paths : [safePath];
 			sections.push({ title: '已暂存 / Staged', args: [...diffArgs, '--cached', ...(paths.length > 1 ? ['--find-renames'] : []), base, '--', ...paths] });
 		}
 		if (source !== 'staged' && status.stdout[1] !== ' ') sections.push({ title: '未暂存 / Unstaged', args: [...diffArgs, '--', safePath] });
-		const maximumBytes = Math.floor(MAX_PREVIEW_BYTES / Math.max(1, sections.length));
+		const includeReplacement = replacement && source === 'all';
+		const maximumBytes = Math.floor(MAX_PREVIEW_BYTES / Math.max(1, sections.length + (includeReplacement ? 1 : 0)));
 		const previews = await Promise.all(sections.map(async ({ title, args }) => {
 			const preview = await this.gitDiffPreview(args, maximumBytes);
 			return preview ? `${title}\n${preview}` : '';
 		}));
+		if (includeReplacement) previews.push(`未暂存 / Unstaged\n${await untrackedDiff(maximumBytes)}`);
 		return previews.filter(Boolean).join('\n');
 	}
 
@@ -1181,11 +1235,14 @@ export class WorkbenchService {
 		return { stdout: result.stdout + (result.truncated ? '\n… 输出已截断 / Output truncated.\n' : '') };
 	}
 
+	private diffTruncatedNotice(maximumBytes: number): string {
+		return maximumBytes === MAX_PREVIEW_BYTES ? DIFF_TRUNCATED_NOTICE
+			: DIFF_TRUNCATED_NOTICE.replaceAll('1 MB', `${maximumBytes / 1024} KB`);
+	}
+
 	private async gitDiffPreview(args: string[], maximumBytes = MAX_PREVIEW_BYTES): Promise<string> {
 		const result = await this.gitReadOutput(args, maximumBytes);
-		const notice = maximumBytes === MAX_PREVIEW_BYTES ? DIFF_TRUNCATED_NOTICE
-			: DIFF_TRUNCATED_NOTICE.replaceAll('1 MB', `${maximumBytes / 1024} KB`);
-		return result.stdout + (result.truncated ? notice : '');
+		return result.stdout + (result.truncated ? this.diffTruncatedNotice(maximumBytes) : '');
 	}
 
 	private gitReadOutput(args: string[], maximumBytes: number, allowTruncation = true, timeout = 8000): Promise<{ stdout: string; truncated: boolean }> {

@@ -116,6 +116,70 @@ test('unstaging before the first commit preserves working files and unrelated in
   } finally { await service.dispose(); removeSafeTemp(root); }
 });
 
+test('staging a deleted file cannot silently add its replacement directory or drop staged children on reset', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-git-directory-change-'));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => root, () => {});
+  const git = (...args) => execFileSync('git', ['-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], { encoding: 'utf8' });
+  const file = join(root, 'notes');
+  try {
+    git('init', '-q');
+    git('config', 'core.autocrlf', 'false');
+    writeFileSync(file, 'old file\n');
+    git('add', 'notes');
+    git('commit', '-qm', 'base');
+    unlinkSync(file);
+    mkdirSync(file);
+    writeFileSync(join(file, 'draft.txt'), 'only stage this separately\n');
+    assert.deepEqual((await service.gitStatus()).entries, [
+      { path: 'notes', status: ' D' }, { path: 'notes/draft.txt', status: '??' },
+    ]);
+    await assert.rejects(service.gitSetStaged(['notes/draft.txt'], true), /其他文件/);
+    assert.equal(git('show', ':notes'), 'old file\n');
+    await service.gitSetStaged(['notes'], true);
+    assert.equal(git('diff', '--cached', '--name-status'), 'D\tnotes\n');
+    await service.gitSetStaged(['notes/draft.txt'], true);
+    writeFileSync(join(file, 'draft.txt'), 'later working version\n');
+    await assert.rejects(service.gitSetStaged(['notes'], false), /其他文件/);
+    assert.equal(git('show', ':notes/draft.txt'), 'only stage this separately\n');
+    assert.equal(readFileSync(join(file, 'draft.txt'), 'utf8'), 'later working version\n');
+    await service.gitSetStaged(['notes/draft.txt'], false);
+    assert.equal(git('diff', '--cached', '--name-status'), 'D\tnotes\n');
+    await service.gitSetStaged(['notes'], false);
+    assert.equal(git('show', ':notes'), 'old file\n');
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
+test('a file replacing a directory cannot overwrite an unselected index entry in either direction', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-git-directory-replaced-'));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => root, () => {});
+  const git = (...args) => execFileSync('git', ['-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], { encoding: 'utf8' });
+  const folder = join(root, 'notes');
+  try {
+    git('init', '-q');
+    git('config', 'core.autocrlf', 'false');
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'draft.txt'), 'old file\n');
+    git('add', 'notes/draft.txt');
+    git('commit', '-qm', 'base');
+    renameSync(folder, join(root, 'moved'));
+    writeFileSync(folder, 'index only\n');
+    await assert.rejects(service.gitSetStaged(['notes'], true), /其他文件/);
+    assert.equal(git('show', ':notes/draft.txt'), 'old file\n');
+    await service.gitSetStaged(['notes/draft.txt'], true);
+    await service.gitSetStaged(['notes'], true);
+    writeFileSync(folder, 'working copy\n');
+    await assert.rejects(service.gitSetStaged(['notes/draft.txt'], false), /其他文件/);
+    assert.equal(git('show', ':notes'), 'index only\n');
+    await service.gitSetStaged(['notes'], false);
+    assert.equal(git('diff', '--cached', '--name-status'), 'D\tnotes/draft.txt\n');
+    await service.gitSetStaged(['notes/draft.txt'], false);
+    assert.equal(git('show', ':notes/draft.txt'), 'old file\n');
+    assert.equal(readFileSync(folder, 'utf8'), 'working copy\n');
+  } finally { await service.dispose(); removeSafeTemp(root); }
+});
+
 test('a staged rename previews and unstages both paths in a nested workspace, keeping later edits', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-desktop-staged-rename-'));
   const workspace = join(root, 'project');
@@ -544,6 +608,38 @@ test('untracked diff rejects invalid UTF-8 and truncates valid multibyte text wi
     await service.dispose();
     removeSafeTemp(tempRoot);
   }
+});
+
+test('a staged deletion and an untracked replacement at the same path have separate Git previews', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-desktop-git-replacement-'));
+  const cwd = join(root, 'project');
+  mkdirSync(cwd);
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => cwd, () => {});
+  const git = (...args) => execFileSync('git', ['-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args]);
+  try {
+    git('init', '-q');
+    git('config', 'core.autocrlf', 'false');
+    writeFileSync(join(cwd, 'notes.md'), 'original\n');
+    git('add', 'project/notes.md');
+    git('commit', '-qm', 'base');
+    git('rm', '--cached', 'project/notes.md');
+    writeFileSync(join(cwd, 'notes.md'), 'new draft\n');
+    const staged = await service.gitDiff('notes.md', 'staged');
+    const working = await service.gitDiff('notes.md', 'unstaged');
+    assert.match(staged, /-original/);
+    assert.doesNotMatch(staged, /new draft/);
+    assert.match(working, /\+new draft/);
+    assert.doesNotMatch(working, /original/);
+    const both = await service.gitDiff('notes.md');
+    assert.match(both, /-original/);
+    assert.match(both, /\+new draft/);
+    writeFileSync(join(cwd, 'notes.md'), 'x'.repeat(1024 * 1024));
+    const large = await service.gitDiff('notes.md');
+    assert.match(large, /-original/);
+    assert.match(large, /Diff preview limited to the first 512 KB/);
+    assert.ok(Buffer.byteLength(large) < 1024 * 1024);
+  } finally { await service.dispose(); removeSafeTemp(root); }
 });
 
 test('Git diff previews staged and working changes before the first commit', async () => {

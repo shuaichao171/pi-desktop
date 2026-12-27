@@ -204,9 +204,12 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 	const slashOpen = slashTrigger !== null;
 	const inputBridge = bridge as Partial<InputFeatureBridge> | null;
 	if (inputBridge?.getInputDraft && durable.current?.bridge !== bridge) {
-		// Reconcile against the last committed list, including any local edits
+		// Reconcile against the last committed draft, including any local edits
 		// made while the new bridge is still fetching its own snapshot.
 		for (const key of loadedDrafts.current.keys()) {
+			const committed = durable.current?.drafts.committedText(key);
+			if (committed !== undefined && draftsRef.current.get(key)?.text === committed) textEdits.current.delete(key);
+			else textEdits.current.add(key);
 			previousAttachmentIds.current.set(key, durable.current?.drafts.committedIds(key) ?? []);
 			resolvedAttachments.current.delete(key);
 		}
@@ -240,7 +243,10 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		const current = { attachments: local?.attachments ?? [], missing: missingByKey.current.get(key) ?? [] };
 		const files = resolvedAttachments.current.has(key) ? current
 			: recoverDraftFiles({ attachments: saved.attachments, missing }, current, previousAttachmentIds.current.get(key));
-		const text = textEdits.current.has(key) ? local?.text ?? '' : local?.text || readDraft(key) || saved.text;
+		// On reconnect only unsaved edits outrank the host, including an
+		// explicit clear. The legacy localStorage fallback is for first load.
+		const text = textEdits.current.has(key) ? local?.text ?? ''
+			: previousAttachmentIds.current.has(key) ? saved.text : local?.text || readDraft(key) || saved.text;
 		return { draft: { text, attachments: files.attachments }, missing: files.missing };
 	}
 	useLayoutEffect(() => {
