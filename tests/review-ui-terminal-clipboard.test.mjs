@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { translate } from '../packages/ui/src/i18n.ts';
 
 const require = createRequire(new URL('../packages/ui/package.json', import.meta.url));
 const ts = require('typescript');
@@ -43,6 +44,7 @@ function mount({ deferredRender = false, visible = false } = {}) {
       };
       if (specifier === 'react/jsx-runtime') return { jsx, jsxs: jsx };
       if (specifier === 'react-dom') return { createPortal: node => node };
+      if (specifier === '../i18n') return { useT: () => ({ t: (key, params) => translate(key, params, 'zh-CN') }) };
       if (specifier === '../store') return { useChatStore: Object.assign(select => select(state), store), useChatStoreInstance: () => store };
       if (specifier === '@xterm/xterm') return { Terminal: class {
         constructor() { this.pasted = []; this.writes = []; this.cols = 91; this.rows = 31; workers.push(this); }

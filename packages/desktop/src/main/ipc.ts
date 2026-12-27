@@ -2873,8 +2873,10 @@ export function registerIpc(options: {
 	});
 	handleRendererInvoke(IPC_CHANNELS.agentLoadSession, (_event, cwd: unknown, path: unknown) => {
 		if (typeof cwd !== 'string' || typeof path !== 'string') throw new Error('会话参数无效');
-		if (new Set(paiHeldSessionPaths()).has(path) || paneSlots().some((pane) => pane.sessionPath === path || pane.liveSessionPath === path)) throw new Error('会话已在窗格或小窗中打开');
-		return agentService.loadSession(cwd, path);
+		const target = normalizeSessionPath(path);
+		if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再打开会话');
+		requireSessionNotHosted(target);
+		return agentService.loadSession(cwd, target);
 	});
 	handleRendererInvoke(IPC_CHANNELS.agentUnloadSession, async (_event, path: unknown) => {
 		if (typeof path !== 'string') throw new Error('会话参数无效');

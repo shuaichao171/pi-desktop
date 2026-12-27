@@ -1,4 +1,11 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+/** A transcript copy retains the original header id, but owns separate state. */
+export function sessionPathKey(path: string): string {
+	const value = resolve(path);
+	return process.platform === 'win32' ? value.toLowerCase() : value;
+}
 
 const TAIL_BYTES = 64 * 1024;
 const MAX_HEADER_BYTES = 1024 * 1024; // Pi's synchronous session discovery bound.

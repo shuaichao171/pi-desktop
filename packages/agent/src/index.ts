@@ -138,7 +138,7 @@ import { reserveParentInputDeletion } from './sideChatInputs.ts';
 import { readMoveTranscript, relocatedTranscript, removeSideChats, reserveSideChatDeletion, reserveSideChatDirectory, SideChatRelocation, writeNewTranscript } from './sideChatRelocation.ts';
 import { listSessionMoveIssues, resolveSessionMoveIssue, SessionMoveJournal } from './sessionMoveJournal.ts';
 import { SessionRecovery } from './sessionRecovery.ts';
-import { readSessionTail } from './sessionTail.ts';
+import { readSessionTail, sessionPathKey } from './sessionTail.ts';
 import { defaultForkTitle, forkSessionFileFromDisk, selectMessageForkBranch, selectSafeRunningForkBranch, writeForkedSessionFile } from './sessionFork.ts';
 import { SessionListing } from './sessionListing.ts';
 import { HistoryIndex, type HistoryRow } from './historyIndex.ts';
@@ -1890,7 +1890,7 @@ class SingleAgentService {
 		if (this.state.status === 'idle') this.fire({ type: 'status', status: 'busy' });
 		this.activePromptCalls += 1;
 		await new Promise<void>((resolve, reject) => {
-			let acknowledged = false;
+			let acknowledged = false, started = false;
 			void this.queuedPrompt.run({
 				text: promptText, behavior, claimed: false,
 				images: attachments.filter((attachment) => attachment.kind === 'image').map(({ kind, name, mimeType }) => ({ kind, name, mimeType })),
@@ -1909,14 +1909,17 @@ class SingleAgentService {
 					if (stage === 'started' && this.closing) { abandonStartedRun(session); throw new Error('会话已关闭，输入未发送'); }
 					if (stage === 'started' && startedRun && tracker?.wasCancelled(startedRun.id)) { abandonStartedRun(session); throw new Error('请求已取消'); }
 					if (stage === 'handled' && inputId?.startsWith('bg-notice-')) throw new Error('后台任务通知被扩展拦截，尚未写入会话');
-					if (stage === 'started' && inputId?.startsWith('bg-notice-')) this.startingNotifications.add(inputId);
+					if (stage === 'started') {
+						started = true;
+						if (inputId?.startsWith('bg-notice-')) this.startingNotifications.add(inputId);
+					}
 					if (stage && !acknowledged) {
 						acknowledged = true;
 						resolve();
 					}
 				},
 			})).then(() => {
-				if (inputId) inputQueue?.completePrompt(inputId);
+				if (inputId && !started) inputQueue?.completePrompt(inputId);
 			}).catch((error: unknown) => {
 				const info = normalizeAgentError(error);
 				// An untracked control never owns the transcript row or the active run.
@@ -1927,6 +1930,11 @@ class SingleAgentService {
 					reject(error);
 				}
 			}).finally(() => {
+				// The SDK can fail after the composer received its ACK but before the user entry was written.
+				if (started && inputId) {
+					try { inputQueue?.recoverDirectInput(inputId); }
+					catch (error) { this.fireError('输入恢复失败，请重新打开会话。' + errorMessage(error)); }
+				}
 				if (inputId && this.startingNotifications.delete(inputId)) this.backgroundManager.finishWake(session.sessionId, inputId);
 				this.activePromptCalls -= 1;
 				// Handled extension/input commands may never emit agent_start/settled.
@@ -3924,9 +3932,8 @@ class SingleAgentService {
 					if (followUp) this.conversationRuns?.finish();
 					const run = this.conversationRuns?.begin(followUp);
 					if (this.conversationRuns) this.conversationRuns.hasMessages = true;
-					// Drained messages and synthetic notifications retain their attachments
-					// and reservation until Pi actually appends the user entry.
-					if (!input?.queued && !backgroundNotificationId(message)) {
+					// ACP writes before message_start. Pi only appends after message_end.
+					if (this.agentBinding && !input?.queued && !backgroundNotificationId(message)) {
 						try { this.inputQueue?.consumed(message, this.inputRequest.getStore()?.id); } catch (error) { this.fireError(`输入消费回执无法保存：${errorMessage(error)}。重启后需核对再恢复。`); }
 					}
 					if (queuedMessageText(message) === '') {
@@ -3989,7 +3996,9 @@ class SingleAgentService {
 				// Pi appends synchronously after this listener returns. Verify the actual entry.
 				const manager = this.backgroundManager;
 				if (id && sessionId) queueMicrotask(() => manager.reconcile(sessionId, id));
-				else if (event.message.role === 'user' && this.runtime) this.inputQueue?.finishDelivery(event.message, this.runtime.session.sessionManager);
+				else if (event.message.role === 'user' && this.runtime && !this.agentBinding) {
+					this.inputQueue?.finishDelivery(event.message, this.runtime.session.sessionManager, this.inputRequest.getStore()?.id);
+				}
 				if (event.message.role === 'assistant') this.conversationRuns?.assistantEnd(event.message.stopReason, event.message.usage?.output, performance.now(), event.message.timestamp);
 				if (event.message.role === 'assistant' && this.assistantId) {
 					const id = this.assistantId;
@@ -6444,11 +6453,6 @@ function queuedMessageText(message: MessageLike): string {
 	return typeof message.content === 'string' ? message.content : (Array.isArray(message.content) ? message.content : [])
 		.filter((part): part is { type: 'text'; text: string } => part?.type === 'text' && typeof part.text === 'string')
 		.map((part) => part.text).join('');
-}
-
-function sessionPathKey(path: string): string {
-	const value = resolve(path);
-	return process.platform === 'win32' ? value.toLowerCase() : value;
 }
 
 function userText(message: MessageLike): string {

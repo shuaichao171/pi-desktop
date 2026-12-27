@@ -5,21 +5,38 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { SessionManager } from '@earendil-works/pi-coding-agent';
 import type { UiFileCheckpoint } from '@pidesktop/shared/workbenchFeatures';
+import { sessionPathKey } from './sessionTail.ts';
 const exec = promisify(execFile), MAX_BYTES = 2 * 1024 * 1024;
 export type CheckpointFileState = { exists: boolean; fingerprint: string; text: string | null; mode?: number };
 type Record = { path: string; before: CheckpointFileState; after: CheckpointFileState; reason?: string };
+const isCovered = (file: Record) => !file.reason && file.before.text !== null && file.after.text !== null;
 export type { Record as CheckpointRecord };
 type Checkpoint = { id: string; cwd: string; sessionId: string; completedAt: string; restored: boolean; files: Record[]; warning?: string };
 const hash = (text: string | Buffer) => createHash('sha256').update(text).digest('hex');
 export const editRewindSuffix = (entryId: string) => `.edit-${entryId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`;
 export class FileCheckpoint {
   private round: Checkpoint | null = null; private bytes = 0; private busy = false; private failure: string | null = null;
+  private roundPath = '';
   private cwd: string; private manager: SessionManager;
   constructor(cwd: string, manager: SessionManager) { this.cwd = cwd; this.manager = manager; }
-  private path(suffix = '') { return join(this.manager.getSessionDir(), '.pi-desktop-checkpoints', `${this.manager.getSessionId()}${suffix}.json`); }
+  private path(suffix = '') {
+    const dir = this.manager.getSessionDir(), id = this.manager.getSessionId();
+    const root = join(dir, '.pi-desktop-checkpoints');
+    const file = this.manager.getSessionFile?.();
+    const timestamp = this.manager.getHeader?.()?.timestamp;
+    // Only the original SDK transcript inherits the id-only checkpoint and
+    // any interrupted restore. Copies retain the same header, including id.
+    const original = typeof timestamp === 'string' && join(dir, `${timestamp.replace(/[:.]/g, '-')}_${id}.jsonl`);
+    if (/^[a-zA-Z0-9_-]+$/.test(id) && (!file || (original && sessionPathKey(file) === sessionPathKey(original)))) {
+      return join(root, `${id}${suffix}.json`);
+    }
+    const key = hash(JSON.stringify([id, file && sessionPathKey(file)]));
+    return join(root, 'by-path', `${key}${suffix}.json`);
+  }
   private async persist(path: string, value: unknown) { await mkdir(resolve(path, '..'), { recursive: true }); const temp = `${path}.${randomUUID()}.tmp`; try { await writeFile(temp, JSON.stringify(value), { flag: 'wx', mode: 0o600 }); await rename(temp, path); } finally { await rm(temp, { force: true }); } }
   async begin() {
     this.round = null; this.bytes = 0; this.failure = null;
+    this.roundPath = this.path();
     // An interrupted restore owns its backup until explicitly recovered. A new
     // agent round must not replace the only copy of that recovery information.
     if (await readFile(`${this.path()}.recovery`).then(() => true, (error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return false; throw error; })) {
@@ -46,7 +63,7 @@ export class FileCheckpoint {
   uncovered(reason: string) { if (this.round) this.round.warning = reason; }
   async complete() {
     const round = this.round; this.round = null;
-    if (!round || round.sessionId !== this.manager.getSessionId()) return;
+    if (!round || this.roundPath !== this.path() || round.sessionId !== this.manager.getSessionId()) return;
     round.completedAt = new Date().toISOString();
     try { await this.persist(this.path(), round); }
     catch (error) { this.round = null; this.failure = `最近回合检查点保存失败，不能使用旧检查点：${String(error)}`; }
@@ -75,7 +92,7 @@ export class FileCheckpoint {
     if (contents === undefined) return;
     const journal = JSON.parse(contents) as { id: string; paths: string[] };
     if (journal?.id !== saved.id || !Array.isArray(journal.paths)) throw new Error('恢复记录身份无效');
-    const covered = saved.files.filter(file => !file.reason && file.before.text !== null && file.after.text !== null);
+    const covered = saved.files.filter(isCovered);
     if (!journal.paths.length || journal.paths.some((path, index) => path !== covered[index]?.path)) throw new Error('恢复路径无效');
     return new Set(journal.paths);
   }
@@ -91,7 +108,7 @@ export class FileCheckpoint {
       // Only those journaled files may match either side of the transaction.
       const applied = pending?.has(file.path) && fingerprint === file.before.fingerprint && fingerprint !== file.after.fingerprint;
       if (applied) appliedPaths.add(file.path);
-      const status = saved.restored ? 'restored' : file.reason ? 'uncovered' : !applied && fingerprint !== file.after.fingerprint ? 'conflict' : 'ready';
+      const status = !isCovered(file) ? 'uncovered' : saved.restored ? 'restored' : !applied && fingerprint !== file.after.fingerprint ? 'conflict' : 'ready';
       files.push({ path: file.path, kind: !file.before.exists ? 'added' : !file.after.exists ? 'deleted' : 'modified', status, reason: file.reason ?? (status === 'conflict' ? '回合后文件已改变，不能覆盖当前内容' : undefined), ...(file.before.text !== null && file.after.text !== null ? { diff: `--- a/${file.path}\n+++ b/${file.path}\n${file.before.text.split('\n').map(line => '-'+line).join('\n')}\n${file.after.text.split('\n').map(line => '+'+line).join('\n')}` } : {}) });
     }
     const recovery = pending ? '上次撤销未完成。再次操作将先恢复撤销前内容；发生外部修改的文件不会被覆盖。' : undefined;
@@ -131,7 +148,7 @@ export class FileCheckpoint {
         await rm(journalPath); return (await this.preview(suffix))!;
       }
       if (view.files.some(file => file.status === 'conflict')) throw new Error('存在外部修改冲突；未修改任何文件');
-      const files = saved.files.filter(file => !file.reason && file.before.text !== null && file.after.text !== null);
+      const files = saved.files.filter(isCovered);
       if (!files.length) throw new Error('没有完整覆盖的可撤销文件');
       const applied: Record[] = [];
       try {

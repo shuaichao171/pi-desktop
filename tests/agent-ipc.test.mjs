@@ -85,6 +85,7 @@ function createIpcWindow() {
     sent: [],
     isDestroyed: () => win.destroyed,
     isVisible: () => win.visible,
+    isMinimized: () => false,
     show: () => { win.visible = true; win.emit('show'); },
     close: () => { win.destroyed = true; win.visible = false; win.emit('closed'); },
     webContents: { mainFrame: {}, isDestroyed: () => win.destroyed, send: (...args) => win.sent.push(args) },
@@ -2481,6 +2482,9 @@ test('conversations open in a pane or pai window are never restored, moved or de
 
   calls.length = 0;
   for (const path of [paneSession, paiSession]) {
+    const alias = path.replace(root, root + '/.');
+    await assert.rejects(call(IPC_CHANNELS.agentLoadSession, root, alias), /请先关闭/);
+    if (process.platform === 'win32') await assert.rejects(call(IPC_CHANNELS.agentLoadSession, root, path.toUpperCase()), /请先关闭/);
     await assert.rejects(call(IPC_CHANNELS.agentActivateResident, { cwd: root, sessionId: path, sessionPath: path }), /请先关闭/);
     await assert.rejects(call(IPC_CHANNELS.sessionMoveToWorkspace, path, project), /请先关闭/);
     await assert.rejects(call(IPC_CHANNELS.sessionDelete, path), /请先关闭/);

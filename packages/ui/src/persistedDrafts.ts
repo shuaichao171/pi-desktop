@@ -30,12 +30,17 @@ type Entry = {
 	version: number;
 	committedText?: string;
 	committedIds: string[];
-	unconfirmed?: boolean;
+	unconfirmed?: { text: string; attachmentIds: string[] };
+	conflictReported?: boolean;
 	refs: WeakMap<UiAttachment, string>;
 	loading?: Promise<{ draft: ComposerDraft; missing: UiStoredAttachment[] }>;
 	requested?: DraftWrite;
 	saving?: Promise<void>;
 };
+
+function isDraftConflict(error: unknown): error is Error {
+	return error instanceof Error && error.message.includes('已被其他窗口修改');
+}
 
 // Immutable content identities survive a bridge change. Never reuse these for
 // writes: authorization and temporary ownership remain scoped to entry.refs.
@@ -66,8 +71,16 @@ export function recoverDraftFiles(saved: DraftFiles, local: DraftFiles, previous
 export class PersistedComposerDrafts {
 	private readonly entries = new Map<string, Entry>();
 	private readonly bridge: InputFeatureBridge;
-	constructor(bridge: InputFeatureBridge) { this.bridge = bridge; }
-	committedText(key: string): string | undefined { return this.entries.get(key)?.committedText; }
+	private readonly onConflict?: (key: string) => void;
+	constructor(bridge: InputFeatureBridge, onConflict?: (key: string) => void) {
+		this.bridge = bridge;
+		this.onConflict = onConflict;
+	}
+	committedText(key: string): string | undefined {
+		const entry = this.entries.get(key);
+		// A file-only save leaves the text baseline valid for reconnection.
+		return entry?.unconfirmed && entry.unconfirmed.text !== entry.committedText ? undefined : entry?.committedText;
+	}
 	committedIds(key: string): string[] | undefined { return this.entries.get(key)?.committedIds; }
 	/** The host removed the staged transcript, including its draft owner. */
 	forget(scope: UiInputScope): void { this.entries.delete(draftStorageKey(scope.cwd, scope.sessionPath)); }
@@ -134,6 +147,10 @@ export class PersistedComposerDrafts {
 						if (!retired()) await this.writeDraft(scope, entry, write, retired);
 					} catch (error) {
 						if (retired()) return;
+						if (!write.moveId && !entry.conflictReported && isDraftConflict(error)) {
+							entry.conflictReported = true;
+							this.onConflict?.(key);
+						}
 						// A newer edit shares this worker. Only fail it if its own write
 						// fails, and never suppress a staged transfer error.
 						if (write.moveId || !entry.requested) throw error;
@@ -145,6 +162,23 @@ export class PersistedComposerDrafts {
 				entry.saving = undefined;
 			}
 		});
+	}
+	/** Version drift is safe only when the host still has our baseline or
+	 * exactly the write whose acknowledgment we lost. Never adopt a different
+	 * window's version alone, even for a subsequent edit in this same worker. */
+	private async refreshVersion(scope: UiInputScope, entry: Entry, retired: () => boolean): Promise<void> {
+		const current = await this.bridge.getInputDraft(scope);
+		if (retired()) return;
+		const matches = (text: string | undefined, ids: string[]) => current.text === text
+			&& current.attachments.length === ids.length && current.attachments.every((ref, i) => ref.id === ids[i]);
+		if (entry.unconfirmed && matches(entry.unconfirmed.text, entry.unconfirmed.attachmentIds)) {
+			entry.committedText = entry.unconfirmed.text;
+			entry.committedIds = entry.unconfirmed.attachmentIds;
+			entry.unconfirmed = undefined;
+		} else if (!matches(entry.committedText, entry.committedIds)) {
+			throw new Error('草稿已被其他窗口修改，请重新读取后合并');
+		}
+		entry.version = current.version;
 	}
 	private async writeDraft(scope: UiInputScope, entry: Entry, { draft, moveId }: DraftWrite, retired: () => boolean): Promise<void> {
 		const attachmentIds: string[] = [];
@@ -162,27 +196,32 @@ export class PersistedComposerDrafts {
 			attachmentIds.push(id);
 		}
 		// A staged transfer must retain the version captured before uploads.
-		if (!moveId && storedNewAttachment) entry.version = (await this.bridge.getInputDraft(scope)).version;
+		if (!moveId && storedNewAttachment) await this.refreshVersion(scope, entry, retired);
 		if (retired()) return;
-		const save = () => this.bridge.saveInputDraft({ ...scope, text: draft.text, attachmentIds, expectedVersion: entry.version, ...(moveId ? { moveId } : {}) });
-		// If the acknowledgment is lost, a later revert must still write.
-		// A file-only save leaves the text baseline valid for reconnection.
-		entry.unconfirmed = true;
-		if (entry.committedText !== draft.text) entry.committedText = undefined;
-		try {
-			entry.version = (await save()).version;
-		} catch (error) {
-			if (retired()) return;
-			if (moveId || !(error instanceof Error) || !error.message.includes('已被其他窗口修改')) throw error;
-			entry.version = (await this.bridge.getInputDraft(scope)).version;
-			if (retired()) return;
-			entry.version = (await save()).version;
+		for (let attempt = 0; ; attempt++) {
+			// A disconnect can happen while the IPC is in flight. Only a rejected
+			// version check proves the write did not land on the host.
+			const previous = entry.unconfirmed;
+			entry.unconfirmed = { text: draft.text, attachmentIds };
+			try {
+				const saved = await this.bridge.saveInputDraft({ ...scope, text: draft.text, attachmentIds, expectedVersion: entry.version, ...(moveId ? { moveId } : {}) });
+				entry.version = saved.version;
+				break;
+			} catch (error) {
+				if (retired()) return;
+				if (!isDraftConflict(error)) throw error;
+				entry.unconfirmed = previous;
+				if (moveId || attempt > 0) throw error;
+				await this.refreshVersion(scope, entry, retired);
+				if (retired()) return;
+			}
 		}
 		// Only the committed attachments still belong to the draft. Undo must
 		// re-stage removed files because their temporary references can expire.
 		entry.committedText = draft.text;
 		entry.committedIds = attachmentIds;
-		entry.unconfirmed = false;
+		entry.unconfirmed = undefined;
+		entry.conflictReported = false;
 		entry.refs = new WeakMap(draft.attachments.map((attachment, i) => [attachment, attachmentIds[i]!]));
 	}
 }

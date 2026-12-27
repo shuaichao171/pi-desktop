@@ -128,7 +128,7 @@ test('an unsaved scoped request cannot redirect to an unrelated foreground conve
 test('approvals and questions notify once while unfocused; notices and focused windows stay silent', () => {
   const revealed = [];
   let focused = false;
-  const win = { isDestroyed: () => false, isVisible: () => true, isFocused: () => focused, show() {}, focus() {} };
+  const win = { isDestroyed: () => false, isVisible: () => true, isMinimized: () => false, isFocused: () => focused, show() {}, focus() {} };
   const notifier = createDesktopNotifier({ settingsPath: () => '', getMainWindow: () => win,
     revealSession: (...args) => revealed.push(args) });
   notifications.length = 0;

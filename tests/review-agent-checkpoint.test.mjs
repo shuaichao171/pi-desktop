@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FileCheckpoint } from '../packages/agent/src/fileCheckpoint.ts';
+import { FileCheckpoint, editRewindSuffix } from '../packages/agent/src/fileCheckpoint.ts';
 
 const state = text => ({ exists: true, fingerprint: createHash('sha256').update(text).digest('hex'), text });
 async function setup(t) {
@@ -46,7 +46,44 @@ test('discarding an oversized snapshot preserves capacity for later small files'
   const preview = await checkpoint.preview();
   assert.equal(preview.files.find(file => file.path === 'large.txt').status, 'uncovered');
   assert.equal(preview.files.find(file => file.path === 'small.txt').status, 'ready');
-  await checkpoint.rewind(preview);
+  const restored = await checkpoint.rewind(preview);
+  for (const view of [restored, await checkpoint.preview()]) {
+    assert.equal(view.files.find(file => file.path === 'large.txt').status, 'uncovered');
+    assert.equal(view.files.find(file => file.path === 'small.txt').status, 'restored');
+  }
   assert.equal(await readFile(join(cwd, 'small.txt'), 'utf8'), 'before');
   assert.equal(await readFile(join(cwd, 'large.txt'), 'utf8'), 'large after');
+});
+
+test('same-id transcript copies own independent checkpoints, edit previews and recovery journals', async t => {
+  const { cwd } = await setup(t);
+  const dir = join(cwd, '..', 'sessions');
+  const timestamp = '2025-01-01T00:00:00.000Z';
+  const open = name => new FileCheckpoint(cwd, {
+    getSessionDir: () => dir, getSessionId: () => 'shared', getHeader: () => ({ timestamp }),
+    getSessionFile: () => join(dir, name),
+  });
+  const original = open('2025-01-01T00-00-00-000Z_shared.jsonl');
+  const copy = open('copy.jsonl');
+  const writeRound = async (checkpoint, before) => {
+    await checkpoint.begin();
+    checkpoint.record('example.txt', state(before), state('after'));
+    await checkpoint.complete();
+    return checkpoint.preview();
+  };
+  await writeFile(join(cwd, 'example.txt'), 'after');
+  const first = await writeRound(original, 'original');
+  assert.equal(await copy.preview(), null);
+  const second = await writeRound(copy, 'copy');
+  assert.equal((await original.preview()).id, first.id);
+  assert.equal((await open('copy.jsonl').preview()).id, second.id);
+  await assert.rejects(copy.rewind(first), /状态已变化/);
+  const edit = await original.saveEditRewind('turn', [{ path: 'example.txt', before: state('original'), after: state('after') }]);
+  assert.equal(await copy.preview(editRewindSuffix('turn')), null);
+  const journal = join(dir, '.pi-desktop-checkpoints', 'shared.edit-turn.json.recovery');
+  await writeFile(journal, JSON.stringify({ id: edit.id, paths: ['example.txt'] }));
+  assert.ok((await original.preview(editRewindSuffix('turn'))).recovery, 'the original retains the legacy journal');
+  assert.equal(await copy.preview(editRewindSuffix('turn')), null);
+  await original.rewind(first);
+  assert.equal(await readFile(join(cwd, 'example.txt'), 'utf8'), 'original');
 });

@@ -103,6 +103,66 @@ test('real pinned SDK keeps duplicate-text images and rejects consumed targets w
   }
 });
 
+test('a failed direct append preserves the input and image, and a lost receipt after append cannot replay them', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-sdk-direct-append-')), cwd = join(root, 'workspace');
+  mkdirSync(cwd);
+  const previous = new Map(['PI_CODING_AGENT_DIR', 'PI_OFFLINE'].map(key => [key, process.env[key]]));
+  process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
+  process.env.PI_OFFLINE = '1';
+  seedTestModel(process.env.PI_CODING_AGENT_DIR);
+  let service;
+  t.after(async () => {
+    await service?.dispose();
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, maxRetries: 3 });
+  });
+  const { AgentService } = await import('../packages/agent/src/index.ts');
+  service = new AgentService();
+  await service.init({ cwd });
+  const { sessionId, sessionPath } = service.getSnapshot();
+  await service.renameSession(sessionPath, 'Direct delivery');
+  const session = service.active.runtime.session, manager = session.sessionManager;
+  session.settingsManager.setRetryEnabled(false);
+  session.agent.streamFunction = () => { throw new Error('Offline test'); };
+  const image = { kind: 'image', name: 'pixel.png', mimeType: 'image/png',
+    data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1cAAAAASUVORK5CYII=' };
+  const request = { sessionId, id: randomUUID(), text: 'Retain this message', attachments: [image] };
+  const persist = manager._persist;
+  let failed = false;
+  const fault = t.mock.method(manager, '_persist', function (entry) {
+    if (entry.message?.role === 'user') { failed = true; throw new Error('injected write failure'); }
+    return persist.call(this, entry);
+  });
+  await service.submitInput(request);
+  await session.waitForIdle();
+  await new Promise(resolve => setImmediate(resolve));
+  fault.mock.restore();
+  assert.ok(failed);
+  assert.equal(manager.getEntries().some(entry => entry.message?.role === 'user'), false);
+  const pending = () => service.getInputQueue().items.map(row => [row.id, row.state, row.text, row.attachments[0].name]);
+  assert.deepEqual(pending(), [[request.id, 'recovered', request.text, image.name]]);
+
+  const delivered = { ...request, id: randomUUID() };
+  const queue = service.active.inputQueue;
+  t.mock.method(queue, 'consumed', () => { throw new Error('lost receipt'); });
+  await service.submitInput(delivered);
+  await session.waitForIdle();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(JSON.parse(readFileSync(queue.file, 'utf8')).rows.find(row => row.id === delivered.id).delivery);
+  await service.dispose();
+  service = new AgentService();
+  await service.init({ cwd, sessionPath });
+  assert.equal((await service.submitInput(delivered)).state, 'consumed');
+  assert.deepEqual(pending(), [[request.id, 'recovered', request.text, image.name]]);
+  assert.equal(service.getSnapshot().messages.filter(row => row.role === 'user').length, 1);
+  const mutate = patch => service.mutateInputQueue({ requestId: randomUUID(), expectedVersion: service.getInputQueue().version, ...patch });
+  mutate({ action: 'pause' });
+  mutate({ action: 'confirm', id: request.id });
+  assert.equal(service.active.runtime.session.agent.followUpQueue.messages[0].content[1].data, image.data);
+});
+
 test('a failed SDK transcript append keeps a drained input and its original image recoverable', async t => {
   const root = mkdtempSync(join(tmpdir(), 'pi-sdk-append-failure-')), cwd = join(root, 'workspace');
   mkdirSync(cwd);

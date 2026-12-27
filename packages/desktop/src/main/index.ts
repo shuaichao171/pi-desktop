@@ -145,7 +145,8 @@ function currentWindowTheme(): ReturnType<typeof resolveWindowTheme> {
 function showMainWindow(): void {
 	const windows = BrowserWindow.getAllWindows();
 	const target = windows.find((window) => window.isVisible()) ?? windows.find((window) => window.isMinimized()) ?? windows[0];
-	if (!target || target.isDestroyed()) return;
+	// A tray click or second launch must wait for the window's first paint and renderer handshake.
+	if (!target || target.isDestroyed() || pendingWindowReveals.has(target)) return;
 	if (target.isMinimized()) target.restore();
 	target.show();
 	target.focus();

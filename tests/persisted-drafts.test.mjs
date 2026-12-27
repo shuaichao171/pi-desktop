@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { AttachmentStore } from '../packages/agent/src/attachmentStore.ts';
-import { forgetDeletedDrafts, PersistedComposerDrafts } from '../packages/ui/src/persistedDrafts.ts';
+import { draftStorageKey, forgetDeletedDrafts, PersistedComposerDrafts } from '../packages/ui/src/persistedDrafts.ts';
 
 test('undo re-stages a removed attachment after its temporary ownership expired', async t => {
   const root = mkdtempSync(join(tmpdir(), 'pi-draft-undo-'));
@@ -179,16 +179,19 @@ test('a failed draft save releases its worker and lets a later edit retry', asyn
   assert.deepEqual(writes.map(write => [write.text, write.expectedVersion]), [['first', 0], ['retry', 0]]);
 });
 
-test('attachment storage and other windows advancing the version no longer wedge saves into permanent conflicts', async () => {
+test('a version-only change during attachment storage or a concurrent save still allows a retry', async () => {
   const scope = { cwd: 'A', sessionPath: 'one' }, picture = { kind: 'image', name: 'x.png', mimeType: 'image/png', data: 'YQ==' };
   const writes = [], puts = [];
-  let version = 0; // Mirrors AttachmentStore: every write and every attachment put bumps the version.
+  // Simulate a host that advances the version even for a staged upload.
+  let version = 0, text = '', attachments = [];
   const drafts = new PersistedComposerDrafts({
-    getInputDraft: async () => ({ version, text: '', attachments: [], missing: [] }),
+    getInputDraft: async () => ({ version, text, attachments, missing: [] }),
     putInputAttachment: async () => { puts.push(1); version += 1; return { id: 'image-' + puts.length }; },
     saveInputDraft: async request => {
       writes.push(request);
       if (request.expectedVersion !== version) throw new Error('草稿已被其他窗口修改，请重新读取后合并');
+      text = request.text;
+      attachments = request.attachmentIds.map(id => ({ id }));
       return { version: ++version };
     },
   });
@@ -212,4 +215,69 @@ test('attachment storage and other windows advancing the version no longer wedge
   await drafts.save(scope, { text: 'stable', attachments: [] });
   assert.equal(writes.length, 4);
   assert.equal(writes[3].text, 'stable');
+});
+
+function sharedDraft(t) {
+  const root = mkdtempSync(join(tmpdir(), 'pi-shared-draft-'));
+  t.after(() => rmSync(root, { recursive: true }));
+  const store = new AttachmentStore(root);
+  const scope = { cwd: root, sessionPath: join(root, 'draft.jsonl') };
+  store.saveDraft({ ...scope, text: 'original', attachmentIds: [], expectedVersion: 0 });
+  const bridge = {
+    getInputDraft: async scope => store.getDraft(scope),
+    readInputAttachment: async (scope, id) => store.read(scope, id),
+    putInputAttachment: async (scope, item) => store.put(scope, item),
+    saveInputDraft: async request => store.saveDraft(request),
+  };
+  return { scope, bridge, store };
+}
+
+const attachment = name => ({ kind: 'text', mimeType: 'text/plain', name, text: name });
+
+for (const uploading of [false, true]) test(`a stale window cannot erase another window's ${uploading ? 'attachments during upload' : 'text during conflict recovery'}`, async t => {
+  const { scope, bridge, store } = sharedDraft(t);
+  const other = new PersistedComposerDrafts(bridge);
+  const external = uploading
+    ? { text: 'original', attachments: [attachment('other.txt')] }
+    : { text: 'new text in other window', attachments: [] };
+  const conflicts = [];
+  const stale = new PersistedComposerDrafts({
+    ...bridge,
+    putInputAttachment: async (scope, item) => {
+      const ref = await bridge.putInputAttachment(scope, item);
+      await other.save(scope, external);
+      return ref;
+    },
+  }, key => conflicts.push(key));
+  await Promise.all([stale.load(scope), other.load(scope)]);
+  if (!uploading) await other.save(scope, external);
+  const local = { text: 'local edit', attachments: uploading ? [attachment('local.txt')] : [] };
+  await assert.rejects(stale.save(scope, local), /已被其他窗口修改/);
+  await assert.rejects(stale.save(scope, { ...local, text: 'another keystroke' }), /已被其他窗口修改/);
+  assert.deepEqual(conflicts, [draftStorageKey(scope.cwd, scope.sessionPath)], 'typing through a conflict marks only the affected draft once');
+  assert.equal(store.getDraft(scope).version, 2);
+  const fresh = new PersistedComposerDrafts(bridge);
+  assert.deepEqual((await fresh.load(scope)).draft, external);
+});
+
+test('a lost acknowledgment still allows an intentional revert of the exact saved text and attachments', async t => {
+  const { scope, bridge, store } = sharedDraft(t);
+  const written = Promise.withResolvers(), reply = Promise.withResolvers();
+  const drafts = new PersistedComposerDrafts({
+    ...bridge,
+    saveInputDraft: async request => {
+      const result = await bridge.saveInputDraft(request);
+      if (result.version === 2) { written.resolve(); return reply.promise; }
+      return result;
+    },
+  });
+  const { draft } = await drafts.load(scope);
+  const pending = drafts.save(scope, { text: 'temporary', attachments: [attachment('one.txt')] });
+  await written.promise;
+  assert.equal(drafts.committedText(draftStorageKey(scope.cwd, scope.sessionPath)), undefined, 'a reconnect cannot discard an in-flight revert');
+  reply.reject(new Error('Lost acknowledgment'));
+  await assert.rejects(pending, /Lost acknowledgment/);
+  assert.equal(store.getDraft(scope).version, 2);
+  await drafts.save(scope, draft);
+  assert.deepEqual(store.getDraft(scope), { text: 'original', attachments: [], missing: [], version: 3 });
 });

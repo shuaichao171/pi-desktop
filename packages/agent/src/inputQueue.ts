@@ -20,6 +20,8 @@ const rawText = (message: Message) => typeof message.content === 'string' ? mess
 const imageParts = (message: Message): ImagePart[] => Array.isArray(message.content) ? message.content.filter((part): part is ImagePart => part?.type === 'image' && typeof part.data === 'string' && typeof part.mimeType === 'string') : [];
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const pending = (row: Row) => row.state === 'accepted' || row.state === 'recovered' || row.state === 'editing';
+// An SDK drain reserves queued rows. Direct submissions can already have their preflight ACK.
+const awaitingDelivery = (row: Row) => row.state === 'reserved' || (row.state === 'accepted' && !row.enqueued);
 const validId = (id: string) => typeof id === 'string' && /^[a-zA-Z0-9_-]{8,128}$/.test(id);
 function markConsumed(row: Row): void {
 	row.state = 'consumed'; row.version++; row.message = undefined; row.text = ''; row.attachments = [];
@@ -207,14 +209,17 @@ export class DurableInputQueue {
 	recoverDrainedInputs(): void {
 		this.recoverReservations(row => row.enqueued === true);
 	}
+	recoverDirectInput(id: string): void {
+		this.recoverReservations(row => row.id === id && !row.enqueued);
+	}
 	private recoverReservations(matches: (row: Row) => boolean): void {
-		const rows = this.state.rows.filter(row => row.state === 'reserved' && matches(row));
+		const rows = this.state.rows.filter(row => awaitingDelivery(row) && matches(row));
 		if (!rows.length) return;
 		const missing = new Set(rows.filter(row => !this.notificationWritten(row.id)).map(row => row.id));
 		if (missing.size) this.transaction(next => {
 			for (const row of next.rows) if (missing.has(row.id)) {
 				row.state = 'recovered';
-				row.reason = row.id.startsWith('bg-notice-') ? '通知未写入会话，请确认恢复或移除' : '排队消息未确认执行，请核对后恢复或移除';
+				row.reason = row.id.startsWith('bg-notice-') ? '通知未写入会话，请确认恢复或移除' : '消息未确认写入会话，请核对后恢复或移除';
 				row.version++;
 			}
 		}, () => { for (const id of missing) this.messages.delete(id); });
@@ -273,9 +278,10 @@ export class DurableInputQueue {
 	}
 	/** Fingerprint the actual user message after Pi's image processing, without
 	 * putting any local ledger identifiers into the model's context. */
-	finishDelivery(message: object, manager: SessionManager): void {
-		const input = this.describeInput(message);
-		if (!input?.queued) return;
+	finishDelivery(message: object, manager: SessionManager, directId?: string): void {
+		const id = this.inputId(message, directId);
+		const input = id && this.state.rows.find(row => row.id === id);
+		if (!input || !awaitingDelivery(input)) return;
 		try {
 			const delivery = { parentId: manager.getLeafId(), digest: hash(message) };
 			this.transaction(next => { next.rows.find(row => row.id === input.id)!.delivery = delivery; });
@@ -293,7 +299,7 @@ export class DurableInputQueue {
 	/** A crash may have left the transcript one write ahead of the ledger.
 	 * Require both the same branch parent and the complete message (including timestamp). */
 	reconcileDeliveries(manager: SessionManager): void {
-		const pending = this.state.rows.flatMap(row => row.state === 'recovered' && row.enqueued && row.delivery
+		const pending = this.state.rows.flatMap(row => row.state === 'recovered' && row.delivery
 			? [{ id: row.id, ...row.delivery }] : []);
 		if (!pending.length) return;
 		const parents = new Set(pending.map(row => row.parentId));

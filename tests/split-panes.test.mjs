@@ -9,6 +9,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
   const stubs = {
     electron: `
       export class BrowserWindow {}
+      export const Menu = { buildFromTemplate: () => ({}) };
       export const app = { isPackaged: true, getAppPath: () => '/fixture' };
       export const dialog = { showMessageBox: () => globalThis.__paneTest.confirm() };
       export class WebContentsView { constructor() { return globalThis.__paneTest.view(); } }`,

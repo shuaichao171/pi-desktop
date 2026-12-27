@@ -633,6 +633,8 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'composer.removeAttachment': { 'zh-CN': '移除附件 {name}', 'en-US': 'Remove attachment {name}' },
   'composer.connecting': { 'zh-CN': '正在连接 Pi…', 'en-US': 'Connecting to Pi…' },
   'composer.connectionErrorPlaceholder': { 'zh-CN': '连接中断，草稿已保留。请重试连接。', 'en-US': 'Connection interrupted. Your draft is saved. Retry the connection.' },
+  'composer.draftConflict': { 'zh-CN': '另一窗口已修改草稿，自动保存已暂停。请先复制要保留的内容。', 'en-US': 'Another window changed this draft. Autosave is paused. Copy any edits you want to keep.' },
+  'composer.discardConflictedDraft': { 'zh-CN': '放弃本地编辑并重新加载', 'en-US': 'Discard local edits and reload' },
   'composer.placeholder': { 'zh-CN': '描述任务，@ 引用文件或会话，/ 查看命令', 'en-US': 'Describe your task, @ to add context, / for commands…' },
   'composer.placeholderFollowUp': { 'zh-CN': '继续提问，@ 引用文件或会话', 'en-US': 'Ask a follow-up, @ to add context, / for commands…' },
   'composer.messageLabel': { 'zh-CN': '给 Pi 发消息', 'en-US': 'Message Pi' },
