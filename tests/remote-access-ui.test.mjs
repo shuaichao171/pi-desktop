@@ -14,7 +14,7 @@ test('RemoteAccessPanel renders cleanly and is indexed by Settings search (zh-CN
   const server = await createServer({
     root: fileURLToPath(new URL('../packages/ui', import.meta.url)),
     configFile: false,
-    server: { middlewareMode: true, hmr: false },
+    server: { middlewareMode: true, hmr: false, ws: false },
     optimizeDeps: { noDiscovery: true, include: [] },
     appType: 'custom',
   });
@@ -76,7 +76,7 @@ test('Activity bar 手机远控 entry and the remote-control page layout (SSR)',
   const server = await createServer({
     root: fileURLToPath(new URL('../packages/ui', import.meta.url)),
     configFile: false,
-    server: { middlewareMode: true, hmr: false },
+    server: { middlewareMode: true, hmr: false, ws: false },
     optimizeDeps: { noDiscovery: true, include: [] },
     appType: 'custom',
   });

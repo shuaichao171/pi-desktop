@@ -10,7 +10,7 @@ test('file change presentation omits line-count stats and preserves full path id
   const { createElement } = await import(pathToFileURL(uiRequire.resolve('react')).href);
   const { renderToStaticMarkup } = await import(pathToFileURL(uiRequire.resolve('react-dom/server')).href);
   const { createServer } = await import(pathToFileURL(desktopRequire.resolve('vite')).href);
-  const server = await createServer({ root: fileURLToPath(new URL('../packages/ui', import.meta.url)), configFile: false, server: { middlewareMode: true, hmr: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom' });
+  const server = await createServer({ root: fileURLToPath(new URL('../packages/ui', import.meta.url)), configFile: false, server: { middlewareMode: true, hmr: false, ws: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom' });
   try {
     const presentation = await server.ssrLoadModule('/src/components/FileChangePresentation.tsx');
     const { ChangesCard } = await server.ssrLoadModule('/src/components/ComposerChanges.tsx');

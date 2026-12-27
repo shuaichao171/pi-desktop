@@ -78,7 +78,7 @@ test('extension widgets render pi-todo plans as a structured list and other text
   const { renderToStaticMarkup } = await import(pathToFileURL(uiRequire.resolve('react-dom/server')).href);
   const server = await createServer({
     root: fileURLToPath(new URL('../packages/ui', import.meta.url)),
-    configFile: false, server: { middlewareMode: true, hmr: false },
+    configFile: false, server: { middlewareMode: true, hmr: false, ws: false },
     optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom',
   });
   try {

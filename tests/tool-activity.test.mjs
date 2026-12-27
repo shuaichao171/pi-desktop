@@ -19,7 +19,7 @@ test('compact activity components preserve accessible details and support a pare
   const { createElement } = await import(pathToFileURL(uiRequire.resolve('react')).href);
   const { renderToStaticMarkup } = await import(pathToFileURL(uiRequire.resolve('react-dom/server')).href);
   const { createServer } = await import(pathToFileURL(desktopRequire.resolve('vite')).href);
-  const server = await createServer({ root: fileURLToPath(new URL('../packages/ui', import.meta.url)), configFile: false, server: { middlewareMode: true, hmr: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom' });
+  const server = await createServer({ root: fileURLToPath(new URL('../packages/ui', import.meta.url)), configFile: false, server: { middlewareMode: true, hmr: false, ws: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom' });
   try {
     const { ToolActivityItem, ToolActivityPanel } = await server.ssrLoadModule('/src/components/ToolActivity.tsx');
     const { ThinkingActivity } = await server.ssrLoadModule('/src/components/ThinkingActivity.tsx');

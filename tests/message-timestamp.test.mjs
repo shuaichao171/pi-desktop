@@ -103,7 +103,7 @@ test('user and assistant actions render the recorded timestamp and hide unavaila
   const { createElement } = await import(pathToFileURL(uiRequire.resolve('react')).href);
   const { renderToStaticMarkup } = await import(pathToFileURL(uiRequire.resolve('react-dom/server')).href);
   const server = await createServer({ root: fileURLToPath(new URL('../packages/ui', import.meta.url)), configFile: false,
-    server: { middlewareMode: true, hmr: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom' });
+    server: { middlewareMode: true, hmr: false, ws: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom' });
   try {
     const { MessageItem } = await server.ssrLoadModule('/src/components/MessageItem.tsx');
     for (const role of ['user', 'assistant']) {

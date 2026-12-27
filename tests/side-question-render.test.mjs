@@ -32,7 +32,7 @@ test('side-question regions settle after one render and stay stable across unrel
 	const React = await import(pathToFileURL(uiRequire.resolve('react')).href);
 	const { createRoot } = await import(pathToFileURL(uiRequire.resolve('react-dom/client')).href);
 	const { createServer } = await import(pathToFileURL(desktopRequire.resolve('vite')).href);
-	const server = await createServer({ root: fileURLToPath(new URL('../packages/ui', import.meta.url)), configFile: false, server: { middlewareMode: true, hmr: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom' });
+	const server = await createServer({ root: fileURLToPath(new URL('../packages/ui', import.meta.url)), configFile: false, server: { middlewareMode: true, hmr: false, ws: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom' });
 	const dom = installDomStub();
 	const errors = [];
 	const originalError = console.error;

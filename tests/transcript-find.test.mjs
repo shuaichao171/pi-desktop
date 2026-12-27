@@ -12,7 +12,7 @@ test('the transcript find bar counts matches and exposes keyboard stepping', asy
   const { createServer } = await import(pathToFileURL(desktopRequire.resolve('vite')).href);
   const server = await createServer({
     root: fileURLToPath(new URL('../packages/ui', import.meta.url)),
-    configFile: false, server: { middlewareMode: true, hmr: false },
+    configFile: false, server: { middlewareMode: true, hmr: false, ws: false },
     optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom',
   });
   try {
@@ -46,7 +46,7 @@ test('a folded turn keeps an sr-only data-find-omitted placeholder that disappea
   const { createServer } = await import(pathToFileURL(desktopRequire.resolve('vite')).href);
   const server = await createServer({
     root: fileURLToPath(new URL('../packages/ui', import.meta.url)),
-    configFile: false, server: { middlewareMode: true, hmr: false },
+    configFile: false, server: { middlewareMode: true, hmr: false, ws: false },
     optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom',
   });
   try {

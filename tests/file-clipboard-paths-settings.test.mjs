@@ -10,7 +10,7 @@ test('clipboard path settings search respects locale, platform, and the main win
   const server = await createServer({
     root: fileURLToPath(new URL('../packages/ui', import.meta.url)),
     configFile: false,
-    server: { middlewareMode: true, hmr: false },
+    server: { middlewareMode: true, hmr: false, ws: false },
     optimizeDeps: { noDiscovery: true, include: [] },
     appType: 'custom',
   });

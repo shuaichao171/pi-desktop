@@ -10,7 +10,7 @@ test('the branch switcher hides when no alternative is active and reports k/n ot
 	const { createElement } = await import(pathToFileURL(uiRequire.resolve('react')).href);
 	const { renderToStaticMarkup } = await import(pathToFileURL(uiRequire.resolve('react-dom/server')).href);
 	const { createServer } = await import(pathToFileURL(desktopRequire.resolve('vite')).href);
-	const server = await createServer({ root: fileURLToPath(new URL('../packages/ui', import.meta.url)), configFile: false, server: { middlewareMode: true, hmr: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom' });
+	const server = await createServer({ root: fileURLToPath(new URL('../packages/ui', import.meta.url)), configFile: false, server: { middlewareMode: true, hmr: false, ws: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom' });
 	try {
 		const { BranchSwitcher } = await server.ssrLoadModule('/src/components/BranchSwitcher.tsx');
 		const alternative = (id, active) => ({ id, kind: 'user', label: id, targetId: id, active });

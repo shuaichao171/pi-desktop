@@ -10,7 +10,7 @@ test('operation errors never offer an agent retry while the agent is healthy', a
   const { createElement } = await import(pathToFileURL(uiRequire.resolve('react')).href);
   const { renderToStaticMarkup } = await import(pathToFileURL(uiRequire.resolve('react-dom/server')).href);
   const { createServer } = await import(pathToFileURL(desktopRequire.resolve('vite')).href);
-  const server = await createServer({ root: fileURLToPath(new URL('../packages/ui', import.meta.url)), configFile: false, server: { middlewareMode: true, hmr: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom' });
+  const server = await createServer({ root: fileURLToPath(new URL('../packages/ui', import.meta.url)), configFile: false, server: { middlewareMode: true, hmr: false, ws: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom' });
   try {
     const { RunStatusBar } = await server.ssrLoadModule('/src/components/RunStatusBar.tsx');
     const { useChatStore } = await server.ssrLoadModule('/src/store.ts');
