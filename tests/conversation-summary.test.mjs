@@ -86,7 +86,7 @@ function mount({ width = 1000, fleet = null, bridge = null, workbenchOpen = fals
       dirty = false;
       const provider = renderComponent('provider', layout.ConversationSummaryProvider, { children: null, workbenchOpen: state.workbenchOpen, workbenchOverlay: state.workbenchOverlay });
       provider.type.context.current = provider.props.value;
-      dock = renderComponent('dock', layout.ConversationSummaryDock, {});
+      dock = renderComponent('dock', layout.ConversationSummaryDock, { draftScope: state.draftScope });
       dock.props.ref(dockElement);
       tree = renderComponent('summary', summary.ConversationSummary, { cwd: state.cwd, title: 'Summary test', ...state.props });
       const trigger = elements(tree).find(node => node.type === 'button' && node.props.className?.includes('pd-conversation-summary-btn'));
@@ -126,6 +126,29 @@ test('summary docks at its available-pane breakpoint and resizing narrow never o
   assert.equal(app.popover(), undefined);
   assert.equal(app.trigger().props['aria-expanded'], false);
   assert.equal(app.trigger().props['aria-haspopup'], 'dialog');
+});
+
+test('a fresh draft centers the composer without changing the summary preference for existing conversations', t => {
+  const app = mount({ width: 1400 }); t.after(() => app.dispose());
+  assert.ok(app.portal());
+  app.state.draftScope = 'draft-one';
+  assert.equal(app.dock.props.hidden, true);
+  app.click('pd-conversation-summary-btn');
+  assert.ok(app.portal());
+  app.resize(880);
+  assert.equal(app.popover(), undefined);
+  app.resize(1400);
+  assert.ok(app.portal(), 'the same draft remembers its manual choice');
+  app.state.draftScope = 'draft-two';
+  assert.equal(app.dock.props.hidden, true);
+  app.state.draftScope = null;
+  assert.ok(app.portal(), 'a first message restores the normal dock');
+  app.click('pd-conversation-summary-btn');
+  app.state.draftScope = 'draft-three';
+  app.click('pd-conversation-summary-btn');
+  assert.ok(app.portal());
+  app.state.draftScope = null;
+  assert.equal(app.dock.props.hidden, true, 'a draft toggle never undoes an explicit dismissal');
 });
 
 test('manual dock dismissal survives breakpoint changes independently of narrow popovers', t => {

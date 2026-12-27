@@ -12,15 +12,18 @@ const SummaryLayoutContext = createContext<{
 	workbenchOverlay: boolean;
 	docked: boolean;
 	animate: boolean;
-	measure(width: number): void;
+	measure(width: number, draftScope: string | null): void;
 	toggleDock(): void;
 } | null>(null);
 
 export function ConversationSummaryProvider({ children, workbenchOpen = false, workbenchOverlay = false }: { children: ReactNode; workbenchOpen?: boolean; workbenchOverlay?: boolean }) {
 	const [dock, setDock] = useState<HTMLElement | null>(null);
-	const [layout, setLayout] = useState({ wide: false, dismissed: false, animate: false });
-	const measure = useCallback((width: number) => setLayout(previous => {
+	const [layout, setLayout] = useState({ wide: false, dismissed: false, animate: false, draftScope: null as string | null, draftOpen: false });
+	const measure = useCallback((width: number, draftScope: string | null) => setLayout(previous => {
 		const wide = width >= SUMMARY_DOCK_MIN_WIDTH;
+		// Each blank draft starts centered. Its temporary toggle never changes
+		// the reader's dock preference for populated conversations.
+		if (draftScope !== previous.draftScope) return { ...previous, wide, draftScope, draftOpen: false, animate: false };
 		// A pane/viewport resize already changes the transcript width. Do not add
 		// a second animated reflow while releasing or reserving the summary space.
 		// Responsive availability must never overwrite an explicit dismissal.
@@ -30,9 +33,12 @@ export function ConversationSummaryProvider({ children, workbenchOpen = false, w
 		// Tabs own the side area while open; the summary remains available as a
 		// popover without reserving a second column, even on very wide windows.
 		dock, setDock, workbenchOpen, workbenchOverlay: workbenchOpen && workbenchOverlay, wide: layout.wide && !workbenchOpen,
-		docked: layout.wide && !workbenchOpen && !layout.dismissed, animate: layout.animate && !workbenchOpen,
+		docked: layout.wide && !workbenchOpen && (layout.draftScope === null ? !layout.dismissed : layout.draftOpen),
+		animate: layout.animate && !workbenchOpen,
 		measure,
-		toggleDock: () => setLayout(previous => ({ ...previous, dismissed: !previous.dismissed, animate: true })),
+		toggleDock: () => setLayout(previous => previous.draftScope === null
+			? { ...previous, dismissed: !previous.dismissed, animate: true }
+			: { ...previous, draftOpen: !previous.draftOpen, animate: true }),
 	}), [dock, layout, measure, workbenchOpen, workbenchOverlay]);
 	return <SummaryLayoutContext.Provider value={value}>{children}</SummaryLayoutContext.Provider>;
 }
@@ -40,7 +46,7 @@ export function ConversationSummaryProvider({ children, workbenchOpen = false, w
 export const useSummaryLayout = () => useContext(SummaryLayoutContext);
 
 /** A single mounted summary moves between this reserved rail and its popover. */
-export function ConversationSummaryDock({ reviewOpen = false }: { reviewOpen?: boolean }) {
+export function ConversationSummaryDock({ reviewOpen = false, draftScope = null }: { reviewOpen?: boolean; draftScope?: string | null }) {
 	const { t } = useT();
 	const layout = useSummaryLayout();
 	const dock = layout?.dock;
@@ -54,7 +60,7 @@ export function ConversationSummaryDock({ reviewOpen = false }: { reviewOpen?: b
 		const host = surface.closest<HTMLElement>('.pd-chat-view-host');
 		const update = () => {
 			const width = surface.getBoundingClientRect().width;
-			measure(width);
+			measure(width, draftScope);
 			if (width >= SUMMARY_DOCK_MIN_WIDTH && !workbenchOpen) host?.style.setProperty('--pd-summary-pane-width', `${width}px`);
 			else host?.style.removeProperty('--pd-summary-pane-width');
 		};
@@ -67,7 +73,7 @@ export function ConversationSummaryDock({ reviewOpen = false }: { reviewOpen?: b
 			observer?.disconnect();
 			host?.style.removeProperty('--pd-summary-pane-width');
 		};
-	}, [dock, measure, reviewOpen, workbenchOpen]);
+	}, [dock, measure, reviewOpen, workbenchOpen, draftScope]);
 	if (!layout) return null;
 	return <aside ref={layout.setDock} className="pd-summary-dock" data-animate={layout.animate} hidden={!layout.docked} aria-label={t('chat.summary.label')} />;
 }

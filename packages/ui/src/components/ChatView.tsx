@@ -64,7 +64,7 @@ function EmptyState() {
 	);
 	return (
 		<div className="pd-empty-state">
-			<svg className="pd-empty-mark" viewBox="0 0 224 224" aria-hidden="true" focusable="false">
+			<svg className="pd-empty-mark" viewBox="48 66 136 128" aria-hidden="true" focusable="false">
 				<path d="M52 72h120v24H52zM68 92h24v76c0 12-8 20-20 20h-4V92zm72 0h24v76c0 12-8 20-20 20h-4V92z" />
 				<circle cx="168" cy="164" r="12" />
 			</svg>
@@ -216,6 +216,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	// bottom composer layout and shows only the loading placeholder.
 	const sideChat = useChatStore(s => s.appInfo?.sideChat);
 	const settledEmpty = isEmpty && !sessionLoading && !sideChat;
+	const hasSummaryTasks = useChatStore(s => Boolean(s.subagentFleet?.runs.length || s.backgroundTasks.length));
 	// The project bar stays on a new conversation that shows an error, so a failed
 	// project change can be retried from the composer.
 	const showProjectBar = isNewConversation && !sessionLoading && !sideChat;
@@ -912,7 +913,8 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 					<ExtensionWidgets placement="belowEditor" />
 				</div>
 			</div>
-			<ConversationSummaryDock reviewOpen={changesReview !== null && reviewItems.length > 0} />
+			<ConversationSummaryDock reviewOpen={changesReview !== null && reviewItems.length > 0}
+				draftScope={settledEmpty && !hasSummaryTasks ? disclosureScope : null} />
 			</div>
 			</SubagentWorkspace>
 			</div>

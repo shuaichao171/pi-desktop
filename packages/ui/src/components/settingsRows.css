@@ -1,18 +1,20 @@
-/* Grouped settings rows shared by the 常规 / 外观 pages. */
-.pd-settings-group { display: flex; flex-direction: column; gap: 8px; min-width: 0; margin-top: 22px; }
+/* Shared settings cards. Keep compact controls aligned with the row label. */
+.pd-settings-group { display: flex; flex-direction: column; gap: 8px; min-width: 0; margin-top: 20px; }
 .pd-settings-group-head { padding-left: 2px; }
-.pd-settings-group-head h3 { margin: 0; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); font-weight: var(--pd-weight-semibold); }
-.pd-settings-group-head p { margin: 4px 0 0; color: var(--pd-text-weak); font-size: var(--pd-font-sm); line-height: 1.55; }
-.pd-settings-group-body { min-width: 0; overflow: hidden; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-md); background: var(--pd-surface); }
-.pd-settings-group-body > .pd-settings-group-pad { padding: 14px; }
+.pd-settings-group-head h3 { margin: 0; color: var(--pd-text); font-size: var(--pd-font-base); font-weight: var(--pd-weight-semibold); line-height: 1.45; }
+.pd-settings-group-head p { margin: 3px 0 0; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); line-height: 1.55; overflow-wrap: anywhere; }
+.pd-settings-group-body { min-width: 0; overflow: hidden; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-lg); background: var(--pd-surface); }
+.pd-settings-group-body > .pd-settings-group-pad { padding: 14px 16px; }
 .pd-settings-group-body > :is(p[role='alert'], .pd-settings-group-error) { margin: 0; padding: 10px 14px; border-bottom: 1px solid var(--pd-border-soft); color: var(--pd-danger); font-size: var(--pd-font-sm); }
 
-.pd-settings-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; min-width: 0; padding: 13px 14px; }
+.pd-settings-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; min-width: 0; padding: 13px 16px; }
 .pd-settings-group-body > * + * { border-top: 1px solid var(--pd-border-soft); }
-.pd-settings-row-copy { display: flex; flex: 1 1 260px; flex-direction: column; gap: 3px; min-width: 0; }
-.pd-settings-row-copy > :is(strong, label) { color: var(--pd-text); font-size: var(--pd-font-caption); font-weight: var(--pd-weight-medium); }
+.pd-settings-row-copy { display: flex; flex: 1 1 240px; flex-direction: column; gap: 4px; min-width: 0; }
+.pd-settings-row-copy > :is(strong, label) { color: var(--pd-text); font-size: var(--pd-font-base); line-height: 1.4; font-weight: var(--pd-weight-medium); overflow-wrap: anywhere; }
 .pd-settings-row-copy > p { margin: 0; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); line-height: 1.55; overflow-wrap: anywhere; }
-.pd-settings-row-control { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; min-width: 0; }
+.pd-settings-row-control { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+.pd-settings-row:has(> .pd-settings-row-control > .pd-settings-switch:only-child) > .pd-settings-row-copy { flex-basis: 0; }
+.pd-settings-row-control > .pd-language-options.pd-seg { flex-wrap: wrap; }
 .pd-settings-row.is-stacked { align-items: stretch; flex-direction: column; }
 .pd-settings-row.is-stacked > .pd-settings-row-copy { flex-basis: auto; }
 .pd-settings-row.is-stacked > .pd-settings-row-control { flex: 1 1 auto; width: 100%; }
@@ -29,13 +31,14 @@
 .pd-settings-switch:disabled { opacity: .45; cursor: not-allowed; }
 
 /* Single-choice select inside a settings row (question timeout, similar pickers). */
-.pd-settings-select { flex: 0 0 auto; min-width: 0; max-width: 220px; height: 34px; padding: 0 9px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-sm); background: var(--pd-surface); color: var(--pd-text); font: inherit; font-size: var(--pd-font-caption); }
+.pd-settings-select { flex: 0 0 auto; min-width: 0; max-width: min(100%, 220px); height: var(--pd-control-height); padding: 0 9px; border: 1px solid var(--pd-field-border); border-radius: var(--pd-control-radius); background: var(--pd-field); color: var(--pd-text); font: inherit; font-size: var(--pd-font-caption); text-overflow: ellipsis; }
 .pd-settings-select:focus-visible { outline: 2px solid var(--pd-brand); outline-offset: 2px; }
 
 
-@media (max-width: 640px) {
-  .pd-settings-row-control { flex-basis: 100%; }
-  .pd-settings-row-control:has(> .pd-settings-switch:only-child) { flex-basis: auto; }
+@media (max-width: 760px) {
+  .pd-settings-group { margin-top: 16px; }
+  .pd-settings-row, .pd-settings-group-body > .pd-settings-group-pad { padding: 12px; }
+  .pd-settings-row { gap: 8px 14px; }
 }
 @media (prefers-reduced-motion: reduce) { .pd-settings-switch, .pd-settings-switch > span { transition: none; } }
 

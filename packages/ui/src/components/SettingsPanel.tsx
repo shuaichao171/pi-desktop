@@ -1,7 +1,7 @@
 import { McpSettingsPanel } from './McpSettingsPanel';
 import { AgentsSettingsPanel } from './AgentsSettingsPanel';
 import { SessionManagementPanel } from './SessionManagementPanel';
-import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import type { UiDebugApiConfig, UiDebugApiState, UiDesktopSettings, UiProviderAuthStatus, UiUpdateState } from '@pidesktop/shared';
 import { useChatStore } from '../store';
 import { useT, type Translate } from '../i18n';
@@ -287,6 +287,19 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 		focusCategoryRef.current = false;
 	}, [pendingLeave, page]);
 
+	// The scroll container survives page changes. A search selection will then
+	// reveal its exact control, while normal navigation starts at the heading.
+	useLayoutEffect(() => {
+		const content = dialogRef.current?.querySelector('.pd-settings-content');
+		if (content) content.scrollTop = 0;
+	}, [page]);
+	useLayoutEffect(() => {
+		const dialog = dialogRef.current;
+		const results = dialog?.querySelector('.pd-settings-search-results');
+		if (results) results.scrollTop = 0;
+		else dialog?.querySelector('.pd-settings-nav [aria-current="page"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+	}, [page, searchQuery]);
+
 	useEffect(() => {
 		if (!searchTarget) return;
 		const content = dialogRef.current?.querySelector<HTMLElement>('.pd-settings-content');
@@ -409,7 +422,7 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 	function onDialogKeyDown(event: KeyboardEvent<HTMLDivElement>) {
 		// Portaled native model editors own their modal focus boundary and Escape.
 		if (event.target instanceof Element && event.target.closest('dialog[open]')) return;
-		if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+		if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
 		if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'f' && !pendingLeave) { event.preventDefault(); event.stopPropagation(); searchRef.current?.focus(); searchRef.current?.select(); return; }
 		if (event.key === 'Escape' && searchQuery && !pendingLeave) { event.preventDefault(); event.stopPropagation(); setSearchQuery(''); searchRef.current?.focus(); return; }
 		if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (leaveGuard.pending) keepEditing(); else requestLeave(); return; }
@@ -459,21 +472,39 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 	const searching = Boolean(searchQuery.trim());
 	const searchResults = searchSettings(searchQuery, t, SETTINGS_NAV.flatMap(group => group.pages.filter(item => !paiMode || !item.desktopOnly).map(item => item.page)), { paiMode, mainWindow, windows: appInfo?.platform === 'win32', desktopSettings: Boolean(desktopSettings), loadedSessions: Boolean(bridge?.loadSession) });
 
+	function onSearchKeyDown(event: KeyboardEvent<HTMLElement>) {
+		if (!searchResults.length || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+		if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+		const input = searchRef.current;
+		if (!input || !(event.target instanceof HTMLElement)) return;
+		if (event.target === input && event.key === 'Enter') {
+			event.preventDefault();
+			selectSearchResult(searchResults[0]);
+			return;
+		}
+		if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+		// Include the query in the cycle so ↑ from the first result returns to
+		// editing. Real buttons keep native Enter, Space and Tab behavior.
+		const items = [input, ...event.currentTarget.querySelectorAll<HTMLButtonElement>('.pd-settings-search-result')];
+		const current = items.findIndex(item => item === event.target);
+		if (current < 0) return;
+		event.preventDefault();
+		event.stopPropagation();
+		const next = items[(current + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length];
+		next.focus({ preventScroll: true });
+		next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+	}
+
 	return (
 		<div className="pd-settings-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget && !pendingLeave) requestLeave(); }}>
 			<div ref={dialogRef} className="pd-settings-dialog" role="dialog" aria-modal="true" aria-labelledby="pd-settings-title" onKeyDown={onDialogKeyDown}>
 				<header className="pd-settings-header" inert={Boolean(pendingLeave)}><div><h1 id="pd-settings-title">{t('settings.title')}</h1></div><button ref={closeRef} type="button" className="pd-icon-button" disabled={draftState.saving} onClick={() => requestLeave()} aria-label={t('settings.close')}><Icon name="close" /></button></header>
 				{pendingLeave && <div className="pd-settings-discard" role="alertdialog" aria-modal="true" aria-labelledby="pd-discard-title" aria-describedby="pd-discard-description"><h2 id="pd-discard-title">{t('settings.discardTitle')}</h2><p id="pd-discard-description">{t('settings.discardDescription')}</p><div className="pd-instruction-actions"><button ref={keepEditingRef} className="pd-instruction-button" type="button" disabled={savingLeave} onClick={keepEditing}>{t('personalization.keepEditing')}</button><button className="pd-instruction-button" type="button" disabled={savingLeave} onClick={discardChanges}>{t('personalization.discard')}</button>{draftState.save && <button className="pd-btn is-primary pd-settings-primary" data-action="save-settings-and-leave" type="button" disabled={savingLeave} onClick={() => void saveAndLeave()}>{savingLeave ? t('personalization.saving') : t('settings.saveAndContinue')}</button>}</div>{leaveError && <p role="alert">{t('settings.leaveSaveFailed')}</p>}</div>}
 				<div className="pd-settings-layout" inert={Boolean(pendingLeave)}>
-					<aside className="pd-settings-sidebar">
+					<aside className="pd-settings-sidebar" onKeyDown={onSearchKeyDown}>
 						<div className="pd-settings-search">
 							<Icon name="search" width="16" height="16" />
-							<input ref={searchRef} type="search" value={searchQuery} placeholder={t('settings.search')} aria-label={t('settings.search')} aria-controls="pd-settings-navigation" autoComplete="off" spellCheck={false} onChange={event => setSearchQuery(event.target.value)} onKeyDown={event => {
-								if (event.nativeEvent.isComposing) return;
-								if (event.key === 'Escape' && searchQuery) { event.preventDefault(); event.stopPropagation(); setSearchQuery(''); }
-								else if (event.key === 'Enter' && searchResults[0]) { event.preventDefault(); selectSearchResult(searchResults[0]); }
-								else if (event.key === 'ArrowDown' && searching) { event.preventDefault(); dialogRef.current?.querySelector<HTMLButtonElement>('.pd-settings-search-result')?.focus(); }
-							}} />
+							<input ref={searchRef} type="search" value={searchQuery} placeholder={t('settings.search')} aria-label={t('settings.search')} aria-controls="pd-settings-navigation" autoComplete="off" spellCheck={false} onChange={event => setSearchQuery(event.target.value)} />
 							{searchQuery && <button type="button" className="pd-settings-search-clear" aria-label={t('settings.searchClear')} onClick={() => { setSearchQuery(''); searchRef.current?.focus(); }}><Icon name="close" width="14" height="14" /></button>}
 						</div>
 						{searching ? <nav id="pd-settings-navigation" className="pd-settings-search-results" aria-label={t('settings.searchResults')}>
@@ -554,10 +585,6 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 										<button type="button" className={busyInputBehavior === 'steer' ? 'is-selected' : ''} aria-pressed={busyInputBehavior === 'steer'} onClick={() => setBusyInputSaveFailed(!setBusyInputBehavior('steer'))}>{t('settings.busyInputSteer')}</button>
 									</div>
 								</SettingsRow>
-								<SettingsRow title={t('settings.showReasoning')} description={t('settings.showReasoningDescription')}
-									footer={showReasoningSaveFailed && <p className="pd-settings-feedback" role="status">{t('settings.showReasoningSaveFailed')}</p>}>
-									<SettingsSwitch setting="show-reasoning" label={t('settings.showReasoning')} checked={showReasoning} onChange={next => setShowReasoningSaveFailed(!setShowReasoning(next))} />
-								</SettingsRow>
 								<SettingsRow title={t('settings.projectAutoAssign')} description={t('settings.projectAutoAssignShort')}
 									footer={projectAutoAssignSaveFailed && <p className="pd-settings-feedback" role="status">{t('settings.projectAutoAssignSaveFailed')}</p>}>
 									<SettingsSwitch setting="project-auto-assign" label={t('settings.projectAutoAssign')} checked={projectAutoAssign} onChange={next => setProjectAutoAssignSaveFailed(!setProjectAutoAssign(next))} />
@@ -581,6 +608,12 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 										{QUESTION_AUTO_RESOLUTION_MINUTE_OPTIONS.map(minutes => <option key={minutes} value={minutes}>{minutes === 0 ? t('settings.questionAutoResolutionUnlimited') : t('settings.questionAutoResolutionMinutes', { count: minutes })}</option>)}
 									</select>
 								</SettingsRow>
+							</SettingsGroup>
+							<SettingsGroup title={t('settings.groupMessageDisplay')}>
+								<SettingsRow title={t('settings.showReasoning')} description={t('settings.showReasoningDescription')}
+									footer={showReasoningSaveFailed && <p className="pd-settings-feedback" role="status">{t('settings.showReasoningSaveFailed')}</p>}>
+									<SettingsSwitch setting="show-reasoning" label={t('settings.showReasoning')} checked={showReasoning} onChange={next => setShowReasoningSaveFailed(!setShowReasoning(next))} />
+								</SettingsRow>
 								<ConversationMetricsSettings />
 							</SettingsGroup>
 						</>}
@@ -594,6 +627,8 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 									footer={notificationSoundSaveFailed && <p className="pd-settings-feedback" role="status">{t('settings.notificationSoundSaveFailed')}</p>}>
 									<SettingsSwitch setting="notification-sound" label={t('settings.notificationSound')} checked={notificationSound} onChange={next => setNotificationSoundSaveFailed(!setNotificationSound(next))} />
 								</SettingsRow>
+							</SettingsGroup>
+							<SettingsGroup title={t('settings.groupInAppNotices')}>
 								<SettingsRow title={t('settings.extensionNotices')} description={t('settings.extensionNoticesDescription')}
 									footer={extensionNoticesSaveFailed && <p className="pd-settings-feedback" role="status">{t('settings.extensionNoticesSaveFailed')}</p>}>
 									<SettingsSwitch setting="extension-notices" label={t('settings.extensionNotices')} checked={extensionNotices} onChange={next => setExtensionNoticesSaveFailed(!setExtensionNotices(next))} />
