@@ -126,6 +126,7 @@ export function WorkbenchSidePane({
 	width = 420,
 	maximumWidth = 800,
 	onWidthChange,
+	onResetWidth,
 	onResizing,
 }: {
 	open: boolean;
@@ -145,6 +146,7 @@ export function WorkbenchSidePane({
 	width?: number;
 	maximumWidth?: number;
 	onWidthChange?(width: number): void;
+	onResetWidth?(): void;
 	onResizing?(resizing: boolean): void;
 }) {
 	const { t } = useT();
@@ -996,10 +998,17 @@ export function WorkbenchSidePane({
 	return (
 		<aside ref={pane} className={`pd-workbench${open ? ' is-open' : ''}${expanded ? ' is-expanded' : ''}`} role={modal && open ? 'dialog' : 'complementary'} aria-modal={modal && open || undefined} aria-label={t('workbench.panel')} aria-hidden={!open} inert={!open || suspended} onKeyDown={paneKeyDown} style={{ '--pd-preview-ratio': `${previewRatio}%` } as CSSProperties}>
 			<div className="pd-workbench-resize" role="separator" aria-label={t('workbenchPane.resize')} aria-orientation="vertical" aria-valuemin={320} aria-valuemax={Math.round(maximumWidth)} aria-valuenow={Math.round(width)} tabIndex={0}
+				title={t('app.resetPanelWidth')} onDoubleClick={onResetWidth}
 				onPointerDown={event => { if (event.button !== 0) return; widthDrag.current = { x: event.clientX, width }; onResizing?.(true); event.currentTarget.setPointerCapture(event.pointerId); event.preventDefault(); }}
 				onPointerMove={event => { const drag = widthDrag.current; if (drag) onWidthChange?.(drag.width + drag.x - event.clientX); }}
 				onPointerUp={event => { widthDrag.current = null; onResizing?.(false); if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId); }} onLostPointerCapture={() => { widthDrag.current = null; onResizing?.(false); }}
-				onKeyDown={event => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) { event.preventDefault(); onWidthChange?.(event.key === 'Home' ? 320 : event.key === 'End' ? maximumWidth : width + (event.key === 'ArrowLeft' ? 16 : -16)); } }} />
+				onKeyDown={event => {
+					if (event.key === 'Enter') { event.preventDefault(); onResetWidth?.(); return; }
+					if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+						event.preventDefault();
+						onWidthChange?.(event.key === 'Home' ? 320 : event.key === 'End' ? maximumWidth : width + (event.key === 'ArrowLeft' ? 16 : -16));
+					}
+				}} />
 			<div className="pd-workbench-content">
 			{canConfirmClose && closingPage && createPortal(
 				<dialog ref={closeDialog} className="pd-session-delete-dialog pd-page-close-confirm" aria-modal="true"

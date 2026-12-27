@@ -47,6 +47,7 @@ export function WorkbenchLauncherView({
 	const [selectedIndex, setSelectedIndex] = useState(0);
 	const [moreAnchor, setMoreAnchor] = useState<HTMLElement | null>(null);
 	const searchSeq = useRef(0);
+	const selectedResult = useRef<HTMLButtonElement>(null);
 
 	const trimmed = query.trim();
 	const normalizedUrl = normalizeWebUrlInput(trimmed);
@@ -80,6 +81,12 @@ export function WorkbenchLauncherView({
 			searchSeq.current += 1;
 		};
 	}, [bridge, cwd, trimmed, navigating]);
+
+	// Arrow navigation keeps focus in the search field, so the browser does
+	// not automatically reveal options below the result list's fold.
+	useLayoutEffect(() => {
+		selectedResult.current?.scrollIntoView({ block: 'nearest' });
+	}, [selectedIndex]);
 
 	const items: Array<{ kind: 'url'; url: string } | { kind: 'file'; entry: WorkspaceEntry }> = [
 		...(normalizedUrl ? [{ kind: 'url' as const, url: normalizedUrl }] : []),
@@ -143,6 +150,7 @@ export function WorkbenchLauncherView({
 						{items.map((item, idx) => item.kind === 'url' ? (
 							<button
 								key={`url:${item.url}`}
+								ref={idx === selectedIndex ? selectedResult : undefined}
 								type="button"
 								role="option"
 								aria-selected={idx === selectedIndex}
@@ -158,6 +166,7 @@ export function WorkbenchLauncherView({
 						) : (
 							<button
 								key={`file:${item.entry.path}`}
+								ref={idx === selectedIndex ? selectedResult : undefined}
 								type="button"
 								role="option"
 								aria-selected={idx === selectedIndex}
@@ -177,9 +186,9 @@ export function WorkbenchLauncherView({
 				)}
 			</div>
 
-			<section className="pd-workbench-launcher-section" aria-label={t('workbenchTabs.openSection')}>
+			<section className="pd-workbench-launcher-section" aria-label={t('workbenchTabs.workspaceSection')}>
 				<div className="pd-workbench-launcher-section-head">
-					<span>{t('workbenchTabs.openSection')}</span>
+					<h3>{t('workbenchTabs.workspaceSection')}</h3>
 					<HoverTooltip title={t('workbenchTabs.moreTools')}>
 						<button
 							type="button"
@@ -195,39 +204,39 @@ export function WorkbenchLauncherView({
 					</HoverTooltip>
 				</div>
 
-				<div className="pd-workbench-launcher-grid">
-					<button type="button" className="pd-workbench-launcher-card" onClick={onOpenSubagents}>
-						<span className="pd-workbench-launcher-card-top"><Icon name="subagents" width="18" height="18" /></span>
-						<span className="pd-workbench-launcher-card-title">{t('fleet.title')}</span>
-					</button>
+				<div className="pd-workbench-launcher-list">
 					<button type="button" className="pd-workbench-launcher-card" disabled={!cwd} onClick={onOpenFilesBrowser}>
-						<span className="pd-workbench-launcher-card-top"><Icon name="folder" width="18" height="18" /></span>
+						<Icon name="folder" width="16" height="16" />
 						<span className="pd-workbench-launcher-card-title">{t('workbenchTabs.fileBrowser')}</span>
 					</button>
-					<button type="button" className="pd-workbench-launcher-card" disabled={!cwd} onClick={onOpenSideChat}>
-						<span className="pd-workbench-launcher-card-top">
-							<Icon name="messagePlus" width="18" height="18" />
-						</span>
-						<span className="pd-workbench-launcher-card-title">{t('workbenchTabs.sideChat')}</span>
-					</button>
 					<button type="button" className="pd-workbench-launcher-card" disabled={!cwd} onClick={onOpenChanges}>
-						<span className="pd-workbench-launcher-card-top">
-							<Icon name="diffSquare" width="18" height="18" />
-							{gitChangeCount > 0 && <span className="pd-workbench-launcher-badge">{gitChangeCount}</span>}
-						</span>
+						<Icon name="diffSquare" width="16" height="16" />
 						<span className="pd-workbench-launcher-card-title">{t('workbenchTabs.changes')}</span>
+						{gitChangeCount > 0 && <span className="pd-workbench-launcher-badge">{gitChangeCount}</span>}
 					</button>
 					<button type="button" className="pd-workbench-launcher-card" disabled={!cwd} onClick={onOpenTerminal}>
-						<span className="pd-workbench-launcher-card-top">
-							<Icon name="terminal" width="18" height="18" />
-						</span>
+						<Icon name="terminal" width="16" height="16" />
 						<span className="pd-workbench-launcher-card-title">{t('workbenchTabs.terminal')}</span>
 					</button>
 					<button type="button" className="pd-workbench-launcher-card" onClick={onOpenNewPage}>
-						<span className="pd-workbench-launcher-card-top">
-							<Icon name="fileText" width="18" height="18" />
-						</span>
+						<Icon name="fileText" width="16" height="16" />
 						<span className="pd-workbench-launcher-card-title">{t('workbenchTabs.newPage')}</span>
+					</button>
+				</div>
+			</section>
+
+			<section className="pd-workbench-launcher-section" aria-label={t('workbenchTabs.chatSection')}>
+				<div className="pd-workbench-launcher-section-head">
+					<h3>{t('workbenchTabs.chatSection')}</h3>
+				</div>
+				<div className="pd-workbench-launcher-list">
+					<button type="button" className="pd-workbench-launcher-card" disabled={!cwd} onClick={onOpenSideChat}>
+						<Icon name="messagePlus" width="16" height="16" />
+						<span className="pd-workbench-launcher-card-title">{t('workbenchTabs.sideChat')}</span>
+					</button>
+					<button type="button" className="pd-workbench-launcher-card" onClick={onOpenSubagents}>
+						<Icon name="subagents" width="16" height="16" />
+						<span className="pd-workbench-launcher-card-title">{t('fleet.title')}</span>
 					</button>
 				</div>
 			</section>

@@ -109,6 +109,31 @@ export default async function composerControlsScenarios(review) {
   await review.waitFor(`Boolean(document.querySelector('${send}'))`);
   await review.assert(`${c}.calls.filter(call => call.name === 'abort').length === 1 && !${c}.calls.some(call => call.name === 'submit') && document.querySelector('${send}').disabled`, 'Stopping an empty composer calls abort once and restores disabled idle send');
 
+  // Usage is next to attachments in both the visual order and the tab order.
+  await review.assert(`(() => {
+    const add = document.querySelector('.pd-composer-add-attachment');
+    const usage = document.querySelector('.pd-context-trigger');
+    const gap = usage.getBoundingClientRect().left - add.getBoundingClientRect().right;
+    return gap >= 0 && gap <= 12 && usage.innerText.trim() === '上下文' && !usage.querySelector('.pd-context-percent');
+  })()`, 'The idle context gauge has a visible label beside Add and no fabricated percentage');
+  await review.evaluate("document.querySelector('.pd-composer-add-attachment').focus()");
+  await review.key('Tab');
+  await review.assert("document.activeElement.matches('.pd-context-trigger')", 'Tab moves from Add to the context gauge');
+  await review.key('Enter');
+  await review.waitFor("!!document.querySelector('.pd-context-panel')");
+  await review.key('Escape');
+  await review.assert("document.activeElement.matches('.pd-context-trigger') && !document.querySelector('.pd-context-panel')", 'Escape restores focus to the context gauge');
+  await review.evaluate(`window.__modelReview.emitAgent({type:'model', ...window.__modelReview.snapshot, modelName:'Long model name '.repeat(8), contextUsage:{tokens:190000,contextWindow:200000,percent:95}})`);
+  await review.waitFor("document.querySelector('.pd-context-trigger.is-warning .pd-context-percent')?.textContent === '95%'");
+  await review.evaluate("document.querySelector('.pd-composer-wrap').style.width = '300px'");
+  await review.settle();
+  await review.assert(`(() => {
+    const bar = document.querySelector('.pd-composer-toolbar');
+    const bounds = [...bar.querySelectorAll('button')].map(button => button.getBoundingClientRect());
+    return bar.scrollWidth <= bar.clientWidth && document.querySelector('.pd-context-trigger').innerText.trim() === '95%'
+      && bounds.every((box, i) => box.width > 0 && (!i || bounds[i-1].right <= box.left));
+  })()`, 'Narrow input keeps usage, the long model selector and Send in one row without overlap');
+  await review.evaluate("document.querySelector('.pd-composer-wrap').style.removeProperty('width')");
   await review.evaluate(`${c}.ready()`);
   await review.waitFor(`Boolean(document.querySelector('${stop}'))`);
   await review.fill(textarea, '任务进行中也可以点击发送。');

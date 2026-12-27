@@ -572,8 +572,11 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .pd-composer-shell textarea { display: block; width: 100%; min-height: 76px; max-height: 220px; padding: 14px 16px 10px; resize: none; border: 0; outline: 0; background: transparent; color: var(--pd-text); font-size: calc(var(--pd-font-base) + 1px); line-height: 1.55; }
 .pd-composer-shell textarea::placeholder { color: var(--pd-text-weak); }
 .pd-composer-shell textarea:focus-visible { outline: 0; }
-.pd-composer-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 43px; padding: 5px 9px 9px 11px; }
-.pd-composer-meta { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.pd-composer-quotes:not(:empty) { display: flex; gap: 6px; padding: 0 12px 4px; overflow-x: auto; scrollbar-width: thin; }
+.pd-composer-quotes .pd-quote-chip { display: inline-flex; flex: none; align-items: center; gap: 6px; max-width: 100%; }
+.pd-composer-quotes .pd-quote-chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pd-composer-toolbar { display: flex; align-items: center; gap: 4px; min-height: 43px; padding: 5px 9px 9px; }
+.pd-composer-meta { display: flex; flex: none; align-items: center; }
 .pd-model-chip { display: block; max-width: 190px; overflow: hidden; padding: 4px 7px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-sm); color: var(--pd-text-subtle); font-family: var(--pd-font-mono); font-size: var(--pd-font-sm); text-overflow: ellipsis; white-space: nowrap; }
 .pd-keyboard-hint { overflow: hidden; color: var(--pd-text-weak); font-size: var(--pd-font-sm); text-overflow: ellipsis; white-space: nowrap; }
 .pd-composer-actions { display: flex; flex: 1; align-items: center; justify-content: flex-end; gap: 6px; min-width: 0; }
@@ -979,6 +982,7 @@ div.pd-hover-tooltip:has(.pd-update-notes-body) { max-width: min(400px, calc(100
 .pd-session-item .pd-session-row:hover:not(:disabled), .pd-session-item .pd-session-row.is-active { background: transparent; }
 .pd-session-item .pd-session-copy strong { font-size: var(--pd-session-font, var(--pd-font-caption)); font-weight: var(--pd-weight-regular); }
 .pd-session-item.is-active .pd-session-copy strong { font-weight: var(--pd-weight-semibold); }
+.pd-session-item.is-active:not(.is-failed-row) .pd-session-title { color: color-mix(in srgb, var(--pd-text) 42%, var(--pd-brand)); }
 /* zcode-style leading slot: one vocabulary for rows and group headings. */
 .pd-session-leading { flex: 0 0 16px; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; }
 /* Status indicators: five orthogonal hues + shape/motion double encoding
@@ -1003,10 +1007,12 @@ div.pd-hover-tooltip:has(.pd-update-notes-body) { max-width: min(400px, calc(100
 .pd-session-item:is(:hover, :has(:focus-visible)) .pd-session-pin, .pd-session-item.is-pinned:not(.has-indicator) .pd-session-pin { opacity: 1; pointer-events: auto; }
 .pd-session-item.has-indicator .pd-session-pin { left: auto; right: 30px; }
 .pd-session-item:is(.has-indicator, .has-archive-selection) { --pd-session-actions-width: 56px; }
-/* Recency sits at the row's end and yields its place to the hover actions. */
+/* The timestamp and actions share the same space, even on focus or hover.
+   Older conversations have no timestamp, so reserve just the action width. */
 .pd-session-time { flex: 0 0 auto; margin-left: 6px; color: var(--pd-text-weak); font-size: var(--pd-font-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.pd-organized-list .pd-session-time { font-size: var(--pd-font-xs); }
-.pd-session-item:is(:hover, :has(:focus-visible), .is-archive-confirming) .pd-session-time { display: none; }
+.pd-session-item .pd-session-time { min-width: calc(var(--pd-session-actions-width) - 10px); margin-left: 0; color: var(--pd-text-subtle); text-align: right; }
+.pd-session-item:not(.is-unsaved) .pd-session-row:not(:has(.pd-session-time)) { padding-right: var(--pd-session-actions-width); }
+.pd-session-item:is(:hover, :has(:focus-visible), .is-archive-confirming) .pd-session-time { visibility: hidden; }
 /* The unsaved draft row is not a second "New session" button: it reads as a quiet placeholder title. */
 .pd-session-unsaved-title { color: var(--pd-text-subtle); font-weight: var(--pd-weight-regular) !important; font-style: italic; }
 /* No backdrop: the buttons float over the row's own hover capsule. */
@@ -1014,15 +1020,6 @@ div.pd-hover-tooltip:has(.pd-update-notes-body) { max-width: min(400px, calc(100
 .pd-session-item:hover .pd-session-actions, .pd-session-item:has(:focus-visible) .pd-session-actions { opacity: 1; pointer-events: auto; }
 .pd-session-copy .pd-session-title { width: 100%; }
 .pd-session-title-text { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pd-session-item:is(:hover, :has(:focus-visible), .is-archive-confirming) .pd-session-row { padding-right: var(--pd-session-actions-width); }
-@keyframes pd-session-title-scroll {
-  from { transform: translateX(0); }
-  to { transform: translateX(var(--pd-title-travel)); }
-}
-@media (prefers-reduced-motion: no-preference) {
-  .pd-session-item:not(.is-drag-source):is(:hover, :has(:focus-visible)) .pd-session-title.is-overflowing { text-overflow: clip; mask-image: linear-gradient(to right, transparent, #000 8px, #000 calc(100% - 8px), transparent); }
-  .pd-session-item:not(.is-drag-source):is(:hover, :has(:focus-visible)) .pd-session-title.is-overflowing .pd-session-title-text { width: max-content; padding: 0 8px; overflow: visible; animation: pd-session-title-scroll var(--pd-title-duration) var(--pd-title-easing) infinite alternate; }
-}
 .pd-session-action { width: 22px; height: 22px; }
 .pd-session-action[aria-pressed='true'] { color: var(--pd-brand); }
 /* zcode inline archive confirm: the destructive confirm button stays visible
@@ -1202,13 +1199,14 @@ html:has(dialog[open]) .pd-app-shell.is-frameless .pd-settings-overlay::before {
 .pd-timeline-tool-group .pd-tool-panel { margin-top: 0; }
 
 /* Composer model picker and attachments */
-.pd-composer-config { display: flex; align-items: center; gap: 2px; min-width: 0; }
+/* Size model and reasoning labels against the room left after usage and send/retry. */
+.pd-composer-config { display: flex; flex: 1; align-items: center; justify-content: flex-end; gap: 2px; min-width: 0; container: composer-controls / inline-size; }
 .pd-composer-control { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; gap: 5px; min-height: 28px; padding: 0 7px; border: 0; border-radius: var(--pd-radius-md); background: transparent; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); line-height: 1.5; white-space: nowrap; }
 .pd-composer-control:hover, .pd-composer-control[aria-expanded='true'] { background: var(--pd-surface-hover); color: var(--pd-text); }
 .pd-composer-control[aria-disabled='true'] { color: var(--pd-text-weak); cursor: default; }
 .pd-composer-control > svg { flex-shrink: 0; }
 .pd-composer-model-trigger { flex: 0 1 auto; min-width: 28px; max-width: 240px; }
-.pd-composer-agent-trigger { flex: 0 1 auto; min-width: 28px; max-width: 160px; }
+.pd-composer-agent-trigger { flex: 0 1 auto; min-width: 54px; max-width: 160px; }
 .pd-composer-agent-trigger > span:not(.pd-agent-mark) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pd-agent-mark { display: inline-grid; flex: 0 0 auto; place-items: center; width: 16px; height: 16px; border-radius: 5px; background: var(--pd-brand); color: #fff; font-size: 10px; font-weight: var(--pd-weight-semibold); line-height: 1; }
 /* Same optical lift as .pd-assistant-mark, tuned for the 12px glyph in a 16px box. */
@@ -1220,18 +1218,15 @@ html:has(dialog[open]) .pd-app-shell.is-frameless .pd-settings-overlay::before {
 .pd-composer-agent-note { margin: 0 2px 6px; color: var(--pd-text-subtle); font-size: var(--pd-font-xs); line-height: 1.5; }
 .pd-composer-model-trigger > span { min-width: 0; padding-block: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pd-model-trigger-icon { display: none; }
-.pd-context-trigger { width: 28px; padding: 0; }
-.pd-context-trigger.has-percent { width: auto; gap: 3px; padding: 0 6px 0 4px; }
-.pd-context-trigger.is-idle { opacity: .6; }
-.pd-context-trigger.is-idle:hover, .pd-context-trigger[aria-expanded='true'] { opacity: 1; }
-.pd-context-percent { font-size: var(--pd-font-xs); font-variant-numeric: tabular-nums; line-height: 1; }
+.pd-context-trigger { min-width: 28px; gap: 4px; padding-inline: 5px 7px; font-size: var(--pd-font-sm); }
+.pd-context-percent { font-variant-numeric: tabular-nums; }
 .pd-context-trigger.is-warning { color: var(--pd-warning-text); }
-/* A thick donut reads as a gauge, not as an empty radio button. */
 .pd-context-ring-track, .pd-context-ring-value { fill: none; stroke: currentColor; stroke-width: 3; }
-.pd-context-ring-track { opacity: .22; }
-.pd-context-ring-value { stroke-linecap: round; }
+.pd-context-ring-track { opacity: .36; }
+.pd-context-trigger.is-idle .pd-context-ring-track { stroke-width: 2; opacity: .7; }
+.pd-context-ring-value { stroke-linecap: round; transition: stroke-dasharray .2s ease; }
+.pd-context-trigger:not(.is-warning) .pd-context-ring-value { stroke: var(--pd-brand); }
 .pd-context-ring-value[stroke-dasharray^='0 '] { stroke-linecap: butt; }
-.pd-context-ring-value { transition: stroke-dasharray .2s ease; }
 .pd-composer-actions > .pd-send-button { flex-shrink: 0; width: 30px; height: 30px; padding: 0; border-radius: var(--pd-radius-md); }
 .pd-composer-actions > .pd-composer-retry { width: auto; padding-inline: 10px; }
 .pd-composer-config-popover { position: fixed; z-index: var(--pd-z-popover); width: min(360px, calc(100vw - 16px)); max-height: min(440px, calc(100vh - 16px)); overflow-y: auto; padding: 12px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-lg); background: var(--pd-surface-raised); color: var(--pd-text); box-shadow: var(--pd-shadow-popover); -webkit-app-region: no-drag; }
@@ -1248,7 +1243,7 @@ html:has(dialog[open]) .pd-app-shell.is-frameless .pd-settings-overlay::before {
 .pd-composer-agent-setting + .pd-composer-agent-setting { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--pd-border); }
 .pd-composer-agent-setting > .pd-composer-provider-heading { flex: 0 0 auto; min-height: 24px; padding: 2px 9px 4px; }
 /* Model triggers show their current reasoning setting beside the model name. */
-.pd-composer-model-effort { display: inline-flex; align-items: center; flex: 0 0 auto; max-width: 96px; overflow: hidden; color: var(--pd-text-weak); font-size: inherit; text-overflow: ellipsis; white-space: nowrap; }
+.pd-composer-model-effort { display: inline-flex; align-items: center; flex: 0 1 auto; min-width: 0; max-width: 96px; overflow: hidden; color: var(--pd-text-weak); font-size: inherit; text-overflow: ellipsis; white-space: nowrap; }
 .pd-composer-model-effort.pd-composer-model-orchestrator { max-width: 170px; }
 .pd-composer-model-effort::before { margin-right: 4px; content: '·'; }
 .pd-composer-choice-label { display: inline-grid; min-width: 0; }
@@ -1330,18 +1325,30 @@ html:has(dialog[open]) .pd-app-shell.is-frameless .pd-settings-overlay::before {
 .pd-context-compact:hover:not(:disabled) { background: var(--pd-surface-hover); }
 .pd-context-compact:disabled { opacity: .55; cursor: default; }
 @container (max-width: 520px) {
+  .pd-context-trigger.has-percent .pd-context-label { display: none; }
+  .pd-composer-actions > .pd-composer-retry { width: 30px; padding: 0; }
+  .pd-composer-retry > span { display: none; }
+}
+@container (max-width: 420px) {
+  .pd-context-trigger { padding-inline: 4px; }
+  .pd-context-label { display: none; }
+  .pd-composer-actions { gap: 3px; }
+}
+@container (max-width: 270px) {
+  .pd-composer-config { flex-wrap: wrap; }
+}
+@container composer-controls (max-width: 330px) {
   .pd-composer-model-trigger { max-width: 190px; }
   .pd-composer-thinking-trigger > .pd-thinking-prefix { display: none; }
+  .pd-composer-agent-trigger { min-width: 47px; }
   .pd-composer-agent-trigger > span:not(.pd-agent-mark) { display: none; }
 }
-@container (max-width: 360px) {
-  .pd-composer-toolbar { gap: 5px; }
+@container composer-controls (max-width: 220px) {
+  .pd-composer-agent-trigger { min-width: 28px; }
   .pd-composer-model-trigger { max-width: 110px; }
   .pd-composer-control { padding-inline: 4px; }
   .pd-composer-control:is(.pd-composer-agent-trigger, .pd-composer-thinking-trigger) > svg:last-child:not(:first-child) { display: none; }
-  .pd-composer-config { flex-wrap: wrap; justify-content: flex-end; }
   .pd-composer-model-effort { display: none; }
-  .pd-composer-actions { gap: 3px; }
 }
 
 /* Chat pane width adaptation. Panes (split view) and small hosts (pai windows)
@@ -1375,9 +1382,9 @@ html:has(dialog[open]) .pd-app-shell.is-frameless .pd-settings-overlay::before {
    * conversationMetrics.css — keeps metric groups tight inside narrow panes. */
   .pd-conversation-metrics .pd-metric-group { padding: 0 7px; }
 }
-@container (max-width: 280px) {
+@container composer-controls (max-width: 145px) {
   .pd-model-trigger-icon { display: block; }
-  .pd-composer-model-trigger > span { display: none; }
+  .pd-composer-model-trigger > span, .pd-composer-model-trigger > svg:last-child { display: none; }
   .pd-composer-thinking-trigger > .pd-composer-choice-label { display: none; }
 }
 .pd-composer-picker-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
@@ -1403,7 +1410,7 @@ html:has(dialog[open]) .pd-app-shell.is-frameless .pd-settings-overlay::before {
 .pd-composer-picker-model em { display: grid; flex: 0 0 20px; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--pd-brand); color: var(--pd-brand-ink); font-style: normal; }
 .pd-composer-picker-empty { padding: 14px 10px; color: var(--pd-text-weak); font-size: var(--pd-font-sm); text-align: center; }
 .pd-composer-file-input { position: absolute; width: 1px; height: 1px; overflow: hidden; opacity: 0; pointer-events: none; }
-.pd-composer-add-attachment { display: grid; flex: 0 0 auto; place-items: center; width: 27px; height: 27px; padding: 0; border: 0; border-radius: var(--pd-radius-sm); background: transparent; color: var(--pd-text-subtle); }
+.pd-composer-add-attachment { display: grid; flex: 0 0 auto; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: var(--pd-radius-md); background: transparent; color: var(--pd-text-subtle); }
 .pd-composer-add-attachment:hover:not(:disabled) { background: var(--pd-surface-hover); color: var(--pd-text); }
 .pd-composer-attachment { display: flex; flex: none; align-items: center; gap: 7px; max-width: min(230px, 100cqi); min-height: 41px; padding: 4px 5px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-sm); background: var(--pd-bg); }
 .pd-composer-attachment img, .pd-composer-attachment-type { display: grid; flex: 0 0 32px; place-items: center; width: 32px; height: 32px; border-radius: var(--pd-radius-xs); background: var(--pd-selected); color: var(--pd-brand); object-fit: cover; font: var(--pd-font-xs) var(--pd-font-mono); }

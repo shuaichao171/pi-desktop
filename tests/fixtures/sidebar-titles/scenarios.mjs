@@ -1,15 +1,15 @@
 // Real renderer and trusted pointer input; all session writes stay in memory.
 // node tests/fixtures/model-settings/run.mjs --run --scenario=../sidebar-titles/scenarios.mjs
-function installSidebarTitlesFixture(options = {}) {
+function installSidebarTitlesFixture() {
   const fixture = window.__modelReview, bridge = window.piDesktop;
   const clone = value => structuredClone(value);
   const cwd = 'C:\\sidebar-title-review\\project';
   const rows = [
     { id: 'short', name: '短标题' },
-    { id: 'long', name: '检查侧栏对话标题的完整展示，鼠标悬停后可以来回阅读这段很长的标题和最后的结尾文字' },
-    { id: 'border', name: options.borderTitle ?? '只在悬停显示操作按钮后溢出的标题' },
+    { id: 'long', name: '检查侧栏对话标题的完整展示，鼠标悬停后查看完整标题和最后的结尾文字' },
+    { id: 'border', name: '一条较早的会话，没有时间标签' },
   ].map((row, order) => ({ ...row, path: cwd + '\\' + row.id + '.jsonl', firstMessage: row.name, order,
-    modified: '2026-09-27T00:00:00Z', messageCount: 2 }));
+    modified: new Date(Date.now() - (row.id === 'long' ? 17 * 60_000 : 10 * 86400_000)).toISOString(), messageCount: 2 }));
   const state = { cwd, rows, writes: [], navigation: [] };
   bridge.getDefaultWorkspace = async () => 'C:\\sidebar-title-review\\home';
   bridge.listWorkspaces = async () => [cwd];
@@ -24,9 +24,9 @@ function installSidebarTitlesFixture(options = {}) {
   bridge.switchSession = async path => { state.navigation.push(path); };
   Object.assign(fixture.snapshot, { cwd, sessionId: rows[0].id, sessionPath: rows[0].path,
     status: 'idle', messages: [], activities: [], runs: [], error: null });
-  localStorage.setItem('pi-desktop.sidebar-width', '274');
+  localStorage.setItem('pi-desktop.sidebar-width', '232');
   localStorage.setItem('pi-desktop.sidebar-organization.v1', JSON.stringify({ mode: 'grouped' }));
-  localStorage.setItem('pi-desktop.theme', options.theme ?? 'dark');
+  localStorage.setItem('pi-desktop.theme', 'dark');
   window.__sidebarTitlesReview = state;
 }
 
@@ -36,9 +36,8 @@ export default async function sidebarTitlesScenarios(review) {
   const title = id => `${row(id)} .pd-session-title`;
   const text = id => `${title(id)} .pd-session-title-text`;
   const actions = id => `${row(id)} .pd-session-actions`;
-  const animation = id => `document.querySelector(${q(text(id))}).getAnimations().find(animation => animation.animationName === 'pd-session-title-scroll')`;
-  const translateX = id => `(() => { const transform = getComputedStyle(document.querySelector(${q(text(id))})).transform; return transform === 'none' ? 0 : new DOMMatrixReadOnly(transform).m41; })()`;
-  const overflow = id => `document.querySelector(${q(title(id))}).classList.contains('is-overflowing')`;
+  const time = `${row('long')} .pd-session-time`;
+  const bounds = id => `document.querySelector(${q(title(id))}).getBoundingClientRect()`;
   async function moveTo(id) {
     const point = await review.evaluate(`(() => { const node = document.querySelector(${q(row(id))}); node.scrollIntoView({ block: 'nearest' }); const rect = node.getBoundingClientRect(); return { x: rect.left + 48, y: rect.top + rect.height / 2 }; })()`);
     await review.mouseMove(point.x, point.y);
@@ -46,21 +45,26 @@ export default async function sidebarTitlesScenarios(review) {
   }
   async function moveAway() { await review.mouseMove(700, 600); }
   async function assertIdle() {
-    await review.assert(`['short', 'long', 'border'].every(id => { const row = document.querySelector('.pd-session-item[data-session-path$="' + id + '.jsonl"]'), title = row.querySelector('.pd-session-title'), button = row.querySelector('.pd-session-row'); const r = button.getBoundingClientRect(), t = title.getBoundingClientRect(), lead = row.querySelector('.pd-session-leading')?.getBoundingClientRect().width ?? 0; return r.right - t.right <= 12 && t.width > r.width - lead - 24; })`, 'Idle titles use the full row width instead of reserving space for hidden action buttons');
     await review.assert(`Array.from(document.querySelectorAll('.pd-session-actions')).every(node => getComputedStyle(node).opacity === '0' && getComputedStyle(node).pointerEvents === 'none')`, 'Idle action buttons are invisible and do not intercept title clicks');
-    await review.assert(`!(${animation('short')}) && !(${animation('long')}) && !(${animation('border')})`, 'No conversation title scrolls while the pointer is outside the sidebar');
+    await review.assert(`getComputedStyle(document.querySelector(${q(time)})).visibility === 'visible'`, 'Idle rows show a recent timestamp');
+    await review.assert(`!document.querySelector(${q(row('border') + ' .pd-session-time')})`, 'Older rows have no timestamp');
   }
-  async function assertHover(id) {
+  async function checkHover(id) {
+    const before = await review.evaluate(`(${bounds(id)}).toJSON()`);
+    await moveTo(id);
     await review.waitFor(`getComputedStyle(document.querySelector(${q(actions(id))})).opacity === '1'`);
-    await review.assert(`(() => { const style = getComputedStyle(document.querySelector(${q(actions(id))})); return style.position === 'absolute' && style.pointerEvents !== 'none'; })()`, 'Hovered action buttons overlay the row and accept pointer input');
-    await review.assert(`(() => { const viewport = document.querySelector(${q(title(id))}).getBoundingClientRect(), action = document.querySelector(${q(actions(id))}).getBoundingClientRect(); return viewport.right <= action.left + 1; })()`, 'The hovered title stays clear of the overlaid action buttons');
-  }
-  async function assertScrolling(id) {
-    await review.waitFor(`${overflow(id)} && Boolean(${animation(id)})`);
-    await review.assert(`(() => { const style = getComputedStyle(document.querySelector(${q(title(id))})), mask = style.maskImage || style.webkitMaskImage; return mask.includes('linear-gradient') && mask.split('rgba(0, 0, 0, 0)').length + mask.split('transparent').length - 2 >= 2; })()`, 'Overflowing hovered titles fade at both horizontal edges');
-    await review.waitFor(`${translateX(id)} < -1`, 2000);
-    await review.assert(`(() => { const timing = (${animation(id)}).effect.getTiming(); return timing.iterations === Infinity && timing.direction === 'alternate'; })()`, 'The long hovered title repeats its scrolling animation in both directions');
-    await review.record('scrolling-' + id, `({ transform: getComputedStyle(document.querySelector(${q(text(id))})).transform, viewportWidth: document.querySelector(${q(title(id))}).clientWidth, titleWidth: document.querySelector(${q(text(id))}).scrollWidth, timing: (${animation(id)}).effect.getTiming(), keyframes: (${animation(id)}).effect.getKeyframes() })`);
+    await review.assert(`(() => {
+      const action = document.querySelector(${q(actions(id))});
+      const text = document.querySelector(${q(text(id))});
+      const box = ${bounds(id)};
+      return getComputedStyle(action).pointerEvents !== 'none' && box.right <= action.getBoundingClientRect().left
+        && box.left === ${before.left} && box.width === ${before.width}
+        && text.getAnimations().length === 0 && getComputedStyle(text).textOverflow === 'ellipsis';
+    })()`, 'Hover reveals the actions without moving or resizing the title: ' + id);
+    if (id === 'long') {
+      await review.waitFor(`document.querySelector('.pd-hover-tooltip-title')?.textContent === ${state}.rows.find(row => row.id === 'long').name`);
+      await review.assert(`getComputedStyle(document.querySelector(${q(time)})).visibility === 'hidden' && document.querySelector(${q(text(id))}).scrollWidth > ${bounds(id)}.width`, 'Full preview is available while the long title stays truncated and actions replace recency');
+    }
   }
 
   await review.viewport(1440, 900);
@@ -68,49 +72,24 @@ export default async function sidebarTitlesScenarios(review) {
   await review.reloadWithFixture(`(${installSidebarTitlesFixture.toString()})();`);
   await review.waitFor('document.querySelectorAll(".pd-session-title-text").length === 3');
   await moveAway();
-  // Fit one title between the idle width and the smaller hover viewport using
-  // the real renderer font, so this case remains meaningful on other machines.
-  const borderTitle = await review.evaluate(`(() => { const viewport = document.querySelector(${q(title('border'))}), inner = viewport.querySelector('.pd-session-title-text'), action = document.querySelector(${q(actions('border'))}); const canvas = document.createElement('canvas'), context = canvas.getContext('2d'); context.font = getComputedStyle(inner).font; const target = viewport.clientWidth - 2; let value = '悬停边界标题'; while (context.measureText(value + '字').width < target) value += '字'; return value; })()`);
-  await review.reloadWithFixture(`(${installSidebarTitlesFixture.toString()})(${q({ borderTitle })});`);
-  await review.waitFor('document.querySelectorAll(".pd-session-title-text").length === 3');
+  await assertIdle();
+  const ungrouped = '[data-region-id="ungrouped-projects"]';
+  await review.assert(`!document.querySelector('.pd-recent-projects, [data-region-id="project-groups"]') && !!document.querySelector('${ungrouped} [aria-label="新建分组"]')`, 'Single-project layout eliminates duplicate headings but retains group creation');
+  await review.click(ungrouped + ' .pd-sidebar-region-heading');
+  await review.waitFor('!!document.querySelector(".pd-recent-projects [data-recent-project]")');
+  await review.click(ungrouped + ' .pd-sidebar-region-heading');
+  await review.waitFor('!document.querySelector(".pd-recent-projects") && document.querySelectorAll(".pd-session-title-text").length === 3');
+  await review.click(ungrouped + ' [aria-label="新建分组"]');
+  await review.fill('.pd-sidebar-inline-group-form input', '项目组');
+  await review.click('.pd-sidebar-inline-group-form [type="submit"]');
+  await review.waitFor('!!document.querySelector("[data-project-group-container]")');
+  await review.assert(`document.querySelectorAll('[aria-label="新建分组"]').length === 1 && !!document.querySelector('[data-region-id="project-groups"] [aria-label="新建分组"]')`, 'Group creation returns to its own section once the first group exists');
+  await moveAway();
+  await review.screenshot('sidebar-titles-dark-idle');
+  for (const id of ['short', 'border', 'long']) await checkHover(id);
+  await review.screenshot('sidebar-titles-dark-preview');
   await moveAway();
   await assertIdle();
-  await review.assert(`!(${overflow('border')}) && document.querySelector(${q(text('border'))}).scrollWidth <= document.querySelector(${q(title('border'))}).clientWidth`, 'The boundary title fits completely before the buttons are revealed');
-  await review.screenshot('sidebar-titles-dark-idle-full-width');
-
-  await moveTo('short');
-  await assertHover('short');
-  await review.assert(`!(${overflow('short')}) && !(${animation('short')}) && ${translateX('short')} === 0`, 'A short title stays stationary when hovered');
-  await moveTo('long');
-  await assertHover('long');
-  await assertScrolling('long');
-  // Seek the renderer animation after observing natural movement to verify its
-  // far endpoint and return leg without waiting through a very long title.
-  await review.evaluate(`(() => { const animation = ${animation('long')}; animation.pause(); animation.currentTime = Number(animation.effect.getTiming().duration) - 200; })()`);
-  await review.assert(`(() => { const viewport = document.querySelector(${q(title('long'))}), inner = document.querySelector(${q(text('long'))}), travel = ${translateX('long')}; return Math.abs(inner.scrollWidth + travel - viewport.clientWidth) <= 2; })()`, 'The far scroll endpoint reveals the complete title without stopping before its final characters');
-  const endpoint = await review.evaluate(translateX('long'));
-  await review.screenshot('sidebar-titles-dark-hover-end');
-  await review.evaluate(`(() => { const animation = ${animation('long')}; animation.currentTime = Number(animation.effect.getTiming().duration) * 1.5; })()`);
-  await review.assert(`${translateX('long')} < -1 && ${translateX('long')} > ${endpoint + 1}`, 'The second animation leg scrolls back toward the beginning');
-  await review.screenshot('sidebar-titles-dark-hover-scroll');
-  await moveAway();
-  await review.waitFor(`!(${animation('long')}) && ${translateX('long')} === 0`);
-  await assertIdle();
-
-  await moveTo('border');
-  await assertHover('border');
-  await assertScrolling('border');
-  await moveAway();
-  await review.waitFor(`!(${overflow('border')}) && !(${animation('border')}) && ${translateX('border')} === 0`);
-  await review.assert(`document.querySelector(${q(text('border'))}).scrollWidth <= document.querySelector(${q(title('border'))}).clientWidth`, 'Leaving restores the full width and removes hover-only overflow');
-
-  await review.reducedMotion(true);
-  await moveTo('long');
-  await assertHover('long');
-  await review.assert(`!(${animation('long')}) && ${translateX('long')} === 0`, 'Reduced-motion preference prevents automatic title scrolling');
-  await review.screenshot('sidebar-titles-reduced-motion');
-  await review.reducedMotion(false);
-  await moveAway();
 
   // Use the public setting for a second theme instead of editing CSS under test.
   await review.click('.pd-settings-entry');
@@ -119,12 +98,10 @@ export default async function sidebarTitlesScenarios(review) {
   await review.key('Escape');
   await review.waitFor('!document.querySelector(".pd-settings-dialog") && document.documentElement.dataset.theme === "light"');
   await moveAway();
+  await review.reducedMotion(true);
   await assertIdle();
-  await review.screenshot('sidebar-titles-light-idle-full-width');
-  await moveTo('long');
-  await assertHover('long');
-  await assertScrolling('long');
-  await review.screenshot('sidebar-titles-light-hover-scroll');
+  await checkHover('long');
+  await review.screenshot('sidebar-titles-light-preview');
 
   await review.click(`${row('long')} [data-session-action="pin"]`);
   await review.waitFor(`${state}.rows.find(row => row.id === 'long').pinned === true`);

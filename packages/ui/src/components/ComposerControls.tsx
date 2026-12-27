@@ -134,7 +134,7 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false, onE
 	const anchorRef = (picker: Picker | null) => picker === 'model' || picker === 'agentModel' ? modelRef : picker === 'context' ? contextRef : picker === 'agent' ? agentRef : picker === 'agentOptions' ? optionsRef : thinkingRef;
 	const capacity = usage?.contextWindow ?? currentModel?.contextWindow ?? null;
 	const percent = usage?.percent ?? null;
-	// An empty ring with no number reads as a stray control; the figure appears once usage is measurable.
+	// Keep the label while usage is pending, without suggesting a measured 0%.
 	const showContextPercent = percent !== null && percent >= 1;
 	const percentLabel = percent === null ? '—' : new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(percent);
 	const amount = usage?.tokens ?? null;
@@ -405,19 +405,20 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false, onE
 		<span className="pd-context-progress" aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(100, percent ?? 0))}%` }} /></span>
 	</span>;
 
-	return <div className="pd-composer-config">
+	const contextTrigger = !external && <HoverTooltip title={t('composer.contextTitle')} description={contextDescription} disabled={open !== null}>
+		<button ref={contextRef} type="button" className={`pd-composer-control pd-context-trigger${percent !== null && percent >= 90 ? ' is-warning' : ''}${showContextPercent ? ' has-percent' : ' is-idle'}`} onClick={() => toggle('context')} aria-label={capacity ? t(percent === null ? 'composer.contextCapacityOnly' : 'composer.contextSummary', { capacity: capacityLabel, percent: percentLabel }) : t('composer.contextTitle')} aria-haspopup="dialog" aria-expanded={open === 'context'} aria-controls={open === 'context' ? 'pd-composer-context-picker' : undefined}>
+			<svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true"><circle className="pd-context-ring-track" cx="10" cy="10" r="6" /><circle className="pd-context-ring-value" cx="10" cy="10" r="6" pathLength="100" strokeDasharray={`${Math.max(0, Math.min(100, percent ?? 0))} 100`} transform="rotate(-90 10 10)" /></svg>
+			<span className="pd-context-label" aria-hidden="true">{t('composer.contextShort')}</span>
+			{showContextPercent && <span className="pd-context-percent" aria-hidden="true">{Math.round(percent!)}%</span>}
+		</button>
+	</HoverTooltip>;
+	return <>{contextTrigger}<div className="pd-composer-config">
 		{showAgentPicker && <HoverTooltip title={t('composer.agentSwitch')} description={agentLocked ? t('composer.agentLockedShort') : t('composer.agentDescription')} disabled={open !== null}>
 			<button ref={agentRef} type="button" className="pd-composer-control pd-composer-agent-trigger" onClick={() => toggle('agent')} aria-label={`${t('composer.agent')}: ${agent?.displayName ?? 'Pi'}`} aria-haspopup="menu" aria-expanded={open === 'agent'} aria-controls={open === 'agent' ? 'pd-composer-agent-picker' : undefined}>
 				{agentMark(agent?.displayName ?? 'Pi', agent?.accentColor, !external)}<span>{agent?.displayName ?? 'Pi'}</span><Icon name="chevronDown" width="12" height="12" />
 			</button>
 		</HoverTooltip>}
 		{hasImages && !external && <HoverTooltip title={t(imageCapability(currentModel) === 'supported' ? 'model.imageSupportedTitle' : imageCapability(currentModel) === 'unsupported' ? 'model.imageUnsupportedTitle' : 'model.imageUnknownTitle')} disabled={open !== null}><button type="button" className={`pd-composer-control pd-model-image-notice is-${imageCapability(currentModel)}`} onClick={() => { if (open !== 'model') toggle('model'); setImagesOnly(true); }} aria-haspopup="dialog"><Icon name="image" width="14" height="14" /><span>{t(imageCapability(currentModel) === 'supported' ? 'model.imageSupportedShort' : imageCapability(currentModel) === 'unsupported' ? 'model.imageUnsupportedShort' : 'model.imageUnknownShort')}</span></button></HoverTooltip>}
-		{!external && <HoverTooltip title={t('composer.contextTitle')} description={contextDescription} disabled={open !== null}>
-			<button ref={contextRef} type="button" className={`pd-composer-control pd-context-trigger${percent !== null && percent >= 90 ? ' is-warning' : ''}${showContextPercent ? ' has-percent' : ' is-idle'}`} onClick={() => toggle('context')} aria-label={capacity ? t(percent === null ? 'composer.contextCapacityOnly' : 'composer.contextSummary', { capacity: capacityLabel, percent: percentLabel }) : t('composer.contextTitle')} aria-haspopup="dialog" aria-expanded={open === 'context'} aria-controls={open === 'context' ? 'pd-composer-context-picker' : undefined}>
-				<svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true"><circle className="pd-context-ring-track" cx="10" cy="10" r="6" /><circle className="pd-context-ring-value" cx="10" cy="10" r="6" pathLength="100" strokeDasharray={`${Math.max(0, Math.min(100, percent ?? 0))} 100`} transform="rotate(-90 10 10)" /></svg>
-				{showContextPercent && <span className="pd-context-percent" aria-hidden="true">{Math.round(percent!)}%</span>}
-			</button>
-		</HoverTooltip>}
 		<HoverTooltip title={t('composer.selectModel')} description={external ? orchestrator ? `${agent.displayName} · ${t('composer.agentOrchestratorSummary', { planner: orchestrator.planner.currentValue, executor: orchestrator.executor.currentValue })}` : effortOption ? `${agent.displayName} · ${effortOption.name}: ${effortLabel}` : agent.displayName : model ? `${provider}/${model}` : t('composer.modelDescription')} disabled={open !== null}>
 			<button ref={modelRef} type="button" className="pd-composer-control pd-composer-model-trigger" onClick={() => toggle('model')} aria-label={`${t('composer.selectModel')}: ${modelLabel}${orchestrator && orchestratorLabel ? ` · ${orchestratorLabel}` : effortOption ? ` · ${effortOption.name}: ${effortLabel}` : ''}`} aria-haspopup="dialog" aria-expanded={open === 'model' || open === 'agentModel'} aria-controls={open === 'model' || open === 'agentModel' ? `pd-composer-${open}-picker` : undefined}>
 				<Icon name="spark" className="pd-model-trigger-icon" width="16" height="16" />{fastModeEnabled(speedOption) && <span className="pd-model-fast-indicator" aria-label="Fast"><FastIcon /></span>}<span>{modelLabel}</span>{effortOption && effortLabel ? <small className="pd-composer-model-effort" aria-hidden="true"><StableChoiceLabel label={effortLabel} choices={effortOption.values.map((item) => modelEffortLabel({ ...effortOption, currentValue: item.value }, t))} /></small> : orchestrator && orchestratorLabel ? <small className="pd-composer-model-effort pd-composer-model-orchestrator" aria-hidden="true">{orchestratorLabel}</small> : null}<Icon name="chevronDown" width="12" height="12" />
@@ -489,7 +490,7 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false, onE
 			</div>}
 			{error && <p className="pd-composer-picker-error" role="alert">{error}{open === 'model' && catalogFailed && <button type="button" className="pd-composer-catalog-retry" onClick={() => { setError(null); setCatalogFailed(false); setCatalogLoading(true); setShowCatalogProgress(false); setRevealCatalog(false); setCatalogReload((value) => value + 1); }}>{t('composer.pickerRetry')}</button>}</p>}
 		</div>, document.body)}</ExitPresence>
-	</div>;
+	</div></>;
 }
 
 /** A menu choice with the agent's own one-line explanation under its name. */

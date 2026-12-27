@@ -1,6 +1,45 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readingRows, literalMatches, groupGitEntries, isWorkbenchOverlay, clampWorkbenchWidth, defaultImageWorkbenchWidth, appendCommandOutput, commandOutput } from '../packages/ui/src/workbenchReading.ts';
+import { resolveWorkbenchLayout } from '../packages/ui/src/workbenchLayout.ts';
+
+const desktop = {
+  active: true, occupiedWidth: 324, sidebarWidth: 274, sidebarMinimum: 232,
+  preferredWidth: 420, autoWorkbench: true, imageWidth: null, imagePreview: false, expanded: false,
+};
+
+test('automatic pane sizing gives space back to chat, shrinking the workbench first', () => {
+  for (const [viewport, sidebar, chat, workbench] of [
+    [1440, 274, 696, 420], [1280, 274, 560, 396], [1204, 274, 560, 320],
+    [1180, 250, 560, 320], [1160, 232, 558, 320], [1101, 232, 499, 320],
+  ]) {
+    const layout = resolveWorkbenchLayout(viewport, desktop);
+    assert.equal(layout.overlay, false);
+    assert.equal(layout.occupiedWidth, 50 + sidebar);
+    assert.deepEqual([layout.sidebarWidth, viewport - layout.occupiedWidth - layout.width, layout.width], [sidebar, chat, workbench]);
+    assert.equal(layout.maximumWidth, clampWorkbenchWidth(viewport, viewport, layout.occupiedWidth));
+  }
+});
+
+test('manual sizes, overlays, image previews and inactive tools keep independent widths', () => {
+  const layout = (changes, viewport = 1160) => resolveWorkbenchLayout(viewport, { ...desktop, ...changes });
+  assert.equal(layout({ sidebarMinimum: 274 }).sidebarWidth, 274);
+  assert.equal(layout({ autoWorkbench: false }).width, 420);
+  assert.equal(layout({ autoWorkbench: false, preferredWidth: 490 }).width, 490);
+  assert.equal(layout({ imagePreview: true, imageWidth: 500 }).width, 500);
+  assert.equal(layout({ expanded: true }).width, 558);
+  assert.equal(layout({ active: false }).sidebarWidth, 274);
+  assert.equal(layout({ active: false }).width, 420);
+  assert.equal(layout({ occupiedWidth: 50, sidebarMinimum: 274 }).width, 420);
+  for (const viewport of [680, 1000, 1100]) {
+    const overlay = layout({}, viewport);
+    assert.equal(overlay.overlay, true);
+    assert.deepEqual([overlay.sidebarWidth, overlay.width], [274, 420]);
+  }
+  const fixed = layout({ sidebarWidth: 548, sidebarMinimum: 548, occupiedWidth: 598 });
+  assert.equal(fixed.overlay, true);
+  assert.equal(fixed.sidebarWidth, 548);
+});
 
 test('mixed patch sections, renames and truncation notices preserve correct old/new line numbers', () => {
   const text = '已暂存 / Staged\ndiff --git a/旧名 b/新名\nrename from 旧名\nrename to 新名\n--- a/旧名\n+++ b/新名\n@@ -3,2 +3,2 @@\n 相同\n-旧值\n+新值\n未暂存 / Unstaged\n@@ -7,0 +8,1 @@\n+追加\n… 仅显示前 1 MB 的差异 / Diff preview limited to the first 1 MB.\n';

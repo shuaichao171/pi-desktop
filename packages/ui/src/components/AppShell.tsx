@@ -73,9 +73,22 @@ function writeStoredPreference(key: string, value: string): void {
 	catch {}
 }
 
-function readSidebarWidth(): number {
-	const stored = Number(readStoredPreference('pi-desktop.sidebar-width'));
-	return Number.isFinite(stored) && stored >= MIN_SIDEBAR_WIDTH && stored <= MAX_SIDEBAR_WIDTH ? stored : DEFAULT_SIDEBAR_WIDTH;
+function usePanelWidth(key: string, minimum: number, fallback: number, maximum: number) {
+	const [width, setWidth] = useState(() => {
+		const stored = Number(readStoredPreference(key));
+		return Number.isFinite(stored) && stored >= minimum && stored <= maximum ? stored : fallback;
+	});
+	// Older versions wrote both default widths even without a resize. Mark an
+	// explicit choice at exactly that width so it survives the next launch.
+	const [automatic, setAutomatic] = useState(() => width === fallback && readStoredPreference(`${key}.fixed`) !== 'true');
+	function resize(value: number | null) {
+		const next = value === null ? fallback : Math.max(minimum, Math.min(maximum, value));
+		setWidth(next);
+		setAutomatic(value === null);
+		writeStoredPreference(key, String(next));
+		if (next === fallback) writeStoredPreference(`${key}.fixed`, String(value !== null));
+	}
+	return [width, automatic, resize] as const;
 }
 
 function readThemePreference(): ThemePreference {
@@ -129,7 +142,7 @@ export function AppShell() {
 	const [projectRevealRequest, setProjectRevealRequest] = useState(0);
 	const revealAddedProjects = () => { setMainView('chat'); showChatSidebar(); setFocusedChats(false); setProjectRevealRequest(value => value + 1); };
 	const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW_WINDOW_QUERY).matches);
-	const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
+	const [sidebarWidth, autoSidebar, setSidebarWidth] = usePanelWidth('pi-desktop.sidebar-width', MIN_SIDEBAR_WIDTH, DEFAULT_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
 	const [sidebarResizing, setSidebarResizing] = useState(false);
 	const [themePreference, setThemePreferenceLocal] = useState<ThemePreference>(readThemePreference);
 	const [colorPreferences, setColorPreferencesLocal] = useState(readColorPreferences);
@@ -193,10 +206,7 @@ export function AppShell() {
 	// 工作台按首次打开挂载：未打开时文件树/Git 图/终端连同组件代码都不进启动渲染，
 	// 挂载一次后常驻（关闭仅隐藏，终端状态、宽度与 tab 不重置）。
 	const [workbenchMounted, setWorkbenchMounted] = useState(false);
-	const [workbenchWidth, setWorkbenchWidth] = useState(() => {
-		const value = Number(readStoredPreference('pi-desktop.workbench-width'));
-		return Number.isFinite(value) && value >= 320 && value <= 800 ? value : 420;
-	});
+	const [workbenchWidth, autoWorkbench, setWorkbenchWidth] = usePanelWidth('pi-desktop.workbench-width', 320, 420, 800);
 	const [workbenchResizing, setWorkbenchResizing] = useState(false);
 	useEffect(() => { installResultFilePressRescue(); installInputModality(); }, []);
 	useEffect(() => preloadLazySurfaces(), []);
@@ -229,7 +239,6 @@ export function AppShell() {
 		// conversation; chime like a finished task without stealing the view.
 		if (!previous && anyExtensionRequestPending && !document.hasFocus()) void playTaskNotificationSound();
 	}, [anyExtensionRequestPending]);
-	useEffect(() => { if (!paiMode) writeStoredPreference('pi-desktop.workbench-width', String(workbenchWidth)); }, [paiMode, workbenchWidth]);
 	useEffect(() => { if (!paiMode && workbenchImageWidth !== null) writeStoredPreference('pi-desktop.workbench-image-width', String(workbenchImageWidth)); }, [paiMode, workbenchImageWidth]);
 	useEffect(() => { if (workbenchOpen && narrow) setSidebarDrawer(null); }, [workbenchOpen, narrow]);
 	// 打开、文件定位或终端请求任一到达即挂载工作台，让 openRequest/terminalRequest
@@ -420,10 +429,6 @@ export function AppShell() {
 	}, [colorPreferences]);
 
 	useEffect(() => {
-		if (!paiMode) writeStoredPreference('pi-desktop.sidebar-width', String(sidebarWidth));
-	}, [paiMode, sidebarWidth]);
-
-	useEffect(() => {
 		if (sidebarOpen && !narrow) return;
 		resizeStart.current = null;
 		setSidebarResizing(false);
@@ -520,9 +525,9 @@ export function AppShell() {
 		{ id: 'workbench', label: t('app.openWorkbench'), icon: 'panelRight', keywords: 'files git terminal workbench 文件 工作台', run: () => { setMainView('chat'); setWorkbenchOpen(true); } },
 	];
 
-	function startResize(event: PointerEvent<HTMLDivElement>): void {
+	function startResize(event: PointerEvent<HTMLDivElement>, width: number): void {
 		if (event.button !== 0) return;
-		resizeStart.current = { x: event.clientX, width: sidebarWidth };
+		resizeStart.current = { x: event.clientX, width };
 		setSidebarResizing(true);
 		event.currentTarget.setPointerCapture(event.pointerId);
 		event.preventDefault();
@@ -531,7 +536,7 @@ export function AppShell() {
 	function moveResize(event: PointerEvent<HTMLDivElement>): void {
 		if (!resizeStart.current) return;
 		const width = resizeStart.current.width + event.clientX - resizeStart.current.x;
-		setSidebarWidth(Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, width)));
+		setSidebarWidth(width);
 	}
 
 	function stopResize(event: PointerEvent<HTMLDivElement>): void {
@@ -651,7 +656,11 @@ export function AppShell() {
 	return (
 		<ExtensionDialogHost chatVisible={mainView === 'chat'} notificationTarget={notificationTarget} globalNotices={MAIN_GLOBAL_NOTICES}>
 		<WorkbenchSubagentsProvider visible={workbenchOpen && mainView === 'chat' && workbenchTab === 'subagents'} onOpen={() => openWorkbenchTab('subagents')} onClose={closeWorkbench}>
-		<WorkbenchLayout className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}`} sidebarWidth={sidebarWidth} occupiedWidth={workbenchOccupiedWidth} preferredWidth={workbenchWidth} imageWidth={workbenchImageWidth} imagePreview={workbenchImagePreview} expanded={workbenchExpanded} active={workbenchOpen && mainView === 'chat'} onOverlayChange={setWorkbenchOverlay}>
+		<WorkbenchLayout className={`pd-app-shell flex${isWindows ? ' is-frameless' : ''}${settingsOpen ? ' is-settings-open' : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}${workbenchResizing ? ' is-workbench-resizing' : ''}`}
+			sidebarWidth={sidebarWidth} sidebarMinimum={autoSidebar && chatSidebarOpen && !narrow ? MIN_SIDEBAR_WIDTH : sidebarWidth}
+			occupiedWidth={workbenchOccupiedWidth} preferredWidth={workbenchWidth} autoWorkbench={autoWorkbench}
+			imageWidth={workbenchImageWidth} imagePreview={workbenchImagePreview} expanded={workbenchExpanded}
+			active={workbenchOpen && mainView === 'chat'} onOverlayChange={setWorkbenchOverlay}>
 			{!paneMode && !paiMode && <CcSwitchImportReceiver />}
 			<LoadedSessionSwitcher enabled={loadedSessionsVisible} onNavigate={() => setMainView('chat')} />
 			<TopBar mainView={mainView} sidebarOpen={sidebarOpen} sidebarAvailable onToggleSidebar={toggleSidebar} onNewSession={startNewSession} navigationPending={navigationPending} history={history} searchOpen={searchOpen} searchButtonRef={searchButtonRef} onOpenSearch={() => setSearchOpen(true)} isWindows={isWindows} />
@@ -681,11 +690,18 @@ export function AppShell() {
 					sessionsActive={mainView === 'chat'}
 					onOpenTerminal={() => { openActivityView('chat'); setWorkbenchOpen(true); setTerminalRequest(value => value + 1); }}
 				/>
-			{!narrow && chatSidebarOpen && <div className="pd-sidebar-resize" role="separator" aria-label={t('app.resizeSidebar')} aria-orientation="vertical" aria-valuemin={MIN_SIDEBAR_WIDTH} aria-valuemax={MAX_SIDEBAR_WIDTH} aria-valuenow={sidebarWidth} tabIndex={0} onPointerDown={startResize} onPointerMove={moveResize} onPointerUp={stopResize} onPointerCancel={stopResize} onLostPointerCapture={stopResize} onKeyDown={(event) => {
-				if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-				event.preventDefault();
-				setSidebarWidth((value) => Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, value + (event.key === 'ArrowRight' ? 16 : -16))));
-			}} />}
+			{!narrow && chatSidebarOpen && <WorkbenchLayoutContent>{layout => (
+				<div className="pd-sidebar-resize" role="separator" aria-label={t('app.resizeSidebar')} aria-orientation="vertical"
+					aria-valuemin={MIN_SIDEBAR_WIDTH} aria-valuemax={MAX_SIDEBAR_WIDTH} aria-valuenow={layout.sidebarWidth} tabIndex={0}
+					title={t('app.resetPanelWidth')} onDoubleClick={() => setSidebarWidth(null)}
+					onPointerDown={event => startResize(event, layout.sidebarWidth)} onPointerMove={moveResize} onPointerUp={stopResize} onPointerCancel={stopResize} onLostPointerCapture={stopResize}
+					onKeyDown={event => {
+						if (event.key === 'Enter') { event.preventDefault(); setSidebarWidth(null); return; }
+						if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+						event.preventDefault();
+						setSidebarWidth(layout.sidebarWidth + (event.key === 'ArrowRight' ? 16 : -16));
+					}} />
+			)}</WorkbenchLayoutContent>}
 			<div className="pd-main-view">
 			<div className="pd-chat-view-host" hidden={mainView !== 'chat'} inert={mainView !== 'chat'}><ConversationSummaryProvider workbenchOpen={workbenchOpen} workbenchOverlay={workbenchOverlay}><ConversationHeader cwd={displayConversationCwd} title={currentTitle} sessionPath={conversationPath} branches={branchCount} onOpenCommit={() => setCommitOpen(true)} workbenchOpen={workbenchOpen} onToggleWorkbench={() => setWorkbenchOpen((value) => !value)} workbenchToggleRef={workbenchToggleRef} onOpenChanges={() => openWorkbenchTab('git')} sideChats={sideChats} onOpenSideChat={openSideChat} onOpenTerminal={() => openWorkbenchTab('terminal')} onOpenMcpSettings={() => { setSidebarDrawer(null); setSettingsInitialPage('mcp'); setSettingsOpen(true); }} onOpenPlugins={() => openActivityView('plugins')} /><ScopedErrorBoundary scope="conversation" resetKeys={[conversationCwd, conversationId, conversationPath]}><ChatView onOpenModelManagement={openModelManagement} searchTarget={searchMessageTarget} navigationError={navigation.error} /></ScopedErrorBoundary><SplitDropZone /></ConversationSummaryProvider></div>
 			<SessionDragGhost />
@@ -707,7 +723,21 @@ export function AppShell() {
 			<button type="button" className={`pd-workbench-scrim${layout.overlay && workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-label={t('app.closeWorkbench')} aria-hidden={!layout.overlay || !workbenchOpen || mainView !== 'chat'} inert={!layout.overlay || !workbenchOpen || mainView !== 'chat'} tabIndex={-1} onClick={closeWorkbench} />
 			{/* Reserve the tab width during the lazy import so releasing the summary
 			    and opening tabs remain one layout change on their first use too. */}
-			<ScopedErrorBoundary scope="workbench" resetKeys={[workbenchRequest?.cwd, workbenchRequest?.requestId]}>{workbenchMounted && <Suspense fallback={<aside className={`pd-workbench${workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-hidden="true" inert />}><WorkbenchSidePane open={workbenchOpen && mainView === 'chat'} modal={layout.overlay && !settingsOpen && !searchOpen} suspended={settingsOpen || searchOpen || commitOpen || Boolean(windowClosePrompt) || (narrow && sidebarOpen)} width={layout.width} maximumWidth={layout.maximumWidth} expanded={workbenchExpanded} onToggleExpanded={() => setWorkbenchExpanded((value) => !value)} onWidthChange={value => { setWorkbenchExpanded(false); const next = clampWorkbenchWidth(value, layout.viewportWidth, layout.occupiedWidth, layout.maximumWidth); if (workbenchImagePreview) setWorkbenchImageWidth(next); else setWorkbenchWidth(next); }} onResizing={setWorkbenchResizing} onClose={closeWorkbench} openRequest={workbenchRequest} terminalRequest={terminalRequest} tabRequest={workbenchTabRequest} onTabChange={setWorkbenchTab} onImagePreviewChange={setWorkbenchImagePreview} sideChatRequest={sideChatRequest} sideChats={sideChats} onOpenSideChat={openSideChat} /></Suspense>}</ScopedErrorBoundary>
+			<ScopedErrorBoundary scope="workbench" resetKeys={[workbenchRequest?.cwd, workbenchRequest?.requestId]}>{workbenchMounted && <Suspense fallback={<aside className={`pd-workbench${workbenchOpen && mainView === 'chat' ? ' is-open' : ''}`} aria-hidden="true" inert />}><WorkbenchSidePane open={workbenchOpen && mainView === 'chat'} modal={layout.overlay && !settingsOpen && !searchOpen} suspended={settingsOpen || searchOpen || commitOpen || Boolean(windowClosePrompt) || (narrow && sidebarOpen)} width={layout.width} maximumWidth={layout.maximumWidth} expanded={workbenchExpanded} onToggleExpanded={() => setWorkbenchExpanded((value) => !value)}
+				onWidthChange={value => {
+					setWorkbenchExpanded(false);
+					const next = clampWorkbenchWidth(value, layout.viewportWidth, layout.occupiedWidth, layout.maximumWidth);
+					if (workbenchImagePreview) setWorkbenchImageWidth(next);
+					else setWorkbenchWidth(next);
+				}}
+				onResetWidth={() => {
+					setWorkbenchExpanded(false);
+					if (workbenchImagePreview) {
+						setWorkbenchImageWidth(null);
+						writeStoredPreference('pi-desktop.workbench-image-width', '');
+					} else setWorkbenchWidth(null);
+				}}
+				onResizing={setWorkbenchResizing} onClose={closeWorkbench} openRequest={workbenchRequest} terminalRequest={terminalRequest} tabRequest={workbenchTabRequest} onTabChange={setWorkbenchTab} onImagePreviewChange={setWorkbenchImagePreview} sideChatRequest={sideChatRequest} sideChats={sideChats} onOpenSideChat={openSideChat} /></Suspense>}</ScopedErrorBoundary>
 			</>}</WorkbenchLayoutContent>
 			</div>
 			{commitOpen && mainView === 'chat' && <Suspense fallback={null}><ChatCommitDialog onClose={() => setCommitOpen(false)} /></Suspense>}

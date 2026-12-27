@@ -407,8 +407,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const sectionKeys: RegionId[] = ['recent-projects', 'project-groups', 'ungrouped-projects', 'unassigned-sessions'];
 	const regionVisible = (id: SidebarSectionId) => isSidebarSectionVisible(id, sectionLayout);
 	const visibleSectionKeys = sectionKeys.filter(id => regionVisible(id) && (id !== 'recent-projects' || recentProjects.length > 0));
-	// Empty sections retain their headings and add actions. Opening the single
-	// hint row is local to this panel and must never overwrite a saved height.
+	// Opening a hint row is local to this panel and must never overwrite a saved height.
 	const filtered = preferences.filter !== 'all';
 	const [openHints, setOpenHints] = useState<RegionId[]>([]);
 	const emptyRegion = {
@@ -419,6 +418,15 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	};
 	const autoFold = (id: RegionId) => emptyRegion[id] && !(id === 'unassigned-sessions' && (loadingSessions || filtered));
 	const regionCollapsed = (id: RegionId) => sectionLayout.collapsed.includes(id) || (autoFold(id) && !openHints.includes(id));
+	// In a single-project workspace the only recent shortcut can repeat the
+	// project directly below it. Keep the shortcut if that list is not visible.
+	const singleProject = projectPaths.length === 1 && regionVisible('ungrouped-projects') && projectOrganization.ungrouped.length === 1;
+	const duplicateRecent = singleProject && !regionCollapsed('ungrouped-projects') && recentProjects.length === 1
+		&& recentProjects[0]?.workspace === currentProject && !regionCollapsed('recent-projects');
+	// Share the project toolbar until the first group is created. A new profile
+	// without a project still has all its empty-state hints and buttons.
+	const inlineNewGroup = singleProject && regionVisible('project-groups') && emptyRegion['project-groups']
+		&& !openHints.includes('project-groups') && !sectionLayout.collapsed.includes('project-groups');
 	const allExpanded = visibleSectionKeys.length > 0 && visibleSectionKeys.every(key => !regionCollapsed(key));
 	const resizableRegions = visibleSectionKeys.filter(id => id !== 'recent-projects' && !emptyRegion[id] && !regionCollapsed(id));
 
@@ -1306,6 +1314,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		</section>;
 	}
 	const iconButton = (label: string, icon: Parameters<typeof Icon>[0]['name'], onClick: (element: HTMLButtonElement) => void, extra: { disabled?: boolean; active?: boolean; expanded?: boolean; dot?: boolean } = {}) => <HoverTooltip title={label}><button type="button" className={`pd-icon-button${extra.active ? ' is-active' : ''}${extra.dot ? ' has-dot' : ''}`} aria-label={label} disabled={extra.disabled} aria-pressed={extra.active === undefined ? undefined : extra.active} aria-expanded={extra.expanded} onClick={(event) => onClick(event.currentTarget)}><Icon name={icon} width="15" height="15" /></button></HoverTooltip>;
+	const newGroupAction = iconButton(t('sidebar.newGroup'), 'layers', () => setCreatingProjectGroup(value => !value), { disabled: pending, expanded: creatingProjectGroup });
 	function clearSubmenuTimer() {
 		if (submenuTimer.current) { clearTimeout(submenuTimer.current); submenuTimer.current = null; }
 	}
@@ -1545,8 +1554,8 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 		</div> : focusedChats ? <SidebarPriorities items={priorities} currentPath={alternateViewOpen ? null : sessionPath} filter={priorityFilter} loading={loadingSessions} projectNameFor={loadedProjectName} onOpen={openSession} onBack={() => onFocusedChatsChange?.(false)} onOptions={anchor => setPopup({ kind: 'filter', anchor })} errors={workspacePaths.map(workspace => workspaceRequests[workspace]?.phase === 'error' ? <div key={workspace} className="pd-workspace-list-error" role="alert"><strong>{projectDisplayName(workspace)} · {copy.loadFailed}</strong><p>{workspaceRequests[workspace]?.error}</p><button type="button" onClick={() => void refreshWorkspaceSessions(workspace)}>{copy.retry}</button></div> : null)} /> : <div className="pd-sidebar-regions" ref={scrollRef}>
 			{bridge?.loadSession && regionVisible('loaded-sessions') && <LoadedSessionsRegion titleFor={loadedTitle} projectNameFor={loadedProjectName} indicatorFor={loadedIndicator} onNavigate={onNavigate} onMenu={(row, anchor, point) => setPopup({ kind: 'loaded-session', workspace: row.cwd, path: row.path, anchor, point })} onRegionMenu={(anchor, point) => { setPopup({ kind: 'region', regionId: 'loaded-sessions', title: t('loaded.title'), anchor, trigger: anchor, point }); }} />}
 			{(loadingSessions) && sessions.length > 0 && <div className="pd-session-loading-hint" role="status"><Icon name="loader" className="pd-session-spinner" width="14" height="14" />{t('sidebar.refreshing')}</div>}
-			{visibleSectionKeys.includes('recent-projects') && region('recent-projects', t('sidebar.recentProjects'), recentProjects.map(renderRecentProject), { hint: t('sidebar.recentProjectsHint') })}
-			{regionVisible('project-groups') && region('project-groups', t('sidebar.groups'), <>
+			{!duplicateRecent && visibleSectionKeys.includes('recent-projects') && region('recent-projects', t('sidebar.recentProjects'), recentProjects.map(renderRecentProject), { hint: t('sidebar.recentProjectsHint') })}
+			{!inlineNewGroup && regionVisible('project-groups') && region('project-groups', t('sidebar.groups'), <>
 				{projectOrganization.groups.map(group => {
 					const groupKey = `pgroup:${group.id}`;
 					const groupExpanded = !collapsed.has(groupKey);
@@ -1564,12 +1573,15 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 					</div>;
 				})}
 				{projectOrganization.groups.length === 0 && <div className="pd-session-empty pd-group-empty">{t('sidebar.emptyGroup')}</div>}
-			</>, { hint: t('sidebar.sectionGroupsHint'), actions: iconButton(t('sidebar.newGroup'), 'layers', () => setCreatingProjectGroup(value => !value), { disabled: pending }) })}
-			{regionVisible('project-groups') && (regionVisible('ungrouped-projects') ? resizer('project-groups', 'ungrouped-projects') : regionVisible('unassigned-sessions') ? resizer('project-groups', 'unassigned-sessions') : null)}
+			</>, { hint: t('sidebar.sectionGroupsHint'), actions: newGroupAction })}
+			{!inlineNewGroup && regionVisible('project-groups') && (regionVisible('ungrouped-projects') ? resizer('project-groups', 'ungrouped-projects') : regionVisible('unassigned-sessions') ? resizer('project-groups', 'unassigned-sessions') : null)}
 			{regionVisible('ungrouped-projects') && region('ungrouped-projects', t('sidebar.ungrouped'), <>
 				{projectOrganization.ungrouped.map((path, index) => <div key={path} data-project-path={path} style={{ '--pd-project-column': index % 2 + 1 } as CSSProperties}>{renderProject(path)}</div>)}
 				{!projectOrganization.ungrouped.length && <div className="pd-session-empty pd-group-empty">{t('sidebar.noProjects')}</div>}
-			</>, { hint: t('sidebar.sectionProjectsHint'), actions: iconButton(t('sidebar.newProject'), 'folderPlus', () => openProjectCreation(null), { disabled: !bridge || status === 'starting' || workspaceNavigationPending || navigating }) })}
+			</>, { hint: t('sidebar.sectionProjectsHint'), actions: <>
+				{inlineNewGroup && newGroupAction}
+				{iconButton(t('sidebar.newProject'), 'folderPlus', () => openProjectCreation(null), { disabled: !bridge || status === 'starting' || workspaceNavigationPending || navigating })}
+			</> })}
 			{regionVisible('ungrouped-projects') && regionVisible('unassigned-sessions') && resizer('ungrouped-projects', 'unassigned-sessions')}
 			{regionVisible('unassigned-sessions') && region('unassigned-sessions', t('sidebar.unassigned'), <>
 				{showUnsaved && !currentProject && unsaved()}

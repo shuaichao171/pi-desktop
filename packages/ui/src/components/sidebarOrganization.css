@@ -197,6 +197,14 @@ body.pd-sidebar-dragging * { cursor: grabbing !important; }
 /* Follow the rendered width, including a viewport-constrained drawer or peek.
    The final ~68px of the 548px sidebar allows two columns of projects/sessions. */
 .pd-sidebar { container: project-sidebar / inline-size; }
+/* Keep the status slot and the ellipsis aligned as the sidebar gets narrower. */
+@container project-sidebar (max-width: 280px) {
+	.pd-sidebar-region .pd-sidebar-group-content { margin-left: 8px; }
+	.pd-sidebar-region .pd-sidebar-project-subgroup .pd-sidebar-group-content { margin-left: 18px; }
+	.pd-sidebar-region .pd-sidebar-group-content :is(.pd-session-row, .pd-session-more) { padding-left: 4px; gap: 5px; }
+	.pd-sidebar-region .pd-sidebar-group-content .pd-session-leading,
+	.pd-sidebar-region .pd-sidebar-group-content .pd-session-more::before { flex-basis: 15px; }
+}
 @container project-sidebar (min-width: 480px) {
 	.pd-sidebar-project-subgroup,
 	.pd-sidebar-region:is([data-region-id='ungrouped-projects'], [data-region-id='unassigned-sessions']) > .pd-sidebar-region-content {
@@ -263,11 +271,11 @@ body.pd-sidebar-dragging * { cursor: grabbing !important; }
 .pd-sidebar-region.is-empty > .pd-sidebar-region-content { flex: 0 0 auto; padding-bottom: 0; }
 .pd-sidebar-region.is-empty.is-drop-target { outline: 1px dashed var(--pd-brand); outline-offset: -2px; }
 .pd-sidebar-region + .pd-sidebar-region { border-top: 1px solid var(--pd-sidebar-surface); }
-.pd-sidebar-region-heading { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: 6px; padding: 0 6px; border: 0; background: transparent; color: var(--pd-text-subtle); font-size: var(--pd-font-caption); font-weight: var(--pd-weight-medium); text-align: left; }
+.pd-sidebar-region-heading { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: 6px; padding: 0 6px; border: 0; background: transparent; color: var(--pd-text-subtle); font-size: var(--pd-font-sm); font-weight: var(--pd-weight-medium); text-align: left; }
 .pd-sidebar-region-heading-row { display: flex; flex: 0 0 24px; align-items: center; padding: 0 8px; }
 .pd-sidebar-region-heading-row:hover, .pd-sidebar-region-heading-row:focus-within { background: var(--pd-sidebar-hover); }
 .pd-sidebar-region-heading-row:hover .pd-sidebar-region-heading, .pd-sidebar-region-heading-row:focus-within .pd-sidebar-region-heading { color: var(--pd-text); }
-.pd-sidebar-region-heading-actions { display: flex; flex: 0 0 auto; align-items: center; }
+.pd-sidebar-region-heading-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 3px; }
 .pd-sidebar-region-heading-actions .pd-icon-button { width: 20px; height: 20px; opacity: 0.7; }
 .pd-sidebar-region-heading-row:hover .pd-sidebar-region-heading-actions .pd-icon-button, .pd-sidebar-region-heading-actions .pd-icon-button:focus-visible { opacity: 1; }
 /* The heading row and icon buttons share --pd-sidebar-hover as their resting
@@ -322,12 +330,12 @@ body.pd-sidebar-dragging * { cursor: grabbing !important; }
 .pd-recent-project-name, .pd-recent-project-parent { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pd-recent-project-name { font-weight: var(--pd-weight-medium); }
 .pd-recent-project-parent { max-width: 40%; color: var(--pd-text-weak); font-size: var(--pd-font-xs); }
-.pd-recent-project .pd-session-time, .pd-recent-project-current { flex: none; margin-left: auto; font-size: var(--pd-font-xs); }
+.pd-recent-project .pd-session-time, .pd-recent-project-current { flex: none; margin-left: auto; min-width: 18px; text-align: right; font-size: var(--pd-font-xs); }
 .pd-recent-project > [aria-current='true'] > svg, .pd-recent-project-current { color: var(--pd-brand); }
 .pd-recent-project > .pd-icon-button { position: absolute; right: 2px; width: 20px; height: 20px; opacity: 0; }
 .pd-recent-project:is(:hover, :has(:focus-visible)) > .pd-icon-button { opacity: 1; }
-.pd-recent-project:is(:hover, :has(:focus-visible)) > [data-recent-project] { padding-right: 26px; }
-.pd-recent-project:is(:hover, :has(:focus-visible)) :is(.pd-session-time, .pd-recent-project-current) { display: none; }
+.pd-recent-project > [data-recent-project]:not(:has(.pd-session-time, .pd-recent-project-current)) { padding-right: 26px; }
+.pd-recent-project:is(:hover, :has(:focus-visible)) :is(.pd-session-time, .pd-recent-project-current) { visibility: hidden; }
 @container project-sidebar (min-width: 480px) {
 	.pd-recent-projects > .pd-sidebar-region-content { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 8px; }
 }

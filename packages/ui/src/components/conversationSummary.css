@@ -287,7 +287,11 @@
 	min-height: 0;
 }
 .pd-conversation-surface:has(> .pd-summary-dock[data-animate='true']) { transition: --pd-summary-inset var(--pd-summary-motion); }
-.pd-conversation-surface:has(> .pd-summary-dock:not([hidden])) { --pd-summary-inset: var(--pd-summary-width); }
+/* Match SUMMARY_DOCK_MIN_WIDTH immediately, before ResizeObserver hides the
+   dock. A frame of stale padding would remeasure virtual rows at the wrong width. */
+@container pane (width >= 1096px) {
+	.pd-conversation-surface:has(> .pd-summary-dock:not([hidden])) { --pd-summary-inset: var(--pd-summary-width); }
+}
 .pd-conversation-surface > .pd-conversation-body { min-width: 0; }
 .pd-conversation-surface .pd-transcript { padding-right: var(--pd-summary-inset); }
 .pd-conversation-footer { display: flex; flex: 0 0 auto; flex-direction: column; min-width: 0; padding-right: var(--pd-summary-inset, 0px); }

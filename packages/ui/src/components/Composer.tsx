@@ -199,6 +199,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 	const showStop = (busy || childWork) && !hasContent;
 	const stopLabel = childWork ? 'composer.stopTaskTree' : 'composer.stopTitle';
 	const primaryActionLabel = t(showStop ? stopping ? 'composer.stopping' : stopLabel : 'composer.send');
+	const retryLabel = t(retrying ? 'composer.retryingConnection' : 'composer.retryConnection');
 	const canSubmit = hasContent && attachments.length <= MAX_ATTACHMENTS && !sending && attachmentJobs.length === 0 && !restoringDraft && !unavailable && status !== 'error' && !missingAttachments.length;
 	const slashCatalogKey = JSON.stringify([cwd, sessionId]);
 	const slashOpen = slashTrigger !== null;
@@ -965,8 +966,10 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 					))}</div>}
 					<textarea ref={textareaRef} value={text} rows={2} placeholder={suggestion ?? placeholder} aria-label={t('composer.messageLabel')} aria-description={suggestion ? t('composer.suggestionHint') : undefined} data-suggestion={suggestion ? 'true' : undefined} disabled={inputLocked} onChange={(event) => { changeText(event.target.value); syncCompletions(event.target.value, event.target.selectionStart, event.target.selectionEnd); }} onSelect={(event) => syncCompletions(event.currentTarget.value, event.currentTarget.selectionStart, event.currentTarget.selectionEnd)} onCompositionStart={() => { composingRef.current = true; setContextPicker(null); setSlashTrigger(null); }} onCompositionEnd={(event) => { composingRef.current = false; syncCompletions(event.currentTarget.value, event.currentTarget.selectionStart, event.currentTarget.selectionEnd); }} onKeyDown={onKeyDown} onPaste={onPaste} />
 					{suggestion && <button type="button" className="pd-next-suggestion-accept" onMouseDown={(event) => event.preventDefault()} onClick={acceptSuggestion} aria-label={t('composer.suggestionAccept')} title={t('composer.suggestionHint')}><kbd>Tab</kbd><span>{t('composer.suggestionUse')}</span></button>}
+					<div className="pd-composer-quotes">
+						{quotes.filter((item) => item.key === draftKey && text.includes(item.block)).map((item, index) => <button type="button" className="pd-quote-chip" key={`${item.source}:${index}`} onClick={() => { changeText(textRef.current.replace(item.block, '')); setQuotes((items) => items.filter((entry) => entry !== item)); }} aria-label={`${c('removeQuote')}: ${item.source}`}><span>{item.source}</span> ×</button>)}
+					</div>
 					<div className="pd-composer-toolbar">
-						{quotes.filter((item) => item.key === draftKey && text.includes(item.block)).map((item, index) => <button type="button" className="pd-quote-chip" key={`${item.source}:${index}`} onClick={() => { changeText(textRef.current.replace(item.block, '')); setQuotes((items) => items.filter((entry) => entry !== item)); }} aria-label={c('removeQuote')}>{item.source} ×</button>)}
 						<div className="pd-composer-meta">
 							<input ref={fileInputRef} type="file" multiple className="pd-composer-file-input" tabIndex={-1} aria-hidden="true" onChange={onFileChange} />
 							<HoverTooltip title={t('composer.contextAddTitle')} shortcut="@"><button ref={contextButtonRef} type="button" className="pd-composer-add-attachment" onMouseDown={(event) => event.preventDefault()} onClick={() => { closeSlash(); setContextPicker((current) => current?.mode === 'menu' ? null : { mode: 'menu' }); }} disabled={contextUnavailable || attaching || restoringDraft || attachments.length >= MAX_ATTACHMENTS} aria-label={t('composer.contextAddTitle')} aria-haspopup="dialog" aria-expanded={contextPicker !== null}><Icon name="plus" width="16" height="16" /></button></HoverTooltip>
@@ -974,7 +977,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 						<div className="pd-composer-actions">
 							<ComposerControls onOpenModelManagement={onOpenModelManagement} hasImages={attachments.some((item) => item.kind === 'image')} onExplore={() => setMetricsOpen(true)} />
 							{status === 'error' || retrying
-								? <button type="button" className="pd-send-button pd-composer-retry" onClick={() => void retryConnection()} disabled={retrying}><Icon name="refresh" width="15" height="15" /><span>{t(retrying ? 'composer.retryingConnection' : 'composer.retryConnection')}</span></button>
+								? <button type="button" className="pd-send-button pd-composer-retry" onClick={() => void retryConnection()} disabled={retrying} aria-label={retryLabel} title={retryLabel}><Icon name="refresh" width="15" height="15" /><span>{retryLabel}</span></button>
 								: <button type="button" className="pd-send-button" data-action={showStop ? 'stop' : 'send'} onClick={() => void (showStop ? stopCurrentTask() : submit())} disabled={showStop ? stopping || navigating && !sessionPreparation : !canSubmit} title={!showStop && unavailable && hasContent ? t('composer.connecting') : undefined} aria-label={primaryActionLabel} aria-busy={showStop ? stopping : sending}><Icon name={showStop ? 'square' : 'arrowUp'} width="16" height="16" /></button>}
 						</div>
 					</div>

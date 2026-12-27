@@ -1,5 +1,10 @@
 // node tests/fixtures/model-settings/run.mjs --run --scenario=../ui-polish/compact-chat.mjs --theme=light
 function installConversation() {
+  // Pin the former default split to exercise the original 360px stress case.
+  for (const [panel, width] of [['sidebar', '274'], ['workbench', '420']]) {
+    localStorage.setItem('pi-desktop.' + panel + '-width', width);
+    localStorage.setItem('pi-desktop.' + panel + '-width.fixed', 'true');
+  }
   const { snapshot } = window.__modelReview;
   const now = Date.now(), title = '首页加载速度';
   const answer = [

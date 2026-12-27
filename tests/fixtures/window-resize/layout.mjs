@@ -62,8 +62,17 @@ export default async function windowResizeLayout(review) {
     const row=[...t.querySelectorAll('[data-message-id]')].find(e=>e.getBoundingClientRect().top>=top && e.getBoundingClientRect().top<top+250);
     if(!row) throw new Error('No visible reading anchor');
     window.__layoutAnchor={ id:row.dataset.messageId, offset:row.getBoundingClientRect().top-top };
+    // The summary releases 300px as the host shrinks by 240px. Even the first
+    // resize frame must not measure the virtualized transcript at a smaller width.
+    const list = t.querySelector('.pd-message-list');
+    window.__listWidths = [list.clientWidth];
+    window.__listObserver = new ResizeObserver(() => window.__listWidths.push(list.clientWidth));
+    window.__listObserver.observe(list);
   })()`);
   await review.viewport(1200, 1000);
+  await review.waitFor('window.__listWidths.at(-1) > window.__listWidths[0]');
+  await review.evaluate('window.__listObserver.disconnect()');
+  await review.assert('Math.min(...window.__listWidths) >= window.__listWidths[0] - 1', 'Releasing the summary avoids an intermediate narrow frame');
   await review.waitFor(`(() => { const a=window.__layoutAnchor, row=document.querySelector('[data-message-id="'+a.id+'"]'), t=document.querySelector('.pd-transcript'); return !!row && Math.abs(row.getBoundingClientRect().top-t.getBoundingClientRect().top-a.offset)<8 && t.scrollHeight-t.scrollTop-t.clientHeight>200; })()`);
   await review.screenshot('resize-reading-anchor');
 

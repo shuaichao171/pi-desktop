@@ -5,18 +5,16 @@ const WorkbenchLayoutContext = createContext<WorkbenchLayoutValue | null>(null);
 
 /**
  * Keep pixel-by-pixel window sizing below AppShell. Its conversation, sidebar
- * and page children retain their element identities while this shell's CSS and
- * the workbench consumer follow every width change immediately.
+ * and page children retain their element identities while the shell's CSS,
+ * separators and workbench follow every width change immediately.
  */
 export function WorkbenchLayout({ children, className, sidebarWidth, active, onOverlayChange, ...preferences }: WorkbenchLayoutPreferences & {
 	children: ReactNode;
 	className: string;
-	sidebarWidth: number;
-	active: boolean;
 	onOverlayChange(overlay: boolean): void;
 }) {
 	const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
-	const { occupiedWidth, preferredWidth, imageWidth, imagePreview, expanded } = preferences;
+	const { occupiedWidth, sidebarMinimum, preferredWidth, autoWorkbench, imageWidth, imagePreview, expanded } = preferences;
 	useLayoutEffect(() => {
 		const resize = () => {
 			const next = window.innerWidth;
@@ -30,18 +28,18 @@ export function WorkbenchLayout({ children, className, sidebarWidth, active, onO
 		return () => window.removeEventListener('resize', resize);
 	}, [active, occupiedWidth]);
 	const layout = useMemo(() => resolveWorkbenchLayout(viewportWidth, {
-		occupiedWidth, preferredWidth, imageWidth, imagePreview, expanded,
-	}), [viewportWidth, occupiedWidth, preferredWidth, imageWidth, imagePreview, expanded]);
+		active, occupiedWidth, sidebarWidth, sidebarMinimum, preferredWidth, autoWorkbench, imageWidth, imagePreview, expanded,
+	}), [viewportWidth, active, occupiedWidth, sidebarWidth, sidebarMinimum, preferredWidth, autoWorkbench, imageWidth, imagePreview, expanded]);
 	// Native split panes need only the modal/docked transition, never every pixel.
 	useLayoutEffect(() => onOverlayChange(layout.overlay), [layout.overlay, onOverlayChange]);
 	return <WorkbenchLayoutContext.Provider value={layout}>
-		<div className={`${className}${layout.overlay ? ' is-workbench-overlay' : ''}`} style={{ '--pd-sidebar-width': `${sidebarWidth}px`, '--pd-workbench-width': `${layout.width}px` } as CSSProperties}>
+		<div className={`${className}${layout.overlay ? ' is-workbench-overlay' : ''}`} style={{ '--pd-sidebar-width': `${layout.sidebarWidth}px`, '--pd-workbench-width': `${layout.width}px` } as CSSProperties}>
 			{children}
 		</div>
 	</WorkbenchLayoutContext.Provider>;
 }
 
-/** Only the right-hand workbench consumes continuous viewport measurements. */
+/** Subscribe just the controls that need continuous viewport measurements. */
 export function WorkbenchLayoutContent({ children }: { children(layout: WorkbenchLayoutValue): ReactNode }) {
 	const layout = useContext(WorkbenchLayoutContext);
 	if (!layout) throw new Error('WorkbenchLayoutContent requires WorkbenchLayout');

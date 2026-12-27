@@ -30,8 +30,16 @@ export default async function sidebarHighlightScenarios(review) {
   await review.waitFor('document.querySelectorAll(".pd-session-item[data-session-path]").length >= 5');
   const idle = '.pd-session-item[data-session-path$="highlight-2.jsonl"]';
   const active = '.pd-session-item[data-session-path$="highlight-0.jsonl"]';
-  const rgb = selector => `(() => { const canvas = document.createElement('canvas').getContext('2d'); canvas.fillStyle = getComputedStyle(document.querySelector(${JSON.stringify(selector)})).backgroundColor; const match = canvas.fillStyle.match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/); return match ? [parseInt(match[1],16), parseInt(match[2],16), parseInt(match[3],16)] : null; })()`;
-    const lum = rgb => Math.round((rgb[0] + rgb[1] + rgb[2]) / 3);
+  // Chromium can serialize color-mix() as color(srgb ...) instead of hex.
+  const rgb = selector => `(() => {
+    const canvas = document.createElement('canvas').getContext('2d');
+    canvas.fillStyle = getComputedStyle(document.querySelector(${JSON.stringify(selector)})).backgroundColor;
+    canvas.fillRect(0, 0, 1, 1);
+    const [r, g, b, alpha] = canvas.getImageData(0, 0, 1, 1).data;
+    if (alpha !== 255) throw new Error('Expected an opaque row background');
+    return [r, g, b];
+  })()`;
+  const lum = rgb => Math.round((rgb[0] + rgb[1] + rgb[2]) / 3);
   const check = async (value, message) => { if (value !== true) throw new Error(`Scenario check failed: ${message} (got ${JSON.stringify(value)})`); };
   const measure = async theme => {
     await review.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
