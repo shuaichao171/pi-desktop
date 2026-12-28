@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, openSync, closeSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, openSync, closeSync, rmSync } from 'node:fs';
 import { tmpdir, uptime } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
-import { spawn } from 'node:child_process';
+import childProcess, { spawn } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -595,6 +596,100 @@ test('onChange hook tracks start, settle, delivery, adopt and prune in stable ch
 	assert.equal(snapshots.at(-1).find((item) => item.taskId === b.taskId)?.status, 'failed');
 	assert.deepEqual(snapshots.at(-1).map((item) => item.taskId), [a.taskId, b.taskId]);
 	manager.clear();
+});
+
+/** Control the OS probes independently of the real clock and never signal a real PID. */
+async function adoptWithProbes(t, fields = {}) {
+	const { manager } = await makeManager({ adoptPollMs: 100 });
+	const dir = mkdtempSync(join(tmpdir(), 'bgtask-identity-'));
+	const registryDir = join(dir, '.pi-desktop-background-tasks');
+	mkdirSync(registryDir);
+	const path = join(registryDir, 'session.json');
+	const record = {
+		taskId: 'bg-probe', sessionId: 'session', command: 'job', cwd: dir, pid: 4321,
+		logFile: join(registryDir, 'bg-probe.log'), startedAt: Date.now(), processStartedAt: Date.now(), status: 'running', ...fields,
+	};
+	writeFileSync(path, JSON.stringify([record]));
+	const { calls, hooks } = recorder();
+	const retries = [], kills = [];
+	const output = ms => process.platform === 'win32' ? String(ms) : new Date(ms).toISOString();
+	const sync = t.mock.method(childProcess, 'execFileSync', () => { throw new Error('probe timeout'); });
+	const probe = t.mock.method(childProcess, 'execFile', (_file, _args, _options, callback) => {
+		retries.push(ms => callback(null, ms === null ? '' : output(ms)));
+		return fakeChild();
+	});
+	const kill = t.mock.method(childProcess, 'spawn', (_file, args) => { kills.push(args); return fakeChild(); });
+	syncBuiltinESMExports();
+	const pidCheck = t.mock.method(process, 'kill', (pid, signal) => {
+		if (signal !== 0) kills.push(pid);
+		return true;
+	});
+	t.mock.timers.enable({ apis: ['setInterval'] });
+	t.after(() => {
+		manager.clear();
+		for (const mock of [sync, probe, kill]) mock.mock.restore();
+		syncBuiltinESMExports();
+		rmSync(dir, { recursive: true });
+	});
+	manager.attach(record.sessionId, hooks);
+	manager.adopt(record.sessionId, dir);
+	return {
+		manager, record, calls, retries, kills,
+		tick: () => t.mock.timers.tick(100),
+		saved: () => JSON.parse(readFileSync(path, 'utf8'))[0],
+		restoreStartTime: () => sync.mock.mockImplementation(() => output(record.processStartedAt)),
+		failNextPidCheck: code => pidCheck.mock.mockImplementationOnce(() => { throw Object.assign(new Error(code), { code }); }),
+	};
+}
+
+test('unverified adoption keeps the task running and retries until PID reuse is confirmed', async t => {
+	const { manager, record, calls, retries, kills, tick, saved } = await adoptWithProbes(t);
+	assert.deepEqual(manager.currentRecords(record.sessionId), [record]);
+	assert.equal(manager.stop(record.taskId), false);
+	tick();
+	tick();
+	assert.equal(retries.length, 1, 'a slow probe must not overlap the next poll');
+	retries.shift()(null);
+	assert.deepEqual(saved(), record);
+	assert.equal(manager.runningCount(record.sessionId), 1);
+	assert.deepEqual(kills, []);
+	assert.deepEqual(calls.prompts, []);
+	tick();
+	retries.shift()(record.processStartedAt + 60_000);
+	assert.equal(saved().status, 'completed');
+	assert.equal(saved().exitedOffline, true);
+	await waitFor(() => calls.prompts.length === 1, 'missing offline notification');
+	assert.deepEqual(kills, []);
+});
+
+test('a matching retry resumes PID-only polling and a failed stop probe re-arms verification without killing', async t => {
+	const { manager, record, retries, kills, tick, saved, restoreStartTime } = await adoptWithProbes(t);
+	tick();
+	assert.equal(retries.length, 1);
+	retries.shift()(record.processStartedAt);
+	tick();
+	assert.equal(retries.length, 0);
+	assert.equal(manager.stop(record.taskId), false);
+	assert.deepEqual(kills, []);
+	assert.deepEqual(saved(), record);
+	tick();
+	assert.equal(retries.length, 1);
+	retries.shift()(record.processStartedAt);
+	assert.deepEqual(kills, [], 'verification alone must not replay a rejected stop');
+	restoreStartTime();
+	assert.equal(manager.stop(record.taskId), true);
+	assert.equal(kills.length, 1);
+});
+
+test('a legacy clock check stays pending through a transient PID error and settles on ESRCH', async t => {
+	const { tick, saved, failNextPidCheck } = await adoptWithProbes(t, { startedAt: 1, processStartedAt: undefined });
+	assert.equal(saved().status, 'running');
+	failNextPidCheck('EAGAIN');
+	tick();
+	assert.equal(saved().status, 'running');
+	failNextPidCheck('ESRCH');
+	tick();
+	assert.equal(saved().exitedOffline, true);
 });
 
 test('stopping a re-adopted live task settles as failed (not completed/exitedOffline)', async (t) => {

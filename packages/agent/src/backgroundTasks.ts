@@ -196,7 +196,8 @@ function recentWakes(entries: readonly HistoryEntry[]): Set<string> {
 	return ids;
 }
 
-export function isPidAlive(pid: number): boolean {
+/** Only ESRCH proves absence. Other probe errors may be transient. */
+export function isPidAlive(pid: number): boolean | null {
 	// pid <= 0 addresses process groups / every process (POSIX `kill -1`): never a real task.
 	if (!Number.isInteger(pid) || pid <= 0) return false;
 	try {
@@ -204,7 +205,9 @@ export function isPidAlive(pid: number): boolean {
 		return true;
 	} catch (error) {
 		// EPERM: process exists but is owned by another user — still alive.
-		return (error as NodeJS.ErrnoException).code === 'EPERM';
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === 'EPERM') return true;
+		return code === 'ESRCH' ? false : null;
 	}
 }
 
@@ -240,7 +243,7 @@ function processStartedAt(pid: number): number | null {
 	}
 }
 
-/** Async non-blocking probe of the OS process creation timestamp, used on launch to bind the PID. */
+/** Non-blocking creation time probe for launch and recovery retries. */
 function readProcessStartedAtAsync(pid: number, onResult: (startedAt: number | null) => void): void {
 	try {
 		const cmd = process.platform === 'win32'
@@ -271,24 +274,22 @@ const PROCESS_START_TOLERANCE_MS = 10_000;
 /** Tighter tolerance when comparing two OS-reported process start times for the same PID. */
 const PROCESS_IDENTITY_TOLERANCE_MS = 2_000;
 
-/**
- * True when the recorded task itself still runs. No task survives a reboot, and Windows
- * recycles PIDs rapidly within the same boot, so verify process start time whenever captured
- * so an unrelated process that reused the PID is never polled or killed.
- */
-export function isTaskProcessAlive(record: Pick<BackgroundTaskRecord, 'pid' | 'startedAt' | 'bootId' | 'processStartedAt'>): boolean {
-	if (!isPidAlive(record.pid)) return false;
+type TaskProcess = Pick<BackgroundTaskRecord, 'pid' | 'startedAt' | 'bootId' | 'processStartedAt'>;
+
+/** True permits a stop, false confirms exit or PID reuse, null requires another probe. */
+export function isTaskProcessAlive(record: TaskProcess, readStart = processStartedAt): boolean | null {
+	const alive = isPidAlive(record.pid);
+	if (alive !== true) return alive;
 	const bootId = currentBootId();
 	if (bootId && record.bootId && bootId !== record.bootId) return false;
-	if (typeof record.processStartedAt === 'number') {
-		const started = processStartedAt(record.pid);
-		return started !== null && Math.abs(started - record.processStartedAt) <= PROCESS_IDENTITY_TOLERANCE_MS;
-	}
-	if (bootId && record.bootId) return true;
-	if (!startedBeforeBoot(record.startedAt)) return true;
-	// Either a reboot or a clock correction. Asking the system is slow, but this is rare.
-	const started = processStartedAt(record.pid);
-	return started !== null && Math.abs(started - record.startedAt) <= PROCESS_START_TOLERANCE_MS;
+	// Legacy records only need the clock check when a reboot and a clock correction look alike.
+	const captured = record.processStartedAt;
+	if (typeof captured !== 'number' && ((bootId && record.bootId) || !startedBeforeBoot(record.startedAt))) return true;
+	const started = readStart(record.pid);
+	if (started === null) return null;
+	return typeof captured === 'number'
+		? Math.abs(started - captured) <= PROCESS_IDENTITY_TOLERANCE_MS
+		: Math.abs(started - record.startedAt) <= PROCESS_START_TOLERANCE_MS;
 }
 
 /** Read the last `maxChars` characters of a shell log (best effort). */
@@ -418,6 +419,8 @@ interface TrackedTask {
 	registered: boolean;
 	child?: ChildProcess;
 	pollTimer?: ReturnType<typeof setInterval>;
+	/** Keep polling but never signal an adopted PID until its identity can be verified. */
+	identityPending?: boolean;
 	stopPollTimer?: ReturnType<typeof setTimeout>;
 	deliverTimer?: ReturnType<typeof setTimeout>;
 	deliverStartedAt?: number;
@@ -704,20 +707,7 @@ export class BackgroundTaskManager {
 			const tracked: TrackedTask = { record, registryPath: path, registered: true };
 			this.tasks.set(record.taskId, tracked);
 			if (record.status === 'running') {
-				if (isTaskProcessAlive(record)) {
-					tracked.pollTimer = setInterval(() => {
-						if (!isPidAlive(record.pid)) {
-							void this.settle(
-								record.taskId,
-								null,
-								tracked.stopped ? (process.platform === 'win32' ? {} : { signal: 'SIGKILL' }) : { offline: true },
-							);
-						}
-					}, this.timing.adoptPollMs);
-					tracked.pollTimer.unref?.();
-				} else {
-					void this.settle(record.taskId, null, { offline: true });
-				}
+				this.watchAdopted(tracked);
 			} else if (!finished(record) && !record.notificationId) {
 				// Finished while the session was away: deliver now that hooks exist.
 				this.scheduleDelivery(record.taskId, 1000);
@@ -730,6 +720,41 @@ export class BackgroundTaskManager {
 		// Reconcile before exposing recovery controls for an input already in the transcript.
 		if (!this.delivering.has(sessionId)) for (const id of pendingIds) this.reconcile(sessionId, id, true);
 		if (changed) this.emitChange(sessionId);
+	}
+
+	private settleAdopted(tracked: TrackedTask): void {
+		const stopped = process.platform === 'win32' ? {} : { signal: 'SIGKILL' };
+		this.settle(tracked.record.taskId, null, tracked.stopped ? stopped : { offline: true });
+	}
+
+	private verifyAdopted(tracked: TrackedTask, readStart = processStartedAt): boolean | null {
+		const alive = isTaskProcessAlive(tracked.record, readStart);
+		tracked.identityPending = alive === null;
+		if (alive === false) this.settleAdopted(tracked);
+		return alive;
+	}
+
+	private watchAdopted(tracked: TrackedTask): void {
+		if (this.verifyAdopted(tracked) === false) return;
+		const { record } = tracked;
+		let probing = false;
+		tracked.pollTimer = setInterval(() => {
+			const alive = isPidAlive(record.pid);
+			if (alive === false) return this.settleAdopted(tracked);
+			if (alive === null) {
+				tracked.identityPending = true;
+				return;
+			}
+			if (!tracked.identityPending || probing) return;
+			// Retry only uncertain identities. A slow PowerShell/ps query must not block or overlap polls.
+			probing = true;
+			readProcessStartedAtAsync(record.pid, started => {
+				probing = false;
+				if (this.tasks.get(record.taskId) !== tracked || record.status !== 'running' || !tracked.identityPending) return;
+				this.verifyAdopted(tracked, () => started);
+			});
+		}, this.timing.adoptPollMs);
+		tracked.pollTimer.unref?.();
 	}
 
 	/** Drop finished, delivered records older than a day, with their log files (called on adopt). */
@@ -773,16 +798,13 @@ export class BackgroundTaskManager {
 		return true;
 	}
 
-	/** Kill a running task's process tree (user or model stop). Returns false when not running or outside `sessionId`. */
+	/** Kill a running task's process tree. Reject stops outside the session or with uncertain identity. */
 	stop(taskId: string, sessionId?: string): boolean {
 		const tracked = this.tasks.get(taskId);
 		if (!tracked || tracked.record.status !== 'running') return false;
 		if (sessionId !== undefined && tracked.record.sessionId !== sessionId) return false;
 		// Re-verify process identity for adopted tasks before killing so a recycled PID cannot be terminated.
-		if (!tracked.child && !isTaskProcessAlive(tracked.record)) {
-			void this.settle(taskId, null, { offline: true });
-			return false;
-		}
+		if (!tracked.child && this.verifyAdopted(tracked) !== true) return false;
 		tracked.stopped = true;
 		try {
 			if (process.platform === 'win32') {
@@ -798,11 +820,7 @@ export class BackgroundTaskManager {
 		if (!tracked.child && !tracked.stopPollTimer) {
 			const probe = (remaining: number) => {
 				if (tracked.record.status !== 'running') { tracked.stopPollTimer = undefined; return; }
-				if (!isPidAlive(tracked.record.pid)) {
-					tracked.stopPollTimer = undefined;
-					this.settle(taskId, null, process.platform === 'win32' ? {} : { signal: 'SIGKILL' });
-					return;
-				}
+				if (isPidAlive(tracked.record.pid) === false) return this.settleAdopted(tracked);
 				if (remaining <= 0) { tracked.stopPollTimer = undefined; return; }
 				tracked.stopPollTimer = setTimeout(() => probe(remaining - 1), 250);
 				tracked.stopPollTimer.unref?.();
