@@ -33,18 +33,18 @@ test('Antigravity /usage JSON: every model group keeps its own 5-hour and weekly
 	]);
 	assert.equal(antigravityQuotaWindows({ command: { name: 'model', data: {} } }), null);
 	assert.equal(antigravityQuotaWindows({ response: 'hello' }), null);
-	assert.equal(versionAtLeast('1.5.17', [1, 1, 11]), true);
-	assert.equal(versionAtLeast('1.1.11', [1, 1, 11]), true);
-	assert.equal(versionAtLeast('1.1.9', [1, 1, 11]), false);
-	assert.equal(versionAtLeast('0.9', [1, 1, 11]), false);
-	assert.equal(versionAtLeast(null, [1, 1, 11]), false);
+	assert.equal(versionAtLeast('1.6.4', [1, 5, 22]), true);
+	assert.equal(versionAtLeast('1.5.22', [1, 5, 22]), true);
+	assert.equal(versionAtLeast('1.5.21', [1, 5, 22]), false);
+	assert.equal(versionAtLeast('0.9', [1, 5, 22]), false);
+	assert.equal(versionAtLeast(null, [1, 5, 22]), false);
 });
 
-test('AgentQuotaService reads Antigravity in print mode, and only from a CLI that answers /usage without a turn', async () => {
+test('AgentQuotaService reads Antigravity via `agy usage` (never print mode), and requires CLI 1.5.22+', async () => {
 	const workDir = await mkdtemp(join(tmpdir(), 'pi-quota-'));
 	const service = new AgentQuotaService({ workDir, timeoutMs: 15_000 });
-	// The configured `acp` subcommand is dropped for the print-mode call.
-	const agy = (env = {}, version = '1.5.17') => fake('antigravity', 'antigravity', env, { args: [FAKE, 'acp'], version });
+	// The configured `acp` subcommand is dropped for the `usage` subcommand call.
+	const agy = (env = {}, version = '1.5.22') => fake('antigravity', 'antigravity', env, { args: [FAKE, 'acp'], version });
 	// Isolate host AGY_CLI_DISABLE_AUTO_UPDATE so the default-suppression check is deterministic.
 	const savedAutoUpdate = Object.keys(process.env)
 		.filter((key) => (process.platform === 'win32' ? key.toUpperCase() === 'AGY_CLI_DISABLE_AUTO_UPDATE' : key === 'AGY_CLI_DISABLE_AUTO_UPDATE'))
@@ -62,14 +62,18 @@ test('AgentQuotaService reads Antigravity in print mode, and only from a CLI tha
 		// Exit code 2: an API-key login, which has no account quota.
 		const apiKey = await service.read(agy({ FAKE_QUOTA_AGY_EXIT: '2' }), true);
 		assert.deepEqual([apiKey.ok, apiKey.windows], [true, []]);
-		const failed = await service.read(agy({ FAKE_QUOTA_AGY_EXIT: '1' }), true);
+		// Go's flag parser also exits with 2 on unsupported flags: surface the failure instead of treating it as no-quota.
+		const badFlag = await service.read(agy({ FAKE_QUOTA_AGY_EXIT: '2', FAKE_QUOTA_AGY_STDERR: 'flags provided but not defined: -gemini-dir' }), true);
+		assert.equal(badFlag.ok, false);
+		assert.match(badFlag.error, /flags provided but not defined/);
+		const failed = await service.read(agy({ FAKE_QUOTA_AGY_EXIT: '1', FAKE_QUOTA_AGY_STDERR: 'Please sign in to view account usage.' }), true);
 		assert.equal(failed.ok, false);
-		assert.match(failed.error, /no account quota/);
-		// Older CLIs would send `/usage` to the model as a prompt: never run them.
-		for (const version of ['1.1.10', null]) {
+		assert.match(failed.error, /Please sign in to view account usage/);
+		// Older CLIs lack `agy usage` (their `-p /usage` print mode opens interactive browser OAuth when offline/unauthenticated): never run them.
+		for (const version of ['1.5.21', '1.1.10', null]) {
 			const old = await service.read(fake('agy-old', 'antigravity', {}, { args: [FAKE, 'acp'], version }));
 			assert.equal(old.ok, false);
-			assert.match(old.error, /1\.1\.11/);
+			assert.match(old.error, /1\.5\.22/);
 		}
 	} finally {
 		for (const [key, value] of savedAutoUpdate) {

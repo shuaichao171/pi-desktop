@@ -23,14 +23,24 @@ const USAGE_TEXT = process.env.FAKE_QUOTA_USAGE_TEXT ?? [
 	'**Weekly · Opus** — **8%**', '', '---', '', '### This session',
 ].join('\n');
 
-// `agy -p /usage --output-format json`: one JSON object, no turn. FAKE_QUOTA_AGY_EXIT=2 is an API-key login.
-if (process.argv.includes('-p')) {
-	if (process.argv[process.argv.indexOf('-p') + 1] !== '/usage' || !process.argv.includes('json')) { process.stderr.write('unexpected arguments'); process.exit(1); }
+// `agy usage --output-format json`: one JSON object, silent auth only (never `-p`, which launches browser OAuth when offline).
+// FAKE_QUOTA_AGY_EXIT=2 simulates an auth method without account quota (e.g. GEMINI_API_KEY).
+if (process.argv.includes('-p') || process.argv.includes('--print') || process.argv.includes('--prompt')) {
+	process.stderr.write('print mode must not be used for quota reads');
+	process.exit(1);
+}
+if (process.argv.includes('usage')) {
+	const formatIndex = process.argv.indexOf('--output-format');
+	const hasJson = (formatIndex >= 0 && process.argv[formatIndex + 1] === 'json') || process.argv.includes('--json');
+	if (process.argv.includes('acp') || !hasJson) { process.stderr.write('unexpected arguments'); process.exit(1); }
 	if (process.env.FAKE_QUOTA_EXPECT_NO_AUTO_UPDATE && process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== process.env.FAKE_QUOTA_EXPECT_NO_AUTO_UPDATE) {
 		process.stderr.write(`unexpected AGY_CLI_DISABLE_AUTO_UPDATE=${process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? '<unset>'}`);
 		process.exit(1);
 	}
-	if (process.env.FAKE_QUOTA_AGY_EXIT) { process.stderr.write('no account quota'); process.exit(Number(process.env.FAKE_QUOTA_AGY_EXIT)); }
+	if (process.env.FAKE_QUOTA_AGY_EXIT) {
+		process.stderr.write(process.env.FAKE_QUOTA_AGY_STDERR ?? 'no account quota');
+		process.exit(Number(process.env.FAKE_QUOTA_AGY_EXIT));
+	}
 	const bucket = (id, window, remaining_fraction, reset_time) => ({ id, name: id, window, remaining_fraction, reset_time });
 	process.stdout.write(`${JSON.stringify({ conversation_id: '', status: 'SUCCESS', num_turns: 0, command: { name: 'usage', data: { groups: [
 		{ name: 'Gemini Models', buckets: [bucket('gemini-weekly', 'weekly', 0.75, '2026-12-02T11:02:02Z'), bucket('gemini-5h', '5h', 0.9, '2026-11-25T23:00:50Z')] },

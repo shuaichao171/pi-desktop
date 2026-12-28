@@ -165,7 +165,7 @@ export interface UiAgentConfig {
 
 /**
  * `codex`: the Codex app-server's `account/rateLimits/read`; `claude`: Claude Code's `/usage`;
- * `antigravity`: `agy -p /usage --output-format json`.
+ * `antigravity`: `agy usage --output-format json`.
  */
 export type UiAgentQuotaSource = 'codex' | 'claude' | 'antigravity';
 

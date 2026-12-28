@@ -10,7 +10,7 @@ import { AcpConnection, MethodNotFoundError } from './connection.ts';
  * report them. Each read starts a short-lived helper process and never touches the
  * agent's credentials: Codex answers `account/rateLimits/read` on its own app-server,
  * Claude Code renders its `/usage` in a throwaway, unsaved session, and the Antigravity
- * CLI prints `/usage` as JSON without starting a turn.
+ * CLI runs `agy usage --output-format json` (silent auth only, never launching a browser).
  */
 
 const QUOTA_TIMEOUT_MS = 45_000;
@@ -173,7 +173,7 @@ async function readClaude(agent: UiAgentConfig, deps: Required<AgentQuotaDeps>, 
 interface AgyBucket { window?: unknown; remaining_fraction?: unknown; reset_time?: unknown }
 interface AgyUsage { command?: { name?: unknown; data?: { groups?: { name?: unknown; buckets?: AgyBucket[] | null }[] | null } | null } | null }
 
-/** Windows of `agy -p /usage --output-format json`: each model group has its own 5-hour and weekly limit. */
+/** Windows of `agy usage --output-format json`: each model group has its own 5-hour and weekly limit. */
 export function antigravityQuotaWindows(output: AgyUsage): UiAgentQuotaWindow[] | null {
 	const data = output?.command?.name === 'usage' ? output.command.data : null;
 	if (!data || !Array.isArray(data.groups)) return null;
@@ -194,8 +194,12 @@ export function antigravityQuotaWindows(output: AgyUsage): UiAgentQuotaWindow[] 
 	return windows;
 }
 
-/** `-p "/usage"` answers without a turn since agy 1.1.11; older versions would send it to the model. */
-const AGY_USAGE_MIN_VERSION = [1, 1, 11];
+/**
+ * `agy usage` (since 1.5.22) queries quota with silent auth only; the older
+ * `-p /usage` print mode falls back to interactive OAuth and opens the system
+ * browser whenever silent auth or token refresh fails (for example offline).
+ */
+const AGY_USAGE_MIN_VERSION = [1, 5, 22];
 export function versionAtLeast(version: string | null | undefined, minimum: number[]): boolean {
 	const parts = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(version ?? '');
 	if (!parts) return false;
@@ -227,17 +231,18 @@ function runToCompletion(command: string, args: string[], options: { cwd: string
 	});
 }
 
-/** The CLI itself (the configured arguments without the `acp` subcommand) in print mode. */
+/** The dedicated `agy usage` subcommand (never print mode `-p`, which opens a browser when offline/unauthenticated). */
 async function readAntigravity(agent: AgentQuotaTarget, deps: Required<AgentQuotaDeps>, proxy: string | null): Promise<{ windows: UiAgentQuotaWindow[]; plan: string | null }> {
-	if (!versionAtLeast(agent.version, AGY_USAGE_MIN_VERSION)) throw new Error(`需要 Antigravity CLI 1.1.11 以上才能查询额度${agent.version ? `（当前 ${agent.version}）` : ''}`);
-	const args = [...agent.args.filter((arg) => arg !== 'acp'), '-p', '/usage', '--output-format', 'json'];
+	if (!versionAtLeast(agent.version, AGY_USAGE_MIN_VERSION)) throw new Error(`需要 Antigravity CLI 1.5.22 以上才能查询额度${agent.version ? `（当前 ${agent.version}）` : ''}`);
+	const args = [...agent.args.filter((arg) => arg !== 'acp'), 'usage', '--output-format', 'json'];
 	// Suppress agy's ~15-minute background updater so quota checks never flash a console window on Windows.
 	const result = await runToCompletion(agent.command, args, { cwd: deps.workDir, env: agent.env, proxy, timeoutMs: deps.timeoutMs, timeoutMessage: 'Antigravity 额度查询超时', transformEnv: withAntigravityNoAutoUpdate });
-	// Exit code 2: signed in with a GEMINI_API_KEY, which has no account quota.
-	if (result.code === 2) return { windows: [], plan: null };
+	// Exit code 2: signed in with an auth method that has no account quota (e.g. GEMINI_API_KEY).
+	// Go's flag parser also exits with 2 on bad CLI flags, so do not mistake flag errors for no-quota accounts.
+	if (result.code === 2 && !/flags provided but not defined|flag needs an argument/i.test(result.stderr)) return { windows: [], plan: null };
 	if (result.code !== 0) throw new Error(`Antigravity 额度查询失败（${result.code ?? '已终止'}）${result.stderr.trim() ? `：${result.stderr.trim().split('\n').slice(-2).join(' ')}` : ''}`);
 	let output: AgyUsage;
-	try { output = JSON.parse(result.stdout.replace(/^﻿/, '')) as AgyUsage; } catch { throw new Error('Antigravity 没有返回额度信息'); }
+	try { output = JSON.parse(result.stdout.replace(/^\uFEFF/, '')) as AgyUsage; } catch { throw new Error('Antigravity 没有返回额度信息'); }
 	const windows = antigravityQuotaWindows(output);
 	if (!windows) throw new Error('Antigravity 没有返回额度信息');
 	return { windows, plan: null };
