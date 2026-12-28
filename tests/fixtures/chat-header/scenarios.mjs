@@ -45,6 +45,25 @@ export default async function chatHeaderScenarios(review) {
   await review.assert(`!document.querySelector('.pd-pane-toolbar,.pd-conversation-panes,.pd-conversation-pane,.pd-pane-divider') && document.querySelectorAll('.pd-top-bar').length===1`, 'Saved split layouts are ignored and only the window top bar is rendered');
   await review.record('header-geometry', `['.pd-top-bar','.pd-window-controls','.pd-conversation-summary-btn','.pd-conversation-tabs-btn'].map(selector => { const e=document.querySelector(selector); const r=e.getBoundingClientRect(); const s=getComputedStyle(e); return {selector,y:r.y,height:r.height,display:s.display,flexBasis:s.flexBasis}; })`);
   await review.assert(headerAligned, 'The compact 36px top bar aligns with the window controls and the conversation header aligns with Summary + Show Tabs');
+  // A very long conversation title (e.g. a pasted OAuth URL) must truncate inside the title slot
+  // without shrinking the workspace capsule or clipping its folder icon / opener chevron.
+  await review.evaluate(`(() => {
+    const title = document.querySelector('.pd-conversation-header-title');
+    if (title) { title.dataset.origTitle = title.textContent; title.textContent = '软件断网的时候会打开一个网页：https://accounts.google.com/o/oauth2/auth?' + 'a=1&'.repeat(120); }
+  })()`);
+  await review.assert(`(() => {
+    const wrap = document.querySelector('.pd-workspace-open-wrap').getBoundingClientRect();
+    const box = document.querySelector('.pd-workspace-open').getBoundingClientRect();
+    const icon = document.querySelector('.pd-workspace-open-main svg').getBoundingClientRect();
+    const label = document.querySelector('.pd-workspace-open-label').getBoundingClientRect();
+    const menu = document.querySelector('.pd-workspace-open-menu').getBoundingClientRect();
+    const header = document.querySelector('.pd-conversation-header').getBoundingClientRect();
+    return wrap.width >= 60 && icon.left >= box.left && icon.right <= box.right && label.width > 10 && menu.width >= 20 && menu.right <= box.right + 0.5 && box.right < header.right;
+  })()`, 'A long conversation title never crushes the workspace opener capsule or clips its icon/chevron');
+  await review.evaluate(`(() => {
+    const title = document.querySelector('.pd-conversation-header-title');
+    if (title && title.dataset.origTitle !== undefined) { title.textContent = title.dataset.origTitle; delete title.dataset.origTitle; }
+  })()`);
   await review.assert(`(() => { const sidebar=document.querySelector('.pd-sidebar').getBoundingClientRect(); const toolbar=document.querySelector('.pd-sidebar-organize-toolbar').getBoundingClientRect(); const regions=document.querySelector('.pd-sidebar-regions').getBoundingClientRect(); return Math.abs(toolbar.top-sidebar.top)<1 && Math.abs(toolbar.height-36)<1 && Math.abs(regions.top-toolbar.bottom)<1; })()`, 'The project heading (with new conversation) takes one 36px row with no extra space above or below');
   await review.assert(`Math.abs(document.querySelector('.pd-main').getBoundingClientRect().width-document.querySelector('.pd-chat-view-host').getBoundingClientRect().width)<1`, 'The conversation fills the available main area');
   await review.record('font-rendering', `(() => { const s=getComputedStyle(document.querySelector('.pd-turn-answer .pd-markdown'));return {family:s.fontFamily,weight:s.fontWeight,size:s.fontSize,color:s.color}; })()`);

@@ -849,3 +849,11 @@ test('searchSettings hides conversationStorage in paiMode', () => {
   assert.ok(inMain.some((entry) => entry.selector === '[data-setting="conversation-storage"]'));
   assert.equal(inPai.some((entry) => entry.selector === '[data-setting="conversation-storage"]'), false);
 });
+
+test('workspace opener capsule in conversation header never shrinks under a long title', () => {
+  const css = readFileSync(join(process.cwd(), 'packages/ui/src/styles.css'), 'utf8');
+  const rule = /\.pd-workspace-open-wrap\s*\{([^}]*)\}/.exec(css);
+  assert.ok(rule, 'expected .pd-workspace-open-wrap CSS rule');
+  assert.match(rule[1], /flex:\s*0\s+0\s+auto\b/, 'capsule wrapper must set flex-shrink: 0 so a long sibling title cannot crush it');
+  assert.match(rule[1], /max-width:\s*40%/, 'capsule wrapper retains max-width cap for long project names');
+});
