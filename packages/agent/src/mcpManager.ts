@@ -17,6 +17,7 @@ type ConfigFile = { version: 1; servers: UiMcpServerConfig[] };
 type Connection = { client: Client; transport: Transport; config: UiMcpServerConfig; tools: UiMcpTool[]; definitions: Tool[]; active: boolean; controller: AbortController; close?: Promise<void> };
 type Owner = {
 	cwd: string; sessionId: string; pi: ExtensionAPI; trusted: boolean;
+	token?: object;
 	connections: Map<string, Connection>;
 	states: Map<string, Pick<UiMcpServer, 'status' | 'error' | 'tools'>>;
 	registered: Set<string>;
@@ -89,14 +90,14 @@ export class McpManager {
 	private disposed = false;
 	constructor(agentDir: string) { this.agentDir = agentDir; }
 
-	extension(cwd: string, sessionId: string): ExtensionFactory {
+	extension(cwd: string, sessionId: string, ownerToken?: object): ExtensionFactory {
 		return async (pi) => {
 			if (this.disposed) throw new McpLocalError('MCP 管理器已经关闭');
 			await this.disposeOwner(sessionId);
-			const owner: Owner = { cwd, sessionId, pi, trusted: false, connections: new Map(), states: new Map(), registered: new Set(), connecting: new Map(), operations: new Set() };
+			const owner: Owner = { cwd, sessionId, pi, trusted: false, token: ownerToken, connections: new Map(), states: new Map(), registered: new Set(), connecting: new Map(), operations: new Set() };
 			this.owners.set(sessionId, owner);
 			pi.on('session_start', (_event, context) => { owner.trusted = context.isProjectTrusted(); });
-			pi.on('session_shutdown', async () => { if (this.owners.get(sessionId) === owner) await this.disposeOwner(sessionId); });
+			pi.on('session_shutdown', async () => { if (this.owners.get(sessionId) === owner) await this.disposeOwner(sessionId, ownerToken); });
 		};
 	}
 	private owner(id: string): Owner {
@@ -374,8 +375,9 @@ export class McpManager {
 			owner.operations.delete(operation);
 		}
 	}
-	async disposeOwner(sessionId: string): Promise<void> {
+	async disposeOwner(sessionId: string, ownerToken?: object): Promise<void> {
 		const owner = this.owners.get(sessionId); if (!owner) return;
+		if (ownerToken !== undefined && owner.token !== undefined && owner.token !== ownerToken) return;
 		this.owners.delete(sessionId);
 		for (const serverKey of new Set([...owner.states.keys(), ...owner.connections.keys()])) await this.disconnectOwner(owner, serverKey);
 		await Promise.allSettled(owner.operations);

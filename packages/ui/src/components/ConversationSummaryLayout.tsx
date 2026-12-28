@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
 import { useT } from '../i18n';
 import './conversationSummary.css';
 
@@ -13,6 +13,7 @@ const SummaryLayoutContext = createContext<{
 	docked: boolean;
 	animate: boolean;
 	measure(width: number, draftScope: string | null): void;
+	clearAnimate(): void;
 	toggleDock(): void;
 } | null>(null);
 
@@ -29,6 +30,7 @@ export function ConversationSummaryProvider({ children, workbenchOpen = false, w
 		// Responsive availability must never overwrite an explicit dismissal.
 		return wide === previous.wide && !previous.animate ? previous : { ...previous, wide, animate: false };
 	}), []);
+	const clearAnimate = useCallback(() => setLayout(previous => previous.animate ? { ...previous, animate: false } : previous), []);
 	const value = useMemo(() => ({
 		// Tabs own the side area while open; the summary remains available as a
 		// popover without reserving a second column, even on very wide windows.
@@ -36,10 +38,11 @@ export function ConversationSummaryProvider({ children, workbenchOpen = false, w
 		docked: layout.wide && !workbenchOpen && (layout.draftScope === null ? !layout.dismissed : layout.draftOpen),
 		animate: layout.animate && !workbenchOpen,
 		measure,
+		clearAnimate,
 		toggleDock: () => setLayout(previous => previous.draftScope === null
 			? { ...previous, dismissed: !previous.dismissed, animate: true }
 			: { ...previous, draftOpen: !previous.draftOpen, animate: true }),
-	}), [dock, layout, measure, workbenchOpen, workbenchOverlay]);
+	}), [dock, layout, measure, clearAnimate, workbenchOpen, workbenchOverlay]);
 	return <SummaryLayoutContext.Provider value={value}>{children}</SummaryLayoutContext.Provider>;
 }
 
@@ -50,8 +53,19 @@ export function ConversationSummaryDock({ reviewOpen = false, draftScope = null 
 	const { t } = useT();
 	const layout = useSummaryLayout();
 	const dock = layout?.dock;
+	const animate = layout?.animate ?? false;
 	const measure = layout?.measure;
+	const clearAnimate = layout?.clearAnimate;
 	const workbenchOpen = layout?.workbenchOpen;
+	useEffect(() => {
+		const surface = dock?.parentElement;
+		if (!surface || !animate || !clearAnimate || typeof surface.addEventListener !== 'function') return;
+		const onTransitionEnd = (event: TransitionEvent) => {
+			if (event.target === surface && event.propertyName === '--pd-summary-inset') clearAnimate();
+		};
+		surface.addEventListener('transitionend', onTransitionEnd);
+		return () => surface.removeEventListener('transitionend', onTransitionEnd);
+	}, [dock, animate, clearAnimate]);
 	useLayoutEffect(() => {
 		const surface = dock?.parentElement;
 		if (!surface || !measure) return;

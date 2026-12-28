@@ -207,7 +207,7 @@ export function createDirectoryServer({ registrationToken = '', allowPublic = fa
   server.requestTimeout = 5_000;
   server.keepAliveTimeout = 1_000;
   server.setTimeout(5_000, (socket) => socket.destroy());
-  server.maxHeadersCount = 16;
+  server.maxHeadersCount = 64;
   server.maxConnections = limits.connections;
   server.on('connection', (socket) => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)); });
   server.on('clientError', (_error, socket) => socket.destroy());

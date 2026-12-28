@@ -65,8 +65,8 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 	const submenuTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const saved = Boolean(sessionPath);
 	const busy = status !== 'idle';
-	const canForkSession = Boolean(saved && bridge?.forkSession && !navigationPending && (status === 'idle' || status === 'busy'));
-	const canRename = Boolean(bridge && sessionId && !navigationPending && (status === 'idle' || status === 'busy') && sessionPath && onRename);
+	const canForkSession = Boolean(saved && !hostedChatWindow && bridge?.forkSession && !navigationPending && (status === 'idle' || status === 'busy'));
+	const canRename = Boolean(bridge && !hostedChatWindow && sessionId && !navigationPending && (status === 'idle' || status === 'busy') && sessionPath && onRename);
 
 	function clearSubmenuTimer() {
 		if (!submenuTimer.current) return;
@@ -77,13 +77,13 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 	useEffect(() => () => clearSubmenuTimer(), []);
 
 	useEffect(() => {
-		if (!anchor || !bridge?.listWorkspaceOpeners) return;
+		if (!anchor || hostedChatWindow || !bridge?.listWorkspaceOpeners) return;
 		let cancelled = false;
 		void bridge.listWorkspaceOpeners()
 			.then((list) => { if (!cancelled) setOpeners(list.filter((opener) => opener.kind !== 'file-manager' && opener.id !== 'explorer')); })
 			.catch(() => { if (!cancelled) setOpeners([]); });
 		return () => { cancelled = true; };
-	}, [anchor, bridge]);
+	}, [anchor, bridge, hostedChatWindow]);
 
 	function close() {
 		clearSubmenuTimer();
@@ -313,12 +313,14 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 			</button>
 		</HoverTooltip>
 		<ExitPresence show={Boolean(anchor)} surface="pd-sidebar-popover">{anchor && <SidebarPopover anchor={anchor} align="end" className="pd-context-menu" label={t('chat.menuLabel')} onClose={close}>
-			{menuItem({ icon: 'panelRight', label: t('sidebar.openIn'), shortcut: 'O', submenu: 'open', disabled: !cwd && !saved })}
-			<hr />
-			{onRename && menuItem({ icon: 'pencil', label: t('sidebar.rename'), shortcut: 'R', disabled: !canRename, onSelect: () => { close(); onRename(); } })}
-			{!paneMode && menuItem({ icon: 'gitBranch', label: t('sidebar.fork'), shortcut: 'F', disabled: !canForkSession, onSelect: forkConversation })}
-			{menuItem({ icon: 'pin', label: t(session?.pinned ? 'sidebar.unpin' : 'sidebar.pin'), shortcut: 'P', disabled: !saved, onSelect: () => perform({ pinned: !session?.pinned }) })}
-			{menuItem({ icon: 'messageDot', label: t(session?.unread ? 'sidebar.markRead' : 'sidebar.markUnread'), shortcut: 'U', disabled: !saved, onSelect: () => perform(session?.unread ? { unread: false, expectedUnreadAt: session.unreadAt } : { unread: true }) })}
+			{menuItem({ icon: 'panelRight', label: t('sidebar.openIn'), shortcut: 'O', submenu: 'open', disabled: hostedChatWindow ? !saved : !cwd && !saved })}
+			{!hostedChatWindow && <>
+				<hr />
+				{onRename && menuItem({ icon: 'pencil', label: t('sidebar.rename'), shortcut: 'R', disabled: !canRename, onSelect: () => { close(); onRename(); } })}
+				{!paneMode && menuItem({ icon: 'gitBranch', label: t('sidebar.fork'), shortcut: 'F', disabled: !canForkSession, onSelect: forkConversation })}
+				{menuItem({ icon: 'pin', label: t(session?.pinned ? 'sidebar.unpin' : 'sidebar.pin'), shortcut: 'P', disabled: !saved, onSelect: () => perform({ pinned: !session?.pinned }) })}
+				{menuItem({ icon: 'messageDot', label: t(session?.unread ? 'sidebar.markRead' : 'sidebar.markUnread'), shortcut: 'U', disabled: !saved, onSelect: () => perform(session?.unread ? { unread: false, expectedUnreadAt: session.unreadAt } : { unread: true }) })}
+			</>}
 			<hr />
 			{menuItem({ icon: 'clock', label: t('chat.stats.menuEntry'), onSelect: () => openPanel('stats') })}
 			{bridge?.getSessionRecords && menuItem({ icon: 'archive', label: t('records.menu'), onSelect: () => {
@@ -328,10 +330,12 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 			} })}
 			{canBranch && menuItem({ icon: 'gitBranch', label: t('chat.tree.menuEntry'), onSelect: () => openPanel('tree') })}
 			{menuItem({ icon: 'copy', label: t('chat.menuExportGroup'), submenu: 'export' })}
-			{onOpenCommit && menuItem({ icon: 'gitCommit', label: t('chat.menuCommit'), disabled: !cwd, onSelect: () => { const trigger = anchor ?? buttonRef.current; close(); trigger?.focus(); onOpenCommit(); } })}
-			<hr />
-			{menuItem({ icon: 'archive', label: t(session?.archived ? 'sidebar.unarchive' : 'sidebar.archive'), shortcut: 'A', disabled: !saved || hostedChatWindow, onSelect: () => perform({ archived: !session?.archived }) })}
-			{menuItem({ icon: 'trash', label: t('sidebar.deleteSession'), shortcut: 'Delete', danger: true, disabled: !saved, onSelect: () => { close(); setDeleteOpen(true); } })}
+			{!hostedChatWindow && onOpenCommit && menuItem({ icon: 'gitCommit', label: t('chat.menuCommit'), disabled: !cwd, onSelect: () => { const trigger = anchor ?? buttonRef.current; close(); trigger?.focus(); onOpenCommit(); } })}
+			{!hostedChatWindow && <>
+				<hr />
+				{menuItem({ icon: 'archive', label: t(session?.archived ? 'sidebar.unarchive' : 'sidebar.archive'), shortcut: 'A', disabled: !saved, onSelect: () => perform({ archived: !session?.archived }) })}
+				{menuItem({ icon: 'trash', label: t('sidebar.deleteSession'), shortcut: 'Delete', danger: true, disabled: !saved, onSelect: () => { close(); setDeleteOpen(true); } })}
+			</>}
 			{notice && <p className="pd-sidebar-menu-note">{notice}</p>}
 			{submenu && <SidebarSubmenu
 				anchor={submenu.anchor}
@@ -341,37 +345,39 @@ export function ChatHeaderMenu({ title, sessionPath, cwd, paneMode = false, onRe
 				onClose={(restore) => { const row = submenu.anchor; setSubmenu(null); if (restore) row.focus(); }}
 			>
 				{submenu.key === 'open' && <>
-					{!paneMode && <>
-						{submenuItem({ key: 'new-window', label: t('sidebar.openInNewWindow'), icon: 'maximize', index: 1, disabled: !saved || !bridge?.openSessionInNewWindow || busy, onSelect: openInNewWindow })}
-						{submenuItem({ key: 'split-pane', label: t('sidebar.openInSplitPane'), icon: 'panelRight', index: 2, disabled: !saved || !bridge?.openSplitPane || busy, onSelect: openInSplitPane })}
+					{!hostedChatWindow && <>
+						{!paneMode && <>
+							{submenuItem({ key: 'new-window', label: t('sidebar.openInNewWindow'), icon: 'maximize', index: 1, disabled: !saved || !bridge?.openSessionInNewWindow || busy, onSelect: openInNewWindow })}
+							{submenuItem({ key: 'split-pane', label: t('sidebar.openInSplitPane'), icon: 'panelRight', index: 2, disabled: !saved || !bridge?.openSplitPane || busy, onSelect: openInSplitPane })}
+							<hr />
+						</>}
+						{editorOpeners.map((opener, idx) => submenuItem({
+							key: `opener:${opener.id}`,
+							label: opener.name ?? (opener.id === 'vscode' ? 'VS Code' : opener.id),
+							customIcon: openerIcon(opener),
+							index: (paneMode ? 1 : 3) + idx,
+							disabled: !cwd,
+							onSelect: () => openWith(opener),
+						}))}
+						{!hasVsCodeOpener && submenuItem({
+							key: 'vscode',
+							label: t('chat.menuOpenInVsCode'),
+							icon: 'code',
+							index: (paneMode ? 1 : 3) + editorOpeners.length,
+							disabled: !cwd,
+							onSelect: openInVsCode,
+						})}
+						{submenuItem({
+							key: 'explorer',
+							label: folderLabel,
+							icon: 'folder',
+							index: (paneMode ? 1 : 3) + editorOpeners.length + (hasVsCodeOpener ? 0 : 1),
+							disabled: !cwd,
+							onSelect: openFolder,
+						})}
 						<hr />
+						{submenuItem({ key: 'reveal-file', label: t('sidebar.revealSessionFile'), icon: 'file', disabled: !saved || !bridge?.revealSessionFile, onSelect: revealSessionFile })}
 					</>}
-					{editorOpeners.map((opener, idx) => submenuItem({
-						key: `opener:${opener.id}`,
-						label: opener.name ?? (opener.id === 'vscode' ? 'VS Code' : opener.id),
-						customIcon: openerIcon(opener),
-						index: (paneMode ? 1 : 3) + idx,
-						disabled: !cwd,
-						onSelect: () => openWith(opener),
-					}))}
-					{!hasVsCodeOpener && submenuItem({
-						key: 'vscode',
-						label: t('chat.menuOpenInVsCode'),
-						icon: 'code',
-						index: (paneMode ? 1 : 3) + editorOpeners.length,
-						disabled: !cwd,
-						onSelect: openInVsCode,
-					})}
-					{submenuItem({
-						key: 'explorer',
-						label: folderLabel,
-						icon: 'folder',
-						index: (paneMode ? 1 : 3) + editorOpeners.length + (hasVsCodeOpener ? 0 : 1),
-						disabled: !cwd,
-						onSelect: openFolder,
-					})}
-					<hr />
-					{submenuItem({ key: 'reveal-file', label: t('sidebar.revealSessionFile'), icon: 'file', disabled: !saved || !bridge?.revealSessionFile, onSelect: revealSessionFile })}
 					{submenuItem({ key: 'copy-path', label: t('chat.menuCopyPath'), icon: 'copy', disabled: !saved, onSelect: () => { if (sessionPath) { close(); void copyText(sessionPath); } } })}
 				</>}
 				{submenu.key === 'export' && <>

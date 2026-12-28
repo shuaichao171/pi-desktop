@@ -49,6 +49,7 @@ export function registerDebugApiIpc(options: {
 }): DebugApiIpc {
 	const { settingsPath } = options;
 	let server: DebugServer | null = null;
+	let disposed = false;
 
 	const readConfig = (): DesktopDebugApiSettings => readDesktopSettings(settingsPath).debugApi ?? DEFAULT_DEBUG_API_SETTINGS;
 	const snapshot = (): UiDebugApiState => {
@@ -65,9 +66,10 @@ export function registerDebugApiIpc(options: {
 				await server.stop();
 				server = null;
 			}
+			if (disposed) return;
 			const settings = readDesktopSettings(settingsPath);
 			await writeDesktopSettingsAsync(settingsPath, { ...settings, debugApi: config });
-			if (config.enabled) {
+			if (config.enabled && !disposed) {
 				server = await createDebugServer(config, {
 					cloudSync: options.cloudSync,
 					appVersion: options.appVersion,
@@ -98,10 +100,13 @@ export function registerDebugApiIpc(options: {
 	return {
 		getState: snapshot,
 		async dispose(): Promise<void> {
-			if (server) {
-				await server.stop();
-				server = null;
-			}
+			disposed = true;
+			await withDesktopSettings(async () => {
+				if (server) {
+					await server.stop();
+					server = null;
+				}
+			});
 		},
 	};
 }

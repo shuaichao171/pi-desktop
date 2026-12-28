@@ -437,8 +437,7 @@ export class WorkbenchService {
 		if (/[<>:"|?*]/.test(name)) throw new Error('名称包含无效字符 <>:"|?*');
 		if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error('名称包含控制字符');
 		if (/[. ]$/.test(name)) throw new Error('名称不能以点或空格结尾');
-		const stem = name.replace(/\.[^.]*$/, '').toUpperCase();
-		if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(stem)) throw new Error('名称与 Windows 保留设备名冲突');
+		if (/^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(name)) throw new Error('名称与 Windows 保留设备名冲突');
 		return name;
 	}
 

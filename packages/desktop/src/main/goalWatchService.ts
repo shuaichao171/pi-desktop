@@ -44,6 +44,7 @@ interface DirectoryWatch {
 }
 
 interface WorkspaceWatch {
+	cwd: string;
 	cwdWatcher?: DirectoryWatch;
 	piWatcher?: DirectoryWatch;
 	goalsWatcher?: DirectoryWatch;
@@ -56,6 +57,7 @@ interface WorkspaceWatch {
 
 export interface GoalWatchService {
 	snapshot(cwd: string): Promise<UiGoalSnapshot>;
+	unwatch(cwd: string): void;
 	dispose(): void;
 }
 
@@ -193,7 +195,7 @@ async function readLedgerTail(path: string): Promise<UiGoalLedgerEvent[]> {
 			const buffer = Buffer.alloc(length);
 			const { bytesRead } = await handle.read(buffer, 0, length, size - length);
 			let text = buffer.toString('utf8', 0, bytesRead);
-			if (size > LEDGER_TAIL_BYTES) {
+			if (size > length) {
 				const firstNewline = text.indexOf('\n');
 				text = firstNewline === -1 ? '' : text.slice(firstNewline + 1); // drop the torn leading line
 			}
@@ -228,74 +230,93 @@ async function directoryIdentity(path: string): Promise<string | undefined> {
 	return undefined;
 }
 
+const MAX_WATCHED_WORKSPACES = 16;
+
+function workspaceWatchKey(cwd: string): string {
+	return process.platform === 'win32' ? cwd.toLowerCase() : cwd;
+}
+
 export function createGoalWatchService(options: GoalWatchOptions): GoalWatchService {
 	const workspaces = new Map<string, WorkspaceWatch>();
 	let disposed = false;
 
-	function scheduleRescan(entry: WorkspaceWatch, cwd: string): void {
-		if (disposed) return;
+	function closeEntry(entry: WorkspaceWatch): void {
+		if (entry.rescanTimer) clearTimeout(entry.rescanTimer);
+		entry.rescanTimer = undefined;
+		for (const directory of [entry.cwdWatcher, entry.piWatcher, entry.goalsWatcher]) {
+			try { directory?.watcher.close(); } catch { /* already closed */ }
+		}
+		entry.cwdWatcher = undefined;
+		entry.piWatcher = undefined;
+		entry.goalsWatcher = undefined;
+	}
+
+	function scheduleRescan(entry: WorkspaceWatch, key: string): void {
+		if (disposed || workspaces.get(key) !== entry) return;
 		if (entry.rescanTimer) clearTimeout(entry.rescanTimer);
 		entry.rescanTimer = setTimeout(() => {
 			entry.rescanTimer = undefined;
-			void rescanAndNotify(cwd);
+			void rescanAndNotify(key);
 		}, RESCAN_DEBOUNCE_MS);
 	}
 
 	/** Attach runs are serialized per workspace: watcher events and snapshot() calls
 	 * arrive concurrently, and two interleaved runs could both pass the presence
 	 * check and double-watch (and then leak) one directory. */
-	function queueAttachWatchers(entry: WorkspaceWatch, cwd: string): void {
-		if (disposed) return;
+	function queueAttachWatchers(entry: WorkspaceWatch, key: string): void {
+		if (disposed || workspaces.get(key) !== entry) return;
 		const run = entry.attachChain ?? Promise.resolve();
-		entry.attachChain = run.then(() => attachWatchers(entry, cwd)).catch((error) => options.onError?.(error));
+		entry.attachChain = run.then(() => attachWatchers(entry, key)).catch((error) => options.onError?.(error));
 	}
 
-	function attachWatcher(entry: WorkspaceWatch, cwd: string, directory: string, key: 'cwdWatcher' | 'piWatcher' | 'goalsWatcher', relevantName: string | null, identity: string | undefined): void {
+	function attachWatcher(entry: WorkspaceWatch, key: string, directory: string, slot: 'cwdWatcher' | 'piWatcher' | 'goalsWatcher', relevantName: string | null, identity: string | undefined): void {
 		// A rename can leave a live watcher attached to the previous directory at this path.
-		const previous = entry[key];
-		if (disposed || previous?.identity === identity) return;
+		const previous = entry[slot];
+		if (disposed || workspaces.get(key) !== entry || previous?.identity === identity) return;
 		if (previous) {
-			entry[key] = undefined;
+			entry[slot] = undefined;
 			try { previous.watcher.close(); } catch { /* already closed */ }
 		}
 		if (!identity) return;
 		let watcher: FSWatcher;
 		try {
 			watcher = watch(directory, { persistent: false }, (_eventType, filename) => {
-				if (disposed || entry[key]?.watcher !== watcher) return;
+				if (disposed || workspaces.get(key) !== entry || entry[slot]?.watcher !== watcher) return;
 				// fs.watch can omit the filename. In that case recheck the directory tree.
 				if (relevantName && filename) {
 					const name = basename(String(filename));
 					if ((process.platform === 'win32' ? name.toLowerCase() : name) !== relevantName) return;
 				}
-				queueAttachWatchers(entry, cwd);
-				scheduleRescan(entry, cwd);
+				queueAttachWatchers(entry, key);
+				scheduleRescan(entry, key);
 			});
 		} catch {
 			return; // directory vanished between stat and watch — retried on the next snapshot
 		}
 		watcher.on('error', (error) => {
-			if (disposed || entry[key]?.watcher !== watcher) return;
-			entry[key] = undefined;
+			if (disposed || workspaces.get(key) !== entry || entry[slot]?.watcher !== watcher) return;
+			entry[slot] = undefined;
 			try { watcher.close(); } catch { /* already closed */ }
 			// The watcher died while the directory may still exist (e.g. a transient
 			// EPERM); try to reattach — a vanished directory simply fails to watch.
-			queueAttachWatchers(entry, cwd);
-			scheduleRescan(entry, cwd);
+			queueAttachWatchers(entry, key);
+			scheduleRescan(entry, key);
 			options.onError?.(error);
 		});
-		watcher.on('close', () => { if (entry[key]?.watcher === watcher) entry[key] = undefined; });
-		entry[key] = { watcher, identity };
+		watcher.on('close', () => { if (entry[slot]?.watcher === watcher) entry[slot] = undefined; });
+		entry[slot] = { watcher, identity };
 	}
 
 	/** Idempotently watch every existing level: <cwd>, <cwd>/.pi, <cwd>/.pi/goals. */
-	async function attachWatchers(entry: WorkspaceWatch, cwd: string): Promise<void> {
+	async function attachWatchers(entry: WorkspaceWatch, key: string): Promise<void> {
+		if (disposed || workspaces.get(key) !== entry) return;
+		const cwd = entry.cwd;
 		const pi = join(cwd, PI_DIRECTORY);
 		const goals = join(cwd, GOALS_DIRECTORY);
 		const [cwdId, piId, goalsId] = await Promise.all([cwd, pi, goals].map(directoryIdentity));
-		attachWatcher(entry, cwd, cwd, 'cwdWatcher', PI_DIRECTORY, cwdId);
-		attachWatcher(entry, cwd, pi, 'piWatcher', basename(goals), piId);
-		attachWatcher(entry, cwd, goals, 'goalsWatcher', null, goalsId);
+		attachWatcher(entry, key, cwd, 'cwdWatcher', PI_DIRECTORY, cwdId);
+		attachWatcher(entry, key, pi, 'piWatcher', basename(goals), piId);
+		attachWatcher(entry, key, goals, 'goalsWatcher', null, goalsId);
 	}
 
 	async function readSnapshot(cwd: string): Promise<UiGoalSnapshot> {
@@ -313,15 +334,16 @@ export function createGoalWatchService(options: GoalWatchOptions): GoalWatchServ
 		return { cwd, available: true, goals, recentEvents };
 	}
 
-	async function rescanAndNotify(cwd: string): Promise<void> {
-		const entry = workspaces.get(cwd);
+	async function rescanAndNotify(key: string): Promise<void> {
+		const entry = workspaces.get(key);
 		if (!entry) return;
+		const cwd = entry.cwd;
 		// A slow disk read can finish after the next debounce. Only the newest scan
 		// can establish the baseline for deciding whether to notify the renderer.
 		const revision = ++entry.scanRevision;
 		try {
 			const snapshot = await readSnapshot(cwd);
-			if (disposed || workspaces.get(cwd) !== entry || revision !== entry.scanRevision) return;
+			if (disposed || workspaces.get(key) !== entry || revision !== entry.scanRevision) return;
 			const signature = JSON.stringify([snapshot.available, snapshot.goals, snapshot.recentEvents]);
 			if (signature !== entry.lastSignature) {
 				entry.lastSignature = signature;
@@ -336,22 +358,36 @@ export function createGoalWatchService(options: GoalWatchOptions): GoalWatchServ
 		async snapshot(inputCwd: string): Promise<UiGoalSnapshot> {
 			const cwd = resolve(inputCwd);
 			if (disposed) return readSnapshot(cwd);
-			let entry = workspaces.get(cwd);
-			if (!entry) {
-				entry = { scanRevision: 0 };
-				workspaces.set(cwd, entry);
+			const key = workspaceWatchKey(cwd);
+			let entry = workspaces.get(key);
+			if (entry) {
+				// Refresh LRU position so active workspaces stay watched.
+				workspaces.delete(key);
+				workspaces.set(key, entry);
+			} else {
+				while (workspaces.size >= MAX_WATCHED_WORKSPACES) {
+					const oldestKey = workspaces.keys().next().value;
+					if (oldestKey === undefined) break;
+					const oldest = workspaces.get(oldestKey);
+					workspaces.delete(oldestKey);
+					if (oldest) closeEntry(oldest);
+				}
+				entry = { cwd, scanRevision: 0 };
+				workspaces.set(key, entry);
 			}
-			queueAttachWatchers(entry, cwd);
+			queueAttachWatchers(entry, key);
 			return readSnapshot(cwd);
+		},
+		unwatch(inputCwd: string): void {
+			const key = workspaceWatchKey(resolve(inputCwd));
+			const entry = workspaces.get(key);
+			if (!entry) return;
+			workspaces.delete(key);
+			closeEntry(entry);
 		},
 		dispose(): void {
 			disposed = true;
-			for (const entry of workspaces.values()) {
-				if (entry.rescanTimer) clearTimeout(entry.rescanTimer);
-				for (const directory of [entry.cwdWatcher, entry.piWatcher, entry.goalsWatcher]) {
-					try { directory?.watcher.close(); } catch { /* already closed */ }
-				}
-			}
+			for (const entry of workspaces.values()) closeEntry(entry);
 			workspaces.clear();
 		},
 	};

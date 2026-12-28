@@ -2046,10 +2046,15 @@ modelProviders: [...get().modelProviders],
 				return false;
 			}
 		}
-		const backendCwd = backendWorkspaceForSession(get().pendingSessionMoves, cwd, path);
+		const previousState = get();
+		const backendCwd = backendWorkspaceForSession(previousState.pendingSessionMoves, cwd, path);
+		const hostCwd = settledConversation?.cwd ?? previousState.cwd;
+		const workspaceChanged = hostCwd !== backendCwd
+			|| previousState.cwd !== backendCwd
+			|| previousState.navigationPending
+			|| previousState.sessionPreparation !== null;
 		const request = beginSessionNavigation({ cwd: backendCwd, path });
 		const loadingGeneration = beginSessionLoadIndicator(set);
-		const workspaceChanged = get().cwd !== backendCwd;
 		// zcode instant selection: the sidebar highlights the target immediately; the
 		// transcript paints from cache or clears to the loading placeholder.
 		beginOptimisticSessionSwitch(set, { cwd: backendCwd, sessionPath: path });

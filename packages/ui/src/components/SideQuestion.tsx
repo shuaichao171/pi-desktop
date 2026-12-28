@@ -87,6 +87,8 @@ export const SideQuestionComposer = memo(function SideQuestionComposer({ anchorE
   const [selected, setSelected] = useState<string>('');
   const [asking, setAsking] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
   const configuredProviders = useMemo(() => {
     if (!modelProviders.length && !providerAuth.length) return undefined;
@@ -113,6 +115,7 @@ export const SideQuestionComposer = memo(function SideQuestionComposer({ anchorE
 
   const submit = async () => {
     if (asking || !draft.trim() || editTarget?.status === 'running') return;
+    const originSessionPath = useChatStore.getState().sessionPath;
     setAsking(true);
     try {
       const chosen = models.find((item) => `${item.provider}::${item.id}` === value);
@@ -120,11 +123,16 @@ export const SideQuestionComposer = memo(function SideQuestionComposer({ anchorE
         ...(editOfId ? { id: editOfId } : {}),
         ...(chosen && (chosen.provider !== modelProvider || chosen.id !== model) ? { model: { provider: chosen.provider, id: chosen.id, name: chosen.name } } : {}),
       });
-      useChatStore.getState().closeSideQuestion();
+      const latest = useChatStore.getState();
+      if (mountedRef.current && latest.sessionPath === originSessionPath
+        && latest.sideQuestionTarget?.anchorEntryId === anchorEntryId
+        && latest.sideQuestionTarget?.editOfId === editOfId) {
+        latest.closeSideQuestion();
+      }
     } catch (error) {
       // Bridge failures live on the record; only the anchor-missing rejection reaches the caller.
       operationFeedback.show({ id: 'side-question-submit', kind: 'error', title: error instanceof Error && error.message ? error.message : t('sideQuestion.anchorMissing') });
-    } finally { setAsking(false); }
+    } finally { if (mountedRef.current) setAsking(false); }
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -163,6 +171,6 @@ export const SideQuestionRegion = memo(function SideQuestionRegion({ anchorEntry
   if (!open && records.length === 0) return null;
   return <div className="pd-side-question-region">
     {records.map((record) => <SideQuestionCard key={record.id} record={record} anchorEntryId={anchorEntryId} />)}
-    {open && <SideQuestionComposer anchorEntryId={anchorEntryId} editOfId={target?.editOfId} initialText={target?.initialText} />}
+    {open && <SideQuestionComposer key={target?.editOfId ?? 'new'} anchorEntryId={anchorEntryId} editOfId={target?.editOfId} initialText={target?.initialText} />}
   </div>;
 });

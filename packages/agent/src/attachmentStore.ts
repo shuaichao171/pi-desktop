@@ -82,7 +82,7 @@ export class AttachmentStore {
 		// Adding the same attachment again must also repair a damaged blob; read() tells users to do exactly that.
 		if (!this.holds(path, json)) {
 			this.collect();
-			const used = readdirSync(this.blobs).reduce((sum, name) => name === `${id}.json` ? sum : sum + statSync(join(this.blobs, name)).size, 0);
+			const used = readdirSync(this.blobs).reduce((sum, name) => name === `${id}.json` || !/^[a-f0-9]{64}\.json$/.test(name) ? sum : sum + (statSync(join(this.blobs, name), { throwIfNoEntry: false })?.size ?? 0), 0);
 			if (used + Buffer.byteLength(json) > this.maxBytes) throw new Error('附件存储已满，请删除不需要的草稿后重试');
 			atomicInputJson(path, attachment);
 		}
@@ -239,7 +239,14 @@ export class AttachmentStore {
 			try { const path = join(this.owners, file); const record = JSON.parse(readFileSync(path, 'utf8')) as Owner; if (record.expires && record.expires < now) { unlinkSync(path); continue; } for (const ref of record.refs) retained.add(ref.id); }
 			catch { return { removed: 0 }; } // Never collect through an unreadable ownership record.
 		}
-		for (const file of readdirSync(this.blobs)) { const id = file.replace(/\.json$/, ''), path = join(this.blobs, file); if (/^[a-f0-9]{64}\.json$/.test(file) && !retained.has(id) && now - statSync(path).mtimeMs > RETENTION_MS) { unlinkSync(path); removed++; } }
+		for (const file of readdirSync(this.blobs)) {
+			if (!/^[a-f0-9]{64}\.json$/.test(file)) continue;
+			const id = file.replace(/\.json$/, ''), path = join(this.blobs, file);
+			if (retained.has(id)) continue;
+			const info = statSync(path, { throwIfNoEntry: false });
+			if (!info || now - info.mtimeMs <= RETENTION_MS) continue;
+			try { unlinkSync(path); removed++; } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+		}
 		return { removed };
 	}
 }

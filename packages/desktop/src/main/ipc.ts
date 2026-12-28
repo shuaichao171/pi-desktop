@@ -22,6 +22,7 @@ import { createIsolatedAgentService } from './agentClient';
 import type { UiSessionDeleteBatchResult, UiSideChatParent, UiSessionMoveCleanup } from '@pidesktop/shared';
 import type { UiBackgroundTaskLogRequest, UiBackgroundTaskPolicy, UiBackgroundTaskScope } from '@pidesktop/shared';
 import { guardExternalNavigation } from './externalLinks';
+import { showEditContextMenu } from './editContextMenu';
 import { InterruptedRunTracker, isRunningRuntime } from './interruptedRuns';
 import { hostedHeldSessionPaths, isPaiSender, isPaiWindow, isPaneSender, paiHeldSessionPaths, paiSlotForSender, paiWindowSlots, paneHeldSessionPaths, paneSlotForSender, paneSlots, registerPaiWindowSlot, unregisterPaiWindowSlot } from './paiWindows';
 import { closeSideChatsForDeletion, initSplitPanes, openSplitPane, prepareSideChatsForMove, releaseSideChatPane, closeSplitPane, setPaneBounds, setPaneHidden, describePanes, notifyPaneRendererReady, disposeAllPanes, panePendingDialogRequests, paneById, paneIdsFor, resolvePanePendingDialog } from './splitPanes';
@@ -439,6 +440,9 @@ function createPaiWindow(request: PaiWindowRequest): void {
 	// Hosted surfaces must not navigate away: the transcript's links leave to the
 	// system browser, and a dead localhost address keeps the window on its own document.
 	guardExternalNavigation(win.webContents);
+	win.webContents.on('context-menu', (_event, params) => {
+		showEditContextMenu(win, params);
+	});
 	win.on('close', (event) => {
 		// A second close must not bypass an outstanding confirmation.
 		event.preventDefault();
@@ -736,9 +740,21 @@ export function saveCloseChoice(behavior: DesktopSettings['closeBehavior']): Pro
 	});
 }
 
-/** Sends a main → renderer command (tray menu, notification clicks). */
+/** Sends a main → renderer command (tray menu, notification clicks, appearance sync). */
 export function sendAppCommand(command: UiAppCommand): void {
-	broadcastToRenderers(IPC_CHANNELS.appCommand, command);
+	if (command.type === 'appearance-changed') {
+		broadcastToRenderers(IPC_CHANNELS.appCommand, command);
+		for (const pane of paneSlots()) {
+			try {
+				if (!pane.disposed && !pane.webContents.isDestroyed()) pane.webContents.send(IPC_CHANNELS.appCommand, command);
+			} catch (error) {
+				console.error('Failed to send app:command to split pane:', error);
+			}
+		}
+		return;
+	}
+	// Main-window commands (open-settings, new-session, switch-session) must never target hosted pai windows.
+	broadcastToRenderers(IPC_CHANNELS.appCommand, command, (win) => !isPaiWindow(win));
 }
 
 /** True while a foreground/background conversation turn, split pane, pai window, or automation run is active (4.2). */
@@ -1359,8 +1375,6 @@ async function readSessionHeader(path: string): Promise<{ cwd: string; id?: stri
 async function requireSessionOwners(paths: string[], allowCurrentDraft = false): Promise<Map<string, string>> {
 	const targets = [...new Set(paths.map(normalizeSessionPath))];
 	if (targets.some((path) => automationExecutor.isSessionRunning(path))) throw new Error('自动化仍在运行，请结束后再打开会话');
-	const heldByPai = new Set(paiHeldSessionPaths());
-	if (targets.some((path) => heldByPai.has(path))) throw new Error('会话已在 pai 小窗中打开，请先关闭该小窗');
 	// Only explicit naming may materialize a currently loaded, unsaved session.
 	// Snapshot identity is trusted host state; the agent rechecks its runtime path.
 	const current = allowCurrentDraft ? await agentService.getSnapshot() : null;
@@ -1615,7 +1629,7 @@ const mainOnlyChannels = new Set<string>([
 	AGENT_RUNTIME_CHANNELS.installAgent, AGENT_RUNTIME_CHANNELS.cancelAgentInstall, AGENT_RUNTIME_CHANNELS.listAgentInstalls, AGENT_RUNTIME_CHANNELS.openAgentLogin,
 	IPC_CHANNELS.updateCheck, IPC_CHANNELS.updateDownload, IPC_CHANNELS.updateInstall,
 	IPC_CHANNELS.automationSnapshot, IPC_CHANNELS.automationSave, IPC_CHANNELS.automationSetEnabled, IPC_CHANNELS.automationDelete, IPC_CHANNELS.automationRun, IPC_CHANNELS.automationCancelRun,
-	IPC_CHANNELS.workspaceOpenFolder, IPC_CHANNELS.workspaceReadFile,
+	IPC_CHANNELS.workspaceOpenFolder, IPC_CHANNELS.workspaceOpenPath, IPC_CHANNELS.workspacePickPath, IPC_CHANNELS.workspaceReadFile,
 	IPC_CHANNELS.workspaceCreateEntry, IPC_CHANNELS.workspaceWriteFile, IPC_CHANNELS.workspaceExportPage, IPC_CHANNELS.workspaceRenameEntry, IPC_CHANNELS.workspaceDeleteEntry,
 	IPC_CHANNELS.workspaceGitStatus, IPC_CHANNELS.workspaceGitDiff, IPC_CHANNELS.workspaceBranches, IPC_CHANNELS.workspaceCheckoutBranch,
 	IPC_CHANNELS.workspaceGitSetStaged, IPC_CHANNELS.workspaceGitDiscard, IPC_CHANNELS.workspaceGitLog, IPC_CHANNELS.workspaceGitGraph,
@@ -1671,8 +1685,12 @@ export function registerIpc(options: {
 		engineOptions: agentEngineOptions,
 		updateKeepAwakeBusy,
 		trackRuntime,
+		onSessionsChanged: (cwd) => invalidateSessionListing(cwd),
 		isAutomationRunning: (_cwd, path) => automationExecutor.isSessionRunning(path),
-		isHeldElsewhere: (path) => new Set(paiHeldSessionPaths()).has(path),
+		isHeldElsewhere: (path) => {
+			const key = workspaceKey(path);
+			return paiHeldSessionPaths().some((entry) => workspaceKey(entry) === key);
+		},
 		markBackgroundActivity: (path) => {
 			void (async () => {
 				await withSessionMeta(async (meta) => {
@@ -2083,7 +2101,11 @@ export function registerIpc(options: {
 	// surface: appearance edits (here or from another instance via the watch)
 	// and OS light/dark flips under a 'system' preference both change it.
 	const syncBackgrounds = (appearance = readAppearanceState(appearancePath)) => {
-		syncWindowBackgrounds(BrowserWindow.getAllWindows(), appearance, nativeTheme.shouldUseDarkColors);
+		const background = syncWindowBackgrounds(BrowserWindow.getAllWindows(), appearance, nativeTheme.shouldUseDarkColors);
+		for (const pane of paneSlots()) {
+			if (pane.disposed || pane.parentWin.isDestroyed()) continue;
+			try { pane.view.setBackgroundColor(background); } catch { /* pane torn down mid-loop */ }
+		}
 	};
 	const onNativeThemeUpdated = () => syncBackgrounds();
 	nativeTheme.on?.('updated', onNativeThemeUpdated);
@@ -2105,8 +2127,7 @@ export function registerIpc(options: {
 		sendAppCommand({ type: 'appearance-changed', appearance: state });
 	});
 	handleRendererInvoke(IPC_CHANNELS.desktopSettingsSet, (event, patch: unknown) => {
-		const win = invokingWindow(event);
-		if (event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid desktop-settings sender');
+		if (event.senderFrame !== event.sender.mainFrame) throw new Error('Invalid desktop-settings sender');
 		if (!isRecord(patch)) throw new Error('设置参数无效');
 		let piEngine: UiPiEngineSelection | undefined;
 		if (patch.piEngine !== undefined) {
@@ -2207,7 +2228,16 @@ export function registerIpc(options: {
 	});
 	automationService = automations;
 	goalWatchService = createGoalWatchService({
-		onChanged: (cwd) => broadcastToRenderers(IPC_CHANNELS.goalChanged, { cwd }),
+		onChanged: (cwd) => {
+			broadcastToRenderers(IPC_CHANNELS.goalChanged, { cwd });
+			for (const pane of paneSlots()) {
+				try {
+					if (!pane.disposed && !pane.webContents.isDestroyed()) pane.webContents.send(IPC_CHANNELS.goalChanged, { cwd });
+				} catch (error) {
+					console.error('Failed to send goal:changed to split pane:', error);
+				}
+			}
+		},
 		onError: (error) => console.warn('Goal watch failed:', error),
 	});
 	handleRendererInvoke(IPC_CHANNELS.goalSnapshot, async (_event, cwd: unknown) => {
@@ -2478,6 +2508,7 @@ export function registerIpc(options: {
 			// Removing the project orphans its shell: close() only accepts the terminal of
 			// the *current* workspace, so an unreachable pty would block every later open.
 			await workbenchFeatures?.closeTerminalForWorkspace(cwd);
+			goalWatchService?.unwatch(cwd);
 			await agentService.forgetWorkspace(cwd);
 			await withWorkspaceSettings(async (previous) => {
 				const workspaces = [...new Set([...(Array.isArray(previous.workspaces) ? previous.workspaces : []), previous.cwd]
@@ -2569,7 +2600,7 @@ export function registerIpc(options: {
 		validateOutputRequest(request);
 		if (!validLogKey(request.entryId)) throw new Error('请先打开要导出的日志');
 		const win = invokingWindow(event), agent = agentFor(event);
-		if (event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid export sender');
+		if (event.senderFrame !== event.sender.mainFrame) throw new Error('Invalid export sender');
 		const choice = await dialog.showSaveDialog(win, { defaultPath: 'tool-output.log', filters: [{ name: 'Log', extensions: ['log', 'txt'] }] });
 		if (choice.canceled || !choice.filePath) return false;
 		await agent.exportSessionOutput(request, choice.filePath);
@@ -2599,7 +2630,7 @@ export function registerIpc(options: {
 		const kind = format === 'html' ? 'html' : format === 'jsonl' ? 'jsonl' : null;
 		if (!kind) throw new Error('导出格式无效');
 		const win = invokingWindow(event);
-		if (event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid export sender');
+		if (event.senderFrame !== event.sender.mainFrame) throw new Error('Invalid export sender');
 		const snapshot = await agentFor(event).getSnapshot();
 		const baseName = (snapshot.sessionPath ? basename(snapshot.sessionPath).replace(/\.jsonl$/i, '') : snapshot.sessionId ?? 'session').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 80) || 'session';
 		const filters = [{ name: kind.toUpperCase(), extensions: [kind] }];
@@ -2965,6 +2996,7 @@ export function registerIpc(options: {
 		if (patch.expectedUnreadAt !== undefined && (!Number.isSafeInteger(patch.expectedUnreadAt) || patch.expectedUnreadAt < 0)) throw new Error('会话状态无效');
 		const owner = await requireSessionOwner(path, patch.name !== undefined);
 		if (patch.name !== undefined) {
+			requireSessionNotHosted(path, '再重命名');
 			await agentService.renameSession(path, patch.name, owner);
 			// A rename rewrites the header the listing's name comes from; flag flips
 			// alone merge from live metadata and never need a re-list.
@@ -3022,14 +3054,17 @@ export function registerIpc(options: {
 		const sessions = await SessionListing.listAll();
 		if (disposingServices) throw new Error('Pi agent is shutting down');
 		const [known, meta, runtimeSnapshot, sizes] = await Promise.all([
-			listWorkspaces().then(value => new Set(value)),
+			listWorkspaces().then(value => new Set(value.map(workspaceKey))),
 			withSessionMeta(value => value),
 			agentService.getSnapshot(),
 			// null: deleted while the scan ran.
 			Promise.all(sessions.map(session => stat(session.path).then(value => value.size,
 				(error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? null : 0))),
 		]);
-		const running = new Set([...(runtimeSnapshot.sessionRuntimes?.filter(item => !['idle', 'failed'].includes(item.runtime.phase)).map(item => item.path) ?? []), ...paiHeldSessionPaths()]);
+		const running = new Set([
+			...(runtimeSnapshot.sessionRuntimes?.filter(item => isRunningRuntime(item.runtime)).map(item => workspaceKey(item.path)) ?? []),
+			...hostedHeldSessionPaths().map(workspaceKey),
+		]);
 		const rows: UiMachineSessionSummary[] = [];
 		for (const [index, session] of sessions.entries()) {
 			const bytes = sizes[index];
@@ -3041,8 +3076,8 @@ export function registerIpc(options: {
 				...(flags?.pinned !== undefined ? { pinned: flags.pinned } : {}),
 				...(flags?.archived !== undefined ? { archived: flags.archived } : {}),
 				...(flags?.unread !== undefined ? { unread: flags.unread } : {}),
-				cwd: session.cwd, registered: known.has(session.cwd),
-				running: running.has(session.path) || automationExecutor.isSessionRunning(session.path),
+				cwd: session.cwd, registered: known.has(workspaceKey(session.cwd)),
+				running: running.has(workspaceKey(session.path)) || automationExecutor.isSessionRunning(session.path),
 				bytes,
 			});
 		}

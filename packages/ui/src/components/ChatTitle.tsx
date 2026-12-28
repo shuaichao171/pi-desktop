@@ -7,7 +7,7 @@ export interface ChatTitleHandle { beginRename(): void }
 
 export const ChatTitle = forwardRef<ChatTitleHandle, { title: string; sessionPath: string | null }>(function ChatTitle({ title, sessionPath }, ref) {
 	const { t } = useT();
-	const enabled = useChatStore((state) => Boolean(state.bridge && state.sessionId && !state.navigationPending && (state.status === 'idle' || state.status === 'busy')));
+	const enabled = useChatStore((state) => Boolean(state.bridge && !state.hostedChatWindow && state.sessionId && !state.navigationPending && (state.status === 'idle' || state.status === 'busy')));
 	const updateSessionMeta = useChatStore((state) => state.updateSessionMeta);
 	const [editing, setEditing] = useState(false);
 	const [draft, setDraft] = useState(title);

@@ -143,7 +143,10 @@ function currentWindowTheme(): ReturnType<typeof resolveWindowTheme> {
 }
 
 function showMainWindow(): void {
-	const windows = BrowserWindow.getAllWindows();
+	// Prefer tracked main windows over hosted pai windows so tray restore and
+	// second-instance launches always bring back a hidden main window.
+	const mainWindows = [...rendererWindows].filter((window) => !window.isDestroyed());
+	const windows = mainWindows.length > 0 ? mainWindows : BrowserWindow.getAllWindows().filter((window) => !window.isDestroyed());
 	const target = windows.find((window) => window.isVisible()) ?? windows.find((window) => window.isMinimized()) ?? windows[0];
 	// A tray click or second launch must wait for the window's first paint and renderer handshake.
 	if (!target || target.isDestroyed() || pendingWindowReveals.has(target)) return;

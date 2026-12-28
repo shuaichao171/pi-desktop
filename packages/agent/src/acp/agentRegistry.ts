@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { lockSync } from 'proper-lockfile';
 import { AgentPreferences } from './agentPreferences.ts';
 import { isValidAgentId, PI_AGENT_ID, requireAgentSaveRequest, type UiAgentConfig, type UiAgentInstaller, type UiAgentSaveRequest, type UiAgentStatus } from '@pidesktop/shared';
-import { refreshStoredSearchPath, resolveCommand, spawnResolved, withAgentSearchPath } from './command.ts';
+import { mergeProcessEnv, refreshStoredSearchPath, resolveCommand, spawnResolved, withAgentSearchPath } from './command.ts';
 
 const AGY_INSTALL = { kind: 'script', windowsUrl: 'https://antigravity.google/cli/install.ps1', posixUrl: 'https://antigravity.google/cli/install.sh' } as const;
 
@@ -187,7 +187,7 @@ export class AgentRegistry {
 
 	async status(agent: UiAgentConfig, refresh = false): Promise<UiAgentStatus> {
 		if (!agent.enabled) return { ...agent, readiness: 'disabled', version: null, resolvedCommand: null };
-		const env = withAgentSearchPath({ ...process.env, ...agent.env });
+		const env = withAgentSearchPath(mergeProcessEnv(process.env, agent.env));
 		let probe = this.probes.get(agent.id);
 		if (refresh || !probe || probe.command !== agent.command) {
 			const resolved = resolveCommand(agent.command, env);

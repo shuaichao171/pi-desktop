@@ -6,7 +6,7 @@ import type { UiAgentConfig, UiAgentInstaller } from '@pidesktop/shared';
 import { agentProxyProbeUrl, resolveAgentSystemProxy, withSystemProxy } from './agentProxy.ts';
 import { BUILTIN_AGENTS, installerCommandLine } from './agentRegistry.ts';
 import { withClaudeCodeExecutable } from './claudeExecutable.ts';
-import { resolveCommand, spawnResolved, withAgentSearchPath } from './command.ts';
+import { mergeProcessEnv, resolveCommand, spawnResolved, withAgentSearchPath } from './command.ts';
 
 /**
  * One-click setup of built-in agents: the official installer and the agent's
@@ -108,7 +108,7 @@ export async function openAgentLoginTerminal(agent: UiAgentConfig, platform: Nod
 	if (!login) throw new Error(`${agent.displayName} 没有可在终端中运行的登录命令`);
 	if (![login.command, ...login.args].every((token) => SAFE_TOKEN.test(token))) throw new Error('登录命令无效');
 	const proxy = await resolveAgentSystemProxy(agentProxyProbeUrl(agent));
-	const base = withAgentSearchPath({ ...process.env, ...agent.env });
+	const base = withAgentSearchPath(mergeProcessEnv(process.env, agent.env));
 	const resolved = resolveCommand(login.command, base);
 	if (!resolved) throw new Error(`未找到命令 ${login.command}，请先安装 ${agent.displayName}`);
 	const env = withSystemProxy(withClaudeCodeExecutable(resolved, base), proxy, platform);

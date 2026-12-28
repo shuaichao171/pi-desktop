@@ -222,11 +222,11 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 	const submenuTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const [openers, setOpeners] = useState<WorkspaceOpener[] | null>(null);
 	const openersRequested = useRef(false);
-	useEffect(() => { setSubmenu(null); setBarFlyout(null); setBarSubFlyout(null); setBarCssDraft(null); setAiPromptCopied(false); setBarConfirm(null); }, [popup]);
+	useEffect(() => { setSubmenu(null); setBarFlyout(null); setBarSubFlyout(null); setCustomEntryFlyout(null); setUserDeleteFlyout(null); setBarCssDraft(null); setAiPromptCopied(false); setBarConfirm(null); }, [popup]);
 	// Closing the main menu or its flyout also dismisses the nested bar/sub flyouts;
 	// their own changes must not reset them (that would self-close them).
-	useEffect(() => { setBarFlyout(null); }, [popup, submenu]);
-	useEffect(() => { setBarSubFlyout(null); }, [popup, submenu, barFlyout]);
+	useEffect(() => { setBarFlyout(null); setCustomEntryFlyout(null); setUserDeleteFlyout(null); }, [popup, submenu]);
+	useEffect(() => { setBarSubFlyout(null); setUserDeleteFlyout(null); }, [popup, submenu, barFlyout]);
 	useEffect(() => () => { if (submenuTimer.current) clearTimeout(submenuTimer.current); if (barTimer.current) clearTimeout(barTimer.current); if (barSubTimer.current) clearTimeout(barSubTimer.current); }, []);
 	const [creatingProject, setCreatingProject] = useState(false);
 	const [newProjectGroup, setNewProjectGroup] = useState<string | null>(null);
@@ -1846,7 +1846,7 @@ export function SidebarSessionPanel({ visible, focusedChats = false, onFocusedCh
 					{(customEntries[sidebarWorkspaceKey(popup.workspace)]?.length ?? 0) > 0 && <p className="pd-sidebar-menu-note">{t('sidebar.customEntryHint')}</p>}
 					{submenuItem({ key: 'add-command', label: t('sidebar.customCommandAdd'), icon: 'plus', onSelect: () => { const workspace = popup.workspace; setCustomDraft(''); setPopup({ kind: 'add-custom-command', workspace, anchor: popup.anchor, trigger: popup.trigger }); } })}
 					{submenuItem({ key: 'add-open', label: t('sidebar.customOpenAdd'), icon: 'plus', onSelect: () => { const workspace = popup.workspace; setCustomPathDraft(''); setPopup({ kind: 'add-custom-open', workspace, anchor: popup.anchor, trigger: popup.trigger }); } })}
-					{customEntryFlyout && <SidebarSubmenu anchor={customEntryFlyout.anchor} label={t('sidebar.customRename')} autoFocus onPointerEnter={clearBarSubTimer} onClose={() => setCustomEntryFlyout(null)}>
+					{customEntryFlyout && <SidebarSubmenu anchor={customEntryFlyout.anchor} label={t('sidebar.customRename')} autoFocus onPointerEnter={clearSubmenuTimer} onClose={() => setCustomEntryFlyout(null)}>
 						{submenuItem({ key: 'rename', label: t('sidebar.customRename'), icon: 'pencil', onSelect: () => { const workspace = popup.workspace; const entryId = customEntryFlyout.entryId; setCustomRenameDraft((customEntries[sidebarWorkspaceKey(workspace)] ?? []).find((entry) => entry.id === entryId)?.label ?? ''); setCustomEntryFlyout(null); setPopup({ kind: 'rename-custom-entry', workspace, entryId, anchor: popup.anchor, trigger: popup.trigger }); } })}
 						{submenuItem({ key: 'delete', label: t('sidebar.customDelete'), icon: 'trash', onSelect: () => { removeCustomEntry(popup.workspace, customEntryFlyout.entryId); setCustomEntryFlyout(null); } })}
 					</SidebarSubmenu>}

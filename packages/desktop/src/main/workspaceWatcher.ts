@@ -1,5 +1,5 @@
-import { watch, type FSWatcher } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type { WorkspaceChangeEvent } from '@pidesktop/shared';
 
 /**
@@ -33,6 +33,43 @@ export function classifyWorkspaceChange(filename: string | null): { files: boole
 	}
 	// Working-tree edits change both the tree and the Git status.
 	return { files: true, git: true };
+}
+
+const MAX_GIT_POINTER_BYTES = 8192;
+
+function isUnsafeGitPointerPath(value: string): boolean {
+	return /[\u0000-\u001f\u007f]/.test(value) || /^[\\/]{2}/.test(value);
+}
+
+function resolveGitDirectories(workspaceCwd: string): { gitDir: string; commonDir: string; external: boolean } | null {
+	const dotGit = join(workspaceCwd, '.git');
+	let info;
+	try { info = statSync(dotGit); } catch { return null; }
+	if (info.isDirectory()) return { gitDir: dotGit, commonDir: dotGit, external: false };
+	if (!info.isFile() || info.size > MAX_GIT_POINTER_BYTES) return null;
+	try {
+		const raw = readFileSync(dotGit, 'utf8');
+		const match = /^gitdir:\s*(.+)$/im.exec(raw);
+		const rawGitDir = match?.[1]?.trim();
+		if (!rawGitDir || isUnsafeGitPointerPath(rawGitDir)) return null;
+		const gitDir = resolve(workspaceCwd, rawGitDir);
+		if (isUnsafeGitPointerPath(gitDir)) return null;
+		let commonDir = gitDir;
+		try {
+			const commonPath = join(gitDir, 'commondir');
+			const commonInfo = statSync(commonPath);
+			if (commonInfo.isFile() && commonInfo.size <= MAX_GIT_POINTER_BYTES) {
+				const commonRaw = readFileSync(commonPath, 'utf8').trim();
+				if (commonRaw && !isUnsafeGitPointerPath(commonRaw)) {
+					const resolvedCommon = resolve(gitDir, commonRaw);
+					if (!isUnsafeGitPointerPath(resolvedCommon)) commonDir = resolvedCommon;
+				}
+			}
+		} catch { /* submodule or non-worktree gitdir file without commondir */ }
+		return { gitDir, commonDir, external: true };
+	} catch {
+		return null;
+	}
 }
 
 export function createWorkspaceWatcher(emit: (event: WorkspaceChangeEvent) => void, platform: NodeJS.Platform = process.platform) {
@@ -72,7 +109,24 @@ export function createWorkspaceWatcher(emit: (event: WorkspaceChangeEvent) => vo
 			if (!next) return;
 			const recursive = platform !== 'linux';
 			open(next, '', recursive);
-			if (!recursive) open(join(next, '.git'), '.git/', false);
+			const gitDirs = resolveGitDirectories(next);
+			if (gitDirs) {
+				if (recursive) {
+					if (gitDirs.external) {
+						// Worktrees/submodules store HEAD/index outside <cwd>; watch them directly.
+						open(gitDirs.gitDir, '.git/', true);
+						if (gitDirs.commonDir !== gitDirs.gitDir) {
+							open(gitDirs.commonDir, '.git/', false);
+							open(join(gitDirs.commonDir, 'refs'), '.git/refs/', true);
+						}
+					}
+				} else {
+					open(gitDirs.gitDir, '.git/', false);
+					if (gitDirs.commonDir !== gitDirs.gitDir) open(gitDirs.commonDir, '.git/', false);
+					open(join(gitDirs.commonDir, 'refs'), '.git/refs/', false);
+					open(join(gitDirs.commonDir, 'refs', 'heads'), '.git/refs/heads/', false);
+				}
+			}
 		},
 		stop(): void {
 			for (const watcher of watchers) watcher.close();

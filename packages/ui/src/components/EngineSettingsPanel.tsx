@@ -137,8 +137,9 @@ export function EngineSettingsPanel({ onDraftStateChange }: { onDraftStateChange
 
 	const builtinVersion = status?.builtinVersion ?? null;
 	const active = status?.active ?? null;
+	const hostedChatWindow = useChatStore(state => state.hostedChatWindow);
 	const activeName = active ? t(active.mode === 'builtin' ? 'settings.engineBuiltinTitle' : 'settings.engineCustom') : null;
-	const restartButton = (action: string) => <button type="button" className="pd-btn pd-engine-button" data-action={action} disabled={pending !== null} onClick={() => void relaunch()}>
+	const restartButton = (action: string) => hostedChatWindow ? null : <button type="button" className="pd-btn pd-engine-button" data-action={action} disabled={pending !== null} onClick={() => void relaunch()}>
 		<Icon name="refresh" width="14" height="14" />{t(restarting ? 'settings.engineRestarting' : 'settings.engineRestart')}
 	</button>;
 	const modes: Array<{ value: EngineMode; title: string; hint: string; icon: 'spark' | 'folder' }> = [

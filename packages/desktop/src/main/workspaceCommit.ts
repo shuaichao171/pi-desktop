@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, open, readFile, realpath, rename, rm, writeFile } from 
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { CommitScope, WorkspaceCommitPreview } from '@pidesktop/shared/workbenchFeatures';
-import { runFeatureProcess, safeGitEnv, type ProcessRunner } from './gitFeatureProcess.ts';
+import { hashFeatureProcessStdout, runFeatureProcess, runFeatureProcessTruncated, safeGitEnv, type ProcessRunner } from './gitFeatureProcess.ts';
 type Snapshot = { preview: WorkspaceCommitPreview; root: string; repository: string; directory: string; index: string; indexBytes: Buffer | null; tree: string; fingerprint: string };
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 /** Missing user.name / user.email becomes an actionable message instead of raw Git stderr. */
@@ -91,11 +91,23 @@ export class WorkspaceCommitService {
         else { additions += Number(counts[1]); deletions += Number(counts[2]); }
       }
       for (const file of files) if (binaryPaths.has(file.path)) file.binary = true;
-      const fullDiff = (await this.git(repository, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', base, tree])).stdout;
-      const context = `# Commit scope: ${scope}\n${files.map(file => `${file.status} ${file.path}`).join('\n')}\n\n${fullDiff.slice(0, 64 * 1024)}`;
-      const worktree = (await this.git(root, ['diff', '--binary', '--no-ext-diff', '--no-textconv', '--', '.'])).stdout;
-      const fingerprint = digest(JSON.stringify([head, branch, tree, indexBytes && digest(indexBytes), worktree]));
-      return { root, repository, directory, index, indexBytes, tree, fingerprint, preview: { id: randomUUID(), cwd, scope, branch, head, files, additions, deletions, context, truncated: fullDiff.length > 64 * 1024, createdAt: new Date().toISOString() } };
+      const PREVIEW_DIFF_CHARS = 64 * 1024;
+      let fullDiff: string;
+      let truncated: boolean;
+      if (this.run === runFeatureProcess) {
+        const diffResult = await runFeatureProcessTruncated('git', ['-C', repository, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', base, tree], { env: safeGitEnv(), maxBytes: PREVIEW_DIFF_CHARS * 4 + 4 });
+        fullDiff = diffResult.stdout;
+        truncated = diffResult.truncated || fullDiff.length > PREVIEW_DIFF_CHARS;
+      } else {
+        fullDiff = (await this.git(repository, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', base, tree])).stdout;
+        truncated = fullDiff.length > PREVIEW_DIFF_CHARS;
+      }
+      const context = `# Commit scope: ${scope}\n${files.map(file => `${file.status} ${file.path}`).join('\n')}\n\n${fullDiff.slice(0, PREVIEW_DIFF_CHARS)}`;
+      const worktreeDigest = this.run === runFeatureProcess
+        ? await hashFeatureProcessStdout('git', ['-C', root, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=', 'diff', '--binary', '--no-ext-diff', '--no-textconv', '--', '.'], { env: safeGitEnv() })
+        : digest((await this.git(root, ['diff', '--binary', '--no-ext-diff', '--no-textconv', '--', '.'])).stdout);
+      const fingerprint = digest(JSON.stringify([head, branch, tree, indexBytes && digest(indexBytes), worktreeDigest]));
+      return { root, repository, directory, index, indexBytes, tree, fingerprint, preview: { id: randomUUID(), cwd, scope, branch, head, files, additions, deletions, context, truncated, createdAt: new Date().toISOString() } };
     } catch (error) { await rm(directory, { recursive: true, force: true }); throw error; }
   }
   private async replaceEntries(repository: string, index: string, prefix: string, entries: string) {

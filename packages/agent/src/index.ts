@@ -123,7 +123,7 @@ import type { AcpRequestPermissionOutcome, AcpRequestPermissionParams } from './
 import { AGENT_BINDING_CUSTOM_TYPE, AGENT_SETTINGS_CUSTOM_TYPE, HANDOFF_CUSTOM_TYPE, HANDOFF_DELIVERED_CUSTOM_TYPE, hasConversation, pendingIncomingHandoff, readAgentBinding, readAgentSettings, renderHandoffContext, resolveBranchNativeSession, type AgentSettingsRecord, type HandoffRecord } from './acp/handoff.ts';
 export { AgentRegistry } from './acp/agentRegistry.ts';
 import { BUILTIN_SLASH_COMMANDS, expandSlashPrompt, validateSlashCommandRequest, validSlashCommandName } from './slashCommands.ts';
-import { CUSTOM_PROVIDER_APIS, assertWritableDocument, commitProviderDocument, connectionReadOnlyReason, getBuiltinProviderIds, getCachedDisabledModels, literalApiKey, loadModelPrefs, loadModelPrefsFile, loadUsageQueryPrefs, mergeProvider, mergeProviderModels, mergeProviderUsageQuery, parseProviderDocumentText, readProviderDocument, restoreProviderBackupFiles, safeProviderUrl, setModelDisabled, setUsageQueryPref, validateDiscoveryRequest, validateProviderId, validateProviderModelsRequest, validateProviderRequest, validateProviderWithSdk, type ProviderBackupFiles, type ProviderDocument, type ProviderModelsChange } from './customProviders.ts';
+import { CUSTOM_PROVIDER_APIS, assertWritableDocument, commitProviderDocument, connectionReadOnlyReason, getBuiltinProviderIds, getCachedDisabledModels, literalApiKey, loadModelPrefs, loadModelPrefsFile, loadUsageQueryPrefs, mergeProvider, mergeProviderModels, mergeProviderUsageQuery, parseProviderDocumentText, readProviderDocument, restoreProviderBackupFilesWithRollback, safeProviderUrl, setModelDisabled, setUsageQueryPref, validateDiscoveryRequest, validateProviderId, validateProviderModelsRequest, validateProviderRequest, validateProviderWithSdk, type ProviderBackupFiles, type ProviderDocument, type ProviderModelsChange } from './customProviders.ts';
 import { discoverProviderModels, ProviderDiscoveryError } from './providerDiscovery.ts';
 import { bindProviderNetwork, runWithProviderNetwork } from './providerNetwork.ts';
 export { configureProviderNetwork } from './providerNetwork.ts';
@@ -556,7 +556,7 @@ function createRuntimeFactory(
 			agentDir,
 			settingsManager,
 			resourceLoaderOptions: { extensionFactories: [
-				{ name: 'desktop-mcp', hidden: true, factory: mcp.extension(cwd, sessionManager.getSessionId()) },
+				{ name: 'desktop-mcp', hidden: true, factory: mcp.extension(cwd, sessionManager.getSessionId(), sessionManager) },
 				{ name: 'desktop-repeat-tool-guard', hidden: true, factory: repeatToolGuardExtension },
 				{ name: 'desktop-file-changes', hidden: true, factory: fileChanges.extension },
 				{ name: 'desktop-tool-output', hidden: true, factory: toolOutputExtension(agentDir) },
@@ -651,7 +651,7 @@ class SingleAgentService {
 	private readonly modelTests = new ModelTestService();
 	private readonly projectDefaults = new ProjectDefaultsService();
 	private readonly mcp: McpManager;
-	private mcpOwnerId: string | null = null;
+	private mcpOwner: { sessionId: string; token: object } | null = null;
 	private readonly fileChangeTrackers = new WeakMap<PiRuntime['session'], SessionFileChanges>();
 	private conversationRuns: ConversationRunTracker | null = null;
 	/** Latest pi-subagents fleet snapshot from the subagent-async widget; null when idle/absent. */
@@ -1553,6 +1553,19 @@ class SingleAgentService {
 		}
 	}
 
+	async refreshAfterBackupRestore(rebindProviders: ReadonlySet<string>): Promise<void> {
+		const session = this.runtime?.session;
+		if (!session) return;
+		const result = await session.modelRuntime.refresh({ allowNetwork: false });
+		if (result.aborted || result.errors.size || session.modelRuntime.getError()) throw new Error('Pi 无法刷新供应商配置');
+		if (session.model && rebindProviders.has(session.model.provider)) {
+			const updated = session.modelRuntime.getModel(session.model.provider, session.model.id);
+			if (!updated) throw new Error('当前模型仍被会话使用，请先切换模型');
+			if (JSON.stringify(updated) !== JSON.stringify(session.model)) await session.setModel(updated);
+			this.fire({ type: 'model', ...this.selection(session) });
+		}
+	}
+
 	async writeProviderCredential(provider: string, encodedKey: string | undefined): Promise<void> {
 		const session = this.runtime?.session;
 		if (!session) throw new Error('Agent is not initialized');
@@ -1587,19 +1600,21 @@ class SingleAgentService {
 	/** Host-authoritative send gate: the live catalog must still resolve the selected
 	 * model (and accept image attachments when present). Runs before the busy transition
 	 * and any ACK, so a blocked send never consumes the draft or the input queue. */
-	private assertPromptModelAvailable(session: PiRuntime['session'], attachments: UiAttachment[]): void {
+	private assertPromptModelAvailable(session: PiRuntime['session'], attachments: UiAttachment[], emitError = true): void {
 		const selected = this.state.model ? session.modelRuntime.getAvailableSnapshot()
 			.find((item) => item.provider === this.state.modelProvider && item.id === this.state.model) : undefined;
 		const disabled = selected ? getCachedDisabledModels()[selected.provider]?.includes(selected.id) : false;
 		if (!selected || disabled) {
 			const message = `当前模型不可用：${this.state.modelProvider || '?'}/${this.state.model || '?'}。请在模型设置中选择可用模型后重试。`;
-			this.fireError(createAgentError({ message, kind: 'model-unavailable' }));
-			throw createAgentError({ message, kind: 'model-unavailable' });
+			const error = createAgentError({ message, kind: 'model-unavailable' });
+			if (emitError) this.fireError(error);
+			throw error;
 		}
 		if (attachments.some((attachment) => attachment.kind === 'image') && !selected.input.includes('image')) {
 			const message = `当前模型 ${selected.name} 不支持图片输入，请移除图片或切换到支持视觉的模型。`;
-			this.fireError(createAgentError({ message, kind: 'model-unavailable' }));
-			throw createAgentError({ message, kind: 'model-unavailable' });
+			const error = createAgentError({ message, kind: 'model-unavailable' });
+			if (emitError) this.fireError(error);
+			throw error;
 		}
 	}
 
@@ -1965,9 +1980,26 @@ class SingleAgentService {
 		imageAttachments(preserved);
 		this.assertPromptModelAvailable(runtime.session, preserved);
 		const tracker = fileMode === 'rewind' ? this.fileChangeTrackers.get(runtime.session) : undefined;
+		const isLeafUser = entryId === runtime.session.sessionManager.getLeafId();
+		const navigate = async (): Promise<{ cancelled: boolean }> => {
+			if (!isLeafUser) return runtime.session.navigateTree(entryId);
+			const parentId = entry.parentId;
+			const parentEntry = parentId ? runtime.session.sessionManager.getEntry(parentId) : undefined;
+			const parentIsPrompt = parentEntry?.type === 'custom_message'
+				|| (parentEntry?.type === 'message' && parentEntry.message.role === 'user');
+			if (parentId && !parentIsPrompt) return runtime.session.navigateTree(parentId);
+			// Leaf user entry at root or immediately following another user/custom prompt:
+			// navigateTree(entryId) is a no-op in Pi SDK, so rewind the leaf directly.
+			if (parentId === null) runtime.session.sessionManager.resetLeaf();
+			else runtime.session.sessionManager.branch(parentId);
+			const sessionInternals = runtime.session as unknown as { _refreshFinalizedContext?: () => void };
+			if (typeof sessionInternals._refreshFinalizedContext === 'function') sessionInternals._refreshFinalizedContext();
+			else runtime.session.agent.state.messages = runtime.session.sessionManager.buildSessionContext().messages;
+			return { cancelled: false };
+		};
 		const result = await this.runTreeNavigation(runtime, () => tracker
-			? tracker.withBeforeTree(entryId, () => this.rewindEditFiles(entryId), () => runtime.session.navigateTree(entryId))
-			: runtime.session.navigateTree(entryId));
+			? tracker.withBeforeTree(entryId, () => this.rewindEditFiles(entryId), navigate)
+			: navigate());
 		if (result.cancelled) return { cancelled: true };
 		await this.prompt(text, undefined, preserved);
 		return { cancelled: false };
@@ -2930,12 +2962,18 @@ class SingleAgentService {
 		const unprompted = !steering && this.acp?.busy === true;
 		if (unprompted && !agentSteers) throw new Error(this.agentName() + ' 正在回复，外部 Agent 不支持运行中追加消息；请等它结束或先停止');
 		if (!steering && !unprompted && this.acpOrchestratorRestartTimer) {
-			// Flush pending Orchestrator settings restart synchronously before starting the turn.
+			// Flush pending Orchestrator settings restart synchronously before starting the turn,
+			// holding activePromptCalls so concurrent sends/switches cannot race the teardown.
 			this.clearOrchestratorRestartTimer();
 			const stale = this.acp;
 			this.acp = null;
 			this.acpToolChanges.clear();
-			await stale?.dispose().catch(() => {});
+			this.activePromptCalls += 1;
+			try { await stale?.dispose().catch(() => {}); }
+			finally { this.activePromptCalls -= 1; }
+			if (this.closing || this.lifecycleOperation || this.runtime?.session !== session || !this.agentBinding) {
+				throw new Error('会话已切换或关闭，消息未发送');
+			}
 		}
 		const conversation = this.ensureAcp(session);
 		const promptText = withTextAttachments(text, attachments);
@@ -2999,6 +3037,9 @@ class SingleAgentService {
 		}
 		this.onSessionEvent({ type: 'agent_settled', aborted: false } as AgentSessionEvent);
 		if (this.acp === conversation && this.acpConfigStale) void this.restartAgent();
+		if (!this.closing && !this.lifecycleOperation && this.runtime?.session === session && this.agentBinding) {
+			this.scheduleQueueResume();
+		}
 	}
 
 	/** This conversation's context for continuing in another agent. */
@@ -3095,8 +3136,12 @@ class SingleAgentService {
 				run => { if (this.runtime?.session.sessionManager === manager) this.fire({ type: 'run', run }); },
 				error => this.fire({ type: 'error', message: `流程时间记录无法保存：${errorMessage(error)}` }));
 		}
-		if (this.mcpOwnerId && this.mcpOwnerId !== runtime.session.sessionId) await this.mcp.disposeOwner(this.mcpOwnerId);
-		this.mcpOwnerId = runtime.session.sessionId;
+		const nextMcpToken = runtime.session.sessionManager;
+		const nextMcpId = runtime.session.sessionId;
+		if (this.mcpOwner && (this.mcpOwner.sessionId !== nextMcpId || this.mcpOwner.token !== nextMcpToken)) {
+			await this.mcp.disposeOwner(this.mcpOwner.sessionId, this.mcpOwner.token);
+		}
+		this.mcpOwner = { sessionId: nextMcpId, token: nextMcpToken };
 		this.unsubscribe?.();
 		this.unsubscribe = null;
 		// The fleet widget belongs to the previous session; its runs may outlive the switch
@@ -3149,6 +3194,26 @@ class SingleAgentService {
 				resume: () => this.scheduleQueueResume(),
 				notificationWritten: (id) => session.sessionManager.getEntries().some(entry => entry.type === 'message' && backgroundNotificationId(entry.message) === id),
 				reconcileNotification: (id) => this.backgroundManager.reconcile(session.sessionId, id),
+				beforeResume: (message) => {
+					if (this.closing || this.lifecycleOperation || this.activePromptCalls > 0 || !session.isIdle) throw new Error('会话状态已变化，请稍后发送消息');
+					if (this.pluginReloadError || this.pluginModelError) throw new Error(this.pluginReloadError ?? this.pluginModelError!);
+					if (this.activeConfigurationCalls > 0) throw new Error('设置正在更新，请稍后发送消息');
+					this.assertPromptModelAvailable(session, userAttachments(message as MessageLike) ?? [], false);
+				},
+				runResumed: (message, id) => {
+					// Return synchronously for native Pi sessions to avoid yielding before `_startRun`.
+					if (!this.agentBinding) return false;
+					const text = userText(message as MessageLike);
+					const attachments = userAttachments(message as MessageLike) ?? [];
+					return this.inputRequest.run(
+						{ id: id ?? randomUUID(), sessionId: session.sessionId, text, attachments },
+						async () => {
+							await this.sendAgentPrompt(text, attachments);
+							if (id) this.inputQueue?.consumed(undefined, id);
+							return true;
+						},
+					);
+				},
 			});
 			this.inputQueue.reconcileDeliveries(session.sessionManager);
 		}
@@ -3250,7 +3315,8 @@ class SingleAgentService {
 		if (this.queueResumePending) return; this.queueResumePending = true;
 		queueMicrotask(() => {
 			this.queueResumePending = false;
-			if (this.closing || this.lifecycleOperation || this.activePromptCalls || !this.runtime?.session.isIdle) return;
+			if (this.closing || this.lifecycleOperation || this.activePromptCalls || this.activeConfigurationCalls || !this.runtime?.session.isIdle) return;
+			if (this.agentBinding && (this.state.status === 'busy' || this.acp?.busy)) return;
 			const queue = this.inputQueue;
 			if (!queue) return;
 			try {
@@ -3432,8 +3498,8 @@ class SingleAgentService {
 		this.detachBackgroundTasks();
 		this.conversationRuns?.finish('interrupted'); this.conversationRuns = null;
 		this.modelTests.dispose();
-		if (this.mcpOwnerId) await this.mcp.disposeOwner(this.mcpOwnerId);
-		this.mcpOwnerId = null;
+		if (this.mcpOwner) await this.mcp.disposeOwner(this.mcpOwner.sessionId, this.mcpOwner.token);
+		this.mcpOwner = null;
 		this.inputQueue?.dispose(); this.inputQueue = null; this.inputQueueSession = null;
 		this.pluginReloadError = null;
 		this.pluginModelError = null;
@@ -5137,10 +5203,11 @@ export class AgentService {
 	/** Applies a provider-database backup downloaded from cloud sync (cc-switch-style restore). */
 	async restoreProviderBackup(files: ProviderBackupFiles): Promise<{ providers: number; models: number; credentials: number }> {
 		if (files === null || typeof files !== 'object' || Array.isArray(files)) throw new Error('备份内容无效');
-		const modelsJson = files.modelsJson;
+		const modelsJson = files.modelsJson ?? null;
 		const authJson = files.authJson ?? null;
 		const modelPrefsJson = files.modelPrefsJson ?? null;
-		if (typeof modelsJson !== 'string' || !modelsJson.trim() || modelsJson.length > 8_000_000) throw new Error('备份中的 models.json 无效');
+		if (modelsJson === null && authJson === null && modelPrefsJson === null) throw new Error('备份内容为空');
+		if (modelsJson !== null && (typeof modelsJson !== 'string' || !modelsJson.trim() || modelsJson.length > 8_000_000)) throw new Error('备份中的 models.json 无效');
 		if (authJson !== null && (typeof authJson !== 'string' || authJson.length > 8_000_000)) throw new Error('备份中的 auth.json 无效');
 		if (modelPrefsJson !== null && (typeof modelPrefsJson !== 'string' || modelPrefsJson.length > 1_000_000)) throw new Error('备份中的 model-prefs.json 无效');
 		const service = this.requireActive();
@@ -5158,19 +5225,41 @@ export class AgentService {
 				if (status === 'busy' || status === 'starting') throw new Error('仍有会话在运行，请等待结束后再恢复备份');
 			}
 			const previous = await readProviderDocument(join(directory, 'models.json'));
-			let next: ReturnType<typeof parseProviderDocumentText>;
-			try { next = parseProviderDocumentText(modelsJson); }
-			catch { throw new Error('备份中的 models.json 格式无效，已取消恢复'); }
+			let next: ReturnType<typeof parseProviderDocumentText> | null = null;
+			if (modelsJson !== null) {
+				try { next = parseProviderDocumentText(modelsJson); }
+				catch { throw new Error('备份中的 models.json 格式无效，已取消恢复'); }
+			}
 			const previousIds = new Set(Object.keys(previous.data.providers));
-			const nextIds = new Set(Object.keys(next.data.providers));
+			const nextIds = new Set(Object.keys(next?.data.providers ?? {}));
+			const builtins = await getBuiltinProviderIds();
 			for (const context of contexts) {
 				const selected = context.getSnapshot();
-				if (previousIds.has(selected.modelProvider) && !nextIds.has(selected.modelProvider)) throw new Error(`会话仍在使用将删除的供应商 ${selected.modelProvider}，请先切换模型`);
+				if (previousIds.has(selected.modelProvider) && !nextIds.has(selected.modelProvider)) {
+					throw new Error(`会话仍在使用将删除的供应商 ${selected.modelProvider}，请先切换模型`);
+				}
+				if (next && nextIds.has(selected.modelProvider) && selected.model && !builtins.has(selected.modelProvider)) {
+					const nextModels = next.data.providers[selected.modelProvider]?.models;
+					if (Array.isArray(nextModels) && !nextModels.some((item) => item && typeof item === 'object' && (item as { id?: unknown }).id === selected.model)) {
+						throw new Error(`会话仍在使用备份中不存在的模型 ${selected.modelProvider}/${selected.model}，请先切换模型`);
+					}
+				}
 			}
-			result = await restoreProviderBackupFiles(directory, { modelsJson, authJson, modelPrefsJson });
-			// Refresh every provider whose existence changed, mirroring single saves.
-			for (const provider of [...previousIds].filter((id) => !nextIds.has(id))) await this.refreshCustomProviderContexts(contexts, provider, false);
-			for (const provider of nextIds) await this.refreshCustomProviderContexts(contexts, provider);
+			const restored = await restoreProviderBackupFilesWithRollback(directory, { modelsJson, authJson, modelPrefsJson });
+			try {
+				// Refresh every loaded runtime (including builtin providers whose auth.json changed)
+				// and verify active models survived before committing.
+				const results = await Promise.allSettled(contexts.map((context) => context.refreshAfterBackupRestore(nextIds)));
+				if (results.some((entry) => entry.status === 'rejected')) throw new Error('Pi 无法同步供应商配置，已恢复本地原配置');
+				for (const provider of new Set([...previousIds, ...nextIds])) {
+					if (contexts.some((context) => context.usesExtensionProvider(provider))) this.queueProviderResync(provider);
+				}
+			} catch (error) {
+				await restored.rollback();
+				await Promise.allSettled(contexts.map((context) => context.refreshAfterBackupRestore(previousIds)));
+				throw error;
+			}
+			result = restored.summary;
 		});
 		this.providerOperation = operation;
 		try { await operation; return result!; }
@@ -5264,6 +5353,7 @@ export class AgentService {
 				await setUsageQueryPref(directory, providerId, null);
 				await clearDisabledModelsForProvider(directory, providerId);
 				await this.refreshCustomProviderContexts(contexts, providerId, false);
+				if (contexts.some((context) => context.usesExtensionProvider(providerId))) this.queueProviderResync(providerId);
 			} catch (error) {
 				if (rollback) await rollback().catch(() => { /* The pi-desktop-backup file remains for manual recovery. */ });
 				throw error;

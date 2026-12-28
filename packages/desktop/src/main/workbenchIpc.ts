@@ -65,10 +65,18 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 	// 自定义命令的“打开文件或文件夹”：相对路径按项目根解析，~ 展开为用户目录；文件用默认程序，文件夹用资源管理器。
 	handleRendererInvoke(IPC_CHANNELS.workspaceOpenPath, async (event, path: unknown, cwd: unknown) => {
 		requireRendererSender(event);
-		if (typeof path !== 'string' || path.trim().length === 0) throw new Error('路径无效');
-		if (typeof cwd !== 'string' || cwd.length === 0) throw new Error('项目路径无效');
-		const expanded = path.startsWith('~') ? join(app.getPath('home'), path.slice(1)) : path;
+		if (typeof path !== 'string' || path.trim().length === 0 || path.length > 32768 || /[\u0000-\u001f\u007f]/.test(path)) throw new Error('路径无效');
+		if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.length > 32768 || /[\u0000-\u001f\u007f]/.test(cwd)) throw new Error('项目路径无效');
+		const trimmed = path.trim();
+		// Reject UNC / Win32 device paths (including mixed slashes /\ and \/) and non-drive URI schemes.
+		if (/^[\\/]{2}/.test(trimmed) || /^[\\/]{2}/.test(cwd.trim()) || (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^[a-zA-Z]:[\\/]/.test(trimmed))) {
+			throw new Error('不支持打开网络共享或 URI 路径');
+		}
+		const expanded = trimmed === '~' || /^~[\\/]/.test(trimmed)
+			? join(app.getPath('home'), trimmed.slice(1))
+			: trimmed;
 		const resolved = isAbsolute(expanded) ? expanded : join(cwd, expanded);
+		if (/^[\\/]{2}/.test(resolved)) throw new Error('不支持打开网络共享或 URI 路径');
 		const failure = await shell.openPath(resolved);
 		if (failure) throw new Error(failure);
 	});

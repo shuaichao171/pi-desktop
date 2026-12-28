@@ -16,8 +16,11 @@ export function normalizeConversationStorageDirectory(value: unknown): string {
 /** Preparing a new root never moves or removes existing conversation files. */
 export async function prepareConversationStorageDirectory(value: unknown): Promise<string> {
 	const directory = normalizeConversationStorageDirectory(value);
-	await mkdir(directory, { recursive: true });
-	if (!(await stat(directory)).isDirectory()) throw new Error('对话保存位置必须是文件夹');
+	// On Windows, mkdir('D:\\', { recursive: true }) throws EPERM even when the drive exists.
+	const existing = await stat(directory).catch(() => null);
+	if (!existing) await mkdir(directory, { recursive: true });
+	const info = existing ?? await stat(directory);
+	if (!info.isDirectory()) throw new Error('对话保存位置必须是文件夹');
 	await access(directory, constants.W_OK);
 	return directory;
 }
@@ -34,7 +37,10 @@ export async function createConversationWorkspace(directory: string): Promise<st
 
 export function createConversationWorkspaceSync(value: string): string {
 	const directory = normalizeConversationStorageDirectory(value);
-	mkdirSync(directory, { recursive: true });
-	if (!statSync(directory).isDirectory()) throw new Error('对话保存位置必须是文件夹');
+	let existing: ReturnType<typeof statSync> | null = null;
+	try { existing = statSync(directory); } catch { existing = null; }
+	if (!existing) mkdirSync(directory, { recursive: true });
+	const info = existing ?? statSync(directory);
+	if (!info.isDirectory()) throw new Error('对话保存位置必须是文件夹');
 	return mkdtempSync(conversationPrefix(directory));
 }

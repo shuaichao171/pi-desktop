@@ -770,7 +770,6 @@ function UsageQueryDialog({ provider, onClose, onSaved }: { provider: UiModelPro
 	const [error, setError] = useState<string | null>(null);
 	const [test, setTest] = useState<{ busy: boolean; result: UiUsageQueryResult | null }>({ busy: false, result: null });
 	const isScriptTemplate = USAGE_SCRIPT_TEMPLATES.includes(template);
-	useEffect(() => { if (!stored?.script) setScript(usageScriptPreset(template)); }, [template]);
 	async function save() {
 		if (!bridge?.saveProviderUsageQuery) { setError(t('usage.bridgeUnavailable')); return; }
 		setSaving(true); setError(null);
@@ -783,7 +782,7 @@ function UsageQueryDialog({ provider, onClose, onSaved }: { provider: UiModelPro
 					...(Number.isSafeInteger(minutes) && minutes >= 0 && minutes <= 100_800 ? { intervalMinutes: minutes } : {}),
 					...(isScriptTemplate && script.trim() && script !== usageScriptPreset(template) ? { script } : {}),
 					...(template === 'newapi' && accessTokenTouched ? { accessToken } : {}),
-					...(template === 'newapi' && userId.trim() ? { userId: userId.trim() } : {}),
+					...(template === 'newapi' ? { userId: userId.trim() } : {}),
 				},
 			});
 			onSaved();
@@ -802,7 +801,13 @@ function UsageQueryDialog({ provider, onClose, onSaved }: { provider: UiModelPro
 			<label className="pd-model-settings-check"><input type="checkbox" role="switch" data-field="usage.enabled" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} />{t('usage.enable')}</label>
 			<p className="pd-usage-hint">{t('usage.enableHint')}</p>
 			<label className="pd-model-settings-field">{t('usage.template')}
-				<select data-field="usage.template" value={template} onChange={(event) => setTemplate(event.target.value as UiUsageQueryTemplate)}>
+				<select data-field="usage.template" value={template} onChange={(event) => {
+					const next = event.target.value as UiUsageQueryTemplate;
+					setTemplate(next);
+					if (USAGE_SCRIPT_TEMPLATES.includes(next)) {
+						setScript(next === stored?.template && stored?.script ? stored.script : usageScriptPreset(next));
+					}
+				}}>
 					{USAGE_TEMPLATES.map((item) => <option key={item} value={item}>{t(`usage.template.${item}`)}</option>)}
 				</select>
 			</label>

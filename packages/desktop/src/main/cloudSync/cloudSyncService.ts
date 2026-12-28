@@ -17,7 +17,7 @@ import { describeProviderDatabase, parseModelPrefsData } from '@pidesktop/shared
 import type { UiCloudSyncBackupInfo, UiCloudSyncConfig, UiCloudSyncKind, UiCloudSyncRestoreResult, UiCloudSyncState, UiCloudSyncTestResult, UiCloudSyncUploadResult } from '@pidesktop/shared';
 import { testWebdavConnection, webdavDownload, webdavUpload, type WebdavTarget } from './webdav.ts';
 import { s3Download, s3Upload, testS3Connection, type CloudConnectionTest, type S3Target } from './s3.ts';
-import { createCloudSyncStore, DEFAULT_REMOTE_PATH, isValidCloudSyncConfig, type CloudSyncStore, type StoredCloudSyncConfig } from './cloudSyncStore.ts';
+import { createCloudSyncStore, DEFAULT_REMOTE_PATH, isValidCloudSyncConfig, isValidDnsLabel, type CloudSyncStore, type StoredCloudSyncConfig } from './cloudSyncStore.ts';
 import { MAX_BACKUP_BYTES } from './responseBody.ts';
 
 const BACKUP_FORMAT = 'pi-desktop.provider-backup';
@@ -33,7 +33,7 @@ class AutoSyncCancelledError extends Error {
 
 /** The three files that make up the provider database. */
 export interface BackupFileSet {
-	'models.json': string;
+	'models.json': string | null;
 	'auth.json': string | null;
 	'model-prefs.json': string | null;
 }
@@ -51,7 +51,7 @@ export interface CloudSyncServiceDeps {
 	userDataPath: string;
 	appVersion: string;
 	agent: {
-		restoreProviderBackup(files: { modelsJson: string; authJson: string | null; modelPrefsJson: string | null }): Promise<{ providers: number; models: number; credentials: number }>;
+		restoreProviderBackup(files: { modelsJson: string | null; authJson: string | null; modelPrefsJson: string | null }): Promise<{ providers: number; models: number; credentials: number }>;
 	};
 	/** Broadcasts state updates to every renderer window. */
 	onChanged: (state: UiCloudSyncState) => void;
@@ -195,6 +195,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 				if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('自定义端点必须是 http(s):// 开头');
 			}
 			const region = requireText(s3.region || 'us-east-1', '区域', 100);
+			if (!isValidDnsLabel(region)) throw new Error('区域格式无效');
 			const bucket = requireText(s3.bucket, '存储桶名称', 255);
 			if (!/^[a-z0-9][a-z0-9.-]{1,253}[a-z0-9]$/.test(bucket)) throw new Error('存储桶名称无效');
 			const accessKeyId = requireText(s3.accessKeyId, 'Access Key ID', 500);
@@ -205,6 +206,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		}
 		const r2: Record<string, unknown> = isRecord(draft.r2) ? draft.r2 : {};
 		const accountId = requireText(r2.accountId, 'Cloudflare 账户 ID', 200);
+		if (!isValidDnsLabel(accountId)) throw new Error('Cloudflare 账户 ID 格式无效');
 		const bucket = requireText(r2.bucket, '存储桶名称', 255);
 		if (!/^[a-z0-9][a-z0-9.-]{1,253}[a-z0-9]$/.test(bucket)) throw new Error('存储桶名称无效');
 		const accessKeyId = requireText(r2.accessKeyId, 'Access Key ID', 500);
@@ -263,11 +265,13 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 			return text.trim() ? text : null;
 		};
 		const models = await readOptional(join(directory, 'models.json'), MAX_MODELS_BYTES);
-		if (models === null) throw new Error('本地尚未配置任何模型供应商，无需上传备份');
+		const auth = await readOptional(join(directory, 'auth.json'), MAX_AUTH_BYTES);
+		const prefs = await readOptional(join(directory, 'model-prefs.json'), MAX_PREFS_BYTES);
+		if (models === null && auth === null && prefs === null) throw new Error('本地尚未配置任何模型供应商，无需上传备份');
 		return {
 			'models.json': models,
-			'auth.json': await readOptional(join(directory, 'auth.json'), MAX_AUTH_BYTES),
-			'model-prefs.json': await readOptional(join(directory, 'model-prefs.json'), MAX_PREFS_BYTES),
+			'auth.json': auth,
+			'model-prefs.json': prefs,
 		};
 	};
 
@@ -280,13 +284,15 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		if (!isRecord(value) || value.format !== BACKUP_FORMAT) throw new Error('云端文件不是 Pi Desktop 的供应商备份');
 		if (value.version !== BACKUP_VERSION) throw new Error(`云端备份版本（${String(value.version)}）不受当前版本应用支持`);
 		const files = value.files;
-		if (!isRecord(files) || typeof files['models.json'] !== 'string' || !files['models.json'].trim()) throw new Error('云端备份缺少 models.json');
+		if (!isRecord(files)) throw new Error('云端备份缺少文件数据');
+		if (files['models.json'] !== null && (typeof files['models.json'] !== 'string' || !files['models.json'].trim())) throw new Error('云端备份中的 models.json 无效');
 		if (files['auth.json'] !== null && typeof files['auth.json'] !== 'string') throw new Error('云端备份中的 auth.json 无效');
 		if (files['model-prefs.json'] !== null && typeof files['model-prefs.json'] !== 'string') throw new Error('云端备份中的 model-prefs.json 无效');
-		const modelsJson = files['models.json'];
+		const modelsJson = files['models.json'] as string | null;
 		const authJson = files['auth.json'] as string | null;
 		const modelPrefsJson = files['model-prefs.json'] as string | null;
-		if (modelsJson.length > MAX_MODELS_BYTES || (authJson !== null && authJson.length > MAX_AUTH_BYTES) || (modelPrefsJson !== null && modelPrefsJson.length > MAX_PREFS_BYTES)) throw new Error('云端备份中的文件超过大小限制');
+		if (modelsJson === null && authJson === null && modelPrefsJson === null) throw new Error('云端备份为空，缺少配置文件');
+		if ((modelsJson !== null && modelsJson.length > MAX_MODELS_BYTES) || (authJson !== null && authJson.length > MAX_AUTH_BYTES) || (modelPrefsJson !== null && modelPrefsJson.length > MAX_PREFS_BYTES)) throw new Error('云端备份中的文件超过大小限制');
 		const headerTime = lastModifiedHeader !== null && !Number.isNaN(Date.parse(lastModifiedHeader)) ? new Date(lastModifiedHeader).toISOString() : null;
 		const uploadedAt = typeof value.uploadedAt === 'string' && !Number.isNaN(Date.parse(value.uploadedAt)) ? new Date(value.uploadedAt).toISOString() : headerTime;
 		const appVersion = typeof value.appVersion === 'string' && value.appVersion.trim() ? value.appVersion : null;

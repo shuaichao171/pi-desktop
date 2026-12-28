@@ -11,7 +11,9 @@ import { REMOTE_MAX_MESSAGE_BYTES } from '@pidesktop/shared/remoteAccess';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_WRITE_BUFFER_BYTES = 32 * 1024 * 1024;
-const MAX_FRAGMENT_COUNT = 256;
+const MIN_FRAGMENT_COUNT = 256;
+const TINY_FRAGMENT_BYTES = 1024;
+const MAX_TINY_FRAGMENT_COUNT = 256;
 const CLOSE_GRACE_DESTROY_MS = 250;
 
 const FORBIDDEN_WIRE_CLOSE_CODES = new Set([1005, 1006, 1015]);
@@ -118,6 +120,10 @@ export function acceptWebSocketUpgrade(
 
   const id = `ws-${++nextSocketSeq}`;
   const maxPayload = options?.maxPayloadBytes ?? REMOTE_MAX_MESSAGE_BYTES;
+  // Reverse proxies and tunnels (e.g. cloudflared) commonly re-frame large RPC
+  // messages into 4-32 KiB fragments. Scale the total fragment limit with
+  // maxPayload while bounding tiny/empty frames separately against frame floods.
+  const maxFragmentCount = Math.max(MIN_FRAGMENT_COUNT, Math.ceil(maxPayload / TINY_FRAGMENT_BYTES));
   const remoteAddress = request.socket?.remoteAddress ?? null;
 
   let closed = false;
@@ -130,6 +136,7 @@ export function acceptWebSocketUpgrade(
   let fragmentedChunks: Buffer[] = [];
   let fragmentedBytes = 0;
   let fragmentedCount = 0;
+  let tinyFragmentedCount = 0;
   let destroyTimer: ReturnType<typeof setTimeout> | null = null;
 
   const messageListeners = new Set<(data: string) => void>();
@@ -147,6 +154,7 @@ export function acceptWebSocketUpgrade(
     fragmentedChunks = [];
     fragmentedBytes = 0;
     fragmentedCount = 0;
+    tinyFragmentedCount = 0;
     for (const listener of closeListeners) {
       try {
         listener(closeCode, closeReason);
@@ -407,7 +415,8 @@ export function acceptWebSocketUpgrade(
           return;
         }
         fragmentedCount += 1;
-        if (fragmentedCount > MAX_FRAGMENT_COUNT) {
+        if (payload.length < TINY_FRAGMENT_BYTES && !fin) tinyFragmentedCount += 1;
+        if (fragmentedCount > maxFragmentCount || tinyFragmentedCount > MAX_TINY_FRAGMENT_COUNT) {
           terminate(1009, 'Too many message fragments');
           return;
         }
@@ -426,6 +435,7 @@ export function acceptWebSocketUpgrade(
           fragmentedChunks = [];
           fragmentedBytes = 0;
           fragmentedCount = 0;
+          tinyFragmentedCount = 0;
           dispatchMessage(finalOpcode, full);
         }
         continue;
@@ -443,6 +453,7 @@ export function acceptWebSocketUpgrade(
           fragmentedChunks = payload.length > 0 ? [payload] : [];
           fragmentedBytes = payload.length;
           fragmentedCount = 1;
+          tinyFragmentedCount = payload.length < TINY_FRAGMENT_BYTES ? 1 : 0;
         }
         continue;
       }

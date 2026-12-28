@@ -147,3 +147,23 @@ test('approvals and questions notify once while unfocused; notices and focused w
   notifier.handleInputRequest({ id: 'q2', kind: 'input', title: 'Name?' }, null);
   assert.equal(notifications.length, 2);
 });
+
+test('clicking a notification restores a minimized window before showing and focusing it', () => {
+  const order = [];
+  const win = {
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isMinimized: () => true,
+    isFocused: () => false,
+    restore: () => order.push('restore'),
+    show: () => order.push('show'),
+    focus: () => order.push('focus'),
+  };
+  const notifier = createDesktopNotifier({ settingsPath: () => '', getMainWindow: () => win, revealSession() {} });
+  notifications.length = 0;
+  notifier.handleAgentEvent({ event: { type: 'status', status: 'busy' } }, '/sessions/s.jsonl', '/work/p');
+  notifier.handleAgentEvent({ event: { type: 'status', status: 'idle' } }, '/sessions/s.jsonl', '/work/p');
+  assert.equal(notifications.length, 1);
+  notifications[0].emit('click');
+  assert.deepEqual(order, ['restore', 'show', 'focus']);
+});

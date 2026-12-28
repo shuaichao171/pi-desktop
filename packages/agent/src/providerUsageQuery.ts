@@ -65,6 +65,7 @@ export function validateBaseUrl(baseUrl: string): Error | null {
   if (!baseUrl) return new Error('base_url 不能为空');
   const parsed = parseUrl(baseUrl);
   if (!parsed) return new Error('无效的 base_url');
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return new Error('base_url 必须使用 HTTP 或 HTTPS 协议');
   if (parsed.protocol !== 'https:' && !isLoopbackHost(parsed)) return new Error('base_url 必须使用 HTTPS 协议（localhost 除外）');
   if (!parsed.hostname) return new Error('base_url 必须包含有效的主机名');
   return null;
@@ -78,6 +79,7 @@ export function validateBaseUrl(baseUrl: string): Error | null {
 export function validateRequestUrl(requestUrl: string, baseUrl: string, isCustomTemplate: boolean): Error | null {
   const parsed = parseUrl(requestUrl);
   if (!parsed) return new Error('无效的请求 URL');
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return new Error('请求 URL 必须使用 HTTP 或 HTTPS 协议');
   const loopback = isLoopbackHost(parsed);
   if (!isCustomTemplate && parsed.protocol !== 'https:' && !loopback) return new Error('请求 URL 必须使用 HTTPS 协议（localhost 除外）');
   if (!isCustomTemplate && baseUrl) {
@@ -164,12 +166,27 @@ export function validateUsageDataList(value: unknown): UiUsageData[] {
   return checked;
 }
 
+function escapeJsStringFragment(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/'/g, "\\'")
+    .replace(/`/g, '\\`')
+    .replace(/\$\{/g, '\\${')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 function buildScriptWithVars(script: string, vars: { apiKey: string; baseUrl: string; accessToken?: string; userId?: string }): string {
-  return script
-    .replaceAll('{{apiKey}}', vars.apiKey)
-    .replaceAll('{{baseUrl}}', vars.baseUrl)
-    .replaceAll('{{accessToken}}', vars.accessToken ?? '')
-    .replaceAll('{{userId}}', vars.userId ?? '');
+  const values: Record<string, string> = {
+    apiKey: vars.apiKey,
+    baseUrl: vars.baseUrl,
+    accessToken: vars.accessToken ?? '',
+    userId: vars.userId ?? '',
+  };
+  return script.replace(/\{\{(apiKey|baseUrl|accessToken|userId)\}\}/g, (_match, name: string) => escapeJsStringFragment(values[name] ?? ''));
 }
 
 // ── HTTP ─────────────────────────────────────────────────────────────────────
@@ -314,11 +331,52 @@ export interface ProviderUsageQueryContext {
   authPath: string;
 }
 
+/**
+ * Decodes Pi's literalApiKey escaping ($$ -> $, $! -> !) while rejecting
+ * Pi CLI shell command (!cmd) and environment-variable ($VAR / ${VAR}) templates.
+ */
+function decodeLiteralStoredApiKey(raw: string): string | null {
+  if (raw.startsWith('!')) return null;
+  let out = '';
+  let index = 0;
+  while (index < raw.length) {
+    const dollar = raw.indexOf('$', index);
+    if (dollar < 0) { out += raw.slice(index); break; }
+    out += raw.slice(index, dollar);
+    const next = raw[dollar + 1];
+    if (next === '$' || next === '!') {
+      out += next;
+      index = dollar + 2;
+      continue;
+    }
+    if (next === '{') {
+      const end = raw.indexOf('}', dollar + 2);
+      if (end >= 0) {
+        if (end > dollar + 2 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(raw.slice(dollar + 2, end))) return null;
+        out += raw.slice(dollar, end + 1);
+        index = end + 1;
+        continue;
+      }
+      out += '$';
+      index = dollar + 1;
+      continue;
+    }
+    if (next && /[A-Za-z_]/.test(next)) return null;
+    out += '$';
+    index = dollar + 1;
+  }
+  return out;
+}
+
 /** Reads the stored api key; env-var/command key templates are out of scope for usage queries. */
 function resolveApiKey(provider: string, entry: Record<string, unknown> | undefined, authPath: string): { key: string | null; reason?: string } {
   const credential = readStoredCredential(provider, authPath);
   if (credential?.type === 'oauth') return { key: null, reason: 'OAuth 供应商暂不支持用量查询' };
-  if (credential?.type === 'api_key' && credential.key) return { key: credential.key };
+  if (credential?.type === 'api_key' && credential.key) {
+    const decoded = decodeLiteralStoredApiKey(credential.key);
+    if (decoded === null) return { key: null, reason: '此供应商的密钥来自命令或环境变量模板，用量查询暂不支持，请在供应商详情直接保存 API Key' };
+    return { key: decoded };
+  }
   if (entry && (typeof entry.key === 'string' || typeof entry.apiKey === 'string')) return { key: null, reason: '此供应商的密钥来自外部高级配置，用量查询暂不支持，请在供应商详情直接保存 API Key' };
   return { key: null, reason: '未配置 API Key，请先在供应商详情保存凭据' };
 }

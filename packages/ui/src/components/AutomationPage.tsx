@@ -297,6 +297,7 @@ export function AutomationPage({ onOpenSession, active = true, navigationOpen = 
 	}, []);
 	useEffect(() => { setModels(storedModels); }, [storedModels]);
 	useEffect(() => { setWorkspaces(storedWorkspaces); }, [storedWorkspaces]);
+	useEffect(() => { setSnapshot(EMPTY); }, [bridge]);
 	useEffect(() => {
 		if (!bridge) return;
 		let alive = true;

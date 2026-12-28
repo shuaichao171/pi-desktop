@@ -87,7 +87,8 @@ export function AgentsSettingsPanel() {
 	const [approvalsCleared, setApprovalsCleared] = useState(false);
 	const editorDialog = useRef<HTMLDialogElement>(null), removeDialog = useRef<HTMLDialogElement>(null), installDialog = useRef<HTMLDialogElement>(null), busyRef = useRef(false);
 	const supported = typeof bridge?.listAgents === 'function';
-	const installSupported = typeof bridge?.installAgent === 'function';
+	const hostedChatWindow = useChatStore((s) => s.hostedChatWindow);
+	const installSupported = !hostedChatWindow && typeof bridge?.installAgent === 'function';
 
 	// Installs run in the main process and outlive this page: pick up runs in
 	// progress, then follow their events. A finished install re-checks readiness.
@@ -192,7 +193,7 @@ export function AgentsSettingsPanel() {
 			<p>{t('agents.description')}</p>
 			<p>{t('agents.lockNotice')}</p>
 		</details>
-		{error && !editorOpen && <p className="pd-mcp-callout pd-mcp-error" role="alert">{error}</p>}
+		{error && !editorOpen && !removing && <p className="pd-mcp-callout pd-mcp-error" role="alert">{error}</p>}
 		{loading && !agents.length && <p className="pd-mcp-loading" role="status">{t('agents.loading')}</p>}
 		{!supported && <p className="pd-mcp-callout">{t('agents.unsupported')}</p>}
 
@@ -233,7 +234,7 @@ export function AgentsSettingsPanel() {
 							<button type="button" className="pd-mcp-icon-button is-ghost" disabled={busy} onClick={() => edit(agent)}><Icon name="pencil" width="15" height="15" /><span className="pd-mcp-sr-only">{t('agents.edit')}</span></button>
 						</HoverTooltip>
 						<HoverTooltip title={agent.builtin ? t('agents.reset') : t('agents.remove')} align="end">
-							<button type="button" className="pd-mcp-icon-button is-ghost is-danger" disabled={busy} onClick={() => setRemoving(agent)}><Icon name={agent.builtin ? 'rotateCcw' : 'trash'} width="15" height="15" /><span className="pd-mcp-sr-only">{agent.builtin ? t('agents.reset') : t('agents.remove')}</span></button>
+							<button type="button" className="pd-mcp-icon-button is-ghost is-danger" disabled={busy} onClick={() => { setError(null); setRemoving(agent); }}><Icon name={agent.builtin ? 'rotateCcw' : 'trash'} width="15" height="15" /><span className="pd-mcp-sr-only">{agent.builtin ? t('agents.reset') : t('agents.remove')}</span></button>
 						</HoverTooltip>
 					</div>
 					<HoverTooltip title={agent.enabled ? t('agents.disable') : t('agents.enable')} align="end">
@@ -290,12 +291,13 @@ export function AgentsSettingsPanel() {
 			</footer>
 		</dialog>
 
-		<dialog ref={removeDialog} className="pd-mcp-remove" aria-labelledby="pd-agent-remove-title" onCancel={(event) => { event.preventDefault(); if (!busy) setRemoving(null); }}>
+		<dialog ref={removeDialog} className="pd-mcp-remove" aria-labelledby="pd-agent-remove-title" onCancel={(event) => { event.preventDefault(); if (!busy) { setError(null); setRemoving(null); } }}>
 			<h3 id="pd-agent-remove-title">{removing?.builtin ? t('agents.resetTitle') : t('agents.removeTitle')}</h3>
 			<strong>{removing?.displayName}</strong>
 			<p>{removing?.builtin ? t('agents.resetDescription') : t('agents.removeDescription')}</p>
+			{error && <p className="pd-mcp-callout pd-mcp-error" role="alert">{error}</p>}
 			<footer>
-				<button type="button" className="pd-btn pd-mcp-button" disabled={busy} onClick={() => setRemoving(null)}>{t('agents.cancel')}</button>
+				<button type="button" className="pd-btn pd-mcp-button" disabled={busy} onClick={() => { setError(null); setRemoving(null); }}>{t('agents.cancel')}</button>
 				<button type="button" className="pd-btn pd-mcp-button is-danger" disabled={busy || !removing} onClick={() => void run(async () => { await removeAgent(removing!.id); setRemoving(null); })}>{removing?.builtin ? t('agents.reset') : t('agents.remove')}</button>
 			</footer>
 		</dialog>

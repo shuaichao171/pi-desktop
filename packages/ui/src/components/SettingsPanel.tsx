@@ -103,7 +103,7 @@ function ProviderCredentialRow({ provider, configured, source, supportsApiKey, o
 	const settingsLoading = useChatStore((s) => s.settingsLoading);
 	const setProviderApiKey = useChatStore((s) => s.setProviderApiKey);
 	const removeProviderCredential = useChatStore((s) => s.removeProviderCredential);
-	const canChange = status === 'idle' && !settingsLoading && !pending;
+	const canChange = (status === 'idle' || status === 'busy') && !settingsLoading && !pending;
 	const saveRef = useRef<() => Promise<boolean>>(async () => false);
 	const saveDraft = useCallback(() => saveRef.current(), []);
 	useEffect(() => { onDraftStateChange?.({ dirty: Boolean(secret), saving: pending, save: secret ? saveDraft : undefined }); }, [secret, pending, saveDraft, onDraftStateChange]);
@@ -534,7 +534,7 @@ export function SettingsPanel({ initialPage = 'general', modelManagementTarget, 
 										<button type="button" className={locale === 'en-US' ? 'is-selected' : ''} aria-pressed={locale === 'en-US'} onClick={() => setLocale('en-US')}>{t('settings.languageEn')}</button>
 									</div>
 								</SettingsRow>
-								<ConversationStorageSettings onDraftStateChange={reportDraftState} />
+								{!paiMode && <ConversationStorageSettings onDraftStateChange={reportDraftState} />}
 							</SettingsGroup>
 							{!paiMode && <SettingsGroup title={t('settings.sidebarSections')} description={t('settings.sidebarSectionsDescription')}>
 								<SettingsRow title={t('settings.sidebarDensity')} description={t('settings.sidebarDensityDescription')}

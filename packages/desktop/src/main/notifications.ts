@@ -33,6 +33,7 @@ export function createDesktopNotifier(options: DesktopNotifierOptions) {
 			const notification = new Notification({ title, body: body.slice(0, 200), silent: false });
 			notification.on('click', () => {
 				if (owner?.isDestroyed()) return;
+				if (owner?.isMinimized()) owner.restore();
 				owner?.show();
 				owner?.focus();
 				if (sessionPath) options.revealSession(sessionPath, cwd, owner);

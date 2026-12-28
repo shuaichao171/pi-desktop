@@ -75,7 +75,7 @@ function RenameDialog({ initial, onSave, onClose }: { initial: string; onSave(na
   const submit = () => { if (draft.trim()) onSave(draft.trim()); };
   return createPortal(<dialog ref={dialog} className="pd-session-management-rename" aria-labelledby={id} onCancel={(event) => { event.preventDefault(); onClose(); }}>
     <h3 id={id}>{t('sessions.renameTitle')}</h3>
-    <input autoFocus value={draft} maxLength={200} onChange={event => setDraft(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') submit(); }} placeholder={t('sessions.namePlaceholder')} aria-label={t('sessions.nameLabel')} />
+    <input autoFocus value={draft} maxLength={200} onChange={event => setDraft(event.target.value)} onKeyDown={event => { if (event.nativeEvent.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') submit(); }} placeholder={t('sessions.namePlaceholder')} aria-label={t('sessions.nameLabel')} />
     <footer>
       <button type="button" className="pd-btn" onClick={onClose}>{t('sessions.cancel')}</button>
       <button type="button" className="pd-btn is-primary" disabled={!draft.trim()} onClick={submit}>{t('sessions.save')}</button>

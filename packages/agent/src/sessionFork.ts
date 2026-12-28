@@ -173,6 +173,9 @@ export function selectMessageForkBranch(
 				}
 			}
 		}
+		if (openRunId === activeRunIdFromEntries(activeBranch)) {
+			throw new Error('当前回答尚未完成，请等待完成后再分叉，或从更早的已完成回答分叉');
+		}
 	}
 	return [...targetBranch];
 }

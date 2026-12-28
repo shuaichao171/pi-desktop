@@ -15,6 +15,7 @@ import { getAppLocale } from './appLocale';
 import { workspaceKey } from './workspaceKey';
 import { rendererLaunchUrl, validatePaiSession, validatePaiWorkspace } from './desktopLaunch';
 import { guardExternalNavigation } from './externalLinks';
+import { showEditContextMenu } from './editContextMenu';
 import { createIsolatedAgentService, type AgentHostEngineOptions } from './agentClient';
 import { paneHeldSessionPaths, paneSlotForSender, paneSlots, registerPaneSlot, unregisterPaneSlot, type PaiPaneSlot } from './paneRegistry';
 
@@ -96,7 +97,7 @@ export async function prepareSideChatsForMove(parent: UiSideChatParent): Promise
 	}
 	// A turn may have started or ended while the snapshot crossed the process boundary.
 	if (snapshots.some(snapshot => snapshot?.status === 'busy')) return { wait: new Promise<void>(resolve => setTimeout(resolve, 250)) };
-	await Promise.all(siblings.map(pane => closeSplitPane(pane)));
+	await Promise.all(siblings.map(pane => closeSplitPane(pane, { skipConfirm: true })));
 	return null;
 }
 
@@ -124,6 +125,7 @@ let hooks: {
 	markBackgroundActivity(path: string): void;
 	isHeldElsewhere(path: string): boolean;
 	trackRuntime?(source: string, event: AgentEventEnvelope['event'] | null): void;
+	onSessionsChanged?(cwd: string): void;
 } | null = null;
 
 /** Called from ipc.ts once: injects the main-process collaborators so this
@@ -138,6 +140,8 @@ export function initSplitPanes(collaborators: {
 	isHeldElsewhere(path: string): boolean;
 	/** Records running conversations for resume-after-restart; null clears a closed pane. */
 	trackRuntime?(source: string, event: AgentEventEnvelope['event'] | null): void;
+	/** Invalidates the main process listing cache when a pane persists/modifies a session. */
+	onSessionsChanged?(cwd: string): void;
 }): void {
 	hooks = collaborators;
 }
@@ -250,6 +254,9 @@ export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; 
 	// Hosted surfaces must not navigate away: the transcript's links leave to the
 	// system browser, and a dead localhost address keeps the pane on its own document.
 	guardExternalNavigation(entry.webContents);
+	entry.webContents.on('context-menu', (_event, params) => {
+		if (!parentWin.isDestroyed()) showEditContextMenu(parentWin, params);
+	});
 	entry.agent.onEvent((envelope: AgentEventEnvelope) => {
 		if (entry.closing || entry.disposed) return;
 		const event = envelope.event;
@@ -274,6 +281,7 @@ export function openSplitPane(parentWin: BrowserWindow, request: { cwd: string; 
 			}
 		}
 		if (entry.sideChatParent && event.type === 'sessions-changed') notifyPaneState(entry);
+		else if (!entry.sideChatParent && event.type === 'sessions-changed') hooks?.onSessionsChanged?.(entry.cwd);
 		// Private child sessions cannot be resumed as main-window conversations.
 		if (!entry.sideChatParent && event.type === 'session-runtime') hooks?.trackRuntime?.(`pane:${entry.paneId}`, event);
 		if (entry.webContents.isDestroyed()) return;

@@ -25,7 +25,7 @@
  *   real user input.
  */
 
-import { execFileSync, spawn, type ChildProcess, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process';
 import { openSync, closeSync, readFileSync, readSync, existsSync, mkdirSync, statSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { uptime } from 'node:os';
@@ -75,6 +75,8 @@ export interface BackgroundTaskRecord {
 	pid: number;
 	logFile: string;
 	startedAt: number;
+	/** OS process creation timestamp (ms since epoch) captured at launch to detect same-boot PID reuse. */
+	processStartedAt?: number;
 	/** Linux boot session the task started in; unaffected by clock changes. */
 	bootId?: string;
 	endedAt?: number;
@@ -238,17 +240,51 @@ function processStartedAt(pid: number): number | null {
 	}
 }
 
+/** Async non-blocking probe of the OS process creation timestamp, used on launch to bind the PID. */
+function readProcessStartedAtAsync(pid: number, onResult: (startedAt: number | null) => void): void {
+	try {
+		const cmd = process.platform === 'win32'
+			? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+			: 'ps';
+		const args = process.platform === 'win32'
+			? ['-NoProfile', '-NonInteractive', '-Command', `([DateTimeOffset][Diagnostics.Process]::GetProcessById(${pid}).StartTime).ToUnixTimeMilliseconds()`]
+			: ['-o', 'lstart=', '-p', String(pid)];
+		const child = execFile(cmd, args, {
+			encoding: 'utf8',
+			timeout: 5000,
+			windowsHide: true,
+			...(process.platform === 'win32' ? {} : { env: { ...process.env, LC_ALL: 'C' } }),
+		}, (error, stdout) => {
+			if (error) { onResult(null); return; }
+			const raw = stdout.trim();
+			const started = process.platform === 'win32' ? Number(raw || Number.NaN) : Date.parse(raw);
+			onResult(Number.isFinite(started) ? started : null);
+		});
+		child.unref?.();
+	} catch {
+		onResult(null);
+	}
+}
+
 /** Creation time and `startedAt` are taken moments apart by the same clock. */
 const PROCESS_START_TOLERANCE_MS = 10_000;
+/** Tighter tolerance when comparing two OS-reported process start times for the same PID. */
+const PROCESS_IDENTITY_TOLERANCE_MS = 2_000;
 
 /**
- * True when the recorded task itself still runs. No task survives a reboot, so its pid may
- * now belong to an unrelated process that must not be polled or killed.
+ * True when the recorded task itself still runs. No task survives a reboot, and Windows
+ * recycles PIDs rapidly within the same boot, so verify process start time whenever captured
+ * so an unrelated process that reused the PID is never polled or killed.
  */
-export function isTaskProcessAlive(record: Pick<BackgroundTaskRecord, 'pid' | 'startedAt' | 'bootId'>): boolean {
+export function isTaskProcessAlive(record: Pick<BackgroundTaskRecord, 'pid' | 'startedAt' | 'bootId' | 'processStartedAt'>): boolean {
 	if (!isPidAlive(record.pid)) return false;
 	const bootId = currentBootId();
-	if (bootId && record.bootId) return bootId === record.bootId;
+	if (bootId && record.bootId && bootId !== record.bootId) return false;
+	if (typeof record.processStartedAt === 'number') {
+		const started = processStartedAt(record.pid);
+		return started !== null && Math.abs(started - record.processStartedAt) <= PROCESS_IDENTITY_TOLERANCE_MS;
+	}
+	if (bootId && record.bootId) return true;
 	if (!startedBeforeBoot(record.startedAt)) return true;
 	// Either a reboot or a clock correction. Asking the system is slow, but this is rare.
 	const started = processStartedAt(record.pid);
@@ -571,6 +607,11 @@ export class BackgroundTaskManager {
 			this.scheduleDelivery(taskId, this.timing.retryFirstMs);
 		}
 		this.emitChange(request.sessionId);
+		readProcessStartedAtAsync(pid, (started) => {
+			if (started === null || this.tasks.get(taskId) !== tracked || tracked.record.status !== 'running') return;
+			tracked.record.processStartedAt = started;
+			this.saveTask(tracked);
+		});
 		child.once('exit', (code, signal) => { this.settle(taskId, code, { signal: signal ?? undefined }); });
 		// 启动后才出现的 spawn 错误（通常不会再有 exit 事件）：按失败结算，settle 本身幂等。
 		child.once('error', () => { this.settle(taskId, null); });
@@ -737,6 +778,11 @@ export class BackgroundTaskManager {
 		const tracked = this.tasks.get(taskId);
 		if (!tracked || tracked.record.status !== 'running') return false;
 		if (sessionId !== undefined && tracked.record.sessionId !== sessionId) return false;
+		// Re-verify process identity for adopted tasks before killing so a recycled PID cannot be terminated.
+		if (!tracked.child && !isTaskProcessAlive(tracked.record)) {
+			void this.settle(taskId, null, { offline: true });
+			return false;
+		}
 		tracked.stopped = true;
 		try {
 			if (process.platform === 'win32') {

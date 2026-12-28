@@ -333,29 +333,40 @@ export class CloudflaredManager {
       const controller = new AbortController();
       this.installAbortController = controller;
       this.updateStatus({ ...this.status, status: 'installing', error: null });
+      // Advance generation before stopping so the exiting child's exit handler
+      // does not clobber 'installing' status or respawn and re-lock the binary on Windows.
+      const installGen = ++this.generation;
       try {
-        // Stop any running managed binary before replacing it (Windows locks open executables).
         await this.stopChild();
         const installed = await installCloudflaredBinary(this.managedDir, process.platform, process.arch, controller.signal);
+        const sameGeneration = this.generation === installGen;
+        const shouldStart = Boolean(
+          this.desired
+          && this.desired.mode !== 'off'
+          && !this.child
+          && (sameGeneration || this.status.status === 'error'),
+        );
         this.updateStatus({
           ...this.status,
-          status: this.desired && this.desired.mode !== 'off' ? 'starting' : 'off',
+          status: shouldStart ? 'starting' : (sameGeneration ? 'off' : this.status.status),
           binaryPath: installed.executablePath,
           binarySource: installed.source,
           version: installed.version,
-          error: null,
+          error: shouldStart || sameGeneration ? null : this.status.error,
         });
-        if (this.desired && this.desired.mode !== 'off') {
+        if (shouldStart && this.desired) {
           await this.applyConfig(this.desired);
         }
         return this.status;
       } catch (error) {
         const aborted = controller.signal.aborted;
-        this.updateStatus({
-          ...this.status,
-          status: aborted ? 'off' : 'error',
-          error: aborted ? null : (error instanceof Error ? error.message : String(error)),
-        });
+        if (this.generation === installGen || !this.child) {
+          this.updateStatus({
+            ...this.status,
+            status: aborted ? 'off' : 'error',
+            error: aborted ? null : (error instanceof Error ? error.message : String(error)),
+          });
+        }
         throw error;
       } finally {
         if (this.installAbortController === controller) {

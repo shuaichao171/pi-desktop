@@ -3,7 +3,7 @@ import { AsyncResource } from 'node:async_hooks';
 import { killProcessTree } from '../shellInterrupt.ts';
 import { withSystemProxy } from './agentProxy.ts';
 import { withClaudeCodeExecutable } from './claudeExecutable.ts';
-import { resolveCommand, spawnResolved, withAgentSearchPath } from './command.ts';
+import { mergeProcessEnv, resolveCommand, spawnResolved, withAgentSearchPath } from './command.ts';
 import { AcpRequestError, type JsonRpcError, type JsonRpcMessage } from './protocol.ts';
 
 const MAX_LINE_BYTES = 32 * 1024 * 1024;
@@ -98,7 +98,7 @@ export class AcpConnection {
 
 	/** Resolve and start the agent; throws when the executable cannot be found. */
 	static start(options: AcpConnectionOptions): AcpConnection {
-		const base = withAgentSearchPath({ ...process.env, ...options.env });
+		const base = withAgentSearchPath(mergeProcessEnv(process.env, options.env));
 		const env = withSystemProxy(base, options.proxy);
 		const resolved = resolveCommand(options.command, env);
 		if (!resolved) throw new Error(`找不到 Agent 命令：${options.command}`);

@@ -80,11 +80,13 @@ export function startPaiPipeServer(options: { pipeName: string; handle(request: 
 			if (settled || handling) return;
 			buffer += chunk;
 			const newline = buffer.indexOf('\n');
-			if (newline === -1) {
-				if (buffer.length > MAX_REQUEST_BYTES) finish({ ok: false, error: 'request too large' });
+			const line = newline === -1 ? buffer : buffer.slice(0, newline);
+			if (Buffer.byteLength(line, 'utf8') > MAX_REQUEST_BYTES) {
+				finish({ ok: false, error: 'request too large' });
 				return;
 			}
-			const request = parsePaiPipeRequest(buffer.slice(0, newline));
+			if (newline === -1) return;
+			const request = parsePaiPipeRequest(line);
 			if (!request) {
 				finish({ ok: false, error: 'invalid request' });
 				return;

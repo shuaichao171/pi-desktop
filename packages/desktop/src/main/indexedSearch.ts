@@ -285,16 +285,84 @@ export function setProjectSearchRules(cwd: string, rules: ProjectSearchRules): v
 	if (JSON.stringify(rulesByWorkspace.get(key) ?? DEFAULT_RULES) === JSON.stringify(next)) return;
 	rulesByWorkspace.set(key, next); projectCaches.delete(key);
 }
-/** Compiled once per pattern: matching runs for every entry of up to 20,000 paths. */
+/** Compiled once per pattern: linear-time NFA avoids ReDoS on nested wildcards while matching up to 20,000 paths. */
 function globMatcher(pattern: string): (path: string) => boolean {
-	let expression = '';
-	for (let index = 0; index < pattern.length; index++) {
-		const char = pattern[index]!;
-		if (char === '*' && pattern[index + 1] === '*') { index++; if (pattern[index + 1] === '/') { index++; expression += '(?:.*/)?'; } else expression += '.*'; }
-		else if (char === '*') expression += '[^/]*'; else if (char === '?') expression += '[^/]'; else expression += char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	// State kinds: 0=lit, 1=any(?), 2=star(*), 3=globstar(**), 4=globstarSlashEntry(**/), 5=globstarSlashLoop
+	const normalized = pattern.replace(/\\/g, '/').toLowerCase();
+	const kinds: number[] = [];
+	const chars: string[] = [];
+	for (let index = 0; index < normalized.length; index++) {
+		const char = normalized[index]!;
+		if (char === '*' && normalized[index + 1] === '*') {
+			index++;
+			if (normalized[index + 1] === '/') {
+				index++;
+				// Collapse consecutive "**/" segments; they accept the identical language.
+				if (kinds.length >= 2 && kinds[kinds.length - 2] === 4 && kinds[kinds.length - 1] === 5) continue;
+				kinds.push(4, 5);
+				chars.push('', '');
+			} else {
+				if (kinds[kinds.length - 1] === 3) continue;
+				kinds.push(3);
+				chars.push('');
+			}
+		} else if (char === '*') {
+			if (kinds[kinds.length - 1] === 2) continue;
+			kinds.push(2);
+			chars.push('');
+		} else if (char === '?') {
+			kinds.push(1);
+			chars.push('');
+		} else {
+			kinds.push(0);
+			chars.push(char);
+		}
 	}
-	const compiled = new RegExp(`^${expression}$`, 'i');
-	return (path) => compiled.test(path);
+	const stateCount = kinds.length;
+	let current = new Uint8Array(stateCount + 1);
+	let next = new Uint8Array(stateCount + 1);
+	const closeEpsilon = (states: Uint8Array): void => {
+		for (let state = 0; state < stateCount; state++) {
+			if (!states[state]) continue;
+			const kind = kinds[state]!;
+			if (kind === 2 || kind === 3) states[state + 1] = 1;
+			else if (kind === 4) { states[state + 1] = 1; states[state + 2] = 1; }
+		}
+	};
+	return (path) => {
+		const text = path.toLowerCase();
+		current.fill(0);
+		current[0] = 1;
+		closeEpsilon(current);
+		for (let i = 0; i < text.length; i++) {
+			const ch = text[i]!;
+			next.fill(0);
+			let anyActive = false;
+			for (let state = 0; state < stateCount; state++) {
+				if (!current[state]) continue;
+				const kind = kinds[state]!;
+				if (kind === 0) {
+					if (ch === chars[state]) { next[state + 1] = 1; anyActive = true; }
+				} else if (kind === 1) {
+					if (ch !== '/') { next[state + 1] = 1; anyActive = true; }
+				} else if (kind === 2) {
+					if (ch !== '/') { next[state] = 1; anyActive = true; }
+				} else if (kind === 3) {
+					next[state] = 1; anyActive = true;
+				} else if (kind === 5) {
+					next[state] = 1;
+					if (ch === '/') next[state + 1] = 1;
+					anyActive = true;
+				}
+			}
+			if (!anyActive) return false;
+			closeEpsilon(next);
+			const swap = current;
+			current = next;
+			next = swap;
+		}
+		return current[stateCount] === 1;
+	};
 }
 type ProjectCache = { key: string; dirs: Map<string, number>; files: ProjectSearchMatch[]; ignored: number; unreadable: number; truncated: boolean };
 const projectCaches = new Map<string, ProjectCache>();

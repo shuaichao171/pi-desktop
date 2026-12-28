@@ -311,7 +311,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	const changesFindable = fileChanges.length > 0;
 	// Below the size limit this stays the old synchronous memo; larger scans run in the diff worker.
 	const changesFind = useChangesFind(findScope === 'changes' && findOpen, fileChanges, findQuery, findDiffs);
-	useEffect(() => { setChangesFindFile(-1); }, [findQuery]);
+	useEffect(() => { setChangesFindFile(-1); changesFindAutoLandRef.current = false; }, [findQuery]);
 	useEffect(() => { if (changesFind && changesFindFile >= changesFind.files.length) setChangesFindFile(-1); }, [changesFind, changesFindFile]);
 	const stepChangesFind = (delta: 1 | -1, files = changesFind?.files ?? [], current = changesFindFile) => {
 		if (!files.length) return;
@@ -321,11 +321,19 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		setChangesFindFile(next);
 		openChangesReview({ kind: 'conversation' }, files[next]!.path);
 	};
-	// Lazy diffs arrive after the scope switches; land on the first match then.
+	// Lazy diffs (or worker matches on large diffs) arrive after switching into changes scope;
+	// land on the first match once ready, without stealing focus while typing a new query.
+	const changesFindAutoLandRef = useRef(false);
 	useEffect(() => {
-		if (!findDiffs || !findOpen || findScope !== 'changes' || changesFindFile >= 0) return;
-		if (changesFind?.files.length) stepChangesFind(1);
-	}, [findDiffs]);
+		changesFindAutoLandRef.current = findOpen && findScope === 'changes';
+	}, [findOpen, findScope]);
+	useEffect(() => {
+		if (!changesFindAutoLandRef.current || !findDiffs || !findOpen || findScope !== 'changes' || !findQuery.trim() || changesFindFile >= 0) return;
+		if (changesFind?.files.length) {
+			changesFindAutoLandRef.current = false;
+			stepChangesFind(1);
+		}
+	}, [findDiffs, findOpen, findScope, findQuery, changesFind, changesFindFile]);
 	const findIndex = Math.max(0, outputMatches ? outputMatches.indexOf(findKey) : findMatches.findIndex((item) => item.key === findKey));
 	const outputHit = useMemo(() => outputMatches?.at(findIndex), [outputMatches, findIndex]);
 	const activeFind = findOpen ? outputHit ?? findMatches[findIndex] : undefined;
@@ -370,6 +378,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	}, []);
 
 	useEffect(() => {
+		if (!active) return;
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.defaultPrevented || event.isComposing || document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) return;
 			if (matchesShortcut(event, bindingKeysFor('findInTranscript'))) {
@@ -413,7 +422,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		};
 		window.addEventListener('keydown', onKeyDown);
 		return () => window.removeEventListener('keydown', onKeyDown);
-	}, [closeFind]);
+	}, [active, closeFind]);
 
 	// --- Virtualized transcript (2.6) ---
 	const virtualize = timeline.length > VIRTUALIZE_THRESHOLD;
@@ -902,7 +911,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 						{agentStatus === 'busy' ? <span className="pd-back-to-bottom-dots" aria-hidden="true"><span /><span /><span /></span> : <Icon name="arrowDown" width="20" height="20" />}
 					</button>
 				</div>
-				{!isEmpty && !sessionLoading && <ConversationRail messages={messages} getScrollElement={getScrollElement} markedIds={railMarkedIds ?? undefined} onJumpToMessage={jumpToMessage} />}
+				{!isEmpty && !sessionLoading && <ConversationRail active={active} messages={messages} getScrollElement={getScrollElement} markedIds={railMarkedIds ?? undefined} onJumpToMessage={jumpToMessage} />}
 				<div className="pd-conversation-footer">
 					<GoalBeacon />
 					{!sideChat && <ProjectOfferBar />}

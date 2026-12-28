@@ -15,6 +15,7 @@ type SearchEntry = {
 	selector?: string;
 	windowsOnly?: boolean;
 	mainWindowOnly?: boolean;
+	hideInPai?: boolean;
 	desktopSettings?: boolean;
 	sidebar?: boolean;
 	loadedSessions?: boolean;
@@ -23,7 +24,7 @@ type SearchEntry = {
 // Index labels explicitly instead of mounting inactive pages and their editors.
 const SETTINGS_SEARCH_ENTRIES: SearchEntry[] = [
 	{ page: 'general', labelKey: 'settings.language', descriptionKey: 'settings.languageDescription', selector: '[data-setting="language"]' },
-	{ page: 'general', labelKey: 'settings.conversationStorage', descriptionKey: 'settings.conversationStorageDescription', selector: '[data-setting="conversation-storage"]' },
+	{ page: 'general', labelKey: 'settings.conversationStorage', descriptionKey: 'settings.conversationStorageDescription', selector: '[data-setting="conversation-storage"]', hideInPai: true },
 	{ page: 'general', labelKey: 'settings.sidebarDensity', descriptionKey: 'settings.sidebarDensityDescription', selector: '[data-setting="sidebar-density"]', sidebar: true },
 	{ page: 'general', labelKey: 'loaded.title', descriptionKey: 'settings.sidebarLoadedSessionsDescription', selector: '[data-setting="sidebar-loaded-sessions"]', sidebar: true, loadedSessions: true },
 	{ page: 'general', labelKey: 'sidebar.recentProjects', descriptionKey: 'settings.sidebarRecentProjectsDescription', selector: '[data-setting="sidebar-recent-projects"]', sidebar: true },
@@ -80,7 +81,7 @@ export function searchSettings(query: string, t: Translate, pages: SettingsPage[
 		for (const entry of entries) {
 			if ((entry.windowsOnly && (!options.windows || options.paiMode)) || (entry.desktopSettings && !options.desktopSettings)) continue;
 			if (entry.mainWindowOnly && options.mainWindow === false) continue;
-			if ((entry.sidebar && options.paiMode) || (entry.loadedSessions && !options.loadedSessions)) continue;
+			if (((entry.sidebar || entry.hideInPai) && options.paiMode) || (entry.loadedSessions && !options.loadedSessions)) continue;
 			const title = t(entry.labelKey);
 			const haystack = normalize(`${category} ${title} ${entry.descriptionKey ? t(entry.descriptionKey) : ''}`);
 			if (!terms.every(term => haystack.includes(term))) continue;

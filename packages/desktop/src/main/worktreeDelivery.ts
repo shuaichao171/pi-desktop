@@ -15,12 +15,26 @@ export class WorktreeDeliveryService {
   private git(cwd: string, args: string[]) { return this.run('git', ['-C', cwd, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=', ...args], { env: safeGitEnv(), timeout: 120_000 }); }
   private async read<T>(name: string, fallback: T): Promise<T> { try { const bytes = await readFile(join(this.directory, name)); if (bytes.length > 2 * 1024 * 1024) throw new Error('工作台记录超限'); return JSON.parse(bytes.toString()) as T; } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fallback; throw error; } }
   private async save(name: string, value: unknown) { await mkdir(this.directory, { recursive: true }); const temp = join(this.directory, `${name}.${randomUUID()}.tmp`); try { await writeFile(temp, JSON.stringify(value), { flag: 'wx', mode: 0o600 }); await rename(temp, join(this.directory, name)); } finally { await rm(temp, { force: true }); } }
-  async listWorktrees(): Promise<TaskWorktree[]> { const items = await this.read<TaskWorktree[]>('worktrees.json', []); if (!Array.isArray(items) || items.length > 1000) throw new Error('工作树记录无效'); return Promise.all(items.map(async item => ({ ...item, missing: !await stat(item.cwd).then(info => info.isDirectory(), () => false), sessionMissing: item.sessionPath ? !await stat(item.sessionPath).then(info => info.isFile(), (error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return false; throw error; }) : false }))); }
+  private storedWorktrees(items: TaskWorktree[]): TaskWorktree[] {
+    return items.map(({ missing: _missing, sessionMissing: _sessionMissing, ...item }) => item);
+  }
+  async listWorktrees(): Promise<TaskWorktree[]> {
+    const items = await this.read<TaskWorktree[]>('worktrees.json', []);
+    if (!Array.isArray(items) || items.length > 1000) throw new Error('工作树记录无效');
+    return Promise.all(items.map(async item => ({
+      ...item,
+      missing: !await stat(item.cwd).then(info => info.isDirectory(), () => false),
+      sessionMissing: item.sessionPath ? !await stat(item.sessionPath).then(info => info.isFile(), () => false) : false,
+    })));
+  }
   async createWorktree(request: { cwd: string; ref: string; branch: string }): Promise<TaskWorktree> {
     if (this.busy) throw new Error('工作台修改正在进行');
     if (!request || request.cwd !== this.currentCwd() || typeof request.ref !== 'string' || !request.ref || request.ref.length > 250 || request.ref.startsWith('-') || /[\x00-\x1f]/.test(request.ref) || typeof request.branch !== 'string' || !request.branch || request.branch.startsWith('-') || request.branch.length > 250) throw new Error('工作区、ref 或分支无效');
     this.busy = true; let created: string | undefined;
     try {
+      const existing = await this.read<TaskWorktree[]>('worktrees.json', []);
+      if (!Array.isArray(existing) || existing.length > 1000) throw new Error('工作树记录无效');
+      if (existing.length >= 1000) throw new Error('工作树记录数量达到上限');
       const project = await realpath(request.cwd); const repo = (await this.git(project, ['rev-parse', '--show-toplevel'])).stdout.trim();
       await this.git(project, ['check-ref-format', '--branch', request.branch]);
       const commit = (await this.git(project, ['rev-parse', '--verify', `${request.ref}^{commit}`])).stdout.trim();
@@ -29,7 +43,7 @@ export class WorktreeDeliveryService {
       const id = randomUUID(), path = join(this.directory, 'worktrees', id); await mkdir(resolve(path, '..'), { recursive: true });
       await this.git(repo, ['worktree', 'add', '-b', request.branch, path, commit]); created = path;
       const item: TaskWorktree = { id, project, cwd: join(path, prefix), branch: request.branch, ref: request.ref, commit, createdAt: new Date().toISOString() };
-      const items = await this.listWorktrees(); if (items.length >= 1000) throw new Error('工作树记录数量达到上限'); await this.save('worktrees.json', [...items, item]); return item;
+      await this.save('worktrees.json', [...this.storedWorktrees(existing), item]); return item;
     } catch (error) { if (created) throw new Error(`工作树已创建在 ${created}，但记录保存失败；未自动删除，请保留该路径。${String(error)}`); throw error; }
     finally { this.busy = false; }
   }
@@ -39,7 +53,7 @@ export class WorktreeDeliveryService {
     this.busy = true;
     try { const items = await this.listWorktrees(), item = items.find(item => item.id === request.id);
       if (!item || item.cwd !== this.currentCwd() || item.missing) throw new Error('请先切换至目标工作树');
-      item.sessionPath = request.sessionPath; await this.save('worktrees.json', items); return item;
+      item.sessionPath = request.sessionPath; await this.save('worktrees.json', this.storedWorktrees(items)); return item;
     } finally { this.busy = false; }
   }
   private async currentBranch(cwd: string) {

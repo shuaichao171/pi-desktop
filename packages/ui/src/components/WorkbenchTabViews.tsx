@@ -305,7 +305,11 @@ export function WorkbenchPageView({
 	// Leaving and returning to the same project remounts an editor with
 	// the same tab id. Its predecessor must not acknowledge this draft.
 	const editorGeneration = useRef(0);
-	useLayoutEffect(() => () => { editorGeneration.current++; }, [bridge, cwd, tab.id, tab.path]);
+	useLayoutEffect(() => {
+		setPending(null);
+		setConfirmation(null);
+		return () => { editorGeneration.current++; };
+	}, [bridge, cwd, tab.id, tab.path]);
 	const needsDiskLoad = Boolean(tab.path && tab.content === undefined);
 	const canWrite = Boolean(cwd && typeof bridge?.writeWorkspaceFile === 'function');
 	const busy = pending !== null || loadingDisk || needsDiskLoad;
@@ -353,18 +357,20 @@ export function WorkbenchPageView({
 		} catch (error) {
 			if (generation === editorGeneration.current) setLoadError(error instanceof Error ? error.message : String(error));
 		} finally {
-			setLoadingDisk(false);
+			if (generation === editorGeneration.current) setLoadingDisk(false);
 		}
 	}
 
 	async function exportCopy() {
 		if (busy || !bridge?.exportWorkspacePage) return;
+		const generation = editorGeneration.current;
 		// Export only the snapshot. The workspace binding, unsaved edits and
 		// any pending conflict still belong to the original page.
 		const current = tabRef.current;
 		setPending('export');
 		try {
 			const result = await bridge.exportWorkspacePage(current.title, current.content ?? '', cwd);
+			if (generation !== editorGeneration.current) return;
 			if (result.exported) {
 				const changed = current.content !== tabRef.current.content;
 				setStatus({ kind: 'ok', text: t(changed ? 'workbenchTabs.pageExportedPendingEdits' : 'workbenchTabs.pageExported', { path: result.path }) });
@@ -372,9 +378,11 @@ export function WorkbenchPageView({
 				setStatus({ kind: 'error', text: t('workbenchTabs.pageExportExists') });
 			}
 		} catch (error) {
-			setStatus({ kind: 'error', text: t('workbenchTabs.pageExportFailed', { error: error instanceof Error ? error.message : String(error) }) });
+			if (generation === editorGeneration.current) {
+				setStatus({ kind: 'error', text: t('workbenchTabs.pageExportFailed', { error: error instanceof Error ? error.message : String(error) }) });
+			}
 		} finally {
-			setPending(null);
+			if (generation === editorGeneration.current) setPending(null);
 		}
 	}
 
@@ -431,7 +439,7 @@ export function WorkbenchPageView({
 		} catch (error) {
 			if (generation === editorGeneration.current) setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) });
 		} finally {
-			setPending(null);
+			if (generation === editorGeneration.current) setPending(null);
 		}
 	}
 

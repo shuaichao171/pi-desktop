@@ -517,6 +517,11 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         );
       }
       const kind = classifyEndpointKind(origin);
+      if (target.directory && kind !== 'lan' && kind !== 'tailscale') {
+        throw new Error(
+          'This host uses signed directory routing. Public HTTPS routes update automatically; only LAN or Tailscale HTTPS routes can be added manually.',
+        );
+      }
       const route: SavedRemoteRoute = {
         id: `manual:${kind}:${origin}`,
         kind,

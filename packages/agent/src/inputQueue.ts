@@ -73,6 +73,7 @@ export class DurableInputQueue {
 	private readonly rawEnqueue: Record<'steer' | 'followUp', ((message: Message) => void) | undefined> = { steer: undefined, followUp: undefined };
 	private readonly file: string;
 	private diskVersion: number | undefined;
+	private resuming = false;
 	private readonly port: SessionPort;
 	private readonly restore: (() => void)[] = [];
 	readonly scope: UiInputScope; readonly storage: AttachmentStore;
@@ -82,6 +83,8 @@ export class DurableInputQueue {
 		changed(): void; resume(): void; error(message: string): void;
 		notificationWritten?(id: string): boolean;
 		reconcileNotification?(id: string): void;
+		beforeResume?(message: Message, id: string | undefined): void;
+		runResumed?(message: Message, id: string | undefined, behavior: 'steer' | 'followUp'): boolean | Promise<boolean>;
 	};
 	constructor(session: unknown, scope: UiInputScope, root: string, storage: AttachmentStore, options: DurableInputQueue['options']) {
 		this.scope = scope; this.storage = storage; this.options = options;
@@ -400,12 +403,13 @@ export class DurableInputQueue {
 		return result;
 	}
 	async resumeIdle(): Promise<void> {
-		if (!this.port.isIdle) return;
+		if (this.resuming || !this.port.isIdle) return;
 		let queue = this.port.agent.steeringQueue;
 		let messages = queue.drain();
 		const behavior: 'steer' | 'followUp' = messages.length ? 'steer' : 'followUp';
 		if (!messages.length) { queue = this.port.agent.followUpQueue; messages = queue.drain(); }
 		if (!messages.length) return;
+		this.resuming = true;
 		try { await this.runResumed(messages, behavior); }
 		catch (error) {
 			// _prepareRun can reject before agent_start or agent_settled. Only
@@ -413,24 +417,47 @@ export class DurableInputQueue {
 			const ids = new Set(messages.map(message => this.identities.get(message)));
 			this.recoverReservations(row => ids.has(row.id));
 			throw error;
+		} finally {
+			this.resuming = false;
 		}
 	}
 	private async runResumed(messages: Message[], behavior: 'steer' | 'followUp'): Promise<void> {
-		if (typeof this.port._runAgentPrompt === 'function') { await this.port._runAgentPrompt(messages); return; }
-		// Pi 1.4 removed `_runAgentPrompt`: a run starts from a trigger and its loop drains whatever
-		// stays queued, so only the first runnable message starts the run and the rest keep their place.
-		if (typeof this.port._startRun !== 'function') throw new Error('Pi SDK 队列显示协议不兼容');
 		const index = messages.findIndex((message) => message.role === 'user' || message.role === 'custom');
 		if (index < 0) { this.requeue(behavior, messages); return; }
-		const start = messages[index];
-		this.requeue(behavior, messages.filter((_, position) => position !== index));
+		const start = messages[index]!;
+		const rest = messages.filter((_, position) => position !== index);
+		const id = this.identities.get(start);
+		if (this.options.runResumed) {
+			// Put untouched drained messages back before invoking a custom runner so a
+			// failure (or in-flight wait) on `start` never corrupts `rest` into 'recovered'.
+			this.requeue(behavior, rest);
+			const raw = id
+				? this.resumedInput.run(id, () => this.options.runResumed!(start, id, behavior))
+				: this.options.runResumed(start, id, behavior);
+			const handled = typeof raw === 'boolean' ? raw : await raw;
+			if (handled) return;
+			this.options.beforeResume?.(start, id);
+			if (typeof this.port._runAgentPrompt === 'function') { await this.port._runAgentPrompt([start]); return; }
+			if (typeof this.port._startRun !== 'function') throw new Error('Pi SDK 队列显示协议不兼容');
+		} else {
+			if (typeof this.port._runAgentPrompt === 'function') {
+				try { this.options.beforeResume?.(start, id); }
+				catch (error) { this.requeue(behavior, rest); throw error; }
+				await this.port._runAgentPrompt(messages);
+				return;
+			}
+			// Pi 1.4 removed `_runAgentPrompt`: a run starts from a trigger and its loop drains whatever
+			// stays queued, so only the first runnable message starts the run and the rest keep their place.
+			if (typeof this.port._startRun !== 'function') throw new Error('Pi SDK 队列显示协议不兼容');
+			this.requeue(behavior, rest);
+			this.options.beforeResume?.(start, id);
+		}
 		const images = imageParts(start);
 		const trigger: RunTrigger = start.role === 'user'
 			? { messageType: 'user', prompt: rawText(start), ...(images.length ? { images } : {}) }
 			: { messageType: 'custom', message: start };
 		// Pi builds a fresh user message from the trigger. Carry its ledger identity
 		// until the transcript append is acknowledged, without attaching it to later inputs.
-		const id = this.identities.get(start);
 		if (id) await this.resumedInput.run(id, () => this.port._startRun!(trigger));
 		else await this.port._startRun(trigger);
 	}

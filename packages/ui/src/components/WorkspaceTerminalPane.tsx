@@ -3,10 +3,12 @@ import { createPortal } from 'react-dom';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import type { WorkbenchFeaturesBridge, WorkspaceTerminalEvent, WorkspaceTerminalSnapshot } from '@pidesktop/shared/workbenchFeatures';
+import { useT } from '../i18n';
 import { useChatStore, useChatStoreInstance } from '../store';
 import '@xterm/xterm/css/xterm.css';
 import './workbenchFeatures.css';
 export function WorkspaceTerminalPane({ active }: { active: boolean }) {
+  const { t } = useT();
   const store = useChatStoreInstance();
   const cwd = useChatStore(state => state.cwd), bridge = useChatStore(state => state.bridge);
   const features = bridge as (typeof bridge & WorkbenchFeaturesBridge) | null;
@@ -139,22 +141,22 @@ export function WorkspaceTerminalPane({ active }: { active: boolean }) {
       if (current()) { operation.current = null; setBusy(false); }
     }
   }
-  return <section className="pd-terminal-pane" hidden={!active} aria-label="交互终端">
+  return <section className="pd-terminal-pane" hidden={!active} aria-label={t('workbenchTerminal.title')}>
     <div className="pd-feature-toolbar">
-      <strong>交互终端</strong>
+      <strong>{t('workbenchTerminal.title')}</strong>
       {terminal?.running
-        ? <button type="button" disabled={busy || !api} onClick={() => void changeTerminal('close')}>终止终端</button>
-        : <button type="button" disabled={busy || !cwd || !api} onClick={() => void changeTerminal('start')}>启动终端</button>}
-      <button type="button" onClick={() => term.current?.clear()}>清空显示</button>
+        ? <button type="button" disabled={busy || !api} onClick={() => void changeTerminal('close')}>{t('workbenchTerminal.stop')}</button>
+        : <button type="button" disabled={busy || !cwd || !api} onClick={() => void changeTerminal('start')}>{t('workbenchTerminal.start')}</button>}
+      <button type="button" onClick={() => term.current?.clear()}>{t('workbenchTerminal.clear')}</button>
     </div>
-    <p className="pd-feature-note" title={terminal?.running ? 'Ctrl+C 中断前台命令' : undefined}>{terminal ? `${terminal.shell} · ${terminal.running ? '运行中' : `已结束 (${terminal.exitCode ?? '—'})`}` : '在当前工作区启动一个交互 Shell。切换面板保持运行，关闭应用会终止它。'}</p>
-    {terminal?.truncated && <p role="status">较早的终端输出已裁剪。</p>}{error && <p role="alert" className="pd-workbench-error">{error}</p>}
+    <p className="pd-feature-note" title={terminal?.running ? t('workbenchTerminal.interruptHint') : undefined}>{terminal ? `${terminal.shell} · ${terminal.running ? t('workbenchTerminal.running') : t('workbenchTerminal.exited', { code: String(terminal.exitCode ?? '—') })}` : t('workbenchTerminal.emptyNote')}</p>
+    {terminal?.truncated && <p role="status">{t('workbenchTerminal.truncated')}</p>}{error && <p role="alert" className="pd-workbench-error">{error}</p>}
     <div className="pd-terminal-screen" ref={host} onContextMenu={event => { event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY }); }} />
     {menu && createPortal(<div className="pd-terminal-menu-backdrop" onPointerDown={() => setMenu(null)} onContextMenu={event => { event.preventDefault(); setMenu(null); }}>
       <div className="pd-terminal-menu" role="menu" style={{ left: Math.min(menu.x, window.innerWidth - 168), top: Math.min(menu.y, window.innerHeight - 108) }} onPointerDown={event => event.stopPropagation()}>
-        <button type="button" role="menuitem" disabled={!term.current?.hasSelection()} onClick={() => { const text = term.current?.getSelection(); if (text) void navigator.clipboard.writeText(text).catch(() => {}); setMenu(null); }}>复制选中内容</button>
-        <button type="button" role="menuitem" onClick={() => { pasteClipboard(); setMenu(null); }}>粘贴</button>
-        <button type="button" role="menuitem" onClick={() => { term.current?.clear(); setMenu(null); }}>清空显示</button>
+        <button type="button" role="menuitem" disabled={!term.current?.hasSelection()} onClick={() => { const text = term.current?.getSelection(); if (text) void navigator.clipboard.writeText(text).catch(() => {}); setMenu(null); }}>{t('workbenchTerminal.copySelection')}</button>
+        <button type="button" role="menuitem" onClick={() => { pasteClipboard(); setMenu(null); }}>{t('workbenchTerminal.paste')}</button>
+        <button type="button" role="menuitem" onClick={() => { term.current?.clear(); setMenu(null); }}>{t('workbenchTerminal.clear')}</button>
       </div>
     </div>, document.body)}
   </section>;

@@ -285,6 +285,7 @@
 	flex: 1;
 	min-width: 0;
 	min-height: 0;
+	transition: none;
 }
 .pd-conversation-surface:has(> .pd-summary-dock[data-animate='true']) { transition: --pd-summary-inset var(--pd-summary-motion); }
 /* Match SUMMARY_DOCK_MIN_WIDTH immediately, before ResizeObserver hides the
@@ -316,7 +317,7 @@
 .pd-summary-dock[hidden] { display: none; }
 .pd-summary-dock > .pd-summary-card { padding: 12px 8px 20px 11px; }
 @keyframes pd-summary-dock-enter { from { opacity: 0; transform: translateX(8px); } to { opacity: 1; transform: translateX(0); } }
-@media (prefers-reduced-motion: reduce) { .pd-conversation-surface:has(> .pd-summary-dock) { transition: none; } .pd-summary-dock[data-animate] { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .pd-conversation-surface:has(> .pd-summary-dock[data-animate]) { transition: none; } .pd-summary-dock[data-animate] { animation: none; } }
 .pd-summary-card button { border: 0; background: transparent; cursor: pointer; text-align: start; }
 .pd-summary-card button:hover:not(:disabled) { background: var(--pd-surface-hover); }
 .pd-summary-card button:disabled { cursor: default; color: var(--pd-text-weak); }

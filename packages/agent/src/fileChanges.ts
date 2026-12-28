@@ -158,8 +158,9 @@ export class SessionFileChanges {
 		branch.forEach((entry, index) => {
 			const records = entry.type === 'custom' && entry.customType === ENTRY_TYPE ? this.readEntryFiles(entry.data) : [];
 			for (const record of records) {
-				if (index <= target) { atEntry.set(record.path, record); continue; }
-				const existing = touched.get(record.path);
+				const key = candidateKey(record.path);
+				if (index <= target) { atEntry.set(key, record); continue; }
+				const existing = touched.get(key);
 				if (existing) {
 					if (record.uncertainShell) existing.reason ??= UNCERTAIN_SHELL;
 					// A new baseline that is neither the cumulative preimage nor the
@@ -167,14 +168,15 @@ export class SessionFileChanges {
 					if (record.before.fingerprint !== existing.before.fingerprint && record.before.fingerprint !== existing.after.fingerprint) {
 						existing.reason ??= '修改链中存在外部改动，无法安全还原该文件';
 					}
+					existing.path = record.path;
 					existing.after = { ...record.after }; continue;
 				}
 				// A contiguous edit chain crossing the entry hides the exact intermediate
 				// state; restoring the pre-chain baseline would discard work that
 				// predates the edit point.
-				const previous = atEntry.get(record.path);
+				const previous = atEntry.get(key);
 				const crossing = previous?.before.fingerprint === record.before.fingerprint && previous.after.fingerprint !== record.before.fingerprint;
-				touched.set(record.path, {
+				touched.set(key, {
 					path: record.path,
 					before: { ...record.before },
 					after: { ...record.after },
@@ -212,11 +214,12 @@ export class SessionFileChanges {
 			if (entry.type !== 'custom' || entry.customType !== ENTRY_TYPE) continue;
 			const runId = entryRuns.get(entry.id) ?? null;
 			for (const record of this.readEntryFiles(entry.data)) {
-				if (!this.files.has(record.path) && this.files.size >= MAX_SAVED_FILES) continue;
+				const key = candidateKey(record.path);
+				if (!this.files.has(key) && this.files.size >= MAX_SAVED_FILES) continue;
 				// Persisted records store the merged conversation baseline. The raw
 				// per-tool preimage is recovered from chain contiguity so every turn
 				// replays with its own starting state (legacy entries included).
-				const previous = this.files.get(record.path);
+				const previous = this.files.get(key);
 				const rawBefore = previous && previous.before.fingerprint === record.before.fingerprint ? previous.after : record.before;
 				this.applyTurn(this.saveRecord(record), rawBefore, runId);
 			}
@@ -271,9 +274,10 @@ export class SessionFileChanges {
 			this.turnsByRun.set(key, bucket);
 			this.turns.push(bucket);
 		}
-		const previous = bucket.files.get(record.path);
+		const fileKey = candidateKey(record.path);
+		const previous = bucket.files.get(fileKey);
 		const initial = previous?.after.fingerprint === rawBefore.fingerprint ? previous.before : rawBefore;
-		bucket.files.set(record.path, { path: record.path, before: { ...initial }, after: record.after });
+		bucket.files.set(fileKey, { path: record.path, before: { ...initial }, after: record.after });
 	}
 
 	async beforeTool(id: string, tool: string, args: unknown): Promise<void> {
@@ -307,12 +311,17 @@ export class SessionFileChanges {
 		try {
 			if (baseline.sessionId !== this.manager.getSessionId()) return;
 			const paths = [...baseline.files.keys()];
+			const baselineKeys = new Set(paths.map(candidateKey));
 			let complete = baseline.complete;
 			if (baseline.broad) {
 				const listing = await this.listFiles();
 				complete &&= listing.complete;
 				for (const path of listing.paths) {
-					if (!baseline.files.has(path) && canAssumeNew(path, baseline)) paths.push(path);
+					const key = candidateKey(path);
+					if (!baselineKeys.has(key) && canAssumeNew(path, baseline)) {
+						baselineKeys.add(key);
+						paths.push(path);
+					}
 				}
 			}
 			const after = await this.capture(paths, baseline.broad);
@@ -326,7 +335,8 @@ export class SessionFileChanges {
 				// An inaccessible/symlink replacement does not authorize reading its target.
 				if (!current || before.fingerprint === current.fingerprint) continue;
 				this.checkpoint.record(path, before, current, uncertainShell ? UNCERTAIN_SHELL : undefined);
-				const previous = this.files.get(path);
+				const fileKey = candidateKey(path);
+				const previous = this.files.get(fileKey);
 				if (!previous && this.files.size >= MAX_SAVED_FILES) continue;
 				// Preserve the first baseline across contiguous tool edits. If another
 				// actor changed the file between tools, rebase before attributing new edits.
@@ -344,13 +354,14 @@ export class SessionFileChanges {
 
 
 	private saveRecord(record: SavedFile): SavedFile {
-		const previous = this.files.get(record.path);
+		const key = candidateKey(record.path);
+		const previous = this.files.get(key);
 		this.savedText -= (previous?.before.text?.length ?? 0) + (previous?.after.text?.length ?? 0);
 		for (const state of [record.before, record.after]) {
 			if (state.text && this.savedText + state.text.length > MAX_SAVED_TEXT) { state.text = null; state.preview = 'too-large'; }
 			this.savedText += state.text?.length ?? 0;
 		}
-		this.files.set(record.path, record);
+		this.files.set(key, record);
 		return record;
 	}
 

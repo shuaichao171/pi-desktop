@@ -29,8 +29,17 @@ export function ChatCommitDialog({ onClose }: { onClose(): void }) {
 	const [, setGitTaskVersion] = useState(() => gitTasks.getVersion());
 	const [message, setMessage] = useState(() => gitTasks.commitDraft(cwd)?.message ?? '');
 	const [notice, setNotice] = useState<{ tone: 'error' | 'info' | 'warning'; text: string } | null>(null);
+	const previousCwdRef = useRef(cwd);
 	const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 	const dialogRef = useRef<HTMLElement | null>(null);
+
+	useEffect(() => {
+		if (previousCwdRef.current === cwd) return;
+		previousCwdRef.current = cwd;
+		const draft = gitTasks.commitDraft(cwd);
+		setScope(draft?.scope ?? 'all');
+		setMessage(draft?.message ?? '');
+	}, [cwd]);
 	const busy = working !== null;
 	const commitInFlight = Boolean(preview && gitTasks.isCommitBusy(preview.cwd));
 	const pushInFlight = Boolean(preview?.branch && gitTasks.isPushBusy(preview.cwd, preview.branch));

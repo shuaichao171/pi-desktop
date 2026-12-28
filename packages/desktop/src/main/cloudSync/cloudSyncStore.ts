@@ -28,6 +28,12 @@ export interface StoredCloudSyncConfig {
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const BUCKET_PATTERN = /^[a-z0-9][a-z0-9.-]{1,253}[a-z0-9]$/;
+
+export function isValidDnsLabel(value: string): boolean {
+	return DNS_LABEL_PATTERN.test(value);
+}
 
 function stringField(value: unknown, max: number): string | undefined {
 	if (typeof value !== 'string') return undefined;
@@ -60,16 +66,23 @@ export function isValidCloudSyncConfig(value: unknown): value is StoredCloudSync
 			if (!isRecord(value.s3)) return false;
 			const s3Endpoint = stringField(value.s3.endpoint, 2000) ?? '';
 			if (s3Endpoint && !s3Endpoint.trim()) return false;
-			if (s3Endpoint) new URL(s3Endpoint);
-			if (!stringField(value.s3.region, 100)?.trim()) return false;
-			if (!stringField(value.s3.bucket, 255)?.trim()) return false;
+			if (s3Endpoint) {
+				const url = new URL(s3Endpoint);
+				if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+			}
+			const s3Region = stringField(value.s3.region, 100);
+			if (!s3Region || !isValidDnsLabel(s3Region)) return false;
+			const s3Bucket = stringField(value.s3.bucket, 255);
+			if (!s3Bucket || !BUCKET_PATTERN.test(s3Bucket)) return false;
 			if (!stringField(value.s3.accessKeyId, 500)?.trim()) return false;
 			if (!stringField(value.s3.secretAccessKey, 8000)) return false;
 		}
 		if (value.kind === 'r2') {
 			if (!isRecord(value.r2)) return false;
-			if (!stringField(value.r2.accountId, 200)?.trim()) return false;
-			if (!stringField(value.r2.bucket, 255)?.trim()) return false;
+			const accountId = stringField(value.r2.accountId, 200);
+			if (!accountId || !isValidDnsLabel(accountId)) return false;
+			const r2Bucket = stringField(value.r2.bucket, 255);
+			if (!r2Bucket || !BUCKET_PATTERN.test(r2Bucket)) return false;
 			if (!stringField(value.r2.accessKeyId, 500)?.trim()) return false;
 			if (!stringField(value.r2.secretAccessKey, 8000)) return false;
 		}

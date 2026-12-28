@@ -13,6 +13,7 @@ const isCovered = (file: Record) => !file.reason && file.before.text !== null &&
 export type { Record as CheckpointRecord };
 type Checkpoint = { id: string; cwd: string; sessionId: string; completedAt: string; restored: boolean; files: Record[]; warning?: string };
 const hash = (text: string | Buffer) => createHash('sha256').update(text).digest('hex');
+const pathKey = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path;
 export const editRewindSuffix = (entryId: string) => `.edit-${entryId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`;
 export class FileCheckpoint {
   private round: Checkpoint | null = null; private bytes = 0; private busy = false; private failure: string | null = null;
@@ -48,7 +49,8 @@ export class FileCheckpoint {
   }
   record(path: string, before: CheckpointFileState, after: CheckpointFileState, reason?: string) {
     if (!this.round || this.round.sessionId !== this.manager.getSessionId()) return;
-    const old = this.round.files.find(file => file.path === path);
+    const key = pathKey(path);
+    const old = this.round.files.find(file => pathKey(file.path) === key);
     if (old && old.after.fingerprint !== before.fingerprint) reason = '回合执行期间文件被其他操作修改';
     const value: Record = { path, before: structuredClone(old?.before ?? before), after: structuredClone(after), reason: old?.reason ?? reason };
     if ([value.before, value.after].some(state => state.text !== null && state.exists && hash(Buffer.from(state.text)) !== state.fingerprint)) { value.reason ??= '文本编码无法无损还原原始字节'; value.before.text = null; value.after.text = null; }
@@ -93,8 +95,8 @@ export class FileCheckpoint {
     const journal = JSON.parse(contents) as { id: string; paths: string[] };
     if (journal?.id !== saved.id || !Array.isArray(journal.paths)) throw new Error('恢复记录身份无效');
     const covered = saved.files.filter(isCovered);
-    if (!journal.paths.length || journal.paths.some((path, index) => path !== covered[index]?.path)) throw new Error('恢复路径无效');
-    return new Set(journal.paths);
+    if (!journal.paths.length || journal.paths.some((path, index) => !covered[index] || pathKey(path) !== pathKey(covered[index]!.path))) throw new Error('恢复路径无效');
+    return new Set(journal.paths.map(pathKey));
   }
   private async inspect(suffix: string) {
     if (this.failure) throw new Error(this.failure);
@@ -103,11 +105,12 @@ export class FileCheckpoint {
     const appliedPaths = new Set<string>();
     const files: UiFileCheckpoint['files'] = [];
     for (const file of saved.files) {
+      const key = pathKey(file.path);
       const fingerprint = await this.current(file.path).catch(() => 'unavailable');
       // Interrupted undo may already have written part of the checkpoint.
       // Only those journaled files may match either side of the transaction.
-      const applied = pending?.has(file.path) && fingerprint === file.before.fingerprint && fingerprint !== file.after.fingerprint;
-      if (applied) appliedPaths.add(file.path);
+      const applied = pending?.has(key) && fingerprint === file.before.fingerprint && fingerprint !== file.after.fingerprint;
+      if (applied) appliedPaths.add(key);
       const status = !isCovered(file) ? 'uncovered' : saved.restored ? 'restored' : !applied && fingerprint !== file.after.fingerprint ? 'conflict' : 'ready';
       files.push({ path: file.path, kind: !file.before.exists ? 'added' : !file.after.exists ? 'deleted' : 'modified', status, reason: file.reason ?? (status === 'conflict' ? '回合后文件已改变，不能覆盖当前内容' : undefined), ...(file.before.text !== null && file.after.text !== null ? { diff: `--- a/${file.path}\n+++ b/${file.path}\n${file.before.text.split('\n').map(line => '-'+line).join('\n')}\n${file.after.text.split('\n').map(line => '+'+line).join('\n')}` } : {}) });
     }
@@ -140,9 +143,9 @@ export class FileCheckpoint {
       if (!inspection || inspection.saved.id !== request.id || inspection.view.version !== request.version || inspection.saved.restored) throw new Error('检查点或文件状态已变化，请刷新预览');
       const { saved, view, pending, appliedPaths } = inspection;
       if (pending) {
-        if (view.files.some(file => pending.has(file.path) && file.status === 'conflict')) throw new Error('存在外部修改冲突；未修改任何文件');
+        if (view.files.some(file => pending.has(pathKey(file.path)) && file.status === 'conflict')) throw new Error('存在外部修改冲突；未修改任何文件');
         for (const file of [...saved.files].reverse()) {
-          if (!appliedPaths.has(file.path)) continue;
+          if (!appliedPaths.has(pathKey(file.path))) continue;
           await this.put(file, file.after, file.before.fingerprint);
         }
         await rm(journalPath); return (await this.preview(suffix))!;

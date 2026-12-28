@@ -123,6 +123,20 @@ export function killProcessTree(pid: number, target?: ChildProcess): void {
 }
 
 const SIGNAL_NUMBERS: Record<string, number> = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGTERM: 15 };
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
+
+function resolveTimeoutMs(timeout: number | undefined): number | undefined {
+	if (timeout === undefined) return undefined;
+	if (!Number.isFinite(timeout) || timeout <= 0) {
+		throw new Error('Invalid timeout: must be a finite number of seconds');
+	}
+	const timeoutMs = timeout * 1000;
+	if (timeoutMs > MAX_TIMEOUT_MS) {
+		throw new Error(`Invalid timeout: maximum is ${MAX_TIMEOUT_SECONDS} seconds`);
+	}
+	return timeoutMs;
+}
 
 /**
  * Wait for the shell to terminate without hanging on stdio pipes held open by
@@ -138,7 +152,11 @@ function waitForChildSettled(child: ChildProcess): Promise<{ code: number | null
 		let quietTimer: ReturnType<typeof setTimeout> | null = null;
 		// The grace path is a post-exit fallback only: a running-but-quiet
 		// command (sleep, a daemon startup) must never resolve early.
-		const armQuiet = () => { if (quietTimer) clearTimeout(quietTimer); quietTimer = setTimeout(() => { if (exited) finish(); }, EXIT_PIPE_GRACE_MS); };
+		const armQuiet = () => {
+			if (!exited || settled) return;
+			if (quietTimer) clearTimeout(quietTimer);
+			quietTimer = setTimeout(() => { if (exited) finish(); }, EXIT_PIPE_GRACE_MS);
+		};
 		function finish() {
 			if (settled) return;
 			settled = true;
@@ -147,6 +165,10 @@ function waitForChildSettled(child: ChildProcess): Promise<{ code: number | null
 			child.stderr?.removeListener('data', armQuiet);
 			child.stdout?.removeListener('end', onPipeClosed);
 			child.stderr?.removeListener('end', onPipeClosed);
+			if (openPipes > 0) {
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+			}
 			resolve({ code, signalCode });
 		}
 		function onPipeClosed() {
@@ -181,6 +203,8 @@ export function createInterruptibleShellOperations(
 ): BashOperations {
 	return {
 		exec: async (command, cwd, options) => {
+			if (options.signal?.aborted) throw new Error('aborted');
+			const timeoutMs = resolveTimeoutMs(options.timeout);
 			const scope = execScope.getStore();
 			const shell = resolveShell();
 			const stdinTransport = shell.commandTransport === 'stdin';
@@ -216,11 +240,11 @@ export function createInterruptibleShellOperations(
 			try {
 				child.stdout?.on('data', options.onData);
 				child.stderr?.on('data', options.onData);
-				if (options.timeout !== undefined) {
+				if (timeoutMs !== undefined) {
 					timeoutHandle = setTimeout(() => {
 						timedOut = true;
 						if (child.pid) killProcessTree(child.pid, child);
-					}, options.timeout * 1000);
+					}, timeoutMs);
 				}
 				const signal = options.signal;
 				if (signal) {
@@ -241,6 +265,8 @@ export function createInterruptibleShellOperations(
 			} finally {
 				state.exited = true;
 				if (timeoutHandle) clearTimeout(timeoutHandle);
+				child.stdout?.removeListener('data', options.onData);
+				child.stderr?.removeListener('data', options.onData);
 				options.signal?.removeEventListener('abort', onAbort);
 				if (scope) registry.unregister(sessionId, handle.toolCallId);
 			}

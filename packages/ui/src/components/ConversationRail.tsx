@@ -32,7 +32,7 @@ function findRow(scroll: HTMLElement, id: string): HTMLElement | null {
 	return scroll.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
 }
 
-export const ConversationRail = memo(function ConversationRail({ messages, getScrollElement, markedIds, onJumpToMessage }: { messages: UiMessage[]; getScrollElement(): HTMLElement | null; markedIds?: ReadonlySet<string>; onJumpToMessage?(id: string): void }) {
+export const ConversationRail = memo(function ConversationRail({ active = true, messages, getScrollElement, markedIds, onJumpToMessage }: { active?: boolean; messages: UiMessage[]; getScrollElement(): HTMLElement | null; markedIds?: ReadonlySet<string>; onJumpToMessage?(id: string): void }) {
 	const { t } = useT();
 	const items = useMemo<RailItem[]>(() => {
 		const result: RailItem[] = [];
@@ -211,7 +211,7 @@ export const ConversationRail = memo(function ConversationRail({ messages, getSc
 
 	// Alt+ArrowUp/Down jumps to the previous/next user message.
 	useEffect(() => {
-		if (itemIds.length < MIN_ITEMS) return;
+		if (!active || itemIds.length < MIN_ITEMS) return;
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.defaultPrevented || event.isComposing || document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) return;
 			const isPrev = matchesShortcut(event, bindingKeysFor('previousTurn'));
@@ -229,7 +229,7 @@ export const ConversationRail = memo(function ConversationRail({ messages, getSc
 		};
 		document.addEventListener('keydown', onKeyDown);
 		return () => document.removeEventListener('keydown', onKeyDown);
-	}, [itemIds, activeId, jump, getScrollElement]);
+	}, [active, itemIds, activeId, jump, getScrollElement]);
 
 	useEffect(() => () => clearHoverFrame(), [clearHoverFrame]);
 	useEffect(() => {

@@ -595,15 +595,18 @@ export class AcpConversation {
 				this.codexChildren?.clear();
 				session = await connection.request<AcpNewSessionResult>('session/new', { cwd: this.cwd, mcpServers: [] });
 				if (!session || typeof session.sessionId !== 'string') throw new Error(`${this.config.displayName} 没有返回会话 ID`);
+				if (this.disposed || this.connection !== connection) throw new Error('会话已关闭');
 				// Keep the old binding until a prompt has delivered its history to the replacement.
 				if (!this.contextLost) {
 					this.nativeSessionId = session.sessionId;
 					this.hooks.onNativeSession(session.sessionId);
 				}
 			}
+			if (this.disposed || this.connection !== connection) throw new Error('会话已关闭');
 			this.sessionId = session.sessionId;
 			this.applySessionSettings(session);
 			await this.restoreSettings(saved);
+			if (this.disposed || this.connection !== connection) throw new Error('会话已关闭');
 			this.hooks.onSettingsReady?.({
 				...(this.currentModel ? { model: this.currentModel } : {}),
 				...saved,
@@ -660,12 +663,13 @@ export class AcpConversation {
 	 * Without a choice, the agent keeps its own default mode.
 	 */
 	private async restoreSettings(saved: AgentSettingsRecord | null | undefined): Promise<void> {
-		if (!saved) return;
+		if (!saved || this.disposed || !this.connection) return;
 		const model = saved.model;
 		if (model && model !== this.currentModel && this.models.some((item) => item.id === model)) {
 			await this.writeModel(model).catch(() => {});
 		}
 		for (const [id, value] of Object.entries(saved.options)) {
+			if (this.disposed || !this.connection) return;
 			const option = this.options.find((item) => item.id === id);
 			if (!option || option.currentValue === value || !option.values.some((item) => item.value === value)) continue;
 			await this.writeConfigOption(id, value).catch(() => {});

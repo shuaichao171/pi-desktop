@@ -23,7 +23,7 @@ export function webdavUrls(target: WebdavTarget): { dirUrl: string; fileUrl: str
 	const dirPath = ['', ...baseSegments, ...fileSegments.slice(0, -1)].join('/');
 	const filePath = ['', ...baseSegments, ...fileSegments].join('/');
 	const origin = base.origin;
-	return { dirUrl: `${origin}${dirPath}`, fileUrl: `${origin}${filePath}` };
+	return { dirUrl: `${origin}${dirPath}/`, fileUrl: `${origin}${filePath}` };
 }
 
 /**
@@ -90,6 +90,7 @@ export async function testWebdavConnection(target: WebdavTarget): Promise<CloudC
 	let directoryReachable = false;
 	try {
 		const response = await webdavRequest('PROPFIND', dirUrl, target, undefined, { depth: '0' });
+		void response.body?.cancel().catch(() => {});
 		if (response.status === 207 || response.status === 200) directoryReachable = true;
 		else if (response.status === 401 || response.status === 403) return { ok: false, message: '认证失败：用户名或密码不正确，或无访问权限', lastModified: null, size: null };
 		else if (response.status === 404) directoryReachable = false;
@@ -111,6 +112,7 @@ export async function testWebdavConnection(target: WebdavTarget): Promise<CloudC
 				size: length !== null && Number.isFinite(Number(length)) ? Number(length) : null,
 			};
 		}
+		void response.body?.cancel().catch(() => {});
 		if (response.status === 404) {
 			return { ok: true, message: directoryReachable ? '连接成功，云端暂无备份' : '连接成功（目录尚未创建，上传时自动建立），云端暂无备份', lastModified: null, size: null };
 		}
@@ -141,6 +143,7 @@ export async function webdavUpload(target: WebdavTarget, bytes: Uint8Array, sign
 		current = `${current}/${encodeSegment(segment)}`;
 		try {
 			const response = await webdavRequest('MKCOL', `${current}/`, target, undefined, {}, signal);
+			void response.body?.cancel().catch(() => {});
 			// 201 created, 200/405 already exists; anything else fails only if
 			// the same status repeats on the PUT below.
 			if (!(response.status === 201 || response.status === 200 || response.status === 405 || response.status === 301 || response.status === 302)) {
@@ -155,6 +158,7 @@ export async function webdavUpload(target: WebdavTarget, bytes: Uint8Array, sign
 	try {
 		const response = await webdavRequest('PUT', fileUrl, target, bytes, { 'content-type': 'application/json' }, signal);
 		if (!(response.status >= 200 && response.status < 300)) {
+			void response.body?.cancel().catch(() => {});
 			throw new Error(`上传失败：服务器返回 ${response.status} ${response.statusText || ''}`.trim());
 		}
 		try { await response.arrayBuffer(); } catch { /* body is irrelevant */ }
@@ -176,9 +180,9 @@ export async function webdavDownload(target: WebdavTarget): Promise<{ bytes: Uin
 	} catch (error) {
 		throw new Error(`${describeNetworkError(error, fileUrl)}（下载时）`);
 	}
-	if (response.status === 404) return null;
-	if (response.status === 401 || response.status === 403) throw new Error('认证失败：用户名或密码不正确，或无访问权限');
-	if (!(response.status >= 200 && response.status < 300)) throw new Error(`下载失败：服务器返回 ${response.status} ${response.statusText || ''}`.trim());
+	if (response.status === 404) { void response.body?.cancel().catch(() => {}); return null; }
+	if (response.status === 401 || response.status === 403) { void response.body?.cancel().catch(() => {}); throw new Error('认证失败：用户名或密码不正确，或无访问权限'); }
+	if (!(response.status >= 200 && response.status < 300)) { void response.body?.cancel().catch(() => {}); throw new Error(`下载失败：服务器返回 ${response.status} ${response.statusText || ''}`.trim()); }
 	const bytes = await readBackupResponse(response);
 	return { bytes, lastModified: response.headers.get('last-modified') };
 }

@@ -54,7 +54,9 @@ export function createPresentTool() {
 				}
 				if (file.description !== undefined && (typeof file.description !== 'string' || file.description.length > MAX_DESCRIPTION)) throw new Error('文件说明不能超过 200 个字符');
 				const input = resolve(ctx.cwd, file.path);
-				pathInside(ctx.cwd, input);
+				let insideWorkspace = false;
+				try { pathInside(ctx.cwd, input); insideWorkspace = true; } catch { /* allow canonical realpath inside symlinked/junctioned workspaces */ }
+				if (!insideWorkspace) pathInside(root, input);
 				const absolute = await realpath(input);
 				const path = pathInside(root, absolute);
 				if (!(await stat(absolute)).isFile()) throw new Error('只能交付普通文件，不能交付目录');

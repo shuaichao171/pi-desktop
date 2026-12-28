@@ -20,7 +20,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
       };
     `);
     if (specifier === './cloudSyncStore.ts') return stub(`
-      export { DEFAULT_REMOTE_PATH, isValidCloudSyncConfig } from '${new URL(specifier, context.parentURL).href}';
+      export { DEFAULT_REMOTE_PATH, isValidCloudSyncConfig, isValidDnsLabel } from '${new URL(specifier, context.parentURL).href}';
       export const createCloudSyncStore=()=>globalThis.${fixtureKey}.store;
     `);
     if (specifier === './webdav.ts') return stub(`
@@ -321,4 +321,61 @@ test('upload rejects an oversized serialized backup before replacing a restorabl
   assert.equal(f.uploads, 0);
   assert.equal(f.config.lastUploadAt, null);
   assert.match(f.config.lastError, /大小限制/);
+});
+
+test('built-in-provider-only users without models.json can upload, inspect, and restore backups', async (t) => {
+  const f = fixture(t);
+  f.fileContents = {
+    'models.json': '',
+    'auth.json': JSON.stringify({ openai: { type: 'api_key', key: 'sk-test' } }),
+    'model-prefs.json': JSON.stringify({ disabled: { openai: ['gpt-4'] } }),
+  };
+  const uploaded = await f.service.upload();
+  assert.equal(uploaded.providers, 0);
+  assert.equal(uploaded.credentials, 1);
+  assert.equal(f.uploads, 1);
+
+  f.download = {
+    lastModified: null,
+    bytes: Buffer.from(JSON.stringify({
+      format: 'pi-desktop.provider-backup', version: 1, appVersion: 'test', uploadedAt: '2026-01-01T00:00:00.000Z',
+      files: { 'models.json': null, 'auth.json': f.fileContents['auth.json'], 'model-prefs.json': f.fileContents['model-prefs.json'] },
+    })),
+  };
+  const info = await f.service.inspect();
+  assert.equal(info.providers, 0);
+  assert.equal(info.credentials, 1);
+  assert.ok(info.revision);
+  await f.service.restore(info.revision);
+  assert.equal(f.restore.mock.callCount(), 1);
+  assert.equal(f.restore.mock.calls[0].arguments[0].modelsJson, null);
+  assert.equal(f.restore.mock.calls[0].arguments[0].authJson, f.fileContents['auth.json']);
+});
+
+test('saveConfig and isValidCloudSyncConfig reject malformed S3 regions and host-injecting R2 account IDs', async (t) => {
+  const f = fixture(t);
+  for (const accountId of ['attacker.example#', 'user@evil.test?', 'https://abc.r2.cloudflarestorage.com', 'bad id', '-leading']) {
+    await assert.rejects(f.service.saveConfig({
+      kind: 'r2', autoSync: false, remotePath: 'backup.json',
+      r2: { accountId, bucket: 'my-bucket', accessKeyId: 'ak', secretAccessKey: 'sk' },
+    }), /账户 ID/);
+  }
+  for (const region of ['us-east-1#evil.com', 'us east 1', 'https://s3.us-east-1.amazonaws.com', 'a/b']) {
+    await assert.rejects(f.service.saveConfig({
+      kind: 's3', autoSync: false, remotePath: 'backup.json',
+      s3: { endpoint: '', region, bucket: 'my-bucket', accessKeyId: 'ak', secretAccessKey: 'sk' },
+    }), /区域/);
+  }
+  const ok = await f.service.saveConfig({
+    kind: 'r2', autoSync: false, remotePath: 'backup.json',
+    r2: { accountId: '0123456789abcdef0123456789abcdef', bucket: 'my-bucket', accessKeyId: 'ak', secretAccessKey: 'sk' },
+  });
+  assert.equal(ok.configured, true);
+
+  const { isValidCloudSyncConfig } = await import('../packages/desktop/src/main/cloudSync/cloudSyncStore.ts');
+  const base = { autoSync: false, remotePath: 'backup.json', lastUploadAt: null, lastAutoSyncAt: null, lastError: null };
+  assert.equal(isValidCloudSyncConfig({ ...base, kind: 's3', s3: { endpoint: '', region: ' us-east-1 ', bucket: 'my-bucket', accessKeyId: 'ak', secretAccessKey: 'sk' } }), false);
+  assert.equal(isValidCloudSyncConfig({ ...base, kind: 's3', s3: { endpoint: '', region: 'us-east-1', bucket: 'attacker.example#', accessKeyId: 'ak', secretAccessKey: 'sk' } }), false);
+  assert.equal(isValidCloudSyncConfig({ ...base, kind: 'r2', r2: { accountId: ' abc123 ', bucket: 'my-bucket', accessKeyId: 'ak', secretAccessKey: 'sk' } }), false);
+  assert.equal(isValidCloudSyncConfig({ ...base, kind: 'r2', r2: { accountId: 'abc123', bucket: 'attacker.example#', accessKeyId: 'ak', secretAccessKey: 'sk' } }), false);
 });

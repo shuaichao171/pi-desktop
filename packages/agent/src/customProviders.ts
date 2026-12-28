@@ -242,6 +242,17 @@ export function mergeProvider(document: ProviderDocument, request: UiSaveCustomP
 	} } };
 }
 
+/** Preserves stored accessToken/userId when omitted; empty string clears them. */
+function mergeUsageQueryFields(previous: Record<string, unknown> | UiUsageQueryConfig | undefined, config: UiUsageQueryConfig): UiUsageQueryConfig {
+	const previousToken = typeof previous?.accessToken === 'string' ? previous.accessToken : undefined;
+	const previousUserId = typeof previous?.userId === 'string' ? previous.userId : undefined;
+	return {
+		...config,
+		...(config.accessToken === undefined && previousToken !== undefined ? { accessToken: previousToken } : {}),
+		...(config.userId === undefined && previousUserId !== undefined ? { userId: previousUserId } : {}),
+	};
+}
+
 /** Targeted write of the usage-query settings; every other entry field stays untouched. */
 export function mergeProviderUsageQuery(document: ProviderDocument, provider: string, config: UiUsageQueryConfig | null): ProviderDocument['data'] {
 	if (!own(document.data.providers, provider)) throw new Error('供应商没有本地配置，无法保存用量查询');
@@ -252,11 +263,7 @@ export function mergeProviderUsageQuery(document: ProviderDocument, provider: st
 		// An omitted accessToken/userId means "keep the stored value" (apiKey-style
 		// round-trip: the dialog never reads secrets back); an empty string clears it.
 		const previousQuery = record(previous.desktopUsageQuery) ? previous.desktopUsageQuery : undefined;
-		const previousToken = typeof previousQuery?.accessToken === 'string' ? previousQuery.accessToken : undefined;
-		const previousUserId = typeof previousQuery?.userId === 'string' ? previousQuery.userId : undefined;
-		entry.desktopUsageQuery = { ...config,
-			...(config.accessToken === undefined && previousToken !== undefined ? { accessToken: previousToken } : {}),
-			...(config.userId === undefined && previousUserId !== undefined ? { userId: previousUserId } : {}) };
+		entry.desktopUsageQuery = mergeUsageQueryFields(previousQuery, config);
 	}
 	return { ...document.data, providers: { ...document.data.providers, [provider]: entry } };
 }
@@ -297,14 +304,17 @@ export async function commitProviderDocument(path: string, previous: ProviderDoc
 export interface ModelPrefsDocument { disabled: Record<string, string[]> }
 
 /** The three files that make up the desktop provider database. */
-export interface ProviderBackupFiles { modelsJson: string; authJson: string | null; modelPrefsJson: string | null }
+export interface ProviderBackupFiles { modelsJson: string | null; authJson: string | null; modelPrefsJson: string | null }
 
 /**
  * Validates a downloaded cloud backup and installs it atomically: current files
  * are saved to *.pi-desktop-backup first, and a failed write rolls everything
  * back so a partial restore never replaces the local database.
  */
-export async function restoreProviderBackupFiles(directory: string, files: ProviderBackupFiles): Promise<{ providers: number; models: number; credentials: number }> {
+export async function restoreProviderBackupFilesWithRollback(directory: string, files: ProviderBackupFiles): Promise<{ summary: { providers: number; models: number; credentials: number }; rollback(): Promise<void> }> {
+	if (files.modelsJson === null && files.authJson === null && files.modelPrefsJson === null) {
+		throw new Error('备份内容为空，已取消恢复');
+	}
 	const summary = (() => {
 		try { return describeProviderDatabase(files.modelsJson, files.authJson); }
 		catch { throw new Error('备份中的 models.json 或 auth.json 格式无效，已取消恢复'); }
@@ -323,7 +333,19 @@ export async function restoreProviderBackupFiles(directory: string, files: Provi
 	};
 	const [previousModels, previousAuth, previousPrefs] = await Promise.all([readOptional(modelsPath), readOptional(authPath), readOptional(prefsPath)]);
 	const removeIfPresent = async (path: string, previous: string | null): Promise<void> => {
-		if (previous === null) { await unlink(path).catch((error) => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
+		if (previous !== null) { await unlink(path).catch((error) => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
+	};
+	const rollbackFile = async (path: string, previous: string | null): Promise<void> => {
+		try { if (previous === null) await unlink(path).catch(() => {}); else await atomicWrite(path, previous); } catch { /* keep going; the backup copy still exists */ }
+	};
+	const rollback = async (): Promise<void> => {
+		await rollbackFile(modelsPath, previousModels);
+		await rollbackFile(authPath, previousAuth);
+		await rollbackFile(prefsPath, previousPrefs);
+		cachedDisabledModels = {};
+		cachedUsageQueryPrefs = {};
+		cachedModelPrefsPath = null;
+		await loadModelPrefsFile(directory).catch(() => {});
 	};
 	try {
 		// Back up the outgoing database first so users can always undo a restore.
@@ -334,21 +356,22 @@ export async function restoreProviderBackupFiles(directory: string, files: Provi
 		else await atomicWrite(authPath, files.authJson);
 		if (files.modelPrefsJson === null) await removeIfPresent(prefsPath, previousPrefs);
 		else await atomicWrite(prefsPath, files.modelPrefsJson);
-		await atomicWrite(modelsPath, files.modelsJson);
+		if (files.modelsJson === null) await removeIfPresent(modelsPath, previousModels);
+		else await atomicWrite(modelsPath, files.modelsJson);
 	} catch {
 		// Put the local database back so a failed restore never wins.
-		const rollback = async (path: string, previous: string | null): Promise<void> => {
-			try { if (previous === null) await unlink(path).catch(() => {}); else await atomicWrite(path, previous); } catch { /* keep going; the backup copy still exists */ }
-		};
-		await rollback(modelsPath, previousModels);
-		await rollback(authPath, previousAuth);
-		await rollback(prefsPath, previousPrefs);
+		await rollback();
 		throw new Error('恢复备份失败，本地配置已恢复原状');
 	}
 	cachedDisabledModels = {};
 	cachedUsageQueryPrefs = {};
 	cachedModelPrefsPath = null;
-	return summary;
+	await loadModelPrefsFile(directory).catch(() => {});
+	return { summary, rollback };
+}
+
+export async function restoreProviderBackupFiles(directory: string, files: ProviderBackupFiles): Promise<{ providers: number; models: number; credentials: number }> {
+	return (await restoreProviderBackupFilesWithRollback(directory, files)).summary;
 }
 
 let cachedDisabledModels: Record<string, string[]> = {};
@@ -431,7 +454,7 @@ export async function setUsageQueryPref(agentDirectory: string, provider: string
 	const prefs = await loadModelPrefsFile(agentDirectory);
 	const usageQueries = { ...prefs.usageQueries };
 	if (config === null) delete usageQueries[provider];
-	else usageQueries[provider] = config;
+	else usageQueries[provider] = mergeUsageQueryFields(usageQueries[provider], config);
 	await writeModelPrefs(agentDirectory, { disabled: prefs.disabled, usageQueries });
 }
 

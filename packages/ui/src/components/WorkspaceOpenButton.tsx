@@ -26,6 +26,7 @@ function OpenerIcon({ opener }: { opener: WorkspaceOpener }) {
 export function WorkspaceOpenButton({ cwd }: { cwd: string | null }) {
 	const { t } = useT();
 	const bridge = useChatStore((state) => state.bridge);
+	const hostedChatWindow = useChatStore((state) => state.hostedChatWindow);
 	const navigationPending = useChatStore((state) => state.navigationPending);
 	const anchorRef = useRef<HTMLDivElement>(null);
 	const triggerRef = useRef<HTMLButtonElement>(null);
@@ -37,15 +38,24 @@ export function WorkspaceOpenButton({ cwd }: { cwd: string | null }) {
 	// Initial detection plus a refresh every time the picker opens: newly
 	// installed editors appear without an app restart.
 	useEffect(() => {
-		if (!bridge) return;
+		if (!bridge || hostedChatWindow) return;
 		const id = ++request.current;
 		bridge.listWorkspaceOpeners()
 			.then((list) => { if (request.current === id) setEditors(list.filter((opener) => opener.kind !== 'file-manager')); })
 			.catch(() => { if (request.current === id) setEditors([]); });
-	}, [bridge, open]);
+	}, [bridge, hostedChatWindow, open]);
 
 	if (!cwd || !bridge) return null;
 	const project = cwd.split(/[\\/]+/).filter(Boolean).pop() ?? cwd;
+	if (hostedChatWindow) {
+		return (
+			<div className="pd-workspace-open-wrap">
+				<div className="pd-workspace-open">
+					<span className="pd-workspace-open-main" title={cwd}><Icon name="folder" width="15" height="15" /><span className="pd-workspace-open-label">{project}</span></span>
+				</div>
+			</div>
+		);
+	}
 
 	const openFolder = async () => {
 		setOpen(false);

@@ -417,12 +417,18 @@ export async function fetchEnvironmentDescriptor(
   httpBaseUrl: string,
   timeoutMs = 3_000,
   strict = false,
+  signal?: AbortSignal,
 ): Promise<RemotePublicEnvironmentDescriptor> {
   const origin = normalizeOrigin(httpBaseUrl);
   const payload = await fetchWithTimeout(
     transport.fetch,
     `${origin}/.well-known/pidesktop/environment`,
-    { method: 'GET', headers: { accept: 'application/json' }, ...(strict ? { redirect: 'error' as const, maxResponseBytes: 8_192 } : {}) },
+    {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      ...(signal ? { signal } : {}),
+      ...(strict ? { redirect: 'error' as const, maxResponseBytes: 8_192 } : {}),
+    },
     timeoutMs,
     async (response) => {
       if (!response.ok) throw new Error(`Environment probe failed (${response.status})`);
@@ -947,7 +953,7 @@ export class RemoteConnectionClient {
     if (env.directory) await verifyRemoteDirectoryHost({ fetch: (url, init) => transport.fetch(url, init),
       randomBytes: this.transport.randomBytes }, env.directory, env.environmentId, route.httpBaseUrl, this.connectAbort?.signal);
     if (!this.desired || generation !== this.connectGeneration) return;
-    const descriptor = await fetchEnvironmentDescriptor(transport, route.httpBaseUrl, timeoutMs, Boolean(env.directory));
+    const descriptor = await fetchEnvironmentDescriptor(transport, route.httpBaseUrl, timeoutMs, Boolean(env.directory), this.connectAbort?.signal);
     if (!this.desired || generation !== this.connectGeneration) return;
     if (descriptor.environmentId !== env.environmentId) {
       throw new Error(`Different desktop answered at ${route.httpBaseUrl}`);
@@ -1359,8 +1365,10 @@ export class RemoteConnectionClient {
         url.searchParams.set('ticket', ticket.ticket);
         peer.attach(peer.transport.createWebSocket(url.toString()));
         await peer.waitForStandby();
-        this.auxiliaryRtt = await peer.probe();
-        if (epoch !== this.handoffEpoch || peer.closed) return;
+        if (epoch !== this.handoffEpoch || peer.closed || this.recoveringRelay || this.auxiliary !== peer) return;
+        const rtt = await peer.probe();
+        if (epoch !== this.handoffEpoch || peer.closed || this.recoveringRelay || this.auxiliary !== peer) return;
+        this.auxiliaryRtt = rtt;
         this.auxiliaryReadyAt = Date.now();
         this.nextHandoffAt = Date.now() + this.handoffStabilityMs;
         return;
@@ -1369,6 +1377,7 @@ export class RemoteConnectionClient {
       if (peer.route.kind === 'relay') {
         // A backup carries no snapshots/events until activated. Keep its health fresh.
         await peer.probe();
+        if (epoch !== this.handoffEpoch || this.recoveringRelay || this.auxiliary !== peer) return;
         this.nextHandoffAt = Date.now() + this.heartbeatIntervalMs;
         if (this.socket?.webRtcPath === 'relay' && this.handoffIsIdle()) await this.promotePreparedPeer(peer);
         return;
@@ -1387,7 +1396,7 @@ export class RemoteConnectionClient {
       }
       if (epoch === this.handoffEpoch && this.handoffIsIdle()) await this.promotePreparedPeer(peer);
     } catch (error) {
-      if (epoch !== this.handoffEpoch) return;
+      if (epoch !== this.handoffEpoch || this.recoveringRelay || this.auxiliary !== peer) return;
       if (error instanceof RemoteAuthRevokedError) { this.handleLiveSocketClose(4401); return; }
       this.auxiliary?.close();
       this.auxiliary = null;
