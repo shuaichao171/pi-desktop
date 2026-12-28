@@ -35,9 +35,13 @@ registerHooks({
 test('group IPC accepts sessions in registered projects and revalidates cached owners without altering metadata', async (t) => {
   const temp = await realpath(tmpdir());
   const root = await mkdtemp(join(temp, 'pi-group-ipc-'));
+  let dispose = async () => {};
   t.after(async () => {
-    assert.equal(dirname(root), temp);
-    await rm(root, { recursive: true, force: true });
+    try { await dispose(); }
+    finally {
+      assert.equal(dirname(root), temp);
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
   });
   const first = join(root, 'one');
   const second = join(root, 'two');
@@ -69,7 +73,7 @@ test('group IPC accepts sessions in registered projects and revalidates cached o
   globalThis.__reviewWindow = win;
   const event = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
   ipc.registerIpc();
-  t.after(() => ipc.disposeServices());
+  dispose = () => ipc.disposeServices();
   const list = () => globalThis.__groupsHandlers.get(IPC_CHANNELS.agentListSessionGroups)(event);
   const update = (change) => globalThis.__groupsHandlers.get(IPC_CHANNELS.agentUpdateSessionGroups)(event, change);
   assert.deepEqual(await list(), []);

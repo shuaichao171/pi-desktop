@@ -52,7 +52,11 @@ registerHooks({
 
 test('search IPC uses registered workspaces, preserves metadata and does not dispatch outdated searches', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pi-search-ipc-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  let dispose = async () => {};
+  t.after(async () => {
+    try { await dispose(); }
+    finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+  });
   const first = join(root, 'one');
   const second = join(root, 'two');
   await Promise.all([mkdir(first), mkdir(second)]);
@@ -89,7 +93,7 @@ test('search IPC uses registered workspaces, preserves metadata and does not dis
   globalThis.__reviewWindow = win;
   const event = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
   ipc.registerIpc();
-  t.after(() => ipc.disposeServices());
+  dispose = () => ipc.disposeServices();
   const search = globalThis.__searchHandlers.get(IPC_CHANNELS.agentSearchSessions);
   const result = await search(event, 'needle');
   assert.deepEqual(calls[0], { workspaces: [first, second], query: 'needle' });

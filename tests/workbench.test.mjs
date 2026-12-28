@@ -13,7 +13,7 @@ function removeSafeTemp(tempRoot) {
     || !rel.startsWith('pi-desktop-')) throw new Error('Unsafe temporary path');
   // Windows releases a just-exited child's directory handles asynchronously; retry the
   // EPERM/EBUSY window instead of failing the test on cleanup.
-  rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  rmSync(target, { recursive: true, force: true, maxRetries: 40, retryDelay: 150 });
 }
 
 test('branch validation in one project cannot switch another repository with matching branch names', async () => {
