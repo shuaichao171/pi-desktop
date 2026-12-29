@@ -57,6 +57,25 @@ test('rows match the SDK listing for every line layout, without relying on the u
   assert.equal(by('f').messageCount, 1, 'an unfinished last line is not counted');
 });
 
+test('large records keep timestamps and counts across buffer boundaries and full-parser fallbacks', async () => {
+  const { cwd, write } = await workspace('LongRecords');
+  const text = '多字节界面'.repeat(160_000);
+  const result = message({ role: 'toolResult', content: text }, 11);
+  const unusual = reply(40, { metadata: { text: text.slice(0, 3000) } }, text);
+  await write('complete.jsonl', lines(header('complete', cwd), result, user(text, 10), reply(25, {}, text),
+    unusual, result, user('second', 20)).replaceAll('\n', '\r\n'));
+  await write('last.jsonl', lines(header('last', cwd), result, reply(30, {}, text)).trimEnd());
+  await write('interrupted.jsonl', lines(header('interrupted', cwd), reply(15)) + JSON.stringify(result).slice(0, -4));
+  const actual = await SessionListing.list(cwd);
+  assert.deepEqual(actual.map(row => [row.id, row.messageCount, row.modified.getTime() - T0]),
+    [['complete', 6, 40], ['last', 2, 30], ['interrupted', 1, 15]]);
+  assert.equal(actual[0].firstMessage, text);
+  SessionListing.forget(cwd);
+  const reloaded = await SessionListing.list(cwd);
+  assert.notEqual(reloaded[0], actual[0]);
+  assert.deepEqual(reloaded, actual);
+});
+
 test('an unchanged file is served from memory; appended, rewritten, new and deleted files are noticed', async () => {
   const { cwd, write } = await workspace('Changes');
   const path = await write('one.jsonl', lines(header('one', cwd), user('hello', 10)));
@@ -99,4 +118,37 @@ test('a malformed message between valid turns does not hide a session from concu
     assert.equal(rows[0].messageCount, 3);
     assert.equal(rows[0].modified.getTime(), T0 + 30);
   }
+});
+
+test('listing and machine history keep visible titles without retaining inline attachment bodies', async () => {
+  const { cwd, write } = await workspace('InlineAttachments');
+  const marker = '\n\n<!-- pi-desktop:attachments-v1 -->\n';
+  const body = 'attached text '.repeat(12_000);
+  const visible = '可见标题 🚀\n第二行';
+  const payload = visible + marker + '<attached-file name="notes.txt" mime="text/plain" length="' + body.length + '">\n' + body + '\n</attached-file>\n';
+  await write('file-a.jsonl', lines(header('attached-a', cwd), user(payload, 10)));
+  await write('file-b.jsonl', lines(header('attached-b', cwd), message({ role: 'user', content: payload, timestamp: T0 + 1 }, 1)));
+  for (const rows of [await SessionListing.list(cwd), await SessionListing.listAll()]) {
+    const matching = rows.filter(entry => entry.cwd === cwd);
+    assert.equal(matching.length, 2);
+    assert.ok(matching.every(entry => entry.firstMessage === visible), 'file bodies must not be copied into list rows');
+  }
+});
+
+test('large imported first messages evict cold rows without shortening the returned text', async () => {
+  const first = await workspace('Cold');
+  await first.write('first.jsonl', lines(header('one', first.cwd), user('keep this text', 1)));
+  const [original] = await SessionListing.list(first.cwd);
+  const large = await workspace('Large');
+  const text = 'x'.repeat(1_000_000);
+  for (let i = 0; i < 18; i++) {
+    await large.write(i + '.jsonl', lines(header('big' + i, large.cwd), user(text, i)));
+  }
+  const rows = await SessionListing.list(large.cwd);
+  assert.equal(rows.length, 18);
+  assert.ok(rows.every(row => row.firstMessage === text));
+  const [fresh] = await SessionListing.list(first.cwd);
+  assert.notEqual(fresh, original);
+  assert.deepEqual(fresh, original);
+  assert.equal((await SessionListing.list(first.cwd))[0], fresh);
 });

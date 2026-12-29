@@ -1264,11 +1264,21 @@ function invalidateSessionListing(cwd: string): void {
 	sessionListGenerations.set(key, (sessionListGenerations.get(key) ?? 0) + 1);
 }
 
+function forgetSessionListing(key: string): void {
+	sessionListSnapshots.delete(key);
+	sessionListGenerations.delete(key);
+	sessionListInFlight.delete(key);
+	for (const path of listedRuntimePhases.keys()) {
+		if (path.startsWith(key + '\n')) listedRuntimePhases.delete(path);
+	}
+}
+
 /** Re-lists the workspace only when its snapshot is missing or outdated; concurrent callers share one load. */
 async function sessionListSnapshotFor(cwd: string): Promise<SessionListSnapshot> {
 	const key = workspaceKey(cwd);
 	const required = sessionListGenerations.get(key) ?? 0;
 	for (;;) {
+		if (removingWorkspaces.has(key) || (sessionListGenerations.get(key) ?? 0) < required) throw new Error('项目已移除或正在移除');
 		const cached = sessionListSnapshots.get(key);
 		if (cached && cached.generation >= required) return cached;
 		const inFlight = sessionListInFlight.get(key);
@@ -1282,13 +1292,18 @@ async function sessionListSnapshotFor(cwd: string): Promise<SessionListSnapshot>
 
 function startSessionListing(cwd: string, key: string): Promise<SessionListSnapshot> {
 	const generation = sessionListGenerations.get(key) ?? 0;
-	const load = (async () => {
+	let load!: Promise<SessionListSnapshot>;
+	load = (async () => {
 		const sessions = await agentService.listSessions(cwd);
+		// A project can be removed and added again before this response arrives.
+		if (sessionListInFlight.get(key)?.load !== load) throw new Error('项目已移除');
 		for (const session of sessions) rememberSessionOwner(session.path, cwd);
 		const snapshot: SessionListSnapshot = { revision: ++sessionListRevision, sessions, generation };
 		sessionListSnapshots.set(key, snapshot);
 		return snapshot;
-	})().finally(() => { sessionListInFlight.delete(key); });
+	})().finally(() => {
+		if (sessionListInFlight.get(key)?.load === load) sessionListInFlight.delete(key);
+	});
 	sessionListInFlight.set(key, { generation, load });
 	return load;
 }
@@ -2522,6 +2537,8 @@ export function registerIpc(options: {
 				});
 			});
 			for (const picked of [...pickedWorkspaces]) if (workspaceKey(picked) === target) pickedWorkspaces.delete(picked);
+			forgetSessionListing(target);
+			SessionListing.forget(cwd);
 			for (const [path, owner] of sessionOwnerByPath) if (workspaceKey(owner) === target) sessionOwnerByPath.delete(path);
 		} finally { removingWorkspaces.delete(target); }
 	}));
@@ -2904,6 +2921,7 @@ export function registerIpc(options: {
 	});
 	handleRendererInvoke(IPC_CHANNELS.agentLoadSession, (_event, cwd: unknown, path: unknown) => {
 		if (typeof cwd !== 'string' || typeof path !== 'string') throw new Error('会话参数无效');
+		if (removingWorkspaces.has(workspaceKey(cwd))) throw new Error('项目正在移除，请稍后重试');
 		const target = normalizeSessionPath(path);
 		if (automationExecutor.isSessionRunning(target)) throw new Error('自动化仍在运行，请结束后再打开会话');
 		requireSessionNotHosted(target);

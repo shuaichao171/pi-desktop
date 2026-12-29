@@ -140,7 +140,8 @@ import { listSessionMoveIssues, resolveSessionMoveIssue, SessionMoveJournal } fr
 import { SessionRecovery } from './sessionRecovery.ts';
 import { readSessionTail, sessionPathKey } from './sessionTail.ts';
 import { defaultForkTitle, forkSessionFileFromDisk, selectMessageForkBranch, selectSafeRunningForkBranch, writeForkedSessionFile } from './sessionFork.ts';
-import { SessionListing } from './sessionListing.ts';
+import { SessionListing, visibleUserText } from './sessionListing.ts';
+import { TEXT_ATTACHMENT_MARKER } from '@pidesktop/shared/attachmentPolicy';
 import { HistoryIndex, type HistoryRow } from './historyIndex.ts';
 import {
 	acquireSessionWrite, acquireTranscriptWrite, assertTranscriptPresent, guardSessionWrites, matchesTranscript,
@@ -231,7 +232,6 @@ const AGENT_WARMUP_DELAY_MS = 800;
 function antigravityCommandGrants(): LocalScopeStore {
 	return new LocalScopeStore(join(getAgentDir(), ANTIGRAVITY_COMMAND_APPROVALS));
 }
-const TEXT_ATTACHMENT_MARKER = '\n\n<!-- pi-desktop:attachments-v1 -->\n';
 /** Custom-entry type carrying plugin ui.notify notices as inline system rows. */
 export const EXTENSION_NOTICE_CUSTOM_TYPE = 'extension-notice';
 
@@ -4196,7 +4196,8 @@ export class AgentService {
 	/** Sessions the user loaded ("已加载会话"): their contexts stay warm and are never evicted. */
 	private readonly pinnedSessions = new Set<string>();
 	/** Background loads in flight, by session key; navigation to the same session waits for them. */
-	private readonly backgroundLoads = new Map<string, Promise<void>>();
+	private readonly backgroundLoads = new Map<string, { cwd: string; load: Promise<void> }>();
+	private forgettingWorkspace: string | null = null;
 	private readonly openingSessionPaths = new Map<string, Promise<void>>();
 	private readonly backgroundLoading = new WeakSet<SingleAgentService>();
 	private active: SingleAgentService | null = null;
@@ -4704,6 +4705,9 @@ export class AgentService {
 		const target = keyOf(value);
 		await this.runTransition(async () => {
 			if (this.active && keyOf(this.active.cwd) === target) throw new Error('无法移除当前项目，请先切换到其他项目');
+			if ([...this.backgroundLoads.values()].some(load => keyOf(load.cwd) === target)) {
+				throw new Error('项目中的会话正在加载，请稍后移除');
+			}
 			const entries = [...this.contexts.entries()].filter(([, service]) => keyOf(service.cwd) === target);
 			if (entries.some(([, service]) => !service.canEvict)
 				|| [...this.reservedSessionPaths.values()].some((service) => keyOf(service.cwd) === target)
@@ -4716,7 +4720,10 @@ export class AgentService {
 				this.remote = null;
 				this.remoteKey = null;
 			}
-			for (const [key] of entries) this.contexts.delete(key);
+			for (const [key, service] of entries) {
+				this.contexts.delete(key);
+				if (service.sessionPath) this.pinnedSessions.delete(sessionPathKey(service.sessionPath));
+			}
 			for (const [rememberedCwd, key] of this.lastContextByCwd) {
 				if (keyOf(rememberedCwd) === target || keys.has(key)) this.lastContextByCwd.delete(rememberedCwd);
 			}
@@ -4726,7 +4733,11 @@ export class AgentService {
 			for (const trustedCwd of this.projectTrustByCwd.keys()) {
 				if (keyOf(trustedCwd) === target) this.projectTrustByCwd.delete(trustedCwd);
 			}
-			await Promise.all(entries.map(([, service]) => service.dispose()));
+			this.forgettingWorkspace = value;
+			try {
+				await Promise.all(entries.map(([, service]) => service.dispose()));
+				SessionListing.forget(value);
+			} finally { this.forgettingWorkspace = null; }
 			if (detachedRemote && this.remoteAttached && !this.remote && !this.remoteTransition) {
 				if (this.active && this.activeKey) this.activateRemote(this.activeKey, this.active);
 				else this.fireRemote({ type: 'reset', cwd: '' });
@@ -4742,13 +4753,19 @@ export class AgentService {
 	loadSession(cwd: string, path: string): Promise<void> {
 		if (this.closing) return Promise.reject(new Error('应用正在退出'));
 		if (typeof cwd !== 'string' || !cwd || cwd.length > 32768 || typeof path !== 'string' || !path || path.length > 32768 || /[\u0000-\u001f\u007f]/.test(path)) return Promise.reject(new Error('会话参数无效'));
+		if (this.forgettingWorkspace && sameWorkspace(cwd, this.forgettingWorkspace)) return Promise.reject(new Error('项目正在移除，请稍后重试'));
 		const key = sessionPathKey(path);
-		this.pinnedSessions.add(key);
 		const pending = this.backgroundLoads.get(key);
-		if (pending) return pending;
+		if (pending && !sameWorkspace(pending.cwd, cwd)) return Promise.reject(new Error('会话不属于指定工作区'));
+		const wasPinned = this.pinnedSessions.has(key);
+		this.pinnedSessions.add(key);
+		if (pending) return pending.load;
 		const load = this.withSessionOpenLock(path, async () => {
 			if (this.findLoadedContext(cwd, path)) return;
 			if (!(await sessionBelongsToWorkspace(path, cwd))) throw new Error('会话不属于指定工作区');
+			// Disposal can finish while we are still reading the header, before a
+			// context exists for the normal lifecycle shutdown to observe.
+			if (this.closing) throw new Error('应用正在退出');
 			const contextKey = randomUUID();
 			const service = this.newContext(contextKey);
 			this.backgroundLoading.add(service);
@@ -4760,9 +4777,9 @@ export class AgentService {
 			} finally { this.backgroundLoading.delete(service); }
 			await this.trimContexts();
 		});
-		const tracked = load.catch((error: unknown) => { this.pinnedSessions.delete(key); throw error; })
-			.finally(() => { if (this.backgroundLoads.get(key) === tracked) this.backgroundLoads.delete(key); });
-		this.backgroundLoads.set(key, tracked);
+		const tracked = load.catch((error: unknown) => { if (!wasPinned) this.pinnedSessions.delete(key); throw error; })
+			.finally(() => { if (this.backgroundLoads.get(key)?.load === tracked) this.backgroundLoads.delete(key); });
+		this.backgroundLoads.set(key, { cwd, load: tracked });
 		return tracked;
 	}
 
@@ -5107,6 +5124,7 @@ export class AgentService {
 		const parent = this.deletingSideChats.get(key);
 		this.deletingSideChats.delete(key);
 		if (!this.deletingSessionPaths.delete(key)) return [];
+		if (removed) this.pinnedSessions.delete(key);
 		// From here on cleanup owns its leases. Concurrent shutdown may cancel
 		// outstanding reservations, but cannot unlock a removal already in flight.
 		const release = this.deletionWriters.get(key);
@@ -5606,6 +5624,7 @@ export class AgentService {
 		await Promise.allSettled([...this.contexts.values()].map((service) => service.dispose()));
 		await this.mcp.dispose();
 		this.contexts.clear();
+		this.pinnedSessions.clear();
 		this.deletingSessionPaths.clear();
 		for (const release of this.deletionWriters.values()) release();
 		this.deletionWriters.clear();
@@ -6547,13 +6566,13 @@ function queuedMessageText(message: MessageLike): string {
 
 function userText(message: MessageLike): string {
 	const content = message.content;
-	if (typeof content === 'string') return content.split(TEXT_ATTACHMENT_MARKER, 1)[0] ?? '';
+	if (typeof content === 'string') return visibleUserText(content);
 	if (Array.isArray(content)) {
 		const text = content
 			.filter((part): part is { type: string; text?: string } => part?.type === 'text')
 			.map((part) => part.text ?? '')
 			.join('\n');
-		return text.split(TEXT_ATTACHMENT_MARKER, 1)[0] ?? '';
+		return visibleUserText(text);
 	}
 	return '';
 }

@@ -2,6 +2,8 @@ export const MAX_ATTACHMENTS = 12;
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_TEXT_BYTES = 200_000;
 export const MAX_PDF_BYTES = 20 * 1024 * 1024;
+/** Separates the visible prompt from embedded text-file data in persisted user messages. */
+export const TEXT_ATTACHMENT_MARKER = '\n\n<!-- pi-desktop:attachments-v1 -->\n';
 
 const TEXT_FILE_PATTERN = /\.(txt|md|mdx|json|jsonl|ya?ml|toml|xml|csv|tsv|js|jsx|ts|tsx|css|scss|html?|py|rs|go|java|kt|c|cc|cpp|h|hpp|sh|ps1|sql|log|ini|cfg|env|gitignore)$/i;
 const IMAGE_MIME_BY_EXTENSION: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };

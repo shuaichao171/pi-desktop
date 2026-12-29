@@ -2004,13 +2004,47 @@ test('standalone conversations get independent folders and retain discoverable h
   // block the next project's terminal until the app restarted.
   const closedTerminals = [];
   globalThis.__ipcWorkbenchFeatures = { closeTerminalForWorkspace: async (cwd) => { closedTerminals.push(cwd); return true; }, dispose: async () => {} };
+  t.after(() => { delete globalThis.__ipcWorkbenchFeatures; });
+  const page = await call(IPC_CHANNELS.agentListSessionsPage, project, 0, 10);
+  assert.equal((await call(IPC_CHANNELS.agentListSessionsPage, project, 0, 10)).revision, page.revision);
   await call(IPC_CHANNELS.workspaceRemove, project);
   assert.deepEqual(closedTerminals, [project], 'removing a project releases its workspace terminal');
-  delete globalThis.__ipcWorkbenchFeatures;
   const persisted = JSON.parse(await readFile(settingsPath, 'utf8'));
   assert.deepEqual(persisted.conversationWorkspaces, automatic, 'normal workspace writes preserve internal metadata');
   assert.ok(persisted.conversationStorageDirectories.includes(home));
   assert.equal(ipc.defaultWorkspace(), automatic.at(-1), 'startup restores the previous conversation folder');
+  await call(IPC_CHANNELS.workspaceAddDropped, [project]);
+  const fresh = await call(IPC_CHANNELS.agentListSessionsPage, project, 0, 10);
+  assert.ok(fresh.revision > page.revision, 're-adding a project must not reuse its discarded session listing');
+
+  // A late pre-removal response cannot replace or untrack the re-added project's active listing.
+  await call(IPC_CHANNELS.workspaceRemove, project);
+  await call(IPC_CHANNELS.workspaceAddDropped, [project]);
+  const oldLoad = Promise.withResolvers(), freshLoad = Promise.withResolvers();
+  const oldStarted = Promise.withResolvers(), freshStarted = Promise.withResolvers();
+  const list = globalThis.__ipcAgent.listSessions;
+  let reads = 0;
+  globalThis.__ipcAgent.listSessions = (cwd) => {
+    if (cwd !== project) return list(cwd);
+    reads++;
+    if (reads === 1) { oldStarted.resolve(); return oldLoad.promise; }
+    freshStarted.resolve();
+    return freshLoad.promise;
+  };
+  const pageRequest = () => call(IPC_CHANNELS.agentListSessionsPage, project, 0, 10);
+  const stale = assert.rejects(pageRequest(), /移除/);
+  await oldStarted.promise;
+  await call(IPC_CHANNELS.workspaceRemove, project);
+  await call(IPC_CHANNELS.workspaceAddDropped, [project]);
+  const latest = pageRequest();
+  await freshStarted.promise;
+  oldLoad.resolve([{ id: 'old', path: join(project, 'removed.jsonl') }]);
+  await stale;
+  const shared = pageRequest();
+  freshLoad.resolve([{ id: 'current', path: join(project, 'current.jsonl') }]);
+  assert.equal((await latest).sessions[0].id, 'current');
+  assert.equal((await shared).revision, (await latest).revision);
+  assert.equal(reads, 2);
 });
 
 test('first launch creates a private conversation directory and failed initialization preserves existing files', async (t) => {

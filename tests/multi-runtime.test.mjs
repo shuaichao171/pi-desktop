@@ -417,12 +417,32 @@ test('removed projects dispose their idle cached runtimes without deleting sessi
     await service.renameSession(path, 'Kept on disk');
     await service.switchWorkspace(otherWorkspace);
     assert.ok([...service.contexts.values()].some((context) => resolve(context.cwd) === resolve(workspace)));
+    const gate = Promise.withResolvers();
+    const opening = service.withSessionOpenLock(path, () => gate.promise);
+    const load = service.loadSession(workspace, path);
+    try {
+      assert.equal(service.loadSession(workspace, path), load, 'one pending load per path');
+      await assert.rejects(service.forgetWorkspace(workspace), /加载|更新/);
+      const mismatch = service.loadSession(otherWorkspace, path);
+      assert.notEqual(mismatch, load);
+      await assert.rejects(mismatch, /工作区/);
+    } finally {
+      gate.resolve();
+      await Promise.all([opening, load]);
+    }
+    assert.equal(service.pinnedSessions.size, 1);
+    assert.equal(service.backgroundLoads.size, 0);
     await service.forgetWorkspace(workspace);
+    assert.equal(service.pinnedSessions.size, 0, 'removal releases the resident pin as well as the runtime');
     assert.equal(service.getSnapshot().cwd, otherWorkspace);
     assert.ok(![...service.contexts.values()].some((context) => resolve(context.cwd) === resolve(workspace)));
     assert.ok(![...service.lastContextByCwd.keys()].some((cwd) => resolve(cwd) === resolve(workspace)));
     assert.equal(existsSync(path), true, 'removing a project from the desktop must keep Pi sessions on disk');
     await assert.rejects(service.forgetWorkspace(otherWorkspace), /当前项目|切换/);
+    const lateLoad = service.loadSession(workspace, path);
+    await Promise.all([assert.rejects(lateLoad, /退出/), service.dispose()]);
+    assert.equal(service.contexts.size, 0, 'a background read cannot recreate a runtime after shutdown');
+    assert.equal(service.pinnedSessions.size, 0);
   } finally {
     await service?.dispose();
     for (const [key, value] of previous) {

@@ -8,9 +8,10 @@
  * whose stats did not change is not read again.
  */
 
-import { open, readdir, stat } from 'node:fs/promises';
+import { open, readdir, stat, type FileHandle } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
+import { TEXT_ATTACHMENT_MARKER } from '@pidesktop/shared/attachmentPolicy';
 
 export interface ListedSession {
 	path: string;
@@ -47,10 +48,16 @@ function parseEntry(line: Buffer): Entry | null {
 	} catch { return null; } // Pi skips malformed lines too.
 }
 
+/** A sliced string can pin the complete attachment payload for the lifetime of a cached row. */
+export function visibleUserText(text: string): string {
+	const end = text.indexOf(TEXT_ATTACHMENT_MARKER);
+	return end < 0 ? text : Buffer.from(text.slice(0, end), 'utf16le').toString('utf16le');
+}
+
 function messageText(content: unknown): string {
-	if (typeof content === 'string') return content;
+	if (typeof content === 'string') return visibleUserText(content);
 	if (!Array.isArray(content)) return '';
-	return content.filter((block) => block?.type === 'text').map((block) => block.text).join(' ');
+	return visibleUserText(content.filter((block) => block?.type === 'text').map((block) => block.text).join(' '));
 }
 
 class SessionScan {
@@ -84,7 +91,9 @@ class SessionScan {
 	}
 
 	/** Accounts for a line from its ends alone; false when it has to be parsed. */
-	private skim(line: Buffer): boolean {
+	skim(raw: Buffer): boolean {
+		if (!this.header) return false;
+		const line = raw.at(-1) === 13 ? raw.subarray(0, -1) : raw;
 		const head = line.toString('latin1', 0, LINE_HEAD_BYTES);
 		const type = ENTRY_TYPE.exec(head)?.[1];
 		if (!type || type === 'session_info') return false;
@@ -118,37 +127,83 @@ class SessionScan {
 	}
 }
 
+/** Only non-skimmable oversized records (e.g. the user's original message) need a full copy. */
+async function readLongLine(file: FileHandle, position: number, length: number): Promise<Buffer> {
+	const line = Buffer.allocUnsafe(length);
+	let offset = 0;
+	while (offset < length) {
+		const { bytesRead } = await file.read(line, offset, length - offset, position + offset);
+		if (!bytesRead) throw new Error('Session file changed while listing');
+		offset += bytesRead;
+	}
+	return line;
+}
+
 async function readSession(path: string, size: number, mtime: Date): Promise<ListedSession | null> {
 	const scan = new SessionScan();
 	const file = await open(path, 'r');
 	try {
-		let buffer = Buffer.allocUnsafe(Math.min(size + 1, READ_CHUNK_BYTES));
-		let filled = 0;
+		const buffer = Buffer.allocUnsafe(Math.min(Math.max(size + 1, 4096), READ_CHUNK_BYTES));
+		let filled = 0, position = 0, skipped = 0;
 		for (;;) {
-			const { bytesRead } = await file.read(buffer, filled, buffer.length - filled, null);
+			const { bytesRead } = await file.read(buffer, filled, buffer.length - filled, position);
 			if (bytesRead === 0) break;
+			position += bytesRead;
 			const searchFrom = filled;
 			filled += bytesRead;
 			const data = buffer.subarray(0, filled);
 			let start = 0;
 			for (let end = data.indexOf(10, searchFrom); end !== -1; end = data.indexOf(10, start)) {
-				if (!scan.line(data.subarray(start, end), true)) return null;
+				const line = data.subarray(start, end);
+				if (skipped) {
+					// Only the first line in the buffer can span multiple reads.
+					if (!scan.skim(line)) {
+						const full = await readLongLine(file, position - filled - skipped, skipped + end);
+						if (!scan.line(full, false)) return null;
+					}
+					skipped = 0;
+				} else if (!scan.line(line, true)) return null;
 				start = end + 1;
 			}
 			if (start > 0) { buffer.copyWithin(0, start, filled); filled -= start; }
 			else if (filled === buffer.length) {
-				const larger = Buffer.allocUnsafe(buffer.length * 2);
-				buffer.copy(larger, 0, 0, filled);
-				buffer = larger;
+				// Bound the working set even when several very long tool results are
+				// being listed concurrently. Keep a possible CR with the tail.
+				const tail = LINE_TAIL_BYTES + 1;
+				buffer.copyWithin(LINE_HEAD_BYTES, filled - tail, filled);
+				skipped += filled - LINE_HEAD_BYTES - tail;
+				filled = LINE_HEAD_BYTES + tail;
 			}
 		}
-		if (filled > 0 && !scan.line(buffer.subarray(0, filled), false)) return null;
+		if (filled > 0) {
+			const line = skipped ? await readLongLine(file, position - filled - skipped, skipped + filled) : buffer.subarray(0, filled);
+			if (!scan.line(line, false)) return null;
+		}
 		return scan.result(path, mtime);
 	} finally { await file.close(); }
 }
 
-/** Rows by directory and file. The stats are taken before reading, so a later write always misses. */
-const cache = new Map<string, Map<string, { version: string; session: Promise<ListedSession | null> }>>();
+/** The session manager can list every project, including imported transcripts
+ * with very large first messages. Keep full results but bound the warm rows. */
+const ROW_CACHE_BYTES = 32 * 1024 * 1024;
+type CachedRow = { directory: string; version: string; bytes: number; session: Promise<ListedSession | null> };
+const cache = new Map<string, CachedRow>();
+const pathsByDirectory = new Map<string, Set<string>>();
+let cachedBytes = 0;
+
+function forgetRow(path: string): void {
+	const entry = cache.get(path);
+	if (!entry) return;
+	cache.delete(path);
+	cachedBytes -= entry.bytes;
+	const paths = pathsByDirectory.get(entry.directory)!;
+	paths.delete(path);
+	if (!paths.size) pathsByDirectory.delete(entry.directory);
+}
+
+function forgetDirectory(directory: string): void {
+	for (const path of pathsByDirectory.get(directory) ?? []) forgetRow(path);
+}
 
 async function mapLimited<T, R>(items: T[], limit: number, map: (item: T) => Promise<R>): Promise<R[]> {
 	const results = new Array<R>(items.length);
@@ -165,8 +220,8 @@ type SessionFile = { directory: string; path: string; size: number; mtime: Date;
 async function sessionFiles(directory: string): Promise<SessionFile[]> {
 	const names = await readdir(directory).catch(() => []);
 	const paths = names.filter((name) => name.endsWith('.jsonl')).map((name) => join(directory, name));
-	const present = new Set(paths), rows = cache.get(directory);
-	if (rows) for (const path of rows.keys()) if (!present.has(path)) rows.delete(path);
+	const present = new Set(paths);
+	for (const path of pathsByDirectory.get(directory) ?? []) if (!present.has(path)) forgetRow(path);
 	const files = await mapLimited(paths, STAT_CONCURRENCY, (path) => stat(path).then(
 		(value) => ({ directory, path, size: value.size, mtime: value.mtime, version: `${value.size}:${value.mtimeMs}:${value.ctimeMs}` }),
 		() => null));
@@ -174,19 +229,36 @@ async function sessionFiles(directory: string): Promise<SessionFile[]> {
 }
 
 function sessionRow(file: SessionFile): Promise<ListedSession | null> {
-	let rows = cache.get(file.directory);
-	if (!rows) cache.set(file.directory, rows = new Map());
-	const known = rows.get(file.path);
-	if (known?.version === file.version) return known.session;
-	const entry = {
-		version: file.version,
-		// An unreadable file is left out of this listing and tried again by the next one.
-		session: readSession(file.path, file.size, file.mtime).catch(() => {
-			if (rows.get(file.path) === entry) rows.delete(file.path);
+	const { path, directory, version } = file;
+	const known = cache.get(path);
+	if (known?.version === version) {
+		cache.delete(path);
+		cache.set(path, known);
+		return known.session;
+	}
+	forgetRow(path);
+	const entry: CachedRow = {
+		directory, version, bytes: 0,
+		session: readSession(path, file.size, file.mtime).then(row => {
+			// An overlapping refresh may already own a newer copy of this file.
+			if (cache.get(path) !== entry) return row;
+			const chars = row ? row.firstMessage.length + (row.name?.length ?? 0) + row.cwd.length + row.id.length : 0;
+			const bytes = 512 + 2 * (path.length + chars);
+			if (bytes > ROW_CACHE_BYTES) { forgetRow(path); return row; }
+			entry.bytes = bytes;
+			cachedBytes += bytes;
+			while (cachedBytes > ROW_CACHE_BYTES) forgetRow(cache.keys().next().value!);
+			return row;
+		}, () => {
+			// An unreadable file is left out of this listing and retried next time.
+			if (cache.get(path) === entry) forgetRow(path);
 			return null;
 		}),
 	};
-	rows.set(file.path, entry);
+	const paths = pathsByDirectory.get(directory) ?? new Set<string>();
+	paths.add(path);
+	pathsByDirectory.set(directory, paths);
+	cache.set(path, entry);
 	return entry.session;
 }
 
@@ -196,21 +268,28 @@ async function sessionRows(files: SessionFile[]): Promise<ListedSession[]> {
 }
 
 const sessionsRoot = () => join(resolve(getAgentDir()), 'sessions');
+/** Same directory name as Pi's default session storage. */
+const sessionDirectory = (cwd: string) => join(sessionsRoot(), '--' + resolve(cwd).replace(/^[/\\]/, '').replace(/[/\\:]/g, '-') + '--');
 
 export const SessionListing = {
+	forget(cwd: string): void {
+		forgetDirectory(sessionDirectory(cwd));
+	},
+
 	/** Sessions stored for one workspace, most recently active first. */
 	async list(cwd: string): Promise<ListedSession[]> {
-		// Same directory name as Pi's default session storage.
-		const directory = join(sessionsRoot(), `--${resolve(cwd).replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`);
-		const files = await sessionFiles(directory);
+		const files = await sessionFiles(sessionDirectory(cwd));
 		return sessionRows(files.sort((a, b) => basename(b.path).localeCompare(basename(a.path))));
 	},
 
 	/** Sessions of every workspace on this machine, most recently active first. */
 	async listAll(): Promise<ListedSession[]> {
 		const root = sessionsRoot();
-		const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+		const entries = await readdir(root, { withFileTypes: true }).catch(() => null);
+		if (!entries) return [];
 		const directories = entries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => join(root, entry.name));
+		const present = new Set(directories);
+		for (const directory of pathsByDirectory.keys()) if (!present.has(directory)) forgetDirectory(directory);
 		const files = (await mapLimited(directories, READ_CONCURRENCY, sessionFiles)).flat();
 		return sessionRows(files.sort((a, b) => b.mtime.getTime() - a.mtime.getTime() || basename(b.path).localeCompare(basename(a.path))));
 	},
