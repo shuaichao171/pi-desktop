@@ -83,6 +83,79 @@ function fixture({ navigating = false, retry = false } = {}) {
   return { editor, edit, send, state, paste, restore, saves, sends, render, reconnect, reconnectWithText, window, retryRead: () => retryRead() };
 }
 
+async function visit(f, id) {
+  f.state.sessionId = 'session-' + id;
+  f.state.sessionPath = id + '.jsonl';
+  f.render(); await tick();
+  f.render(); await tick();
+  return f.editor().value;
+}
+
+test('navigation drops old confirmed drafts, reads the current host version and keeps recent rows warm', async () => {
+  const f = fixture();
+  const storage = new Map(), reads = new Map();
+  f.window.localStorage = {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key),
+  };
+  f.state.bridge.getInputDraft = async ({ sessionPath }) => {
+    const version = (reads.get(sessionPath) ?? 0) + 1;
+    reads.set(sessionPath, version);
+    return { version, text: sessionPath + '-' + version, attachments: [{ id: sessionPath }], missing: [] };
+  };
+  for (let i = 0; i < 50; i++) assert.equal(await visit(f, i), i + '.jsonl-1');
+  assert.equal(await visit(f, 48), '48.jsonl-1');
+  assert.equal(await visit(f, 0), '0.jsonl-2');
+  assert.equal(reads.get('0.jsonl'), 2);
+  assert.equal(f.saves.length, 0, 'revisiting must not overwrite newer remote text from the legacy cache');
+});
+
+test('cache pressure preserves unconfirmed input, missing attachments and conflicted local edits', async () => {
+  const f = fixture(), reads = [], writes = [];
+  const pending = Promise.withResolvers();
+  f.state.bridge.getInputDraft = async ({ sessionPath }) => {
+    reads.push(sessionPath);
+    const missing = sessionPath === 'missing.jsonl';
+    return { version: 1, text: '', attachments: missing ? [{ id: 'missing.txt', name: 'missing.txt' }] : [], missing: missing ? ['missing.txt'] : [] };
+  };
+  f.state.bridge.saveInputDraft = async ({ sessionPath }) => {
+    writes.push(sessionPath);
+    if (sessionPath === 'busy.jsonl') return pending.promise;
+    if (sessionPath === 'offline.jsonl') throw new Error('offline');
+    throw new Error('草稿已被其他窗口修改');
+  };
+  for (const key of ['busy', 'offline', 'conflict']) {
+    await visit(f, key);
+    await f.edit('local ' + key);
+  }
+  await visit(f, 'missing');
+  for (let i = 0; i < 40; i++) await visit(f, i);
+  for (const key of ['busy', 'offline', 'conflict']) assert.equal(await visit(f, key), 'local ' + key);
+  await visit(f, 'missing');
+  assert.equal(f.send().disabled, true);
+  assert.deepEqual(writes.filter(path => !['busy.jsonl', 'offline.jsonl', 'conflict.jsonl'].includes(path)), []);
+  assert.equal(reads.filter(path => path === 'missing.jsonl').length, 1);
+  pending.resolve({ version: 2 }); await tick();
+});
+
+test('slow reads for abandoned conversations do not retain old drafts or replace text after a fresh visit', async () => {
+  const f = fixture(), old = Promise.withResolvers();
+  let reads = 0;
+  f.state.bridge.getInputDraft = async ({ sessionPath }) => {
+    if (sessionPath === 'slow.jsonl' && ++reads === 1) return old.promise;
+    return { version: 2, text: 'newer', attachments: [], missing: [] };
+  };
+  await visit(f, 'slow');
+  for (let n = 0; n < 32; n++) await visit(f, n);
+  const latest = await visit(f, 'slow');
+  old.resolve({ version: 1, text: 'stale', attachments: [], missing: [] });
+  await tick(); f.render();
+  assert.equal(reads, 2);
+  assert.equal(latest, 'newer');
+  assert.equal(f.editor().value, 'newer');
+});
+
 test('clearing text during navigation before the draft read starts does not resurrect it', async () => {
   const f = fixture({ navigating: true });
   f.editor().onChange({ target: { value: 'editing' } });

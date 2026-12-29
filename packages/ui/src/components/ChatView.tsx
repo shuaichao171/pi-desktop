@@ -440,7 +440,15 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		overscan: 8,
 		getItemKey,
 	});
-
+	// Measurement keys include their transcript owner. A long-lived virtualizer
+	// otherwise keeps every previously visited session's row heights. Retain
+	// the new rows already measured by refs during this commit.
+	useLayoutEffect(() => {
+		const prefix = disclosureScope + ':';
+		for (const key of virtualizer.itemSizeCache.keys()) {
+			if (typeof key === 'string' && !key.startsWith(prefix)) virtualizer.itemSizeCache.delete(key);
+		}
+	}, [virtualizer, disclosureScope]);
 
 	// Latest virtualizer handle for the restore path, kept in refs so the restore
 	// effect stays keyed to content identity instead of list gating.

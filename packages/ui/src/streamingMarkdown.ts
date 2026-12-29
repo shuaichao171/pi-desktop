@@ -141,6 +141,16 @@ function scan(text: string, minPieceChars: number, previous: StreamingMarkdown |
 	// A stable header keeps the memoized remark subtree intact. The matching
 	// pre component receives the body through context until the fence closes.
 	pieces.push(text.slice(cursor.pieceStart, openCode ? cursor.fence!.body : text.length));
+	// A V8 slice can pin an entire earlier reply. Detach newly rendered pieces
+	// before React sees them, including the live tail: a memoized paragraph
+	// can keep its first props even after the piece freezes. A piece already
+	// spanning half the reply cannot retain more than twice its own size.
+	if (live) {
+		for (let i = previous?.frozen ?? 0; i < pieces.length; i++) {
+			const piece = pieces[i]!;
+			if (piece.length * 2 < text.length) pieces[i] = structuredClone(piece);
+		}
+	}
 	return { text, pieces, openCode, checkpoint, frozen };
 }
 

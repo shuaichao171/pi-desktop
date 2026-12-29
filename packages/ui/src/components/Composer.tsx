@@ -40,6 +40,8 @@ class AttachmentCancelledError extends Error {}
 
 /** Plain text beyond this size pastes as a dated .txt attachment instead of flooding the editor (zcode LONG_PASTE_THRESHOLD). */
 const LONG_PASTE_THRESHOLD = 15 * 1024;
+const WARM_DRAFT_LIMIT = 12;
+const WARM_DRAFT_CHARS = 8 * 1024 * 1024;
 
 function readDraft(key: string): string {
 	try { return window.localStorage.getItem(key) ?? ''; }
@@ -267,6 +269,36 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		missingByKey.current.delete(key);
 		submissionErrorsByKey.current.delete(key);
 	}
+	// A tab visit can materialize megabytes of attachments. Keep a small set
+	// of recent drafts, but never evict an edit that only this window holds.
+	function trimSavedDrafts() {
+		const persistence = durable.current?.drafts;
+		if (!persistence) return;
+		let kept = 0, chars = 0;
+		for (const [key, draft] of [...draftsRef.current].reverse()) {
+			if (key === currentKeyRef.current || key === sendRequest.current?.key
+				|| draftConflicts.current.has(key) || missingByKey.current.get(key)?.length || submissionErrorsByKey.current.has(key)
+				|| pendingDraftRestoresRef.current.has(key) || hydrationScopes.current.has(key)
+				|| [...attachmentTargets.current].some(target => target.key === key)
+				|| [...attachmentJobsRef.current.values()].some(job => job.target.key === key)) continue;
+			const loaded = loadedDrafts.current.has(key);
+			if (!loaded && (draft.text || draft.attachments.length || textEdits.current.has(key)
+				|| previousAttachmentIds.current.has(key) || resolvedAttachments.current.has(key))) continue;
+			if (!persistence.canRelease(key, loaded ? draft : undefined)) continue;
+			const size = draft.attachments.reduce((sum, file) => sum + (file.kind === 'text' ? file.text.length : file.data.length), draft.text.length);
+			if (loaded && kept < WARM_DRAFT_LIMIT && chars + size <= WARM_DRAFT_CHARS) {
+				kept++;
+				chars += size;
+				continue;
+			}
+			// Reopening must read the latest host revision instead of submitting
+			// an old localStorage fallback over another window's newer text.
+			const fallback = readDraft(key);
+			if (fallback && (fallback !== draft.text || !cacheDraft(key, ''))) continue;
+			persistence.forgetKey(key);
+			retireDraft(key);
+		}
+	}
 	function recoverDraft(key: string, saved: ComposerDraft, missing: UiStoredAttachment[] = []) {
 		const local = draftsRef.current.get(key);
 		if (local && draftConflicts.current.has(key)) return { draft: local, missing: missingByKey.current.get(key) ?? [] };
@@ -406,6 +438,8 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			try {
 				const { draft, missing } = await pendingHydration.promise;
 				if (cancelled) return;
+				draftHydrations.current.delete(key);
+				hydrationScopes.current.delete(key);
 				loadedDrafts.current.set(key, draftScope);
 				const { draft: next, missing: nextMissing } = recoverDraft(key, draft, missing);
 				for (const file of draft.attachments) restoredFiles.current.add(file);
@@ -428,7 +462,9 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		return () => { cancelled = true; clearTimeout(retryTimer); finishRestore(); };
 	}, [bridge, draftKey, canPersistDraft, draftRevision]);
 	useEffect(() => {
-		if (!canPersistDraft || draftConflicts.current.has(draftKey) || !loadedDrafts.current.has(draftKey) || missingAttachments.length || attachments.length > MAX_ATTACHMENTS || text !== textRef.current || attachments !== attachmentsRef.current) return;
+		if (!canPersistDraft || draftConflicts.current.has(draftKey) || !loadedDrafts.current.has(draftKey)
+			|| missingAttachments.length || missingByKey.current.get(draftKey)?.length
+			|| attachments.length > MAX_ATTACHMENTS || text !== textRef.current || attachments !== attachmentsRef.current) return;
 		void durable.current?.drafts.save({ cwd, sessionPath }, { text, attachments }).catch(() => { /* Best effort: the text itself lives in localStorage. */ });
 	}, [text, attachments, draftKey, missingAttachments, canPersistDraft, restoredDraftKey]);
 
@@ -449,6 +485,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		if (currentKeyRef.current === draftKey) return;
 		draftsRef.current.set(currentKeyRef.current, { text: textRef.current, attachments: attachmentsRef.current });
 		const next = draftsRef.current.get(draftKey) ?? { text: readDraft(draftKey), attachments: [] };
+		draftsRef.current.delete(draftKey);
 		draftsRef.current.set(draftKey, next);
 		currentKeyRef.current = draftKey;
 		historyCursor.current.reset(); setHistoryIndex(null);
@@ -464,6 +501,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		dismissedSlash.current = null;
 		setRestoringDraft((pendingDraftRestoresRef.current.get(draftKey) ?? 0) > 0);
 	}, [draftKey, draftTransfer]);
+	useEffect(trimSavedDrafts, [draftKey, restoredDraftKey]);
 	useEffect(() => { setImagePreview(null); }, [draftKey]);
 	useLayoutEffect(() => {
 		if (attachmentHistory.current.key === draftKey && attachmentHistory.current.bridge === bridge) return;

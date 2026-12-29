@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -72,6 +73,35 @@ test('finished pieces never change while the reply grows, unless a definition ar
 			previous = pieces;
 		}
 	}
+});
+
+test('a growing multi-paragraph reply retains its pieces without pinning every previous prefix', () => {
+	// Isolate the live heap from the test runner and other Markdown parser tests.
+	const source = new URL('../packages/ui/src/streamingMarkdown.ts', import.meta.url).href;
+	const result = execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '--eval', `
+		import { advanceStreamingMarkdown } from ${JSON.stringify(source)};
+		import assert from 'node:assert/strict';
+		global.gc();
+		const before = process.memoryUsage().heapUsed;
+		let frame;
+		const rendered = [];
+		for (let i = 0; i < 400; i++) {
+			const paragraph = '段落 ' + i + ' ' + '长文🌱'.repeat(160) + '\\r\\n\\r\\n';
+			frame = advanceStreamingMarkdown((frame?.text ?? '') + paragraph, frame);
+			// React.memo keeps the original prop when the next string compares equal.
+			frame.pieces.forEach((piece, index) => {
+				if (rendered[index] !== piece) rendered[index] = piece;
+			});
+		}
+		global.gc();
+		const retained = process.memoryUsage().heapUsed - before;
+		assert.equal(frame.pieces.length, 400);
+		assert.equal(frame.pieces.join(''), frame.text);
+		assert.equal(rendered.join(''), frame.text);
+		console.log(retained);
+	`], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
+	// Under 1 MiB of actual text vs. about 100 MiB if every prefix survives.
+	assert.ok(Number(result.trim()) < 32 * 1024 * 1024, 'retained bytes: ' + result.trim());
 });
 
 test('800 streamed code lines keep one Markdown header and scan each complete line once', t => {

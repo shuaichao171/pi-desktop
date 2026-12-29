@@ -82,6 +82,14 @@ export class PersistedComposerDrafts {
 		return entry?.unconfirmed && entry.unconfirmed.text !== entry.committedText ? undefined : entry?.committedText;
 	}
 	committedIds(key: string): string[] | undefined { return this.entries.get(key)?.committedIds; }
+	/** A missing draft is an abandoned read without local edits, never a write to discard. */
+	canRelease(key: string, draft?: ComposerDraft): boolean {
+		const entry = this.entries.get(key);
+		if (entry?.saving || entry?.requested || entry?.unconfirmed || entry?.conflictReported) return false;
+		return !draft || (!!entry && entry.committedText === draft.text && entry.committedIds.length === draft.attachments.length
+			&& draft.attachments.every((file, i) => entry.refs.get(file) === entry.committedIds[i]));
+	}
+	forgetKey(key: string): void { this.entries.delete(key); }
 	/** The host removed the staged transcript, including its draft owner. */
 	forget(scope: UiInputScope): void { this.entries.delete(draftStorageKey(scope.cwd, scope.sessionPath)); }
 	forgetMatching(matches: (key: string) => boolean): void {
@@ -106,7 +114,7 @@ export class PersistedComposerDrafts {
 			return { draft: { text: snapshot.text, attachments }, missing };
 		}).catch((error: unknown) => { entry.loading = undefined; throw error; });
 	}
-	/** A move must survive a fresh window. load() caches the initial snapshot, so
+	/** A move must survive a fresh window. load() caches the local snapshot, so
 	 * verify the committed owner and each immutable blob directly through IPC. */
 	async saveForMove(scope: UiInputScope, draft: ComposerDraft, moveId: string): Promise<void> {
 		await this.save(scope, draft, moveId);
@@ -223,5 +231,7 @@ export class PersistedComposerDrafts {
 		entry.unconfirmed = undefined;
 		entry.conflictReported = false;
 		entry.refs = new WeakMap(draft.attachments.map((attachment, i) => [attachment, attachmentIds[i]!]));
+		// The resolved hydration promise must not pin removed file bodies forever.
+		entry.loading = Promise.resolve({ draft, missing: [] });
 	}
 }
