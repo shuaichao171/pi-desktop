@@ -76,7 +76,7 @@ class SessionScan {
 		if (entry.type !== 'message') return true;
 		this.messageCount += 1;
 		const message = entry.message;
-		if (!message || !('content' in message) || (message.role !== 'user' && message.role !== 'assistant')) return true;
+		if (!message || typeof message !== 'object' || !('content' in message) || (message.role !== 'user' && message.role !== 'assistant')) return true;
 		const time = typeof message.timestamp === 'number' ? message.timestamp : new Date(String(entry.timestamp)).getTime();
 		if (time > this.lastActivity) this.lastActivity = time;
 		if (!this.firstMessage && message.role === 'user') this.firstMessage = messageText(message.content);

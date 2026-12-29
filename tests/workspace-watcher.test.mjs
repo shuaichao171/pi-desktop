@@ -10,11 +10,17 @@ test('watcher classification keeps tree and Git signals apart and ignores depend
   assert.deepEqual(classifyWorkspaceChange('src\\app.ts'), { files: true, git: true });
   assert.deepEqual(classifyWorkspaceChange('.git/index'), { files: false, git: true });
   assert.deepEqual(classifyWorkspaceChange('.git\\refs\\heads\\main'), { files: false, git: true });
+  assert.deepEqual(classifyWorkspaceChange('.git/refs/heads/target/one'), { files: false, git: true });
+  assert.deepEqual(classifyWorkspaceChange('.git/refs/remotes/origin/node_modules'), { files: false, git: true });
+  assert.deepEqual(classifyWorkspaceChange('.git/config'), { files: false, git: true });
+  assert.deepEqual(classifyWorkspaceChange('.git/config.worktree'), { files: false, git: true });
+  assert.equal(classifyWorkspaceChange('.git/config.lock'), null);
   assert.deepEqual(classifyWorkspaceChange('.git/HEAD'), { files: false, git: true });
   assert.equal(classifyWorkspaceChange('.git/objects/ab/cdef'), null);
   assert.equal(classifyWorkspaceChange('.git/index.lock'), null);
   assert.equal(classifyWorkspaceChange('node_modules/react/index.js'), null);
   assert.equal(classifyWorkspaceChange('packages/ui/node_modules/x'), null);
+  assert.equal(classifyWorkspaceChange('target/one'), null);
   assert.deepEqual(classifyWorkspaceChange(null), { files: true, git: true });
 });
 

@@ -242,6 +242,36 @@ test('overlapping first searches share one index load instead of parsing every s
   assert.equal(latest.diagnostics.filesRead, 0);
 });
 
+test('concurrent cold searches parse each unchanged session only once across dialogs', async t => {
+  const f = await fixture(t);
+  const count = 32;
+  for (let i = 0; i < count; i++) await session(f, 'item-' + i, [message('m', null, 'needle ' + 'history '.repeat(2048))]);
+  const search = query => searchSessionsPage(f.sessionsRoot, [f.cwd], { query, requestId: crypto.randomUUID() });
+  const cold = await Promise.all(Array.from({ length: 8 }, (_, i) => search(i % 2 ? 'history' : 'needle')));
+  for (const page of cold) assert.equal(page.total, count);
+  assert.equal(cold.reduce((sum, page) => sum + page.diagnostics.filesRead, 0), count);
+  assert.equal((await search('needle')).diagnostics.filesRead, 0);
+  await session(f, 'item-0', [message('m', null, 'changed')]);
+  const edited = await Promise.all([search('changed'), search('needle')]);
+  assert.deepEqual(edited.map(page => page.total), [1, count - 1]);
+  assert.equal(edited[0].diagnostics.filesRead + edited[1].diagnostics.filesRead, 1);
+});
+
+test('dense multiline files keep one result per matching line and stable positions across pages', async t => {
+  const f = await fixture(t);
+  const prefix = '\r\n\n\r'.repeat(100_000);
+  await writeFile(join(f.cwd, 'large.txt'), prefix + '😀 needle needle\r\n' + 'needle\n'.repeat(20_100));
+  const search = (query, cursor) => searchProjectFiles(f.cwd, { query, mode: 'content', limit: 2, cursor });
+  const first = await search('needle');
+  assert.equal(first.total, 20_000);
+  assert.equal(first.truncated, true);
+  assert.deepEqual(first.files.map(({ line, column }) => [line, column]), [[300_001, 4], [300_002, 1]]);
+  assert.equal(first.files[0].snippet, '😀 needle needle');
+  const second = await search('needle', first.nextCursor);
+  assert.deepEqual(second.files.map(file => file.line), [300_003, 300_004]);
+  assert.equal((await search('needle\nneedle')).total, 0);
+});
+
 test('a search that runs out of time returns the matches found so far, while a cancelled one returns none', async t => {
   const f = await fixture(t);
   for (let index = 0; index < 200; index++) await writeFile(join(f.cwd, `file-${String(index).padStart(3, '0')}.txt`), 'needle');

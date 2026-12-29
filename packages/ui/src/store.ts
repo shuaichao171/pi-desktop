@@ -1108,18 +1108,19 @@ modelProviders: [...get().modelProviders],
 				}));
 				return;
 			case 'assistant-delta':
-				setLive((s) => ({
-					messages: s.messages.map((m) =>
-						m.id === event.id ? { ...m, text: m.text + event.delta } : m,
-					),
-				}));
-				return;
 			case 'assistant-thinking':
-				setLive((s) => ({
-					messages: s.messages.map((message) => message.id === event.id && message.status === 'streaming'
-						? { ...message, thinking: event.thinking, thinkingStatus: event.thinkingStatus, thinkingTruncated: event.thinkingTruncated }
-						: message),
-				}));
+				setLive((s) => {
+					// The live reply is near the tail, sometimes followed by a system notice.
+					// Late tokens must not change a finalized reply or wake subscribers.
+					const index = s.messages.findLastIndex((message) => message.id === event.id);
+					const message = s.messages[index];
+					if (message?.role !== 'assistant' || message.status !== 'streaming') return s;
+					const messages = s.messages.slice();
+					messages[index] = event.type === 'assistant-delta'
+						? { ...message, text: message.text + event.delta }
+						: { ...message, thinking: event.thinking, thinkingStatus: event.thinkingStatus, thinkingTruncated: event.thinkingTruncated };
+					return { messages };
+				});
 				return;
 			case 'assistant-end':
 				setLive((s) => ({

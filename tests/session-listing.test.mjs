@@ -88,3 +88,15 @@ test('the machine listing covers every workspace, in the SDK order, and survives
   assert.doesNotThrow(() => [row.created.toISOString(), row.modified.toISOString()]);
   assert.deepEqual(await SessionListing.list(join(root, 'never opened')), []);
 });
+
+test('a malformed message between valid turns does not hide a session from concurrent refreshes', async () => {
+  const { cwd, write } = await workspace('Interrupted');
+  await write('damaged.jsonl', lines(header('damaged', cwd), user('hello', 10), message('invalid', 20), reply(30)));
+  const batches = await Promise.all(Array.from({ length: 8 }, () => SessionListing.list(cwd)));
+  for (const rows of batches) {
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].firstMessage, 'hello');
+    assert.equal(rows[0].messageCount, 3);
+    assert.equal(rows[0].modified.getTime(), T0 + 30);
+  }
+});

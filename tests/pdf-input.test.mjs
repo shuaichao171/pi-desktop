@@ -97,6 +97,15 @@ test('PDF rejects scan-only, malformed, encrypted and over-page documents withou
   } finally { service.dispose(); }
 });
 
+test('PDF requests without a string cancellation ID never start a worker', async t => {
+  const service = new PdfInputProcessor();
+  t.after(() => service.dispose());
+  const data = pdf(['Example']);
+  for (const requestId of [undefined, 12345678]) {
+    await assert.rejects(service.process({ requestId, name: 'example.pdf', data }), /输入参数无效/);
+  }
+});
+
 test('PDF cancellation terminates processing and leaves the request retryable', async () => {
   const service = new PdfInputProcessor(), input = request(pdf(['Retryable text']));
   try {
@@ -104,6 +113,27 @@ test('PDF cancellation terminates processing and leaves the request retryable', 
     await assert.rejects(pending, /已取消/);
     const result = await service.process(input); assert.match(result.attachment.text, /Retryable text/);
   } finally { service.dispose(); }
+});
+
+test('a burst of PDF cancellations never leaves more than two workers awaiting exit', async t => {
+  const service = new PdfInputProcessor();
+  t.after(() => service.dispose());
+  const data = pdf(['Cancel this import']);
+  const active = new Set();
+  let peak = 0;
+  await Promise.all(Array.from({ length: 12 }, () => schedulePdfInput(async () => {
+    const input = request(data);
+    const pending = service.process(input);
+    const { worker } = service.jobs.get(input.requestId);
+    active.add(worker);
+    peak = Math.max(peak, active.size);
+    worker.once('exit', () => active.delete(worker));
+    service.cancel(input.requestId);
+    await assert.rejects(pending, /已取消/);
+  })));
+  assert.equal(peak, 2);
+  assert.equal(active.size, 0);
+  assert.equal(service.jobs.size, 0);
 });
 
 test('PDF timeout terminates its worker and removes the active request', async () => {

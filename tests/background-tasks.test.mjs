@@ -428,7 +428,31 @@ test('notification text: marked as automatic, not a user turn', async () => {
 	assert.equal(two.match(/不是用户发言/g).length, 1, 'header appears once per merged notification');
 });
 
-test('output tail: progress redraws collapse, ANSI stripped, cut at line boundary', async () => {
+test('output tail: long padding before a result cannot stall notification delivery', async () => {
+	const { cleanOutputTail } = await import('../packages/agent/src/backgroundTasks.ts');
+	const raw = `before\n${' '.repeat(64_000)}\nresult\t\r\n`;
+	const start = performance.now();
+	assert.equal(cleanOutputTail(raw, 4000), '…（前面的输出已省略）\nresult');
+	const elapsed = performance.now() - start;
+	assert.ok(elapsed < 2000, `cleaning a 64k log took ${elapsed}ms`);
+});
+
+test('output tail: truncation never starts in the middle of an emoji', async t => {
+	const { cleanOutputTail, readTail } = await import('../packages/agent/src/backgroundTasks.ts');
+	const dir = mkdtempSync(join(tmpdir(), 'bg-emoji-'));
+	t.after(() => rmSync(dir, { recursive: true }));
+	const file = join(dir, 'log.txt');
+	const text = '🚀🚀x';
+	writeFileSync(file, text);
+	for (const limit of [3, 4]) {
+		assert.equal(cleanOutputTail(text, limit), '…（前面的输出已省略）\n🚀x');
+		assert.equal(readTail(file, limit), '🚀x');
+	}
+	assert.equal(cleanOutputTail(text, 0), '');
+	assert.equal(readTail(file, 0), '');
+});
+
+test('output tail: progress redraws collapse, ANSI stripped, cut at line boundary', async t => {
 	const { cleanOutputTail, readOutputTail } = await import('../packages/agent/src/backgroundTasks.ts');
 	// \r 重绘只保留最后一帧；CRLF 不被当成重绘。
 	assert.equal(cleanOutputTail('start\n 10%\r 50%\r100%\ndone\r\n', 1000), 'start\n100%\ndone');
@@ -446,6 +470,7 @@ test('output tail: progress redraws collapse, ANSI stripped, cut at line boundar
 	assert.equal(cleanOutputTail('tial line\nfull line', 1000, false), '…（前面的输出已省略）\nfull line');
 
 	const dir = mkdtempSync(join(tmpdir(), 'bgclean-'));
+	t.after(() => rmSync(dir, { recursive: true }));
 	const file = join(dir, 'log.txt');
 	// 进度条刷屏远超尾部长度时，清理后仍能看到它前面的有用输出。
 	const progress = Array.from({ length: 20000 }, (_, i) => `\r${i}`).join('');

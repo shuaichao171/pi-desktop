@@ -292,6 +292,14 @@ export function isTaskProcessAlive(record: TaskProcess, readStart = processStart
 		: Math.abs(started - record.startedAt) <= PROCESS_START_TOLERANCE_MS;
 }
 
+/** Stay within the UTF-16 budget without retaining half a surrogate pair. */
+function boundedTail(text: string, maxChars: number): string {
+	if (maxChars <= 0) return '';
+	if (text.length <= maxChars) return text;
+	const start = text.length - maxChars;
+	return text.slice(/[\uDC00-\uDFFF]/.test(text.charAt(start)) ? start + 1 : start);
+}
+
 /** Read the last `maxChars` characters of a shell log (best effort). */
 export function readTail(file: string, maxChars: number): string {
 	try {
@@ -301,7 +309,7 @@ export function readTail(file: string, maxChars: number): string {
 			const bytes = Math.min(size, maxChars * 4 + 1024);
 			const buffer = Buffer.alloc(bytes);
 			const read = readSync(fd, buffer, 0, bytes, Math.max(0, size - bytes));
-			return decodeShellLog(buffer.subarray(0, read), bytes < size).slice(-maxChars);
+			return boundedTail(decodeShellLog(buffer.subarray(0, read), bytes < size), maxChars);
 		} finally {
 			closeSync(fd);
 		}
@@ -329,7 +337,7 @@ export function cleanOutputTail(raw: string, maxChars: number, fromFileStart = t
 			return frames.length ? frames[frames.length - 1] : '';
 		})
 		.join('\n')
-		.replace(/\s+$/, '');
+		.trimEnd(); // Avoid quadratic backtracking over whitespace before a later result.
 	let truncated = false;
 	if (!fromFileStart) {
 		const newline = text.indexOf('\n');
@@ -337,7 +345,7 @@ export function cleanOutputTail(raw: string, maxChars: number, fromFileStart = t
 		truncated = true;
 	}
 	if (text.length > maxChars) {
-		text = text.slice(-maxChars);
+		text = boundedTail(text, maxChars);
 		const newline = text.indexOf('\n');
 		// 有完整行可保留时从下一行开头截，避免半行；整段只有一行就保留字符截断。
 		if (newline >= 0 && newline < text.length - 1) text = text.slice(newline + 1);

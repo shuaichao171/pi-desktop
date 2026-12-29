@@ -3,6 +3,20 @@ import { test } from 'node:test';
 import { requestReadingAnalysis } from '../packages/ui/src/readingWorkerPool.ts';
 import { createWorkerTaskPool } from '../packages/ui/src/workerTaskPool.ts';
 
+test('a zero-length worker queue runs idle jobs and immediately falls back when busy', () => {
+  const worker = { postMessage(input) { this.input = input; }, terminate() {} };
+  const options = { limit: 1, queueLimit: 0, timeoutMs: 1000, create: () => worker, fallback: input => 'fallback ' + input };
+  for (const limit of [0, -1, 0.5, Infinity]) assert.throws(() => createWorkerTaskPool({ ...options, limit }), RangeError);
+  for (const queueLimit of [-1, NaN, 1.5]) assert.throws(() => createWorkerTaskPool({ ...options, queueLimit }), RangeError);
+  const pool = createWorkerTaskPool(options);
+  const received = [];
+  const cancel = pool.request('first', result => received.push(result));
+  pool.request('second', result => received.push(result));
+  assert.equal(worker.input, 'first');
+  assert.deepEqual(received, ['fallback second']);
+  cancel();
+});
+
 test('a failed replacement worker still delivers every queued fallback after cancellation', () => {
   let created = false;
   const pool = createWorkerTaskPool({

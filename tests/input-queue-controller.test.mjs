@@ -114,9 +114,36 @@ test('the live scope guard blocks queued writes before React effect cleanup', as
   let current = true;
   const { controller, requests, responses } = await setup({}, () => current);
   const first = controller.mutate('remove', 'A'), second = controller.mutate('remove', 'B');
+  const pause = controller.mutate('pause');
   current = false; responses[0].resolve(snapshot(2));
-  assert.equal(await first, null); assert.equal(await second, null);
+  assert.equal(await first, null); assert.equal(await second, null); assert.equal(await pause, null);
   assert.equal(requests.length, 1);
+  // A short navigation can end before React commits a disable/enable cycle.
+  current = true;
+  assert.equal(controller.getSnapshot().queue.version, 1);
+  assert.equal(controller.getSnapshot().pendingRows.size, 0);
+  assert.equal(controller.getSnapshot().pendingGlobal, false);
+  assert.equal(controller.getSnapshot().activeRow, null);
+  const retry = controller.mutate('remove', 'B');
+  assert.equal(requests.length, 2);
+  responses[1].resolve(snapshot(3));
+  assert.equal((await retry).version, 3);
+});
+
+test('an old mutation cannot release a row reserved after re-enabling the queue', async () => {
+  const { controller, responses } = await setup();
+  const old = controller.mutate('remove', 'A');
+  controller.setEnabled(false);
+  controller.setEnabled(true);
+  await controller.refresh();
+  const current = controller.mutate('steer', 'A');
+  responses[0].resolve(snapshot(2));
+  assert.equal(await old, null);
+  assert.equal(controller.getSnapshot().pendingRows.get('A'), 'steer');
+  assert.equal(controller.getSnapshot().activeRow, 'A');
+  responses[1].resolve(snapshot(3));
+  assert.equal((await current).version, 3);
+  assert.equal(controller.getSnapshot().pendingRows.size, 0);
 });
 
 for (const reason of ['steer failed', 'switched sessions', 'already consumed']) test(`interrupt and steer leaves commands running when ${reason}`, async () => {

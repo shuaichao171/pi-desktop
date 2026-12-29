@@ -124,7 +124,9 @@ export class InputQueueController {
             }
           }
         } finally {
-          if (this.current(request.epoch)) {
+          // Navigation can briefly invalidate the live scope without a React
+          // cleanup. Release our reservation even then, but never a newer epoch's.
+          if (request.epoch === this.epoch) {
             const rows = new Map(this.state.pendingRows);
             if (request.id) rows.delete(request.id);
             this.update({ pendingRows: rows, pendingGlobal: request.id ? this.state.pendingGlobal : false, activeRow: null });

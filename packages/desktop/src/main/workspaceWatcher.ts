@@ -15,22 +15,22 @@ import type { WorkspaceChangeEvent } from '@pidesktop/shared';
 
 const DEBOUNCE_MS = 400;
 // Dependency and build folders churn during installs/builds without changing what
-// the tree pane shows at the top level; Git internals other than refs/index/HEAD
-// change on every object write.
+// the tree pane shows at the top level. Git metadata is filtered separately:
+// e.g. a branch named target/feature is unrelated to build output.
 const IGNORED_SEGMENTS = new Set(['node_modules', '.pnpm-store', '.next', '.turbo', '.cache', '__pycache__', '.venv', 'target']);
+const GIT_STATUS_FILES = new Set(['HEAD', 'index', 'MERGE_HEAD', 'packed-refs', 'config', 'config.worktree']);
 
 /** Classifies a watcher filename (relative, either separator) as file-tree and/or Git relevant. */
 export function classifyWorkspaceChange(filename: string | null): { files: boolean; git: boolean } | null {
 	// Some platforms omit the filename; treat it as a change to everything.
 	if (!filename) return { files: true, git: true };
 	const segments = filename.split(/[\\/]+/).filter(Boolean);
-	if (segments.some((segment) => IGNORED_SEGMENTS.has(segment))) return null;
 	if (segments[0] === '.git') {
 		const inner = segments.slice(1).join('/');
-		if (!inner) return { files: false, git: true };
-		if (inner === 'HEAD' || inner === 'index' || inner === 'MERGE_HEAD' || inner === 'packed-refs' || inner.startsWith('refs/')) return { files: false, git: true };
+		if (!inner || GIT_STATUS_FILES.has(inner) || inner.startsWith('refs/')) return { files: false, git: true };
 		return null;
 	}
+	if (segments.some((segment) => IGNORED_SEGMENTS.has(segment))) return null;
 	// Working-tree edits change both the tree and the Git status.
 	return { files: true, git: true };
 }

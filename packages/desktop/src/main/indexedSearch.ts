@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, opendir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { literalSearchPattern } from '@pidesktop/shared/dataFeatures';
 import type { IndexedSessionResult, ProjectSearchMatch, ProjectSearchPage, ProjectSearchRequest, ProjectSearchRules, SessionSearchMetadata, SessionSearchPage, SessionSearchRequest, UiSessionPreview } from '@pidesktop/shared';
 import { readSessionForIndex, sessionBranch, type ParsedSession, type SearchMessage } from './searchService.ts';
@@ -78,7 +79,8 @@ function page<T>(key: string, results: T[], extra: Record<string, unknown>, curs
 }
 
 type CachedSession = { fingerprint: string; parsed: ParsedSession | null; oversized?: boolean };
-type SessionCache = { entries: Map<string, CachedSession>; load?: Promise<void>; dirty: boolean; save: Promise<void> };
+type SessionRead = { fingerprint: string; readers: Set<() => boolean>; result: Promise<CachedSession> };
+type SessionCache = { entries: Map<string, CachedSession>; pending: Map<string, SessionRead>; load?: Promise<void>; dirty: boolean; save: Promise<void> };
 const sessionCaches = new Map<string, SessionCache>();
 function validParsed(value: unknown): value is ParsedSession {
 	if (!value || typeof value !== 'object') return false;
@@ -103,11 +105,48 @@ async function loadIndex(root: string, cache: SessionCache): Promise<void> {
 }
 async function cacheFor(root: string): Promise<SessionCache> {
 	let cache = sessionCaches.get(root);
-	if (!cache) { cache = { entries: new Map(), dirty: false, save: Promise.resolve() }; sessionCaches.set(root, cache); }
+	if (!cache) { cache = { entries: new Map(), pending: new Map(), dirty: false, save: Promise.resolve() }; sessionCaches.set(root, cache); }
 	// Searches overlap while typing. All of them wait for the same load, otherwise a
 	// later one would see an empty index and parse every session again.
 	await (cache.load ??= loadIndex(root, cache));
 	return cache;
+}
+/** Share the parse, but never let one dialog cancel another or an older read overwrite a newer edit. */
+async function readIntoCache(cache: SessionCache, path: string, cwd: string, fingerprint: string, size: number,
+	stopped: () => boolean, diagnostics?: { filesRead: number; bytesRead: number }): Promise<CachedSession> {
+	const pending = cache.pending.get(path);
+	if (pending?.fingerprint === fingerprint) {
+		pending.readers.add(stopped);
+		return pending.result;
+	}
+	if (size > MAX_SESSION_BYTES) {
+		const entry = { fingerprint, parsed: null, oversized: true };
+		cache.pending.delete(path);
+		cache.entries.set(path, entry);
+		cache.dirty = true;
+		return entry;
+	}
+	if (diagnostics) { diagnostics.filesRead++; diagnostics.bytesRead += size; }
+	const readers = new Set([stopped]);
+	const allStopped = () => {
+		for (const done of readers) if (!done()) return false;
+		// A new search must not join a parse that is already unwinding.
+		if (cache.pending.get(path)?.readers === readers) cache.pending.delete(path);
+		return true;
+	};
+	const result = readSessionForIndex(path, cwd, allStopped).then(parsed => ({ fingerprint, parsed }));
+	const read = { fingerprint, readers, result };
+	cache.pending.set(path, read);
+	try {
+		const entry = await result;
+		if (cache.pending.get(path) === read) {
+			cache.entries.set(path, entry);
+			cache.dirty = true;
+		}
+		return entry;
+	} finally {
+		if (cache.pending.get(path) === read) cache.pending.delete(path);
+	}
 }
 /** One session's parsed form through the shared index cache; re-read once when its fingerprint changed. */
 async function cachedSessionFor(sessionsRoot: string, cwd: string, path: string): Promise<ParsedSession | null> {
@@ -118,12 +157,8 @@ async function cachedSessionFor(sessionsRoot: string, cwd: string, path: string)
 		const fingerprint = `${cwd}:${details.size}:${details.mtimeMs}:${details.ctimeMs}`;
 		const cached = cache.entries.get(path);
 		if (cached?.fingerprint === fingerprint && cached.parsed) return cached.parsed;
-		const oversized = details.size > MAX_SESSION_BYTES;
-		const parsed = oversized ? null : await readSessionForIndex(path, cwd, () => false);
 		// Hover must not block on writing the index. The next search saves it.
-		cache.entries.set(path, { fingerprint, parsed, oversized });
-		cache.dirty = true;
-		return parsed;
+		return (await readIntoCache(cache, path, cwd, fingerprint, details.size, () => false)).parsed;
 	} catch { return null; }
 }
 /** Messages of the branch the sidebar is viewing; the latest leaf chain when no branch is selected. */
@@ -165,7 +200,7 @@ export async function readSessionPreview(sessionsRoot: string, cwd: string, path
 }
 export async function rebuildSearchIndex(root: string, workspaces: string[]): Promise<{ indexed: number }> {
 	// Even an empty rebuild must replace the previous index, after any active write.
-	const cache: SessionCache = { entries: new Map(), load: Promise.resolve(), dirty: true, save: sessionCaches.get(resolve(root))?.save ?? Promise.resolve() };
+	const cache: SessionCache = { entries: new Map(), pending: new Map(), load: Promise.resolve(), dirty: true, save: sessionCaches.get(resolve(root))?.save ?? Promise.resolve() };
 	sessionCaches.set(resolve(root), cache);
 	const result = await searchSessionsPage(root, workspaces, { query: '', limit: 1 });
 	return { indexed: result.diagnostics.indexed };
@@ -190,9 +225,10 @@ export async function searchSessionsPage(sessionsRoot: string, workspaces: strin
 	let realRoot: string;
 	try { realRoot = await realpath(sessionsRoot); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { sessions: [], total: 0, truncated: false, diagnostics }; throw error; }
 	const cache = await cacheFor(resolve(sessionsRoot)), live = new Set<string>();
-	let truncated = false, listingComplete = true, skipped = 0;
+	let truncated = false, listingComplete = true, skipped = 0, scanBytes = 0;
 	const results: IndexedSessionResult[] = [];
 	for (const cwd of [...new Set(workspaces)]) {
+		if (token.stopped()) { truncated = true; listingComplete = false; break; }
 		if (request.workspace && request.workspace !== cwd) continue;
 		const directoryPath = piSessionDirectory(resolve(sessionsRoot), cwd);
 		let directory: Awaited<ReturnType<typeof opendir>>;
@@ -205,18 +241,19 @@ export async function searchSessionsPage(sessionsRoot: string, workspaces: strin
 			if (excluded.has(path)) continue;
 			let cached: CachedSession | undefined;
 			try {
+				if (!within(realRoot, await realpath(path))) continue;
 				const details = await lstat(path);
-				if (!details.isFile() || details.isSymbolicLink() || !within(realRoot, await realpath(path))) continue;
+				if (!details.isFile() || details.isSymbolicLink()) continue;
+				if (token.stopped()) { truncated = true; listingComplete = false; break; }
 				const fingerprint = `${cwd}:${details.size}:${details.mtimeMs}:${details.ctimeMs}`;
 				cached = cache.entries.get(path);
 				if (cached?.fingerprint !== fingerprint) {
-					if (details.size > MAX_SESSION_BYTES) cached = { fingerprint, parsed: null, oversized: true };
-					else {
-						if (diagnostics.bytesRead + details.size > MAX_SCAN_BYTES) { truncated = true; listingComplete = false; break; }
-						diagnostics.filesRead++; diagnostics.bytesRead += details.size;
-						cached = { fingerprint, parsed: await readSessionForIndex(path, cwd, token.stopped) };
-					}
-					cache.entries.set(path, cached); cache.dirty = true;
+					// Charge shared reads against each scan's budget, but count physical I/O only once.
+					if (details.size <= MAX_SESSION_BYTES) scanBytes += details.size;
+					if (scanBytes > MAX_SCAN_BYTES) { truncated = true; listingComplete = false; break; }
+					cached = await readIntoCache(cache, path, cwd, fingerprint, details.size, token.stopped, diagnostics);
+					// Another reader can keep the shared parse alive past our deadline.
+					if (token.stopped()) { truncated = true; listingComplete = false; break; }
 				}
 			} catch { skipped++; continue; }
 			if (cached.oversized) { truncated = true; continue; }
@@ -241,14 +278,15 @@ export async function searchSessionsPage(sessionsRoot: string, workspaces: strin
 			if (request.after && date < Date.parse(request.after) || request.before && date > Date.parse(request.before)
 				|| request.archived === 'only' && !meta.archived || request.archived === 'exclude' && meta.archived) continue;
 			const title = `${parsed.summary.name ?? ''}\n${parsed.summary.firstMessage}`.toLocaleLowerCase();
-			const body = parsed.messages.map((message) => ({ message, lower: message.text.toLocaleLowerCase() }));
+			const body = terms.length ? parsed.messages.map((message) => ({ message, lower: message.text.toLocaleLowerCase() })) : [];
 			if (terms.every((term) => title.includes(term) || body.some(({ lower }) => lower.includes(term)))) {
 				const match = terms.length ? body.find(({ lower }) => terms.every((term) => lower.includes(term))) ?? body.find(({ lower }) => terms.some((term) => lower.includes(term))) : undefined;
 				results.push({ ...parsed.summary, ...meta, resultId: `${path}:current`, branchLeafId: parsed.branchLeafId,
 					...(match ? { messageId: match.message.id, snippet: snippet(match.message.text, terms) } : {}) });
 			}
 			if (request.otherBranches && terms.length) for (const message of parsed.otherMessages) {
-				if (!terms.every((term) => message.text.toLocaleLowerCase().includes(term))) continue;
+				const lower = message.text.toLocaleLowerCase();
+				if (!terms.every((term) => lower.includes(term))) continue;
 				results.push({ ...parsed.summary, ...meta, resultId: `${path}:${message.id}`, otherBranch: true, branchLeafId: message.branchLeafId,
 					messageId: message.id, snippet: snippet(message.text, terms) });
 			}
@@ -463,18 +501,36 @@ export async function searchProjectFiles(cwd: string, request: ProjectSearchRequ
 			if (!found) continue;
 			const { path, details } = found;
 			if (details.size > rules.maxFileBytes) { skipReasons.large++; continue; }
+			if (diagnostics.bytesRead + details.size > MAX_SCAN_BYTES) { truncated = true; break; }
 			const bytes = await readFile(path); diagnostics.filesRead++; diagnostics.bytesRead += bytes.length;
 			if (bytes.includes(0)) { skipReasons.binary++; continue; }
 			let text: string;
 			try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { skipReasons.binary++; continue; }
-			let line = 0;
-			for (const source of text.split(/\r\n?|\n/u)) {
-				line++; const column = source.search(content);
-				if (column >= 0) results.push({ ...entry, size: details.size, resultId: `${entry.path}:${line}:${column + 1}`, line, column: column + 1, snippet: source.slice(Math.max(0, column - 65), column + request.query.length + 155) });
-				if (results.length >= 20_000 || token.stopped()) { truncated = true; break; }
+			// A few MiB of short lines can expand to millions of strings with split().
+			// Walk the original UTF-16 offsets, yielding periodically for cancellation.
+			let start = 0, line = 1, lastYield = 0;
+			for (let end = 0; end <= text.length; end++) {
+				if (end - lastYield >= 256 * 1024) {
+					lastYield = end;
+					await setImmediate();
+					if (token.stopped()) { truncated = true; break; }
+				}
+				const code = text.charCodeAt(end);
+				if (code !== 10 && code !== 13 && end !== text.length) continue;
+				const column = end - start >= request.query.length ? text.slice(start, end).search(content) : -1;
+				if (column >= 0) {
+					const excerpt = text.slice(start + Math.max(0, column - 65), Math.min(end, start + column + request.query.length + 155));
+					// A paginated snippet must not retain the complete decoded file in V8.
+					results.push({ ...entry, size: details.size, resultId: `${entry.path}:${line}:${column + 1}`, line, column: column + 1,
+						snippet: Buffer.from(excerpt, 'utf16le').toString('utf16le') });
+					if (results.length >= MAX_ENTRIES) { truncated = true; break; }
+				}
+				if (code === 13 && text.charCodeAt(end + 1) === 10) end++;
+				start = end + 1;
+				line++;
 			}
 		} catch { skipReasons.unreadable++; }
-		if (results.length >= 20_000) { truncated = true; break; }
+		if (results.length >= MAX_ENTRIES) { truncated = true; break; }
 	}
 	if (token.cancelled()) return { files: [], total: 0, truncated: true, cancelled: true, ignoredDirectories: rules.ignoredDirectories, rules, skipReasons, diagnostics };
 	truncated ||= token.stopped();

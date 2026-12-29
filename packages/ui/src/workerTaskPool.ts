@@ -18,7 +18,7 @@ export interface WorkerTaskPoolOptions<I, O> {
 	idleMs?: number;
 	/** Per-job wall clock; beyond it the worker is disposed and the fallback answers. */
 	timeoutMs: number;
-	/** Queued jobs beyond this answer with the fallback immediately. */
+	/** Queued jobs beyond this answer with the fallback immediately. Zero disables waiting. */
 	queueLimit?: number;
 }
 
@@ -32,6 +32,8 @@ export function createWorkerTaskPool<I, O>(options: WorkerTaskPoolOptions<I, O>)
 	const limit = options.limit ?? 2;
 	const idleMs = options.idleMs ?? 5_000;
 	const queueLimit = options.queueLimit ?? 32;
+	if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('Worker limit must be a positive integer');
+	if (!Number.isSafeInteger(queueLimit) || queueLimit < 0) throw new RangeError('Worker queue limit must be a non-negative integer');
 	const queue: Job<I, O>[] = [];
 	type Slot = { worker: Worker; job: Job<I, O> | null; timer?: ReturnType<typeof setTimeout> };
 	const slots = new Set<Slot>();
@@ -94,9 +96,10 @@ export function createWorkerTaskPool<I, O>(options: WorkerTaskPoolOptions<I, O>)
 	return {
 		request(input, done) {
 			const job: Job<I, O> = { input, done, cancelled: false };
-			while (queue.length >= queueLimit) answer(queue.shift()!);
 			queue.push(job);
 			pump();
+			// Count only jobs that actually have to wait, even with a zero-length queue.
+			while (queue.length > queueLimit) answer(queue.shift()!);
 			return () => {
 				job.cancelled = true;
 				const index = queue.indexOf(job);

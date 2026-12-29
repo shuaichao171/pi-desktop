@@ -39,8 +39,9 @@ export class PdfInputProcessor {
 	private readonly timeoutMs: number;
 	constructor(timeoutMs = 20_000) { this.timeoutMs = timeoutMs; }
 	async process(request: UiPdfInputRequest): Promise<UiPdfInputResult> {
-		if (!request || !/^[a-zA-Z0-9_-]{8,128}$/.test(request.requestId) || typeof request.name !== 'string' || !request.name.toLowerCase().endsWith('.pdf') || request.name.length > 200 || typeof request.data !== 'string' || request.data.length > 28 * 1024 * 1024 || !/^[A-Za-z0-9+/]*={0,2}$/.test(request.data)) throw new Error('PDF输入参数无效或文件过大');
-		if (this.jobs.has(request.requestId) || this.jobs.size >= 2) throw new Error('PDF正在处理，请等待或取消当前任务');
+		if (!request || typeof request.requestId !== 'string' || !/^[a-zA-Z0-9_-]{8,128}$/.test(request.requestId) || typeof request.name !== 'string' || !request.name.toLowerCase().endsWith('.pdf') || request.name.length > 200 || typeof request.data !== 'string' || request.data.length > 28 * 1024 * 1024 || !/^[A-Za-z0-9+/]*={0,2}$/.test(request.data)) throw new Error('PDF输入参数无效或文件过大');
+		const { requestId, name } = request;
+		if (this.jobs.has(requestId) || this.jobs.size >= 2) throw new Error('PDF正在处理，请等待或取消当前任务');
 		const data = Buffer.from(request.data, 'base64');
 		if (data.length > 20 * 1024 * 1024 || !data.subarray(0, 1024).includes(Buffer.from('%PDF-'))) throw new Error('PDF无效或超过20 MiB限制');
 		const resolvedModule = createRequire(import.meta.url).resolve('pdfjs-dist/legacy/build/pdf.mjs');
@@ -48,20 +49,30 @@ export class PdfInputProcessor {
 		return new Promise((resolve, reject) => {
 			const worker = new Worker(WORKER, { eval: true, workerData: { module, data }, resourceLimits: { maxOldGenerationSizeMb: 192 } });
 			let finished = false;
-			const finish = (error?: Error, result?: UiPdfInputResult) => { if (finished) return; finished = true; clearTimeout(timer); this.jobs.delete(request.requestId); void worker.terminate(); if (error) reject(error); else resolve(result!); };
+			const finish = (error?: Error, result?: UiPdfInputResult) => {
+				if (finished) return;
+				finished = true;
+				clearTimeout(timer);
+				// Both the processor and composer reuse a slot as soon as this promise
+				// settles. Keep it occupied until the old worker has actually exited.
+				void worker.terminate().finally(() => this.jobs.delete(requestId)).then(() => {
+					if (error) reject(error);
+					else resolve(result!);
+				}, reject);
+			};
 			const timer = setTimeout(() => finish(new Error(`PDF处理超过${Math.ceil(this.timeoutMs / 1000)}秒，已取消；请拆分文档后重试`)), this.timeoutMs);
-			this.jobs.set(request.requestId, { worker, cancel: () => finish(new Error('PDF处理已取消，原草稿已保留')) });
+			this.jobs.set(requestId, { worker, cancel: () => finish(new Error('PDF处理已取消，原草稿已保留')) });
 			worker.once('error', (error) => finish(error instanceof Error ? error : new Error(String(error)))); worker.once('exit', (code) => { if (!finished) finish(new Error(`PDF解析进程退出 (${code})`)); });
 			worker.once('message', (result: { ok: boolean; error?: string; text: string; pageCount: number; scannedPages: number[] }) => {
 				if (!result.ok) { finish(new Error(`PDF无法读取：${result.error}`)); return; }
 				const { pageCount, scannedPages } = result;
 				const scanNote = scannedPages.length ? `[Pages without extractable text: ${scannedPages.join(', ')}. OCR is not available.]` : '';
-				const header = `PDF: ${JSON.stringify(request.name)}\nPages: ${pageCount}\n`;
+				const header = `PDF: ${JSON.stringify(name)}\nPages: ${pageCount}\n`;
 				const truncated = header.length + scanNote.length + 2 + result.text.length > MAX_EXTRACT_CHARS;
 				const note = [truncated ? '[Text truncated at 200,000 characters.]' : '', scanNote].filter(Boolean).join('\n');
 				const prefix = `${header}${note}\n\n`;
 				const text = prefix + result.text.slice(0, MAX_EXTRACT_CHARS - prefix.length).replace(/[\uD800-\uDBFF]$/, '');
-				finish(undefined, { attachment: { kind: 'text', name: request.name, mimeType: 'text/x-pi-pdf-extract', text }, pageCount, scannedPages, truncated });
+				finish(undefined, { attachment: { kind: 'text', name, mimeType: 'text/x-pi-pdf-extract', text }, pageCount, scannedPages, truncated });
 			});
 		});
 	}

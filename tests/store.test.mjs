@@ -522,6 +522,50 @@ test('streaming deltas keep timeline structure stable while new rows advance it'
   assert.equal(useChatStore.getState().timelineRevision, startedRevision + 1);
 });
 
+test('stream bursts update only the live reply even when a system notice follows it', () => {
+  const emit = useChatStore.getState().handleEvent;
+  let historyReads = 0;
+  const history = Array.from({ length: 2000 }, (_, order) => ({
+    get id() { historyReads++; return `old-${order}`; },
+    order, role: 'assistant', text: 'settled', status: 'done',
+  }));
+  useChatStore.setState({ messages: history, historyTotal: history.length });
+  emit({ type: 'assistant-start', id: 'live', order: history.length });
+  emit({ type: 'system-message', id: 'notice', order: history.length + 1, systemKind: 'background-task', text: 'Task completed' });
+  const before = useChatStore.getState();
+  const parts = Array.from({ length: 500 }, (_, i) => `${i} `);
+  for (const delta of parts) {
+    emit({ type: 'assistant-delta', id: 'live', delta });
+    emit({ type: 'assistant-thinking', id: 'live', thinking: delta, thinkingStatus: 'streaming' });
+  }
+  const current = useChatStore.getState();
+  assert.ok(historyReads <= history.length, 'stream updates must not repeatedly scan the entire transcript');
+  assert.equal(current.messages.at(-2).text, parts.join(''));
+  assert.equal(current.messages.at(-2).thinking, parts.at(-1));
+  assert.equal(before.messages.at(-2).text, '', 'previous snapshots stay immutable');
+  assert.equal(current.messages.at(-1), before.messages.at(-1));
+  assert.ok(history.every((row, index) => current.messages[index] === row));
+  assert.equal(current.timelineRevision, before.timelineRevision);
+  assert.equal(current.historyTotal, before.historyTotal);
+});
+
+test('late stream updates cannot alter settled replies or notify subscribers', () => {
+  const emit = useChatStore.getState().handleEvent;
+  for (const id of ['done', 'aborted', 'failed']) {
+    emit({ type: 'assistant-start', id, order: useChatStore.getState().historyTotal });
+    emit({ type: 'assistant-delta', id, delta: 'partial' });
+    if (id === 'failed') emit({ type: 'status', status: 'error', message: 'host exited' });
+    else emit({ type: 'assistant-end', id, text: id === 'done' ? 'complete' : '', aborted: id === 'aborted' });
+  }
+  const before = useChatStore.getState();
+  for (const id of ['done', 'aborted', 'failed', 'unknown']) {
+    emit({ type: 'assistant-delta', id, delta: 'late' });
+    emit({ type: 'assistant-thinking', id, thinking: 'late', thinkingStatus: 'streaming' });
+  }
+  assert.deepEqual(useChatStore.getState().messages.map(message => message.text), ['complete', 'partial', 'partial']);
+  assert.ok(useChatStore.getState() === before, 'ignored events must leave the store untouched');
+});
+
 test('agent retry uses the current workspace and returns to idle on ready events', async () => {
   let host;
   host = createBridge({
