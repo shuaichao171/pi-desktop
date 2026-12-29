@@ -312,6 +312,11 @@ export default async function conversationProcessScenarios(review) {
   await review.fill('.pd-transcript-find-input', 'Virtual process 070');
   await review.waitFor(expanded('virtual-run-70', true));
   await review.key('Escape');
+  // Find reveals a match temporarily. Choose to keep the process open before
+  // interacting with its children, then verify that choice survives eviction.
+  await review.waitFor(expanded('virtual-run-70', false));
+  await review.click(summary('virtual-run-70'));
+  await review.waitFor(expanded('virtual-run-70', true));
   // Reasoning mounts collapsed; expand then collapse it so the reader's explicit
   // choice (not the default) is what virtual remount must retain.
   await review.click('[data-run-id=virtual-run-70] .pd-thinking-summary');
