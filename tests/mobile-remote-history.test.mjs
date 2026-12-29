@@ -184,6 +184,60 @@ const ready = (value, sequence = 2, extra = {}) => ({
   sequence, event: { ...value, type: 'ready', resync: true, fileChanges: [], ...extra },
 });
 
+test('late stream events advance the cursor without changing completed, failed or unrelated rows', () => {
+  let current = snapshot();
+  const send = event => {
+    const sequence = current.sequence + 1;
+    current = applyRemoteAgentEvent(current, { sequence, event });
+    assert.equal(current.sequence, sequence);
+  };
+  send({ type: 'assistant-start', id: 'reply', order: 100 });
+  send({ type: 'system-message', id: 'notice', order: 101, text: 'Notice' });
+  const original = current.messages;
+  send({ type: 'assistant-delta', id: 'reply', delta: 'live' });
+  assert.equal(original.at(-2).text, '', 'published history must stay immutable');
+  assert.equal(current.messages.at(-2).text, 'live');
+  send({ type: 'assistant-end', id: 'reply', text: 'final' });
+  send({ type: 'assistant-start', id: 'failed', order: 102 });
+  send({ type: 'status', status: 'error', message: 'disconnected' });
+  const finalized = current.messages;
+  for (const id of ['reply', 'failed', 'notice', 'unknown']) {
+    send({ type: 'assistant-delta', id, delta: 'late' });
+    send({ type: 'assistant-thinking', id, thinking: 'late', thinkingStatus: 'streaming' });
+    assert.equal(current.messages, finalized, 'ignored updates must not invalidate the timeline');
+  }
+  assert.deepEqual(current.messages.slice(-3).map(row => [row.text, row.status]),
+    [['final', 'done'], ['Notice', 'done'], ['', 'error']]);
+});
+
+test('a large history resync merges each page once and preserves pinned rows and newer run states', async () => {
+  const total = 4_000;
+  let current = snapshot(0, total);
+  const newest = snapshot(total - 20, total);
+  const pinned = { id: 'tool-5', order: 5, tool: 'bash', status: 'running', title: 'Pinned' };
+  newest.activities.unshift(pinned);
+  newest.runs = [{ id: 'live', status: 'running' }];
+  let reads = 0, calls = 0, publishes = 0;
+  const pager = new RemoteHistoryPager(() => {});
+  await pager.applyEvent(() => current, ready(newest), async ({ offset, limit }) => {
+    calls++;
+    const result = page(offset, limit, total);
+    for (const row of [...result.messages, ...result.activities]) {
+      const id = row.id;
+      Object.defineProperty(row, 'id', { get() { reads++; return id; } });
+    }
+    result.runs = [{ id: 'past', startedAt: offset }, { id: 'live', status: 'interrupted' }];
+    return result;
+  }, next => { current = next; publishes++; });
+  assert.equal(calls, total / 20 - 1);
+  assert.equal(publishes, 2, 'only the retained and fully restored views are published');
+  assert.ok(reads <= total * 3, `read ${reads} row IDs for ${total} rows`);
+  assert.equal(current.historyOffset, 0);
+  assert.equal(current.activities.find(row => row.id === pinned.id), pinned);
+  assert.deepEqual(current.runs, [{ id: 'past', startedAt: total - 40 }, ...newest.runs]);
+  assert.deepEqual(entries(current).map(row => row.order), Array.from({ length: total }, (_, i) => i));
+});
+
 function moveToolToTail(rows, id, sequence) {
   const replacedPosition = rows.findIndex(row => row.id === id);
   assert.ok(replacedPosition >= 0);

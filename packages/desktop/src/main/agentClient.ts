@@ -25,6 +25,21 @@ interface PendingCall {
 	timer: ReturnType<typeof setTimeout> | null;
 }
 
+/** Malformed sequence numbers must never enter the offsets carried across restarts. */
+function hostSequence(value: unknown, offset: number): number | null {
+	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return null;
+	const sequence = offset + value;
+	return Number.isSafeInteger(sequence) ? sequence : null;
+}
+
+/** A window may close mid-dispatch. Other consumers and the restart path must still run. */
+function notifyListeners<T extends unknown[]>(listeners: Set<(...args: T) => void>, ...args: T): void {
+	for (const listener of listeners) {
+		try { listener(...args); }
+		catch { recordDiagnostic({ stage: 'host', action: 'listener.dispatch', outcome: 'failure' }); }
+	}
+}
+
 function defaultCallTimeout(method: AgentHostMethod): number {
 	// Package managers own subprocesses without a public cancellation API. Keep
 	// their mutation reserved until it actually settles; app shutdown remains bounded.
@@ -102,13 +117,13 @@ export class AgentHostClient {
 	private emit(event: AgentEventEnvelope): void {
 		this.lastSequence = Math.max(this.lastSequence, event.sequence);
 		if (event.event.type === 'reset' || event.event.type === 'ready') this.currentCwd = event.event.cwd;
-		for (const listener of this.listeners) listener(event);
+		notifyListeners(this.listeners, event);
 	}
 
 	private emitRemote(event: AgentEventEnvelope): void {
 		this.lastRemoteSequence = Math.max(this.lastRemoteSequence, event.sequence);
 		if (event.event.type === 'reset' || event.event.type === 'ready') this.currentRemoteCwd = event.event.cwd;
-		for (const listener of this.remoteListeners) listener(event);
+		notifyListeners(this.remoteListeners, event);
 	}
 
 	private start(): Promise<void> {
@@ -173,7 +188,16 @@ export class AgentHostClient {
 			}
 		});
 		this.startTimer = setTimeout(() => {
-			if (this.host === host && this.readyReject) host.kill();
+			if (this.host !== host || !this.readyReject) return;
+			// RPC deadlines start after ready. Fail these waiters independently of
+			// kill/exit, but retain ownership until the actual exit is observed.
+			this.startTimer = null;
+			this.fatalMessage ??= 'Pi agent startup timed out';
+			this.readyReject(new Error(this.fatalMessage));
+			this.readyResolve = null;
+			this.readyReject = null;
+			try { host.kill(); }
+			catch { recordDiagnostic({ stage: 'host', action: 'startup.kill', outcome: 'failure' }); }
 		}, 60_000);
 		return this.ready;
 	}
@@ -201,7 +225,7 @@ export class AgentHostClient {
 		switch (message.kind) {
 			case 'fatal':
 				// The bootstrap exits right after reporting; the exit handler surfaces this message.
-				this.fatalMessage = message.message;
+				if (typeof message.message === 'string') this.fatalMessage = message.message;
 				return;
 			case 'ready':
 				if (this.startTimer) clearTimeout(this.startTimer);
@@ -214,34 +238,49 @@ export class AgentHostClient {
 			case 'error': {
 				const pending = this.pending.get(message.id);
 				if (!pending) return;
-				recordDiagnostic({ stage: pending.method === 'mutatePlugin' ? 'plugin' : 'rpc', action: pending.method, outcome: message.kind === 'reply' ? 'success' : 'failure', durationMs: Date.now() - pending.startedAt, requestId: message.id });
 				this.pending.delete(message.id);
 				if (pending.timer) clearTimeout(pending.timer);
-				if (message.kind === 'reply') {
-					if (pending.method === 'getSnapshot') {
-						const snapshot = message.value as AgentSnapshot;
-						const sequence = this.sequenceOffset + snapshot.sequence;
-						this.lastSequence = Math.max(this.lastSequence, sequence);
-						pending.resolve({ ...snapshot, sequence });
-					} else if (pending.method === 'getRemoteSnapshot') {
-						const snapshot = message.value as AgentSnapshot;
-						const sequence = this.remoteSequenceOffset + snapshot.sequence;
-						this.lastRemoteSequence = Math.max(this.lastRemoteSequence, sequence);
-						if (snapshot.cwd) this.currentRemoteCwd = snapshot.cwd;
-						pending.resolve({ ...snapshot, sequence });
-					} else pending.resolve(message.value);
+				// Avoid coercing an arbitrary payload after removing the RPC timer.
+				let error = message.kind === 'error'
+					? new Error(typeof message.message === 'string' ? message.message : 'Pi agent returned an invalid error')
+					: null;
+				let value = message.kind === 'reply' ? message.value : undefined;
+				if (!error && (pending.method === 'getSnapshot' || pending.method === 'getRemoteSnapshot')) {
+					const remote = pending.method === 'getRemoteSnapshot';
+					const snapshot = value as AgentSnapshot | null;
+					const sequence = hostSequence(snapshot?.sequence, remote ? this.remoteSequenceOffset : this.sequenceOffset);
+					if (!snapshot || sequence === null) {
+						error = new Error('Pi agent returned an invalid snapshot');
+					} else {
+						value = { ...snapshot, sequence };
+						if (remote) {
+							if (sequence >= this.lastRemoteSequence && snapshot.cwd) this.currentRemoteCwd = snapshot.cwd;
+							this.lastRemoteSequence = Math.max(this.lastRemoteSequence, sequence);
+						} else {
+							this.lastSequence = Math.max(this.lastSequence, sequence);
+						}
+					}
 				}
-				else pending.reject(new Error(message.message));
+				recordDiagnostic({ stage: pending.method === 'mutatePlugin' ? 'plugin' : 'rpc', action: pending.method, outcome: error ? 'failure' : 'success', durationMs: Date.now() - pending.startedAt, requestId: message.id });
+				if (error) pending.reject(error);
+				else pending.resolve(value);
 				return;
 			}
 			case 'event':
-				this.emit({ ...message.envelope, sequence: this.sequenceOffset + message.envelope.sequence });
+			case 'remote-event': {
+				const remote = message.kind === 'remote-event';
+				const sequence = hostSequence(message.envelope?.sequence, remote ? this.remoteSequenceOffset : this.sequenceOffset);
+				if (sequence === null || typeof message.envelope?.event?.type !== 'string') {
+					recordDiagnostic({ stage: 'host', action: 'event.malformed', outcome: 'failure' });
+					return;
+				}
+				const envelope = { ...message.envelope, sequence };
+				if (remote) this.emitRemote(envelope);
+				else this.emit(envelope);
 				return;
-			case 'remote-event':
-				this.emitRemote({ ...message.envelope, sequence: this.remoteSequenceOffset + message.envelope.sequence });
-				return;
+			}
 			case 'background-activity':
-				for (const listener of this.backgroundActivityListeners) listener(message.cwd, message.path);
+				notifyListeners(this.backgroundActivityListeners, message.cwd, message.path);
 				return;
 			case 'init-timing': {
 				const timing = message.timing;

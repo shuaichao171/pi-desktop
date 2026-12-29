@@ -87,6 +87,24 @@ export function sessionBranch(entries: ReadonlyMap<string, BranchEntry>, branchH
 	return { branchLeafId: branchLeafId ?? undefined, messages: messages.reverse(), visited, cyclic };
 }
 
+/** Assign each off-branch message to one reachable leaf, even when leaves share ancestors. */
+export function otherBranchMessages(entries: ReadonlyMap<string, BranchEntry>, assigned: Set<string>): SearchMessage[] {
+	const messages: SearchMessage[] = [];
+	const parents = new Set([...entries.values()].map(entry => entry.parentId));
+	for (const candidate of entries.keys()) {
+		if (parents.has(candidate)) continue;
+		let next: string | null = candidate;
+		while (next && !assigned.has(next)) {
+			assigned.add(next);
+			const node = entries.get(next);
+			if (!node) break;
+			if (node.message) messages.push({ ...node.message, branchLeafId: candidate });
+			next = node.parentId;
+		}
+	}
+	return messages;
+}
+
 export async function readSessionForIndex(path: string, cwd: string, cancelled: () => boolean, context?: { branchHead?: string | null }): Promise<ParsedSession | null> {
 	const file = await open(path, 'r');
 	try {
@@ -163,22 +181,7 @@ export async function readSessionForIndex(path: string, cwd: string, cancelled: 
 		const { branchLeafId, messages, visited, cyclic } = sessionBranch(entries, context?.branchHead, leaf);
 		if (cyclic) incomplete = true;
 		if (context && messages.some(message => message.truncated)) truncated = true;
-		const otherMessages: SearchMessage[] = [];
-		if (!context) {
-			const parents = new Set([...entries.values()].map((entry) => entry.parentId).filter(Boolean));
-			const assigned = new Set(visited);
-			for (const candidate of entries.keys()) {
-				if (parents.has(candidate)) continue;
-				let next: string | null = candidate;
-				while (next && !assigned.has(next)) {
-					assigned.add(next);
-					const node = entries.get(next);
-					if (!node) break;
-					if (node.message) otherMessages.push({ ...node.message, branchLeafId: candidate });
-					next = node.parentId;
-				}
-			}
-		}
+		const otherMessages = context ? [] : otherBranchMessages(entries, visited);
 		const timestamp = modified || Date.parse(String(header.timestamp)) || details.mtimeMs;
 		return {
 			summary: { path, cwd, id: header.id as string, name, firstMessage: messages.find((message) => message.role === 'user')?.text.slice(0, 500) ?? '', modified: new Date(timestamp).toISOString(), messageCount },

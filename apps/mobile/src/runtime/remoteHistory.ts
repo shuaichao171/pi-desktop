@@ -55,20 +55,32 @@ function sameSession(first: AgentSnapshot, second: AgentSnapshot | null): second
   return second !== null && first.cwd === second.cwd && first.sessionId === second.sessionId && first.sessionPath === second.sessionPath;
 }
 
-function checkHistoryPage(snapshot: AgentSnapshot, page: UiHistoryPage, offset: number, limit: number): void {
+function checkHistoryPage(total: number | undefined, page: UiHistoryPage, offset: number, limit: number): void {
   // Live appends can increase the total. A shorter timeline invalidates the
   // reader's cursor even when it still contains the full requested interval.
   if (page.offset !== offset || page.messages.length + page.activities.length !== limit
-    || page.total < Math.max(offset + limit, snapshot.historyTotal ?? 0)) {
+    || page.total < Math.max(offset + limit, total ?? 0)) {
     throw new RemoteHistoryChangedError();
   }
 }
 
 /** Current live rows win over an overlapping page (including running activities). */
 export function mergeRemoteHistoryPage(current: AgentSnapshot, page: UiHistoryPage): AgentSnapshot {
-  const messages = new Map(page.messages.map((item) => [item.id, item]));
-  const activities = new Map(page.activities.map((item) => [item.id, item]));
-  const runs = new Map((page.runs ?? []).map((item) => [item.id, item]));
+  return mergeRemoteHistoryPages(current, [page]);
+}
+
+/** Pages arrive newest first. Merge oldest first so later rows win, then sort once. */
+function mergeRemoteHistoryPages(current: AgentSnapshot, pages: UiHistoryPage[]): AgentSnapshot {
+  if (!pages.length) return current;
+  const messages = new Map<string, UiHistoryPage['messages'][number]>();
+  const activities = new Map<string, UiHistoryPage['activities'][number]>();
+  const runs = new Map<string, NonNullable<UiHistoryPage['runs']>[number]>();
+  for (let i = pages.length - 1; i >= 0; i--) {
+    const page = pages[i]!;
+    for (const item of page.messages) messages.set(item.id, item);
+    for (const item of page.activities) activities.set(item.id, item);
+    for (const item of page.runs ?? []) runs.set(item.id, item);
+  }
   for (const item of current.messages) messages.set(item.id, item);
   for (const item of current.activities) activities.set(item.id, item);
   for (const item of current.runs ?? []) runs.set(item.id, item);
@@ -77,8 +89,8 @@ export function mergeRemoteHistoryPage(current: AgentSnapshot, page: UiHistoryPa
     messages: [...messages.values()].sort((a, b) => a.order - b.order),
     activities: [...activities.values()].sort((a, b) => a.order - b.order),
     runs: [...runs.values()],
-    historyTotal: Math.max(current.historyTotal ?? 0, page.total),
-    historyOffset: page.offset,
+    historyTotal: Math.max(current.historyTotal ?? 0, pages[pages.length - 1]!.total),
+    historyOffset: pages[pages.length - 1]!.offset,
   };
 }
 
@@ -198,19 +210,23 @@ export class RemoteHistoryPager {
       if (generation !== this.generation) return false;
       try {
         if (refresh) {
-          let restored = refresh.snapshot;
+          const pages: UiHistoryPage[] = [];
+          let end = before;
+          let total = refresh.snapshot.historyTotal;
           // Refresh only the range the reader already opened, never older pages.
           // A union with the live rows would retain temporary messages that the
           // host removed while persisting a long (e.g. tool-only ACP) turn.
-          while (restored.historyOffset! > refresh.offset) {
-            const end = restored.historyOffset!;
+          while (end > refresh.offset) {
             const limit = Math.min(20, end - refresh.offset);
             const offset = end - limit;
             const page = await fetch({ offset, limit }, controller.signal, scope);
             if (generation !== this.generation || !sameSession(initial, current())) return false;
-            checkHistoryPage(restored, page, offset, limit);
-            restored = mergeRemoteHistoryPage(restored, page);
+            checkHistoryPage(total, page, offset, limit);
+            pages.push(page);
+            total = page.total;
+            end = offset;
           }
+          let restored = mergeRemoteHistoryPages(refresh.snapshot, pages);
           // Events continue to update the visible list while pages are fetched.
           // Replay them on the authoritative rows so a new turn cannot be lost.
           for (const event of refresh.events) restored = applyRemoteAgentEvent(restored, event)!;
@@ -225,7 +241,7 @@ export class RemoteHistoryPager {
         if (generation !== this.generation) return false;
         const latest = current();
         if (!sameSession(initial, latest) || latest.historyOffset !== before) return false;
-        checkHistoryPage(latest, page, offset, limit);
+        checkHistoryPage(latest.historyTotal, page, offset, limit);
         publish(mergeRemoteHistoryPage(latest, page));
         return true;
       } catch (error) {

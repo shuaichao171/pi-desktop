@@ -1,6 +1,6 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { cloneElement, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useT } from '../i18n';
+import { translate, useT } from '../i18n';
 import { bindingKeysFor, matchesShortcut } from '../shortcuts/bindings';
 import type { UiMessage } from '@pidesktop/shared';
 import './conversationRail.css';
@@ -13,7 +13,6 @@ import './conversationRail.css';
  */
 
 interface RailItem {
-	id: string;
 	text: string;
 	preview: string;
 }
@@ -32,25 +31,24 @@ function findRow(scroll: HTMLElement, id: string): HTMLElement | null {
 	return scroll.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
 }
 
+/** Read just the hovered turn, including the latest streamed text. */
+function previewFor(messages: UiMessage[], id: string): RailItem | null {
+	const index = messages.findIndex(message => message.role === 'user' && message.id === id);
+	if (index < 0) return null;
+	const text = messages[index]!.text?.trim() ?? '';
+	for (let i = index + 1; i < messages.length; i++) {
+		const next = messages[i]!;
+		if (next.role === 'user') break;
+		const preview = next.role === 'assistant' ? next.text?.trim() : '';
+		if (preview) return { text, preview };
+	}
+	return { text, preview: '' };
+}
+
 export const ConversationRail = memo(function ConversationRail({ active = true, messages, getScrollElement, markedIds, onJumpToMessage }: { active?: boolean; messages: UiMessage[]; getScrollElement(): HTMLElement | null; markedIds?: ReadonlySet<string>; onJumpToMessage?(id: string): void }) {
-	const { t } = useT();
-	const items = useMemo<RailItem[]>(() => {
-		const result: RailItem[] = [];
-		messages.forEach((message, index) => {
-			if (message.role !== 'user') return;
-			let preview = '';
-			for (let i = index + 1; i < messages.length; i += 1) {
-				const next = messages[i]!;
-				// Skip tool-call-only assistant turns (empty text) and use the first written reply.
-				if (next.role === 'assistant' && (next.text ?? '').trim()) { preview = next.text ?? ''; break; }
-				if (next.role === 'user') break;
-			}
-			result.push({ id: message.id, text: (message.text ?? '').trim(), preview: preview.trim() });
-		});
-		return result;
-	}, [messages]);
+	const { t, locale } = useT();
 	// Reply tokens change the previews, but not the history navigation structure.
-	const itemIdsKey = JSON.stringify(items.map((item) => item.id));
+	const itemIdsKey = useMemo(() => JSON.stringify(messages.filter(message => message.role === 'user').map(message => message.id)), [messages]);
 	const itemIds = useMemo<string[]>(() => JSON.parse(itemIdsKey), [itemIdsKey]);
 
 	const [activeId, setActiveId] = useState<string | null>(null);
@@ -195,7 +193,7 @@ export const ConversationRail = memo(function ConversationRail({ active = true, 
 		window.addEventListener('resize', measure);
 		measure();
 		return () => { observer.disconnect(); mutations.disconnect(); window.removeEventListener('resize', measure); };
-	}, [items.length, getScrollElement]);
+	}, [itemIds.length, getScrollElement]);
 
 	// Keep the reading position visible in long rails without moving targets under the pointer.
 	useLayoutEffect(() => {
@@ -297,9 +295,55 @@ export const ConversationRail = memo(function ConversationRail({ active = true, 
 		openHover(id, button);
 	};
 
-	if (items.length < MIN_ITEMS || !hasRoom || !railHost) return null;
+	const hoverId = hover?.id;
+	// A long conversation can have thousands of buttons. Keep their React subtree
+	// stable when just the answer or thinking text changes.
+	const buttons = useMemo(() => {
+		if (itemIds.length < MIN_ITEMS || !hasRoom) return null;
+		return itemIds.map((id, index) => (
+			<button
+				key={id}
+				type="button"
+				className="pd-conv-rail-item"
+				data-rail-id={id}
+				aria-label={translate('rail.jump', { position: String(index + 1) }, locale)}
+				onClick={(event) => {
+					if (suppressClickRef.current && event.detail !== 0) { suppressClickRef.current = false; return; }
+					jump(id);
+				}}
+				onPointerEnter={(event) => { if (draggingRef.current == null && event.buttons === 0) openHover(id, event.currentTarget); }}
+				onPointerLeave={() => { if (draggingRef.current == null) clearHoverFrame(id); }}
+				onFocus={(event) => openHover(id, event.currentTarget, true)}
+				onBlur={() => { clearHoverFrame(id); setHover((current) => current?.id === id ? null : current); }}
+			>
+				<span className="pd-conv-rail-line" />
+			</button>
+		));
+	}, [itemIds, hasRoom, locale, jump, openHover, clearHoverFrame]);
+	// Scrolling and scrubbing change only a few markers. Reuse all other
+	// elements, including their localized labels and pointer handlers.
+	const markers = useMemo(() => {
+		if (!buttons) return null;
+		const previewIndex = hoverId === undefined ? -1 : itemIds.indexOf(hoverId);
+		return <>{buttons.map((button, index) => {
+			const id = itemIds[index]!;
+			const current = visibleIds.size ? visibleIds.has(id) : id === activeId;
+			const marked = markedIds?.has(id);
+			// Explicit neighbors avoid rechecking sibling :has() selectors for the
+			// entire list when the transcript mounts a new virtual row.
+			const distance = previewIndex < 0 ? Infinity : Math.abs(index - previewIndex);
+			if (!current && !marked && distance > 3) return button;
+			return cloneElement(button, {
+				...(current && { 'aria-current': 'true' }),
+				...(marked && { className: 'pd-conv-rail-item is-marked' }),
+				...(distance === 0 && { 'data-previewed': 'true', 'aria-describedby': tooltipId }),
+				...(distance > 0 && distance <= 3 && { 'data-preview-distance': distance }),
+			});
+		})}</>;
+	}, [buttons, itemIds, markedIds, hoverId, visibleIds, activeId, tooltipId]);
+	if (!markers || !railHost) return null;
 
-	const previewItem = hover ? items.find((item) => item.id === hover.id) ?? null : null;
+	const previewItem = hover ? previewFor(messages, hover.id) : null;
 
 	return createPortal(
 		<nav className="pd-conv-rail" aria-label={t('rail.ariaLabel')} onPointerLeave={() => { if (!draggingRef.current) { clearHoverFrame(); setHover(null); } }} onKeyDown={event => {
@@ -323,28 +367,7 @@ export const ConversationRail = memo(function ConversationRail({ active = true, 
 				onPointerCancel={endDrag}
 				onLostPointerCapture={endDrag}
 			>
-				{items.map((item, index) => (
-					<button
-						key={item.id}
-						type="button"
-						className={'pd-conv-rail-item' + (markedIds?.has(item.id) ? ' is-marked' : '')}
-						data-rail-id={item.id}
-						data-previewed={item.id === hover?.id ? 'true' : undefined}
-						aria-current={visibleIds.has(item.id) || visibleIds.size === 0 && item.id === activeId ? 'true' : undefined}
-						aria-describedby={item.id === hover?.id ? tooltipId : undefined}
-						aria-label={t('rail.jump', { position: String(index + 1) })}
-						onClick={(event) => {
-							if (suppressClickRef.current && event.detail !== 0) { suppressClickRef.current = false; return; }
-							jump(item.id);
-						}}
-						onPointerEnter={(event) => { if (draggingRef.current == null && event.buttons === 0) openHover(item.id, event.currentTarget); }}
-						onPointerLeave={() => { if (draggingRef.current == null) clearHoverFrame(item.id); }}
-						onFocus={(event) => openHover(item.id, event.currentTarget, true)}
-						onBlur={() => { clearHoverFrame(item.id); setHover((current) => current?.id === item.id ? null : current); }}
-					>
-						<span className="pd-conv-rail-line" />
-					</button>
-				))}
+				{markers}
 			</div>
 			{previewItem && hover && <RailPreview id={tooltipId} item={previewItem} anchor={hover.button} title={itemTitle(previewItem, t)} />}
 		</nav>, railHost,

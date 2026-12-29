@@ -60,6 +60,10 @@ export default async function conversationRailScenarios(review) {
 
   await hover(3);
   await review.waitFor(matches(3));
+  await review.assert(`[...document.querySelectorAll('.pd-conv-rail-item')].every((marker, index) => {
+    const distance = Math.abs(index - 3);
+    return marker.dataset.previewDistance === (distance > 0 && distance <= 3 ? String(distance) : undefined);
+  })`, 'The three markers on either side of the preview retain their graduated widths');
   await review.screenshot('rail-normal-motion-initial-preview');
   for (const index of [4, 5, 6, 7, 8, 7, 6, 5, 4, 3, 2, 3, 4, 5]) {
     await hover(index);
@@ -70,6 +74,7 @@ export default async function conversationRailScenarios(review) {
   await review.screenshot('rail-normal-motion-rapid-preview');
   await review.mouseMove(outside.x, outside.y);
   await review.assert('window.__railReview.preview() === null', 'Moving outside the history rail dismisses its preview');
+  await review.assert('!document.querySelector(".pd-conv-rail-item[data-preview-distance]")', 'Leaving the rail clears all neighbor highlights');
   await review.evaluate('new Promise(resolve => setTimeout(resolve, 220))');
   await review.assert('window.__railReview.preview() === null', 'No delayed hover timer or animation frame restores a dismissed preview');
   await hover(12);

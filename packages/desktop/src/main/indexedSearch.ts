@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { Stats } from 'node:fs';
 import { lstat, opendir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { literalSearchPattern } from '@pidesktop/shared/dataFeatures';
 import type { IndexedSessionResult, ProjectSearchMatch, ProjectSearchPage, ProjectSearchRequest, ProjectSearchRules, SessionSearchMetadata, SessionSearchPage, SessionSearchRequest, UiSessionPreview } from '@pidesktop/shared';
-import { readSessionForIndex, sessionBranch, type ParsedSession, type SearchMessage } from './searchService.ts';
+import { otherBranchMessages, readSessionForIndex, sessionBranch, type ParsedSession, type SearchMessage } from './searchService.ts';
 import { writeStateFileAsync } from './stateFiles.ts';
 
 const MAX_SESSION_BYTES = 64 * 1024 * 1024;
@@ -15,6 +16,7 @@ const MAX_TIME = 8000;
 const MIN_CHECK_TIME = 2000;
 /** Concurrent metadata checks for path matches; the pool stays small and result order is kept. */
 const VERIFY_BATCH = 64;
+const FILTER_SLICE_MS = 8;
 const DEFAULT_RULES: ProjectSearchRules = {
 	ignoredDirectories: ['.git', '.hg', '.svn', 'node_modules', '.pnpm', '.yarn', '.next', '.nuxt', '.cache', '__pycache__', '.venv'],
 	include: [], exclude: [], maxFileBytes: 2 * 1024 * 1024,
@@ -22,22 +24,54 @@ const DEFAULT_RULES: ProjectSearchRules = {
 const rulesByWorkspace = new Map<string, ProjectSearchRules>();
 const anonymousGenerations = { sessions: 0, files: 0 };
 const cancelledIds = new Set<string>();
+// Early cancellation history is bounded. An active search must stay cancelled
+// even if a burst of later requests evicts its ID from that history.
+const activeSearches = new Map<string, Set<() => void>>();
+type Snapshot = { key: string; requestId?: string; created: number; results: unknown[]; extra: Record<string, unknown> };
+const snapshots = new Map<string, Snapshot>();
 export function cancelDataSearch(id: string): void {
 	if (typeof id !== 'string' || id.length > 200) throw new Error('搜索请求编号无效');
+	for (const cancel of activeSearches.get(id) ?? []) cancel();
+	// Closing a dialog or editing its query makes its remaining pages unreachable.
+	for (const [cursor, saved] of snapshots) if (saved.requestId === id) snapshots.delete(cursor);
 	cancelledIds.add(id);
 	if (cancelledIds.size > 1000) cancelledIds.delete(cancelledIds.values().next().value!);
 }
-function begin(kind: keyof typeof anonymousGenerations, requestId?: string) {
+type SearchToken<T> = { terms: string[]; started: number; cancelled(): boolean; stopped(): boolean; reserve(time: number): void; cancelledPage?: () => T };
+async function runSearch<T>(kind: keyof typeof anonymousGenerations, request: SessionSearchRequest | ProjectSearchRequest,
+	scan: (token: SearchToken<T>) => Promise<T>): Promise<T> {
+	if (!request || typeof request !== 'object') throw new Error('搜索参数无效');
+	const terms = queryTerms(request.query, kind === 'files'), { requestId } = request;
 	if (requestId !== undefined && (typeof requestId !== 'string' || requestId.length > 200)) throw new Error('搜索请求编号无效');
 	// Each dialog cancels its own request by ID, even if cancellation arrives
 	// before workspace metadata. Only legacy, anonymous lookups supersede one another.
 	const generation = requestId ? undefined : ++anonymousGenerations[kind];
+	let cancelledById = !!requestId && cancelledIds.has(requestId);
 	const started = Date.now();
 	let deadline = started + MAX_TIME;
-	const cancelled = () => requestId ? cancelledIds.has(requestId) : anonymousGenerations[kind] !== generation;
+	const cancelled = () => requestId ? cancelledById : anonymousGenerations[kind] !== generation;
 	// Running out of time ends the scan but keeps what was found; only a cancelled search returns nothing.
-	return { started, cancelled, stopped: () => cancelled() || Date.now() > deadline,
-		reserve: (time: number) => { deadline = Math.max(deadline, Date.now() + time); } };
+	const token: SearchToken<T> = { terms, started, cancelled, stopped: () => cancelled() || Date.now() > deadline,
+		reserve: time => { deadline = Math.max(deadline, Date.now() + time); } };
+	if (!requestId || cancelledById) return scan(token);
+	// Return to the cancelled dialog immediately. The scan still observes its
+	// sticky flag and unwinds when the shared I/O needed by other readers ends.
+	const readers = activeSearches.get(requestId) ?? new Set<() => void>();
+	activeSearches.set(requestId, readers);
+	let cancel!: () => void;
+	const early = new Promise<T>(resolve => {
+		cancel = () => {
+			cancelledById = true;
+			if (token.cancelledPage) resolve(token.cancelledPage());
+		};
+	});
+	readers.add(cancel);
+	try {
+		return await Promise.race([scan(token), early]);
+	} finally {
+		readers.delete(cancel);
+		if (!readers.size) activeSearches.delete(requestId);
+	}
 }
 function queryTerms(query: unknown, sensitive = false): string[] {
 	if (typeof query !== 'string' || query.length > 500 || query.includes('\0')) throw new Error('搜索内容无效或过长');
@@ -52,9 +86,9 @@ function snippet(text: string, terms: string[]): string {
 	const start = Math.max(0, (offsets.length ? Math.min(...offsets) : 0) - 65);
 	return `${start ? '…' : ''}${normalized.slice(start, start + 220)}${normalized.length > start + 220 ? '…' : ''}`;
 }
-type Snapshot = { key: string; created: number; results: unknown[]; extra: Record<string, unknown> };
-const snapshots = new Map<string, Snapshot>();
-function page<T>(key: string, results: T[], extra: Record<string, unknown>, cursor?: string, limit = 80): { results: T[]; nextCursor?: string; total: number; extra: Record<string, unknown> } {
+function page<T>(key: string, results: T[], extra: Record<string, unknown>,
+	{ cursor, limit = 80, requestId }: SessionSearchRequest | ProjectSearchRequest, paginate = true):
+	{ results: T[]; nextCursor?: string; total: number; extra: Record<string, unknown> } {
 	if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error('分页大小须为 1–200');
 	let id = randomUUID(), offset = 0;
 	if (cursor) {
@@ -68,38 +102,71 @@ function page<T>(key: string, results: T[], extra: Record<string, unknown>, curs
 		results = saved.results as T[]; extra = saved.extra;
 	} else {
 		for (const [oldId, saved] of snapshots) if (Date.now() - saved.created > 300_000) snapshots.delete(oldId);
-		if (results.length > limit) {
+		if (paginate && results.length > limit) {
 			while (snapshots.size >= 20) snapshots.delete(snapshots.keys().next().value!);
-			snapshots.set(id, { key, results, extra, created: Date.now() });
+			snapshots.set(id, { key, requestId, results, extra, created: Date.now() });
 		}
 	}
 	const next = offset + limit;
 	return { results: results.slice(offset, next), total: results.length, extra,
-		...(next < results.length ? { nextCursor: Buffer.from(JSON.stringify({ id, offset: next })).toString('base64url') } : {}) };
+		...(paginate && next < results.length ? { nextCursor: Buffer.from(JSON.stringify({ id, offset: next })).toString('base64url') } : {}) };
 }
 
 type CachedSession = { fingerprint: string; parsed: ParsedSession | null; oversized?: boolean };
 type SessionRead = { fingerprint: string; readers: Set<() => boolean>; result: Promise<CachedSession> };
 type SessionCache = { entries: Map<string, CachedSession>; pending: Map<string, SessionRead>; load?: Promise<void>; dirty: boolean; save: Promise<void> };
 const sessionCaches = new Map<string, SessionCache>();
-function validParsed(value: unknown): value is ParsedSession {
+// Keep the cache pathname stable for storage management. Version 2 stores
+// just the tree: serializing the derived branch arrays doubled the text and
+// could make a valid cache exceed the loader's own size limit.
+const INDEX_FILE = '.desktop-search-v1.json';
+const INDEX_VERSION = 2;
+type StoredSession = Omit<ParsedSession, 'messages' | 'otherMessages'>;
+function storedEntry(entry: CachedSession) {
+	if (!entry.parsed) return entry;
+	const { summary, nodes, branchLeafId, truncated, incomplete } = entry.parsed;
+	return { fingerprint: entry.fingerprint, parsed: { summary, nodes, branchLeafId, truncated, incomplete } };
+}
+function validTree(value: unknown): value is StoredSession {
 	if (!value || typeof value !== 'object') return false;
-	const parsed = value as ParsedSession;
+	const parsed = value as StoredSession;
 	return !!parsed.summary && typeof parsed.summary.path === 'string' && typeof parsed.summary.cwd === 'string'
 		&& typeof parsed.summary.id === 'string' && typeof parsed.summary.firstMessage === 'string' && typeof parsed.summary.modified === 'string'
-		&& Array.isArray(parsed.nodes) && parsed.nodes.every((node) => Array.isArray(node) && typeof node[0] === 'string' && !!node[1] && (typeof node[1].parentId === 'string' || node[1].parentId === null) && (!node[1].message || typeof node[1].message.text === 'string'))
-		&& [parsed.messages, parsed.otherMessages].every((list) => Array.isArray(list) && list.every((item) => !!item && typeof item.text === 'string' && ['user', 'assistant'].includes(item.role)));
+		&& typeof parsed.truncated === 'boolean' && typeof parsed.incomplete === 'boolean'
+		&& Array.isArray(parsed.nodes) && parsed.nodes.every(node => Array.isArray(node) && typeof node[0] === 'string' && !!node[1]
+			&& (typeof node[1].parentId === 'string' || node[1].parentId === null)
+			&& (node[1].message === undefined || (typeof node[1].message?.text === 'string'
+				&& ['user', 'assistant'].includes(node[1].message.role)
+				&& (node[1].message.id === undefined || node[1].message.id === node[0]))));
+}
+function restoreSession(value: unknown): ParsedSession | null {
+	if (!validTree(value)) return null;
+	const { summary, nodes, branchLeafId, truncated, incomplete } = value;
+	const entries = new Map(nodes);
+	if (entries.size !== nodes.length) return null;
+	if (branchLeafId === undefined ? entries.size > 0 : !entries.has(branchLeafId)) return null;
+	const { messages, visited } = sessionBranch(entries, branchLeafId);
+	return { summary, nodes, branchLeafId, truncated, incomplete, messages, otherMessages: otherBranchMessages(entries, visited) };
 }
 async function loadIndex(root: string, cache: SessionCache): Promise<void> {
 	try {
-		const path = join(root, '.desktop-search-v1.json');
+		const path = join(root, INDEX_FILE);
 		if ((await stat(path)).size > MAX_SCAN_BYTES) throw new Error('oversized index');
 		const value = JSON.parse(await readFile(path, 'utf8'));
-		if (value.version !== 1 || !Array.isArray(value.entries) || !value.entries.every((entry: unknown) => Array.isArray(entry) && typeof entry[0] === 'string' && entry[1] && typeof entry[1].fingerprint === 'string' && (entry[1].parsed === null || validParsed(entry[1].parsed)))) throw new Error('invalid index');
-		cache.entries = new Map(value.entries);
-		// Only clipped entries from the old, oldest-first budget need re-reading.
-		if (!value.keepsRecentText) for (const [path, entry] of cache.entries) {
-			if (entry.parsed?.truncated) { cache.entries.delete(path); cache.dirty = true; }
+		if ((value.version !== 1 && value.version !== INDEX_VERSION) || !Array.isArray(value.entries)) return;
+		cache.dirty = value.version !== INDEX_VERSION;
+		for (const pair of value.entries) {
+			if (!Array.isArray(pair) || typeof pair[0] !== 'string' || typeof pair[1]?.fingerprint !== 'string') {
+				cache.dirty = true;
+				continue;
+			}
+			const [file, entry] = pair;
+			// Version 1 already contained the tree. Only clipped entries from the
+			// old budget and damaged trees need re-reading from the source JSONL.
+			if (!value.keepsRecentText && entry.parsed?.truncated) { cache.dirty = true; continue; }
+			const parsed = entry.parsed === null ? null : restoreSession(entry.parsed);
+			if (entry.parsed !== null && (!parsed || parsed.summary.path !== file)) { cache.dirty = true; continue; }
+			cache.entries.set(file, { fingerprint: entry.fingerprint, parsed, ...(entry.oversized === true ? { oversized: true } : {}) });
 		}
 	} catch { cache.entries.clear(); /* Index is disposable; original sessions are untouched. */ }
 }
@@ -110,6 +177,14 @@ async function cacheFor(root: string): Promise<SessionCache> {
 	// later one would see an empty index and parse every session again.
 	await (cache.load ??= loadIndex(root, cache));
 	return cache;
+}
+/** Retire stopped readers once, instead of rechecking every cancelled query for every line or path. */
+function hasActiveReader(readers: Set<() => boolean>): boolean {
+	for (const stopped of readers) {
+		if (!stopped()) return true;
+		readers.delete(stopped);
+	}
+	return false;
 }
 /** Share the parse, but never let one dialog cancel another or an older read overwrite a newer edit. */
 async function readIntoCache(cache: SessionCache, path: string, cwd: string, fingerprint: string, size: number,
@@ -129,7 +204,7 @@ async function readIntoCache(cache: SessionCache, path: string, cwd: string, fin
 	if (diagnostics) { diagnostics.filesRead++; diagnostics.bytesRead += size; }
 	const readers = new Set([stopped]);
 	const allStopped = () => {
-		for (const done of readers) if (!done()) return false;
+		if (hasActiveReader(readers)) return false;
 		// A new search must not join a parse that is already unwinding.
 		if (cache.pending.get(path)?.readers === readers) cache.pending.delete(path);
 		return true;
@@ -202,12 +277,17 @@ export async function rebuildSearchIndex(root: string, workspaces: string[]): Pr
 	// Even an empty rebuild must replace the previous index, after any active write.
 	const cache: SessionCache = { entries: new Map(), pending: new Map(), load: Promise.resolve(), dirty: true, save: sessionCaches.get(resolve(root))?.save ?? Promise.resolve() };
 	sessionCaches.set(resolve(root), cache);
-	const result = await searchSessionsPage(root, workspaces, { query: '', limit: 1 });
+	const request = { query: '', limit: 1 };
+	const result = await runSearch<SessionSearchPage>('sessions', request, token => scanSessions(root, workspaces, request, token, false));
 	return { indexed: result.diagnostics.indexed };
 }
 export async function searchSessionsPage(sessionsRoot: string, workspaces: string[], request: SessionSearchRequest, metadata: Record<string, SessionSearchMetadata> = {}, currentBranchHeads: Record<string, string | null> = {}, excludedPaths: string[] = []): Promise<SessionSearchPage> {
-	if (!request || typeof request !== 'object') throw new Error('搜索参数无效');
-	const terms = queryTerms(request.query), token = begin('sessions', request.requestId);
+	return runSearch('sessions', request, token => scanSessions(sessionsRoot, workspaces, request, token, true, metadata, currentBranchHeads, excludedPaths));
+}
+async function scanSessions(sessionsRoot: string, workspaces: string[], request: SessionSearchRequest,
+	token: SearchToken<SessionSearchPage>, paginate: boolean, metadata: Record<string, SessionSearchMetadata> = {},
+	currentBranchHeads: Record<string, string | null> = {}, excludedPaths: string[] = []): Promise<SessionSearchPage> {
+	const { terms } = token;
 	if (!Array.isArray(workspaces) || workspaces.some((cwd) => typeof cwd !== 'string' || !isAbsolute(cwd))) throw new Error('工作区路径无效');
 	if (request.workspace !== undefined && !workspaces.includes(request.workspace)) throw new Error('未知搜索工作区');
 	if (request.archived !== undefined && !['all', 'exclude', 'only'].includes(request.archived)) throw new Error('归档筛选无效');
@@ -217,13 +297,15 @@ export async function searchSessionsPage(sessionsRoot: string, workspaces: strin
 	const key = digest([resolve(sessionsRoot), workspaces, { ...request, requestId: undefined, cursor: undefined, limit: undefined }, [...excluded].sort()]);
 	const diagnostics = { elapsedMs: 0, filesRead: 0, bytesRead: 0, indexed: 0 };
 	const cancelled = (): SessionSearchPage => ({ sessions: [], total: 0, truncated: true, cancelled: true, diagnostics: { ...diagnostics, elapsedMs: Date.now() - token.started } });
+	token.cancelledPage = cancelled;
 	if (token.cancelled()) return cancelled();
 	if (request.cursor) {
-		const result = page<IndexedSessionResult>(key, [], {}, request.cursor, request.limit);
+		const result = page<IndexedSessionResult>(key, [], {}, request);
 		return { sessions: result.results, total: result.total, nextCursor: result.nextCursor, truncated: !!result.nextCursor || !!result.extra.truncated, skipped: result.extra.skipped as number | undefined, diagnostics };
 	}
 	let realRoot: string;
 	try { realRoot = await realpath(sessionsRoot); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { sessions: [], total: 0, truncated: false, diagnostics }; throw error; }
+	if (token.cancelled()) return cancelled();
 	const cache = await cacheFor(resolve(sessionsRoot)), live = new Set<string>();
 	let truncated = false, listingComplete = true, skipped = 0, scanBytes = 0;
 	const results: IndexedSessionResult[] = [];
@@ -263,13 +345,8 @@ export async function searchSessionsPage(sessionsRoot: string, workspaces: strin
 				const nodes = new Map(parsed.nodes), head = currentBranchHeads[path];
 				// A live null is an explicit rewind to the root. Missing stored
 				// nodes instead fall back to the latest chain, as previews do.
-				const { messages, visited: seen, branchLeafId } = sessionBranch(nodes, head, head === null ? null : parsed.branchLeafId);
-				const parents = new Set([...nodes.values()].map((node) => node.parentId)), otherMessages: SearchMessage[] = [];
-				for (const candidate of nodes.keys()) {
-					if (parents.has(candidate)) continue;
-					let next: string | null = candidate;
-					while (next && !seen.has(next)) { seen.add(next); const node = nodes.get(next); if (!node) break; if (node.message) otherMessages.push({ ...node.message, branchLeafId: candidate }); next = node.parentId; }
-				}
+				const { messages, visited, branchLeafId } = sessionBranch(nodes, head, head === null ? null : parsed.branchLeafId);
+				const otherMessages = request.otherBranches && terms.length ? otherBranchMessages(nodes, visited) : [];
 				parsed = { ...parsed, messages, otherMessages, branchLeafId,
 					summary: { ...parsed.summary, firstMessage: messages.find((message) => message.role === 'user')?.text.slice(0, 500) ?? '' } };
 			}
@@ -297,16 +374,16 @@ export async function searchSessionsPage(sessionsRoot: string, workspaces: strin
 	// Clipping one message does not mean the directory scan missed any files.
 	if (listingComplete && !request.workspace) for (const path of cache.entries.keys()) if (!live.has(path)) { cache.entries.delete(path); cache.dirty = true; }
 	if (cache.dirty && sessionCaches.get(resolve(sessionsRoot)) === cache) {
-		const payload = { version: 1, keepsRecentText: true, entries: [...cache.entries] };
+		const payload = { version: INDEX_VERSION, keepsRecentText: true, entries: Array.from(cache.entries, ([path, entry]) => [path, storedEntry(entry)]) };
 		cache.dirty = false;
-		cache.save = cache.save.then(() => writeStateFileAsync(join(resolve(sessionsRoot), '.desktop-search-v1.json'), payload))
+		cache.save = cache.save.then(() => writeStateFileAsync(join(resolve(sessionsRoot), INDEX_FILE), payload))
 			.catch(() => { cache.dirty = true; }); // Keep results usable and retry persistence on a future search.
 		await cache.save;
 		if (token.cancelled()) return cancelled();
 	}
 	results.sort((a, b) => Number(!!a.otherBranch) - Number(!!b.otherBranch) || Date.parse(b.modified) - Date.parse(a.modified) || a.resultId.localeCompare(b.resultId));
-	const result = page(key, results, { truncated, skipped }, undefined, request.limit);
-	return { sessions: result.results, total: result.total, nextCursor: result.nextCursor, truncated: truncated || !!result.nextCursor,
+	const result = page(key, results, { truncated, skipped }, request, paginate);
+	return { sessions: result.results, total: result.total, nextCursor: result.nextCursor, truncated: truncated || result.total > result.results.length,
 		...(skipped ? { skipped } : {}), diagnostics: { ...diagnostics, elapsedMs: Date.now() - token.started } };
 }
 
@@ -321,12 +398,18 @@ export function getProjectSearchRules(cwd: string): ProjectSearchRules { return 
 export function setProjectSearchRules(cwd: string, rules: ProjectSearchRules): void {
 	const next = validateProjectSearchRules(rules), key = resolve(cwd);
 	if (JSON.stringify(rulesByWorkspace.get(key) ?? DEFAULT_RULES) === JSON.stringify(next)) return;
-	rulesByWorkspace.set(key, next); projectCaches.delete(key);
+	rulesByWorkspace.set(key, next); projectCaches.delete(key); projectListings.delete(key);
 }
 /** Compiled once per pattern: linear-time NFA avoids ReDoS on nested wildcards while matching up to 20,000 paths. */
 function globMatcher(pattern: string): (path: string) => boolean {
 	// State kinds: 0=lit, 1=any(?), 2=star(*), 3=globstar(**), 4=globstarSlashEntry(**/), 5=globstarSlashLoop
 	const normalized = pattern.replace(/\\/g, '/').toLowerCase();
+	const firstWildcard = normalized.search(/[?*]/u);
+	if (firstWildcard < 0) return path => path === normalized;
+	const prefix = normalized.slice(0, firstWildcard);
+	// The slash in **/ may match zero directories. Leave it to the full matcher.
+	const lastWildcard = Math.max(normalized.lastIndexOf('*'), normalized.lastIndexOf('?'));
+	const suffix = normalized.slice(lastWildcard + 1).replace(/^\//u, '');
 	const kinds: number[] = [];
 	const chars: string[] = [];
 	for (let index = 0; index < normalized.length; index++) {
@@ -367,8 +450,8 @@ function globMatcher(pattern: string): (path: string) => boolean {
 			else if (kind === 4) { states[state + 1] = 1; states[state + 2] = 1; }
 		}
 	};
-	return (path) => {
-		const text = path.toLowerCase();
+	return (text) => {
+		if (!text.startsWith(prefix) || !text.endsWith(suffix)) return false;
 		current.fill(0);
 		current[0] = 1;
 		closeEpsilon(current);
@@ -402,21 +485,65 @@ function globMatcher(pattern: string): (path: string) => boolean {
 		return current[stateCount] === 1;
 	};
 }
+function globFilter(patterns: string[]): ((path: string, directory?: boolean) => boolean) | null {
+	if (!patterns.length) return null;
+	const matchers = patterns.map(globMatcher);
+	return (path, directory) => {
+		const lower = path.toLowerCase();
+		const folder = directory ? `${lower}/` : null;
+		return matchers.some(matches => matches(lower) || folder !== null && matches(folder));
+	};
+}
 type ProjectCache = { key: string; dirs: Map<string, number>; files: ProjectSearchMatch[]; ignored: number; unreadable: number; truncated: boolean };
 const projectCaches = new Map<string, ProjectCache>();
-async function enumerateProject(root: string, rules: ProjectSearchRules, refresh: boolean, cancelled: () => boolean): Promise<ProjectCache> {
-	const key = digest(rules), previous = projectCaches.get(root);
+type ProjectListing = { key: string; readers: Set<() => boolean>; result: Promise<ProjectCache> };
+const projectListings = new Map<string, ProjectListing>();
+
+/** A picker and search dialogs can share a walk, including validation of a warm listing. */
+async function projectListing(root: string, rules: ProjectSearchRules, refresh: boolean, stopped: () => boolean): Promise<ProjectCache> {
+	// Include patterns and byte limits only apply after the walk.
+	const key = digest([rules.ignoredDirectories, rules.exclude]);
+	const pending = projectListings.get(root);
+	if (!refresh && pending?.key === key) {
+		pending.readers.add(stopped);
+		return pending.result;
+	}
+	const readers = new Set([stopped]);
+	const allStopped = () => {
+		if (hasActiveReader(readers)) return false;
+		// Do not let a new reader join a walk already returning partial results.
+		if (projectListings.get(root)?.readers === readers) projectListings.delete(root);
+		return true;
+	};
+	const previous = projectCaches.get(root);
+	const result = enumerateProject(root, rules, key, previous, refresh, allStopped);
+	const listing = { key, readers, result };
+	projectListings.set(root, listing);
+	try {
+		const cache = await result;
+		// An explicit refresh supersedes an older walk, even if that walk finishes last.
+		if (projectListings.get(root) === listing && cache !== previous && !allStopped()) {
+			if (cache.unreadable) projectCaches.delete(root);
+			else projectCaches.set(root, cache);
+		}
+		return cache;
+	} finally {
+		if (projectListings.get(root) === listing) projectListings.delete(root);
+	}
+}
+
+async function enumerateProject(root: string, rules: ProjectSearchRules, key: string, previous: ProjectCache | undefined, refresh: boolean, cancelled: () => boolean): Promise<ProjectCache> {
 	if (!refresh && previous?.key === key) {
 		let changed = false;
 		for (const [path, modified] of previous.dirs) { if (cancelled()) break; try { if ((await lstat(path)).mtimeMs !== modified) { changed = true; break; } } catch { changed = true; break; } }
 		if (!changed && !cancelled()) return previous;
 	}
 	const cache: ProjectCache = { key, dirs: new Map(), files: [], ignored: 0, unreadable: 0, truncated: false }, pending = [root];
-	const excluded = rules.exclude.map(globMatcher), ignoredDirectories = new Set(rules.ignoredDirectories.map((name) => name.toLocaleLowerCase()));
+	const excluded = globFilter(rules.exclude), ignoredDirectories = new Set(rules.ignoredDirectories.map((name) => name.toLocaleLowerCase()));
 	let count = 0;
-	while (pending.length) {
+	for (let index = 0; index < pending.length; index++) {
 		if (cancelled() || count >= MAX_ENTRIES) { cache.truncated = true; break; }
-		const path = pending.shift()!;
+		const path = pending[index]!;
 		try {
 			const details = await lstat(path);
 			if (!details.isDirectory() || details.isSymbolicLink() || !within(root, await realpath(path))) continue;
@@ -426,61 +553,84 @@ async function enumerateProject(root: string, rules: ProjectSearchRules, refresh
 				if (entry.isSymbolicLink() || !entry.isFile() && !entry.isDirectory()) continue;
 				if (entry.isDirectory() && ignoredDirectories.has(entry.name.toLocaleLowerCase())) { cache.ignored++; continue; }
 				const child = join(path, entry.name), relativePath = relative(root, child).split(sep).join('/');
-				if (excluded.some((matches) => matches(relativePath) || entry.isDirectory() && matches(`${relativePath}/`))) { cache.ignored++; continue; }
+				if (excluded?.(relativePath, entry.isDirectory())) { cache.ignored++; continue; }
 				if (entry.isDirectory()) pending.push(child);
 				cache.files.push({ name: entry.name, path: relativePath, kind: entry.isDirectory() ? 'directory' : 'file', resultId: relativePath });
 			}
 		} catch { cache.unreadable++; }
 	}
 	cache.files.sort((a, b) => a.path.localeCompare(b.path));
-	// An access error can disappear without a directory mtime change.
-	if (!cancelled()) {
-		if (cache.unreadable) projectCaches.delete(root);
-		else projectCaches.set(root, cache);
-	}
 	// Out of time: the last full listing finds more than a barely started one, and every match is checked on disk anyway.
-	else if (cache.truncated && previous?.key === key && previous.files.length > cache.files.length) return { ...previous, truncated: true };
+	if (cache.truncated && previous?.key === key && previous.files.length > cache.files.length && cancelled()) return { ...previous, truncated: true };
 	return cache;
 }
+
+// Only overlap live checks of the same listing entry. Never retain a file's bytes
+// or metadata in the directory cache: edits can leave the parent mtime unchanged.
+type CheckedEntry = { path: string; details: Stats; contents?: Promise<Buffer> };
+const checkingEntries = new WeakMap<ProjectSearchMatch, Promise<CheckedEntry | null>>();
+
+function checkEntry(root: string, entry: ProjectSearchMatch, directories: Map<string, Promise<boolean>>): Promise<CheckedEntry | null> {
+	const pending = checkingEntries.get(entry);
+	if (pending) return pending;
+	const path = join(root, entry.path);
+	const check = lstat(path).then(async details => {
+		if (details.isSymbolicLink() || (entry.kind === 'file' ? !details.isFile() : !details.isDirectory())) return null;
+		const directory = dirname(path);
+		let inside = directories.get(directory);
+		if (!inside) directories.set(directory, inside = realpath(directory).then(target => within(root, target)));
+		return await inside ? { path, details } : null;
+	}).finally(() => checkingEntries.delete(entry));
+	checkingEntries.set(entry, check);
+	return check;
+}
 export async function searchProjectFiles(cwd: string, request: ProjectSearchRequest): Promise<ProjectSearchPage> {
-	if (!request || typeof request !== 'object') throw new Error('搜索参数无效');
-	const terms = queryTerms(request.query, true), token = begin('files', request.requestId);
+	return runSearch('files', request, token => scanProject(cwd, request, token, true));
+}
+async function scanProject(cwd: string, request: ProjectSearchRequest, token: SearchToken<ProjectSearchPage>, paginate: boolean): Promise<ProjectSearchPage> {
+	const { terms } = token;
 	if (typeof cwd !== 'string' || !cwd || !isAbsolute(cwd)) throw new Error('请先打开工作区');
 	if (request.mode !== undefined && !['path', 'content'].includes(request.mode)) throw new Error('文件搜索模式无效');
 	if (request.caseSensitive !== undefined && typeof request.caseSensitive !== 'boolean') throw new Error('大小写选项无效');
 	const rules = request.rules ? validateProjectSearchRules(request.rules) : getProjectSearchRules(cwd);
-	const root = await realpath(cwd), key = digest([root, { ...request, cursor: undefined, requestId: undefined, limit: undefined, refresh: undefined }, rules]);
-	if (!(await stat(root)).isDirectory()) throw new Error('工作区不是文件夹');
 	const diagnostics = { elapsedMs: 0, filesRead: 0, bytesRead: 0, indexed: 0 };
 	const cancelled = (): ProjectSearchPage => ({ files: [], total: 0, truncated: true, cancelled: true, ignoredDirectories: rules.ignoredDirectories, rules,
-		skipReasons: { binary: 0, large: 0, unreadable: 0, ignored: 0 }, diagnostics });
+		skipReasons: { binary: 0, large: 0, unreadable: 0, ignored: 0 }, diagnostics: { ...diagnostics, elapsedMs: Date.now() - token.started } });
+	token.cancelledPage = cancelled;
+	if (token.cancelled()) return cancelled();
+	const root = await realpath(cwd), key = digest([root, { ...request, cursor: undefined, requestId: undefined, limit: undefined, refresh: undefined }, rules]);
+	if (!(await stat(root)).isDirectory()) throw new Error('工作区不是文件夹');
 	if (token.cancelled()) return cancelled();
 	if (request.cursor) {
-		const result = page<ProjectSearchMatch>(key, [], {}, request.cursor, request.limit);
+		const result = page<ProjectSearchMatch>(key, [], {}, request);
 		return { ...result.extra, files: result.results, nextCursor: result.nextCursor, total: result.total, truncated: !!result.nextCursor || !!result.extra.truncated, diagnostics } as ProjectSearchPage;
 	}
-	const cache = await enumerateProject(root, rules, !!request.refresh, token.stopped);
+	const cache = await projectListing(root, rules, !!request.refresh, token.stopped);
+	if (token.cancelled()) return cancelled();
 	token.reserve(MIN_CHECK_TIME);
 	const skipReasons = { binary: 0, large: 0, unreadable: cache.unreadable, ignored: cache.ignored }, results: ProjectSearchMatch[] = [];
 	let truncated = cache.truncated;
-	const included = rules.include.map(globMatcher);
+	const included = globFilter(rules.include);
 	const pathTerms = terms.map(term => literalSearchPattern(term.replace(/\\/g, '/'), request.caseSensitive));
 	const content = request.mode === 'content' && terms.length ? literalSearchPattern(request.query, request.caseSensitive) : null;
 	// An entry that is not a link itself resolves inside the root exactly when its
 	// directory does, so one realpath per directory covers all of its matches.
 	const directories = new Map<string, Promise<boolean>>();
-	const detailsOf = async (entry: ProjectSearchMatch) => {
-		const path = join(root, entry.path), details = await lstat(path);
-		if (details.isSymbolicLink() || entry.kind === 'file' && !details.isFile()) return null;
-		const directory = dirname(path);
-		let inside = directories.get(directory);
-		if (!inside) directories.set(directory, inside = realpath(directory).then((target) => within(root, target)));
-		return await inside ? { path, details } : null;
-	};
+	let scanBytes = 0;
 	const candidates: ProjectSearchMatch[] = [];
-	for (const entry of cache.files) {
+	// A warm cache can filter thousands of paths without any I/O. Give IPC a
+	// chance to deliver cancellation even when every candidate is rejected.
+	let nextYield = performance.now() + FILTER_SLICE_MS;
+	for (let i = 0; i < cache.files.length; i++) {
+		if (i > 0 && (i % 512 === 0 || performance.now() >= nextYield)) {
+			await setImmediate();
+			if (token.cancelled()) return cancelled();
+			if (token.stopped()) { truncated = true; break; }
+			nextYield = performance.now() + FILTER_SLICE_MS;
+		}
+		const entry = cache.files[i]!;
 		if (entry.kind === 'directory' && (!request.includeDirectories || request.mode === 'content')) continue;
-		if (included.length && !included.some((matches) => matches(entry.path))) { skipReasons.ignored++; continue; }
+		if (included && !included(entry.path)) { skipReasons.ignored++; continue; }
 		diagnostics.indexed++;
 		if (request.mode !== 'content' && !pathTerms.every(term => entry.path.search(term) >= 0)) continue;
 		candidates.push(entry);
@@ -489,20 +639,24 @@ export async function searchProjectFiles(cwd: string, request: ProjectSearchRequ
 		if (token.stopped()) { truncated = true; break; }
 		const checked = await Promise.all(candidates.slice(start, start + VERIFY_BATCH).map(async (entry) => {
 			try {
-				const found = await detailsOf(entry);
+				const found = await checkEntry(root, entry, directories);
 				return found && { ...entry, ...(found.details.isFile() ? { size: found.details.size } : {}) };
 			} catch { skipReasons.unreadable++; return null; }
 		}));
 		for (const match of checked) if (match) results.push(match);
 	} else if (content) for (const entry of candidates) {
-		if (token.stopped() || diagnostics.bytesRead >= MAX_SCAN_BYTES) { truncated = true; break; }
+		if (token.stopped() || scanBytes >= MAX_SCAN_BYTES) { truncated = true; break; }
 		try {
-			const found = await detailsOf(entry);
+			const found = await checkEntry(root, entry, directories);
 			if (!found) continue;
 			const { path, details } = found;
 			if (details.size > rules.maxFileBytes) { skipReasons.large++; continue; }
-			if (diagnostics.bytesRead + details.size > MAX_SCAN_BYTES) { truncated = true; break; }
-			const bytes = await readFile(path); diagnostics.filesRead++; diagnostics.bytesRead += bytes.length;
+			if (scanBytes + details.size > MAX_SCAN_BYTES) { truncated = true; break; }
+			const shared = !!found.contents;
+			const bytes = await (found.contents ??= readFile(path));
+			scanBytes += bytes.length;
+			if (!shared) { diagnostics.filesRead++; diagnostics.bytesRead += bytes.length; }
+			if (token.cancelled()) return cancelled();
 			if (bytes.includes(0)) { skipReasons.binary++; continue; }
 			let text: string;
 			try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { skipReasons.binary++; continue; }
@@ -536,16 +690,18 @@ export async function searchProjectFiles(cwd: string, request: ProjectSearchRequ
 	truncated ||= token.stopped();
 	const skipped = skipReasons.binary + skipReasons.large + skipReasons.unreadable;
 	const extra = { truncated, skipped, ignoredDirectories: rules.ignoredDirectories, rules, skipReasons };
-	const result = page(key, results, extra, undefined, request.limit);
-	return { ...extra, files: result.results, total: result.total, nextCursor: result.nextCursor, truncated: truncated || !!result.nextCursor, diagnostics: { ...diagnostics, elapsedMs: Date.now() - token.started } };
+	const result = page(key, results, extra, request, paginate);
+	return { ...extra, files: result.results, total: result.total, nextCursor: result.nextCursor, truncated: truncated || result.total > result.results.length, diagnostics: { ...diagnostics, elapsedMs: Date.now() - token.started } };
 }
 
 export async function searchSessions(root: string, workspaces: string[], query: string, branchHeads: Record<string, string | null> = {}) {
-	const result = await searchSessionsPage(root, workspaces, { query }, {}, branchHeads);
+	const request = { query };
+	const result = await runSearch<SessionSearchPage>('sessions', request, token => scanSessions(root, workspaces, request, token, false, {}, branchHeads));
 	return { sessions: result.sessions.map(({ resultId: _id, branchLeafId: _branch, ...item }) => item), truncated: result.truncated, ...(result.skipped ? { skipped: result.skipped } : {}) };
 }
 export async function searchWorkspaceFiles(cwd: string, query: string, options?: { includeDirectories?: boolean }) {
 	if (options !== undefined && (!options || typeof options !== 'object' || Array.isArray(options) || Object.keys(options).some((key) => key !== 'includeDirectories') || options.includeDirectories !== undefined && typeof options.includeDirectories !== 'boolean')) throw new Error('文件搜索选项无效');
-	const result = await searchProjectFiles(cwd, { query, ...options });
+	const request = { query, ...options };
+	const result = await runSearch<ProjectSearchPage>('files', request, token => scanProject(cwd, request, token, false));
 	return { files: result.files.map(({ resultId: _id, ...item }) => item), truncated: result.truncated, ...(result.skipped ? { skipped: result.skipped } : {}), ignoredDirectories: result.ignoredDirectories };
 }

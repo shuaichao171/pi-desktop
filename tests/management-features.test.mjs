@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile, utimes } from 'node:fs/promises';
-import { createRequire, registerHooks } from 'node:module';
+import fs from 'node:fs/promises';
+import { createRequire, registerHooks, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -32,6 +33,43 @@ test('diagnostics rotate before appending and bound export with a skipped-file m
   assert.equal((await readFile(join(root, 'events.1.jsonl'))).length, 512 * 1024);
   assert.ok((await readFile(join(root, 'events.jsonl'))).length < 1024);
   await assert.rejects(readFile(join(root, 'events.8.jsonl')), { code: 'ENOENT' });
+});
+
+test('diagnostics batch bursts, keep complete ordered lines across rotation and isolate an archive from later writes', async t => {
+  const root = await fixture(t), service = new DiagnosticsService(root);
+  const append = t.mock.method(fs, 'appendFile');
+  syncBuiltinESMExports();
+  t.after(() => { append.mock.restore(); syncBuiltinESMExports(); });
+  const emit = requestId => service.record({ stage: 'rpc', action: 'getSnapshot', outcome: 'success', requestId });
+  for (let id = 0; id < 6_000; id++) emit(id);
+  const output = join(root, 'during.zip');
+  const archived = service.archive(output, 1, { app: 'test' });
+  for (let id = 6_000; id < 6_100; id++) emit(id);
+  await service.flush();
+  assert.equal((await archived).entries, 6_000);
+  const ids = [];
+  for (const name of ['events.1.jsonl', 'events.jsonl']) {
+    const data = await readFile(join(root, name), 'utf8');
+    assert.ok(Buffer.byteLength(data) <= 512 * 1024);
+    assert.ok(data.endsWith('\n'));
+    for (const line of data.trimEnd().split('\n')) ids.push(JSON.parse(line).requestId);
+  }
+  assert.deepEqual(ids, Array.from({ length: 6_100 }, (_, i) => i));
+  assert.ok(append.mock.callCount() < 50, `used ${append.mock.callCount()} appends`);
+});
+
+test('diagnostic export keeps the latest failure when the retained logs exceed the archive budget', async t => {
+  const root = await fixture(t), service = new DiagnosticsService(root);
+  const line = JSON.stringify({ time: new Date().toISOString(), stage: 'rpc', action: 'test', outcome: 'success' }) + '\n';
+  const full = line.repeat(Math.floor(512 * 1024 / line.length));
+  for (let i = 1; i <= 8; i++) await writeFile(join(root, 'events.' + i + '.jsonl'), full);
+  for (let id = 0; id < 100; id++) service.record({ stage: 'host', action: 'recent', outcome: 'failure', requestId: id });
+  const output = join(root, 'recent.zip');
+  const result = await service.archive(output, 7, { app: 'test' });
+  const files = unzipSync(await readFile(output));
+  assert.ok(files['events.jsonl'], 'the active file should have first claim on the export budget');
+  assert.equal(JSON.parse(strFromU8(files['events.jsonl']).split('\n').at(-1)).requestId, 99);
+  assert.ok(result.skipped.some(note => note.startsWith('events.8.jsonl')));
 });
 
 test('renderer diagnostics retain correlation and timing in exported archives while filtering arbitrary payloads twice', async t => {

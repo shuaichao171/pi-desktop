@@ -1759,23 +1759,19 @@ export function applyRemoteAgentEvent(snapshot: AgentSnapshot | null, envelope: 
         ],
       };
     case 'assistant-delta':
-      return {
-        ...snapshot,
-        sequence,
-        messages: snapshot.messages.map((m) =>
-          m.id === event.id ? { ...m, text: m.text + event.delta, status: 'streaming' } : m,
-        ),
-      };
-    case 'assistant-thinking':
-      return {
-        ...snapshot,
-        sequence,
-        messages: snapshot.messages.map((m) =>
-          m.id === event.id && m.status === 'streaming'
-            ? { ...m, thinking: event.thinking, thinkingStatus: event.thinkingStatus, thinkingTruncated: event.thinkingTruncated }
-            : m,
-        ),
-      };
+    case 'assistant-thinking': {
+      // A notice may follow the active reply. Ignore late tokens after completion
+      // or a host error, but still acknowledge their sequence during replay.
+      let index = snapshot.messages.length - 1;
+      while (index >= 0 && snapshot.messages[index]!.id !== event.id) index--;
+      const message = snapshot.messages[index];
+      if (message?.role !== 'assistant' || message.status !== 'streaming') return { ...snapshot, sequence };
+      const messages = snapshot.messages.slice();
+      messages[index] = event.type === 'assistant-delta'
+        ? { ...message, text: message.text + event.delta }
+        : { ...message, thinking: event.thinking, thinkingStatus: event.thinkingStatus, thinkingTruncated: event.thinkingTruncated };
+      return { ...snapshot, sequence, messages };
+    }
     case 'assistant-end':
       return {
         ...snapshot,

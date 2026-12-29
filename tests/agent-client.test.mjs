@@ -190,6 +190,122 @@ test('events and snapshots keep increasing sequence numbers after a host crash',
   await client.dispose();
 });
 
+test('bad snapshots in a burst settle their callers and never poison the next host sequence', async t => {
+  const host = createHost();
+  const client = new AgentHostClient({});
+  t.after(() => client.dispose());
+  const failures = [null, undefined, {}, { sequence: -1 }, { sequence: '1' }, { sequence: NaN }];
+  const results = [];
+  for (let i = 0; i < 256; i++) {
+    client.call(i % 2 ? 'getRemoteSnapshot' : 'getSnapshot').then(
+      snapshot => results.push(snapshot.sequence), error => results.push(error));
+  }
+  host.emit('message', { kind: 'ready' });
+  await settle();
+  for (const call of [...host.messages].reverse()) {
+    const bad = (call.id - 1) % 8;
+    const value = bad < failures.length ? failures[bad] : { sequence: 10 };
+    host.emit('message', { kind: 'reply', id: call.id, value });
+  }
+  await settle();
+  assert.equal(client.pending.size, 0);
+  assert.equal(results.length, 256, 'even a null snapshot must settle the promise');
+  assert.equal(results.filter(value => value instanceof Error).length, 192);
+  assert.equal(results.filter(value => value === 10).length, 64);
+  host.emit('message', { kind: 'event', envelope: { sequence: NaN, event: { type: 'status', status: 'idle' } } });
+  host.emit('message', { kind: 'remote-event', envelope: { sequence: Infinity, event: { type: 'status', status: 'idle' } } });
+  host.emit('exit', 1);
+  const next = createHost();
+  for (const method of ['getSnapshot', 'getRemoteSnapshot']) {
+    const { result } = await startCall(client, next, method);
+    next.emit('message', { kind: 'reply', id: next.messages.at(-1).id, value: { sequence: 0 } });
+    assert.equal((await result).sequence, 12);
+  }
+});
+
+test('malformed error text cannot strand an RPC or interrupt host exit cleanup', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const host = createHost();
+  const client = new AgentHostClient({});
+  t.after(() => client.dispose());
+  const errors = [];
+  for (const method of ['abort', 'getSnapshot', 'getRemoteSnapshot']) {
+    client.call(method).catch(error => errors.push(error.message));
+  }
+  host.emit('message', { kind: 'ready' });
+  await settle();
+  // This is a valid structured-clone payload, but Error(message) would throw.
+  const malformed = structuredClone({ toString: null });
+  host.emit('message', { kind: 'error', id: host.messages[0].id, message: malformed });
+  host.emit('message', { kind: 'error', id: host.messages[1].id, message: 'ordinary error' });
+  host.emit('message', { kind: 'fatal', message: malformed });
+  host.emit('exit', 1);
+  await settle();
+  assert.deepEqual(errors, ['Pi agent returned an invalid error', 'ordinary error', 'Pi agent process exited (code 1)']);
+  assert.equal(client.pending.size, 0);
+});
+
+test('an older remote snapshot cannot change the active workspace after navigation', async t => {
+  const host = createHost();
+  const client = new AgentHostClient({});
+  t.after(() => client.dispose());
+  const { result } = await startCall(client, host, 'getRemoteSnapshot');
+  host.emit('message', { kind: 'remote-event', envelope: { sequence: 2, event: { type: 'ready', cwd: '/latest' } } });
+  host.emit('message', { kind: 'reply', id: host.messages.at(-1).id, value: { sequence: 1, cwd: '/previous' } });
+  assert.equal((await result).sequence, 1, 'the caller can compare the original snapshot sequence');
+  assert.equal(client.remoteCwd, '/latest');
+});
+
+test('one closing subscriber cannot prevent event delivery or crash recovery for other windows', async () => {
+  const host = createHost();
+  let restarts = 0;
+  const client = new AgentHostClient({ onHostCrash() { restarts++; } });
+  const seen = [], remote = [], background = [];
+  const closed = () => { throw new Error('window closed'); };
+  client.onEvent(closed);
+  client.onEvent(({ sequence }) => seen.push(sequence));
+  client.onRemoteEvent(closed);
+  client.onRemoteEvent(({ sequence }) => remote.push(sequence));
+  client.onBackgroundActivity(closed);
+  client.onBackgroundActivity((cwd, path) => background.push([cwd, path]));
+  const { result } = await startCall(client, host, 'getSnapshot');
+  host.emit('message', { kind: 'reply', id: host.messages.at(-1).id, value: { sequence: 0 } });
+  await result;
+  host.emit('message', { kind: 'background-activity', cwd: '/test', path: '/session' });
+  for (const kind of ['event', 'remote-event']) {
+    host.emit('message', { kind, envelope: { sequence: 1, event: { type: 'status', status: 'busy' } } });
+  }
+  host.emit('exit', 1);
+  assert.deepEqual(seen, [1, 2, 3]);
+  assert.deepEqual(remote, [1, 2, 3]);
+  assert.deepEqual(background, [['/test', '/session']]);
+  assert.equal(restarts, 1);
+  await client.dispose();
+});
+
+test('a silent startup fails all waiters on time even if kill fails and no exit arrives', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const host = createHost();
+  const client = new AgentHostClient({});
+  host.kill = () => { host.kills++; return false; };
+  const errors = [];
+  for (let i = 0; i < 100; i++) client.call('getSnapshot').catch(error => errors.push(error));
+  t.mock.timers.tick(60_000);
+  await settle();
+  assert.equal(errors.length, 100);
+  assert.ok(errors.every(error => /timed out|超时/i.test(error.message)));
+  assert.equal(host.kills, 1);
+  host.emit('message', { kind: 'ready' });
+  await assert.rejects(client.call('getSnapshot'), /timed out|超时/i);
+  assert.equal(host.messages.length, 0, 'no request can slip through a late ready');
+  host.emit('exit', 1);
+  const next = createHost();
+  const { result } = await startCall(client, next, 'getSnapshot');
+  next.emit('message', { kind: 'reply', id: next.messages.at(-1).id, value: { sequence: 0 } });
+  await result;
+  await client.dispose();
+});
+
 test('an old host dialog cannot remove a new host dialog with the same request id', async () => {
   let finishOld;
   let finishNew;

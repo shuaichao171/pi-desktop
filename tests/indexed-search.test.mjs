@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { cancelDataSearch, getProjectSearchRules, piSessionDirectory, readSessionPreview, rebuildSearchIndex, searchProjectFiles, searchSessionsPage, searchWorkspaceFiles, setProjectSearchRules } from '../packages/desktop/src/main/indexedSearch.ts';
+import { readSessionForIndex } from '../packages/desktop/src/main/searchService.ts';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'pi-indexed-search-')), sessionsRoot = join(root, 'sessions'), cwd = join(root, 'project');
@@ -75,6 +76,8 @@ test('upgrading the search budget refreshes only previously clipped histories', 
   await searchSessionsPage(f.sessionsRoot, [f.cwd], request);
   const path = join(f.sessionsRoot, '.desktop-search-v1.json');
   const old = JSON.parse(await readFile(path, 'utf8'));
+  old.version = 1;
+  for (const [file, entry] of old.entries) entry.parsed = await readSessionForIndex(file, f.cwd, () => false);
   delete old.keepsRecentText;
   await writeFile(path, JSON.stringify(old));
   const restarted = await import('../packages/desktop/src/main/indexedSearch.ts?old-budget');
@@ -83,6 +86,44 @@ test('upgrading the search budget refreshes only previously clipped histories', 
   assert.equal(cold.diagnostics.filesRead, 1);
   const warm = await import('../packages/desktop/src/main/indexedSearch.ts?recent-budget');
   assert.equal((await warm.searchSessionsPage(f.sessionsRoot, [f.cwd], request)).diagnostics.filesRead, 0);
+});
+
+test('the disk index stores each long body once and restores both branches without reopening transcripts', async t => {
+  const f = await fixture(t);
+  const path = await session(f, 'compact', [
+    message('q', null, 'opening question'),
+    message('other', 'q', 'earlier ' + 'a'.repeat(180_000)),
+    message('active', 'q', 'current ' + 'b'.repeat(180_000)),
+  ]);
+  const original = await readFile(path, 'utf8');
+  await session(f, 'unchanged', [message('q', null, 'another session')]);
+  await searchSessionsPage(f.sessionsRoot, [f.cwd], { query: 'earlier', otherBranches: true });
+  const file = join(f.sessionsRoot, '.desktop-search-v1.json');
+  const serialized = await readFile(file, 'utf8');
+  assert.ok(serialized.length < original.length * 1.1, 'the branch lists must not duplicate node text');
+  const restarted = await import('../packages/desktop/src/main/indexedSearch.ts?compact');
+  const read = (query, heads = {}) => restarted.searchSessionsPage(f.sessionsRoot, [f.cwd], { query, otherBranches: true }, {}, heads);
+  for (const [query, heads, id, other] of [
+    ['current', {}, 'active', false], ['earlier', {}, 'other', true],
+    ['current', { [path]: 'other' }, 'active', true], ['earlier', { [path]: 'other' }, 'other', false],
+  ]) {
+    const result = await read(query, heads);
+    assert.equal(result.diagnostics.filesRead, 0);
+    assert.equal(result.total, 1);
+    assert.equal(result.sessions[0].branchLeafId, id);
+    assert.equal(result.sessions[0].messageId, id);
+    assert.equal(Boolean(result.sessions[0].otherBranch), other);
+  }
+  assert.match((await restarted.readSessionPreview(f.sessionsRoot, f.cwd, path, 'other')).lastUser, /^earlier/);
+  const corrupt = JSON.parse(serialized);
+  corrupt.entries.find(([key]) => key === path)[1].parsed.nodes[1][1].message.role = 'invalid';
+  await writeFile(file, JSON.stringify(corrupt));
+  const recovered = await import('../packages/desktop/src/main/indexedSearch.ts?invalid-node');
+  const result = await recovered.searchSessionsPage(f.sessionsRoot, [f.cwd], { query: 'current' });
+  assert.equal(result.diagnostics.filesRead, 1, 'only the damaged tree is re-read');
+  assert.equal(result.diagnostics.indexed, 2);
+  assert.equal(result.total, 1);
+  assert.equal(await readFile(path, 'utf8'), original);
 });
 
 test('a later empty message does not hide the last visible answer in a cached sidebar preview', async t => {
@@ -105,7 +146,7 @@ test('long histories keep their opening question and latest turns searchable wit
   assert.equal(result.truncated, true);
   assert.deepEqual(await readSessionPreview(f.sessionsRoot, f.cwd, path), { lastUser: 'newest question' });
   const index = JSON.parse(await readFile(join(f.sessionsRoot, '.desktop-search-v1.json'), 'utf8'));
-  const texts = index.entries[0][1].parsed.messages;
+  const texts = index.entries[0][1].parsed.nodes.flatMap(([, node]) => node.message ? [node.message] : []);
   assert.ok(texts.reduce((n, item) => n + item.text.length, 0) <= 4 * 1024 * 1024);
 });
 
@@ -189,6 +230,30 @@ test('single-page lookups do not evict another search dialog’s pagination snap
   assert.deepEqual([first.sessions[0].id, second.sessions[0].id].sort(), ['one', 'two']);
 });
 
+test('cancelled searches and non-paging file pickers release their results without evicting an open dialog', async t => {
+  const f = await fixture(t);
+  for (let i = 0; i < 82; i++) await writeFile(join(f.cwd, 'entry-' + i + '.txt'), 'text');
+  const open = { query: 'entry-', limit: 2, requestId: crypto.randomUUID() };
+  const first = await searchProjectFiles(f.cwd, open);
+  for (let i = 0; i < 24; i++) {
+    const requestId = crypto.randomUUID();
+    const discarded = await searchProjectFiles(f.cwd, { ...open, requestId });
+    cancelDataSearch(requestId);
+    assert.ok(discarded.nextCursor);
+  }
+  const second = await searchProjectFiles(f.cwd, { ...open, cursor: first.nextCursor });
+  assert.equal(second.total, 82);
+  for (let i = 0; i < 24; i++) {
+    const picker = await searchWorkspaceFiles(f.cwd, 'entry-');
+    assert.equal(picker.files.length, 80);
+    assert.equal(picker.truncated, true);
+  }
+  const third = await searchProjectFiles(f.cwd, { ...open, cursor: second.nextCursor });
+  assert.equal(new Set([...first.files, ...second.files, ...third.files].map(file => file.path)).size, 6);
+  cancelDataSearch(open.requestId);
+  await assert.rejects(searchProjectFiles(f.cwd, { query: open.query, cursor: third.nextCursor }), /过期/);
+});
+
 test('running automation sessions are excluded before reads, totals and paging; changes invalidate an old cursor', async t => {
   const f = await fixture(t), paths = [];
   for (let index = 0; index < 4; index++) paths.push(await session(f, `run-${index}`, [message('m', null, 'needle')]));
@@ -228,6 +293,21 @@ test('file search locates literal matches in the original text across Unicode an
   assert.deepEqual(locations(await search('needle [x.]', true)), [[2, 8]]);
   assert.deepEqual(locations(await search('Σ')), [[4, 1]]);
   assert.equal((await search('needle [xX]')).total, 0);
+});
+
+test('literal glob prefixes and suffixes preserve optional globstar directories and case folding', async t => {
+  const f = await fixture(t);
+  await mkdir(join(f.cwd, 'Src'));
+  for (const path of ['Notes.MD', 'Src/notes.MD', 'Src/data.ts', 'other.txt']) await writeFile(join(f.cwd, path), '');
+  const matching = async (...include) => {
+    const rules = { ...getProjectSearchRules(f.cwd), include };
+    const page = await searchProjectFiles(f.cwd, { query: '', rules });
+    return page.files.map(item => item.path).sort();
+  };
+  assert.deepEqual(await matching('**/notes.md'), ['Notes.MD', 'Src/notes.MD']);
+  assert.deepEqual(await matching('src/**/data.ts'), ['Src/data.ts']);
+  assert.deepEqual(await matching('SRC/n?tes.md', 'other.txt'), ['Src/notes.MD', 'other.txt']);
+  assert.deepEqual(await matching('src/*.ts'), ['Src/data.ts']);
 });
 
 test('overlapping first searches share one index load instead of parsing every session again', async t => {

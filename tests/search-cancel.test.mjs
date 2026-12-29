@@ -11,7 +11,20 @@ registerHooks({
     if (specifier === 'node:fs/promises' && ['/searchService.ts', '/indexedSearch.ts'].some(path => context.parentURL?.endsWith(path))) {
       const code = `
         const fs = globalThis.__searchFileSystem;
-        export const { stat, readFile } = fs;
+        export async function stat(path) {
+          const details = await fs.stat(path);
+          const probe = globalThis.__projectSearchProbe;
+          if (probe && path === probe.root && probe.remaining > 0) {
+            if (--probe.remaining === 0) probe.ready.resolve();
+            await probe.ready.promise;
+          }
+          return details;
+        }
+        export function readFile(path, ...args) {
+          const probe = globalThis.__projectSearchProbe;
+          if (probe) probe.reads++;
+          return fs.readFile(path, ...args);
+        }
         export async function open(path, ...args) {
           if (path === globalThis.__sharedSearchRead?.path) {
             globalThis.__sharedSearchRead.started.resolve();
@@ -22,12 +35,26 @@ registerHooks({
         export async function lstat(path) {
           if (path === globalThis.__failSearchEntry) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
           const details = await fs.lstat(path);
+          const probe = globalThis.__projectSearchProbe;
+          if (probe?.onValidated && path === probe.root) setImmediate(probe.onValidated);
           const read = globalThis.__sharedSearchRead;
           if (path === read?.path && ++read.checks === 2) setImmediate(() => read.joined.resolve());
           return details;
         }
         export async function opendir(path) {
           if (path === globalThis.__failSearchDirectory) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+          const probe = globalThis.__projectSearchProbe;
+          if (probe) {
+            probe.opens++;
+            probe.onOpen?.();
+            if (probe.entries) return probe.entries;
+            if (probe.pause && probe.opens === 1) {
+              const entries = await fs.readdir(path, { withFileTypes: true });
+              probe.started.resolve();
+              await probe.pause.promise;
+              return entries;
+            }
+          }
           return fs.opendir(path);
         }
         export async function realpath(path) {
@@ -43,6 +70,125 @@ registerHooks({
     }
     return nextResolve(specifier, context);
   },
+});
+
+test('filtering a warm listing yields to cancellation even when no file passes the include rules', async t => {
+  const { searchProjectFiles, getProjectSearchRules, cancelDataSearch } = await import('../packages/desktop/src/main/indexedSearch.ts');
+  const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'pi-filter-cancel-')));
+  const entries = Array.from({ length: 1_024 }, (_, i) => ({
+    name: 'source-' + i + '.txt', isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false,
+  }));
+  const probe = globalThis.__projectSearchProbe = { root, entries, opens: 0 };
+  t.after(async () => {
+    delete globalThis.__projectSearchProbe;
+    await fs.rmdir(root);
+  });
+  const rules = { ...getProjectSearchRules(root), include: ['**/missing-*.txt'] };
+  const warm = await searchProjectFiles(root, { query: '', rules });
+  assert.equal(warm.skipReasons.ignored, entries.length);
+  const requestId = crypto.randomUUID();
+  probe.onValidated = () => cancelDataSearch(requestId);
+  const page = await searchProjectFiles(root, { query: '', rules, requestId });
+  assert.equal(page.cancelled, true);
+  assert.equal(probe.opens, 1);
+});
+
+test('a cancellation burst cannot revive an in-flight file or session search', async t => {
+  const { searchProjectFiles, searchSessionsPage, cancelDataSearch } = await import('../packages/desktop/src/main/indexedSearch.ts');
+  const root = await fs.mkdtemp(join(tmpdir(), 'pi-cancel-burst-'));
+  t.after(() => fs.rm(root, { recursive: true }));
+  const requestId = crypto.randomUUID();
+  const sessions = searchSessionsPage(root, [root], { requestId, query: '' });
+  const files = searchProjectFiles(root, { requestId, query: '' });
+  cancelDataSearch(requestId);
+  for (let i = 0; i < 1_100; i++) cancelDataSearch('burst-' + i);
+  assert.deepEqual((await Promise.all([sessions, files])).map(result => result.cancelled), [true, true]);
+});
+
+test('a refresh does not join or get overwritten by an older walk with the same directory timestamp', async t => {
+  const { searchProjectFiles } = await import('../packages/desktop/src/main/indexedSearch.ts');
+  const root = await fs.mkdtemp(join(tmpdir(), 'pi-refresh-race-'));
+  const probe = globalThis.__projectSearchProbe = { opens: 0, started: Promise.withResolvers(), pause: Promise.withResolvers() };
+  t.after(async () => {
+    probe.pause.resolve();
+    delete globalThis.__projectSearchProbe;
+    await fs.rm(root, { recursive: true });
+  });
+  const query = (refresh = false) => searchProjectFiles(root, { requestId: crypto.randomUUID(), query: 'text', refresh });
+  await fs.writeFile(join(root, 'text-1'), '');
+  await fs.utimes(root, 1700000000, 1700000000);
+  const old = query();
+  await probe.started.promise;
+  await fs.writeFile(join(root, 'text-2'), '');
+  await fs.utimes(root, 1700000000, 1700000000);
+  const fresh = await query(true);
+  assert.equal(fresh.total, 2);
+  probe.pause.resolve();
+  assert.equal((await old).total, 1);
+  assert.equal((await query()).total, 2);
+  assert.equal(probe.opens, 2);
+});
+
+test('concurrent project queries share directory and file reads while matching and cancelling independently', async t => {
+  const { searchProjectFiles, cancelDataSearch } = await import('../packages/desktop/src/main/indexedSearch.ts');
+  const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'pi-shared-project-')));
+  t.after(async () => {
+    delete globalThis.__projectSearchProbe;
+    await fs.rm(root, { recursive: true });
+  });
+  await fs.mkdir(join(root, 'src'));
+  const files = Array.from({ length: 32 }, (_, i) => join(root, 'src', 'f-' + i + '.txt'));
+  await Promise.all(files.map((path, i) => fs.writeFile(path, i % 2 ? 'odd needle' : 'even needle')));
+  const ids = Array.from({ length: 8 }, () => crypto.randomUUID());
+  const probe = globalThis.__projectSearchProbe = {
+    root, remaining: ids.length, ready: Promise.withResolvers(), reads: 0, opens: 0,
+    onOpen: () => cancelDataSearch(ids[0]),
+  };
+  const pages = await Promise.all(ids.map((requestId, i) => searchProjectFiles(root, {
+    requestId, query: i % 2 ? 'needle' : 'odd', mode: 'content', limit: 10,
+  })));
+  assert.equal(pages[0].cancelled, true);
+  assert.equal(pages[0].total, 0);
+  for (let i = 1; i < ids.length; i++) {
+    assert.equal(pages[i].total, i % 2 ? 32 : 16);
+    assert.equal(pages[i].files.length, 10);
+    assert.ok(pages[i].nextCursor);
+  }
+  assert.equal(probe.opens, 2, 'the root and src directories were each listed once');
+  assert.equal(probe.reads, files.length);
+  assert.equal(pages.reduce((n, page) => n + page.diagnostics.filesRead, 0), files.length);
+  // No settled read is reused: an in-place edit does not update the parent mtime.
+  await fs.writeFile(files[0], 'changed');
+  const edited = await searchProjectFiles(root, { query: 'changed', mode: 'content' });
+  assert.equal(edited.total, 1);
+  assert.equal(edited.diagnostics.filesRead, files.length);
+});
+
+test('a cancelled file search returns while another reader is still waiting for the directory', async t => {
+  const { searchProjectFiles, cancelDataSearch } = await import('../packages/desktop/src/main/indexedSearch.ts');
+  const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'pi-walk-cancel-')));
+  const probe = globalThis.__projectSearchProbe = {
+    root, remaining: 2, ready: Promise.withResolvers(), opens: 0,
+    started: Promise.withResolvers(), pause: Promise.withResolvers(),
+  };
+  t.after(async () => {
+    probe.pause.resolve();
+    delete globalThis.__projectSearchProbe;
+    await fs.rm(root, { recursive: true });
+  });
+  await fs.writeFile(join(root, 'match.txt'), 'match');
+  const requestId = crypto.randomUUID();
+  const first = searchProjectFiles(root, { requestId, query: 'match' });
+  const second = searchProjectFiles(root, { requestId: crypto.randomUUID(), query: 'match' });
+  await probe.started.promise;
+  cancelDataSearch(requestId);
+  const early = await Promise.race([first, new Promise(resolve => setImmediate(resolve))]);
+  probe.pause.resolve();
+  const [cancelled, live] = await Promise.all([first, second]);
+  assert.equal(early?.cancelled, true, 'cancel must not wait for the filesystem');
+  assert.equal(cancelled.total, 0);
+  assert.equal(live.total, 1);
+  assert.equal(probe.opens, 1);
 });
 
 test('a cancelled dialog stops before matching a shared read that another dialog still needs', async t => {
@@ -69,8 +215,10 @@ test('a cancelled dialog stops before matching a shared read that another dialog
   const second = search(crypto.randomUUID());
   await read.joined.promise;
   cancelDataSearch(id);
+  const early = await Promise.race([first, new Promise(resolve => setImmediate(resolve))]);
   read.resume.resolve();
   const [cancelled, live] = await Promise.all([first, second]);
+  assert.equal(early?.cancelled, true, 'the other dialog may still be waiting for a large transcript');
   assert.equal(cancelled.cancelled, true);
   assert.equal(cancelled.diagnostics.indexed, 0);
   assert.equal(live.total, 1);

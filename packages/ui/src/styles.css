@@ -502,9 +502,9 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .pd-conv-rail-item[data-previewed='true'] .pd-conv-rail-line, .pd-conv-rail-item:focus-visible .pd-conv-rail-line { transform: scaleX(1); opacity: 1; color: var(--pd-text); }
 .pd-conv-rail-item:focus-visible .pd-conv-rail-line { opacity: 1; }
 .pd-conv-rail-item[aria-current='true'] .pd-conv-rail-line { color: var(--pd-text); opacity: 0.75; }
-.pd-conv-rail-item:has(+ .pd-conv-rail-item[data-previewed='true']) .pd-conv-rail-line, .pd-conv-rail-item[data-previewed='true'] + .pd-conv-rail-item .pd-conv-rail-line { transform: scaleX(0.7); opacity: 0.8; }
-.pd-conv-rail-item:has(+ .pd-conv-rail-item + .pd-conv-rail-item[data-previewed='true']) .pd-conv-rail-line, .pd-conv-rail-item[data-previewed='true'] + .pd-conv-rail-item + .pd-conv-rail-item .pd-conv-rail-line { transform: scaleX(0.45); opacity: 0.7; }
-.pd-conv-rail-item:has(+ .pd-conv-rail-item + .pd-conv-rail-item + .pd-conv-rail-item[data-previewed='true']) .pd-conv-rail-line, .pd-conv-rail-item[data-previewed='true'] + .pd-conv-rail-item + .pd-conv-rail-item + .pd-conv-rail-item .pd-conv-rail-line { transform: scaleX(0.3); opacity: 0.6; }
+.pd-conv-rail-item[data-preview-distance='1'] .pd-conv-rail-line { transform: scaleX(0.7); opacity: 0.8; }
+.pd-conv-rail-item[data-preview-distance='2'] .pd-conv-rail-line { transform: scaleX(0.45); opacity: 0.7; }
+.pd-conv-rail-item[data-preview-distance='3'] .pd-conv-rail-line { transform: scaleX(0.3); opacity: 0.6; }
 @media (prefers-reduced-motion: reduce) { .pd-conv-rail-line { transition: none; } }
 .pd-conv-rail-preview { position: fixed; z-index: var(--pd-z-floating-preview); width: 320px; max-width: calc(100vw - 16px); padding: 8px 11px; border: 1px solid var(--pd-border); border-radius: var(--pd-radius-lg); background: var(--pd-surface-raised); box-shadow: 0 10px 32px rgba(0, 0, 0, 0.32); color: var(--pd-text); font-size: var(--pd-font-base); line-height: 1.45; pointer-events: none; animation: pd-rail-preview-in 130ms cubic-bezier(.23, 1, .32, 1); }
 .pd-conv-rail-preview-title { font-weight: var(--pd-weight-medium); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
