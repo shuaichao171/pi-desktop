@@ -12,7 +12,7 @@ import { readSessionContext, readSessionPreview, searchSessions, searchWorkspace
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ProjectTrustDecision } from '@pidesktop/agent';
 import type { UiExtensionDialogRequest, UiExtensionDialogResponse } from '@pidesktop/shared';
-import { createAgentHostMethods, invokeAgentHostMethod, type AgentHostToMain, type MainToAgentHost } from './agentHostProtocol';
+import { agentHostErrorMessage, createAgentHostMethods, invokeAgentHostMethod, type AgentHostToMain, type MainToAgentHost } from './agentHostProtocol';
 
 const parent = process.parentPort;
 if (!parent) throw new Error('Pi agent host requires an Electron parent port');
@@ -36,9 +36,10 @@ function askMain<T>(
 	const id = ++nextUiRequestId;
 	return new Promise<T>((resolve, reject) => {
 		const abort = (): void => {
-			pendingUi.delete(id);
-			post({ kind: 'ui-cancel', id });
+			if (!pendingUi.delete(id)) return;
 			resolve(null as T);
+			try { post({ kind: 'ui-cancel', id }); }
+			catch { /* The parent port may already be closed during shutdown. */ }
 		};
 		pendingUi.set(id, {
 			resolve: (value) => {
@@ -51,7 +52,13 @@ function askMain<T>(
 			},
 		});
 		signal?.addEventListener('abort', abort, { once: true });
-		post({ kind: 'ui-request', id, callId: callContext.getStore(), request });
+		try {
+			post({ kind: 'ui-request', id, callId: callContext.getStore(), request });
+		} catch (error) {
+			pendingUi.delete(id);
+			signal?.removeEventListener('abort', abort);
+			reject(error);
+		}
 	});
 }
 
@@ -93,7 +100,7 @@ parent.on('message', (event) => {
 		if (!pending) return;
 		pendingUi.delete(message.id);
 		if (message.kind === 'ui-reply') pending.resolve(message.value);
-		else pending.reject(new Error(message.message));
+		else pending.reject(new Error(typeof message.message === 'string' ? message.message : 'Pi UI returned an invalid error'));
 		return;
 	}
 	if (message.kind !== 'call') return;
@@ -102,7 +109,8 @@ parent.on('message', (event) => {
 			const value = await invokeAgentHostMethod(methods, message);
 			post({ kind: 'reply', id: message.id, value });
 		} catch (error) {
-			post({ kind: 'error', id: message.id, message: error instanceof Error ? error.message : String(error) });
+			try { post({ kind: 'error', id: message.id, message: agentHostErrorMessage(error) }); }
+			catch { console.error('Pi agent could not send the RPC error to the parent process'); }
 		}
 	});
 });

@@ -125,6 +125,16 @@ export const AGENT_HOST_METHODS = [
 ] as const satisfies readonly (AgentServiceMethod | keyof SearchMethods)[];
 
 export type AgentHostMethod = (typeof AGENT_HOST_METHODS)[number];
+
+/** Errors thrown by an extension are not guaranteed to be Error instances or even coercible. */
+export function agentHostErrorMessage(error: unknown): string {
+	try {
+		const message = error instanceof Error ? error.message : String(error);
+		if (typeof message === 'string') return message;
+	} catch { /* use a serializable fallback */ }
+	return 'Pi agent operation failed';
+}
+
 type AgentMethods = Pick<AgentService, Exclude<AgentHostMethod, keyof SearchMethods>>;
 export type AgentHostImplementation = AgentMethods & SearchMethods;
 export type AgentHostService = {

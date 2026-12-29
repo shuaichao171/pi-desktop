@@ -236,6 +236,7 @@ export class AcpConversation {
 		this.permissionAbort?.abort();
 		this.codexChildren?.stop();
 		if (this.sessionId) this.connection?.notify('session/cancel', { sessionId: this.sessionId });
+		else if (this.starting) void this.connection?.close(); // No session id exists to cancel a stalled handshake.
 		// No prompt response will report this work's end: it ends now.
 		this.endUnprompted('cancelled');
 	}
@@ -538,12 +539,14 @@ export class AcpConversation {
 
 	private async startSession(): Promise<void> {
 		if (this.disposed) throw new Error('会话已关闭');
+		const generation = this.generation;
 		// Capture before session creation or replay can change the host's records.
 		const saved = this.hooks.savedSettings?.();
 		// The user may have switched the system proxy since the last start.
 		const probe = agentProxyProbeUrl(this.config);
 		const proxy = probe ? await resolveAgentSystemProxy(probe) : null;
 		if (this.disposed) throw new Error('会话已关闭');
+		if (generation !== this.generation) throw new Error('请求已取消');
 		if (this.config.id === 'antigravity') {
 			this.bootOrchestratorSettings = readAntigravityOrchestratorSettings(antigravitySettingsPath(this.config));
 		}

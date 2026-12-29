@@ -86,6 +86,25 @@ test('structured approval decisions survive the utility-process reply unchanged'
   } finally { await client.dispose(); }
 });
 
+test('an unavailable host during a dialog reply releases the dialog without unhandled rejections', async () => {
+  const host = createHost();
+  const client = new AgentHostClient({
+    requestProjectTrust: async () => ({ trusted: false, remember: false }),
+    requestExtensionDialog: async () => true,
+  });
+  const { result } = await startCall(client, host, 'prompt');
+  const call = host.messages.at(-1);
+  const post = host.postMessage;
+  host.postMessage = () => { throw new Error('port closed'); };
+  host.emit('message', { kind: 'ui-request', id: 17, callId: call.id, request: { kind: 'extension', dialog: {} } });
+  await settle();
+  assert.equal(client.activeDialogs.size, 0);
+  host.postMessage = post;
+  host.emit('message', { kind: 'reply', id: call.id, value: undefined });
+  await result;
+  await client.dispose();
+});
+
 test('unanswered RPC rejects while the Pi host remains alive for later calls', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const host = createHost();

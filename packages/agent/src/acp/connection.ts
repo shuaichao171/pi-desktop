@@ -7,6 +7,11 @@ import { mergeProcessEnv, resolveCommand, spawnResolved, withAgentSearchPath } f
 import { AcpRequestError, type JsonRpcError, type JsonRpcMessage } from './protocol.ts';
 
 const MAX_LINE_BYTES = 32 * 1024 * 1024;
+const MAX_QUEUED_INPUT = 32 * 1024 * 1024;
+const HANDSHAKE_TIMEOUT_MS = 120_000;
+const CANCEL_TIMEOUT_MS = 10_000;
+const FRAMES_PER_TURN = 512;
+const FRAME_BUDGET_MS = 5;
 const STDERR_TAIL_CHARS = 4000;
 const EXIT_DRAIN_TIMEOUT_MS = 1000;
 
@@ -27,9 +32,16 @@ export interface AcpConnectionOptions {
 
 interface Pending {
 	method: string;
+	sessionId?: string;
+	timer?: ReturnType<typeof setTimeout>;
 	resolve(value: unknown): void;
 	reject(error: Error): void;
 	cleanup(): void;
+}
+
+interface Incoming {
+	controller: AbortController;
+	timer?: ReturnType<typeof setTimeout>;
 }
 
 /**
@@ -41,13 +53,18 @@ export class AcpConnection {
 	private readonly child: ChildProcess;
 	private readonly options: AcpConnectionOptions;
 	private readonly pending = new Map<number, Pending>();
-	private readonly incoming = new Map<number | string, AbortController>();
+	private readonly incoming = new Map<number | string, Incoming>();
+	private replayProgress = 0;
 	private nextId = 0;
-	private buffer = '';
+	private partial = '';
+	private partialBytes = 0;
 	private drainScheduled = false;
 	private stderrTail = '';
 	private closed = false;
 	private closing = false;
+	private processExited = false;
+	private failed = false;
+	private shutdown?: Promise<void>;
 	private exited: Promise<void>;
 
 	private constructor(child: ChildProcess, options: AcpConnectionOptions) {
@@ -62,13 +79,17 @@ export class AcpConnection {
 		child.stderr!.on('data', (chunk: string) => {
 			this.stderrTail = (this.stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
 		});
-		child.stdin!.on('error', () => { /* surfaced through exit */ });
+		// A broken pipe does not imply that the agent will exit on its own.
+		const broken = (error: Error) => { if (!this.processExited) this.stop(error); };
+		child.stdin!.on('error', broken);
+		child.stdout!.on('error', broken);
+		child.stderr!.on('error', () => { /* Losing diagnostics does not prevent RPC. */ });
 		const finish = (code: number | null, signal: string | null, spawnError?: Error, drainExpired = false) => {
 			if (this.closed) return;
 			if (this.drainScheduled && !this.closing && !drainExpired) { setImmediate(() => finish(code, signal, spawnError)); return; }
 			this.closed = true;
 			clearTimeout(exitDrainTimer);
-			this.buffer = '';
+			this.partial = '';
 			if (drainExpired) {
 				// A descendant can keep inherited pipes open after the agent exits.
 				child.stdin?.destroy();
@@ -79,17 +100,16 @@ export class AcpConnection {
 			const reason = spawnError
 				? `Agent 启动失败：${spawnError.message}`
 				: `Agent 进程已退出（${code ?? signal ?? '未知'}）${stderr ? `：${stderr.split('\n').slice(-3).join(' ')}` : ''}`;
-			for (const pending of this.pending.values()) { pending.cleanup(); pending.reject(new Error(reason)); }
-			this.pending.clear();
-			for (const controller of this.incoming.values()) controller.abort();
-			this.incoming.clear();
-			this.options.onExit?.({ code, signal, stderr, expected: this.closing });
+			this.finishCalls(new Error(reason));
 			markExited();
+			try { this.options.onExit?.({ code, signal, stderr, expected: this.closing && !this.failed }); }
+			catch { /* A disposed observer must not interrupt process cleanup. */ }
 		};
 		child.once('error', (error) => finish(null, null, error));
 		// Preserve trailing frames, but inherited pipes must not keep requests
 		// and the session alive indefinitely after the agent process has exited.
 		child.once('exit', (code, signal) => {
+			this.processExited = true;
 			if (this.closed) return;
 			exitDrainTimer = setTimeout(() => finish(code, signal, undefined, true), EXIT_DRAIN_TIMEOUT_MS);
 		});
@@ -113,83 +133,158 @@ export class AcpConnection {
 		return new AcpConnection(child, options);
 	}
 
-	get alive(): boolean { return !this.closed; }
+	get alive(): boolean { return !this.closed && !this.closing && !this.processExited; }
 	get pid(): number | undefined { return this.child.pid; }
 
 	request<T>(method: string, params: unknown, { signal, onResult }: { signal?: AbortSignal; onResult?(value: T): void } = {}): Promise<T> {
-		if (this.closed) return Promise.reject(new Error('Agent 进程已退出'));
+		if (!this.alive) return Promise.reject(new Error('Agent 进程已退出'));
 		if (signal?.aborted) return Promise.reject(new Error('请求已取消'));
+		// Never build an unbounded stdin queue when a live child stops reading.
+		if (this.child.stdin!.writableLength >= MAX_QUEUED_INPUT) return Promise.reject(new Error('Agent 输入队列已满，请稍后重试'));
 		const id = ++this.nextId;
 		// A steer acknowledgement must be recorded before reading later updates in the same stdout chunk.
 		const commit = onResult && AsyncResource.bind(onResult);
 		return new Promise<T>((resolve, reject) => {
 			const abort = () => {
 				if (!this.pending.delete(id)) return;
+				pending.cleanup();
 				reject(new Error('请求已取消'));
 			};
-			signal?.addEventListener('abort', abort, { once: true });
-			this.pending.set(id, {
+			const sessionId = method === 'session/prompt' ? (params as { sessionId?: unknown } | null)?.sessionId : undefined;
+			const pending: Pending = {
 				method,
+				...(typeof sessionId === 'string' ? { sessionId } : {}),
 				resolve: (value) => {
 					try { commit?.(value as T); }
 					catch (error) { reject(error); return; }
 					resolve(value as T);
 				},
 				reject,
-				cleanup: () => signal?.removeEventListener('abort', abort),
-			});
-			this.write({ jsonrpc: '2.0', id, method, params });
+				cleanup: () => {
+					clearTimeout(pending.timer);
+					signal?.removeEventListener('abort', abort);
+				},
+			};
+			signal?.addEventListener('abort', abort, { once: true });
+			this.pending.set(id, pending);
+			if (method === 'initialize' || method === 'session/new' || method === 'session/load') this.watch(id, pending, false);
+			const error = this.write({ jsonrpc: '2.0', id, method, params });
+			if (error && this.pending.delete(id)) {
+				pending.cleanup();
+				reject(error);
+			}
 		});
 	}
 
-	notify(method: string, params: unknown): void {
-		if (this.closed) return;
-		this.write({ jsonrpc: '2.0', method, params });
+	/** A long prompt has no deadline. Only handshake or explicit stop can time out. */
+	private watch(id: number, pending: Pending, cancelling: boolean): void {
+		let progress = this.replayProgress;
+		const expire = () => {
+			if (this.pending.get(id) !== pending || !this.alive) return;
+			if (!cancelling && (this.incoming.size || (pending.method === 'session/load' && progress !== this.replayProgress))) {
+				// A permission question or a large, progressing replay can outlive setup.
+				progress = this.replayProgress;
+				pending.timer = setTimeout(expire, HANDSHAKE_TIMEOUT_MS);
+				return;
+			}
+			this.stop(new Error(cancelling ? 'Agent 取消响应超时' : 'Agent 初始化响应超时'));
+		};
+		pending.timer = setTimeout(expire, cancelling ? CANCEL_TIMEOUT_MS : HANDSHAKE_TIMEOUT_MS);
 	}
 
-	/** Kill the agent and every process it started. */
-	async close(): Promise<void> {
-		if (this.closed) return;
+	notify(method: string, params: unknown): void {
+		if (!this.alive) return;
+		this.write({ jsonrpc: '2.0', method, params });
+		if (method === 'session/cancel') {
+			const sessionId = (params as { sessionId?: unknown } | null)?.sessionId;
+			if (typeof sessionId !== 'string') return;
+			for (const [id, pending] of this.pending) {
+				if (pending.sessionId === sessionId && !pending.timer) this.watch(id, pending, true);
+			}
+		}
+	}
+
+	private finishCalls(reason: Error): void {
+		for (const pending of this.pending.values()) { pending.cleanup(); pending.reject(reason); }
+		this.pending.clear();
+		for (const request of this.incoming.values()) {
+			clearTimeout(request.timer);
+			request.controller.abort();
+		}
+		this.incoming.clear();
+	}
+
+	private stop(error?: Error): void {
+		if (this.closed || this.closing) return;
 		this.closing = true;
-		for (const controller of this.incoming.values()) controller.abort();
+		this.failed = !!error;
+		this.partial = '';
+		this.finishCalls(error ?? new Error('Agent 进程已退出'));
 		try { this.child.stdin?.end(); } catch { /* already closed */ }
+		if (this.processExited) return;
 		const pid = this.child.pid;
 		if (pid) killProcessTree(pid, this.child);
 		else this.child.kill();
-		await Promise.race([this.exited, new Promise((resolve) => setTimeout(resolve, 3000))]);
 	}
 
-	private write(message: JsonRpcMessage): void {
-		try { this.child.stdin!.write(`${JSON.stringify(message)}\n`); } catch { /* exit handler reports */ }
-	}
-
-	private onStdout(chunk: string): void {
-		if (this.closed || this.closing) return;
-		this.buffer += chunk;
-		if (this.buffer.length > MAX_LINE_BYTES) {
-			this.buffer = '';
-			void this.close();
-			return;
+	/** Kill the agent and every process it started, once even for concurrent close calls. */
+	close(): Promise<void> {
+		this.stop();
+		if (this.closed) return this.exited;
+		if (!this.shutdown) {
+			let timer: ReturnType<typeof setTimeout>;
+			const deadline = new Promise<void>(resolve => { timer = setTimeout(resolve, 3000); });
+			this.shutdown = Promise.race([this.exited, deadline]).finally(() => clearTimeout(timer));
 		}
-		if (!this.drainScheduled) this.drainStdout();
+		return this.shutdown;
 	}
 
-	private drainStdout(): void {
-		if (this.closed || this.closing) return;
-		let index: number;
-		while ((index = this.buffer.indexOf('\n')) >= 0) {
-			const line = this.buffer.slice(0, index).trim();
-			this.buffer = this.buffer.slice(index + 1);
-			if (!line) continue;
-			let message: JsonRpcMessage;
-			try { message = JSON.parse(line) as JsonRpcMessage; } catch { continue; /* agents may log non-JSON lines */ }
-			if (!this.dispatch(message)) continue;
-			// Let the caller bind the new session or settle the prompt before reading
-			// later frames, even if they arrived in the same stdout chunk.
+	private write(message: JsonRpcMessage): Error | undefined {
+		if (!this.alive || !this.child.stdin!.writable) return new Error('Agent 输入已关闭');
+		if (this.child.stdin!.writableLength >= MAX_QUEUED_INPUT) {
+			// Unlike a new request, a required protocol reply cannot simply be
+			// rejected locally. End a blocked connection instead of queuing forever.
+			const error = new Error('Agent 输入队列已满');
+			this.stop(error);
+			return error;
+		}
+		try { this.child.stdin!.write(JSON.stringify(message) + '\n'); }
+		catch (error) { return error instanceof Error ? error : new Error('Agent 请求写入失败'); }
+		return undefined;
+	}
+
+	private onStdout(chunk: string, start = 0): void {
+		let frames = 0;
+		const deadline = performance.now() + FRAME_BUDGET_MS;
+		while (!this.closed && !this.closing && start < chunk.length) {
+			// Scan each chunk only once. Searching the accumulated prefix after
+			// every read makes a large, fragmented tool result quadratic.
+			const end = chunk.indexOf('\n', start);
+			const part = end < 0 ? chunk.slice(start) : chunk.slice(start, end);
+			if (end < 0 || this.partialBytes > 0 || part.length * 3 > MAX_LINE_BYTES) {
+				this.partialBytes += Buffer.byteLength(part);
+				if (this.partialBytes > MAX_LINE_BYTES) {
+					this.stop(new Error('Agent 回复单行超过 32 MiB'));
+					return;
+				}
+			}
+			if (end < 0) { this.partial += part; return; }
+			const line = this.partial + part;
+			this.partial = '';
+			this.partialBytes = 0;
+			start = end + 1;
+			let message: JsonRpcMessage | undefined;
+			try { if (line) message = JSON.parse(line) as JsonRpcMessage; } catch { /* Non-JSON diagnostic line. */ }
+			const barrier = message && this.dispatch(message);
+			if (!barrier && ++frames < FRAMES_PER_TURN && (frames % 16 !== 0 || performance.now() < deadline)) continue;
+			// Let the caller bind the session before later updates. Pause the pipe
+			// while yielding so a fast producer cannot build an unbounded backlog.
+			this.child.stdout!.pause();
 			this.drainScheduled = true;
 			setImmediate(() => {
 				this.drainScheduled = false;
-				this.drainStdout();
+				this.onStdout(chunk, start);
+				if (!this.drainScheduled) this.child.stdout!.resume();
 			});
 			return;
 		}
@@ -204,19 +299,18 @@ export class AcpConnection {
 			if (!hasId) {
 				if (record.method === '$/cancel_request') {
 					const requestId = (record.params as { requestId?: unknown } | null)?.requestId;
-					if (typeof requestId === 'string' || typeof requestId === 'number') this.incoming.get(requestId)?.abort();
+					if (typeof requestId === 'string' || typeof requestId === 'number') this.cancelIncoming(requestId);
 					return false;
 				}
+				if (record.method === 'session/update') this.replayProgress++;
 				try { this.options.onNotification(record.method, record.params); } catch { /* listener errors stay local */ }
 				return false;
 			}
 			const id = record.id as number | string;
-			const controller = new AbortController();
-			this.incoming.set(id, controller);
-			void this.options.onRequest(record.method, record.params, controller.signal).then(
-				(result) => this.write({ jsonrpc: '2.0', id, result: result ?? null }),
-				(error: unknown) => this.write({ jsonrpc: '2.0', id, error: toRpcError(error) }),
-			).finally(() => { if (this.incoming.get(id) === controller) this.incoming.delete(id); });
+			if (this.incoming.has(id)) return false;
+			const request = { controller: new AbortController() };
+			this.incoming.set(id, request);
+			void this.respond(id, record.method, record.params, request);
 			return false;
 		}
 		if (!hasId || typeof record.id !== 'number') return false;
@@ -224,15 +318,47 @@ export class AcpConnection {
 		if (!pending) return false;
 		this.pending.delete(record.id);
 		pending.cleanup();
-		if (record.error) pending.reject(new AcpRequestError(record.error as JsonRpcError));
+		if (record.error) {
+			const error = record.error as JsonRpcError;
+			pending.reject(Number.isInteger(error.code) && typeof error.message === 'string'
+				? new AcpRequestError(error) : new Error('Agent 返回了无效的错误信息'));
+		}
 		else pending.resolve(record.result);
 		return pending.method === 'session/prompt' || pending.method === 'session/new' || pending.method === 'session/load';
+	}
+
+	private cancelIncoming(id: string | number): void {
+		const request = this.incoming.get(id);
+		if (!request || request.controller.signal.aborted) return;
+		// Normally the dialog returns its own cancellation result. A detached UI
+		// that never resolves must not hold the id or suspend setup indefinitely.
+		request.timer = setTimeout(() => {
+			if (this.incoming.get(id) !== request) return;
+			this.incoming.delete(id);
+			this.write({ jsonrpc: '2.0', id, error: { code: -32800, message: 'Request cancelled' } });
+		}, CANCEL_TIMEOUT_MS);
+		request.controller.abort();
+	}
+
+	private async respond(id: string | number, method: string, params: unknown, request: Incoming): Promise<void> {
+		try {
+			const result = await this.options.onRequest(method, params, request.controller.signal);
+			if (this.incoming.get(id) !== request) return;
+			const failure = this.write({ jsonrpc: '2.0', id, result: result ?? null });
+			if (failure) throw failure;
+		} catch (error) {
+			if (this.incoming.get(id) === request) this.write({ jsonrpc: '2.0', id, error: toRpcError(error) });
+		} finally {
+			clearTimeout(request.timer);
+			if (this.incoming.get(id) === request) this.incoming.delete(id);
+		}
 	}
 }
 
 function toRpcError(error: unknown): JsonRpcError {
 	if (error instanceof AcpRequestError) return { code: error.code, message: error.message };
-	const message = error instanceof Error ? error.message : String(error);
+	const message = error instanceof Error && typeof error.message === 'string' ? error.message
+		: typeof error === 'string' ? error : 'Agent 请求处理失败';
 	return { code: /not found|unknown method/i.test(message) ? -32601 : -32603, message };
 }
 

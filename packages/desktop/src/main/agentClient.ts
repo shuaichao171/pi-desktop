@@ -3,7 +3,7 @@ import { app, utilityProcess, type UtilityProcess } from 'electron';
 import { join } from 'node:path';
 import type { ProjectTrustDecision } from '@pidesktop/agent';
 import type { AgentEventEnvelope, AgentSnapshot, UiExtensionDialogRequest, UiExtensionDialogResponse, UiPiEngineSelection } from '@pidesktop/shared';
-import { createAgentHostProxy, type AgentHostMethod, type AgentHostToMain, type MainToAgentHost } from './agentHostProtocol';
+import { agentHostErrorMessage, createAgentHostProxy, type AgentHostMethod, type AgentHostToMain, type MainToAgentHost } from './agentHostProtocol';
 import { probePiEngine, readBuiltinEngineInfo } from './piEngine';
 
 export interface AgentHostUiHandlers {
@@ -289,7 +289,10 @@ export class AgentHostClient {
 				return;
 			}
 			case 'ui-request':
-				void this.handleUiRequest(host, message);
+				void this.handleUiRequest(host, message).catch(() => {
+					// The process can close its port before Electron reports 'exit'.
+					recordDiagnostic({ stage: 'host', action: 'ui.reply', outcome: 'failure' });
+				});
 				return;
 			case 'ui-cancel':
 				this.activeDialogs.get(message.id)?.controller.abort();
@@ -314,7 +317,7 @@ export class AgentHostClient {
 			}
 		} catch (error) {
 			if (this.host === host && !controller.signal.aborted) {
-				const reply: MainToAgentHost = { kind: 'ui-error', id: message.id, message: error instanceof Error ? error.message : String(error) };
+				const reply: MainToAgentHost = { kind: 'ui-error', id: message.id, message: agentHostErrorMessage(error) };
 				host.postMessage(reply);
 			}
 		} finally {
@@ -363,7 +366,7 @@ export class AgentHostClient {
 			} catch (error) {
 				this.pending.delete(id);
 				if (pending.timer) clearTimeout(pending.timer);
-				reject(error instanceof Error ? error : new Error(String(error)));
+				reject(error instanceof Error ? error : new Error(agentHostErrorMessage(error)));
 			}
 		});
 	}

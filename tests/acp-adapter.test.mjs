@@ -392,6 +392,36 @@ test('does not enable Codex steering on versions that can start a detached turn'
 	assert.equal(conversation.supportsSteering, false);
 });
 
+test('cancelling a turn during a stalled initialize releases the queue before session creation', async t => {
+	const ready = Promise.withResolvers();
+	const init = Promise.withResolvers();
+	let closes = 0;
+	t.mock.method(AcpConnection, 'start', () => ({
+		request(method) {
+			assert.equal(method, 'initialize');
+			ready.resolve();
+			return init.promise;
+		},
+		async close() {
+			closes++;
+			init.reject(new Error('closed'));
+		},
+	}));
+	const conversation = new AcpConversation(fakeConfig(), process.cwd(), null, recorder().hooks);
+	try {
+		const turn = conversation.prompt({ text: 'first' });
+		const queued = conversation.prompt({ text: 'second' });
+		await ready.promise;
+		conversation.cancel();
+		assert.equal(closes, 1);
+		assert.equal((await turn).stopReason, 'cancelled');
+		assert.equal((await queued).stopReason, 'cancelled');
+		assert.equal(conversation.busy, false);
+	} finally {
+		await conversation.dispose();
+	}
+});
+
 test('cancel also stops turns queued behind the running one; they never reach the agent', async () => {
 	const r = recorder();
 	const conversation = new AcpConversation(fakeConfig(), process.cwd(), null, r.hooks);
