@@ -112,3 +112,51 @@ test('a failed link cannot bypass a workspace switch or mask an I/O failure', as
   await assert.rejects(service.writeWorkspaceFile('switched.md', 'Draft'), /工作区已切换/);
   assert.deepEqual(await readdir(root), []);
 });
+
+test('shutdown waits for an active page write and any saves already accepted, including path resolution', async t => {
+  const { root, service } = await fixture(t, async () => { throw failure('ENOTSUP'); });
+  const open = fs.open;
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const mock = t.mock.method(fs, 'open', async (path, ...args) => {
+    const handle = await open(path, ...args);
+    if (path === join(root, 'first.md')) {
+      const write = handle.writeFile.bind(handle);
+      handle.writeFile = async content => {
+        await write(content.slice(0, 2));
+        started.resolve();
+        await resume.promise;
+        await write(content.slice(2));
+      };
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+
+  const first = service.writeWorkspaceFile('first.md', 'first draft');
+  await Promise.race([started.promise, first]);
+  const second = service.writeWorkspaceFile('second.md', 'second draft');
+  const saves = Promise.allSettled([first, second]);
+  let finished = false;
+  const closing = service.dispose().then(() => { finished = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  const early = finished;
+  resume.resolve();
+  await closing;
+  const outcomes = await saves;
+  assert.equal(early, false, 'the final path still contained a partial write');
+  assert.ok(outcomes.every(result => result.status === 'fulfilled' && result.value.saved));
+  assert.equal(await readFile(join(root, 'first.md'), 'utf8'), 'first draft');
+  assert.equal(await readFile(join(root, 'second.md'), 'utf8'), 'second draft');
+  assert.deepEqual((await readdir(root)).sort(), ['first.md', 'second.md']);
+});
+
+test('commands and saves arriving after shutdown cannot create new work', async t => {
+  const { service } = await fixture(t, async () => { throw failure('ENOTSUP'); });
+  const shutdown = service.dispose();
+  // A delayed confirmation can return even after the service has gone away.
+  service.workspaceRoot = async () => { throw new Error('late workspace lookup'); };
+  await assert.rejects(service.startCommand('echo stale'), /已关闭/);
+  await shutdown;
+  await assert.rejects(service.writeWorkspaceFile('late.md', 'late draft'), /已关闭/);
+});

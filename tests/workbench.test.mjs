@@ -773,6 +773,24 @@ test('workspace reset cancels a command awaiting path resolution and permits lat
   }
 });
 
+test('a late command confirmation cannot start a process during an overlapping workspace reset', async () => {
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => 'previous-workspace', () => {});
+  const stop = Promise.withResolvers();
+  service.stoppingCommands.set('previous', stop.promise);
+  const first = service.reset();
+  service.stoppingCommands.clear();
+  await service.reset();
+  service.workspaceRoot = async () => { throw new Error('unexpected path resolution'); };
+  try {
+    await assert.rejects(service.startCommand('echo stale'), /工作区已切换/);
+  } finally {
+    stop.resolve();
+    await first;
+    await service.dispose();
+  }
+});
+
 test('Unix command stop terminates descendants in the shell process group', { skip: process.platform === 'win32' }, async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'pi-desktop-command-tree-'));
   const workspace = join(tempRoot, 'workspace');

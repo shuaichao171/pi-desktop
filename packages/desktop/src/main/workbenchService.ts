@@ -118,7 +118,9 @@ export function describeCheckoutFailure(stderr: string): string {
 
 export class WorkbenchService {
 	private pageWrites = Promise.resolve();
+	private shutdown?: Promise<void>;
 	private commandGeneration = 0;
+	private resettingCommands = 0;
 	private readonly commands = new Map<string, ChildProcessWithoutNullStreams>();
 	private readonly stoppingCommands = new Map<string, Promise<void>>();
 	private readonly getWorkspace: () => string;
@@ -486,6 +488,7 @@ export class WorkbenchService {
 		content: string,
 		options: WorkspaceFileWriteOptions = {},
 	): Promise<WorkspaceFileWriteResult> {
+		if (this.shutdown) throw new Error('工作台已关闭');
 		if (typeof relativePath !== 'string' || !relativePath.trim()) throw new Error('文件路径不能为空');
 		WorkbenchService.validatePageContent(content);
 		const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
@@ -496,12 +499,14 @@ export class WorkbenchService {
 		const parentRelative = segments.join('/');
 		const generation = this.commandGeneration;
 		const approvedCwd = this.getWorkspace();
-		const { root, path: parent } = await this.resolveEntry(parentRelative);
-		if (!(await stat(parent)).isDirectory()) throw new Error('目标目录不是文件夹');
-		const target = resolve(parent, fileName);
-		if (!isBeneath(root, target)) throw new Error('目标不属于当前工作区');
-		// Queue Pi saves so a second tab sees the new revision instead of a busy handle.
+		// Enqueue before the first await. This preserves the order of competing
+		// saves and lets shutdown drain even a save still resolving its path.
 		const write = this.pageWrites.then(async () => {
+			this.assertCurrentWorkspace(generation, approvedCwd);
+			const { root, path: parent } = await this.resolveEntry(parentRelative);
+			if (!(await stat(parent)).isDirectory()) throw new Error('目标目录不是文件夹');
+			const target = resolve(parent, fileName);
+			if (!isBeneath(root, target)) throw new Error('目标不属于当前工作区');
 			await this.mutateGuard(generation, approvedCwd, root);
 			return this.savePage(target, content, options, () => this.assertCurrentWorkspace(generation, approvedCwd));
 		});
@@ -1287,11 +1292,13 @@ export class WorkbenchService {
 	}
 
 	async startCommand(command: string, approvedCwd = this.getWorkspace()): Promise<string> {
+		if (this.shutdown) throw new Error('工作台已关闭');
+		if (this.resettingCommands) throw new Error('工作区已切换，请重新运行命令');
 		if (typeof command !== 'string' || !command.trim() || command.length > 4000) throw new Error('命令无效或过长');
 		if (this.commands.size >= 4) throw new Error('同时最多运行 4 条命令');
 		const generation = this.commandGeneration;
 		const cwd = await this.workspaceRoot();
-		if (this.commandGeneration !== generation || this.getWorkspace() !== approvedCwd) {
+		if (this.shutdown || this.commandGeneration !== generation || this.getWorkspace() !== approvedCwd) {
 			throw new Error('工作区已切换，请重新运行命令');
 		}
 		if (this.commands.size >= 4) throw new Error('同时最多运行 4 条命令');
@@ -1345,20 +1352,25 @@ export class WorkbenchService {
 
 	async reset(): Promise<void> {
 		this.commandGeneration += 1;
-		const stops = [...this.commands.keys()].map((id) => this.stopCommand(id));
-		await Promise.allSettled([...stops, ...this.stoppingCommands.values()]);
-		if (this.safeHooksPath) {
-			const target = resolve(this.safeHooksPath);
-			// Detach first: a git call during the removal creates a fresh directory.
-			this.safeHooksPath = null;
-			if (isBeneath(resolve(tmpdir()), target) && basename(target).startsWith('pi-desktop-no-git-hooks-')) {
-				try { await rm(target, { recursive: true, force: true }); }
-				catch { /* A stale empty temporary directory does not affect the workspace. */ }
+		this.resettingCommands++;
+		try {
+			const stops = [...this.commands.keys()].map((id) => this.stopCommand(id));
+			await Promise.allSettled([...stops, ...this.stoppingCommands.values()]);
+			if (this.safeHooksPath) {
+				const target = resolve(this.safeHooksPath);
+				// Detach first: a git call during the removal creates a fresh directory.
+				this.safeHooksPath = null;
+				if (isBeneath(resolve(tmpdir()), target) && basename(target).startsWith('pi-desktop-no-git-hooks-')) {
+					try { await rm(target, { recursive: true, force: true }); }
+					catch { /* A stale empty temporary directory does not affect the workspace. */ }
+				}
 			}
-		}
+		} finally { this.resettingCommands--; }
 	}
 
-	async dispose(): Promise<void> {
-		await this.reset();
+	dispose(): Promise<void> {
+		// A system file write can still be between replacement and truncation.
+		// Finish all accepted saves before invalidating their workspace generation.
+		return this.shutdown ??= this.pageWrites.then(() => this.reset());
 	}
 }
