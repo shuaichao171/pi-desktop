@@ -8,6 +8,8 @@ import { createWorkerTaskPool, type WorkerTaskPool } from './workerTaskPool.ts';
  * DOM cost dwarfs it, so plain text stays — the previous over-limit behaviour.
  */
 export const WORKER_HIGHLIGHT_LINE_LIMIT = 20_000;
+/** A minified file can be megabytes long even with a line count of one. */
+export const WORKER_HIGHLIGHT_CHAR_LIMIT = 512 * 1024;
 
 /** Generous on purpose: long blocks legitimately take seconds; only a wedged worker gives up. */
 const WORKER_HIGHLIGHT_TIMEOUT_MS = 20_000;
@@ -24,7 +26,7 @@ const pool: WorkerTaskPool<HighlightRequest, HighlightResponse> = createWorkerTa
 
 /** Highlights one block in the worker; every failure path answers with '' so plain text stays. */
 export function requestHighlight(source: string, language: string, done: (response: HighlightResponse) => void): () => void {
-	if (typeof Worker === 'undefined') { done({ html: '' }); return () => {}; }
+	if (source.length > WORKER_HIGHLIGHT_CHAR_LIMIT || typeof Worker === 'undefined') { done({ html: '' }); return () => {}; }
 	return pool.request({ source, language }, done);
 }
 

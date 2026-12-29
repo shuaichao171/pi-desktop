@@ -53,6 +53,12 @@ test('worker-backed diff rows and long code blocks degrade to the synchronous re
     await (await server.ssrLoadModule('/src/codeHighlighter.ts')).loadHighlighter();
     const small = renderToStaticMarkup(createElement(CodeBlock, { code: 'const a = 1;\n', language: 'ts' }));
     assert.match(small, /hljs-keyword/);
+    // A cached highlighter must not turn a minified file into synchronous work.
+    const minified = renderToStaticMarkup(createElement(CodeBlock, {
+      code: 'const a = "<test>&";'.repeat(1500), language: 'js', defaultCollapsed: false,
+    }));
+    assert.doesNotMatch(minified, /hljs-/);
+    assert.equal(minified.match(/&lt;test&gt;&amp;/g).length, 1500);
   } finally {
     await server.close();
   }

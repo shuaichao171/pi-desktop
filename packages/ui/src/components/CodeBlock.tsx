@@ -1,7 +1,7 @@
 import { isValidElement, useContext, useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { TranscriptSearchContext } from '../transcriptSearch';
 import { findRegExp } from '../transcriptFind';
-import { useHighlighter } from '../codeHighlighter';
+import { useHighlighter, type Highlighter } from '../codeHighlighter';
 import { useWorkerHighlight, WORKER_HIGHLIGHT_LINE_LIMIT } from '../codeHighlightWorkerPool';
 import { StreamingContentContext } from '../streamingContent';
 import type { LiteralCode } from '../streamingMarkdown';
@@ -17,9 +17,27 @@ export const DEFAULT_COLLAPSE_CHARS = 600;
 const PREVIEW_MAX_CHARS = 120;
 /** Beyond this size synchronous highlighting is skipped so one huge block cannot block input. */
 const HIGHLIGHT_LINE_LIMIT = 2000;
+const HIGHLIGHT_CHAR_LIMIT = 8 * 1024;
 
-function escapeHtml(value: string): string {
-	return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function countLines(source: string): number {
+	if (!source) return 0;
+	let lines = 1;
+	for (let i = source.indexOf('\n'); i >= 0; i = source.indexOf('\n', i + 1)) lines++;
+	return lines;
+}
+
+/** Folded blocks unmount this subtree, releasing markup and cancelling work. */
+function CodeBody({ source, language, highlighter, worker }: {
+	source: string; language: string; highlighter: Highlighter | null; worker: boolean;
+}) {
+	const workerHtml = useWorkerHighlight(source, language, worker);
+	const html = useMemo(() => {
+		if (worker) return workerHtml;
+		if (!highlighter || !language) return '';
+		try { return highlighter.highlight(source, { language, ignoreIllegals: true }).value; }
+		catch { return ''; }
+	}, [worker, workerHtml, highlighter, source, language]);
+	return html ? <code dangerouslySetInnerHTML={{ __html: html }} /> : <code>{source}</code>;
 }
 
 export function shouldDefaultCollapse(source: string, lineCount: number): boolean {
@@ -48,7 +66,7 @@ export function CodeBlock({ code, language, defaultCollapsed, openLineCount }: {
 	const bodyId = useId();
 	// A live fence already holds the literal source without HAST's extra newline.
 	const source = useMemo(() => openLineCount === undefined ? code.replace(/\n$/, '') : code, [code, openLineCount]);
-	const lineCount = useMemo(() => openLineCount ?? (source ? source.split('\n').length : 0), [source, openLineCount]);
+	const lineCount = useMemo(() => openLineCount ?? countLines(source), [source, openLineCount]);
 	const isMermaid = (language ?? '').trim().toLowerCase() === 'mermaid';
 	const findQuery = useContext(TranscriptSearchContext).trim();
 	const findExpands = Boolean(findRegExp(findQuery)?.test(source));
@@ -69,29 +87,11 @@ export function CodeBlock({ code, language, defaultCollapsed, openLineCount }: {
 	const trimmedLanguage = (language ?? '').trim();
 	// Plain text first: the highlighter chunk loads on demand (codeHighlighter.ts), and stays idle while folded.
 	const deferHighlight = openLineCount !== undefined && autoCollapsed;
-	const hljs = useHighlighter(needsBody && !deferHighlight && Boolean(trimmedLanguage) && lineCount <= HIGHLIGHT_LINE_LIMIT);
+	const large = lineCount > HIGHLIGHT_LINE_LIMIT || source.length > HIGHLIGHT_CHAR_LIMIT;
+	const hljs = useHighlighter(needsBody && !deferHighlight && Boolean(trimmedLanguage) && !large);
 	const resolved = trimmedLanguage && hljs?.getLanguage(trimmedLanguage) ? trimmedLanguage : '';
-	// Over-limit blocks highlight in a worker — only when expanded and settled;
-	// re-highlighting every streamed token would flicker.
-	const workerHtml = useWorkerHighlight(
-		source,
-		trimmedLanguage,
-		needsBody && !streaming && Boolean(trimmedLanguage) && lineCount > HIGHLIGHT_LINE_LIMIT && lineCount <= WORKER_HIGHLIGHT_LINE_LIMIT,
-	);
-	const html = useMemo(() => {
-		if (!needsBody) return '';
-		if (deferHighlight) return escapeHtml(source);
-		if (!hljs || !resolved || lineCount > HIGHLIGHT_LINE_LIMIT) {
-			// Worker markup wraps the same text in spans, so replacing the escaped
-			// plain text never changes line heights; '' keeps the plain rendering.
-			return lineCount > HIGHLIGHT_LINE_LIMIT ? workerHtml || escapeHtml(source) : escapeHtml(source);
-		}
-		try {
-			return hljs.highlight(source, { language: resolved, ignoreIllegals: true }).value;
-		} catch {
-			return escapeHtml(source);
-		}
-	}, [needsBody, deferHighlight, hljs, source, resolved, lineCount, workerHtml]);
+	// Wait for a stable block before scheduling a worker.
+	const worker = large && !streaming && !deferHighlight && lineCount <= WORKER_HIGHLIGHT_LINE_LIMIT;
 	const previewLine = useMemo(() => (collapsed ? codePreviewLine(source) : null), [collapsed, source]);
 	const [copied, setCopied] = useState(false);
 	const [wrap, setWrap] = useCodeWrap();
@@ -139,7 +139,10 @@ export function CodeBlock({ code, language, defaultCollapsed, openLineCount }: {
 				<div className="pd-mermaid-body"><MermaidDiagram source={source} /></div>
 			) : !collapsed ? (
 				<>
-					<pre id={bodyId} className={`pd-code-block-body${wrap ? ' is-wrapped' : ''}`}><code dangerouslySetInnerHTML={{ __html: html }} /></pre>
+					<pre id={bodyId} className={`pd-code-block-body${wrap ? ' is-wrapped' : ''}`}><CodeBody
+						source={source} language={worker ? trimmedLanguage : resolved}
+						highlighter={large || deferHighlight ? null : hljs} worker={worker}
+					/></pre>
 					{autoCollapsed && (
 						<button type="button" className="pd-code-block-toggle" aria-expanded={true} aria-controls={bodyId} onClick={toggleCollapsed}>
 							{t('chat.code.collapse')}
