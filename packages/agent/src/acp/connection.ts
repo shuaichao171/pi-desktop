@@ -8,7 +8,7 @@ import { AcpRequestError, type JsonRpcError, type JsonRpcMessage } from './proto
 
 const MAX_LINE_BYTES = 32 * 1024 * 1024;
 const MAX_QUEUED_INPUT = 32 * 1024 * 1024;
-const HANDSHAKE_TIMEOUT_MS = 120_000;
+const RESPONSE_TIMEOUT_MS = 120_000;
 const CANCEL_TIMEOUT_MS = 10_000;
 const FRAMES_PER_TURN = 512;
 const FRAME_BUDGET_MS = 5;
@@ -43,6 +43,9 @@ interface Incoming {
 	controller: AbortController;
 	timer?: ReturnType<typeof setTimeout>;
 }
+
+/** A missing acknowledgement does not prove the agent rejected the change. */
+export class AcpControlTimeoutError extends Error {}
 
 /**
  * One ACP agent process: newline-delimited JSON-RPC 2.0 over stdio. The whole
@@ -150,7 +153,8 @@ export class AcpConnection {
 				pending.cleanup();
 				reject(new Error('请求已取消'));
 			};
-			const sessionId = method === 'session/prompt' ? (params as { sessionId?: unknown } | null)?.sessionId : undefined;
+			const sessionId = method === 'session/prompt' || method === '_session/steering'
+				? (params as { sessionId?: unknown } | null)?.sessionId : undefined;
 			const pending: Pending = {
 				method,
 				...(typeof sessionId === 'string' ? { sessionId } : {}),
@@ -167,7 +171,10 @@ export class AcpConnection {
 			};
 			signal?.addEventListener('abort', abort, { once: true });
 			this.pending.set(id, pending);
-			if (method === 'initialize' || method === 'session/new' || method === 'session/load') this.watch(id, pending, false);
+			if (method === 'initialize' || method === 'session/new' || method === 'session/load') this.watch(id, pending, 'setup');
+			if (method === '_session/steering' || method === 'session/set_model' || method === 'session/set_mode' || method === 'session/set_config_option') {
+				this.watch(id, pending, 'control');
+			}
 			const error = this.write({ jsonrpc: '2.0', id, method, params });
 			if (error && this.pending.delete(id)) {
 				pending.cleanup();
@@ -176,20 +183,28 @@ export class AcpConnection {
 		});
 	}
 
-	/** A long prompt has no deadline. Only handshake or explicit stop can time out. */
-	private watch(id: number, pending: Pending, cancelling: boolean): void {
+	/** An active prompt has no deadline until the user explicitly stops it. */
+	private watch(id: number, pending: Pending, kind: 'setup' | 'control' | 'cancel'): void {
 		let progress = this.replayProgress;
 		const expire = () => {
 			if (this.pending.get(id) !== pending || !this.alive) return;
-			if (!cancelling && (this.incoming.size || (pending.method === 'session/load' && progress !== this.replayProgress))) {
+			if (kind !== 'cancel' && (this.incoming.size || (pending.method === 'session/load' && progress !== this.replayProgress))) {
 				// A permission question or a large, progressing replay can outlive setup.
 				progress = this.replayProgress;
-				pending.timer = setTimeout(expire, HANDSHAKE_TIMEOUT_MS);
+				pending.timer = setTimeout(expire, RESPONSE_TIMEOUT_MS);
 				return;
 			}
-			this.stop(new Error(cancelling ? 'Agent 取消响应超时' : 'Agent 初始化响应超时'));
+			if (kind === 'control') {
+				// Do not stop an independent long-running prompt, or replay a
+				// command whose acknowledgement might simply have been lost.
+				this.pending.delete(id);
+				pending.cleanup();
+				pending.reject(new AcpControlTimeoutError('Agent 操作响应超时，请确认当前状态后重试'));
+				return;
+			}
+			this.stop(new Error(kind === 'cancel' ? 'Agent 取消响应超时' : 'Agent 初始化响应超时'));
 		};
-		pending.timer = setTimeout(expire, cancelling ? CANCEL_TIMEOUT_MS : HANDSHAKE_TIMEOUT_MS);
+		pending.timer = setTimeout(expire, kind === 'cancel' ? CANCEL_TIMEOUT_MS : RESPONSE_TIMEOUT_MS);
 	}
 
 	notify(method: string, params: unknown): void {
@@ -199,7 +214,14 @@ export class AcpConnection {
 			const sessionId = (params as { sessionId?: unknown } | null)?.sessionId;
 			if (typeof sessionId !== 'string') return;
 			for (const [id, pending] of this.pending) {
-				if (pending.sessionId === sessionId && !pending.timer) this.watch(id, pending, true);
+				if (pending.sessionId !== sessionId) continue;
+				if (pending.method === '_session/steering') {
+					// The adapter can acknowledge the prompt cancellation without
+					// ever answering steering. A late injection must not edit the next turn.
+					this.pending.delete(id);
+					pending.cleanup();
+					pending.reject(new Error('追加消息已取消'));
+				} else if (!pending.timer) this.watch(id, pending, 'cancel');
 			}
 		}
 	}

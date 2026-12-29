@@ -1,7 +1,7 @@
 import type { UiAgentConfig, UiAgentModel, UiAgentOption, UiSubagentFleetSnapshot, UiSubagentInspectReply } from '@pidesktop/shared';
 import { agentProxyProbeUrl, resolveAgentSystemProxy } from './agentProxy.ts';
 import { claudeExecutableError } from './claudeExecutable.ts';
-import { AcpConnection } from './connection.ts';
+import { AcpConnection, AcpControlTimeoutError } from './connection.ts';
 import { CodexSubagents, type CodexSubagentHistory } from './codexSubagents.ts';
 import type { AgentSettingsRecord } from './handoff.ts';
 import { antigravitySettingsPath, isAntigravityOrchestratorModel, readAntigravityOrchestratorSettings, type AntigravityOrchestratorSettings } from './antigravityOrchestrator.ts';
@@ -235,8 +235,14 @@ export class AcpConversation {
 		this.generation += 1;
 		this.permissionAbort?.abort();
 		this.codexChildren?.stop();
-		if (this.sessionId) this.connection?.notify('session/cancel', { sessionId: this.sessionId });
-		else if (this.starting) void this.connection?.close(); // No session id exists to cancel a stalled handshake.
+		if (this.starting && !this.running) {
+			// Settings replay can still block startup after the session id is known.
+			// There is no active prompt for session/cancel to interrupt yet.
+			const starting = this.connection;
+			this.connection = null;
+			this.sessionId = null;
+			void starting?.close();
+		} else if (this.sessionId) this.connection?.notify('session/cancel', { sessionId: this.sessionId });
 		// No prompt response will report this work's end: it ends now.
 		this.endUnprompted('cancelled');
 	}
@@ -667,15 +673,18 @@ export class AcpConversation {
 	 */
 	private async restoreSettings(saved: AgentSettingsRecord | null | undefined): Promise<void> {
 		if (!saved || this.disposed || !this.connection) return;
+		// Unsupported saved choices are optional. A silent agent, however, must
+		// not consume a new timeout for every setting before the first prompt.
+		const ignoreUnsupported = (error: unknown) => { if (error instanceof AcpControlTimeoutError) throw error; };
 		const model = saved.model;
 		if (model && model !== this.currentModel && this.models.some((item) => item.id === model)) {
-			await this.writeModel(model).catch(() => {});
+			await this.writeModel(model).catch(ignoreUnsupported);
 		}
 		for (const [id, value] of Object.entries(saved.options)) {
 			if (this.disposed || !this.connection) return;
 			const option = this.options.find((item) => item.id === id);
 			if (!option || option.currentValue === value || !option.values.some((item) => item.value === value)) continue;
-			await this.writeConfigOption(id, value).catch(() => {});
+			await this.writeConfigOption(id, value).catch(ignoreUnsupported);
 		}
 	}
 

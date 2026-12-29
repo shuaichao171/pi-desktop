@@ -301,6 +301,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 				return;
 			}
 			const text = params.prompt.at(-1).text;
+			if (text === 'silent steer') {
+				update(params.sessionId, { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'steer-received' }] });
+				return; // Leave steering unanswered even after the original prompt stops.
+			}
 			if (text === 'reject steer') { send({ id, result: { outcome: 'failed' } }); return; }
 			if (!cancelled) {
 				send({ id, result: { outcome: 'promptRequired', reason: 'noRunningTurn' } });

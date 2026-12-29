@@ -253,6 +253,47 @@ test('an ignored cancellation cannot hold an ACP turn forever and a late timer n
   assert.equal(exits.length, 1);
 });
 
+test('a prompt cancellation releases a missing steering acknowledgement without touching a different session', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { child, client } = connection();
+  const controller = new AbortController();
+  const initial = client.request('session/prompt', { sessionId: 'root' });
+  let committed = 0;
+  const steer = client.request('_session/steering', { sessionId: 'root' }, {
+    signal: controller.signal, onResult: () => { committed++; },
+  }).catch(error => error);
+  const other = client.request('_session/steering', { sessionId: 'other' });
+  client.notify('session/cancel', { sessionId: 'root' });
+  child.stdout.write('{"id":1,"result":{"stopReason":"cancelled"}}\n');
+  assert.equal((await initial).stopReason, 'cancelled');
+  assert.equal(client.pending.size, 1);
+  assert.match((await steer).message, /已取消/);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  child.stdout.write('{"id":2,"result":{"outcome":"injected"}}\n{"id":3,"result":"ok"}\n');
+  assert.equal(await other, 'ok');
+  assert.equal(committed, 0);
+  t.mock.timers.tick(240_000);
+  assert.equal(client.alive, true);
+  await client.close();
+});
+
+test('lost steering and settings acknowledgements expire without interrupting the running prompt', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { child, client } = connection();
+  const running = client.request('session/prompt', { sessionId: 'main' });
+  const signal = new AbortController().signal;
+  const stalled = ['session/set_model', 'session/set_mode', 'session/set_config_option', '_session/steering']
+    .map(method => client.request(method, { sessionId: 'main' }, { signal }).catch(error => error));
+  t.mock.timers.tick(120_000);
+  assert.equal(client.pending.size, 1);
+  assert.equal(getEventListeners(signal, 'abort').length, 0);
+  assert.ok((await Promise.all(stalled)).every(error => /超时/.test(error.message)));
+  assert.equal(client.alive, true);
+  child.stdout.write('{"id":1,"result":"done"}\n');
+  assert.equal(await running, 'done');
+  await client.close();
+});
+
 test('idle handshakes allow an outstanding permission question and release the timer when answered', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const answer = Promise.withResolvers();

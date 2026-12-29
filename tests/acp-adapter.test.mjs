@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
 const { AcpTurnAssembler, piToolName, planText, toolCommand } = await import('../packages/agent/src/acp/turnAssembler.ts');
-const { AcpConnection } = await import('../packages/agent/src/acp/connection.ts');
+const { AcpConnection, AcpControlTimeoutError } = await import('../packages/agent/src/acp/connection.ts');
 const { AcpConversation, parseConfigOption, LEGACY_MODE_OPTION } = await import('../packages/agent/src/acp/conversation.ts');
 const { renderHandoffContext, readAgentBinding, readAgentSettings, readIncomingHandoff, hasConversation, AGENT_BINDING_CUSTOM_TYPE, AGENT_SETTINGS_CUSTOM_TYPE, HANDOFF_CUSTOM_TYPE } = await import('../packages/agent/src/acp/handoff.ts');
 const { AgentRegistry, BUILTIN_AGENTS } = await import('../packages/agent/src/acp/agentRegistry.ts');
@@ -416,6 +416,63 @@ test('cancelling a turn during a stalled initialize releases the queue before se
 		assert.equal(closes, 1);
 		assert.equal((await turn).stopReason, 'cancelled');
 		assert.equal((await queued).stopReason, 'cancelled');
+		assert.equal(conversation.busy, false);
+	} finally {
+		await conversation.dispose();
+	}
+});
+
+test('an unanswered native steer cannot lock the queue after the prompt is cancelled', async () => {
+	const r = recorder();
+	const config = fakeConfig({ FAKE_ACP_CODEX_VERSION: '2.11.0' });
+	const conversation = new AcpConversation(config, process.cwd(), null, r.hooks);
+	try {
+		const first = conversation.prompt({ text: 'slow please' });
+		await until(() => r.events.some(event => event.assistantMessageEvent?.delta === 'working'), 'active prompt');
+		const steer = assert.rejects(conversation.steer({ text: 'silent steer' }), /已取消/);
+		await until(() => r.state.commands?.[0]?.name === 'steer-received', 'steering reached the adapter');
+		conversation.cancel();
+		assert.equal((await first).stopReason, 'cancelled');
+		await until(() => !conversation.busy, 'queue released after cancellation');
+		await steer;
+		assert.equal((await conversation.prompt({ text: 'go again' })).stopReason, 'end_turn');
+	} finally {
+		await conversation.dispose();
+	}
+});
+
+test('settings replay stops on a silent adapter and remains cancellable after session creation', async t => {
+	let blocked = false;
+	const replay = Promise.withResolvers();
+	const reached = Promise.withResolvers();
+	const calls = [];
+	t.mock.method(AcpConnection, 'start', () => ({
+		alive: true,
+		async request(method) {
+			calls.push(method);
+			if (method === 'initialize') return {};
+			if (method === 'session/new') return {
+				sessionId: 's', models: { currentModelId: 'one', availableModels: [{ modelId: 'one' }, { modelId: 'two' }] },
+			};
+			if (method === 'session/set_model') {
+				if (!blocked) throw new AcpControlTimeoutError('response timed out');
+				reached.resolve();
+				return replay.promise;
+			}
+			throw new Error('unexpected prompt');
+		},
+		async close() { if (blocked) replay.reject(new Error('closed')); },
+	}));
+	const r = recorder({ savedSettings: () => ({ model: 'two', options: {} }) });
+	const conversation = new AcpConversation(fakeConfig(), process.cwd(), null, r.hooks);
+	try {
+		await assert.rejects(conversation.warmup(), /response timed out/);
+		blocked = true;
+		const turn = conversation.prompt({ text: 'cancel during settings' });
+		await reached.promise;
+		conversation.cancel();
+		assert.equal((await turn).stopReason, 'cancelled');
+		assert.ok(!calls.includes('session/prompt'));
 		assert.equal(conversation.busy, false);
 	} finally {
 		await conversation.dispose();
