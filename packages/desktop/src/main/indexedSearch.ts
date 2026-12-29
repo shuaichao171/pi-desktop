@@ -5,12 +5,18 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { literalSearchPattern } from '@pidesktop/shared/dataFeatures';
 import type { IndexedSessionResult, ProjectSearchMatch, ProjectSearchPage, ProjectSearchRequest, ProjectSearchRules, SessionSearchMetadata, SessionSearchPage, SessionSearchRequest, UiSessionPreview } from '@pidesktop/shared';
-import { otherBranchMessages, readSessionForIndex, sessionBranch, type ParsedSession, type SearchMessage } from './searchService.ts';
-import { writeStateFileAsync } from './stateFiles.ts';
+import { otherBranchMessages, readSessionForIndex, sessionBranch, textPrefix, type ParsedSession, type SearchMessage } from './searchService.ts';
+import { readSearchIndex, writeSearchIndex } from './searchIndexFile.ts';
 
 const MAX_SESSION_BYTES = 64 * 1024 * 1024;
+const MAX_SESSIONS = 5000;
+const SESSION_CACHE_BUDGET = 128 * 1024 * 1024;
 const MAX_SCAN_BYTES = 256 * 1024 * 1024;
 const MAX_ENTRIES = 20_000;
+const MAX_CACHED_PROJECTS = 32;
+const MAX_CACHED_PATHS = 4 * MAX_ENTRIES;
+const MAX_SNAPSHOT_ROWS = 4 * MAX_ENTRIES;
+const SNAPSHOT_TTL_MS = 300_000;
 const MAX_TIME = 8000;
 /** Time that checking the listed files always gets, even when listing them used up MAX_TIME. */
 const MIN_CHECK_TIME = 2000;
@@ -27,13 +33,19 @@ const cancelledIds = new Set<string>();
 // Early cancellation history is bounded. An active search must stay cancelled
 // even if a burst of later requests evicts its ID from that history.
 const activeSearches = new Map<string, Set<() => void>>();
-type Snapshot = { key: string; requestId?: string; created: number; results: unknown[]; extra: Record<string, unknown> };
+type Snapshot = { key: string; requestId?: string; created: number; results: unknown[]; extra: Record<string, unknown>; timer: ReturnType<typeof setTimeout> };
 const snapshots = new Map<string, Snapshot>();
+function dropSnapshot(id: string): void {
+	const saved = snapshots.get(id);
+	if (!saved) return;
+	clearTimeout(saved.timer);
+	snapshots.delete(id);
+}
 export function cancelDataSearch(id: string): void {
 	if (typeof id !== 'string' || id.length > 200) throw new Error('搜索请求编号无效');
 	for (const cancel of activeSearches.get(id) ?? []) cancel();
 	// Closing a dialog or editing its query makes its remaining pages unreachable.
-	for (const [cursor, saved] of snapshots) if (saved.requestId === id) snapshots.delete(cursor);
+	for (const [cursor, saved] of snapshots) if (saved.requestId === id) dropSnapshot(cursor);
 	cancelledIds.add(id);
 	if (cancelledIds.size > 1000) cancelledIds.delete(cancelledIds.values().next().value!);
 }
@@ -84,7 +96,8 @@ function snippet(text: string, terms: string[]): string {
 	const normalized = text.replace(/\s+/gu, ' ').trim(), lower = normalized.toLocaleLowerCase();
 	const offsets = terms.map((term) => lower.indexOf(term.toLocaleLowerCase())).filter((index) => index >= 0);
 	const start = Math.max(0, (offsets.length ? Math.min(...offsets) : 0) - 65);
-	return `${start ? '…' : ''}${normalized.slice(start, start + 220)}${normalized.length > start + 220 ? '…' : ''}`;
+	const excerpt = Buffer.from(normalized.slice(start, start + 220), 'utf16le').toString('utf16le');
+	return `${start ? '…' : ''}${excerpt}${normalized.length > start + 220 ? '…' : ''}`;
 }
 function page<T>(key: string, results: T[], extra: Record<string, unknown>,
 	{ cursor, limit = 80, requestId }: SessionSearchRequest | ProjectSearchRequest, paginate = true):
@@ -98,13 +111,25 @@ function page<T>(key: string, results: T[], extra: Record<string, unknown>,
 			if (typeof id !== 'string' || !Number.isSafeInteger(offset) || offset < 0) throw new Error();
 		} catch { throw new Error('分页游标无效，请重新搜索'); }
 		const saved = snapshots.get(id);
-		if (!saved || saved.key !== key || Date.now() - saved.created > 300_000) throw new Error('搜索结果已过期，请重新搜索');
+		if (!saved || saved.key !== key || Date.now() - saved.created >= SNAPSHOT_TTL_MS) throw new Error('搜索结果已过期，请重新搜索');
+		// Prefer the dialog still paging through its results. Its original
+		// expiry time is unchanged.
+		snapshots.delete(id);
+		snapshots.set(id, saved);
 		results = saved.results as T[]; extra = saved.extra;
 	} else {
-		for (const [oldId, saved] of snapshots) if (Date.now() - saved.created > 300_000) snapshots.delete(oldId);
 		if (paginate && results.length > limit) {
-			while (snapshots.size >= 20) snapshots.delete(snapshots.keys().next().value!);
-			snapshots.set(id, { key, requestId, results, extra, created: Date.now() });
+			let rows = results.length;
+			for (const saved of snapshots.values()) rows += saved.results.length;
+			while (snapshots.size && (snapshots.size >= 20 || rows > MAX_SNAPSHOT_ROWS)) {
+				const [oldest, saved] = snapshots.entries().next().value!;
+				rows -= saved.results.length;
+				dropSnapshot(oldest);
+			}
+			// Idle windows may never issue a follow-up search to sweep their results.
+			const timer = setTimeout(dropSnapshot, SNAPSHOT_TTL_MS, id);
+			timer.unref?.();
+			snapshots.set(id, { key, requestId, results, extra, created: Date.now(), timer });
 		}
 	}
 	const next = offset + limit;
@@ -114,24 +139,66 @@ function page<T>(key: string, results: T[], extra: Record<string, unknown>,
 
 type CachedSession = { fingerprint: string; parsed: ParsedSession | null; oversized?: boolean };
 type SessionRead = { fingerprint: string; readers: Set<() => boolean>; result: Promise<CachedSession> };
-type SessionCache = { entries: Map<string, CachedSession>; pending: Map<string, SessionRead>; load?: Promise<void>; dirty: boolean; save: Promise<void> };
+type SessionCache = {
+	entries: Map<string, CachedSession & { weight: number }>;
+	weight: number;
+	pending: Map<string, SessionRead>;
+	load?: Promise<void>;
+	dirty: boolean;
+	save: Promise<void>;
+	queued?: Promise<void>;
+};
 const sessionCaches = new Map<string, SessionCache>();
 // Keep the cache pathname stable for storage management. Version 2 stores
 // just the tree: serializing the derived branch arrays doubled the text and
 // could make a valid cache exceed the loader's own size limit.
 const INDEX_FILE = '.desktop-search-v1.json';
-const INDEX_VERSION = 2;
 type StoredSession = Omit<ParsedSession, 'messages' | 'otherMessages'>;
 function storedEntry(entry: CachedSession) {
-	if (!entry.parsed) return entry;
+	if (!entry.parsed) return { fingerprint: entry.fingerprint, parsed: null, oversized: entry.oversized };
 	const { summary, nodes, branchLeafId, truncated, incomplete } = entry.parsed;
 	return { fingerprint: entry.fingerprint, parsed: { summary, nodes, branchLeafId, truncated, incomplete } };
+}
+/** Charge text as UTF-16 and include a per-node allowance for branches and metadata. */
+function entryWeight(path: string, entry: CachedSession): number {
+	let bytes = 512 + 2 * (path.length + entry.fingerprint.length);
+	if (entry.parsed) {
+		const { summary, nodes } = entry.parsed;
+		bytes += 2 * (summary.path.length + summary.cwd.length + summary.id.length + summary.firstMessage.length + (summary.name?.length ?? 0));
+		for (const [id, node] of nodes) bytes += 320 + 2 * (id.length + (node.parentId?.length ?? 0) + (node.message?.text.length ?? 0));
+	}
+	return bytes;
+}
+function forgetEntry(cache: SessionCache, path: string): void {
+	const entry = cache.entries.get(path);
+	if (entry) {
+		cache.entries.delete(path);
+		cache.weight -= entry.weight;
+		cache.dirty = true;
+	}
+}
+function rememberEntry(cache: SessionCache, path: string, entry: CachedSession, preview = false): boolean {
+	const weight = entryWeight(path, entry);
+	forgetEntry(cache, path);
+	if (weight > SESSION_CACHE_BUDGET) return false;
+	while (cache.entries.size >= MAX_SESSIONS || cache.weight + weight > SESSION_CACHE_BUDGET) {
+		// A full scan must not evict its own earlier hits in a loop. Overflow
+		// entries still participate in this query. A direct preview takes priority.
+		if (!preview) return false;
+		forgetEntry(cache, cache.entries.keys().next().value!);
+	}
+	cache.entries.set(path, { ...entry, weight });
+	cache.weight += weight;
+	cache.dirty = true;
+	return true;
 }
 function validTree(value: unknown): value is StoredSession {
 	if (!value || typeof value !== 'object') return false;
 	const parsed = value as StoredSession;
 	return !!parsed.summary && typeof parsed.summary.path === 'string' && typeof parsed.summary.cwd === 'string'
 		&& typeof parsed.summary.id === 'string' && typeof parsed.summary.firstMessage === 'string' && typeof parsed.summary.modified === 'string'
+		&& (parsed.summary.name === undefined || typeof parsed.summary.name === 'string')
+		&& Number.isSafeInteger(parsed.summary.messageCount) && parsed.summary.messageCount >= 0
 		&& typeof parsed.truncated === 'boolean' && typeof parsed.incomplete === 'boolean'
 		&& Array.isArray(parsed.nodes) && parsed.nodes.every(node => Array.isArray(node) && typeof node[0] === 'string' && !!node[1]
 			&& (typeof node[1].parentId === 'string' || node[1].parentId === null)
@@ -150,33 +217,43 @@ function restoreSession(value: unknown): ParsedSession | null {
 }
 async function loadIndex(root: string, cache: SessionCache): Promise<void> {
 	try {
-		const path = join(root, INDEX_FILE);
-		if ((await stat(path)).size > MAX_SCAN_BYTES) throw new Error('oversized index');
-		const value = JSON.parse(await readFile(path, 'utf8'));
-		if ((value.version !== 1 && value.version !== INDEX_VERSION) || !Array.isArray(value.entries)) return;
-		cache.dirty = value.version !== INDEX_VERSION;
-		for (const pair of value.entries) {
-			if (!Array.isArray(pair) || typeof pair[0] !== 'string' || typeof pair[1]?.fingerprint !== 'string') {
-				cache.dirty = true;
-				continue;
-			}
+		cache.dirty = await readSearchIndex(join(root, INDEX_FILE), MAX_SCAN_BYTES, (pair, recent) => {
+			if (!Array.isArray(pair) || typeof pair[0] !== 'string' || typeof pair[1]?.fingerprint !== 'string') return false;
 			const [file, entry] = pair;
 			// Version 1 already contained the tree. Only clipped entries from the
 			// old budget and damaged trees need re-reading from the source JSONL.
-			if (!value.keepsRecentText && entry.parsed?.truncated) { cache.dirty = true; continue; }
+			if (!recent && entry.parsed?.truncated) return false;
 			const parsed = entry.parsed === null ? null : restoreSession(entry.parsed);
-			if (entry.parsed !== null && (!parsed || parsed.summary.path !== file)) { cache.dirty = true; continue; }
-			cache.entries.set(file, { fingerprint: entry.fingerprint, parsed, ...(entry.oversized === true ? { oversized: true } : {}) });
-		}
-	} catch { cache.entries.clear(); /* Index is disposable; original sessions are untouched. */ }
+			if (entry.parsed !== null && (!parsed || parsed.summary.path !== file)) return false;
+			return rememberEntry(cache, file, { fingerprint: entry.fingerprint, parsed, ...(entry.oversized === true ? { oversized: true } : {}) });
+		});
+	} catch { cache.entries.clear(); cache.weight = 0; /* The source sessions remain untouched. */ }
+}
+function newSessionCache(root: string, rebuild = false): SessionCache {
+	const cache: SessionCache = { entries: new Map(), weight: 0, pending: new Map(), dirty: rebuild,
+		save: sessionCaches.get(root)?.save ?? Promise.resolve(), load: rebuild ? Promise.resolve() : undefined };
+	sessionCaches.set(root, cache);
+	return cache;
 }
 async function cacheFor(root: string): Promise<SessionCache> {
-	let cache = sessionCaches.get(root);
-	if (!cache) { cache = { entries: new Map(), pending: new Map(), dirty: false, save: Promise.resolve() }; sessionCaches.set(root, cache); }
+	const cache = sessionCaches.get(root) ?? newSessionCache(root);
 	// Searches overlap while typing. All of them wait for the same load, otherwise a
 	// later one would see an empty index and parse every session again.
 	await (cache.load ??= loadIndex(root, cache));
 	return cache;
+}
+/** At most one writer and one queued refresh. Build an immutable row list only when the writer starts. */
+function saveIndex(root: string, cache: SessionCache): Promise<void> {
+	if (cache.queued) return cache.queued;
+	cache.queued = cache.save.then(async () => {
+		cache.queued = undefined;
+		if (!cache.dirty || sessionCaches.get(root) !== cache) return;
+		cache.dirty = false;
+		const entries = Array.from(cache.entries, ([path, entry]) => [path, storedEntry(entry)]);
+		await writeSearchIndex(join(root, INDEX_FILE), entries);
+	}).catch(() => { cache.dirty = true; });
+	cache.save = cache.queued;
+	return cache.queued;
 }
 /** Retire stopped readers once, instead of rechecking every cancelled query for every line or path. */
 function hasActiveReader(readers: Set<() => boolean>): boolean {
@@ -197,8 +274,7 @@ async function readIntoCache(cache: SessionCache, path: string, cwd: string, fin
 	if (size > MAX_SESSION_BYTES) {
 		const entry = { fingerprint, parsed: null, oversized: true };
 		cache.pending.delete(path);
-		cache.entries.set(path, entry);
-		cache.dirty = true;
+		rememberEntry(cache, path, entry);
 		return entry;
 	}
 	if (diagnostics) { diagnostics.filesRead++; diagnostics.bytesRead += size; }
@@ -215,8 +291,7 @@ async function readIntoCache(cache: SessionCache, path: string, cwd: string, fin
 	try {
 		const entry = await result;
 		if (cache.pending.get(path) === read) {
-			cache.entries.set(path, entry);
-			cache.dirty = true;
+			rememberEntry(cache, path, entry, !diagnostics);
 		}
 		return entry;
 	} finally {
@@ -231,7 +306,11 @@ async function cachedSessionFor(sessionsRoot: string, cwd: string, path: string)
 		if (!details.isFile() || details.isSymbolicLink()) return null;
 		const fingerprint = `${cwd}:${details.size}:${details.mtimeMs}:${details.ctimeMs}`;
 		const cached = cache.entries.get(path);
-		if (cached?.fingerprint === fingerprint && cached.parsed) return cached.parsed;
+		if (cached?.fingerprint === fingerprint && cached.parsed) {
+			cache.entries.delete(path);
+			cache.entries.set(path, cached);
+			return cached.parsed;
+		}
 		// Hover must not block on writing the index. The next search saves it.
 		return (await readIntoCache(cache, path, cwd, fingerprint, details.size, () => false)).parsed;
 	} catch { return null; }
@@ -275,9 +354,9 @@ export async function readSessionPreview(sessionsRoot: string, cwd: string, path
 }
 export async function rebuildSearchIndex(root: string, workspaces: string[]): Promise<{ indexed: number }> {
 	// Even an empty rebuild must replace the previous index, after any active write.
-	const cache: SessionCache = { entries: new Map(), pending: new Map(), load: Promise.resolve(), dirty: true, save: sessionCaches.get(resolve(root))?.save ?? Promise.resolve() };
-	sessionCaches.set(resolve(root), cache);
-	const request = { query: '', limit: 1 };
+	newSessionCache(resolve(root), true);
+	// Maintenance is independent of the legacy type-ahead search generation.
+	const request = { query: '', limit: 1, requestId: randomUUID() };
 	const result = await runSearch<SessionSearchPage>('sessions', request, token => scanSessions(root, workspaces, request, token, false));
 	return { indexed: result.diagnostics.indexed };
 }
@@ -317,7 +396,7 @@ async function scanSessions(sessionsRoot: string, workspaces: string[], request:
 		try { if ((await lstat(directoryPath)).isSymbolicLink() || !within(realRoot, await realpath(directoryPath))) continue; directory = await opendir(directoryPath); }
 		catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { skipped++; listingComplete = false; } continue; }
 		for await (const entry of directory) {
-			if (token.stopped() || live.size >= 5000) { truncated = true; listingComplete = false; break; }
+			if (token.stopped() || live.size >= MAX_SESSIONS) { truncated = true; listingComplete = false; break; }
 			if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
 			const path = join(directoryPath, entry.name); live.add(path);
 			if (excluded.has(path)) continue;
@@ -348,7 +427,7 @@ async function scanSessions(sessionsRoot: string, workspaces: string[], request:
 				const { messages, visited, branchLeafId } = sessionBranch(nodes, head, head === null ? null : parsed.branchLeafId);
 				const otherMessages = request.otherBranches && terms.length ? otherBranchMessages(nodes, visited) : [];
 				parsed = { ...parsed, messages, otherMessages, branchLeafId,
-					summary: { ...parsed.summary, firstMessage: messages.find((message) => message.role === 'user')?.text.slice(0, 500) ?? '' } };
+					summary: { ...parsed.summary, firstMessage: textPrefix(messages.find((message) => message.role === 'user')?.text ?? '', 500) } };
 			}
 			diagnostics.indexed++; truncated ||= parsed.truncated; if (parsed.incomplete) skipped++;
 			const meta = metadata[path] ?? {}, date = Date.parse(parsed.summary.modified);
@@ -362,6 +441,9 @@ async function scanSessions(sessionsRoot: string, workspaces: string[], request:
 					...(match ? { messageId: match.message.id, snippet: snippet(match.message.text, terms) } : {}) });
 			}
 			if (request.otherBranches && terms.length) for (const message of parsed.otherMessages) {
+				// A single transcript can have many thousands of off-branch
+				// matches. Keep scanning later files for higher-priority live hits.
+				if (results.length >= MAX_ENTRIES) { truncated = true; break; }
 				const lower = message.text.toLocaleLowerCase();
 				if (!terms.every((term) => lower.includes(term))) continue;
 				results.push({ ...parsed.summary, ...meta, resultId: `${path}:${message.id}`, otherBranch: true, branchLeafId: message.branchLeafId,
@@ -372,16 +454,13 @@ async function scanSessions(sessionsRoot: string, workspaces: string[], request:
 	if (token.cancelled()) return cancelled();
 	truncated ||= token.stopped();
 	// Clipping one message does not mean the directory scan missed any files.
-	if (listingComplete && !request.workspace) for (const path of cache.entries.keys()) if (!live.has(path)) { cache.entries.delete(path); cache.dirty = true; }
+	if (listingComplete && !request.workspace) for (const path of cache.entries.keys()) if (!live.has(path)) forgetEntry(cache, path);
 	if (cache.dirty && sessionCaches.get(resolve(sessionsRoot)) === cache) {
-		const payload = { version: INDEX_VERSION, keepsRecentText: true, entries: Array.from(cache.entries, ([path, entry]) => [path, storedEntry(entry)]) };
-		cache.dirty = false;
-		cache.save = cache.save.then(() => writeStateFileAsync(join(resolve(sessionsRoot), INDEX_FILE), payload))
-			.catch(() => { cache.dirty = true; }); // Keep results usable and retry persistence on a future search.
-		await cache.save;
+		await saveIndex(resolve(sessionsRoot), cache);
 		if (token.cancelled()) return cancelled();
 	}
 	results.sort((a, b) => Number(!!a.otherBranch) - Number(!!b.otherBranch) || Date.parse(b.modified) - Date.parse(a.modified) || a.resultId.localeCompare(b.resultId));
+	if (results.length > MAX_ENTRIES) { results.length = MAX_ENTRIES; truncated = true; }
 	const result = page(key, results, { truncated, skipped }, request, paginate);
 	return { sessions: result.results, total: result.total, nextCursor: result.nextCursor, truncated: truncated || result.total > result.results.length,
 		...(skipped ? { skipped } : {}), diagnostics: { ...diagnostics, elapsedMs: Date.now() - token.started } };
@@ -496,6 +575,18 @@ function globFilter(patterns: string[]): ((path: string, directory?: boolean) =>
 }
 type ProjectCache = { key: string; dirs: Map<string, number>; files: ProjectSearchMatch[]; ignored: number; unreadable: number; truncated: boolean };
 const projectCaches = new Map<string, ProjectCache>();
+/** Bound both small one-off workspaces and the much larger full-directory listings. */
+function rememberProject(root: string, cache: ProjectCache): void {
+	projectCaches.delete(root);
+	projectCaches.set(root, cache);
+	let paths = 0;
+	for (const entry of projectCaches.values()) paths += entry.files.length;
+	for (const [key, entry] of projectCaches) {
+		if (projectCaches.size <= MAX_CACHED_PROJECTS && paths <= MAX_CACHED_PATHS) break;
+		projectCaches.delete(key);
+		paths -= entry.files.length;
+	}
+}
 type ProjectListing = { key: string; readers: Set<() => boolean>; result: Promise<ProjectCache> };
 const projectListings = new Map<string, ProjectListing>();
 
@@ -516,6 +607,10 @@ async function projectListing(root: string, rules: ProjectSearchRules, refresh: 
 		return true;
 	};
 	const previous = projectCaches.get(root);
+	if (!refresh && previous?.key === key) {
+		projectCaches.delete(root);
+		projectCaches.set(root, previous);
+	}
 	const result = enumerateProject(root, rules, key, previous, refresh, allStopped);
 	const listing = { key, readers, result };
 	projectListings.set(root, listing);
@@ -524,7 +619,7 @@ async function projectListing(root: string, rules: ProjectSearchRules, refresh: 
 		// An explicit refresh supersedes an older walk, even if that walk finishes last.
 		if (projectListings.get(root) === listing && cache !== previous && !allStopped()) {
 			if (cache.unreadable) projectCaches.delete(root);
-			else projectCaches.set(root, cache);
+			else rememberProject(root, cache);
 		}
 		return cache;
 	} finally {

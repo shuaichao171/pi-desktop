@@ -164,6 +164,28 @@ test('concurrent project queries share directory and file reads while matching a
   assert.equal(edited.diagnostics.filesRead, files.length);
 });
 
+test('project listings retire cold workspaces but keep recently used listings and saved search rules', async t => {
+  const { searchProjectFiles, getProjectSearchRules, setProjectSearchRules } = await import('../packages/desktop/src/main/indexedSearch.ts');
+  const base = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'pi-listings-')));
+  const probe = globalThis.__projectSearchProbe = { opens: 0 };
+  t.after(async () => {
+    delete globalThis.__projectSearchProbe;
+    await fs.rm(base, { recursive: true });
+  });
+  const roots = Array.from({ length: 48 }, (_, index) => join(base, 'project-' + index));
+  await Promise.all(roots.map(root => fs.mkdir(root)));
+  const scan = root => searchProjectFiles(root, { query: 'not-there' });
+  setProjectSearchRules(roots[1], { ...getProjectSearchRules(roots[1]), include: ['**/*.md'] });
+  for (const root of roots) {
+    await scan(root);
+    await scan(roots[0]);
+  }
+  assert.equal(probe.opens, roots.length, 'the first project is frequently touched');
+  await scan(roots[1]);
+  assert.equal(probe.opens, roots.length + 1, 'a cold listing is rebuilt on demand');
+  assert.deepEqual(getProjectSearchRules(roots[1]).include, ['**/*.md']);
+});
+
 test('a cancelled file search returns while another reader is still waiting for the directory', async t => {
   const { searchProjectFiles, cancelDataSearch } = await import('../packages/desktop/src/main/indexedSearch.ts');
   const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'pi-walk-cancel-')));

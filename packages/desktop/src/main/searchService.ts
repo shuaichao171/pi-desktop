@@ -2,6 +2,7 @@
 import { lstat, open, opendir, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
+import { TEXT_ATTACHMENT_MARKER } from '@pidesktop/shared/attachmentPolicy';
 import type { UiAttachment, UiSessionSearchResult, WorkspaceEntry } from '@pidesktop/shared';
 
 const RESULT_LIMIT = 80;
@@ -13,7 +14,6 @@ const SEARCH_TIME_LIMIT = 8_000;
 const TEXT_LIMIT = 512_000;
 const SESSION_TEXT_LIMIT = 4 * 1024 * 1024;
 const SESSION_CONTEXT_LIMIT = 100_000;
-const TEXT_ATTACHMENT_MARKER = '\n\n<!-- pi-desktop:attachments-v1 -->\n';
 const IGNORED_DIRECTORIES = new Set([
 	'.git', '.hg', '.svn', 'node_modules', '.pnpm', '.yarn', '.next', '.nuxt',
 	'.cache', '__pycache__', '.venv',
@@ -52,7 +52,7 @@ function latestText(text: string, limit: number): string {
 	return text.slice(-limit).replace(/^[\uDC00-\uDFFF]/u, '');
 }
 
-function textPrefix(text: string, limit: number): string {
+export function textPrefix(text: string, limit: number): string {
 	if (text.length <= limit) return text;
 	if (limit <= 0) return '';
 	// A long-lived sliced string may keep the entire source message alive in V8.
@@ -66,7 +66,8 @@ function visibleText(message: Record<string, unknown>): string {
 		: Array.isArray(content) ? content
 			.filter((part): part is { type: 'text'; text: string } => !!part && part.type === 'text' && typeof part.text === 'string')
 			.map((part) => part.text).join(message.role === 'user' ? '\n' : '') : '';
-	return message.role === 'user' ? text.split(TEXT_ATTACHMENT_MARKER, 1)[0] ?? '' : text;
+	const marker = message.role === 'user' ? text.indexOf(TEXT_ATTACHMENT_MARKER) : -1;
+	return marker < 0 ? text : textPrefix(text, marker);
 }
 
 /** A remembered head can be an intermediate node. A stale one falls back to the latest chain. */
@@ -138,7 +139,7 @@ export async function readSessionForIndex(path: string, cwd: string, cancelled: 
 					continue;
 				}
 				if (entry.type === 'session') continue;
-				if (entry.type === 'session_info') name = typeof entry.name === 'string' ? entry.name.trim().slice(0, 500) || undefined : undefined;
+				if (entry.type === 'session_info') name = typeof entry.name === 'string' ? textPrefix(entry.name.trim(), 500) || undefined : undefined;
 				const legacy = typeof header.version !== 'number' || header.version < 2;
 				const id = typeof entry.id === 'string' ? entry.id : legacy ? `legacy-${entries.size}` : undefined;
 				if (!id) continue;
@@ -184,7 +185,7 @@ export async function readSessionForIndex(path: string, cwd: string, cancelled: 
 		const otherMessages = context ? [] : otherBranchMessages(entries, visited);
 		const timestamp = modified || Date.parse(String(header.timestamp)) || details.mtimeMs;
 		return {
-			summary: { path, cwd, id: header.id as string, name, firstMessage: messages.find((message) => message.role === 'user')?.text.slice(0, 500) ?? '', modified: new Date(timestamp).toISOString(), messageCount },
+			summary: { path, cwd, id: header.id as string, name, firstMessage: textPrefix(messages.find((message) => message.role === 'user')?.text ?? '', 500), modified: new Date(timestamp).toISOString(), messageCount },
 			messages,
 			otherMessages, branchLeafId, nodes: context ? [] : [...entries],
 			truncated,

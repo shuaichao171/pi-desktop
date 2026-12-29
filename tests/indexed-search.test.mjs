@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { cancelDataSearch, getProjectSearchRules, piSessionDirectory, readSessionPreview, rebuildSearchIndex, searchProjectFiles, searchSessionsPage, searchWorkspaceFiles, setProjectSearchRules } from '../packages/desktop/src/main/indexedSearch.ts';
+import { cancelDataSearch, getProjectSearchRules, piSessionDirectory, readSessionPreview, rebuildSearchIndex, searchProjectFiles, searchSessions, searchSessionsPage, searchWorkspaceFiles, setProjectSearchRules } from '../packages/desktop/src/main/indexedSearch.ts';
 import { readSessionForIndex } from '../packages/desktop/src/main/searchService.ts';
 
 async function fixture(t) {
@@ -86,6 +86,31 @@ test('upgrading the search budget refreshes only previously clipped histories', 
   assert.equal(cold.diagnostics.filesRead, 1);
   const warm = await import('../packages/desktop/src/main/indexedSearch.ts?recent-budget');
   assert.equal((await warm.searchSessionsPage(f.sessionsRoot, [f.cwd], request)).diagnostics.filesRead, 0);
+});
+
+test('streaming index recovery rereads only broken rows and writes a complete reusable index', async t => {
+  const f = await fixture(t);
+  const request = { query: 'needle' };
+  for (let i = 0; i < 12; i++) {
+    await session(f, 'large-' + i, [message('m', null, 'needle ' + '会话'.repeat(50_000))]);
+  }
+  assert.equal((await searchSessionsPage(f.sessionsRoot, [f.cwd], request)).total, 12);
+  const file = join(f.sessionsRoot, '.desktop-search-v1.json');
+  const text = await readFile(file, 'utf8');
+  assert.ok(Buffer.byteLength(text) > 2 * 1024 * 1024);
+  const lines = text.split('\n');
+  lines[3] = '["incomplete",';
+  const invalid = JSON.parse(lines[5].slice(0, -1));
+  invalid[1].parsed.summary.name = { length: 'bad' };
+  lines[5] = JSON.stringify(invalid) + ',';
+  await writeFile(file, lines.slice(0, -1).join('\n'));
+  const restarted = await import('../packages/desktop/src/main/indexedSearch.ts?recovery');
+  const recovered = await restarted.searchSessionsPage(f.sessionsRoot, [f.cwd], request);
+  assert.equal(recovered.total, 12);
+  assert.equal(recovered.diagnostics.filesRead, 2);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).entries.length, 12);
+  const clean = await import('../packages/desktop/src/main/indexedSearch.ts?recovered');
+  assert.equal((await clean.searchSessionsPage(f.sessionsRoot, [f.cwd], request)).diagnostics.filesRead, 0);
 });
 
 test('the disk index stores each long body once and restores both branches without reopening transcripts', async t => {
@@ -230,6 +255,20 @@ test('single-page lookups do not evict another search dialog’s pagination snap
   assert.deepEqual([first.sessions[0].id, second.sessions[0].id].sort(), ['one', 'two']);
 });
 
+test('an idle search releases its pagination results on the expiry timer without another query', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await fixture(t);
+  await writeFile(join(f.cwd, 'two.txt'), 'needle\nneedle');
+  const request = { query: 'needle', mode: 'content', requestId: crypto.randomUUID(), limit: 1 };
+  const page = await searchProjectFiles(f.cwd, request);
+  assert.ok(page.nextCursor);
+  t.mock.timers.tick(299_999);
+  assert.equal((await searchProjectFiles(f.cwd, { ...request, cursor: page.nextCursor })).files[0].line, 2);
+  // Timeouts advance independently of Date.now, so a lazy expiry check is insufficient.
+  t.mock.timers.tick(2);
+  await assert.rejects(searchProjectFiles(f.cwd, { ...request, cursor: page.nextCursor }), /过期/);
+});
+
 test('cancelled searches and non-paging file pickers release their results without evicting an open dialog', async t => {
   const f = await fixture(t);
   for (let i = 0; i < 82; i++) await writeFile(join(f.cwd, 'entry-' + i + '.txt'), 'text');
@@ -322,6 +361,19 @@ test('overlapping first searches share one index load instead of parsing every s
   assert.equal(latest.diagnostics.filesRead, 0);
 });
 
+test('index maintenance and anonymous searches never supersede one another in either order', async t => {
+  const f = await fixture(t);
+  await session(f, 'one', [message('m', null, 'needle')]);
+  const rebuild = () => rebuildSearchIndex(f.sessionsRoot, [f.cwd]);
+  const lookup = () => searchSessions(f.sessionsRoot, [f.cwd], 'needle');
+  const [firstBuild, firstSearch] = await Promise.all([rebuild(), lookup()]);
+  assert.equal(firstBuild.indexed, 1);
+  assert.equal(firstSearch.sessions.length, 1);
+  const [secondSearch, secondBuild] = await Promise.all([lookup(), rebuild()]);
+  assert.equal(secondBuild.indexed, 1);
+  assert.equal(secondSearch.sessions.length, 1);
+});
+
 test('concurrent cold searches parse each unchanged session only once across dialogs', async t => {
   const f = await fixture(t);
   const count = 32;
@@ -335,6 +387,29 @@ test('concurrent cold searches parse each unchanged session only once across dia
   const edited = await Promise.all([search('changed'), search('needle')]);
   assert.deepEqual(edited.map(page => page.total), [1, count - 1]);
   assert.equal(edited[0].diagnostics.filesRead + edited[1].diagnostics.filesRead, 1);
+});
+
+test('dense alternate branches and retained cursors are bounded while the recently paged dialog stays usable', async t => {
+  const f = await fixture(t);
+  const chain = Array.from({ length: 20_010 }, (_, i) => message('q' + i, i === 0 ? null : 'q' + (i - 1), 'needle'));
+  await session(f, 'branches', [...chain, message('current', null, 'needle now')]);
+  await session(f, 'more', [message('also', null, 'needle here')]);
+  const page = (requestId, cursor) => searchSessionsPage(f.sessionsRoot, [f.cwd], {
+    query: 'needle', otherBranches: true, limit: 10, requestId, cursor,
+  });
+  const ids = Array.from({ length: 5 }, () => crypto.randomUUID());
+  try {
+    const first = await page(ids[0]), second = await page(ids[1]);
+    assert.equal(first.total, 20_000);
+    assert.equal(first.truncated, true);
+    assert.deepEqual(first.sessions.slice(0, 2).map(hit => hit.messageId).sort(), ['also', 'current']);
+    await page(ids[2]);
+    await page(ids[3]);
+    const more = await page(ids[0], first.nextCursor);
+    await page(ids[4]);
+    await assert.rejects(page(ids[1], second.nextCursor), /过期/);
+    assert.equal((await page(ids[0], more.nextCursor)).sessions.length, 10);
+  } finally { ids.forEach(cancelDataSearch); }
 });
 
 test('dense multiline files keep one result per matching line and stable positions across pages', async t => {

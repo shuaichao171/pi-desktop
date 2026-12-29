@@ -91,6 +91,11 @@ const stateFileWriteQueues = new Map<string, Promise<void>>();
 export async function writeStateFileAsync(path: string, value: unknown): Promise<void> {
 	const contents = JSON.stringify(value);
 	if (contents === undefined) throw new Error(`无法序列化状态文件：${path}`);
+	return writeStateFileChunksAsync(path, [contents]);
+}
+
+/** Large immutable snapshots can be serialized lazily, with the same queue and atomic replace. */
+export async function writeStateFileChunksAsync(path: string, chunks: Iterable<string>): Promise<void> {
 	const previous = stateFileWriteQueues.get(path) ?? Promise.resolve();
 	const write = previous.then(async () => {
 		await mkdir(dirname(path), { recursive: true });
@@ -98,7 +103,7 @@ export async function writeStateFileAsync(path: string, value: unknown): Promise
 		try {
 			const file = await open(temporary, 'wx', 0o600);
 			try {
-				await file.writeFile(contents, 'utf8');
+				for (const chunk of chunks) await file.writeFile(chunk, 'utf8');
 				await file.sync();
 			} finally {
 				await file.close();

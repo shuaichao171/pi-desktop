@@ -3,7 +3,28 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { backupCorruptStateFile, backupCorruptStateFileAsync, CorruptStateFileError, readStateFile, readStateFileAsync, writeStateFile, writeStateFileAsync } from '../packages/desktop/src/main/stateFiles.ts';
+import { backupCorruptStateFile, backupCorruptStateFileAsync, CorruptStateFileError, readStateFile, readStateFileAsync, writeStateFile, writeStateFileAsync, writeStateFileChunksAsync } from '../packages/desktop/src/main/stateFiles.ts';
+
+test('interrupted chunk serialization preserves the previous file and the next writer can publish', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-chunk-state-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const path = join(dir, 'workspace.json');
+  await writeStateFileAsync(path, { cwd: 'before' });
+  function* interrupted() {
+    yield '{"cwd":"';
+    yield 'partial';
+    throw new Error('interrupted');
+  }
+  await assert.rejects(writeStateFileChunksAsync(path, interrupted()), /interrupted/);
+  assert.deepEqual(readStateFile(path, () => ({}), isSettings), { cwd: 'before' });
+  assert.deepEqual(readdirSync(dir), ['workspace.json']);
+  await Promise.all([
+    writeStateFileAsync(path, { cwd: 'concurrent' }),
+    writeStateFileChunksAsync(path, ['{"cwd":', '"完成 🚀"', '}']),
+  ]);
+  assert.deepEqual(readStateFile(path, () => ({}), isSettings), { cwd: '完成 🚀' });
+  assert.deepEqual(readdirSync(dir), ['workspace.json']);
+});
 
 const isSettings = (value) => typeof value === 'object' && value !== null && !Array.isArray(value)
   && typeof value.cwd === 'string';
