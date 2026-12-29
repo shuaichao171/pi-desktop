@@ -361,6 +361,26 @@ test('same-size edits to settled rows also invalidate the cached preview', async
   assert.equal(useChatStore.getState().messages[0].thinking, 'new');
 });
 
+test('matching text cannot hide an attachment replaced while the session was in the background', async () => {
+  const message = text => ({ ...userMessage('1', 'same prompt'), attachments: [{ kind: 'text', name: 'a.txt', mimeType: 'text/plain', text }] });
+  await returnToLiveSession({ messages: [message('abc')] }, { messages: [message('xyz')] });
+  assert.deepEqual(useChatStore.getState().messages, [message('xyz')]);
+});
+
+test('a settled tool with the same output can have new metadata after a switch', async () => {
+  const item = count => ({ id: 'task', order: 1, tool: 'subagent', title: 'Check', status: 'done', detail: 'ok',
+    subagent: { agent: 'verify', toolCount: count } });
+  await returnToLiveSession({ activities: [item(1)] }, { activities: [item(2)] });
+  assert.deepEqual(useChatStore.getState().activities, [item(2)]);
+});
+
+test('a matching completion time cannot hide a changed run start time', async () => {
+  const run = startedAt => ({ id: 'r', startedAt, finishedAt: 500, status: 'completed' });
+  const messages = [{ ...userMessage('1', 'question'), runId: 'r' }];
+  await returnToLiveSession({ messages, runs: [run(100)] }, { messages, runs: [run(200)] });
+  assert.deepEqual(useChatStore.getState().runs, [run(200)]);
+});
+
 test('a warm switch-back never keeps the left conversation fleet and shows the replayed target fleet', async () => {
   const host = createHost({ snapshot: { ...baseSnapshot, messages: [userMessage('1', 'question')] } });
   useChatStore.getState().setBridge(host.bridge);

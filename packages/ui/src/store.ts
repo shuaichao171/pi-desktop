@@ -10,6 +10,7 @@ import { createContext, useContext } from 'react';
 import { useStore, type UseBoundStore } from 'zustand';
 import { createStore, type StoreApi } from 'zustand/vanilla';
 import { sessionOpenMetrics } from './sessionOpenMetrics.ts';
+import { samePreviewRow, SessionPreviewCache } from './sessionPreviews.ts';
 import { readSessionTree } from './sessionTree.ts';
 import { translate } from './i18n.ts';
 import { parseSlashCommand } from './composerSlash.ts';
@@ -1418,6 +1419,7 @@ modelProviders: [...get().modelProviders],
 		}
 		if (get().bridge !== bridge) return;
 		sessionListRequests.set(cwd, (sessionListRequests.get(cwd) ?? 0) + 1);
+		sessionConversationPreviews.removeWorkspace(cwd);
 		const cancelledSources = new Set<string>();
 		set((state) => {
 			const removedKey = sidebarWorkspaceKey(cwd);
@@ -3090,9 +3092,7 @@ async function executePendingSessionMove(moveId: string): Promise<void> {
 			// Prime the keep-warm cache under moved.path so switching to the relocated
 			// transcript never flashes blank or drops the current reading position.
 			if (currentNow.messages.length + currentNow.activities.length > 0) {
-				sessionConversationPreviews.delete(moved.path);
 				sessionConversationPreviews.set(moved.path, {
-					at: Date.now(),
 					cwd: moved.cwd,
 					messages: currentNow.messages,
 					// The target workspace has no claim on same-named source files.
@@ -3753,21 +3753,7 @@ function rememberRecoverableNewDraft(preparing: SessionPreparation): void {
 		recoverableNewDrafts.push({ bridge: preparing.bridge, cwd: preparing.options?.cwd, scope: preparing.draftScope });
 	}
 }
-/** Conversation snapshot kept when navigating away (zcode SessionDataLayer keep-warm). */
-interface SessionConversationPreview {
-	at: number;
-	cwd: string;
-	messages: UiMessage[];
-	activities: UiToolActivity[];
-	runs: UiConversationRun[];
-	fileChanges: UiFileChange[];
-	fileChangeTurns: UiFileChangeTurn[];
-	fileChangeActiveRunId: string | null;
-	historyTotal: number;
-}
-const sessionConversationPreviews = new Map<string, SessionConversationPreview>();
-const SESSION_PREVIEW_TTL_MS = 60_000;
-const SESSION_PREVIEW_LIMIT = 8;
+const sessionConversationPreviews = new SessionPreviewCache();
 
 /** A confirmed deletion also retires the saved Ctrl+Tab entry and its agent pin. */
 function forgetDeletedSession(bridge: AgentBridge, path: string): void {
@@ -3785,24 +3771,7 @@ function stashSessionConversationPreview(): void {
 	// it under its actual owner, never under the optimistically selected target.
 	const { cwd, sessionPath } = state.transcriptOwner ?? state;
 	if (!sessionPath || messages.length + activities.length === 0) return;
-	sessionConversationPreviews.delete(sessionPath);
-	sessionConversationPreviews.set(sessionPath, { at: Date.now(), cwd, messages, activities, runs, fileChanges, fileChangeTurns, fileChangeActiveRunId, historyTotal });
-	while (sessionConversationPreviews.size > SESSION_PREVIEW_LIMIT) {
-		const oldest = sessionConversationPreviews.keys().next();
-		if (oldest.done) break;
-		sessionConversationPreviews.delete(oldest.value);
-	}
-}
-
-/** The cached transcript is committed together with the selection, in one update. */
-function takeSessionConversationPreview(cwd: string, path: string): SessionConversationPreview | undefined {
-	// Deletion evicts by file path; a cache hit also has to match its workspace.
-	const preview = sessionConversationPreviews.get(path);
-	if (preview?.cwd !== cwd) return undefined;
-	sessionConversationPreviews.delete(path);
-	if (Date.now() - preview.at > SESSION_PREVIEW_TTL_MS) return undefined;
-	sessionConversationPreviews.set(path, preview);
-	return preview;
+	sessionConversationPreviews.set(sessionPath, { cwd, messages, activities, runs, fileChanges, fileChangeTurns, fileChangeActiveRunId, historyTotal });
 }
 
 
@@ -3841,22 +3810,14 @@ function readyMatchesPaintedPreview(previous: ChatState, event: ReadyEvent): boo
 	if (previous.historyTotal !== (event.historyTotal ?? messages.length + activities.length)) return false;
 	for (let index = 0; index < messages.length; index += 1) {
 		const painted = previous.messages[index]!, next = messages[index]!;
-		if (painted.id !== next.id || painted.status !== next.status || next.status === 'streaming'
-			|| painted.thinkingStatus !== next.thinkingStatus || next.thinkingStatus === 'streaming'
-			|| painted.text !== next.text || painted.thinking !== next.thinking || painted.thinkingTruncated !== next.thinkingTruncated) return false;
+		if (next.status === 'streaming' || next.thinkingStatus === 'streaming' || !samePreviewRow(painted, next)) return false;
 	}
 	for (let index = 0; index < activities.length; index += 1) {
 		const painted = previous.activities[index]!, next = activities[index]!;
-		if (painted.id !== next.id || painted.status !== next.status || next.status === 'running'
-			|| painted.detail !== next.detail || painted.diff !== next.diff
-			|| painted.presentedFiles || next.presentedFiles) return false;
+		if (next.status === 'running' || painted.presentedFiles || next.presentedFiles || !samePreviewRow(painted, next)) return false;
 	}
 	const runs = event.runs ?? [];
-	if (previous.runs.length !== runs.length) return false;
-	for (let index = 0; index < runs.length; index += 1) {
-		const painted = previous.runs[index]!, run = runs[index]!;
-		if (painted.id !== run.id || painted.status !== run.status || painted.finishedAt !== run.finishedAt) return false;
-	}
+	if (!samePreviewRow(previous.runs, runs)) return false;
 	return previous.fileChanges.length === (event.fileChanges ?? []).length;
 }
 function restoreSettledConversation(set: (partial: Partial<ChatState>) => void): void {
@@ -3905,7 +3866,7 @@ function beginOptimisticSessionSwitch(set: (partial: Partial<ChatState>) => void
 	if (!identityChanged && nextSessionId === state.sessionId) return;
 	// Include output since the last ready, but never capture a superseded preview.
 	if (!showingSessionPreview(state) && state.sessionId) captureSettledConversation();
-	const preview = identityChanged && target.sessionPath !== null ? takeSessionConversationPreview(nextCwd, target.sessionPath) : undefined;
+	const preview = identityChanged && target.sessionPath !== null ? sessionConversationPreviews.take(nextCwd, target.sessionPath) : undefined;
 	const retainedOwner = state.transcriptOwner ?? { cwd: state.cwd, sessionPath: state.sessionPath, sessionId: state.sessionId };
 	const displayCwd = displayWorkspaceForSession(state.pendingSessionMoves, nextCwd, target.sessionPath, nextSessionId);
 	set({
