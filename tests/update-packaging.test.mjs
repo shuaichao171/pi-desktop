@@ -52,6 +52,9 @@ test('default builder feed matches the shipped source configuration and copies g
 
 test('Windows packaging entries ship node-pty prebuilds instead of running node-gyp', () => {
   assert.deepEqual(WINDOWS_PTY_PREBUILD_CONFIG, { npmRebuild: false });
+  const config = YAML.parse(readFileSync(new URL('../packages/desktop/electron-builder.yml', import.meta.url), 'utf8'));
+  assert.ok(config.asarUnpack.includes('out/main/windowsTerminalHost.mjs'));
+  assert.ok(config.asarUnpack.includes('**/node-pty/**'));
   // Both Windows entries must opt out of native rebuilds; the debug entry used to
   // invoke node-gyp and fail on machines without Visual Studio.
   for (const entry of ['dist-win.mjs', 'dist-debug.mjs']) {

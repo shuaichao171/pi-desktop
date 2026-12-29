@@ -148,12 +148,22 @@ test('natural shell exit releases native output worker and remains restartable',
     finally { await removeTerminalDirectory(cwd); }
   });
   const first = await service.open({ cwd, cols: 80, rows: 24 });
-  service.write({ id: first.id, data: windows ? 'exit\r' : 'exit\n' });
+  const owner = service.terminal.pty;
+  service.write({ id: first.id, data: windows ? "Write-Output ('LAST_' + 'BYTES'); exit 7\r" : "printf 'LAST_%s\\n' BYTES; exit 7\n" });
   await until('natural shell exit', async () => !(await service.get(cwd)).running);
-  assert.equal((await service.get(cwd)).running, false);
+  const stopped = await service.get(cwd);
+  assert.equal(stopped.running, false);
+  assert.equal(stopped.exitCode, 7);
+  assert.match(stripVTControlCharacters(stopped.output), /LAST_BYTES/);
+  if (windows) {
+    assert.equal(owner.exited, true);
+    assert.throws(() => process.kill(owner.pid, 0), { code: 'ESRCH' });
+  }
   const second = await service.open({ cwd, cols: 80, rows: 24 });
   assert.notEqual(second.id, first.id);
+  const replacement = service.terminal.pty;
   await service.close(second.id);
+  if (windows) assert.equal(replacement.exited, true);
 });
 
 test('removing a workspace releases its terminal so the next project can open one', { timeout: 60000 }, async t => {

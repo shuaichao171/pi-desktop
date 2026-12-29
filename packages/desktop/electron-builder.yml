@@ -22,6 +22,7 @@ asarUnpack:
   - '**/koffi/**'
   - '**/@koromix/**'
   # ConPTY helpers and native output workers must execute outside the archive.
+  - out/main/windowsTerminalHost.mjs
   - '**/node-pty/**'
   # PDF workers import their module by file URL, which Node cannot resolve inside ASAR.
   - '**/pdfjs-dist/**'

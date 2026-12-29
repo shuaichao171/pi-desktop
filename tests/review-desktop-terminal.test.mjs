@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { registerHooks } from 'node:module';
 import { test } from 'node:test';
 
 const stub = (source) => ({ url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true });
 registerHooks({ resolve(specifier, context, nextResolve) {
+  if (context.parentURL?.endsWith('/main/windowsTerminalProcess.ts') && specifier === 'node:child_process') {
+    return stub('export const fork = () => globalThis.__reviewHelper;');
+  }
   if (context.parentURL?.endsWith('/main/workspaceTerminal.ts')) {
     if (specifier === 'node:child_process') return stub('export const execFile = (...args) => globalThis.__reviewTerminalStop(...args);');
     if (specifier === 'node:fs/promises') return stub(`
       export async function realpath(path) { await globalThis.__reviewTerminalStart; return path; }
       export const stat=async()=>({isDirectory:()=>true});
     `);
-    if (specifier === 'node-pty') return stub(`
+    if (specifier === 'node-pty' || specifier === './windowsTerminalProcess.ts') return stub(`
       export function spawn() { globalThis.__reviewTerminalSpawns++;
         return globalThis.__reviewPty ?? {onData(){},onExit(){},kill(){},pause(){},resume(){}};
       }
@@ -24,7 +28,7 @@ function fakeTerminal(t) {
   const events = [], stops = [];
   const pty = globalThis.__reviewPty = {
     onData(callback) { this.data = callback; }, onExit(callback) { this.exit = callback; },
-    kill() {}, pause() {}, resume() {}, write() {}, resize() {},
+    pid: process.platform === 'win32' ? 12345 : undefined, kill() {}, pause() {}, resume() {}, write() {}, resize() {},
   };
   globalThis.__reviewTerminalSpawns = 0;
   globalThis.__reviewTerminalStop = (...args) => stops.push(args.at(-1));
@@ -40,6 +44,15 @@ function fakeTerminal(t) {
   });
   return { service, pty, events, stops, open };
 }
+
+test('a helper without pipes fails cleanly even when its spawn error arrives later', async t => {
+  const { spawn } = await import('../packages/desktop/src/main/windowsTerminalProcess.ts');
+  const helper = globalThis.__reviewHelper = new EventEmitter();
+  t.after(() => { delete globalThis.__reviewHelper; });
+  assert.throws(() => spawn('fixture', [], { cwd: '/fixture', cols: 80, rows: 24 }), /管道创建失败/);
+  helper.emit('error', Object.assign(new Error('pipe limit'), { code: 'EMFILE' }));
+  assert.equal(helper.listenerCount('error'), 0);
+});
 
 test('reattaching during a buffered write returns a matching output cursor', async t => {
   const { open, pty, events, service } = fakeTerminal(t);
@@ -75,6 +88,28 @@ test('late data and duplicate exit events cannot revive a released terminal', as
   assert.equal(view.exitCode, 3);
 });
 
+test('a hidden terminal with many small updates applies pressure and accepts a cumulative reply', async t => {
+  const { service, open, pty, events } = fakeTerminal(t);
+  const { cwd, id } = await open();
+  let pauses = 0, resumes = 0;
+  pty.pause = () => { pauses++; };
+  pty.resume = () => { resumes++; };
+  for (let i = 0; i < 1024; i++) {
+    pty.data('x');
+    await service.get(cwd);
+  }
+  assert.equal(pauses, 1);
+  service.acknowledge({ id, sequence: 100 });
+  service.acknowledge({ id, sequence: 50 });
+  assert.equal(resumes, 0);
+  service.acknowledge({ id, sequence: events.at(-1).sequence });
+  assert.equal(resumes, 1);
+  assert.equal(service.terminal.pending.size, 0);
+  assert.equal(service.terminal.pendingBytes, 0);
+  pty.data('after');
+  assert.equal((await service.get(cwd)).output, 'x'.repeat(1024) + 'after');
+});
+
 test('concurrent terminal close, workspace release and disposal share one tree shutdown', { skip: process.platform !== 'win32' }, async t => {
   const { open, service, stops } = fakeTerminal(t);
   const { id, cwd } = await open();
@@ -89,16 +124,12 @@ test('concurrent terminal close, workspace release and disposal share one tree s
   assert.equal(await service.get(cwd), null);
 });
 
-test('an exited ConPTY shell releases its own handles without scheduling another process kill', async t => {
+test('a naturally exited terminal never schedules a second kill of its released PID', async t => {
   const calls = [];
   let exit;
   globalThis.__reviewTerminalSpawns = 0;
   globalThis.__reviewPty = {
-    _agent: {
-      _useConpty: true, _useConptyDll: false, exitCode: 0, pty: 42,
-      _ptyNative: { kill(id, dll) { calls.push(['release', id, dll]); } },
-      _conoutSocketWorker: { dispose() { calls.push(['dispose']); } },
-    },
+    pid: process.platform === 'win32' ? 12345 : undefined,
     onData() {}, onExit(callback) { exit = callback; },
     kill() { calls.push(['kill old pid']); },
   };
@@ -111,7 +142,7 @@ test('an exited ConPTY shell releases its own handles without scheduling another
   await service.open({ cwd: '/fixture', cols: 80, rows: 24 });
   exit({ exitCode: 0 });
   await service.dispose();
-  assert.deepEqual(calls, [['release', 42, false], ['dispose']]);
+  assert.deepEqual(calls, []);
 });
 
 test('returning to the same workspace with a trailing separator reattaches to its shell', async t => {
@@ -139,6 +170,48 @@ test('returning to the same workspace with a trailing separator reattaches to it
   assert.equal(events[0].cwd, current);
   service.acknowledge({ id: original.id, sequence: events[0].sequence });
   assert.equal(globalThis.__reviewTerminalSpawns, 1);
+});
+
+test('a failed terminal startup leaves no visible session, stale event or occupied slot', async t => {
+  const { service, open, pty, events } = fakeTerminal(t);
+  const startup = Promise.withResolvers();
+  pty.ready = startup.promise;
+  const first = open();
+  const rejected = assert.rejects(first, /fixture failure/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await service.get('/fixture'), null);
+  pty.data('not ready');
+  pty.exit({ exitCode: 1 });
+  startup.reject(new Error('fixture failure'));
+  await rejected;
+  assert.equal(await service.get('/fixture'), null);
+  assert.deepEqual(events, []);
+  pty.ready = Promise.resolve();
+  assert.equal((await open()).running, true);
+});
+
+test('shutdown during helper startup waits for its pipes and invalidates the opening', { skip: process.platform !== 'win32' }, async t => {
+  const { service, open, pty, events, stops } = fakeTerminal(t);
+  const startup = Promise.withResolvers(), pipes = Promise.withResolvers();
+  pty.ready = startup.promise;
+  pty.closed = pipes.promise;
+  const opening = assert.rejects(open(), /已关闭/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await service.get('/fixture'), null);
+  let closed = false;
+  const ending = service.dispose().then(() => { closed = true; });
+  assert.equal(stops.length, 1);
+  stops[0](null);
+  startup.resolve();
+  pty.data('late');
+  pty.exit({ exitCode: 1 });
+  await new Promise(resolve => setImmediate(resolve));
+  const early = closed;
+  pipes.resolve();
+  await Promise.all([opening, ending]);
+  assert.equal(early, false);
+  assert.equal(await service.get('/fixture'), null);
+  assert.deepEqual(events, []);
 });
 
 test('a terminal still resolving its workspace cannot spawn a shell after disposal', async () => {
