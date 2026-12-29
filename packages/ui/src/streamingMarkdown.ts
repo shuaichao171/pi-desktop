@@ -55,6 +55,10 @@ export interface OpenCode {
 	lineCount: number;
 }
 
+/** A complete fence carries the final LF that the normal Markdown renderer
+ * supplies. Only an open fence needs an incremental line count. */
+export type LiteralCode = Pick<OpenCode, 'offset' | 'source'> & { lineCount?: number };
+
 export interface StreamingMarkdown {
 	text: string;
 	pieces: string[];
@@ -162,4 +166,18 @@ export function splitStreamingMarkdown(text: string, minPieceChars = MIN_PIECE_C
 export function advanceStreamingMarkdown(text: string, previous?: StreamingMarkdown): StreamingMarkdown {
 	if (previous?.text === text) return previous;
 	return scan(text, MIN_PIECE_CHARS, previous && text.startsWith(previous.text) ? previous : undefined, true);
+}
+
+/** Reuse the confirmed literal body when a large fence closes at the end of
+ * its piece. Uncertain boundaries still go through the full Markdown grammar. */
+export function completedCodePiece(text: string): { header: string; code: LiteralCode } | null {
+	if (text.length < 32 * 1024 || text.includes('\r')) return null;
+	const closing = /\n {0,3}(\x60{3,}|~{3,})[ \t]*\n*$/.exec(text);
+	if (!closing) return null;
+	const prefix = text.slice(0, closing.index + 1);
+	const frame = advanceStreamingMarkdown(prefix);
+	const fence = frame.checkpoint.fence;
+	if (!fence || !frame.openCode || frame.pieces.length !== 1 || !closing[1]!.startsWith(fence.mark)
+		|| prefix.length - fence.body < 32 * 1024) return null;
+	return { header: frame.pieces[0]!, code: { offset: frame.openCode.offset, source: prefix.slice(fence.body) } };
 }

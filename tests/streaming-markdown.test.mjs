@@ -4,7 +4,8 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { remarkResultFiles } from '../packages/ui/src/resultFileReferences.ts';
-import { advanceStreamingMarkdown, splitStreamingMarkdown } from '../packages/ui/src/streamingMarkdown.ts';
+import { splitMarkdownRows } from '../packages/ui/src/markdownRows.ts';
+import { advanceStreamingMarkdown, completedCodePiece, splitStreamingMarkdown } from '../packages/ui/src/streamingMarkdown.ts';
 import { remarkWindowsPathEscapes } from '../packages/ui/src/windowsPathEscapes.ts';
 
 const uiRequire = createRequire(new URL('../packages/ui/package.json', import.meta.url));
@@ -145,6 +146,23 @@ test('800 streamed code lines keep one Markdown header and scan each complete li
 	t.diagnostic(`Opener and 800 updates: ${fullReads} full-scan vs ${lineReads} incremental line lookups, ${header.length} stable Markdown characters`);
 });
 
+test('only a matching top-level closing fence can reuse a large literal body', () => {
+	const source = 'const item = "<example> & ~~~";\n'.repeat(1400) + '\n\n';
+	const header = '说明。\n\n~~~~ts\n';
+	const collapsed = completedCodePiece(header + source + '  ~~~~~\t\n');
+	assert.equal(collapsed.header, header);
+	assert.equal(collapsed.code.offset, header.indexOf('~~~~ts'));
+	assert.equal(collapsed.code.source, source);
+	assert.equal(collapsed.code.lineCount, undefined);
+	for (const end of ['~~~', '\x60\x60\x60\x60', '~~~~ comment', '    ~~~~', '~~~~\nnext paragraph', '~~~~\u00a0']) {
+		assert.equal(completedCodePiece(header + source + end), null);
+	}
+	for (const start of ['  ~~~~ts\n', '> ~~~~ts\n', '~~~ts\n~~~\n', '<pre>\n~~~~\n', '~~~~ts\r\n']) {
+		assert.equal(completedCodePiece(start + source + '~~~~\n'), null);
+	}
+	assert.equal(completedCodePiece('\x60\x60\x60js\n' + source + '\x60\x60\x60\n').code.source, source);
+});
+
 test('a partial close can become code, and competing appends never mutate the committed cursor', () => {
 	const header = 'A paragraph. '.repeat(60) + '\n\n~~~~ts\r\n';
 	const initial = advanceStreamingMarkdown(header + 'first\r');
@@ -190,6 +208,23 @@ test('incremental cuts match a fresh scan across partial Markdown syntax and mix
 	}
 });
 
+test('dense row groups keep a stable prefix and fall back when another block can change the list', () => {
+	const first = Array.from({ length: 33 }, (_, i) => '- 文件 src/file-' + i + '.ts').join('\n');
+	const list = splitMarkdownRows(first);
+	assert.equal(list.kind, 'ul');
+	assert.equal(list.groups.length, 3);
+	assert.deepEqual(splitMarkdownRows(first + ' continued').groups.slice(0, -1), list.groups.slice(0, -1));
+	assert.equal(splitMarkdownRows(first + '\n-').groups.at(-1), '- 文件 src/file-32.ts\n-');
+	for (const suffix of ['\n\n- new', '\n  - nested', '\n- [x] task', '\n- 1. child', '\n- ---',
+		'\n- # heading', '\n- <b>HTML', '\n- [ref]: /target', '\n+ switched', '\n- ~~~ts', '\nparagraph']) {
+		assert.equal(splitMarkdownRows(first + suffix), null, suffix);
+	}
+	const rows = '\n| a | src/file.ts |'.repeat(40);
+	for (const invalid of ['| A | B |\n|---|', '| A | B |\n|oops|---|', '| A \\| B |\n|---|---|']) {
+		assert.equal(splitMarkdownRows(invalid + rows), null);
+	}
+});
+
 test('a growing reply re-parses only its last piece and keeps its blocks when it settles', async () => {
 	const { createServer } = await import(pathToFileURL(desktopRequire.resolve('vite')).href);
 	const server = await createServer({ root: fileURLToPath(new URL('../packages/ui', import.meta.url)), configFile: false, server: { middlewareMode: true, hmr: false, ws: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom' });
@@ -200,12 +235,31 @@ test('a growing reply re-parses only its last piece and keeps its blocks when it
 		const markup = (streaming) => renderToStaticMarkup(createElement(StreamingContentContext.Provider, { value: streaming }, createElement(ConversationMarkdown, null, reply)));
 		assert.equal(markup(true), markup(false));
 		const renderReply = (text, streaming) => renderToStaticMarkup(createElement(StreamingContentContext.Provider, { value: streaming }, createElement(ConversationMarkdown, null, text)));
+		const plain = '持续验证。'.repeat(1700);
+		for (const text of [plain, '## 正文\n\n' + plain, plain + ' **尾部强调**', plain + ' http://localhost',
+			plain + ' src/file.ts', plain + ' README', plain + ' &amp;', plain + '\n\n- list', '1) ' + plain, plain + '  ']) {
+			assert.equal(renderReply(text, true), renderReply(text, false), text.slice(-36));
+		}
+		const repeated = (make) => Array.from({ length: 49 }, (_, i) => make(i)).join('\n');
+		for (const dense of [
+			repeated(i => '- 这里是 **文件** src/a' + i + '.ts'),
+			'标题\n\n' + repeated(i => '+ Plain ~~term~~ ' + i) + '\n+ ',
+			'## Header\n\n' + repeated(i => '* Visit [web](https://example.com/' + i + ')'),
+			repeated(i => (i + 1) + '. 内容 ' + i + ' 包含 &amp;'),
+			repeated(i => (i + 8) + ') Read E:\\dir\\.github\\file' + i + '.yml').replaceAll('\n', '\r\n'),
+			'| left | right |\n|:--|--:|\n' + repeated(i => '| a\\|b | src/file-' + i + '.ts |'),
+			'开始。\n\n| a | b |\n|---|---|\n' + repeated(i => '| ' + i + ' | **说明** |') + '\n|',
+		]) {
+			assert.ok(splitMarkdownRows(dense));
+			assert.equal(renderReply(dense, true), renderReply(dense, false), dense.slice(0, 60));
+		}
 		for (const text of [
 			'~~~js\nconst x = "<tag>&";\n',
 			'~~~ts\nconst a = 1\n~~~\n\n~~~sh\n\tcat "E:\\proj\\.github\\ci.yml"\n',
 			'E:\\proj\\.github\\ci.yml\r\n\r\n~~~ts\r\nfirst\r\nsecond\r\n\r\n',
 			'- a list\n- another item\n\n~~~text\n- not a list\n\n[not]: /a',
 			'~~~\n\n\n', '~~~ts\nx\n~~~\nAfter', '~~~ts\nx\n~~~abc', '~~~js\n' + 'let x = 123;\n'.repeat(800),
+			'说明。\n\n~~~ts\n' + 'const message = "<tag>&";\n'.repeat(2000) + '\n\n~~~\n',
 		]) assert.equal(renderReply(text, true), renderReply(text, false), text.slice(0, 100));
 	} finally { await server.close(); }
 	const reply = 'A paragraph of ordinary reply text that is long enough.\n\n'.repeat(400);

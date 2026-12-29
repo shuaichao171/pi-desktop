@@ -4,7 +4,7 @@ import { findRegExp } from '../transcriptFind';
 import { useHighlighter } from '../codeHighlighter';
 import { useWorkerHighlight, WORKER_HIGHLIGHT_LINE_LIMIT } from '../codeHighlightWorkerPool';
 import { StreamingContentContext } from '../streamingContent';
-import type { OpenCode } from '../streamingMarkdown';
+import type { LiteralCode } from '../streamingMarkdown';
 import { useT } from '../i18n';
 import { Icon } from './Icons';
 import { MermaidDiagram } from './MermaidDiagram';
@@ -168,7 +168,7 @@ export function extractCodeBlock(children: ReactNode, liveSource?: string): { co
 }
 
 /** Shared react-markdown renderer: fenced blocks become CodeBlock, inline stays. */
-export function renderMarkdownPre({ children, open }: { children?: ReactNode; open?: OpenCode | null }): ReactNode {
-	const block = extractCodeBlock(children, open?.source);
-	return block ? <CodeBlock code={block.code} language={block.language} openLineCount={open?.lineCount} /> : <pre>{children}</pre>;
+export function renderMarkdownPre({ children, literal }: { children?: ReactNode; literal?: LiteralCode | null }): ReactNode {
+	const block = extractCodeBlock(children, literal?.source);
+	return block ? <CodeBlock code={block.code} language={block.language} openLineCount={literal?.lineCount} /> : <pre>{children}</pre>;
 }

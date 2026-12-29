@@ -49,13 +49,21 @@ export function parseResultFileReference(value: string, mode: 'link' | 'auto' = 
   return reference;
 }
 
+// Automatic references require an extension or one of the extensionless
+// names above. Encoded characters may supply either, so keep percent escapes.
+export function mayContainFileReference(text: string): boolean {
+  return /[.%]|Dockerfile|Makefile|LICENSE|README/i.test(text);
+}
+
 export function resultFileTextMatches(text: string): Array<{ start: number; end: number; reference: ResultFileReference }> {
   const matches: Array<{ start: number; end: number; reference: ResultFileReference }> = [];
+  if (!mayContainFileReference(text)) return matches;
   // Unquoted prose is intentionally conservative. Paths containing spaces remain
   // supported inside inline code and explicit Markdown links.
   const tokens = /[^\s<>"'`，。；：！？、（）【】]+/gu;
   for (const token of text.matchAll(tokens)) {
     const original = token[0];
+    if (!mayContainFileReference(original)) continue;
     if (/^(?:[a-z][a-z\d+.-]*:\/\/|www\.)/i.test(original) && !/^file:/i.test(original)) continue;
     const prefix = /^[([{]+/.exec(original)?.[0].length ?? 0;
     const value = original.slice(prefix).replace(/[),.;!}\]]+$/, '');

@@ -73,6 +73,9 @@ export const ConversationTurn = memo(function ConversationTurn({ entry, messages
   const expanded = hasProcess && (Boolean(outputHit) || searchExpands || (choice ?? running));
   const mountedProcess = useRef(false);
   if (expanded) mountedProcess.current = true;
+  // When the live reply is the entire process, promote it in place. Parsing
+  // and mounting a second copy on completion also discards selection and focus.
+  const direct = Boolean(answer && !hasProcess && mountedProcess.current && ownMessages.length === 1);
   useLayoutEffect(() => {
     // Consume the find jump so it cannot replay on a virtual remount, but
     // leave the reader's own disclosure choice intact after the query clears.
@@ -109,22 +112,22 @@ export const ConversationTurn = memo(function ConversationTurn({ entry, messages
         ? <button type="button" className="pd-turn-summary" aria-expanded={expanded} aria-controls={detailId} onClick={() => setChoice(!expanded)}>{header}</button>
         : <div className="pd-turn-summary">{header}</div>)}
       {omitted !== null && <span className="pd-find-omitted">{t('chat.find.omittedLabel')}<span data-find-omitted>{omitted}</span></span>}
-      {hasProcess && <div className="pd-turn-process"><ActivityDisclosure id={detailId} expanded={expanded}>
-        {(running || mountedProcess.current) && <div className="pd-turn-steps">{entry.entries.map(item => {
+      {(hasProcess || direct) && <div className={direct ? undefined : 'pd-turn-process'}><ActivityDisclosure id={detailId} expanded={expanded || direct} plain={direct}>
+        {(running || mountedProcess.current) && <div className={direct ? undefined : 'pd-turn-steps'}>{entry.entries.map(item => {
           if (item.kind === 'tools') return <ToolActivityPanel key={`tools:${item.id}`} sourceActivities={activities} indices={item.indices} outputHit={outputHit} inline />;
           const message = messages[item.index]!;
           // Plugin notices are transient popups: they are never transcript rows.
           if (message.systemKind === 'extension-notice') return null;
-          if (message.id === answer?.id && !message.thinking && !message.thinkingStatus) return null;
+          if (!direct && message.id === answer?.id && !message.thinking && !message.thinkingStatus) return null;
           // Thinking and live prose share a stable position throughout the run.
           // Only the final answer moves out when the whole run has settled.
-          return <div key={message.id}>
+          return <div key={message.id} className={direct ? 'pd-turn-answer' : undefined}>
             {showReasoning && (message.thinking || message.thinkingStatus) && <div data-thinking-for={message.id}><ThinkingActivity message={message} /></div>}
-            {message.id !== answer?.id && <MessageItem message={message} process hideThinking showHeading={false} hidePending highlighted={highlightedId === message.id} findMatch={findIds.has(message.id)} />}
+            {(direct || message.id !== answer?.id) && <MessageItem message={message} process={!direct} hideThinking showHeading={false} hidePending highlighted={highlightedId === message.id} findMatch={findIds.has(message.id)} canRegenerate={direct && canRegenerateId === message.id} />}
           </div>;
         })}</div>}
       </ActivityDisclosure></div>}
-      {answer && <div className="pd-turn-answer"><MessageItem message={answer} hideThinking hidePending showHeading={false} highlighted={highlightedId === answer.id} findMatch={findIds.has(answer.id)} canRegenerate={canRegenerateId === answer.id} /></div>}
+      {answer && !direct && <div className="pd-turn-answer"><MessageItem message={answer} hideThinking hidePending showHeading={false} highlighted={highlightedId === answer.id} findMatch={findIds.has(answer.id)} canRegenerate={canRegenerateId === answer.id} /></div>}
       {!running && presentedFiles?.length ? <PresentedFiles files={presentedFiles} /> : null}
       {!running && changes && changes.length > 0 && entry.runId && <div className="pd-turn-changes"><ChangesCard items={changes} scope={{ kind: 'turn', runId: entry.runId }} variant="turn" review={changesReview} /></div>}
     </div>

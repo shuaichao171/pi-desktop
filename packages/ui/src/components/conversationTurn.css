@@ -13,6 +13,9 @@ button.pd-turn-summary:hover { color:var(--pd-text); background:var(--pd-surface
 .pd-turn-steps .pd-message-column { width:100%; }
 .pd-turn-steps .pd-thinking-activity { margin-bottom:0; }
 .pd-turn-steps .is-process-message>.pd-message-column>.pd-markdown { color:var(--pd-text); }
+/* The column already provides the width. Recomputing its intrinsic width from
+   an expanding paragraph can lay out all earlier text on each update. */
+.pd-turn-steps .is-process-message .pd-markdown > p:last-child { contain:inline-size; }
 .pd-turn-answer { margin-top:12px; }
 .pd-presented-files { margin-top:14px; font-size:var(--pd-font-sm); }
 .pd-presented-files>strong { color:var(--pd-text-subtle); font-weight:500; }

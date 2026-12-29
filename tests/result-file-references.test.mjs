@@ -10,6 +10,17 @@ function assertReference(input, expected, mode = 'link') {
   assert.equal(actual.column, expected.column, `${input}: column`);
 }
 
+test('scanning long prose keeps extensionless file names, encoded names and exact offsets', () => {
+  const prose = '持续验证，检查正文和标点。'.repeat(5000);
+  assert.deepEqual(resultFileTextMatches(prose), []);
+  const paths = ['README', 'src/Makefile', 'Dockerfile', 'license', 'dir/%52EADME', 'test%2Ets', '笔记.md'];
+  for (const path of paths) {
+    const text = prose + path + '。';
+    const matches = resultFileTextMatches(text);
+    assert.deepEqual(matches, [{ start: prose.length, end: prose.length + path.length, reference: { path: decodeURIComponent(path) } }]);
+  }
+});
+
 test('result links recognize local absolute and relative file paths', () => {
   for (const path of [
     'C:/Users/shuaichao/report.pdf',
