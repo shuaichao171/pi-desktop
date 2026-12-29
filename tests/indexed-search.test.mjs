@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { cancelDataSearch, getProjectSearchRules, piSessionDirectory, readSessionPreview, rebuildSearchIndex, searchProjectFiles, searchSessions, searchSessionsPage, searchWorkspaceFiles, setProjectSearchRules } from '../packages/desktop/src/main/indexedSearch.ts';
 import { readSessionForIndex } from '../packages/desktop/src/main/searchService.ts';
+import { readSearchIndex } from '../packages/desktop/src/main/searchIndexFile.ts';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'pi-indexed-search-')), sessionsRoot = join(root, 'sessions'), cwd = join(root, 'project');
@@ -111,6 +112,52 @@ test('streaming index recovery rereads only broken rows and writes a complete re
   assert.equal(JSON.parse(await readFile(file, 'utf8')).entries.length, 12);
   const clean = await import('../packages/desktop/src/main/indexedSearch.ts?recovered');
   assert.equal((await clean.searchSessionsPage(f.sessionsRoot, [f.cwd], request)).diagnostics.filesRead, 0);
+});
+
+test('compact v2 index reads span UTF-8 boundaries, nested arrays and entries larger than a batch', async t => {
+  const f = await fixture(t), file = join(f.root, 'compact.json');
+  const rows = [100_000, 800_000, 16, 500_000, 7, 11].map((length, i) => [
+    join(f.cwd, '中文 ' + i + '.jsonl'),
+    { fingerprint: 'stamp-' + i, parsed: { nodes: [
+      ['first', { parentId: null, message: { text: '中🙂'.repeat(length) } }],
+      ['last', { parentId: 'first', message: { text: 'literal ],[" and ,{"fingerprint": with \\ and \n' } }],
+    ] } },
+  ]);
+  const compact = JSON.stringify({ version: 2, keepsRecentText: true, entries: rows });
+  const bytes = Buffer.byteLength(compact);
+  await writeFile(file, compact);
+  const results = [];
+  const dirty = await readSearchIndex(file, bytes, (entry, recent) => {
+    assert.equal(recent, true);
+    results.push(entry);
+    return results.length !== 3;
+  });
+  assert.equal(dirty, true, 'a rejected pair still marks the cache dirty');
+  assert.deepEqual(results, rows);
+  await assert.rejects(readSearchIndex(file, bytes - 1, () => true), /oversized/);
+  await writeFile(file, compact.slice(0, -2));
+  await assert.rejects(readSearchIndex(file, bytes, () => true), SyntaxError);
+});
+
+test('a compact v2 index from before chunked writes restores all hits without reading source files', async t => {
+  const f = await fixture(t);
+  for (let i = 0; i < 12; i++) {
+    await session(f, 'legacy-' + i, [
+      { type: 'session_info', id: 'title', parentId: null, name: '项目 ' + i },
+      message('a', 'title', 'first ' + i), message('b', 'a', 'needle ' + '资料'.repeat(45_000)),
+    ]);
+  }
+  const request = { query: 'needle', limit: 20 };
+  const cold = await searchSessionsPage(f.sessionsRoot, [f.cwd], request);
+  const file = join(f.sessionsRoot, '.desktop-search-v1.json');
+  const compact = JSON.stringify(JSON.parse(await readFile(file, 'utf8')));
+  assert.ok(Buffer.byteLength(compact) > 2 * 1024 * 1024);
+  await writeFile(file, compact);
+  const restarted = await import('../packages/desktop/src/main/indexedSearch.ts?compact-v2');
+  const restored = await restarted.searchSessionsPage(f.sessionsRoot, [f.cwd], request);
+  assert.equal(restored.diagnostics.filesRead, 0);
+  assert.equal(restored.total, 12);
+  assert.deepEqual(restored.sessions, cold.sessions);
 });
 
 test('the disk index stores each long body once and restores both branches without reopening transcripts', async t => {

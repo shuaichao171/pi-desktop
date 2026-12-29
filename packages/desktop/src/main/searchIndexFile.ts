@@ -1,4 +1,4 @@
-import { open } from 'node:fs/promises';
+import { open, type FileHandle } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { writeStateFileChunksAsync } from './stateFiles.ts';
 
@@ -7,6 +7,7 @@ import { writeStateFileChunksAsync } from './stateFiles.ts';
 const VERSION = 2;
 const HEADER = `{"version":${VERSION},"keepsRecentText":true,"entries":[`;
 const TARGET_CHUNK = 2048 * 1024;
+type Accept = (entry: unknown, recent: boolean) => boolean;
 
 function* encode(entries: Iterable<unknown>): Generator<string> {
 	let chunk = HEADER + '\n', separator = '';
@@ -25,8 +26,45 @@ export function writeSearchIndex(path: string, entries: Iterable<unknown>): Prom
 	return writeStateFileChunksAsync(path, encode(entries));
 }
 
+/** Earlier v2 writers used JSON.stringify on the entire document. Recover
+ * batches of complete pairs without blocking the worker on one giant parse. */
+async function readCompactIndex(file: FileHandle, size: number, accept: Accept): Promise<boolean> {
+	let bytes = Buffer.allocUnsafe(TARGET_CHUNK + 1);
+	bytes[0] = '['.charCodeAt(0);
+	let used = 1, offset = HEADER.length, dirty = false;
+	while (offset < size) {
+		// A single large transcript can span several reads.
+		if (used === bytes.length) {
+			const larger = Buffer.allocUnsafe(Math.min(bytes.length * 2, size - HEADER.length + 1));
+			bytes.copy(larger);
+			bytes = larger;
+		}
+		const length = Math.min(TARGET_CHUNK, bytes.length - used, size - offset);
+		const { bytesRead } = await file.read(bytes, used, length, offset);
+		if (!bytesRead) throw new Error('truncated index');
+		offset += bytesRead;
+		used += bytesRead;
+		const data = bytes.subarray(0, used);
+		// Each stored pair starts with [path,{"fingerprint":...}]. Locate
+		// the last such pair, not a nested branch node. Literal quotes inside
+		// strings are escaped. JSON.parse still validates complete batches.
+		const marker = data.lastIndexOf(',{"fingerprint":');
+		const cut = marker < 0 ? -1 : data.lastIndexOf('],["', marker);
+		if (cut < 1) continue;
+		// Temporarily close the outer array at the separating comma. Preserve
+		// the unfinished pair as bytes, including a possible UTF-8 split.
+		data[cut + 1] = ']'.charCodeAt(0);
+		const entries = JSON.parse(data.toString('utf8', 0, cut + 2));
+		for (const entry of entries) if (!accept(entry, true)) dirty = true;
+		used = 1 + data.copy(bytes, 1, cut + 2);
+	}
+	const tail = JSON.parse(HEADER + bytes.toString('utf8', 1, used));
+	for (const entry of tail.entries) if (!accept(entry, true)) dirty = true;
+	return dirty;
+}
+
 /** Returns true when a legacy or partially damaged index needs rewriting. */
-export async function readSearchIndex(path: string, maxBytes: number, accept: (entry: unknown, recent: boolean) => boolean): Promise<boolean> {
+export async function readSearchIndex(path: string, maxBytes: number, accept: Accept): Promise<boolean> {
 	const file = await open(path, 'r');
 	try {
 		const { size } = await file.stat();
@@ -34,8 +72,10 @@ export async function readSearchIndex(path: string, maxBytes: number, accept: (e
 		if (size >= TARGET_CHUNK) {
 			const prefix = Buffer.alloc(HEADER.length + 1);
 			await file.read(prefix, 0, prefix.length, 0);
-			if (prefix.toString('utf8') === HEADER + '\n') {
-				const input = file.createReadStream({ start: prefix.length, autoClose: false, highWaterMark: TARGET_CHUNK });
+			const start = prefix.toString('utf8');
+			if (start === HEADER + '[') return await readCompactIndex(file, size, accept);
+			if (start === HEADER + '\n') {
+				const input = file.createReadStream({ start: prefix.length, end: size - 1, autoClose: false, highWaterMark: TARGET_CHUNK });
 				const lines = createInterface({ input, crlfDelay: Infinity });
 				let dirty = false;
 				try {
