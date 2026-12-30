@@ -36,6 +36,7 @@ registerHooks({
           if (path === globalThis.__failSearchEntry) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
           const details = await fs.lstat(path);
           const probe = globalThis.__projectSearchProbe;
+          if (path === probe?.coarseDirectory) details.mtimeMs = details.ctimeMs = probe.stamp;
           if (probe?.onValidated && path === probe.root) setImmediate(probe.onValidated);
           const read = globalThis.__sharedSearchRead;
           if (path === read?.path && ++read.checks === 2) setImmediate(() => read.joined.resolve());
@@ -75,6 +76,7 @@ registerHooks({
 test('filtering a warm listing yields to cancellation even when no file passes the include rules', async t => {
   const { searchProjectFiles, getProjectSearchRules, cancelDataSearch } = await import('../packages/desktop/src/main/indexedSearch.ts');
   const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'pi-filter-cancel-')));
+  await fs.utimes(root, 1700000000, 1700000000); // Exercise a stable, fully cached listing.
   const entries = Array.from({ length: 1_024 }, (_, i) => ({
     name: 'source-' + i + '.txt', isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false,
   }));
@@ -129,6 +131,39 @@ test('a refresh does not join or get overwritten by an older walk with the same 
   assert.equal(probe.opens, 2);
 });
 
+test('same-tick renames are visible to path and content searches even on a later cache hit', async t => {
+  const { searchProjectFiles } = await import('../packages/desktop/src/main/indexedSearch.ts');
+  const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'pi-coarse-rename-')));
+  const src = join(root, 'src');
+  const stamp = Date.now();
+  let now = stamp;
+  t.mock.method(Date, 'now', () => now);
+  const probe = globalThis.__projectSearchProbe = { opens: 0, coarseDirectory: src, stamp };
+  t.after(async () => {
+    delete globalThis.__projectSearchProbe;
+    await fs.rm(root, { recursive: true });
+  });
+  await fs.mkdir(src);
+  await fs.writeFile(join(src, 'before.txt'), 'needle');
+  await fs.utimes(root, 1700000000, 1700000000);
+  const paths = async (query, mode = 'path') => {
+    const result = await searchProjectFiles(root, { query, mode });
+    assert.equal(result.skipReasons.unreadable, 0);
+    return result.files.map(file => file.path);
+  };
+  assert.deepEqual(await paths('before'), ['src/before.txt']);
+  await fs.rename(join(src, 'before.txt'), join(src, 'middle.txt'));
+  assert.deepEqual(await paths('middle'), ['src/middle.txt']);
+  assert.deepEqual(await paths('needle', 'content'), ['src/middle.txt']);
+  await fs.rename(join(src, 'middle.txt'), join(src, 'after.txt'));
+  now += 5000; // No searches until well after both renames.
+  assert.deepEqual(await paths('needle', 'content'), ['src/after.txt']);
+  const opens = probe.opens;
+  assert.deepEqual(await paths('after'), ['src/after.txt']);
+  assert.deepEqual(await paths('before'), []);
+  assert.equal(probe.opens, opens, 'stable listings no longer need directory reads');
+});
+
 test('concurrent project queries share directory and file reads while matching and cancelling independently', async t => {
   const { searchProjectFiles, cancelDataSearch } = await import('../packages/desktop/src/main/indexedSearch.ts');
   const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'pi-shared-project-')));
@@ -174,6 +209,7 @@ test('project listings retire cold workspaces but keep recently used listings an
   });
   const roots = Array.from({ length: 48 }, (_, index) => join(base, 'project-' + index));
   await Promise.all(roots.map(root => fs.mkdir(root)));
+  await Promise.all(roots.map(root => fs.utimes(root, 1700000000, 1700000000)));
   const scan = root => searchProjectFiles(root, { query: 'not-there' });
   setProjectSearchRules(roots[1], { ...getProjectSearchRules(roots[1]), include: ['**/*.md'] });
   for (const root of roots) {

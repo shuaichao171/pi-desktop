@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -477,6 +477,8 @@ test('dense multiline files keep one result per matching line and stable positio
 test('a search that runs out of time returns the matches found so far, while a cancelled one returns none', async t => {
   const f = await fixture(t);
   for (let index = 0; index < 200; index++) await writeFile(join(f.cwd, `file-${String(index).padStart(3, '0')}.txt`), 'needle');
+  // The simulated deadline must expire during content reads, after directory validation.
+  await utimes(f.cwd, 1700000000, 1700000000);
   assert.equal((await searchProjectFiles(f.cwd, { query: 'file' })).total, 200);
   const now = Date.now; let calls = 0;
   t.mock.method(Date, 'now', () => now() + (++calls > 5 ? 9000 : 0));

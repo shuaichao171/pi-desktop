@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { Stats } from 'node:fs';
+import type { Dirent, Stats } from 'node:fs';
 import { lstat, opendir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
@@ -573,7 +573,34 @@ function globFilter(patterns: string[]): ((path: string, directory?: boolean) =>
 		return matchers.some(matches => matches(lower) || folder !== null && matches(folder));
 	};
 }
-type ProjectCache = { key: string; dirs: Map<string, number>; files: ProjectSearchMatch[]; ignored: number; unreadable: number; truncated: boolean };
+// On Windows multiple renames can share the same mtime and ctime, even when
+// read at nanosecond precision. Keep a short guard around the filesystem tick.
+const DIRECTORY_TICK_GUARD_MS = 100;
+type DirectoryStamp = { modified: number; changed: number; recentEntries?: string };
+type ProjectCache = { key: string; dirs: Map<string, DirectoryStamp>; files: ProjectSearchMatch[]; ignored: number; unreadable: number; truncated: boolean };
+function recordEntry(hash: ReturnType<typeof createHash>, entry: Dirent): void {
+	hash.update(entry.isFile() ? 'f' : entry.isDirectory() ? 'd' : 'x').update(entry.name).update('\0');
+}
+
+async function directoryUnchanged(root: string, path: string, stamp: DirectoryStamp, cancelled: () => boolean): Promise<boolean> {
+	const details = await lstat(path);
+	if (!details.isDirectory() || details.isSymbolicLink() || details.mtimeMs !== stamp.modified || details.ctimeMs !== stamp.changed) return false;
+	if (!stamp.recentEntries) return true;
+	const started = Date.now();
+	if (cancelled() || !within(root, await realpath(path))) return false;
+	const hash = createHash('sha256');
+	let count = 0;
+	for await (const entry of await opendir(path)) {
+		if (++count > MAX_ENTRIES || cancelled()) return false;
+		recordEntry(hash, entry);
+	}
+	if (hash.digest('hex') !== stamp.recentEntries) return false;
+	// A rename during the original tick may only be noticed by a much later
+	// query. Retire the extra check only after validating outside that tick.
+	if (started - stamp.modified > DIRECTORY_TICK_GUARD_MS) delete stamp.recentEntries;
+	return true;
+}
+
 const projectCaches = new Map<string, ProjectCache>();
 /** Bound both small one-off workspaces and the much larger full-directory listings. */
 function rememberProject(root: string, cache: ProjectCache): void {
@@ -630,7 +657,13 @@ async function projectListing(root: string, rules: ProjectSearchRules, refresh: 
 async function enumerateProject(root: string, rules: ProjectSearchRules, key: string, previous: ProjectCache | undefined, refresh: boolean, cancelled: () => boolean): Promise<ProjectCache> {
 	if (!refresh && previous?.key === key) {
 		let changed = false;
-		for (const [path, modified] of previous.dirs) { if (cancelled()) break; try { if ((await lstat(path)).mtimeMs !== modified) { changed = true; break; } } catch { changed = true; break; } }
+		for (const [path, stamp] of previous.dirs) {
+			if (cancelled()) break;
+			try { if (await directoryUnchanged(root, path, stamp, cancelled)) continue; }
+			catch { /* Re-enumerate to account for missing or unreadable directories. */ }
+			changed = true;
+			break;
+		}
 		if (!changed && !cancelled()) return previous;
 	}
 	const cache: ProjectCache = { key, dirs: new Map(), files: [], ignored: 0, unreadable: 0, truncated: false }, pending = [root];
@@ -640,11 +673,15 @@ async function enumerateProject(root: string, rules: ProjectSearchRules, key: st
 		if (cancelled() || count >= MAX_ENTRIES) { cache.truncated = true; break; }
 		const path = pending[index]!;
 		try {
+			const started = Date.now();
 			const details = await lstat(path);
 			if (!details.isDirectory() || details.isSymbolicLink() || !within(root, await realpath(path))) continue;
-			cache.dirs.set(path, details.mtimeMs);
+			const stamp: DirectoryStamp = { modified: details.mtimeMs, changed: details.ctimeMs };
+			const hash = started - stamp.modified <= DIRECTORY_TICK_GUARD_MS ? createHash('sha256') : null;
+			cache.dirs.set(path, stamp);
 			for await (const entry of await opendir(path)) {
 				if (++count > MAX_ENTRIES || cancelled()) { cache.truncated = true; break; }
+				if (hash) recordEntry(hash, entry);
 				if (entry.isSymbolicLink() || !entry.isFile() && !entry.isDirectory()) continue;
 				if (entry.isDirectory() && ignoredDirectories.has(entry.name.toLocaleLowerCase())) { cache.ignored++; continue; }
 				const child = join(path, entry.name), relativePath = relative(root, child).split(sep).join('/');
@@ -652,6 +689,7 @@ async function enumerateProject(root: string, rules: ProjectSearchRules, key: st
 				if (entry.isDirectory()) pending.push(child);
 				cache.files.push({ name: entry.name, path: relativePath, kind: entry.isDirectory() ? 'directory' : 'file', resultId: relativePath });
 			}
+			if (hash) stamp.recentEntries = hash.digest('hex');
 		} catch { cache.unreadable++; }
 	}
 	cache.files.sort((a, b) => a.path.localeCompare(b.path));
