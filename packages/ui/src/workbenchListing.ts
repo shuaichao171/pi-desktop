@@ -31,19 +31,28 @@ export async function streamDirectoryListing(
 ): Promise<{ truncated: boolean }> {
 	if (!bridge.listWorkspaceEntriesPage) {
 		const items = await bridge.listWorkspaceEntries(directory);
-		if (isCurrent()) onEntries(sortWorkspaceEntries(items), true);
-		return { truncated: items.length >= LEGACY_LISTING_LIMIT };
+		if (isCurrent()) onEntries(sortWorkspaceEntries(items).slice(0, cap), true);
+		return { truncated: items.length > cap || items.length >= LEGACY_LISTING_LIMIT };
 	}
 	// Keyed by path: a folder edited between two pages may shift an entry
 	// across the page boundary; it must not render twice.
 	const byPath = new Map<string, WorkspaceEntry>();
 	let offset = 0;
+	let initialTotal: number | undefined;
 	for (;;) {
 		const page = await bridge.listWorkspaceEntriesPage(directory, offset);
 		if (!isCurrent()) return { truncated: false };
-		for (const entry of page.entries) byPath.set(entry.path, entry);
-		const truncated = page.nextOffset !== null && byPath.size >= cap;
-		const complete = page.nextOffset === null || truncated || page.nextOffset <= offset;
+		initialTotal ??= page.total;
+		let truncated = false;
+		for (const entry of page.entries) {
+			if (byPath.size >= cap && !byPath.has(entry.path)) { truncated = true; break; }
+			byPath.set(entry.path, entry);
+		}
+		// A moving page boundary can keep returning duplicates even while
+		// offsets grow. Leave newly appended pages to the next refresh.
+		if (page.nextOffset !== null && (byPath.size >= cap || !Number.isSafeInteger(page.nextOffset)
+			|| page.nextOffset <= offset || page.nextOffset >= initialTotal)) truncated = true;
+		const complete = page.nextOffset === null || truncated;
 		onEntries(sortWorkspaceEntries(byPath.values()), complete);
 		if (complete) return { truncated };
 		offset = page.nextOffset!;

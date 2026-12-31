@@ -1228,7 +1228,8 @@ export function WorkbenchSidePane({
 							{listingLoading && <div className="pd-workbench-empty">{t('workbench.loadingFolder')}</div>}
 							{listingError && <div className="pd-workbench-error" role="alert">{listingError}</div>}
 							{!listingLoading && !listingError && entries.length === 0 && <div className="pd-workbench-empty">{t('workbench.folderEmpty')}</div>}
-							{!listingLoading && listingTruncated && <div className="pd-workbench-empty">{t('workbench.folderLimit', { count: WORKBENCH_LISTING_CAP })}</div>}
+							{!listingLoading && listingTruncated && <div className="pd-workbench-empty">{bridge?.listWorkspaceEntriesPage && entries.length < WORKBENCH_LISTING_CAP
+								? t('workbench.folderChanged') : t('workbench.folderLimit', { count: entries.length })}</div>}
 						</>}
 					</div>
 					{selectedFile && <section className="pd-workbench-preview" aria-label={t('workbench.preview')}>

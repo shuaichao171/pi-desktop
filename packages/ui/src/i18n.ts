@@ -1922,6 +1922,7 @@ export const translations: Record<string, { 'zh-CN': string; 'en-US': string }> 
   'workbench.folderEmpty': { 'zh-CN': '此文件夹为空。', 'en-US': 'This folder is empty.' },
   'workbench.entryLimit': { 'zh-CN': '仅显示前 400 项。', 'en-US': 'Showing the first 400 items.' },
   'workbench.folderLimit': { 'zh-CN': '文件夹内容过多，仅显示前 {count} 项；可用上方搜索查找其余文件。', 'en-US': 'This folder is large; showing the first {count} items. Use search above to find the rest.' },
+  'workbench.folderChanged': { 'zh-CN': '读取时文件夹发生变化，列表可能不完整。请刷新重试。', 'en-US': 'The folder changed while loading. Refresh to see the latest contents.' },
   'workbench.preview': { 'zh-CN': '文件预览', 'en-US': 'File preview' },
   'workbench.closePreview': { 'zh-CN': '关闭文件预览', 'en-US': 'Close file preview' },
   'workbench.loadingFile': { 'zh-CN': '正在读取文件…', 'en-US': 'Loading file…' },

@@ -21,10 +21,19 @@ const MAX_PREVIEW_BYTES = 1024 * 1024;
 const fileRevision = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
 const MAX_COMMAND_OUTPUT_BYTES = 1024 * 1024;
 const MAX_ENTRIES = 400;
+const CACHED_DIRECTORY_NAMES = MAX_ENTRIES * 5;
 const MAX_GIT_STATUS_BYTES = 2 * 1024 * 1024;
 const DIFF_TRUNCATED_NOTICE = '\n… 仅显示前 1 MB 的差异 / Diff preview limited to the first 1 MB.\n';
 const SAFE_GIT_ENV = safeGitEnv({ GIT_OPTIONAL_LOCKS: '0' });
 
+async function directoryNames(path: string, offset: number, count: number) {
+	const candidates = (await readdir(path, { withFileTypes: true }))
+		.filter(child => !child.isSymbolicLink() && (child.isFile() || child.isDirectory()))
+		.sort((a, b) => a.isDirectory() === b.isDirectory()
+			? a.name.localeCompare(b.name)
+			: a.isDirectory() ? -1 : 1);
+	return { names: candidates.slice(offset, offset + count).map(child => child.name), total: candidates.length };
+}
 
 /** Resolves Electron's app lazily so this module stays importable under plain Node (tests). */
 function electronApp(): App {
@@ -128,6 +137,7 @@ export function describeCheckoutFailure(stderr: string): string {
 
 export class WorkbenchService {
 	private fileWrites = Promise.resolve();
+	private directoryIndex?: { key: string; ready: boolean; expires: number; result: ReturnType<typeof directoryNames> };
 	private shutdown?: Promise<void>;
 	private commandGeneration = 0;
 	private resettingCommands = 0;
@@ -396,6 +406,28 @@ export class WorkbenchService {
 		return (await this.listEntriesPage(relativePath, cwd)).entries;
 	}
 
+	/** Share only the names of the last directory across a short page burst.
+	 * Refresh and workspace changes invalidate it; page metadata is always live. */
+	private async pageNames(root: string, path: string, offset: number) {
+		const info = await stat(path, { bigint: true });
+		if (!info.isDirectory()) throw new Error('不是文件夹');
+		if (offset + MAX_ENTRIES > CACHED_DIRECTORY_NAMES) return directoryNames(path, offset, MAX_ENTRIES);
+		const key = [root, path, info.dev, info.ino, info.mtimeNs, info.ctimeNs].join('\0');
+		let index = this.directoryIndex;
+		if (!index || index.key !== key || index.ready && (offset === 0 || index.expires <= Date.now())) {
+			index = { key, ready: false, expires: Date.now() + 3000, result: directoryNames(path, 0, CACHED_DIRECTORY_NAMES) };
+			this.directoryIndex = index;
+		}
+		try {
+			const { names, total } = await index.result;
+			index.ready = true;
+			return { names: names.slice(offset, offset + MAX_ENTRIES), total };
+		} catch (error) {
+			if (this.directoryIndex === index) this.directoryIndex = undefined;
+			throw error;
+		}
+	}
+
 	/**
 	 * One page of a directory (audit P2: large folders render their first page,
 	 * then the rest streams in). Children are ordered folders-first by name from
@@ -407,21 +439,15 @@ export class WorkbenchService {
 	async listEntriesPage(relativePath = '', cwd?: string, offset = 0): Promise<WorkspaceEntryPage> {
 		if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('列表偏移无效');
 		const { root, path } = await this.resolveEntry(relativePath, cwd === undefined ? undefined : await this.workspaceRoot(cwd));
-		if (!(await stat(path)).isDirectory()) throw new Error('不是文件夹');
-		const children = await readdir(path, { withFileTypes: true });
+		const { names: page, total } = await this.pageNames(root, path, offset);
 		const entries: WorkspaceEntry[] = [];
-		children.sort((a, b) => a.isDirectory() === b.isDirectory()
-			? a.name.localeCompare(b.name)
-			: a.isDirectory() ? -1 : 1);
-		const candidates = children.filter((child) => !child.isSymbolicLink() && (child.isFile() || child.isDirectory()));
-		const page = candidates.slice(offset, offset + MAX_ENTRIES);
 		for (let index = 0; index < page.length; index += 16) {
-			const batch = await Promise.all(page.slice(index, index + 16).map(async (child): Promise<WorkspaceEntry | null> => {
-				const childPath = join(path, child.name);
+			const batch = await Promise.all(page.slice(index, index + 16).map(async (name): Promise<WorkspaceEntry | null> => {
+				const childPath = join(path, name);
 				try {
 					const details = await lstat(childPath);
 					if (details.isSymbolicLink() || (!details.isFile() && !details.isDirectory())) return null;
-					return { name: child.name, path: relative(root, childPath).split(sep).join('/'),
+					return { name, path: relative(root, childPath).split(sep).join('/'),
 						kind: details.isDirectory() ? 'directory' : 'file', ...(details.isFile() ? { size: details.size } : {}) };
 				} catch (error) {
 					if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return null;
@@ -433,8 +459,8 @@ export class WorkbenchService {
 		const end = offset + page.length;
 		return {
 			entries: entries.sort((a, b) => a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'directory' ? -1 : 1),
-			nextOffset: end < candidates.length ? end : null,
-			total: candidates.length,
+			nextOffset: end < total ? end : null,
+			total,
 		};
 	}
 
@@ -1418,6 +1444,7 @@ export class WorkbenchService {
 	}
 
 	async reset(): Promise<void> {
+		this.directoryIndex = undefined;
 		this.commandGeneration += 1;
 		this.resettingCommands++;
 		try {

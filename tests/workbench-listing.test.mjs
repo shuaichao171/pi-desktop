@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -103,4 +105,106 @@ test('a failing page rejects so the pane can show the error', async () => {
   const reports = [];
   await assert.rejects(streamDirectoryListing(bridge, 'dir', { isCurrent: () => true, onEntries: (entries) => reports.push(entries.length) }), /disk gone/);
   assert.deepEqual(reports, [400], 'rows already shown stay');
+});
+
+test('paging stops at the exact row cap even when the final page straddles it', async () => {
+  const bridge = pagedBridge(550, { pageSize: 300 });
+  const reports = [];
+  const result = await streamDirectoryListing(bridge, 'dir', {
+    isCurrent: () => true, cap: 400,
+    onEntries: (items, done) => reports.push([items.length, done]),
+  });
+  assert.deepEqual(reports, [[300, false], [400, true]]);
+  assert.equal(result.truncated, true);
+});
+
+test('a page shift cannot grow a 2,000-row listing past its cap or hide the limit notice', async () => {
+  const bridge = pagedBridge(2100);
+  const read = bridge.listWorkspaceEntriesPage;
+  bridge.listWorkspaceEntriesPage = async (dir, offset) => {
+    const page = await read(dir, offset);
+    if (offset === 400) page.entries[0] = { name: 'f0399', path: 'dir/f0399', kind: 'file' };
+    return page;
+  };
+  let final;
+  const result = await streamDirectoryListing(bridge, 'dir', {
+    isCurrent: () => true, onEntries: (items, done) => { if (done) final = items; },
+  });
+  assert.equal(final.length, WORKBENCH_LISTING_CAP);
+  assert.equal(new Set(final.map(file => file.path)).size, WORKBENCH_LISTING_CAP);
+  assert.equal(result.truncated, true);
+});
+
+test('a listing of a continuously growing directory eventually yields to a fresh refresh', async () => {
+  let calls = 0;
+  const result = await streamDirectoryListing({
+    listWorkspaceEntries: async () => [],
+    listWorkspaceEntriesPage: async (_, offset) => {
+      if (++calls > 4) throw new Error('stuck walking duplicate pages');
+      return { total: offset + 2, entries: [{ name: 'a', path: 'a', kind: 'file' }], nextOffset: offset + 1 };
+    },
+  }, '', { isCurrent: () => true, onEntries: () => {} });
+  assert.equal(result.truncated, true);
+  assert.equal(calls, 2);
+});
+
+test('subsequent pages reuse names only, recheck child sizes and invalidate on directory changes or refresh', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'pi-directory-pages-')));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => root);
+  const readdir = fs.readdir;
+  let enumerations = 0;
+  const hook = t.mock.method(fs, 'readdir', async (path, ...args) => {
+    if (path === root) enumerations++;
+    return readdir(path, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(async () => {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+    await service.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  for (let i = 0; i < 410; i++) writeFileSync(join(root, 'f' + pad(i)), 'x');
+  const first = await service.listEntriesPage('');
+  const next = await service.listEntriesPage('', undefined, first.nextOffset);
+  assert.equal(next.entries.length, 10);
+  assert.equal(enumerations, 1, 'the same directory should not be sorted again');
+  await fs.writeFile(join(root, 'f0400'), 'changed size');
+  const fresh = await service.listEntriesPage('', undefined, 400);
+  assert.equal(fresh.entries[0].size, 12);
+  await fs.writeFile(join(root, 'last'), 'z');
+  const future = new Date(Date.now() + 5000);
+  await fs.utimes(root, future, future);
+  const changed = await service.listEntriesPage('', undefined, 400);
+  assert.equal(changed.total, 411);
+  assert.equal(changed.entries.at(-1).name, 'last');
+  const count = enumerations;
+  await service.listEntriesPage('');
+  assert.equal(enumerations, count + 1, 'offset zero always refreshes a completed listing');
+  await service.reset();
+  await service.listEntriesPage('', undefined, 400);
+  assert.equal(enumerations, count + 2, 'a previous workspace cannot serve a later generation');
+});
+
+test('a failed directory read is never cached, including for a retry on a later page', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'pi-directory-retry-')));
+  const { WorkbenchService } = await import('../packages/desktop/src/main/workbenchService.ts');
+  const service = new WorkbenchService(() => root);
+  const readdir = fs.readdir;
+  let failed = false;
+  const hook = t.mock.method(fs, 'readdir', async (path, ...args) => {
+    if (path === root && !failed) { failed = true; throw new Error('read interrupted'); }
+    return readdir(path, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(async () => {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+    await service.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  for (const name of ['alpha', 'bravo']) await fs.writeFile(join(root, name), name);
+  await assert.rejects(service.listEntriesPage('', undefined, 1), /read interrupted/);
+  assert.equal((await service.listEntriesPage('', undefined, 1)).entries[0].name, 'bravo');
 });
