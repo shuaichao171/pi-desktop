@@ -87,3 +87,40 @@ test('same-id transcript copies own independent checkpoints, edit previews and r
   await original.rewind(first);
   assert.equal(await readFile(join(cwd, 'example.txt'), 'utf8'), 'original');
 });
+
+test('uncovered paths do not consume the 200 restorable slots or trigger content reads', async t => {
+  const { cwd, checkpoint } = await setup(t);
+  await checkpoint.begin();
+  const binary = { exists: true, fingerprint: 'binary', text: null };
+  for (let i = 0; i < 210; ++i) checkpoint.record('binary-' + i, binary, binary);
+  await writeFile(join(cwd, 'small.txt'), 'added');
+  checkpoint.record('small.txt', state('previous'), state('added'));
+  await checkpoint.complete();
+  const read = t.mock.method(checkpoint, 'current');
+  const preview = await checkpoint.preview();
+  assert.equal(preview.files.length, 211);
+  assert.equal(preview.files.at(-1).status, 'ready');
+  assert.equal(read.mock.callCount(), 1);
+  const restored = await checkpoint.rewind(preview);
+  assert.equal(restored.files.at(-1).status, 'restored');
+  assert.equal(await readFile(join(cwd, 'small.txt'), 'utf8'), 'previous');
+  read.mock.resetCalls();
+  await checkpoint.preview();
+  assert.equal(read.mock.callCount(), 0);
+  await checkpoint.begin();
+  for (let i = 0; i < 201; ++i) checkpoint.record('added-' + i, state('old'), state('new'));
+  await checkpoint.complete();
+  const capped = await checkpoint.preview();
+  assert.equal(capped.files.filter(file => file.status !== 'uncovered').length, 200);
+  assert.equal(capped.files.at(-1).status, 'uncovered');
+});
+
+test('checkpoint diff formatting preserves empty lines, CRLF and a final newline', async t => {
+  const { cwd, checkpoint } = await setup(t);
+  await checkpoint.begin();
+  await writeFile(join(cwd, 'multiline'), '\n新\r\n');
+  checkpoint.record('multiline', state('\r\n\nold'), state('\n新\r\n'));
+  await checkpoint.complete();
+  const view = await checkpoint.preview();
+  assert.equal(view.files[0].diff, '--- a/multiline\n+++ b/multiline\n-\r\n-\n-old\n+\n+新\r\n+');
+});

@@ -17,6 +17,8 @@ const pathKey = (path: string) => process.platform === 'win32' ? path.toLowerCas
 export const editRewindSuffix = (entryId: string) => `.edit-${entryId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`;
 export class FileCheckpoint {
   private round: Checkpoint | null = null; private bytes = 0; private busy = false; private failure: string | null = null;
+  private covered = 0;
+  private readonly fileIndex = new Map<string, number>();
   private roundPath = '';
   private cwd: string; private manager: SessionManager;
   constructor(cwd: string, manager: SessionManager) { this.cwd = cwd; this.manager = manager; }
@@ -37,6 +39,7 @@ export class FileCheckpoint {
   private async persist(path: string, value: unknown) { await mkdir(resolve(path, '..'), { recursive: true }); const temp = `${path}.${randomUUID()}.tmp`; try { await writeFile(temp, JSON.stringify(value), { flag: 'wx', mode: 0o600 }); await rename(temp, path); } finally { await rm(temp, { force: true }); } }
   async begin() {
     this.round = null; this.bytes = 0; this.failure = null;
+    this.fileIndex.clear(); this.covered = 0;
     this.roundPath = this.path();
     // An interrupted restore owns its backup until explicitly recovered. A new
     // agent round must not replace the only copy of that recovery information.
@@ -50,21 +53,36 @@ export class FileCheckpoint {
   record(path: string, before: CheckpointFileState, after: CheckpointFileState, reason?: string) {
     if (!this.round || this.round.sessionId !== this.manager.getSessionId()) return;
     const key = pathKey(path);
-    const old = this.round.files.find(file => pathKey(file.path) === key);
+    const index = this.fileIndex.get(key);
+    if (index === undefined && this.round.files.length >= 500) {
+      this.round.warning = '超过 500 个文件，部分路径未记录；仅撤销下列明确覆盖的文件。';
+      return;
+    }
+    const old = index === undefined ? undefined : this.round.files[index];
     if (old && old.after.fingerprint !== before.fingerprint) reason = '回合执行期间文件被其他操作修改';
     const value: Record = { path, before: structuredClone(old?.before ?? before), after: structuredClone(after), reason: old?.reason ?? reason };
     if ([value.before, value.after].some(state => state.text !== null && state.exists && hash(Buffer.from(state.text)) !== state.fingerprint)) { value.reason ??= '文本编码无法无损还原原始字节'; value.before.text = null; value.after.text = null; }
     const size = Buffer.byteLength(value.before.text ?? '') + Buffer.byteLength(value.after.text ?? '');
     const previousSize = old ? Buffer.byteLength(old.before.text ?? '') + Buffer.byteLength(old.after.text ?? '') : 0;
-    if (value.before.text === null || value.after.text === null || size + this.bytes - previousSize > MAX_BYTES || !old && this.round.files.length >= 200) { value.reason ??= '二进制、超限或未完整捕获的文件'; value.before.text = null; value.after.text = null; }
+    const previousCovered = old && isCovered(old) ? 1 : 0;
+    if (value.before.text === null || value.after.text === null || size + this.bytes - previousSize > MAX_BYTES || this.covered - previousCovered >= 200) {
+      value.reason ??= '二进制、超限或未完整捕获的文件';
+      value.before.text = null; value.after.text = null;
+    }
     // Count only the snapshots retained in the checkpoint, not intermediate edits
     // or oversized text that has already been discarded.
     this.bytes += Buffer.byteLength(value.before.text ?? '') + Buffer.byteLength(value.after.text ?? '') - previousSize;
-    if (old) this.round.files.splice(this.round.files.indexOf(old), 1, value); else if (this.round.files.length < 500) this.round.files.push(value); else this.round.warning = '超过 500 个文件，部分路径未记录；仅撤销下列明确覆盖的文件。';
+    this.covered += (isCovered(value) ? 1 : 0) - previousCovered;
+    if (index !== undefined) this.round.files[index] = value;
+    else {
+      this.fileIndex.set(key, this.round.files.length);
+      this.round.files.push(value);
+    }
   }
   uncovered(reason: string) { if (this.round) this.round.warning = reason; }
   async complete() {
     const round = this.round; this.round = null;
+    this.fileIndex.clear();
     if (!round || this.roundPath !== this.path() || round.sessionId !== this.manager.getSessionId()) return;
     round.completedAt = new Date().toISOString();
     try { await this.persist(this.path(), round); }
@@ -106,13 +124,24 @@ export class FileCheckpoint {
     const files: UiFileCheckpoint['files'] = [];
     for (const file of saved.files) {
       const key = pathKey(file.path);
-      const fingerprint = await this.current(file.path).catch(() => 'unavailable');
+      // load() validates every path. Only an actionable snapshot requires
+      // hashing the workspace file, including during interrupted recovery.
+      const covered = isCovered(file);
+      const fingerprint = covered && !saved.restored ? await this.current(file.path).catch(() => 'unavailable') : undefined;
       // Interrupted undo may already have written part of the checkpoint.
       // Only those journaled files may match either side of the transaction.
       const applied = pending?.has(key) && fingerprint === file.before.fingerprint && fingerprint !== file.after.fingerprint;
       if (applied) appliedPaths.add(key);
-      const status = !isCovered(file) ? 'uncovered' : saved.restored ? 'restored' : !applied && fingerprint !== file.after.fingerprint ? 'conflict' : 'ready';
-      files.push({ path: file.path, kind: !file.before.exists ? 'added' : !file.after.exists ? 'deleted' : 'modified', status, reason: file.reason ?? (status === 'conflict' ? '回合后文件已改变，不能覆盖当前内容' : undefined), ...(file.before.text !== null && file.after.text !== null ? { diff: `--- a/${file.path}\n+++ b/${file.path}\n${file.before.text.split('\n').map(line => '-'+line).join('\n')}\n${file.after.text.split('\n').map(line => '+'+line).join('\n')}` } : {}) });
+      const status = !covered ? 'uncovered' : saved.restored ? 'restored' : !applied && fingerprint !== file.after.fingerprint ? 'conflict' : 'ready';
+      files.push({
+        path: file.path,
+        kind: !file.before.exists ? 'added' : !file.after.exists ? 'deleted' : 'modified',
+        status,
+        reason: file.reason ?? (status === 'conflict' ? '回合后文件已改变，不能覆盖当前内容' : undefined),
+        ...(file.before.text !== null && file.after.text !== null ? {
+          diff: `--- a/${file.path}\n+++ b/${file.path}\n-${file.before.text.replaceAll('\n', '\n-')}\n+${file.after.text.replaceAll('\n', '\n+')}`,
+        } : {}),
+      });
     }
     const recovery = pending ? '上次撤销未完成。再次操作将先恢复撤销前内容；发生外部修改的文件不会被覆盖。' : undefined;
     // Both sides can be ready during recovery. Bind the confirmation to which
