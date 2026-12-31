@@ -56,6 +56,7 @@ const OUTPUT_SCAN_BYTES = 256 * 1024;
 export const MAX_AUTO_WAKE_CHAIN = 20;
 /** Poll interval for re-adopted (host-restart) tasks whose exit handle is gone. */
 export const ADOPT_POLL_MS = 5000;
+const MAX_ADOPTION_PROBES = 2;
 /** First retry delay when the owning session is busy; grows to RETRY_MAX_MS. */
 const RETRY_FIRST_MS = 5000;
 const RETRY_MAX_MS = 30000;
@@ -467,6 +468,8 @@ export class BackgroundTaskManager {
 	private readonly otherCopies = new Map<string, BackgroundTaskManager>();
 	private releaseCopy?: () => void;
 	private readonly tasks = new Map<string, TrackedTask>();
+	private readonly queuedProbes = new Set<TrackedTask>();
+	private readonly activeProbes = new Set<TrackedTask>();
 	/** Synthetic wake chain per session since the last real user prompt. */
 	private readonly wakeChain = new Map<string, Set<string>>();
 	/** Sessions with a delivery awaiting acknowledgement (serializes batches). */
@@ -770,9 +773,11 @@ export class BackgroundTaskManager {
 	}
 
 	private watchAdopted(tracked: TrackedTask): void {
-		if (this.verifyAdopted(tracked) === false) return;
+		// Reap dead PIDs and known boot changes now. Do not block session open
+		// on one PowerShell/ps process per live task. An explicit stop still
+		// verifies the PID and creation time immediately before signalling it.
+		if (this.verifyAdopted(tracked, () => null) === false) return;
 		const { record } = tracked;
-		let probing = false;
 		tracked.pollTimer = setInterval(() => {
 			const alive = isPidAlive(record.pid);
 			if (alive === false) return this.settleAdopted(tracked);
@@ -780,16 +785,31 @@ export class BackgroundTaskManager {
 				tracked.identityPending = true;
 				return;
 			}
-			if (!tracked.identityPending || probing) return;
-			// Retry only uncertain identities. A slow PowerShell/ps query must not block or overlap polls.
-			probing = true;
-			readProcessStartedAtAsync(record.pid, started => {
-				probing = false;
-				if (this.tasks.get(record.taskId) !== tracked || record.status !== 'running' || !tracked.identityPending) return;
-				this.verifyAdopted(tracked, () => started);
-			});
+			this.queueIdentityProbe(tracked);
 		}, this.timing.adoptPollMs);
 		tracked.pollTimer.unref?.();
+		this.queueIdentityProbe(tracked);
+	}
+
+	private queueIdentityProbe(tracked: TrackedTask): void {
+		if (!tracked.identityPending || this.activeProbes.has(tracked)) return;
+		this.queuedProbes.add(tracked);
+		this.runIdentityProbes();
+	}
+
+	private runIdentityProbes(): void {
+		while (this.queuedProbes.size && this.activeProbes.size < MAX_ADOPTION_PROBES) {
+			const task = this.queuedProbes.values().next().value!;
+			this.queuedProbes.delete(task);
+			const current = () => this.tasks.get(task.record.taskId) === task && task.record.status === 'running' && task.identityPending;
+			if (!current()) continue;
+			this.activeProbes.add(task);
+			readProcessStartedAtAsync(task.record.pid, started => {
+				this.activeProbes.delete(task);
+				if (current()) this.verifyAdopted(task, () => started);
+				this.runIdentityProbes();
+			});
+		}
 	}
 
 	/** Drop finished, delivered records older than a day, with their log files (called on adopt). */
@@ -815,6 +835,7 @@ export class BackgroundTaskManager {
 	}
 
 	private forgetTask(task: TrackedTask): void {
+		this.queuedProbes.delete(task);
 		if (task.pollTimer) clearInterval(task.pollTimer);
 		if (task.stopPollTimer) clearTimeout(task.stopPollTimer);
 		if (task.deliverTimer) clearTimeout(task.deliverTimer);
@@ -876,6 +897,8 @@ export class BackgroundTaskManager {
 	/** Test/teardown helper: clear all timers and in-memory state. */
 	clear(): void {
 		for (const tracked of this.tasks.values()) this.forgetTask(tracked);
+		this.queuedProbes.clear();
+		this.activeProbes.clear();
 		this.hooks.clear();
 		this.registrations.clear();
 		this.directories.clear();

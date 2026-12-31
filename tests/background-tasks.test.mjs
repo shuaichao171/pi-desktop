@@ -696,7 +696,7 @@ test('onChange hook tracks start, settle, delivery, adopt and prune in stable ch
 });
 
 /** Control the OS probes independently of the real clock and never signal a real PID. */
-async function adoptWithProbes(t, fields = {}) {
+async function adoptWithProbes(t, fields = {}, count = 1) {
 	const { manager } = await makeManager({ adoptPollMs: 100 });
 	const dir = mkdtempSync(join(tmpdir(), 'bgtask-identity-'));
 	const registryDir = join(dir, '.pi-desktop-background-tasks');
@@ -706,7 +706,8 @@ async function adoptWithProbes(t, fields = {}) {
 		taskId: 'bg-probe', sessionId: 'session', command: 'job', cwd: dir, pid: 4321,
 		logFile: join(registryDir, 'bg-probe.log'), startedAt: Date.now(), processStartedAt: Date.now(), status: 'running', ...fields,
 	};
-	writeFileSync(path, JSON.stringify([record]));
+	writeFileSync(path, JSON.stringify(Array.from({ length: count }, (_, i) => i === 0 ? record
+		: { ...record, taskId: 'bg-probe-' + i, pid: record.pid + i })));
 	const { calls, hooks } = recorder();
 	const retries = [], kills = [];
 	const output = ms => process.platform === 'win32' ? String(ms) : new Date(ms).toISOString();
@@ -732,12 +733,31 @@ async function adoptWithProbes(t, fields = {}) {
 	manager.adopt(record.sessionId, dir);
 	return {
 		manager, record, calls, retries, kills,
+		syncProbes: () => sync.mock.callCount(),
 		tick: () => t.mock.timers.tick(100),
 		saved: () => JSON.parse(readFileSync(path, 'utf8'))[0],
 		restoreStartTime: () => sync.mock.mockImplementation(() => output(record.processStartedAt)),
 		failNextPidCheck: code => pidCheck.mock.mockImplementationOnce(() => { throw Object.assign(new Error(code), { code }); }),
 	};
 }
+
+test('adopting eight tasks starts bounded async identity checks and ignores stale replies after clear', async t => {
+	const { manager, record, retries, syncProbes, tick, calls, kills } = await adoptWithProbes(t, {}, 8);
+	assert.equal(syncProbes(), 0, 'opening a session must not run a blocking process query');
+	assert.equal(retries.length, 2);
+	tick();
+	assert.equal(retries.length, 2, 'a poll cannot duplicate in-progress or queued checks');
+	for (let i = 0; i < 4; i++) {
+		retries.shift()(record.processStartedAt);
+		assert.equal(retries.length, 2);
+	}
+	manager.clear();
+	for (const finish of retries.splice(0)) finish(record.processStartedAt + 60_000);
+	assert.deepEqual(manager.currentRecords(record.sessionId), []);
+	assert.equal(retries.length, 0);
+	assert.deepEqual(calls.prompts, []);
+	assert.deepEqual(kills, []);
+});
 
 test('unverified adoption keeps the task running and retries until PID reuse is confirmed', async t => {
 	const { manager, record, calls, retries, kills, tick, saved } = await adoptWithProbes(t);
@@ -854,6 +874,7 @@ test('a task recorded before the last reboot never adopts the process that reuse
 	]));
 	try {
 		manager.adopt('session-reboot', dir);
+		await waitFor(() => manager.runningCount('session-reboot') === 0, 'the reboot identity check did not settle');
 		const [record] = manager.currentRecords('session-reboot');
 		assert.equal(record.status, 'completed');
 		assert.equal(record.exitedOffline, true);
@@ -878,5 +899,6 @@ test('a clock moved forward while a task runs does not make it look finished aft
 	t.mock.method(Date, 'now', () => now() + jump);
 	assert.equal(startedBeforeBoot(startedAt), true, 'by the clock alone this looks like a reboot');
 	manager.adopt('session-clock', dir);
+	await waitFor(() => !manager.tasks.get('bg-clock')?.identityPending, 'the creation time check did not complete');
 	assert.equal(manager.currentRecords('session-clock')[0].status, 'running');
 });

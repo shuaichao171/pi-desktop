@@ -651,7 +651,7 @@ test('goalWatchService preserves first ledger line at exact 64KiB+1 boundary and
   assert.equal(existsSync(root), false);
 });
 
-test('backgroundTasks rejects same-boot reused PID via processStartedAt and refuses to kill it in stop()', (t) => {
+test('backgroundTasks rejects same-boot reused PID via processStartedAt and refuses to kill it in stop()', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-qa-bg-pid-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const staleRecord = {
@@ -673,6 +673,8 @@ test('backgroundTasks rejects same-boot reused PID via processStartedAt and refu
   const manager = new BackgroundTaskManager({ adoptPollMs: 50 });
   t.after(() => manager.clear());
   manager.adopt('sess-pid', dir);
+  const deadline = Date.now() + 10_000;
+  while (manager.runningCount('sess-pid') && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
   const [adopted] = manager.currentRecords('sess-pid');
   assert.equal(adopted.status, 'completed');
   assert.equal(adopted.exitedOffline, true);
