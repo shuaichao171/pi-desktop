@@ -142,7 +142,7 @@ export class WorkbenchService {
 
 	constructor(
 		getWorkspace: () => string,
-		emit: (event: WorkspaceCommandEvent) => void,
+		emit: (event: WorkspaceCommandEvent) => void = () => {},
 		nicknameStore?: ProjectNicknameStore,
 	) {
 		this.getWorkspace = getWorkspace;
@@ -1316,7 +1316,10 @@ export class WorkbenchService {
 		});
 	}
 
-	async startCommand(command: string, approvedCwd = this.getWorkspace()): Promise<string> {
+	/** A native confirmation can stay open across a trip to another project and back. */
+	get workspaceGeneration(): number { return this.commandGeneration; }
+
+	async startCommand(command: string, approvedCwd = this.getWorkspace(), emit = this.emit): Promise<string> {
 		if (this.shutdown) throw new Error('工作台已关闭');
 		if (this.resettingCommands) throw new Error('工作区已切换，请重新运行命令');
 		if (typeof command !== 'string' || !command.trim() || command.length > 4000) throw new Error('命令无效或过长');
@@ -1339,19 +1342,19 @@ export class WorkbenchService {
 			bytes += Buffer.byteLength(value);
 			if (bytes > MAX_COMMAND_OUTPUT_BYTES) {
 				outputExceeded = true;
-				this.emit({ id, type: 'error', data: '输出超过 1 MB，命令已停止' });
+				emit({ id, type: 'error', data: '输出超过 1 MB，命令已停止' });
 				void this.stopCommand(id);
 				return;
 			}
-			this.emit({ id, type, data: value });
+			emit({ id, type, data: value });
 		};
 		child.stdout.setEncoding('utf8');
 		child.stderr.setEncoding('utf8');
 		child.stdout.on('data', (value: string) => forward('stdout', value));
 		child.stderr.on('data', (value: string) => forward('stderr', value));
-		child.on('error', (error) => { this.commands.delete(id); this.emit({ id, type: 'error', data: error.message }); });
+		child.on('error', (error) => { this.commands.delete(id); emit({ id, type: 'error', data: error.message }); });
 		// "exit" can precede the last stdout/stderr chunks; close ends the output stream.
-		child.on('close', (code) => { this.commands.delete(id); this.emit({ id, type: 'exit', code }); });
+		child.on('close', (code) => { this.commands.delete(id); emit({ id, type: 'exit', code }); });
 		return id;
 	}
 

@@ -162,10 +162,38 @@ test('workbench command requires main-frame native confirmation and checks the w
   assert.deepEqual(started, []);
 
   cwd = 'C:\\trusted-workspace';
+  globalThis.__testDialog = async () => {
+    await service.reset();
+    cwd = 'C:\\other-workspace';
+    await service.reset();
+    cwd = 'C:\\trusted-workspace';
+    return { response: 1 };
+  };
+  await assert.rejects(handler(event, 'Write-Output safe'), /工作区已切换/);
+  assert.deepEqual(started, [], 'returning to the same folder cannot revive an old confirmation');
+
   globalThis.__testDialog = async () => ({ response: 1 });
   await assert.rejects(async () => handler({ sender: webContents, senderFrame: {} }, 'Write-Output safe'), /renderer sender/);
   assert.equal(await handler(event, 'Write-Output safe'), 'command-1');
   assert.deepEqual(started, [['Write-Output safe', cwd]]);
+});
+
+test('command output only reaches the original requesting renderer and stops at a frame change', async t => {
+  const service = registerWorkbenchIpc(() => 'project');
+  t.after(() => service.dispose());
+  const sent = [];
+  const sender = { mainFrame: {}, isDestroyed: () => false, send: (...args) => sent.push(args) };
+  globalThis.__testWindow = { webContents: sender, isDestroyed: () => false };
+  globalThis.__testDialog = async () => ({ response: 1 });
+  let deliver;
+  service.startCommand = async (_command, _cwd, emit) => { deliver = emit; return 'run'; };
+  const start = globalThis.__testHandlers.get(IPC_CHANNELS.workspaceCommandStart);
+  await start({ sender, senderFrame: sender.mainFrame }, 'echo ok');
+  const message = { id: 'run', type: 'stdout', data: 'ok' };
+  deliver(message);
+  sender.mainFrame = {};
+  deliver({ id: 'run', type: 'exit', code: 0 });
+  assert.deepEqual(sent, [[IPC_CHANNELS.workspaceCommandEvent, message]]);
 });
 
 test('opening the workspace folder rejects foreign frames and rechecks the sender before native dispatch', async () => {

@@ -92,11 +92,78 @@ function mountPane(bridge) {
 		fileSearch: () => find(node => node.props['aria-label'] === 'workbench.fileSearchLabel', tree),
 		firstMatch: () => find(node => node.props['data-file-path'], tree)?.props['data-file-path'],
 		openChanges() { props.tabRequest = { kind: 'git', requestId: props.tabRequest.requestId + 1 }; render(); },
+		openCommand() { props.tabRequest = { kind: 'command', requestId: props.tabRequest.requestId + 1 }; render(); },
+		commandInput: () => find(node => node.props.id === 'pd-workbench-command', tree),
+		commandOutput: () => find(node => node.props.command === true, tree)?.props,
+		run(text) {
+			this.commandInput().props.onChange({ target: { value: text } });
+			render();
+			find(node => node.props.className === 'pd-workbench-command-form', tree).props.onSubmit({ preventDefault: noop });
+			render();
+		},
 		async settle() { await tick(); await tick(); render(); },
 		fetchButton: () => find((node) => node.type === 'button' && node.props['aria-label'] === 'workbench.gitFetch', tree),
 		unmount() { for (const hook of hooks) hook.cleanup?.(); },
 	};
 }
+
+test('other command traffic cannot evict a completed run or disable the command box', async t => {
+	let emit;
+	const pane = mountPane({
+		getWorkspaceGitStatus: async () => ({ isRepository: false, entries: [] }),
+		getWorkspaceGitGraph: async () => [], listWorkspaceEntries: async () => [],
+		onWorkspaceCommandEvent: listener => { emit = listener; return () => {}; },
+		async startWorkspaceCommand() {
+			// A short command can exit before Electron resolves the invocation.
+			emit({ id: 'shown', type: 'stdout', data: 'finished' });
+			emit({ id: 'shown', type: 'exit', code: 0 });
+			return 'shown';
+		},
+	});
+	t.after(() => pane.unmount());
+	pane.openCommand();
+	pane.run('echo finished');
+	await pane.settle();
+	assert.equal(pane.commandOutput().text, 'finished');
+	const staleClear = pane.commandOutput().onClear;
+	for (let i = 0; i < 100; i++) {
+		emit({ id: 'other-' + i, type: 'stdout', data: 'elsewhere' });
+		emit({ id: 'other-' + i, type: 'exit', code: 0 });
+	}
+	pane.render();
+	assert.equal(pane.commandOutput().text, 'finished');
+	assert.equal(pane.commandInput().props.disabled, false);
+	staleClear();
+	pane.render();
+	assert.equal(pane.commandOutput().text, '');
+	assert.equal(pane.commandInput().props.disabled, false);
+});
+
+test('returning to the same workspace does not accept a late command or reset the new start', async t => {
+	const first = Promise.withResolvers(), second = Promise.withResolvers(), stopped = [];
+	const pane = mountPane({
+		getWorkspaceGitStatus: async () => ({ isRepository: false, entries: [] }),
+		getWorkspaceGitGraph: async () => [], listWorkspaceEntries: async () => [],
+		onWorkspaceCommandEvent: () => () => {},
+		startWorkspaceCommand: text => (text === 'old' ? first : second).promise,
+		stopWorkspaceCommand: async id => { stopped.push(id); },
+	});
+	t.after(() => pane.unmount());
+	pane.openCommand();
+	pane.run('old');
+	pane.state.cwd = 'C:/second'; pane.render();
+	pane.state.cwd = 'C:/first'; pane.render();
+	pane.openCommand();
+	pane.run('new');
+	first.resolve('first-id'); await pane.settle();
+	assert.deepEqual(stopped, ['first-id']);
+	assert.equal(pane.commandInput().props.value, 'new');
+	assert.equal(pane.commandInput().props.disabled, true);
+	assert.equal(pane.commandOutput(), undefined);
+	second.resolve('next-id'); await pane.settle();
+	assert.equal(pane.commandInput().props.value, '');
+	assert.equal(pane.commandOutput().text, '');
+});
 
 test('file browser search removes the previous match before the next debounce and during navigation', async t => {
 	t.mock.timers.enable({ apis: ['setTimeout'] });

@@ -44,9 +44,7 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 		requireRendererSender(event);
 		return preview;
 	}));
-	const service = new WorkbenchService(getWorkspace, (event) => {
-		broadcastToRenderers(IPC_CHANNELS.workspaceCommandEvent, event);
-	}, nicknameStore);
+	const service = new WorkbenchService(getWorkspace, undefined, nicknameStore);
 	const watcher = createWorkspaceWatcher((event) => broadcastToRenderers(IPC_CHANNELS.workspaceChanged, event));
 	handleRendererInvoke(IPC_CHANNELS.workspaceWatch, (_event, cwd: unknown) => {
 		if (cwd === null) { watcher.watch(null); return; }
@@ -239,6 +237,8 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 		if (typeof command !== 'string' || !command.trim() || command.length > 4000) throw new Error('命令无效或过长');
 		const win = requireRendererSender(event);
 		const cwd = getWorkspace();
+		const generation = service.workspaceGeneration;
+		const { sender, senderFrame } = event;
 		if (!cwd) throw new Error('请先打开工作区');
 		const english = getAppLocale() === 'en-US';
 		const result = await dialog.showMessageBox(win, {
@@ -252,9 +252,15 @@ export function registerWorkbenchIpc(getWorkspace: () => string, nicknameStore?:
 		});
 		// An empty id means the user cancelled; no process is started.
 		if (result.response !== 1) return '';
-		if (win.isDestroyed() || event.sender.isDestroyed()) return '';
-		if (getWorkspace() !== cwd) throw new Error(english ? 'Workspace changed; run the command again.' : '工作区已切换，请重新运行命令');
-		return service.startCommand(command, cwd);
+		if (win.isDestroyed() || sender.isDestroyed() || sender.mainFrame !== senderFrame) return '';
+		if (getWorkspace() !== cwd || generation !== service.workspaceGeneration) throw new Error(english ? 'Workspace changed; run the command again.' : '工作区已切换，请重新运行命令');
+		// Only the requesting pane owns this run. Other windows do not need
+		// its output, and a reloaded renderer cannot resume a command by ID.
+		return service.startCommand(command, cwd, message => {
+			try {
+				if (!sender.isDestroyed() && sender.mainFrame === senderFrame) sender.send(IPC_CHANNELS.workspaceCommandEvent, message);
+			} catch { /* The owning frame closed during delivery. */ }
+		});
 	});
 	handleRendererInvoke(IPC_CHANNELS.workspaceCommandStop, (_event, id: string) => service.stopCommand(id));
 	return service;

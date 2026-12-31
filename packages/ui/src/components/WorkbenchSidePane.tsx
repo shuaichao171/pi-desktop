@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import type { ResultFilePreview, ResultFileTarget, UiSideChat, WorkspaceCommandEvent, WorkspaceEntry, WorkspaceGitGraphCommit, WorkspaceGitStatus, WorkspaceGitSyncAction } from '@pidesktop/shared';
+import type { ResultFilePreview, ResultFileTarget, UiSideChat, WorkspaceEntry, WorkspaceGitGraphCommit, WorkspaceGitStatus, WorkspaceGitSyncAction } from '@pidesktop/shared';
 import { useChatStore } from '../store';
 import { useT } from '../i18n';
 import { Icon } from './Icons';
@@ -65,6 +65,8 @@ const OfficeFilePreview = lazy(() => import('./OfficeFilePreview'));
 export type WorkbenchTab = WorkbenchTabKind;
 export type { WorkbenchSideChatRequest };
 type CommandRun = { id: string; command: string; cwd: string };
+type CommandBuffer = ReturnType<typeof appendCommandOutput>;
+type CommandScope = { id?: string; output?: CommandBuffer; starting?: Map<string, CommandBuffer> };
 export interface WorkbenchOpenRequest { cwd: string; path: string; requestId: number; htmlTarget?: ResultFileTarget; fileTarget?: ResultFileTarget; origin?: ResultFileSessionSnapshot }
 export interface WorkbenchTabRequest { kind: 'git' | 'launcher' | 'files' | 'terminal' | 'command' | 'page' | 'subagents'; requestId: number }
 
@@ -325,10 +327,7 @@ export function WorkbenchSidePane({
 	const [commandStopping, setCommandStopping] = useState(false);
 	const [commandError, setCommandError] = useState<string | null>(null);
 	const [, setEventRevision] = useState(0);
-	const eventsRef = useRef(new Map<string, WorkspaceCommandEvent[]>());
-	const eventLengthsRef = useRef(new Map<string, number>());
-	const omittedOutput = useRef(new Set<string>());
-	const ignoredCommandIdsRef = useRef(new Set<string>());
+	const commandScope = useRef<CommandScope>({});
 	const eventRenderTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const currentCwdRef = useRef(cwd);
 	const handledOpenRequest = useRef<number | null>(null);
@@ -340,10 +339,10 @@ export function WorkbenchSidePane({
 	const fileRequest = useRef(0);
 	const gitRequest = useRef(0);
 	const diffRequest = useRef(0);
-	const commandEvents = commandRun ? eventsRef.current.get(commandRun.id) ?? [] : [];
-	const finalEvent = [...commandEvents].reverse().find((event) => event.type === 'exit' || event.type === 'error');
-	const outputEvents = commandEvents.filter((event) => event.type === 'stdout' || event.type === 'stderr' || event.type === 'error');
-	const output = commandOutput(outputEvents);
+	const buffer = commandRun && commandScope.current.id === commandRun.id ? commandScope.current.output : undefined;
+	const commandEvents = buffer?.events ?? [];
+	const finalEvent = commandEvents.findLast(event => event.type === 'exit' || event.type === 'error');
+	const output = useMemo(() => commandOutput(buffer?.events ?? []), [buffer]);
 	const commandFailed = commandEvents.some((event) => event.type === 'error');
 	const commandRunning = Boolean(commandRun && !finalEvent);
 	const breadcrumb = useMemo(() => directory.split('/').filter(Boolean), [directory]);
@@ -430,16 +429,6 @@ export function WorkbenchSidePane({
 	}
 
 	useLayoutEffect(() => {
-		if (commandRun) ignoredCommandIdsRef.current.add(commandRun.id);
-		for (const id of eventsRef.current.keys()) ignoredCommandIdsRef.current.add(id);
-		while (ignoredCommandIdsRef.current.size > 128) {
-			const oldestId = ignoredCommandIdsRef.current.values().next().value;
-			if (oldestId === undefined) break;
-			ignoredCommandIdsRef.current.delete(oldestId);
-		}
-		eventsRef.current.clear();
-		eventLengthsRef.current.clear();
-		omittedOutput.current.clear();
 		if (eventRenderTimerRef.current) clearTimeout(eventRenderTimerRef.current);
 		eventRenderTimerRef.current = null;
 		setCommandRun(null);
@@ -473,6 +462,7 @@ export function WorkbenchSidePane({
 		setDiffText('');
 		setDiffError(null);
 		setDiffLoading(false);
+		return () => { commandScope.current = {}; };
 	}, [cwd, bridge]);
 
 	useEffect(() => {
@@ -529,16 +519,21 @@ export function WorkbenchSidePane({
 	useEffect(() => {
 		if (!bridge) return;
 		const unsubscribe = bridge.onWorkspaceCommandEvent((event) => {
-			if (ignoredCommandIdsRef.current.has(event.id)) return;
-			const result = appendCommandOutput(eventsRef.current.get(event.id) ?? [], event, eventLengthsRef.current.get(event.id) ?? 0);
-			if (result.omitted) omittedOutput.current.add(event.id);
-			eventsRef.current.set(event.id, result.events);
-			eventLengthsRef.current.set(event.id, result.length);
-			if (eventsRef.current.size > 12) {
-				const oldestId = eventsRef.current.keys().next().value!;
-				eventsRef.current.delete(oldestId);
-				eventLengthsRef.current.delete(oldestId);
+			const scope = commandScope.current;
+			const visible = event.id === scope.id;
+			if (!visible && !scope.starting) return;
+			const previous = visible ? scope.output : scope.starting?.get(event.id);
+			const result = appendCommandOutput(previous?.events ?? [], event, previous?.length ?? 0);
+			result.omitted ||= !!previous?.omitted;
+			if (!visible) {
+				// Fast commands can finish before the start invocation returns
+				// their ID. Retain early events only until that invocation settles.
+				const early = scope.starting!;
+				early.set(event.id, result);
+				if (early.size > 12) early.delete(early.keys().next().value!);
+				return;
 			}
+			scope.output = result;
 			if (event.type === 'exit' || event.type === 'error') {
 				if (eventRenderTimerRef.current) clearTimeout(eventRenderTimerRef.current);
 				eventRenderTimerRef.current = null;
@@ -893,19 +888,22 @@ export function WorkbenchSidePane({
 	async function startCommand(event: FormEvent<HTMLFormElement>) {
 		event.preventDefault();
 		const text = command.trim();
-		if (!bridge || !cwd || !text || commandStarting || commandRunning) return;
+		const scope = commandScope.current;
+		if (!bridge || !cwd || !text || scope.starting || commandStarting || commandRunning) return;
+		const current = () => commandScope.current === scope && currentCwdRef.current === cwd;
+		scope.starting = new Map();
 		setCommandStarting(true);
 		setCommandError(null);
 		try {
 			const id = await bridge.startWorkspaceCommand(text, cwd);
 			if (!id) return;
-			if (currentCwdRef.current !== cwd) {
-				ignoredCommandIdsRef.current.add(id);
-				eventsRef.current.delete(id);
-				eventLengthsRef.current.delete(id);
+			if (!current()) {
 				await bridge.stopWorkspaceCommand(id);
 				return;
 			}
+			scope.id = id;
+			scope.output = scope.starting.get(id);
+			setCommandStopping(false);
 			setCommandRun({ id, command: text, cwd });
 			setCommand('');
 			setCommandHistory((items) => {
@@ -913,17 +911,29 @@ export function WorkbenchSidePane({
 				try { localStorage.setItem(COMMAND_HISTORY_KEY, JSON.stringify(next)); } catch {}
 				return next;
 			});
-		} catch (cause) { if (currentCwdRef.current === cwd) setCommandError(cause instanceof Error ? cause.message : String(cause)); }
-		finally { if (currentCwdRef.current === cwd) setCommandStarting(false); }
+		} catch (cause) { if (current()) setCommandError(cause instanceof Error ? cause.message : String(cause)); }
+		finally {
+			scope.starting = undefined;
+			if (current()) setCommandStarting(false);
+		}
 	}
 
 	async function stopCommand() {
 		if (!bridge || !commandRun || !commandRunning || commandStopping) return;
+		const scope = commandScope.current;
+		const current = () => commandScope.current === scope && scope.id === commandRun.id;
 		setCommandStopping(true);
 		setCommandError(null);
 		try { await bridge.stopWorkspaceCommand(commandRun.id); }
-		catch (cause) { setCommandError(cause instanceof Error ? cause.message : String(cause)); }
-		finally { setCommandStopping(false); }
+		catch (cause) { if (current()) setCommandError(cause instanceof Error ? cause.message : String(cause)); }
+		finally { if (current()) setCommandStopping(false); }
+	}
+	function clearCommandOutput() {
+		const scope = commandScope.current;
+		if (!scope.output || commandRun?.id !== scope.id) return;
+		const events = scope.output.events.filter(event => event.type === 'exit' || event.type === 'error').map(event => ({ ...event, data: undefined }));
+		scope.output = { events, length: 0, omitted: false };
+		setEventRevision(value => value + 1);
 	}
 	const previewControls = <>
 		<div className="pd-workbench-preview-resize" role="separator" aria-label={t('workbenchPane.resizePreview')} aria-orientation="horizontal" aria-valuemin={25} aria-valuemax={80} aria-valuenow={Math.round(previewRatio)} tabIndex={0}
@@ -1315,7 +1325,7 @@ export function WorkbenchSidePane({
 						</div>
 						<div className="pd-workbench-command-location" title={commandRun.cwd}>{commandRun.cwd}</div>
 						{!output.text && <p className="pd-workbench-reader-notice">{t(commandRunning ? 'workbench.waitingOutput' : 'workbench.noOutput')}</p>}
-						<WorkbenchTextView key={commandRun.id} command text={output.text} errorRanges={output.errorRanges} omitted={omittedOutput.current.has(commandRun.id)} onClear={() => { const retained = commandEvents.filter(event => event.type === 'exit' || event.type === 'error').map(event => ({ ...event, data: undefined })); eventsRef.current.set(commandRun.id, retained); eventLengthsRef.current.set(commandRun.id, 0); omittedOutput.current.delete(commandRun.id); setEventRevision(value => value + 1); }} />
+						<WorkbenchTextView key={commandRun.id} command text={output.text} errorRanges={output.errorRanges} omitted={buffer?.omitted ?? false} onClear={clearCommandOutput} />
 					</section>}
 				</>}
 				{terminalVisited && <WorkspaceTerminalPane active={open && tab === 'terminal'} />}
