@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Dirent, Stats } from 'node:fs';
-import { lstat, opendir, readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, opendir, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { literalSearchPattern } from '@pidesktop/shared/dataFeatures';
 import type { IndexedSessionResult, ProjectSearchMatch, ProjectSearchPage, ProjectSearchRequest, ProjectSearchRules, SessionSearchMetadata, SessionSearchPage, SessionSearchRequest, UiSessionPreview } from '@pidesktop/shared';
 import { otherBranchMessages, readSessionForIndex, sessionBranch, textPrefix, type ParsedSession, type SearchMessage } from './searchService.ts';
 import { readSearchIndex, writeSearchIndex } from './searchIndexFile.ts';
+import { readCheckedFile } from './workspaceFileRead.ts';
 
 const MAX_SESSION_BYTES = 64 * 1024 * 1024;
 const MAX_SESSIONS = 5000;
@@ -785,9 +786,10 @@ async function scanProject(cwd: string, request: ProjectSearchRequest, token: Se
 			const { path, details } = found;
 			if (details.size > rules.maxFileBytes) { skipReasons.large++; continue; }
 			if (scanBytes + details.size > MAX_SCAN_BYTES) { truncated = true; break; }
+			// Charge even a read interrupted by a writer against this scan's budget.
+			scanBytes += details.size;
 			const shared = !!found.contents;
-			const bytes = await (found.contents ??= readFile(path));
-			scanBytes += bytes.length;
+			const bytes = await (found.contents ??= readCheckedFile(path, details));
 			if (!shared) { diagnostics.filesRead++; diagnostics.bytesRead += bytes.length; }
 			if (token.cancelled()) return cancelled();
 			if (bytes.includes(0)) { skipReasons.binary++; continue; }

@@ -8,7 +8,7 @@ import { test } from 'node:test';
 globalThis.__searchFileSystem = fs;
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === 'node:fs/promises' && ['/searchService.ts', '/indexedSearch.ts'].some(path => context.parentURL?.endsWith(path))) {
+    if (specifier === 'node:fs/promises' && ['/searchService.ts', '/indexedSearch.ts', '/workspaceFileRead.ts'].some(path => context.parentURL?.endsWith(path))) {
       const code = `
         const fs = globalThis.__searchFileSystem;
         export async function stat(path) {
@@ -20,12 +20,9 @@ registerHooks({
           }
           return details;
         }
-        export function readFile(path, ...args) {
+        export async function open(path, ...args) {
           const probe = globalThis.__projectSearchProbe;
           if (probe) probe.reads++;
-          return fs.readFile(path, ...args);
-        }
-        export async function open(path, ...args) {
           if (path === globalThis.__sharedSearchRead?.path) {
             globalThis.__sharedSearchRead.started.resolve();
             await globalThis.__sharedSearchRead.resume.promise;

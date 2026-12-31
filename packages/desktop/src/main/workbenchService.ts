@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { detectEditors, launchEditor, type DetectedEditor } from './editorCatalog.ts';
 import { createPageFile, withExclusivePageFile } from './exclusivePageFile.ts';
 import { canonicalRealpath, isBeneath, resolveBeneathRoot } from './workspaceBeneath.ts';
+import { readCheckedFile } from './workspaceFileRead.ts';
 import { safeGitEnv } from './gitFeatureProcess.ts';
 import { displayGitUrl, pinnedPushArgs, redactGitDetail } from './gitPush.ts';
 import { WorkspaceCommitService } from './workspaceCommit.ts';
@@ -420,7 +421,7 @@ export class WorkbenchService {
 		const details = await stat(path);
 		if (!details.isFile()) throw new Error('不是文件');
 		if (details.size > MAX_PREVIEW_BYTES) throw new Error('文件超过预览大小限制（1 MB）');
-		const bytes = await readFile(path);
+		const bytes = await readCheckedFile(path, details);
 		if (bytes.includes(0)) throw new Error('无法预览二进制文件');
 		try { return { content: new TextDecoder('utf-8', { fatal: true }).decode(bytes), revision: fileRevision(bytes) }; }
 		catch { throw new Error('文件不是有效的 UTF-8 文本'); }
