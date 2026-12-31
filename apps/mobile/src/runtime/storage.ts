@@ -9,6 +9,7 @@
 
 import * as FileSystem from 'expo-file-system';
 import * as SecureStore from 'expo-secure-store';
+import { Platform } from 'react-native';
 import type { SavedRemoteEnvironment } from '@pidesktop/shared/remoteClient';
 import type { RemoteDirectoryRoute } from '@pidesktop/shared/remoteDirectory';
 
@@ -66,7 +67,19 @@ async function writeMetadataList(items: readonly StoredEnvironmentMeta[]): Promi
     version: 1,
     environments: [...items],
   };
-  await FileSystem.writeAsStringAsync(metaFileUri(), JSON.stringify(payload));
+  const uri = metaFileUri();
+  const serialized = JSON.stringify(payload);
+  // Expo writes atomically on iOS. On Android it truncates the destination
+  // first, so write beside it and rename only after the entire write succeeds.
+  if (Platform.OS !== 'android') return FileSystem.writeAsStringAsync(uri, serialized);
+  const temp = uri + '.tmp'; // All metadata writes run on storageQueue.
+  try {
+    await FileSystem.writeAsStringAsync(temp, serialized);
+    await FileSystem.moveAsync({ from: temp, to: uri });
+  } catch (error) {
+    await FileSystem.deleteAsync(temp, { idempotent: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 async function migrateLegacySecureStoreMetadata(): Promise<StoredEnvironmentMeta[]> {
@@ -135,6 +148,8 @@ async function hydrateEnvironments(
 ): Promise<SavedRemoteEnvironment[]> {
   const results: SavedRemoteEnvironment[] = [];
   for (const meta of metas) {
+    // Keep damaged entries on disk but isolate them from the other hosts.
+    if (meta.routes.some(route => !route || typeof route !== 'object' || Array.isArray(route))) continue;
     const known = knownTokens?.get(meta.environmentId);
     const accessToken = known !== undefined ? known : await SecureStore.getItemAsync(tokenKey(meta.environmentId));
     if (!accessToken) continue;
@@ -191,15 +206,36 @@ export function saveEnvironment(env: SavedRemoteEnvironment): Promise<SavedRemot
       }),
     };
     const nextMeta = [meta, ...existingMeta.filter((item) => item.environmentId !== env.environmentId)];
-    await SecureStore.setItemAsync(tokenKey(env.environmentId), accessToken);
-    if (key) await SecureStore.setItemAsync(webRtcKey(env.environmentId), key);
-    if (newRelayKey) await SecureStore.setItemAsync(relayKey(env.environmentId), newRelayKey);
-    if (directory) await SecureStore.setItemAsync(directoryKey(env.environmentId), directory.readToken);
-    await writeMetadataList(nextMeta);
+    // The OS store and metadata file cannot share a transaction. Keep prior
+    // values in memory until all reads and the metadata write have succeeded.
+    const undo: Array<() => Promise<void>> = [];
+    async function setCredential(name: string, value: string): Promise<void> {
+      const previous = await SecureStore.getItemAsync(name);
+      if (previous === value) return;
+      undo.push(() => previous === null
+        ? SecureStore.deleteItemAsync(name)
+        : SecureStore.setItemAsync(name, previous));
+      await SecureStore.setItemAsync(name, value);
+    }
+    let saved: SavedRemoteEnvironment[];
+    try {
+      await setCredential(tokenKey(env.environmentId), accessToken);
+      if (key) await setCredential(webRtcKey(env.environmentId), key);
+      if (newRelayKey) await setCredential(relayKey(env.environmentId), newRelayKey);
+      if (directory) await setCredential(directoryKey(env.environmentId), directory.readToken);
+      saved = await hydrateEnvironments(nextMeta, new Map([[env.environmentId, accessToken]]));
+      await writeMetadataList(nextMeta);
+    } catch (error) {
+      const restored = await Promise.allSettled(undo.map(restore => restore()));
+      if (restored.some(result => result.status === 'rejected')) {
+        throw new Error('Failed to restore saved credentials. Pair the desktop again.');
+      }
+      throw error;
+    }
     if (!meta.routes.some((route) => route.webRtc)) await safeDeleteSecureItem(webRtcKey(env.environmentId));
     if (!meta.routes.some((route) => route.relay)) await safeDeleteSecureItem(relayKey(env.environmentId));
     if (!directory) await safeDeleteSecureItem(directoryKey(env.environmentId));
-    return hydrateEnvironments(nextMeta, new Map([[env.environmentId, accessToken]]));
+    return saved;
   });
 }
 
@@ -207,6 +243,7 @@ export function removeSavedEnvironment(environmentId: string): Promise<SavedRemo
   return enqueueStorageOp(async () => {
     const existingMeta = await readMetadataList();
     const nextMeta = existingMeta.filter((item) => item.environmentId !== environmentId);
+    const remaining = await hydrateEnvironments(nextMeta);
     await writeMetadataList(nextMeta);
     await Promise.all([
       safeDeleteSecureItem(tokenKey(environmentId)),
@@ -215,6 +252,6 @@ export function removeSavedEnvironment(environmentId: string): Promise<SavedRemo
       safeDeleteSecureItem(relayKey(environmentId)),
       safeDeleteSecureItem(directoryKey(environmentId)),
     ]);
-    return hydrateEnvironments(nextMeta);
+    return remaining;
   });
 }

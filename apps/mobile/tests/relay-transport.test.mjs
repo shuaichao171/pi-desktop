@@ -5,6 +5,9 @@ import { test } from 'node:test';
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === 'react-native' && context.parentURL?.endsWith('/runtime/storage.ts')) return {
+      url: 'data:text/javascript,export const Platform={OS:"ios"};', shortCircuit: true,
+    };
     if (specifier === 'expo-crypto') return {
       url: 'data:text/javascript,import {randomBytes} from "node:crypto";export const getRandomBytes=(n)=>new Uint8Array(randomBytes(n));', shortCircuit: true,
     };

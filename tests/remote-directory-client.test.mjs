@@ -296,6 +296,8 @@ test('directory read capabilities stay in secure storage and are removed when fo
   const memory = { files: new Map(), secrets: new Map() };
   globalThis.__directoryStorageTest = memory;
   const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+    if (specifier === 'react-native' && context.parentURL?.endsWith('/runtime/storage.ts')) return {
+      shortCircuit: true, url: 'data:text/javascript,export const Platform={OS:"ios"};' };
     if (specifier === 'expo-file-system') return { shortCircuit: true,
       url: 'data:text/javascript,export const documentDirectory="memory:/directory/";export const getInfoAsync=p=>Promise.resolve({exists:globalThis.__directoryStorageTest.files.has(p)});export const readAsStringAsync=p=>Promise.resolve(globalThis.__directoryStorageTest.files.get(p));export const writeAsStringAsync=(p,v)=>Promise.resolve(globalThis.__directoryStorageTest.files.set(p,v));' };
     if (specifier === 'expo-secure-store') return { shortCircuit: true,
