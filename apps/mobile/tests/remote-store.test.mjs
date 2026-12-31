@@ -25,7 +25,10 @@ const compile = file => ts.transpileModule(readFileSync(new URL(file, import.met
 const source = compile('../src/runtime/remoteStore.tsx');
 
 // Exercise the provider's actual send and reconnect callbacks without mounting native views.
-function provider(call, setup, scopes = ['chat:read', 'chat:operate'], hosts = {}) {
+function provider(call, setup, scopes = ['chat:read', 'chat:operate'], hosts = {
+  pairWithDesktop: async ({ pairingUrlOrAddress }) => ({ environmentId: pairingUrlOrAddress, routes: [] }),
+  saveEnvironment: async env => [env],
+}) {
   const exports = {};
   const slots = [];
   let cursor;
@@ -120,6 +123,42 @@ test('adding a route while forgetting a host cannot resurrect its storage', asyn
   assert.equal(added.status, 'rejected');
   assert.equal(f.store.render().environments.length, 0);
   assert.equal(f.saved.length, 0);
+});
+
+test('a stale Connect button cannot reopen a host during or after removal', async () => {
+  const f = hostFixture(), gate = Promise.withResolvers();
+  await f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  const stale = f.store.render().activeEnvironment;
+  f.removeGate = gate.promise;
+  const removing = f.store.forgetHost(stale.environmentId);
+  f.store.connectHost(stale);
+  gate.resolve();
+  await removing;
+  f.store.connectHost(stale);
+  assert.equal(f.connections.length, 1);
+  assert.equal(f.store.render().activeEnvironment, null);
+  await f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  assert.equal(f.connections.length, 2);
+});
+
+test('Connect uses saved routes and rejects buttons from a replaced pairing', async () => {
+  const f = hostFixture();
+  await f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  const stale = f.store.render().activeEnvironment;
+  await f.store.addRouteToHost(stale.environmentId, 'https://latest.invalid');
+  f.store.connectHost(stale);
+  assert.equal(f.connections.at(-1).routes[0].httpBaseUrl, 'https://latest.invalid');
+  f.env = { ...f.env, sessionId: 'replacement', accessToken: 'replacement' };
+  await f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  const count = f.connections.length;
+  f.store.connectHost(stale);
+  assert.equal(f.connections.length, count);
+  assert.equal(f.connections.at(-1).sessionId, 'replacement');
+  f.hooks.onEnvironmentUpdated({ ...f.env, label: 'new host' });
+  f.hooks.onEnvironmentUpdated({ ...stale, label: 'old host' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.saved[0].label, 'new host');
+  assert.equal(f.saved[0].sessionId, 'replacement');
 });
 
 test('a forgotten host cannot reconnect when an accepted pairing write finishes late', async () => {
@@ -248,7 +287,7 @@ test('a list fetched before reading a chat cannot restore its unread flag if rev
 test('a late file picker, queued action or navigation from a previous computer cannot reach its replacement', async () => {
   const requests = [];
   const store = provider(async method => { requests.push(method); return {}; });
-  store.connectHost({ environmentId: 'replacement' });
+  await store.pairHost({ pairingUrlOrAddress: 'replacement' });
   await assert.rejects(store.processPdfInput({ name: 'old.pdf', data: 'AA==', requestId: 'old' }), /chat.sessionChanged/);
   await assert.rejects(store.updateQueuedMessage(receipt, 'old', 'remove'), /chat.sessionChanged/);
   await assert.rejects(store.selectSession(receipt.cwd, receipt.sessionPath), /chat.sessionChanged/);
@@ -463,7 +502,7 @@ test('a pending input cannot be redirected to another transcript, workspace or c
     await assert.rejects(store.sendPrompt('same', { ...receipt, ...change }, attempt), /chat.sessionChanged/);
     await assert.rejects(store.sendFirstPrompt({ ...input(), receipt: { ...receipt, ...change }, attempt }, () => {}), /chat.sessionChanged/);
   }
-  store.connectHost({ environmentId: 'new computer' });
+  await store.pairHost({ pairingUrlOrAddress: 'new computer' });
   await assert.rejects(store.sendPrompt('same', receipt, attempt), /chat.sessionChanged/);
   await assert.rejects(store.sendFirstPrompt({ ...input(), attempt }, () => {}), /chat.sessionChanged/);
   assert.equal(requests.length, 1);
@@ -624,7 +663,7 @@ test('a pull-to-refresh continuation from a previous host cannot list its remain
   });
   const refresh = store.refreshSessionsForCwds;
   await refresh(['/first/visible']);
-  store.connectHost({ environmentId: 'next' });
+  await store.pairHost({ pairingUrlOrAddress: 'next' });
   // SessionsScreen handles active folders first, then calls its original
   // callback for other folders even if React has already unmounted that screen.
   await refresh(['/first/remaining']);

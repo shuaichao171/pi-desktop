@@ -257,9 +257,6 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   const environmentQueue = useRef(Promise.resolve());
   const queuedHostUpdate = useRef<{ selection: number; value: SavedRemoteEnvironment } | null>(null);
 
-  environmentsRef.current = environments;
-  activeEnvIdRef.current = activeEnvId;
-
   // Storage orders its own I/O. Also order the provider's read-modify-write
   // and publication so concurrent edits never start from the same old list.
   const changeEnvironments = useCallback(<T,>(work: () => Promise<T>): Promise<T> => {
@@ -270,6 +267,12 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   const publishEnvironments = useCallback((list: SavedRemoteEnvironment[]) => {
     environmentsRef.current = list;
     setEnvironments(list);
+  }, []);
+  // Native buttons and connection callbacks may outlive the saved pairing.
+  const currentPairing = useCallback((candidate: SavedRemoteEnvironment) => {
+    if (removingHosts.current.has(candidate.environmentId)) return undefined;
+    return environmentsRef.current.find(item => item.environmentId === candidate.environmentId
+      && item.sessionId === candidate.sessionId && item.accessToken === candidate.accessToken);
   }, []);
 
   const fetchWorkspaceSessions = useCallback((client: RemoteConnectionClient, cwd: string, changed = false) => {
@@ -368,7 +371,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       onEnvironmentUpdated: (updated) => {
         const selection = hostSelection.current;
         const id = updated.environmentId;
-        if (removingHosts.current.has(id)) return;
+        if (!currentPairing(updated)) return;
         // Connection callbacks contain complete snapshots. While storage is
         // busy keep only the newest snapshot for this connection.
         const pending = queuedHostUpdate.current;
@@ -380,8 +383,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         queuedHostUpdate.current = change;
         void changeEnvironments(async () => {
           if (queuedHostUpdate.current === change) queuedHostUpdate.current = null;
-          if (selection !== hostSelection.current || removingHosts.current.has(id)
-            || !environmentsRef.current.some(item => item.environmentId === id)) return;
+          if (selection !== hostSelection.current || !currentPairing(change.value)) return;
           const list = await saveEnvironment(change.value);
           if (!removingHosts.current.has(id)) publishEnvironments(list);
         }).catch(() => {});
@@ -390,7 +392,9 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   }
 
   const connectHost = useCallback(
-    (env: SavedRemoteEnvironment) => {
+    (selection: SavedRemoteEnvironment) => {
+      const env = currentPairing(selection);
+      if (!env) return;
       hostSelection.current++;
       connectionGenRef.current += 1;
       navRefreshGenRef.current += 1;
@@ -408,7 +412,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       setAgents([]);
       clientRef.current?.connect(env);
     },
-    [setSnapshotSynced],
+    [currentPairing, setSnapshotSynced],
   );
 
   const disconnectHost = useCallback(() => {
