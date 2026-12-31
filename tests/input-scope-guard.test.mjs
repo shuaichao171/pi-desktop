@@ -26,6 +26,7 @@ registerHooks({
 });
 
 const { registerInputAttachmentIpc } = await import('../packages/desktop/src/main/inputAttachmentIpc.ts');
+const { acquireWriterLease } = await import('../packages/agent/src/sessionWriter.ts');
 // Same file the package specifier resolves to, so the channel constants share one instance.
 const { INPUT_FEATURE_CHANNELS: CH } = await import('../packages/shared/src/index.ts');
 
@@ -85,6 +86,42 @@ test('a transient writer lock retries asynchronously without bypassing version o
     assert.match(result.reason.message, /已变化/);
   }
   assert.equal(features.storage.getDraft(scope).version, 0);
+});
+
+test('a busy attachment quota yields to IPC before retrying uploads and draft publication', async t => {
+  setupAgentDir(t, 'pi-input-quota-');
+  const root = globalThis.__guardAgentDir;
+  const scopes = ['one', 'two'].map(name => ({ cwd: root, sessionPath: join(root, name + '.jsonl') }));
+  const features = registerInputAttachmentIpc(() => scopes);
+  t.after(() => features.dispose());
+  const lock = join(features.storage.root, 'writers', 'attachments.sqlite');
+  const whileBusy = work => {
+    const release = acquireWriterLease(lock, 'held by another writer');
+    try { return work(); }
+    finally { release(); }
+  };
+  // The release can run only after each initial IPC handler returns control.
+  let preparations = 0;
+  const uploads = whileBusy(() => Promise.all(scopes.map(async (scope, i) =>
+    invoke(CH.putInputAttachment, scope, {
+      kind: 'text', name: 'note.txt', mimeType: 'text/plain',
+      get text() { preparations++; return 'doc-' + i; },
+    }))));
+  assert.equal(preparations, 0, 'do not prepare payloads before the busy lease is released');
+  const refs = await uploads;
+  assert.ok(preparations > 0);
+  const save = async i => invoke(CH.saveInputDraft, { ...scopes[i], text: 'new', expectedVersion: 0, attachmentIds: [refs[i].id] });
+  const reads = t.mock.method(features.storage, 'read');
+  const pending = whileBusy(() => save(0));
+  assert.equal(reads.mock.callCount(), 0);
+  const saved = await pending;
+  assert.equal(reads.mock.callCount(), 1);
+  assert.equal(saved.version, 1);
+  assert.equal(saved.attachments[0].id, refs[0].id);
+  const stale = whileBusy(() => save(1));
+  features.storage.saveDraft({ ...scopes[1], text: 'other window', expectedVersion: 0, attachmentIds: [] });
+  await assert.rejects(stale, /已被其他窗口修改/);
+  assert.equal(features.storage.getDraft(scopes[1]).text, 'other window');
 });
 
 test('draft and attachment scopes authorize every live window, not just the main conversation', async t => {

@@ -15,7 +15,9 @@ export function registerInputAttachmentIpc(getScopes: () => UiInputScope[]): {
 	forgetScope(scope: UiInputScope, options?: { allowRollbackCheck?: boolean }): void;
 	processPdf(request: UiPdfInputRequest): Promise<UiPdfInputResult>;
 } {
-	const storage = new AttachmentStore(join(getAgentDir(), 'desktop-inputs', 'attachments'));
+	// A synchronous SQLite busy timeout here stalls every window. Let writeDraft
+	// handle both draft and quota contention after the current turn yields.
+	const storage = new AttachmentStore(join(getAgentDir(), 'desktop-inputs', 'attachments'), undefined, { nonBlockingBlobLock: true });
 	const pdf = new PdfInputProcessor();
 	let disposed = false;
 	const processPdf = (request: UiPdfInputRequest) => disposed ? Promise.reject(new Error('输入服务已关闭')) : pdf.process(request);

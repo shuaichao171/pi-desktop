@@ -44,8 +44,10 @@ export class AttachmentStore {
 	readonly blobs: string; readonly owners: string;
 	readonly root: string; readonly maxBytes: number;
 	private nextCollection = 0;
-	constructor(root: string, maxBytes = ATTACHMENT_STORE_MAX_BYTES) {
+	private readonly blobWriterTimeout: number;
+	constructor(root: string, maxBytes = ATTACHMENT_STORE_MAX_BYTES, options?: { nonBlockingBlobLock?: boolean }) {
 		this.root = root; this.maxBytes = maxBytes;
+		this.blobWriterTimeout = options?.nonBlockingBlobLock ? 0 : 100;
 		this.blobs = join(root, 'blobs'); this.owners = join(root, 'owners');
 		mkdirSync(this.blobs, { recursive: true }); mkdirSync(this.owners, { recursive: true });
 	}
@@ -102,12 +104,23 @@ export class AttachmentStore {
 		return { used, oldest };
 	}
 	/** Quota and collection span every draft and queue, including other agent processes. */
+	private reserveBlobWriter(): () => void {
+		return acquireWriterLease(join(this.root, 'writers', 'attachments.sqlite'), '附件存储正忙，请稍后重试', this.blobWriterTimeout);
+	}
+	private checkBlobWriterAvailable(): void {
+		if (this.blobWriterTimeout !== 0) return;
+		// Avoid preparing large files again on every IPC retry while a collector
+		// holds the lease. This is only a probe. Always lock again to publish.
+		const release = this.reserveBlobWriter();
+		release();
+	}
 	private withBlobWriter<T>(publish: () => T): T {
-		const release = acquireWriterLease(join(this.root, 'writers', 'attachments.sqlite'), '附件存储正忙，请稍后重试', 100);
+		const release = this.reserveBlobWriter();
 		try { return publish(); }
 		finally { release(); }
 	}
 	private putOwned(scope: UiInputScope, attachment: UiAttachment, owner?: string): UiStoredAttachment {
+		this.checkBlobWriterAvailable();
 		const json = validateStoredAttachment(attachment), id = digest(json), path = this.blob(id);
 		const key = inputScopeKey(scope), size = Buffer.byteLength(json);
 		const ownerKey = owner ?? `stage:${key}:${id}`;
@@ -245,6 +258,7 @@ export class AttachmentStore {
 		const refs = request.attachmentIds.map((id) => {
 			const saved = owned.get(id);
 			if (saved && statSync(this.blob(id), { throwIfNoEntry: false })?.size === saved.size) return saved;
+			if (!addsReferences) this.checkBlobWriterAvailable();
 			const attachment = this.read(request, id);
 			const ref = { id, version: 1 as const, kind: attachment.kind, name: attachment.name, mimeType: attachment.mimeType, size: statSync(this.blob(id)).size };
 			owned.set(id, ref);
