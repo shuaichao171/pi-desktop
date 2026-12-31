@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { createToolOutputIndex, createTranscriptFindIndex, transcriptFindMatches, toolFindText, toolFindOccurrences, stepFindIndex, omittedFindText, OMITTED_FIND_TEXT_LIMIT } from '../packages/ui/src/transcriptFind.ts';
+import { createToolOutputIndex, createTranscriptFindIndex, createTranscriptSearchText, transcriptFindMatches, toolFindText, toolFindOccurrences, stepFindIndex, omittedFindText, OMITTED_FIND_TEXT_LIMIT } from '../packages/ui/src/transcriptFind.ts';
+import { searchableMessageText } from '../packages/ui/src/conversationState.ts';
 import { buildConversationTimeline } from '../packages/ui/src/conversationTimeline.ts';
 
 const msg = (id, order, role, text, extra = {}) => ({ id, order, role, text, status: 'done', ...extra });
@@ -53,6 +54,29 @@ test('the live find index agrees with full enumeration across Markdown, titles a
 		assert.equal(index.indexOf(null), -1);
 		assert.equal(index.indexOf('missing:0'), -1);
 	}
+});
+
+test('editing a search reuses rendered Markdown but never the hits or a different message with the same id', () => {
+	const { timeline, messages, activities } = fixtures();
+	let parses = 0;
+	const text = createTranscriptSearchText(message => { parses++; return searchableMessageText(message); });
+	const search = term => createTranscriptFindIndex(term, text)(timeline, messages, activities);
+	assert.equal(search('absent').length, 0);
+	const first = search('looking at needle');
+	assert.equal(first.at(0).messageId, 'a1');
+	assert.equal(search('**').length, 0);
+	assert.equal(parses, 1);
+	messages[2].text = 'another **answer**';
+	assert.equal(search('answer').at(0).start, 8);
+	assert.equal(search('looking').length, 0);
+	assert.equal(parses, 2);
+	messages[2] = { ...messages[2], text: 'a different session' };
+	assert.equal(search('answer').length, 0);
+	assert.equal(parses, 3);
+	messages[2].role = 'user';
+	messages[2].text = '**answer**';
+	assert.equal(search('**').length, 2);
+	assert.equal(first.at(0).start, 0);
 });
 
 test('selection follows text offsets when history is prepended or a live message changes', () => {
@@ -194,7 +218,8 @@ test('find wiring keeps folded turns findable: placeholders, turn rows and reset
 	assert.ok(chatView.includes('setFindFocusTick'), 'repeated Ctrl+F re-focuses the open bar');
 	assert.ok(chatView.includes('entryContainsRow'), 'virtualized jumps resolve turn rows too');
 	assert.ok(chatView.includes('activeFindTurnId'), 'tool-title hits own the current-match state');
-	assert.ok(/useEffect\(\(\) => \{ setFindOpen\(false\); setFindQuery\(''\); setFindKey\(null\); setFindScope\('conversation'\); \}, \[cwd, sessionId, sessionPath\]\)/.test(chatView), 'session switches clear find state and reset the output scope');
+	assert.ok(chatView.includes('const findOpen = findOwner === reviewOwner'), 'an outgoing query cannot search the next transcript before the effect runs');
+	assert.ok(/useEffect\(\(\) => \{ setFindOwner\(null\); setFindQuery\(''\); setFindKey\(null\); setFindScope\('conversation'\); \}, \[reviewOwner\]\)/.test(chatView), 'session switches clear find state and reset the output scope');
 	const turn = readFileSync(new URL('../packages/ui/src/components/ConversationTurn.tsx', import.meta.url), 'utf8');
 	assert.ok(turn.includes('data-find-omitted'), 'folded turns render the sr-only omitted placeholder');
 	assert.ok(turn.includes('omittedFindText('), 'placeholder text comes from the shared pure helper');

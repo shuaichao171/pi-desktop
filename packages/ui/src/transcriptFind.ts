@@ -79,9 +79,23 @@ function indexText(expression: RegExp, text: string) {
 }
 type IndexedText = ReturnType<typeof indexText>;
 
+/** Keep only rendered text across edits to the current search. Never share
+ * offsets between queries or retain a message that left the transcript. */
+export function createTranscriptSearchText(render: (message: UiMessage) => string = searchableMessageText) {
+	const cache = new WeakMap<UiMessage, { source: string; text: string }>();
+	return (message: UiMessage) => {
+		if (message.role !== 'assistant') return message.text;
+		const saved = cache.get(message);
+		if (saved && saved.source === message.text) return saved.text;
+		const text = render(message);
+		cache.set(message, { source: message.text, text });
+		return text;
+	};
+}
+
 /** Per-query index for the live transcript. A delta should only reparse the
  * changed message. Weak keys allow discarded history pages to be collected. */
-export function createTranscriptFindIndex(query: string) {
+export function createTranscriptFindIndex(query: string, textOf: (message: UiMessage) => string = searchableMessageText) {
 	const expression = findRegExp(query);
 	const cache = new WeakMap<UiMessage, { source: string; role: UiMessage['role']; hits: IndexedText }>();
 	return (timeline: readonly ConversationTimelineEntry[], messages: readonly UiMessage[], activities: readonly UiToolActivity[]) => {
@@ -91,7 +105,7 @@ export function createTranscriptFindIndex(query: string) {
 		if (expression) visitTranscript(timeline, messages, activities, message => {
 			let record = cache.get(message);
 			if (!record || record.source !== message.text || record.role !== message.role) {
-				record = { source: message.text, role: message.role, hits: indexText(expression, searchableMessageText(message)) };
+				record = { source: message.text, role: message.role, hits: indexText(expression, textOf(message)) };
 				cache.set(message, record);
 			}
 			if (!record.hits.count) return;

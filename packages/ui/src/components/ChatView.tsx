@@ -37,7 +37,7 @@ import { lazy, Suspense, useSyncExternalStore } from 'react';
 import { closeRecords, recordsSnapshot, subscribeRecords } from '../recordPanel';
 import { useConversationCopy } from '../conversationCopy';
 import { readReading, recentReading, readingKey, saveReading, type ReadingPosition } from '../conversationState';
-import { createToolOutputIndex, createTranscriptFindIndex, stepFindIndex, type TranscriptFindScope } from '../transcriptFind';
+import { createToolOutputIndex, createTranscriptFindIndex, createTranscriptSearchText, stepFindIndex, type TranscriptFindScope } from '../transcriptFind';
 import { resolveFollowsBottom } from '../scrollFollow';
 import { locateHistoryMessage } from '../conversationNavigation';
 import { TranscriptSearchContext, paintTranscriptMatches, revealTranscriptRange } from '../transcriptSearch';
@@ -319,7 +319,11 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	const restoredReading = useRef<{ scope: string; revision: number; virtual: boolean } | null>(null);
 
 	// --- In-conversation find (2.5) ---
-	const [findOpen, setFindOpen] = useState(false);
+	// The reset effect runs after render. Do not search a new transcript for
+	// the outgoing query during the intervening render.
+	const reviewOwner = JSON.stringify([cwd, sessionPath, sessionId]);
+	const [findOwner, setFindOwner] = useState<string | null>(null);
+	const findOpen = findOwner === reviewOwner;
 	const [findQuery, setFindQuery] = useState('');
 	const [findKey, setFindKey] = useState<string | null>(null);
 	// Repeated Ctrl+F re-focuses the bar even while it is already open.
@@ -327,8 +331,27 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	const findOpenRef = useRef(findOpen);
 	findOpenRef.current = findOpen;
 	const [findScope, setFindScope] = useState<TranscriptFindScope>('conversation');
-	const conversationQuery = findOpen && findScope === 'conversation' ? findQuery : '';
-	const searchConversation = useMemo(() => createTranscriptFindIndex(conversationQuery), [conversationQuery]);
+	const searchingMessages = findOpen && findScope === 'conversation';
+	const conversationQuery = searchingMessages ? findQuery : '';
+	const searchText = useMemo(() => searchingMessages ? createTranscriptSearchText() : undefined, [searchingMessages]);
+	useEffect(() => {
+		// Use the pause between opening Find and typing. Skip live or large
+		// replies and let the exact synchronous search fill any remaining gaps.
+		if (!active || !searchText || conversationQuery || agentStatus !== 'idle' || sessionLoading
+			|| typeof window.requestIdleCallback !== 'function') return;
+		let cursor = 0;
+		const prepare = (idle: IdleDeadline) => {
+			const until = performance.now() + 4;
+			while (cursor < messages.length && idle.timeRemaining() > 1 && performance.now() < until) {
+				const message = messages[cursor++]!;
+				if (message.role === 'assistant' && message.status === 'done' && message.text.length <= 4096) searchText(message);
+			}
+			if (cursor < messages.length) task = window.requestIdleCallback(prepare);
+		};
+		let task = window.requestIdleCallback(prepare);
+		return () => window.cancelIdleCallback(task);
+	}, [active, searchText, conversationQuery, agentStatus, sessionLoading, messages]);
+	const searchConversation = useMemo(() => createTranscriptFindIndex(conversationQuery, searchText), [conversationQuery, searchText]);
 	const findMatches = useMemo(() => searchConversation(timeline, messages, activities), [searchConversation, timeline, messages, activities]);
 	const searchOutputs = useMemo(() => findOpen && findScope === 'output' ? createToolOutputIndex(findQuery) : null, [findOpen, findScope, findQuery]);
 	const outputMatches = useMemo(() => searchOutputs?.(timeline, activities), [searchOutputs, timeline, activities]);
@@ -336,7 +359,6 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	// -1: no file opened yet, so the first step lands on the first (or last) match.
 	const [changesFindFile, setChangesFindFile] = useState(-1);
 	// Keep a single pane mounted across file/turn selections, scoped to its transcript.
-	const reviewOwner = JSON.stringify([cwd, sessionPath, sessionId]);
 	const [reviewRequest, setChangesReview] = useState<{ owner: string; scope: UiFileDiffScope; path: string; trigger: HTMLElement | null; requestId: number } | null>(null);
 	const reviewSequence = useRef(0);
 	const changesReview = reviewRequest?.owner === reviewOwner && !sessionLoading ? reviewRequest : null;
@@ -394,7 +416,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	useEffect(() => { if (activeFind && activeFind.key !== findKey) setFindKey(activeFind.key); }, [activeFind, findKey]);
 	// Session switches reset find (sideQuestionTarget semantics): the next
 	// conversation starts with a clean bar instead of another session's matches.
-	useEffect(() => { setFindOpen(false); setFindQuery(''); setFindKey(null); setFindScope('conversation'); }, [cwd, sessionId, sessionPath]);
+	useEffect(() => { setFindOwner(null); setFindQuery(''); setFindKey(null); setFindScope('conversation'); }, [reviewOwner]);
 	// Mark the user turns (rail markers) that contain a find hit — tool-title hits
 	// light the user turn whose segment owns their turn.
 	const railMarkedIds = useMemo(() => {
@@ -421,7 +443,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	}, [findOpen, matchCount, findMatchSet, findTurnIds, timeline, messages]);
 
 	const closeFind = useCallback(() => {
-		setFindOpen(false);
+		setFindOwner(null);
 		setFindQuery('');
 		setFindKey(null);
 		document.querySelector<HTMLTextAreaElement>('.pd-composer-shell textarea')?.focus();
@@ -433,7 +455,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 			if (event.defaultPrevented || event.isComposing || document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) return;
 			if (matchesShortcut(event, bindingKeysFor('findInTranscript'))) {
 				event.preventDefault();
-				setFindOpen(true);
+				setFindOwner(reviewOwner);
 				setFindFocusTick((tick) => tick + 1);
 				return;
 			}
@@ -472,7 +494,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		};
 		window.addEventListener('keydown', onKeyDown);
 		return () => window.removeEventListener('keydown', onKeyDown);
-	}, [active, closeFind]);
+	}, [active, closeFind, reviewOwner]);
 
 	// --- Virtualized transcript (2.6) ---
 	const virtualize = timeline.length > VIRTUALIZE_THRESHOLD;

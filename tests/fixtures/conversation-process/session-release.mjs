@@ -52,6 +52,33 @@ export default async function sessionRelease(review) {
         await review.waitFor('document.querySelector(".pd-transcript-find-count")?.textContent === "1/1"');
       }
       if (n === 3) await review.waitFor('!document.querySelector(".pd-transcript-find-input")');
+      if (n === 4) {
+        // Retain a not-yet-started Find callback the way a busy browser can.
+        // The next navigation must cancel it, even with an empty query.
+        await review.evaluate(`(() => {
+          const request = window.requestIdleCallback.bind(window);
+          const cancel = window.cancelIdleCallback.bind(window);
+          const pending = new Map();
+          let id = 0;
+          window.requestIdleCallback = (run, options) => {
+            if (options?.timeout) return request(run, options);
+            pending.set(--id, run);
+            return id;
+          };
+          window.cancelIdleCallback = key => { if (!pending.delete(key)) cancel(key); };
+          __historyRelease.pending = pending;
+          __historyRelease.restore = () => {
+            window.requestIdleCallback = request;
+            window.cancelIdleCallback = cancel;
+          };
+        })()`);
+        await review.key('f', { ctrl: true });
+        await review.waitFor('__historyRelease.pending.size === 1');
+      }
+      if (n === 5) {
+        await review.waitFor('!document.querySelector(".pd-transcript-find-input") && !__historyRelease.pending.size');
+        await review.evaluate('__historyRelease.restore()');
+      }
       await review.settle();
     }
     await review.collectGarbage();
