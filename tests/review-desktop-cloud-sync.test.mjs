@@ -25,8 +25,13 @@ registerHooks({ resolve(specifier, context, nextResolve) {
     `);
     if (specifier === './webdav.ts') return stub(`
       export const webdavUpload=async(target,bytes,signal)=>{const f=globalThis.${fixtureKey}; f.uploads++; f.uploadSignal=signal; f.uploadTarget=target; await f.onUpload?.(signal); return {lastModified:null};};
-      export const webdavDownload=async()=>{const f=globalThis.${fixtureKey};await f.downloadGate;return f.download ?? null;};
-      export const testWebdavConnection=async()=>({ok:true,lastModified:null,size:globalThis.${fixtureKey}.download?.bytes.length ?? null});
+      export const webdavDownload=async(target,signal)=>{const f=globalThis.${fixtureKey};f.downloadSignal=signal;await f.downloadGate;return f.download ?? null;};
+      export const testWebdavConnection=async(target,signal)=>{
+        const f=globalThis.${fixtureKey};
+        f.testSignal=signal;
+        await f.testGate;
+        return {ok:true,lastModified:null,size:f.download?.bytes.length ?? null};
+      };
     `);
     if (specifier === './s3.ts') return stub('export const s3Download=async()=>null;export const s3Upload=async()=>({});export const testS3Connection=async()=>({});');
   }
@@ -202,6 +207,62 @@ test('enabled automatic sync still debounces multiple database changes into one 
   assert.equal((await f.service.getState()).status.pending, false);
 });
 
+test('a burst of changes shares one settings read and restarts the existing debounce', async t => {
+  const f = fixture(t), gate = deferred();
+  let reads = 0;
+  f.onRead = () => { reads++; };
+  f.readGate = gate.promise;
+  for (let i = 0; i < 1_000; i++) f.service.onProviderDatabaseChanged();
+  await settle();
+  const simultaneous = reads;
+  gate.resolve(); await settle();
+  for (let i = 0; i < 10; i++) {
+    t.mock.timers.tick(1200);
+    f.service.onProviderDatabaseChanged(); await settle();
+  }
+  assert.equal(simultaneous, 1);
+  assert.equal(reads, 1);
+  assert.equal(f.uploads, 0);
+  t.mock.timers.tick(1999); await settle();
+  assert.equal(f.uploads, 0);
+  t.mock.timers.tick(1); await settle();
+  assert.equal(f.uploads, 1);
+});
+
+test('an edit during a settings save observes the new automatic backup destination', async t => {
+  const f = fixture(t), gate = deferred();
+  f.config.autoSync = false;
+  const write = f.store.write;
+  f.store.write = async value => { await gate.promise; await write(value); };
+  const saved = f.service.saveConfig({ ...f.config, autoSync: true, remotePath: 'new.json' });
+  await settle();
+  f.service.onProviderDatabaseChanged(); await settle();
+  gate.resolve(); await saved; await settle();
+  t.mock.timers.tick(2000); await settle();
+  assert.equal(f.uploads, 1);
+  assert.equal(f.uploadTarget.remotePath, 'new.json');
+});
+
+test('cancelled settings reads cannot clear a newer pending read', async t => {
+  const f = fixture(t), first = deferred(), second = deferred();
+  let reads = 0;
+  f.onRead = () => { reads++; };
+  f.readGate = first.promise;
+  f.service.onProviderDatabaseChanged(); await settle();
+  f.readGate = undefined;
+  await f.service.saveConfig({ ...f.config, remotePath: 'next.json' });
+  f.readGate = second.promise;
+  f.service.onProviderDatabaseChanged(); await settle();
+  first.resolve(); await settle();
+  f.service.onProviderDatabaseChanged(); await settle();
+  const total = reads;
+  second.resolve(); await settle();
+  t.mock.timers.tick(2000); await settle();
+  assert.equal(total, 3);
+  assert.equal(f.uploads, 1);
+  assert.equal(f.uploadTarget.remotePath, 'next.json');
+});
+
 test('settings saved during the upload configuration read prevent any old-target request', async (t) => {
   const f = fixture(t), gate = deferred();
   f.service.onProviderDatabaseChanged(); await settle();
@@ -239,6 +300,66 @@ for (const change of ['disable', 'destination', 'dispose']) {
     }
   });
 }
+
+test('closing ignores late probe and download results before they can replace the local database', async t => {
+  const f = fixture(t), gate = deferred();
+  f.download = backup('one');
+  const preview = await f.service.inspect();
+  f.downloadGate = f.testGate = gate.promise;
+  const results = Promise.allSettled([f.service.restore(preview.revision), f.service.testConnection(f.config), f.service.inspect()]);
+  await settle();
+  const closed = f.service.dispose();
+  const downloadCancelled = f.downloadSignal?.aborted;
+  const probeCancelled = f.testSignal?.aborted;
+  // Some transports may still fulfill after cancellation.
+  gate.resolve();
+  await closed;
+  assert.equal(f.restore.mock.callCount(), 0);
+  assert.equal(downloadCancelled, true);
+  assert.equal(probeCancelled, true);
+  assert.ok((await results).every(item => item.status === 'rejected'));
+});
+
+test('closing waits for a database replacement that has already started', async t => {
+  const f = fixture(t), gate = deferred();
+  f.download = backup('one');
+  const preview = await f.service.inspect();
+  f.restore.mock.mockImplementation(async () => {
+    await gate.promise;
+    return { providers: 1, models: 2, credentials: 3 };
+  });
+  const restore = f.service.restore(preview.revision);
+  await settle();
+  let closed = false;
+  const closing = f.service.dispose().then(() => { closed = true; });
+  await settle();
+  const early = closed;
+  gate.resolve();
+  assert.equal((await restore).credentials, 3);
+  await closing;
+  assert.equal(early, false);
+  assert.equal(f.restore.mock.callCount(), 1);
+});
+
+test('closing drains accepted manual writes and rejects new work, including probes', async t => {
+  const f = fixture(t), gate = deferred();
+  let closed = false;
+  f.onUpload = () => gate.promise;
+  const upload = f.service.upload();
+  await settle();
+  const closing = f.service.dispose().then(() => { closed = true; });
+  await settle();
+  const early = closed;
+  gate.resolve(); await Promise.all([upload, closing]);
+  assert.equal(early, false);
+  assert.ok(f.config.lastUploadAt);
+  for (const run of [() => f.service.saveConfig(f.config), () => f.service.upload(),
+    () => f.service.inspect(), () => f.service.restore('old'), () => f.service.testConnection(f.config)]) {
+    await assert.rejects(run(), /关闭/);
+  }
+  assert.equal(f.uploads, 1);
+  assert.equal(f.testSignal, undefined);
+});
 
 for (const change of ['save', 'dispose']) {
   test(`${change} aborts an automatic request already in flight without reporting an error`, async (t) => {

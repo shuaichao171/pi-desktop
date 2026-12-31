@@ -84,14 +84,18 @@ function countDatabase(files: BackupFileSet) {
 export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncService {
 	const store: CloudSyncStore = createCloudSyncStore(deps.userDataPath);
 	let queue: Promise<unknown> = Promise.resolve();
+	let settingsSettled = Promise.resolve();
+	const shutdown = new AbortController();
+	const { signal } = shutdown;
 	let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
+	let preparingAutoSync = false;
 	let uploadInFlight = false;
-	let disposed = false;
 	let autoSyncGeneration = 0;
 	let databaseRevision = 0;
 	let autoUploadController: AbortController | null = null;
 	const cancelPendingAutoSync = (): void => {
 		autoSyncGeneration += 1;
+		preparingAutoSync = false;
 		if (autoSyncTimer !== null) { clearTimeout(autoSyncTimer); autoSyncTimer = null; }
 		autoUploadController?.abort(new AutoSyncCancelledError());
 	};
@@ -100,6 +104,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 
 	/** Serializes mutating cloud operations so uploads/restores never race. */
 	const runQueued = <T>(operation: () => Promise<T>): Promise<T> => {
+		if (signal.aborted) return Promise.reject(signal.reason);
 		const next = queue.then(operation, operation);
 		queue = next.catch(() => {});
 		return next;
@@ -303,7 +308,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		const controller = reason === 'auto' ? new AbortController() : null;
 		if (controller) autoUploadController = controller;
 		const checkCancelled = (): void => {
-			if (controller && (disposed || generation !== autoSyncGeneration)) controller.abort(new AutoSyncCancelledError());
+			if (controller && (signal.aborted || generation !== autoSyncGeneration)) controller.abort(new AutoSyncCancelledError());
 			controller?.signal.throwIfAborted();
 		};
 		uploadInFlight = true;
@@ -364,11 +369,19 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 	const revisionKey = randomBytes(32);
 	const backupRevision = (bytes: Uint8Array) => createHmac('sha256', revisionKey).update(String(databaseRevision)).update(':').update(bytes).digest('hex');
 
-	const inspect = (): Promise<UiCloudSyncBackupInfo> => runQueued(async () => {
+	const downloadBackup = async () => {
+		signal.throwIfAborted();
 		const config = await readConfig();
+		signal.throwIfAborted();
 		if (!isConfigured(config)) throw new Error('云同步尚未配置完整，请先保存连接信息');
 		const { webdav, s3 } = resolveTarget(config!);
-		const downloaded = webdav ? await webdavDownload(webdav) : await s3Download(s3!);
+		const downloaded = webdav ? await webdavDownload(webdav, signal) : await s3Download(s3!, signal);
+		return { config, downloaded };
+	};
+
+	const inspect = (): Promise<UiCloudSyncBackupInfo> => runQueued(async () => {
+		const { downloaded } = await downloadBackup();
+		signal.throwIfAborted();
 		if (!downloaded) return { revision: null, uploadedAt: null, size: null, providers: null, models: null, credentials: null, appVersion: null };
 		const envelope = parseEnvelope(downloaded.bytes, downloaded.lastModified);
 		const counts = countDatabase(envelope.files);
@@ -377,10 +390,8 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 
 	const restore = (revision: string): Promise<UiCloudSyncRestoreResult> => runQueued(async () => {
 		if (typeof revision !== 'string' || !revision) throw new Error('请先预览并确认云端备份');
-		const config = await readConfig();
-		if (!isConfigured(config)) throw new Error('云同步尚未配置完整，请先保存连接信息');
-		const { webdav, s3 } = resolveTarget(config!);
-		const downloaded = webdav ? await webdavDownload(webdav) : await s3Download(s3!);
+		const { config, downloaded } = await downloadBackup();
+		signal.throwIfAborted();
 		if (!downloaded) throw new Error('云端没有备份可下载');
 		if (backupRevision(downloaded.bytes) !== revision) throw new Error('云端备份或本地配置已更改，请重新预览并确认');
 		const previousRevision = databaseRevision;
@@ -400,14 +411,44 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		return { ...counts, uploadedAt: envelope.uploadedAt };
 	});
 
+	const scheduleAutoSync = (generation: number): void => {
+		if (autoSyncTimer !== null) clearTimeout(autoSyncTimer);
+		autoSyncTimer = setTimeout(() => {
+			autoSyncTimer = null;
+			void runQueued(async () => {
+				if (signal.aborted || generation !== autoSyncGeneration) return;
+				const current = await readConfig();
+				// Recheck after waiting for other cloud operations and disk I/O.
+				if (signal.aborted || generation !== autoSyncGeneration || !current?.autoSync || !isConfigured(current)) return;
+				await performUpload('auto', generation);
+			}).catch((error) => { if (!(error instanceof AutoSyncCancelledError)) console.error('自动同步上传失败：', error); });
+		}, AUTO_SYNC_DEBOUNCE_MS);
+	};
+
+	const prepareAutoSync = async (generation: number): Promise<void> => {
+		preparingAutoSync = true;
+		try {
+			// An edit made during a settings save belongs to the new destination.
+			await settingsSettled;
+			if (generation !== autoSyncGeneration) return;
+			const config = await readConfig();
+			if (generation !== autoSyncGeneration || !config?.autoSync || !isConfigured(config)) return;
+			scheduleAutoSync(generation);
+			deps.onChanged(stateFor(config));
+		} finally {
+			if (generation === autoSyncGeneration) preparingAutoSync = false;
+		}
+	};
+
 	return {
 		getState: snapshotState,
 		async saveConfig(draft: UiCloudSyncConfig): Promise<UiCloudSyncState> {
+			signal.throwIfAborted();
 			// A pending change belongs to the old destination/settings. Invalidate
 			// both its timer and any configuration read still in flight.
 			const hadTimer = autoSyncTimer !== null;
 			cancelPendingAutoSync();
-			return runQueued(async () => {
+			const saved = runQueued(async () => {
 				const stored = await readConfig();
 				// Show the cancellation even when draft validation or writing fails.
 				if (hadTimer) deps.onChanged(stateFor(stored));
@@ -425,13 +466,20 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 				deps.onChanged(state);
 				return state;
 			});
+			settingsSettled = saved.then(() => {}, () => {});
+			return saved;
 		},
 		async testConnection(draft: UiCloudSyncConfig): Promise<UiCloudSyncTestResult> {
+			signal.throwIfAborted();
+			await settingsSettled;
+			signal.throwIfAborted();
 			const stored = await readConfig();
+			signal.throwIfAborted();
 			const merged = mergeConfig(stored, draft);
 			if (!isConfigured(merged)) throw new Error('连接信息不完整，请填写所有必填项');
 			const { webdav, s3 } = resolveTarget(merged);
-			const result: CloudConnectionTest = webdav ? await testWebdavConnection(webdav) : await testS3Connection(s3!);
+			const result: CloudConnectionTest = webdav ? await testWebdavConnection(webdav, signal) : await testS3Connection(s3!, signal);
+			signal.throwIfAborted();
 			const remote: UiCloudSyncBackupInfo | null = result.lastModified !== null || result.size !== null
 				? { revision: null, uploadedAt: result.lastModified, size: result.size, providers: null, models: null, credentials: null, appVersion: null }
 				: null;
@@ -441,27 +489,20 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		inspect,
 		restore,
 		onProviderDatabaseChanged(): void {
-			if (disposed) return;
+			if (signal.aborted) return;
 			databaseRevision += 1;
+			if (autoSyncTimer !== null) {
+				scheduleAutoSync(autoSyncGeneration);
+				return;
+			}
+			if (preparingAutoSync) return;
 			cancelPendingAutoSync();
-			const generation = autoSyncGeneration;
-			void (async () => {
-				const config = await readConfig();
-				if (disposed || generation !== autoSyncGeneration || !config?.autoSync || !isConfigured(config)) return;
-				autoSyncTimer = setTimeout(() => {
-					autoSyncTimer = null;
-					void runQueued(async () => {
-						const current = await readConfig();
-						// Recheck after waiting for other cloud operations and disk I/O.
-						if (disposed || generation !== autoSyncGeneration || !current?.autoSync || !isConfigured(current)) return;
-						await performUpload('auto', generation);
-					}).catch((error) => { if (!(error instanceof AutoSyncCancelledError)) console.error('自动同步上传失败：', error); });
-				}, AUTO_SYNC_DEBOUNCE_MS);
-				deps.onChanged(stateFor(config));
-			})().catch((error) => { console.error('准备自动同步失败：', error); });
+			void prepareAutoSync(autoSyncGeneration).catch((error) => { console.error('准备自动同步失败：', error); });
 		},
 		async dispose(): Promise<void> {
-			disposed = true;
+			// Stop reads before they can start a restore, but finish any manual
+			// write or atomic database replacement already accepted by the service.
+			shutdown.abort(new Error('云同步服务已关闭'));
 			cancelPendingAutoSync();
 			await queue.catch(() => { });
 		},
