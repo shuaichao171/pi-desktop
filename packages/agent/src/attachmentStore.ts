@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { acquireTranscriptWrite } from './sessionWriter.ts';
+import { acquireTranscriptWrite, acquireWriterLease } from './sessionWriter.ts';
 import type { UiAttachment } from '@pidesktop/shared';
 import type { UiInputDraft, UiInputScope, UiSaveInputDraft, UiStoredAttachment } from '../../shared/src/inputFeatures.ts';
 
@@ -15,11 +15,14 @@ export function atomicInputJson(path: string, value: unknown): void {
 	writeInputJson(path, JSON.stringify(value));
 }
 function writeInputJson(path: string, contents: string): void {
+	withPreparedInputJson(path, contents, temp => renameSync(temp, path));
+}
+function withPreparedInputJson<T>(path: string, contents: string, publish: (temp: string) => T): T {
 	const temp = `${path}.${randomUUID()}.tmp`;
 	try {
 		const file = openSync(temp, 'wx', 0o600);
 		try { writeFileSync(file, contents); fsyncSync(file); } finally { closeSync(file); }
-		renameSync(temp, path);
+		return publish(temp);
 	}
 	finally { if (existsSync(temp)) unlinkSync(temp); }
 }
@@ -97,28 +100,43 @@ export class AttachmentStore {
 		}
 		return { used, oldest };
 	}
+	/** Quota and collection span every draft and queue, including other agent processes. */
+	private withBlobWriter<T>(publish: () => T): T {
+		const release = acquireWriterLease(join(this.root, 'writers', 'attachments.sqlite'), '附件存储正忙，请稍后重试', 100);
+		try { return publish(); }
+		finally { release(); }
+	}
 	private putOwned(scope: UiInputScope, attachment: UiAttachment, owner?: string): UiStoredAttachment {
 		const json = validateStoredAttachment(attachment), id = digest(json), path = this.blob(id);
 		const key = inputScopeKey(scope), size = Buffer.byteLength(json);
-		owner ??= `stage:${key}:${id}`;
-		const previous = this.owner(owner);
-		if (previous && previous.scope !== key) throw new Error('附件引用不属于此会话');
-		// Adding the same attachment again must also repair a damaged blob; read() tells users to do exactly that.
-		if (!this.holds(path, json, size)) {
-			const now = Date.now(), file = basename(path);
-			let { used, oldest } = this.blobUsage(file);
-			// Only old blobs can be reclaimed. Reuse a recent sweep during a
-			// multi-file upload, but retry immediately under quota pressure.
-			if (now - oldest > RETENTION_MS && (now >= this.nextCollection || used + size > this.maxBytes)) {
-				if (this.collect(now).removed) used = this.blobUsage(file).used;
-				this.nextCollection = now + COLLECTION_INTERVAL_MS;
+		const ownerKey = owner ?? `stage:${key}:${id}`;
+		const publish = (prepared?: string) => this.withBlobWriter(() => {
+			const previous = this.owner(ownerKey);
+			if (previous && previous.scope !== key) throw new Error('附件引用不属于此会话');
+			// Adding the same attachment again must also repair a damaged blob; read() tells users to do exactly that.
+			if (prepared || !existsSync(path)) {
+				const now = Date.now(), file = basename(path);
+				const usage = this.blobUsage(file);
+				let used = usage.used;
+				// Only old blobs can be reclaimed. Reuse a recent sweep during a
+				// multi-file upload, but retry immediately under quota pressure.
+				if (now - usage.oldest > RETENTION_MS && (now >= this.nextCollection || used + size > this.maxBytes)) {
+					if (this.collectLocked(now).removed) used = this.blobUsage(file).used;
+					this.nextCollection = now + COLLECTION_INTERVAL_MS;
+				}
+				if (used + size > this.maxBytes) throw new Error('附件存储已满，请删除不需要的草稿后重试');
+				if (prepared) renameSync(prepared, path);
+				else writeInputJson(path, json); // collected since the comparison
 			}
-			if (used + size > this.maxBytes) throw new Error('附件存储已满，请删除不需要的草稿后重试');
-			writeInputJson(path, json);
-		}
-		const ref: UiStoredAttachment = { id, version: 1, kind: attachment.kind, name: attachment.name, mimeType: attachment.mimeType, size };
-		atomicInputJson(this.ownerPath(owner), { scope: key, refs: [...(previous?.refs.filter((item) => item.id !== id) ?? []), ref], updated: Date.now(), version: (previous?.version ?? 0) + 1, ...(owner.startsWith('stage:') ? { expires: Date.now() + RETENTION_MS } : {}) });
-		return ref;
+			const ref: UiStoredAttachment = { id, version: 1, kind: attachment.kind, name: attachment.name, mimeType: attachment.mimeType, size };
+			atomicInputJson(this.ownerPath(ownerKey), { scope: key, refs: [...(previous?.refs.filter((item) => item.id !== id) ?? []), ref], updated: Date.now(), version: (previous?.version ?? 0) + 1, ...(ownerKey.startsWith('stage:') ? { expires: Date.now() + RETENTION_MS } : {}) });
+			return ref;
+		});
+		// Compare, serialize and flush large payloads outside the shared lock.
+		// A temporary file is invisible to both the reader and the collector.
+		if (this.holds(path, json, size)) return publish();
+		if (size > this.maxBytes) throw new Error('附件存储已满，请删除不需要的草稿后重试');
+		return withPreparedInputJson(path, json, publish);
 	}
 	private holds(path: string, json: string, size: number): boolean {
 		if (statSync(path, { throwIfNoEntry: false })?.size !== size) return false;
@@ -222,15 +240,28 @@ export class AttachmentStore {
 		// Drafts are saved while typing. Attachments this draft already owns were validated when
 		// first saved, and read() verifies them again before use: do not re-hash up to 12 blobs per save.
 		const owned = new Map(current?.refs.map((ref) => [ref.id, ref]));
+		let addsReferences = false;
 		const refs = request.attachmentIds.map((id) => {
 			const saved = owned.get(id);
 			if (saved && statSync(this.blob(id), { throwIfNoEntry: false })?.size === saved.size) return saved;
 			const attachment = this.read(request, id);
 			const ref = { id, version: 1 as const, kind: attachment.kind, name: attachment.name, mimeType: attachment.mimeType, size: statSync(this.blob(id)).size };
 			owned.set(id, ref);
+			addsReferences = true;
 			return ref;
 		});
-		atomicInputJson(this.ownerPath(owner), { scope: inputScopeKey(request), refs, text: request.text, moveId: request.moveId, updated: Date.now(), version: (current?.version ?? 0) + 1 });
+		const path = this.ownerPath(owner);
+		const next = { scope: inputScopeKey(request), refs, text: request.text, moveId: request.moveId, updated: Date.now(), version: (current?.version ?? 0) + 1 };
+		if (addsReferences) {
+			// A stage may expire while blobs are being verified. Publish only
+			// after checking that collection did not remove them in the meantime.
+			withPreparedInputJson(path, JSON.stringify(next), temp => this.withBlobWriter(() => {
+				for (const ref of refs) {
+					if (statSync(this.blob(ref.id), { throwIfNoEntry: false })?.size !== ref.size) throw new Error('附件文件缺失，请重新添加');
+				}
+				renameSync(temp, path);
+			}));
+		} else atomicInputJson(path, next);
 		return { version: (current?.version ?? 0) + 1, text: request.text, attachments: refs, missing: [] };
 	}
 	release(owner: string): void { try { unlinkSync(this.ownerPath(owner)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; } }
@@ -281,6 +312,9 @@ export class AttachmentStore {
 	}
 	/** Queue owners are retained until acknowledgement; stale staging owners expire after one day. */
 	collect(now = Date.now()): { removed: number } {
+		return this.withBlobWriter(() => this.collectLocked(now));
+	}
+	private collectLocked(now: number): { removed: number } {
 		const retained = new Set<string>(); let removed = 0;
 		for (const file of readdirSync(this.owners)) {
 			if (!file.endsWith('.json')) continue;

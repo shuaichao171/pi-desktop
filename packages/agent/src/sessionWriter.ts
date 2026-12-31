@@ -75,16 +75,19 @@ function existingDraftSetting(manager: SessionManager, name: string, args: unkno
 export function acquireTranscriptWrite(path: string, directory = join(getAgentDir(), 'desktop-writers')): Release {
 	const canonical = existsSync(path) ? realpathSync.native(path) : join(realpathSync.native(dirname(path)), basename(path));
 	const key = createHash('sha256').update(process.platform === 'win32' ? canonical.toLowerCase() : canonical).digest('hex');
-	mkdirSync(directory, { recursive: true, mode: 0o700 });
+	return acquireWriterLease(join(directory, key + '.sqlite'), '其他窗口正在写入此会话。可继续查看，请等它完成后重新打开会话再试。');
+}
+
+/** Long-lived transcript leases fail immediately. Short store commits can wait for another process. */
+export function acquireWriterLease(lockFile: string, busyMessage: string, timeout = 0): Release {
+	mkdirSync(dirname(lockFile), { recursive: true, mode: 0o700 });
 	const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
-	const db = new DatabaseSync(join(directory, key + '.sqlite'));
+	const db = new DatabaseSync(lockFile, { timeout });
 	try {
-		db.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE');
+		db.exec('BEGIN IMMEDIATE');
 	} catch (error) {
 		db.close();
-		if ((error as { errcode?: number }).errcode === 5) {
-			throw new Error('其他窗口正在写入此会话。可继续查看，请等它完成后重新打开会话再试。');
-		}
+		if ((error as { errcode?: number }).errcode === 5) throw new Error(busyMessage);
 		throw error;
 	}
 	return () => db.close();

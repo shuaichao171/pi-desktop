@@ -57,6 +57,66 @@ test('staging, repeated draft files and known queue rows do not rescan unrelated
   assert.throws(() => store.read({ ...scope, sessionPath: 'other' }, queued.id, queueId), /不属于/);
 });
 
+test('different drafts cannot spend the same remaining capacity before a blob is published', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-input-quota-'));
+  const file = { kind: 'text', name: 'note', text: 'one', mimeType: 'text/plain' };
+  const size = Buffer.byteLength(JSON.stringify(file));
+  const first = new AttachmentStore(root, size), second = new AttachmentStore(root, size);
+  const scope = { cwd: root, sessionPath: 'one' }, other = { ...scope, sessionPath: 'two' };
+  const rename = fs.renameSync;
+  let competed = false, conflict;
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  });
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (!competed && dirname(to) === first.blobs) {
+      competed = true;
+      try { second.put(other, { ...file, text: 'two' }); }
+      catch (error) { conflict = error; }
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  const ref = first.put(scope, file);
+  assert.equal(competed, true);
+  assert.match(conflict?.message ?? '', /正忙|写入|存储已满/);
+  assert.deepEqual(fs.readdirSync(first.blobs), [ref.id + '.json']);
+  assert.throws(() => second.put(other, { ...file, text: 'two' }), /存储已满/);
+  assert.equal(second.put(other, file).id, ref.id, 'identical blobs may still be shared');
+});
+
+test('expiry cannot collect an attachment between verification and publication of its first draft', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-input-collect-'));
+  const store = new AttachmentStore(root), cleaner = new AttachmentStore(root);
+  const scope = { cwd: root, sessionPath: 'one' };
+  const file = { kind: 'text', name: 'note', text: 'one', mimeType: 'text/plain' };
+  const ref = store.put(scope, file);
+  const rename = fs.renameSync;
+  const later = Date.now() + 2 * 86400000;
+  let competed = false;
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  });
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (!competed && dirname(to) === store.owners) {
+      competed = true;
+      try { cleaner.collect(later); }
+      catch (error) { assert.match(error.message, /正忙/); }
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  store.saveDraft({ ...scope, expectedVersion: 0, text: 'saved', attachmentIds: [ref.id] });
+  assert.equal(competed, true);
+  assert.equal(cleaner.collect(later).removed, 0);
+  assert.deepEqual(store.getDraft(scope).missing, []);
+  assert.deepEqual(store.read(scope, ref.id), file);
+});
+
 test('quota pressure still reclaims expired stages and protects saved drafts', t => {
   const root = mkdtempSync(join(tmpdir(), 'pi-input-expiry-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
