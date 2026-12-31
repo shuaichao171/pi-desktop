@@ -3,7 +3,7 @@ import { execFile, spawn, type ChildProcessWithoutNullStreams, type ExecFileExce
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdtempSync } from 'node:fs';
-import { lstat, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rename, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -60,11 +60,20 @@ export async function soleCodeWorkspaceFile(root: string): Promise<string | null
 /** .code-workspace files are small config JSON; anything larger is treated as unreadable. */
 const NICKNAME_FILE_LIMIT = 1024 * 1024;
 
+async function workspaceConfig(file: string) {
+	const details = await lstat(file);
+	if (!details.isFile() || details.size > NICKNAME_FILE_LIMIT) throw new Error('.code-workspace 文件过大或不可读，无法保存备注名');
+	const bytes = await readCheckedFile(file, details);
+	let text: string;
+	try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+	catch { throw new Error('.code-workspace 文件不是有效的 UTF-8 文本'); }
+	return { bytes, text };
+}
+
 /** Reads wpmanager.wpnickname from a .code-workspace file; unreadable or invalid content yields null. */
 async function readWorkspaceNickname(file: string): Promise<string | null> {
 	try {
-		if ((await stat(file)).size > NICKNAME_FILE_LIMIT) return null;
-		const parsed = JSON.parse(await readFile(file, 'utf8')) as { wpmanager?: { wpnickname?: unknown } };
+		const parsed = JSON.parse((await workspaceConfig(file)).text) as { wpmanager?: { wpnickname?: unknown } };
 		const nickname = parsed?.wpmanager?.wpnickname;
 		return typeof nickname === 'string' && nickname.trim() ? nickname.trim() : null;
 	} catch {
@@ -118,7 +127,7 @@ export function describeCheckoutFailure(stderr: string): string {
 
 
 export class WorkbenchService {
-	private pageWrites = Promise.resolve();
+	private fileWrites = Promise.resolve();
 	private shutdown?: Promise<void>;
 	private commandGeneration = 0;
 	private resettingCommands = 0;
@@ -146,6 +155,13 @@ export class WorkbenchService {
 		const root = await canonicalRealpath(cwd);
 		if (!(await stat(root)).isDirectory()) throw new Error('工作区不是文件夹');
 		return root;
+	}
+
+	private enqueueFileWrite<T>(action: () => Promise<T>): Promise<T> {
+		if (this.shutdown) return Promise.reject(new Error('工作台已关闭'));
+		const write = this.fileWrites.then(action);
+		this.fileWrites = write.then(() => {}, () => {});
+		return write;
 	}
 
 	async openWorkspaceFolder(cwd: string, openPath: (path: string) => Promise<string>): Promise<void> {
@@ -243,23 +259,34 @@ export class WorkbenchService {
 	 * preserving every other field and the trailing newline. The file itself is
 	 * never created: without a workspace file there is nothing to persist.
 	 */
-	async writeProjectNickname(cwd: string, nickname: string): Promise<void> {
+	writeProjectNickname(cwd: string, nickname: string): Promise<void> {
+		return this.enqueueFileWrite(() => this.saveProjectNickname(cwd, nickname, false));
+	}
+
+	private async saveProjectNickname(cwd: string, nickname: string, useStore: boolean): Promise<void> {
 		if (typeof nickname !== 'string' || nickname.includes('\0')) throw new Error('备注名无效');
 		const trimmed = nickname.trim();
 		if (trimmed.length > 80) throw new Error('备注名过长（最多 80 个字符）');
-		const root = await this.workspaceRoot(cwd);
-		const file = await soleCodeWorkspaceFile(root);
-		if (!file) throw new Error('项目根目录没有 .code-workspace 文件，无法保存备注名');
-		let original: string;
+		const root = await this.workspaceRoot(cwd).catch(error => {
+			if (useStore) return null;
+			throw error;
+		});
+		const file = root && await soleCodeWorkspaceFile(root);
+		if (!file) {
+			if (!useStore || !this.nicknameStore) throw new Error('项目根目录没有 .code-workspace 文件，无法保存备注名');
+			if (trimmed) await this.nicknameStore.write(cwd, trimmed);
+			else await this.nicknameStore.clear(cwd);
+			return;
+		}
+		let original: Awaited<ReturnType<typeof workspaceConfig>>;
 		try {
-			original = (await stat(file)).size > NICKNAME_FILE_LIMIT ? '' : await readFile(file, 'utf8');
+			original = await workspaceConfig(file);
 		} catch (error) {
 			throw new Error(`读取 .code-workspace 文件失败：${error instanceof Error ? error.message : String(error)}`);
 		}
-		if (!original) throw new Error('.code-workspace 文件过大或不可读，无法保存备注名');
 		let parsed: Record<string, unknown>;
 		try {
-			parsed = JSON.parse(original) as Record<string, unknown>;
+			parsed = JSON.parse(original.text) as Record<string, unknown>;
 		} catch {
 			throw new Error('.code-workspace 文件不是有效的 JSON，无法保存备注名');
 		}
@@ -271,7 +298,14 @@ export class WorkbenchService {
 		else delete manager.wpnickname;
 		if (Object.keys(manager).length > 0) parsed.wpmanager = manager;
 		else delete parsed.wpmanager;
-		const serialized = JSON.stringify(parsed, null, 2) + (original.endsWith('\n') ? '\n' : '');
+		const bom = original.bytes.subarray(0, 3).equals(Buffer.from('\uFEFF')) ? '\uFEFF' : '';
+		const newline = original.text.includes('\r\n') ? '\r\n' : '\n';
+		const suffix = original.text.endsWith('\n') ? newline : '';
+		// A compact workspace may grow past our own read limit just from indentation.
+		const pretty = original.text.trimEnd().includes('\n');
+		let serialized = bom + JSON.stringify(parsed, null, pretty ? 2 : undefined).replaceAll('\n', newline) + suffix;
+		if (pretty && Buffer.byteLength(serialized) > NICKNAME_FILE_LIMIT) serialized = bom + JSON.stringify(parsed) + suffix;
+		if (Buffer.byteLength(serialized) > NICKNAME_FILE_LIMIT) throw new Error('保存后 .code-workspace 文件超过 1 MB 限制');
 		// Same-directory temp file + rename keeps a crash from truncating the workspace file.
 		const staging = `${file}.${randomUUID()}.pi-nickname-tmp`;
 		let ownsStaging = false;
@@ -280,11 +314,15 @@ export class WorkbenchService {
 			ownsStaging = true;
 			try { await handle.writeFile(serialized, 'utf8'); }
 			finally { await handle.close(); }
+			// Editors can replace the project settings while staging. Compare the
+			// bytes too: same-size changes can share a filesystem timestamp.
+			if (!(await workspaceConfig(file)).bytes.equals(original.bytes)) throw new Error('.code-workspace 文件已更改，请重试');
 			await rename(staging, file);
 		} catch (error) {
 			if (ownsStaging) await rm(staging, { force: true }).catch(() => {});
 			throw new Error(`保存备注名失败：${error instanceof Error ? error.message : String(error)}`);
 		}
+		if (useStore && this.nicknameStore) await this.nicknameStore.clear(cwd).catch(() => {});
 	}
 
 	/**
@@ -304,20 +342,8 @@ export class WorkbenchService {
 	 * (clearing any shadowed app-side copy), otherwise into the app-side store;
 	 * the file itself is never created. An empty remark clears everywhere.
 	 */
-	async setProjectNickname(cwd: string, nickname: string): Promise<void> {
-		if (typeof nickname !== 'string' || nickname.includes('\0')) throw new Error('备注名无效');
-		const trimmed = nickname.trim();
-		if (trimmed.length > 80) throw new Error('备注名过长（最多 80 个字符）');
-		const hasFile = (await this.readProjectNickname(cwd).catch(() => null))?.hasWorkspaceFile === true;
-		if (hasFile) {
-			await this.writeProjectNickname(cwd, trimmed);
-			// The file wins on read; a stale app-side copy would resurface after a later clear.
-			if (this.nicknameStore) await this.nicknameStore.clear(cwd).catch(() => {});
-			return;
-		}
-		if (!this.nicknameStore) throw new Error('项目根目录没有 .code-workspace 文件，无法保存备注名');
-		if (trimmed) await this.nicknameStore.write(cwd, trimmed);
-		else await this.nicknameStore.clear(cwd);
+	setProjectNickname(cwd: string, nickname: string): Promise<void> {
+		return this.enqueueFileWrite(() => this.saveProjectNickname(cwd, nickname, true));
 	}
 
 	/**
@@ -502,7 +528,7 @@ export class WorkbenchService {
 		const approvedCwd = this.getWorkspace();
 		// Enqueue before the first await. This preserves the order of competing
 		// saves and lets shutdown drain even a save still resolving its path.
-		const write = this.pageWrites.then(async () => {
+		return this.enqueueFileWrite(async () => {
 			this.assertCurrentWorkspace(generation, approvedCwd);
 			const { root, path: parent } = await this.resolveEntry(parentRelative);
 			if (!(await stat(parent)).isDirectory()) throw new Error('目标目录不是文件夹');
@@ -511,8 +537,6 @@ export class WorkbenchService {
 			await this.mutateGuard(generation, approvedCwd, root);
 			return this.savePage(target, content, options, () => this.assertCurrentWorkspace(generation, approvedCwd));
 		});
-		this.pageWrites = write.then(() => {}, () => {});
-		return write;
 	}
 
 	private async savePage(target: string, content: string, { overwrite, expectedRevision }: WorkspaceFileWriteOptions, guard: () => void): Promise<WorkspaceFileWriteResult> {
@@ -1372,6 +1396,6 @@ export class WorkbenchService {
 	dispose(): Promise<void> {
 		// A system file write can still be between replacement and truncation.
 		// Finish all accepted saves before invalidating their workspace generation.
-		return this.shutdown ??= this.pageWrites.then(() => this.reset());
+		return this.shutdown ??= this.fileWrites.then(() => this.reset());
 	}
 }

@@ -70,3 +70,63 @@ test('a growing file cannot exceed the search budget or hide a stable file', asy
   await fs.writeFile(target, 'needle');
   assert.equal((await search()).total, 2);
 });
+
+test('saving a remark keeps an external workspace edit made during staging', async t => {
+  const { root, target, service } = await fixture(t, 'app.code-workspace');
+  const external = '{"folders":[{"path":"b"}]}';
+  await fs.writeFile(target, '{"folders":[{"path":"a"}]}');
+  const open = fs.open;
+  const hook = t.mock.method(fs, 'open', async (path, ...args) => {
+    if (path.endsWith('.pi-nickname-tmp')) await fs.writeFile(target, external);
+    return open(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(service.setProjectNickname(root, '新备注'), /更改|冲突/);
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(await fs.readFile(target, 'utf8'), external);
+  assert.deepEqual(await fs.readdir(root), ['app.code-workspace']);
+  await service.setProjectNickname(root, '重试');
+  assert.deepEqual(JSON.parse(await fs.readFile(target, 'utf8')), { folders: [{ path: 'b' }], wpmanager: { wpnickname: '重试' } });
+});
+
+test('invalid UTF-8 and an oversized remark update leave the original workspace intact', async t => {
+  const { root, target, service } = await fixture(t, 'app.code-workspace');
+  const broken = Buffer.concat([Buffer.from('{"name":"'), Buffer.from([0xff]), Buffer.from('"}')]);
+  await fs.writeFile(target, broken);
+  await assert.rejects(service.writeProjectNickname(root, '备注'), /UTF-8/);
+  assert.deepEqual(await fs.readFile(target), broken);
+  const full = JSON.stringify({ data: 'x'.repeat(1024 * 1024 - 20) });
+  await fs.writeFile(target, full);
+  await assert.rejects(service.writeProjectNickname(root, '备注'), /过大|超过/);
+  assert.equal(await fs.readFile(target, 'utf8'), full);
+});
+
+test('a compact workspace stays readable after saving a remark even when indentation would exceed 1 MiB', async t => {
+  const { root, target, service } = await fixture(t, 'app.code-workspace');
+  const folders = Array.from({ length: 35_000 }, (_, i) => ({ path: 'dir-' + i }));
+  await fs.writeFile(target, JSON.stringify({ folders }) + '\n');
+  await service.writeProjectNickname(root, '备注');
+  assert.equal((await service.readProjectNickname(root)).nickname, '备注');
+  const saved = await fs.readFile(target, 'utf8');
+  assert.ok(Buffer.byteLength(saved) <= 1024 * 1024);
+  assert.ok(saved.endsWith('\n'));
+  assert.equal(JSON.parse(saved).folders.length, folders.length);
+});
+
+test('remark saves finish in request order before shutdown and retain the BOM and line endings', async t => {
+  const { root, target, service } = await fixture(t, 'app.code-workspace');
+  await fs.writeFile(target, '\uFEFF{\r\n  "folders": []\r\n}\r\n');
+  const saves = Array.from({ length: 20 }, (_, n) => service.setProjectNickname(root, 'name-' + n));
+  const shutdown = service.dispose();
+  await Promise.all([...saves, shutdown]);
+  await assert.rejects(service.setProjectNickname(root, 'late'), /已关闭/);
+  const text = await fs.readFile(target, 'utf8');
+  assert.ok(text.startsWith('\uFEFF{') && text.endsWith('}\r\n'));
+  assert.doesNotMatch(text, /(?<!\r)\n/);
+  assert.equal((await service.readProjectNickname(root)).nickname, 'name-19');
+  assert.deepEqual(await fs.readdir(root), ['app.code-workspace']);
+});
