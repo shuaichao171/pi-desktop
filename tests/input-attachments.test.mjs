@@ -1,9 +1,81 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { AttachmentStore } from '../packages/agent/src/attachmentStore.ts';
+import { dirname, join } from 'node:path';
+import { AttachmentStore, inputScopeKey } from '../packages/agent/src/attachmentStore.ts';
+
+test('staged uploads share the main draft writer lease with deletion and transfer', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-input-retire-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const first = new AttachmentStore(root), second = new AttachmentStore(root);
+  const scope = { cwd: root, sessionPath: join(root, 'one.jsonl') };
+  const file = { kind: 'text', name: 'note', text: 'late', mimeType: 'text/plain' };
+  const release = first.reserveDraftWrite(scope);
+  try {
+    assert.throws(() => second.put(scope, file), /其他窗口/);
+    assert.deepEqual(fs.readdirSync(first.owners), []);
+    assert.deepEqual(fs.readdirSync(first.blobs), []);
+  } finally { release(); }
+  assert.deepEqual(second.read(scope, first.put(scope, file).id), file);
+});
+
+test('staging, repeated draft files and known queue rows do not rescan unrelated owners', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-input-index-'));
+  const store = new AttachmentStore(root);
+  const scope = { cwd: root, sessionPath: 'active' };
+  let scans = 0, blobs = 0;
+  const list = fs.readdirSync, read = fs.readFileSync;
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  });
+  t.mock.method(fs, 'readdirSync', (path, ...args) => {
+    if (path === store.owners) scans++;
+    return list(path, ...args);
+  });
+  t.mock.method(fs, 'readFileSync', (path, ...args) => {
+    if (typeof path === 'string' && dirname(path) === store.blobs) blobs++;
+    return read(path, ...args);
+  });
+  syncBuiltinESMExports();
+  const file = { kind: 'text', name: 'note', text: 'hello', mimeType: 'text/plain' };
+  const ids = Array.from({ length: 6 }, (_, i) => store.put(scope, { ...file, text: String(i) }).id);
+  assert.ok(scans <= 1, 'avoid a full owner scan per upload');
+  const queueId = 'queue-test';
+  const queued = store.put(scope, file, 'queue:' + inputScopeKey(scope) + ':' + queueId);
+  scans = blobs = 0;
+  const saved = store.saveDraft({ ...scope, text: 'draft', attachmentIds: [...ids, ...ids], expectedVersion: 0 });
+  assert.deepEqual(saved.attachments.map(row => row.id), [...ids, ...ids]);
+  assert.equal(blobs, ids.length);
+  for (const [i, id] of ids.entries()) assert.equal(store.read(scope, id).text, String(i));
+  assert.equal(store.read(scope, queued.id, queueId).text, 'hello');
+  assert.equal(scans, 0);
+  assert.equal(store.read(scope, queued.id).text, 'hello', 'older callers can still read a queue-only attachment');
+  assert.throws(() => store.read({ ...scope, sessionPath: 'other' }, queued.id, queueId), /不属于/);
+});
+
+test('quota pressure still reclaims expired stages and protects saved drafts', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-input-expiry-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const one = { kind: 'text', name: 'note', text: 'a', mimeType: 'text/plain' };
+  const two = { ...one, text: 'b' };
+  const store = new AttachmentStore(root, Buffer.byteLength(JSON.stringify(one)));
+  const scope = { cwd: root, sessionPath: 'one' };
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const first = store.put(scope, one);
+  assert.throws(() => store.put(scope, two), /存储已满/);
+  now += 2 * 86400000;
+  const second = store.put(scope, two);
+  assert.equal(fs.existsSync(join(store.blobs, first.id + '.json')), false);
+  store.saveDraft({ ...scope, expectedVersion: 0, text: '', attachmentIds: [second.id] });
+  now += 2 * 86400000;
+  assert.throws(() => store.put(scope, one), /存储已满/);
+  assert.deepEqual(store.read(scope, second.id), two);
+});
 
 test('large draft attachments survive a store restart; ownership, versions and changed content remain distinct', () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-input-attachments-'));

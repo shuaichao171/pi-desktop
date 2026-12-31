@@ -158,11 +158,11 @@ export class DurableInputQueue {
 		});
 		return copy;
 	}
-	private restoreMessage(message: Message): Message {
+	private restoreMessage(message: Message, queueId: string): Message {
 		const copy = structuredClone(message);
 		if (Array.isArray(copy.content)) copy.content = copy.content.map((part) => {
 			if (typeof part.desktopAttachmentId !== 'string') return part;
-			const attachment = this.storage.read(this.scope, part.desktopAttachmentId); if (attachment.kind !== 'image') throw new Error('排队图片类型不匹配');
+			const attachment = this.storage.read(this.scope, part.desktopAttachmentId, queueId); if (attachment.kind !== 'image') throw new Error('排队图片类型不匹配');
 			const { desktopAttachmentId: _, ...rest } = part; return { ...rest, data: attachment.data };
 		}); return copy;
 	}
@@ -355,7 +355,7 @@ export class DurableInputQueue {
 				apply = () => { if (original) queue.messages = queue.messages.filter((message) => message !== original); this.messages.delete(row.id); };
 			} else if (request.action === 'confirm') {
 				if (row.state !== 'recovered' || !row.message) throw new Error('该输入不需要恢复确认');
-				replacement = this.restoreMessage(row.message); row.state = 'accepted'; row.reason = undefined; row.enqueued = true; row.delivery = undefined;
+				replacement = this.restoreMessage(row.message, row.id); row.state = 'accepted'; row.reason = undefined; row.enqueued = true; row.delivery = undefined;
 				apply = () => this.insertAtPosition(row, replacement!, next, queue);
 			} else if (row.state === 'recovered') throw new Error('请先确认恢复或移除此输入');
 			else if (request.action === 'beginEdit') {

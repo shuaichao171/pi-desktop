@@ -8,21 +8,28 @@ import type { UiInputDraft, UiInputScope, UiSaveInputDraft, UiStoredAttachment }
 export const ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
 export const ATTACHMENT_STORE_MAX_BYTES = 256 * 1024 * 1024;
 const RETENTION_MS = 24 * 60 * 60 * 1000;
+const COLLECTION_INTERVAL_MS = 5 * 60 * 1000;
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 export function inputScopeKey(scope: UiInputScope): string { return digest(JSON.stringify([resolve(scope.cwd), scope.sessionPath ? resolve(scope.sessionPath) : null])); }
 export function atomicInputJson(path: string, value: unknown): void {
+	writeInputJson(path, JSON.stringify(value));
+}
+function writeInputJson(path: string, contents: string): void {
 	const temp = `${path}.${randomUUID()}.tmp`;
 	try {
 		const file = openSync(temp, 'wx', 0o600);
-		try { writeFileSync(file, JSON.stringify(value)); fsyncSync(file); } finally { closeSync(file); }
+		try { writeFileSync(file, contents); fsyncSync(file); } finally { closeSync(file); }
 		renameSync(temp, path);
 	}
 	finally { if (existsSync(temp)) unlinkSync(temp); }
 }
 type Owner = { scope: string; refs: UiStoredAttachment[]; updated: number; version: number; text?: string; expires?: number; moveId?: string };
-export function validateStoredAttachment(value: UiAttachment): string {
+function checkAttachmentFields(value: UiAttachment): void {
 	if (!value || !['image', 'text'].includes(value.kind) || typeof value.name !== 'string' || value.name.length > 200 || typeof value.mimeType !== 'string' || value.mimeType.length > 200) throw new Error('附件信息无效');
 	if (value.kind === 'image' ? typeof value.data !== 'string' || !value.data || !/^image\/(png|jpeg|webp|gif|bmp|avif)$/.test(value.mimeType) || !/^[A-Za-z0-9+/]*={0,2}$/.test(value.data) : typeof value.text !== 'string') throw new Error('附件内容无效');
+}
+export function validateStoredAttachment(value: UiAttachment): string {
+	checkAttachmentFields(value);
 	const json = JSON.stringify(value);
 	if (Buffer.byteLength(json) > ATTACHMENT_MAX_BYTES) throw new Error('附件超过 20 MiB 存储限制');
 	return json;
@@ -32,6 +39,7 @@ export function validateStoredAttachment(value: UiAttachment): string {
 export class AttachmentStore {
 	readonly blobs: string; readonly owners: string;
 	readonly root: string; readonly maxBytes: number;
+	private nextCollection = 0;
 	constructor(root: string, maxBytes = ATTACHMENT_STORE_MAX_BYTES) {
 		this.root = root; this.maxBytes = maxBytes;
 		this.blobs = join(root, 'blobs'); this.owners = join(root, 'owners');
@@ -72,42 +80,79 @@ export class AttachmentStore {
 		return hash.digest('hex');
 	}
 	put(scope: UiInputScope, attachment: UiAttachment, owner?: string): UiStoredAttachment {
-		const release = this.reserveSideInputs(scope);
+		// A deferred composer upload must not recreate staged owners while
+		// another process is deleting or moving the main draft.
+		const release = owner === undefined ? this.reserveDraftWrite(scope) : this.reserveSideInputs(scope);
 		try { return this.putOwned(scope, attachment, owner); }
 		finally { release(); }
 	}
+	private blobUsage(except: string): { used: number; oldest: number } {
+		let used = 0, oldest = Infinity;
+		for (const name of readdirSync(this.blobs)) {
+			if (name === except || !/^[a-f0-9]{64}\.json$/.test(name)) continue;
+			const stat = statSync(join(this.blobs, name), { throwIfNoEntry: false });
+			if (!stat) continue;
+			used += stat.size;
+			oldest = Math.min(oldest, stat.mtimeMs);
+		}
+		return { used, oldest };
+	}
 	private putOwned(scope: UiInputScope, attachment: UiAttachment, owner?: string): UiStoredAttachment {
 		const json = validateStoredAttachment(attachment), id = digest(json), path = this.blob(id);
-		owner ??= `stage:${inputScopeKey(scope)}:${id}`;
+		const key = inputScopeKey(scope), size = Buffer.byteLength(json);
+		owner ??= `stage:${key}:${id}`;
+		const previous = this.owner(owner);
+		if (previous && previous.scope !== key) throw new Error('附件引用不属于此会话');
 		// Adding the same attachment again must also repair a damaged blob; read() tells users to do exactly that.
-		if (!this.holds(path, json)) {
-			this.collect();
-			const used = readdirSync(this.blobs).reduce((sum, name) => name === `${id}.json` || !/^[a-f0-9]{64}\.json$/.test(name) ? sum : sum + (statSync(join(this.blobs, name), { throwIfNoEntry: false })?.size ?? 0), 0);
-			if (used + Buffer.byteLength(json) > this.maxBytes) throw new Error('附件存储已满，请删除不需要的草稿后重试');
-			atomicInputJson(path, attachment);
+		if (!this.holds(path, json, size)) {
+			const now = Date.now(), file = basename(path);
+			let { used, oldest } = this.blobUsage(file);
+			// Only old blobs can be reclaimed. Reuse a recent sweep during a
+			// multi-file upload, but retry immediately under quota pressure.
+			if (now - oldest > RETENTION_MS && (now >= this.nextCollection || used + size > this.maxBytes)) {
+				if (this.collect(now).removed) used = this.blobUsage(file).used;
+				this.nextCollection = now + COLLECTION_INTERVAL_MS;
+			}
+			if (used + size > this.maxBytes) throw new Error('附件存储已满，请删除不需要的草稿后重试');
+			writeInputJson(path, json);
 		}
-		const ref: UiStoredAttachment = { id, version: 1, kind: attachment.kind, name: attachment.name, mimeType: attachment.mimeType, size: Buffer.byteLength(json) };
-		const previous = this.owner(owner); if (previous && previous.scope !== inputScopeKey(scope)) throw new Error('附件引用不属于此会话');
-		atomicInputJson(this.ownerPath(owner), { scope: inputScopeKey(scope), refs: [...(previous?.refs.filter((item) => item.id !== id) ?? []), ref], updated: Date.now(), version: (previous?.version ?? 0) + 1, ...(owner.startsWith('stage:') ? { expires: Date.now() + RETENTION_MS } : {}) });
+		const ref: UiStoredAttachment = { id, version: 1, kind: attachment.kind, name: attachment.name, mimeType: attachment.mimeType, size };
+		atomicInputJson(this.ownerPath(owner), { scope: key, refs: [...(previous?.refs.filter((item) => item.id !== id) ?? []), ref], updated: Date.now(), version: (previous?.version ?? 0) + 1, ...(owner.startsWith('stage:') ? { expires: Date.now() + RETENTION_MS } : {}) });
 		return ref;
 	}
-	private holds(path: string, json: string): boolean {
-		if (statSync(path, { throwIfNoEntry: false })?.size !== Buffer.byteLength(json)) return false;
+	private holds(path: string, json: string, size: number): boolean {
+		if (statSync(path, { throwIfNoEntry: false })?.size !== size) return false;
 		try { return readFileSync(path, 'utf8') === json; } catch { return false; }
 	}
-	read(scope: UiInputScope, id: string): UiAttachment {
-		const scopeId = inputScopeKey(scope); let authorized = false;
+	read(scope: UiInputScope, id: string, queueId?: string): UiAttachment {
+		const scopeId = inputScopeKey(scope);
+		const matches = (record: Owner | null) => record?.scope === scopeId
+			&& (!record.expires || record.expires >= Date.now()) && record.refs.some(ref => ref.id === id);
+		// Look up the actual owner files, not a cache: a different process
+		// may have released the draft or queue since the last read.
+		const candidates = [`draft:${scopeId}`, `stage:${scopeId}:${id}`];
+		if (queueId) candidates.unshift(`queue:${scopeId}:${queueId}`);
+		for (const owner of candidates) {
+			let allowed: boolean;
+			try { allowed = matches(this.owner(owner)); } catch { continue; }
+			if (allowed) return this.readBlob(id);
+		}
+		// Older callers may only know the attachment ID of a queue-owned blob.
 		for (const file of readdirSync(this.owners)) {
 			if (!file.endsWith('.json')) continue;
-			try { const record = JSON.parse(readFileSync(join(this.owners, file), 'utf8')) as Owner; if (record.scope === scopeId && record.refs.some((ref) => ref.id === id)) { authorized = true; break; } } catch { /* Damaged owners grant no access. */ }
+			let allowed: boolean;
+			try { allowed = matches(JSON.parse(readFileSync(join(this.owners, file), 'utf8')) as Owner); } catch { continue; }
+			if (allowed) return this.readBlob(id);
 		}
-		if (!authorized) throw new Error('附件不属于此会话或已经移除');
-		return this.readBlob(id);
+		throw new Error('附件不属于此会话或已经移除');
 	}
 	private readBlob(id: string): UiAttachment {
 		let raw: string; try { const path = this.blob(id); if (statSync(path).size > ATTACHMENT_MAX_BYTES) throw new Error('附件超过读取限制'); raw = readFileSync(path, 'utf8'); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('附件文件缺失，请重新添加'); throw error; }
+		if (Buffer.byteLength(raw) > ATTACHMENT_MAX_BYTES) throw new Error('附件超过读取限制');
 		if (digest(raw) !== id) throw new Error('附件内容校验失败，请重新添加');
-		const attachment = JSON.parse(raw) as UiAttachment; validateStoredAttachment(attachment); return attachment;
+		const attachment = JSON.parse(raw) as UiAttachment;
+		checkAttachmentFields(attachment);
+		return attachment;
 	}
 	getDraft(scope: UiInputScope): UiInputDraft {
 		const record = this.owner(`draft:${inputScopeKey(scope)}`);
@@ -180,7 +225,10 @@ export class AttachmentStore {
 		const refs = request.attachmentIds.map((id) => {
 			const saved = owned.get(id);
 			if (saved && statSync(this.blob(id), { throwIfNoEntry: false })?.size === saved.size) return saved;
-			const attachment = this.read(request, id); return { id, version: 1 as const, kind: attachment.kind, name: attachment.name, mimeType: attachment.mimeType, size: statSync(this.blob(id)).size };
+			const attachment = this.read(request, id);
+			const ref = { id, version: 1 as const, kind: attachment.kind, name: attachment.name, mimeType: attachment.mimeType, size: statSync(this.blob(id)).size };
+			owned.set(id, ref);
+			return ref;
 		});
 		atomicInputJson(this.ownerPath(owner), { scope: inputScopeKey(request), refs, text: request.text, moveId: request.moveId, updated: Date.now(), version: (current?.version ?? 0) + 1 });
 		return { version: (current?.version ?? 0) + 1, text: request.text, attachments: refs, missing: [] };
