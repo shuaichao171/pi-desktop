@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import type { ExtensionFactory, SessionEntry, SessionManager } from '@earendil-works/pi-coding-agent';
 import type { UiFileChange, UiFileChangesView, UiFileCheckpoint, UiFileDiff, UiFileDiffScope } from '@pidesktop/shared';
 import { FileCheckpoint, editRewindSuffix, type CheckpointRecord } from './fileCheckpoint.ts';
+import { readSnapshot, signatureOf } from './fileSnapshot.ts';
 import { activeRunIdFromEntries, readConversationRuns } from './conversationRuns.ts';
 
 const execFileAsync = promisify(execFile);
@@ -38,8 +39,6 @@ type ToolBaseline = { sessionId: string; broad: boolean; complete: boolean; part
 type PendingTool = { concurrent: boolean; baseline?: ToolBaseline };
 type BranchSnapshot = { branch: SessionEntry[]; entryRuns: ReadonlyMap<string, string> };
 const missing = (): FileState => ({ exists: false, fingerprint: 'missing', text: '' });
-
-const signatureOf = (info: BigIntStats): string => [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(':');
 
 /** Paths are display-only and must never cause reads outside the workspace. */
 function relativeFilePath(cwd: string, input: unknown): string | null {
@@ -453,7 +452,7 @@ export class SessionFileChanges {
 			const openedTarget = await realpath(absolute);
 			const openedRel = relative(this.workspaceReal, openedTarget);
 			const currentInfo = await lstat(absolute, { bigint: true });
-			if (isAbsolute(openedRel) || openedRel === '..' || openedRel.startsWith(`..${sep}`) || currentInfo.isSymbolicLink() || currentInfo.ino !== info.ino || currentInfo.dev !== info.dev) return null;
+			if (isAbsolute(openedRel) || openedRel === '..' || openedRel.startsWith(`..${sep}`) || currentInfo.isSymbolicLink() || signatureOf(currentInfo) !== signatureOf(info)) return null;
 			if (size > MAX_HASH_BYTES || budget.bytes + size > MAX_SCAN_BYTES) return null;
 			budget.bytes += size;
 			if (size > MAX_FILE_BYTES) {
@@ -465,15 +464,11 @@ export class SessionFileChanges {
 					if (!bytesRead) break;
 					hash.update(chunk.subarray(0, bytesRead)); offset += bytesRead;
 				}
-				if (offset !== size || (await handle.stat()).size !== size) return null;
+				if (offset !== size || signatureOf(await handle.stat({ bigint: true })) !== signatureOf(info)) return null;
 				return { info: currentInfo, state: { exists: true, fingerprint: hash.digest('hex'), text: null, preview: 'too-large' } };
 			}
-			const buffer = Buffer.alloc(size + 1);
-			const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-			if ((await handle.stat()).size !== bytesRead) return null;
-			const bytes = buffer.subarray(0, bytesRead);
+			const bytes = await readSnapshot(handle, info);
 			const fingerprint = createHash('sha256').update(bytes).digest('hex');
-			if (bytesRead > MAX_FILE_BYTES || bytesRead > size) return { state: { exists: true, fingerprint, text: null, preview: 'too-large' } };
 			if (bytes.includes(0)) return { info: currentInfo, state: { exists: true, fingerprint, text: null, preview: 'binary' } };
 			try {
 				// Preserve the BOM as U+FEFF so re-encoding the snapshot reproduces the original bytes.

@@ -1,12 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import type { BigIntStats } from 'node:fs';
+import { lstat, mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { SessionManager } from '@earendil-works/pi-coding-agent';
 import type { UiFileCheckpoint } from '@pidesktop/shared/workbenchFeatures';
 import { sessionPathKey } from './sessionTail.ts';
+import { readSnapshot, signatureOf } from './fileSnapshot.ts';
 const exec = promisify(execFile), MAX_BYTES = 2 * 1024 * 1024;
+const MAX_STORED_BYTES = 5 * MAX_BYTES;
 export type CheckpointFileState = { exists: boolean; fingerprint: string; text: string | null; mode?: number };
 type Record = { path: string; before: CheckpointFileState; after: CheckpointFileState; reason?: string };
 const isCovered = (file: Record) => !file.reason && file.before.text !== null && file.after.text !== null;
@@ -15,6 +18,54 @@ type Checkpoint = { id: string; cwd: string; sessionId: string; completedAt: str
 const hash = (text: string | Buffer) => createHash('sha256').update(text).digest('hex');
 const pathKey = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path;
 export const editRewindSuffix = (entryId: string) => `.edit-${entryId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`;
+
+// JSON escapes can expand otherwise valid text sixfold. Reserve enough space
+// to list every path, then keep complete pairs of snapshots while they fit.
+// Never trim a pre-existing checkpoint during recovery or mutate history.
+function forStorage(checkpoint: Checkpoint): Checkpoint {
+  const jsonSize = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+  let remaining = MAX_STORED_BYTES - jsonSize({ ...checkpoint, files: [] }) - Math.max(0, checkpoint.files.length - 1);
+  const records = checkpoint.files.map(file => {
+    const omitted = {
+      ...file, reason: file.reason ?? '备份序列化后超限，无法自动还原',
+      before: { ...file.before, text: null }, after: { ...file.after, text: null },
+    };
+    const reserved = jsonSize(omitted);
+    remaining -= reserved;
+    return { file, omitted, reserved };
+  });
+  if (remaining < 0) throw new Error('检查点路径记录超限');
+  const files = records.map(({ file, omitted, reserved }) => {
+    const extra = jsonSize(file) - reserved;
+    if (extra > remaining) return omitted;
+    remaining -= extra;
+    return file;
+  });
+  return { ...checkpoint, files };
+}
+
+async function fileInfo(path: string) {
+  return lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+}
+
+async function readAtSize(path: string, expected: BigIntStats) {
+  const handle = await open(path, 'r');
+  try {
+    if (signatureOf(await handle.stat({ bigint: true })) !== signatureOf(expected)) throw new Error('文件已更改，请重试');
+    return await readSnapshot(handle, expected);
+  } finally { await handle.close(); }
+}
+
+async function readMetadata(path: string): Promise<string | null> {
+  const info = await fileInfo(path);
+  if (!info) return null;
+  if (!info.isFile() || info.size > MAX_STORED_BYTES) throw new Error('检查点或恢复记录无效或超限');
+  return new TextDecoder('utf-8', { fatal: true }).decode(await readAtSize(path, info));
+}
+
 export class FileCheckpoint {
   private round: Checkpoint | null = null; private bytes = 0; private busy = false; private failure: string | null = null;
   private covered = 0;
@@ -43,9 +94,9 @@ export class FileCheckpoint {
     this.roundPath = this.path();
     // An interrupted restore owns its backup until explicitly recovered. A new
     // agent round must not replace the only copy of that recovery information.
-    if (await readFile(`${this.path()}.recovery`).then(() => true, (error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return false; throw error; })) {
+    if (await fileInfo(`${this.roundPath}.recovery`)) {
       if (!(await this.load())?.restored) return;
-      await rm(`${this.path()}.recovery`).catch(() => {});
+      await rm(`${this.roundPath}.recovery`).catch(() => {});
     }
     try { await exec('git', ['-C', this.cwd, 'rev-parse', '--is-inside-work-tree'], { windowsHide: true, timeout: 4000 }); this.round = { id: randomUUID(), cwd: this.cwd, sessionId: this.manager.getSessionId(), completedAt: '', restored: false, files: [] }; }
     catch { /* First release only supports Git workspaces. */ }
@@ -85,12 +136,26 @@ export class FileCheckpoint {
     this.fileIndex.clear();
     if (!round || this.roundPath !== this.path() || round.sessionId !== this.manager.getSessionId()) return;
     round.completedAt = new Date().toISOString();
-    try { await this.persist(this.path(), round); }
+    try { await this.persist(this.path(), forStorage(round)); }
     catch (error) { this.round = null; this.failure = `最近回合检查点保存失败，不能使用旧检查点：${String(error)}`; }
   }
   private async load(suffix = ''): Promise<Checkpoint | null> {
-    try { const bytes = await readFile(this.path(suffix)); if (bytes.length > 5 * MAX_BYTES) throw new Error('检查点超限'); const value = JSON.parse(bytes.toString()) as Checkpoint; if (value.cwd !== this.cwd || value.sessionId !== this.manager.getSessionId() || !Array.isArray(value.files) || value.files.length > 500) throw new Error('检查点身份无效'); for (const file of value.files) { await this.target(file.path); for (const state of [file.before, file.after]) if (typeof state?.exists !== 'boolean' || typeof state.fingerprint !== 'string' || !(state.text === null || typeof state.text === 'string') || state.text !== null && state.fingerprint !== (state.exists ? hash(Buffer.from(state.text)) : 'missing')) throw new Error('检查点内容校验失败'); } return value; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+    const contents = await readMetadata(this.path(suffix));
+    if (contents === null) return null;
+    const value = JSON.parse(contents) as Checkpoint;
+    if (value?.cwd !== this.cwd || value.sessionId !== this.manager.getSessionId()
+      || !Array.isArray(value.files) || value.files.length > 500) throw new Error('检查点身份无效');
+    for (const file of value.files) {
+      await this.target(file.path);
+      for (const state of [file.before, file.after]) {
+        if (typeof state?.exists !== 'boolean' || typeof state.fingerprint !== 'string'
+          || !(state.text === null || typeof state.text === 'string')
+          || state.text !== null && state.fingerprint !== (state.exists ? hash(Buffer.from(state.text)) : 'missing')) {
+          throw new Error('检查点内容校验失败');
+        }
+      }
+    }
+    return value;
   }
   private async target(path: string) {
     if (typeof path !== 'string' || !path || isAbsolute(path) || /[\x00-\x1f]/.test(path)) throw new Error('检查点路径无效');
@@ -99,17 +164,20 @@ export class FileCheckpoint {
     let current = root; for (const part of rel.split(sep)) { current = join(current, part); const info = await lstat(current).catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return null; throw error; }); if (info?.isSymbolicLink()) throw new Error('检查点路径包含符号链接'); }
     return target;
   }
-  private async current(path: string): Promise<string> {
-    const target = await this.target(path);
-    try { const info = await lstat(target); if (!info.isFile() || info.size > 8 * 1024 * 1024) return 'unavailable'; return hash(await readFile(target)); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'; throw error; }
+  private async current(file: Record): Promise<string> {
+    const target = await this.target(file.path);
+    const info = await fileInfo(target);
+    if (!info) return 'missing';
+    // Recovery may legitimately see either version. A different byte count
+    // already proves a conflict, even for a very large replacement file.
+    if (!info.isFile() || info.size > 8 * 1024 * 1024 || ![file.before, file.after].some(state =>
+      state.exists && state.text !== null && Buffer.byteLength(state.text) === Number(info.size))) return 'unavailable';
+    return hash(await readAtSize(target, info));
   }
   private async pendingRestore(saved: Checkpoint, suffix: string): Promise<Set<string> | undefined> {
     if (saved.restored) return;
-    const contents = await readFile(`${this.path(suffix)}.recovery`, 'utf8').catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error;
-    });
-    if (contents === undefined) return;
+    const contents = await readMetadata(`${this.path(suffix)}.recovery`);
+    if (contents === null) return;
     const journal = JSON.parse(contents) as { id: string; paths: string[] };
     if (journal?.id !== saved.id || !Array.isArray(journal.paths)) throw new Error('恢复记录身份无效');
     const covered = saved.files.filter(isCovered);
@@ -127,7 +195,7 @@ export class FileCheckpoint {
       // load() validates every path. Only an actionable snapshot requires
       // hashing the workspace file, including during interrupted recovery.
       const covered = isCovered(file);
-      const fingerprint = covered && !saved.restored ? await this.current(file.path).catch(() => 'unavailable') : undefined;
+      const fingerprint = covered && !saved.restored ? await this.current(file).catch(() => 'unavailable') : undefined;
       // Interrupted undo may already have written part of the checkpoint.
       // Only those journaled files may match either side of the transaction.
       const applied = pending?.has(key) && fingerprint === file.before.fingerprint && fingerprint !== file.after.fingerprint;
@@ -155,13 +223,13 @@ export class FileCheckpoint {
   }
   private async put(file: Record, state: CheckpointFileState, expected: string) {
     if (state.text === null) throw new Error('文件没有完整备份');
-    if (await this.current(file.path) !== expected) throw new Error(`文件出现外部修改：${file.path}`);
+    if (await this.current(file) !== expected) throw new Error(`文件出现外部修改：${file.path}`);
     const target = await this.target(file.path);
     // A file created and removed in the same turn is missing on both sides.
     // Its absence is already validated above and requires no filesystem change.
     if (!state.exists) { if (expected !== 'missing') await rm(target); return; }
     await mkdir(resolve(target, '..'), { recursive: true }); const temp = `${target}.pi-rewind-${randomUUID()}`;
-    try { await writeFile(temp, state.text, { flag: 'wx', mode: state.mode ?? 0o600 }); if (await this.current(file.path) !== expected) throw new Error(`文件出现外部修改：${file.path}`); await rename(temp, target); }
+    try { await writeFile(temp, state.text, { flag: 'wx', mode: state.mode ?? 0o600 }); if (await this.current(file) !== expected) throw new Error(`文件出现外部修改：${file.path}`); await rename(temp, target); }
     finally { await rm(temp, { force: true }); }
   }
   async rewind(request: { id: string; version: string }, suffix = ''): Promise<UiFileCheckpoint> {
@@ -206,10 +274,10 @@ export class FileCheckpoint {
     catch { return null; /* First release only supports Git workspaces. */ }
     // An interrupted restore owns its backup until recovered; never overwrite
     // the only copy of that recovery information with a fresh checkpoint.
-    const interrupted = await readFile(`${this.path(suffix)}.recovery`).then(() => true, (error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return false; throw error; });
+    const interrupted = await fileInfo(`${this.path(suffix)}.recovery`);
     if (!interrupted) {
       const checkpoint: Checkpoint = { id: randomUUID(), cwd: this.cwd, sessionId: this.manager.getSessionId(), completedAt: new Date().toISOString(), restored: false, files, ...(warning ? { warning } : {}) };
-      await this.persist(this.path(suffix), checkpoint);
+      await this.persist(this.path(suffix), forStorage(checkpoint));
     }
     return this.preview(suffix);
   }
