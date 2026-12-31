@@ -231,6 +231,18 @@ test('activation queue overflow closes the candidate instead of silently droppin
   assert.equal(c.messages.some(message => message.type === 'hello'), false);
 });
 
+test('losing TCP without a close frame releases the session before its next reconnect', async t => {
+  const f = await fixture(t);
+  for (let i = 0; i < 8; i++) {
+    const client = await f.connect();
+    await client.next(message => message.type === 'standby');
+    assert.equal(f.server.activeSocketCount(), 1);
+    client.socket.terminate();
+    await waitFor(() => f.server.activeSocketCount() === 0, 1500);
+    assert.equal(f.auth.activeConnections.size, 0);
+  }
+});
+
 test('a delayed initial snapshot bounds large pending events even below the count limit', async t => {
   const f = await fixture(t);
   const pending = f.delaySnapshot();

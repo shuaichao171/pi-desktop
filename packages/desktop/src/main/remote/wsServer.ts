@@ -133,6 +133,7 @@ export function acceptWebSocketUpgrade(
   let headOffset = 0;
   let draining = false;
   let paused = false;
+  let peerEnded = false;
   let resumeTask: NodeJS.Immediate | null = null;
   const header = Buffer.allocUnsafe(14);
   let headerSize = 2, headerRead = 0;
@@ -177,6 +178,19 @@ export function acceptWebSocketUpgrade(
 
   socket.on('error', () => {
     emitClose(1006, 'Socket error');
+  });
+
+  // Upgraded HTTP sockets can remain writable after a peer disappears. No
+  // WebSocket close frame will follow EOF, and idle connections may never
+  // write again. Finish any queued complete frames before releasing the slot.
+  const finishEof = () => {
+    if (closed) return;
+    emitClose(1006, 'Connection ended without a close frame');
+    socket.destroy();
+  };
+  socket.once('end', () => {
+    peerEnded = true;
+    if (!draining) finishEof();
   });
 
   socket.on('close', () => {
@@ -426,6 +440,7 @@ export function acceptWebSocketUpgrade(
       });
     } else {
       draining = false;
+      if (peerEnded) return finishEof();
       if (paused) {
         paused = false;
         socket.resume();

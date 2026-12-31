@@ -15,6 +15,7 @@ function stream(t, head = Buffer.alloc(0)) {
     writable: true, writableLength: 0, paused: false,
     write() { return true; },
     end() { this.destroyed = true; },
+    destroy() { this.destroyed = true; },
     pause() { this.paused = true; },
     resume() { this.paused = false; },
   });
@@ -79,4 +80,18 @@ test('a busy socket yields and preserves queued order across resume and close', 
   await tick();
   assert.equal(messages.length, before);
   assert.equal(ws.isOpen(), false);
+});
+
+test('EOF drains complete frames once, discards a partial tail and releases a half-open socket', async t => {
+  const { send, socket, messages, ws } = stream(t);
+  const closed = [];
+  ws.onClose(code => closed.push(code));
+  const expected = Array.from({ length: 1050 }, (_, i) => String(i));
+  send(Buffer.concat([...expected.map(text => packet(text)), packet('missing tail').subarray(0, -1)]));
+  socket.emit('end');
+  for (let i = 0; ws.isOpen() && i < 10; i++) await tick();
+  assert.equal(socket.destroyed, true);
+  socket.emit('close');
+  assert.deepEqual(messages, expected);
+  assert.deepEqual(closed, [1006]);
 });
