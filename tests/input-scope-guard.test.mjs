@@ -73,7 +73,15 @@ test('draft and attachment scopes authorize every live window, not just the main
   // the original once-active semantics for the main conversation.
   live = [main];
   assert.equal((await invoke(CH.getInputDraft, pai)).text, 'pai note');
+  features.forgetScope(pai);
+  await assert.rejects(async () => invoke(CH.saveInputDraft, { ...pai, expectedVersion: 1, text: 'late', attachmentIds: [] }), /已变化/);
+  await assert.rejects(async () => invoke(CH.putInputAttachment, pai, { kind: 'text', name: 'late', mimeType: 'text/plain', text: 'late' }), /已变化/);
+  assert.equal((await invoke(CH.getInputDraft, stranger)).version, 0, 'other handoffs remain valid');
+  live = [main, pai];
+  assert.equal((await invoke(CH.getInputDraft, pai)).text, 'pai note', 'the host can explicitly reopen the same path');
   features.dispose();
+  await assert.rejects(async () => invoke(CH.getInputDraft, main), /已关闭/);
+  await assert.rejects(features.processPdf({}), /已关闭/);
 });
 
 test('a split pane may save the draft of the conversation it shows, and no other', async t => {

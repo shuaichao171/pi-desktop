@@ -3122,6 +3122,14 @@ export function registerIpc(options: {
 		conversationBranchStore().clear(path);
 		sideQuestionStore().clear(path);
 	}
+	/** A navigation handoff may outlive its window, but never the deleted transcript. */
+	function forgetDeletedSession(owner: string, path: string, cleanup?: UiSessionMoveCleanup): void {
+		sessionOwnerByPath.delete(path);
+		inputFeatures?.forgetScope({ cwd: owner, sessionPath: path }, { allowRollbackCheck: cleanup?.action === 'rollback' });
+		const key = workspaceKey(path);
+		if (activeSessionPath && workspaceKey(activeSessionPath) === key) activeSessionPath = null;
+		if (remoteSessionPath && workspaceKey(remoteSessionPath) === key) remoteSessionPath = null;
+	}
 	async function releaseConversationDeletion(target: string, removed: boolean, clearRemoved = clearConversationDetails): Promise<void> {
 		const children = await agentService.releaseSessionDeletion(target, removed);
 		// A duplicate parent may still own some children. Clear desktop state
@@ -3165,7 +3173,7 @@ export function registerIpc(options: {
 			// There is no app trash and no recovery; only the file itself is removed.
 			await rm(target, { force: true });
 			removed = true;
-			sessionOwnerByPath.delete(target);
+			forgetDeletedSession(owner, target, cleanup);
 			invalidateSessionListing(owner);
 			// The conversation is gone from here on. A leftover record must not report the
 			// deletion as failed: the sidebar would bring back a row without a transcript.
@@ -3291,7 +3299,7 @@ export function registerIpc(options: {
 						deletedNormalized.push(target);
 						deleted.push(raw);
 						outcomesByKey.set(key, { ok: true });
-						sessionOwnerByPath.delete(target);
+						forgetDeletedSession(owner, target);
 						clearRemoved(target);
 					} finally {
 						releaseMovingParent(target);

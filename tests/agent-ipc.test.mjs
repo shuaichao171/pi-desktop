@@ -975,6 +975,7 @@ test('moving a conversation waits for its own side chats without blocking naviga
   await bridge.saveInputDraft({...stagedScope, moveId: staged.moveId, expectedVersion: 0, text: 'Staged', attachmentIds: []});
   await bridge.deleteSession(staged.path, {moveId:staged.moveId, action:'rollback'});
   assert.equal((await bridge.getInputDraft(stagedScope)).text, '', 'rollback releases its staged draft for the next attempt');
+  await assert.rejects(bridge.saveInputDraft({ ...stagedScope, expectedVersion: 0, text: 'late autosave', attachmentIds: [] }), /会话已变化/);
   assert.deepEqual(await bridge.listSideQuestions(stagedChild), []);
   assert.equal(await bridge.getSessionBranchSelection(stagedChild), null);
   assert.deepEqual(await bridge.listSideQuestions(busyChat.sessionPath), [childAside]);
@@ -1489,6 +1490,12 @@ test('archive-only deletion rechecks membership after preparation and leaves res
 test('sessionDeleteBatch runs without blocking workspace navigation, updates metadata/groups once, and drains cleanly before shutdown', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pi-ipc-delete-batch-'));
   t.after(() => rm(root, { recursive: true, force: true }));
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = join(root, 'test-agent');
+  t.after(() => {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  });
   await writeFile(join(root, 'workspace.json'), JSON.stringify({ cwd: root, workspaces: [root] }));
   const firstPath = join(root, 'first.jsonl');
   const secondPath = join(root, 'second.jsonl');
@@ -1519,6 +1526,7 @@ test('sessionDeleteBatch runs without blocking workspace navigation, updates met
   let disposed = false;
   let releases = 0;
   let gateTarget = firstPath;
+  let emit;
   const armGate = (target) => {
     gateTarget = target;
     const started = new Promise((resolve) => { entered = resolve; });
@@ -1527,7 +1535,9 @@ test('sessionDeleteBatch runs without blocking workspace navigation, updates met
     return started;
   };
   globalThis.__ipcAgent = {
-    onEvent() {}, onBackgroundActivity() {},
+    onEvent(listener) { emit = listener; }, onBackgroundActivity() {},
+    getResidentSessionSnapshot: async scope => scope,
+    activateResidentSession: async scope => { emit({ event: { type: 'ready', ...scope } }); return true; },
     listSessions: async () => [firstPath, secondPath, activePath, thirdPath].map((path) => ({ path })),
     getSnapshot: async () => ({ cwd: root, sessionPath: activePath }),
     switchSession: async () => { switched = true; },
@@ -1536,7 +1546,7 @@ test('sessionDeleteBatch runs without blocking workspace navigation, updates met
     dispose: async () => { disposed = true; },
   };
   const ipc = await import('../packages/desktop/src/main/ipc.ts?delete-batch');
-  const { IPC_CHANNELS } = await import('../packages/shared/src/index.ts');
+  const { IPC_CHANNELS, INPUT_FEATURE_CHANNELS } = await import('../packages/shared/src/index.ts');
   ipc.registerIpc();
   t.after(() => ipc.disposeServices());
   const valid = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
@@ -1556,6 +1566,14 @@ test('sessionDeleteBatch runs without blocking workspace navigation, updates met
   await assert.rejects(batchDelete([]), /删除会话参数无效/);
   await assert.rejects(batchDelete(['']), /删除会话参数无效/);
 
+  const firstScope = { cwd: root, sessionId: 'first', sessionPath: firstPath };
+  const activate = globalThis.__ipcHandlers.get(IPC_CHANNELS.agentActivateResident);
+  const readDraft = globalThis.__ipcHandlers.get(INPUT_FEATURE_CHANNELS.getInputDraft);
+  await activate(valid, firstScope);
+  assert.equal((await readDraft(valid, firstScope)).version, 0);
+  await activate(valid, { cwd: root, sessionId: 'active', sessionPath: activePath });
+  assert.equal((await readDraft(valid, firstScope)).version, 0, 'navigation still permits handoff');
+
   const startedFirst = armGate(firstPath);
   const aliasFirst = join(root, '.', 'first.jsonl');
   const firstBatch = batchDelete([firstPath, aliasFirst, activePath]);
@@ -1567,6 +1585,8 @@ test('sessionDeleteBatch runs without blocking workspace navigation, updates met
   const outcome = await firstBatch;
   assert.deepEqual(outcome.deleted, [firstPath, aliasFirst], 'duplicate alias inherits canonical outcome');
   await checkRemaining([secondPath, activePath, thirdPath]);
+  await assert.rejects(async () => globalThis.__ipcHandlers.get(INPUT_FEATURE_CHANNELS.saveInputDraft)(
+    valid, { ...firstScope, expectedVersion: 0, text: 'late', attachmentIds: [] }), /所属工作区或会话已变化/);
   assert.match(outcome.failed[activePath] ?? '', /不能删除当前打开的会话/);
   assert.equal(existsSync(firstPath), false);
   assert.equal(existsSync(activePath), true);
