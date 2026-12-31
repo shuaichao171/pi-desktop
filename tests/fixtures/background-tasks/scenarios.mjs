@@ -94,10 +94,11 @@ export default async function backgroundTasksScenarios(review) {
 		const point = await review.evaluate(`(() => { const r = document.querySelector('${section}').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
 		await review.mouseMove(point.x, point.y);
 	};
-	await review.waitFor('Boolean(document.querySelector(".pd-summary-dock:not([hidden]) .pd-summary-card"))');
-
 	// 1. Reply finished (idle) with 1 running background task: the docked summary lists it.
+	// Blank drafts intentionally start centered. Populate the conversation
+	// before checking the wide summary rail.
 	await review.evaluate(`(${seedIdleConversationWithOneRunningTask.toString()})()`);
+	await review.waitFor('Boolean(document.querySelector(".pd-summary-dock:not([hidden]) .pd-summary-card"))');
 	await review.waitFor(`document.querySelector('${section}')?.dataset.bgState === "running"`);
 	await review.assert('!document.querySelector(".pd-bg-tasks")', 'The composer footer no longer renders a background task strip');
 	await review.assert(`document.querySelector('${section}').closest('.pd-summary-dock') !== null`, 'Background tasks render inside the docked summary rail');
