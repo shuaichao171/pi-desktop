@@ -2,33 +2,51 @@
 type JsonObject = Record<string, unknown>;
 const record = (value: unknown): value is JsonObject => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-/** JSONC comments are accepted by Pi; strings and their escapes remain intact. */
-function withoutComments(input: string): string {
-  let result = ''; let quoted = false; let escaped = false;
-  for (let index = 0; index < input.length; index += 1) {
-    const char = input[index]!;
+/** Parse ordinary JSON directly. For JSONC, copy runs between comments, never one string per character. */
+function parseJsonc(input: string): unknown {
+  try { return JSON.parse(input); }
+  catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+
+  // Bound temporary slices even when a document has a comment per item.
+  const blocks: string[] = [], parts: string[] = [];
+  let start = 0, quoted = false;
+  for (let index = 0; index < input.length; index++) {
+    const char = input[index];
+    if (char === '"') { quoted = !quoted; continue; }
     if (quoted) {
-      result += char;
-      if (escaped) escaped = false;
-      else if (char === '\\') escaped = true;
-      else if (char === '"') quoted = false;
-    } else if (char === '"') { quoted = true; result += char; }
-    else if (char === '/' && input[index + 1] === '/') {
-      while (index < input.length && input[index] !== '\n') index += 1;
-      result += '\n';
-    } else if (char === '/' && input[index + 1] === '*') {
-      index += 2;
-      while (index < input.length && !(input[index] === '*' && input[index + 1] === '/')) index += 1;
-      if (index >= input.length) throw new Error('Invalid comment');
-      index += 1; result += ' ';
-    } else result += char;
+      if (char === '\\') index++;
+      continue;
+    }
+    if (char !== '/') continue;
+    const next = input[index + 1];
+    if (next !== '/' && next !== '*') continue;
+
+    // Preserve a separator so comments cannot splice two tokens together.
+    if (start < index) parts.push(input.slice(start, index));
+    if (parts.length === 2048) {
+      blocks.push(parts.join(' '));
+      parts.length = 0;
+    }
+    if (next === '/') {
+      while (index + 1 < input.length && input[index + 1] !== '\n' && input[index + 1] !== '\r') index++;
+    } else {
+      const end = input.indexOf('*/', index + 2);
+      if (end < 0) throw new Error('Invalid comment');
+      index = end + 1;
+    }
+    // Coalesce adjacent comments and JSON whitespace into one separator.
+    while (input[index + 1] === ' ' || input[index + 1] === '\t'
+      || input[index + 1] === '\n' || input[index + 1] === '\r') index++;
+    start = index + 1;
   }
-  return result;
+  parts.push(input.slice(start));
+  blocks.push(parts.join(' '));
+  return JSON.parse(blocks.join(' '));
 }
 
 export function parseProviderDocumentData(raw: string): JsonObject & { providers: JsonObject } {
   if (raw.length > 8_000_000) throw new Error('Too large');
-  const data: unknown = JSON.parse(withoutComments(raw.replace(/^\uFEFF/, '')));
+  const data = parseJsonc(raw.replace(/^\uFEFF/, ''));
   if (!record(data) || !record(data.providers)) throw new Error('Invalid document');
   return data as JsonObject & { providers: JsonObject };
 }
