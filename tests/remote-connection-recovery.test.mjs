@@ -1,8 +1,38 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { RemoteConnectionClient } from '../packages/shared/src/remoteClient.ts';
+import { fetchEnvironmentDescriptor, RemoteConnectionClient } from '../packages/shared/src/remoteClient.ts';
 
 const nextTurn = () => new Promise(setImmediate);
+test('rejected probe headers immediately cancel the unread body without aborting sibling probes', async () => {
+  const parent = new AbortController();
+  const online = Promise.withResolvers();
+  let unread = 0;
+  const transport = {
+    async fetch(url, { signal }) {
+      if (url.startsWith('https://online.test/')) {
+        return { ok: true, status: 200, json: async () => {
+          await online.promise;
+          signal.throwIfAborted();
+          return { environmentId: 'desk' };
+        } };
+      }
+      unread++;
+      signal.addEventListener('abort', () => unread--, { once: true });
+      return { ok: false, status: 503, json: async () => { throw new Error('unexpected body read'); } };
+    },
+  };
+  const probe = host => fetchEnvironmentDescriptor(transport, 'https://' + host + '.test', 3_000, false, parent.signal);
+  const sibling = probe('online');
+  try {
+    for (let i = 0; i < 12; i++) await assert.rejects(probe('offline'), /Environment probe failed \(503\)/);
+    assert.equal(unread, 0);
+    assert.equal(parent.signal.aborted, false);
+  } finally {
+    online.resolve();
+    assert.equal((await sibling).environmentId, 'desk');
+  }
+});
+
 function pendingHandshake(t, callbacks = {}, fetchTicket) {
   const descriptor = { environmentId: 'desk', protocolVersion: 1, directEndpoints: [] };
   const route = { kind: 'lan', httpBaseUrl: 'https://one.test', wsBaseUrl: 'wss://one.test' };

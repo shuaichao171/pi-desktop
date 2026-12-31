@@ -271,6 +271,11 @@ async function fetchWithTimeout<T>(
         return consume(await fetchImpl(url, { ...init, signal: controller.signal }));
       }),
     ]);
+  } catch (error) {
+    // A rejected HTTP status may leave a streaming body unread. Release it
+    // before clearing the deadline, preserving the original failure for callers.
+    controller.abort();
+    throw error;
   } finally {
     clearTimeout(timer);
     init?.signal?.removeEventListener('abort', cancel);
