@@ -6,6 +6,10 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 const electronStub = `
+  import { EventEmitter } from 'node:events';
+  export const contextBridge = { exposeInMainWorld: (_name, api) => { globalThis.__testWorkbenchBridge = api; } };
+  export const ipcRenderer = new EventEmitter();
+  export const webUtils = {};
   export const app = { getPath: () => globalThis.__testUserData };
   export const BrowserWindow = {
     fromWebContents: () => globalThis.__testWindow,
@@ -190,10 +194,25 @@ test('command output only reaches the original requesting renderer and stops at 
   const start = globalThis.__testHandlers.get(IPC_CHANNELS.workspaceCommandStart);
   await start({ sender, senderFrame: sender.mainFrame }, 'echo ok');
   const message = { id: 'run', type: 'stdout', data: 'ok' };
-  deliver(message);
+  deliver([message]);
   sender.mainFrame = {};
-  deliver({ id: 'run', type: 'exit', code: 0 });
-  assert.deepEqual(sent, [[IPC_CHANNELS.workspaceCommandEvent, message]]);
+  deliver([{ id: 'run', type: 'exit', code: 0 }]);
+  assert.deepEqual(sent, [[IPC_CHANNELS.workspaceCommandEvent, [message]]]);
+});
+
+test('the command preload delivers a batch in order and disconnects the listener', async t => {
+  await import('../packages/desktop/src/preload/index.ts');
+  t.after(() => { delete globalThis.__testWorkbenchBridge; });
+  const { ipcRenderer } = await import('electron');
+  const events = [];
+  const stop = globalThis.__testWorkbenchBridge.onWorkspaceCommandEvent(item => events.push(item));
+  const start = { id: 'run', type: 'stdout', data: 'one' };
+  const batch = [{ id: 'run', type: 'stderr', data: 'two' }, { id: 'run', type: 'exit', code: 0 }];
+  ipcRenderer.emit(IPC_CHANNELS.workspaceCommandEvent, {}, start);
+  ipcRenderer.emit(IPC_CHANNELS.workspaceCommandEvent, {}, batch);
+  stop();
+  ipcRenderer.emit(IPC_CHANNELS.workspaceCommandEvent, {}, batch);
+  assert.deepEqual(events, [start, ...batch]);
 });
 
 test('opening the workspace folder rejects foreign frames and rechecks the sender before native dispatch', async () => {

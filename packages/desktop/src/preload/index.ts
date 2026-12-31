@@ -81,7 +81,11 @@ const onExtensionDialogClosed: AgentBridge['onExtensionDialogClosed'] = (listene
 };
 
 const onWorkspaceCommandEvent: AgentBridge['onWorkspaceCommandEvent'] = (listener) => {
-	const wrapped = (_e: Electron.IpcRendererEvent, event: WorkspaceCommandEvent): void => listener(event);
+	const wrapped = (_e: Electron.IpcRendererEvent, batch: WorkspaceCommandEvent[] | WorkspaceCommandEvent): void => {
+		if (Array.isArray(batch)) {
+			for (const event of batch) listener(event);
+		} else listener(batch);
+	};
 	ipcRenderer.on(IPC_CHANNELS.workspaceCommandEvent, wrapped);
 	return () => ipcRenderer.removeListener(IPC_CHANNELS.workspaceCommandEvent, wrapped);
 };

@@ -87,8 +87,22 @@ export function appendCommandOutput(previous: WorkspaceCommandEvent[], event: Wo
   if ((event.type === 'stdout' || event.type === 'stderr') && last?.type === event.type && (last.data?.length ?? 0) < 16_000) events[events.length - 1] = { ...last, data: (last.data ?? '') + (event.data ?? '') };
   else events.push(event);
   let length = previousLength + (event.data?.length ?? 0), omitted = false;
-  while ((length > 120_000 || events.length > 512) && events.length > 1) { length -= events.shift()?.data?.length ?? 0; omitted = true; }
-  if (length > 120_000) { events[0] = { ...events[0]!, data: events[0]!.data!.slice(-120_000) }; length = 120_000; omitted = true; }
+  while ((length > 120_000 || events.length > 512) && events.length) {
+    const first = events[0]!, data = first.data ?? '';
+    const excess = length - 120_000;
+    if (events.length <= 512 && excess < data.length) {
+      // Keep the portion that still fits, even when the next write changes
+      // streams. A UTF-16 low surrogate cannot start a retained line.
+      const tail = data.slice(excess).replace(/^[\uDC00-\uDFFF]/u, '');
+      events[0] = { ...first, data: tail };
+      length -= data.length - tail.length;
+      omitted = true;
+      break;
+    }
+    events.shift();
+    length -= data.length;
+    omitted ||= data.length > 0;
+  }
   return { events, length, omitted };
 }
 

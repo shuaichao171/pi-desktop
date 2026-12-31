@@ -79,6 +79,19 @@ test('command buffer accurately reports omission and keeps stderr and completion
   assert.equal(commandOutput(result.events).text.length,120000);
 });
 
+test('the command tail discards only the excess and starts on a full character', () => {
+  const append = (prev, type, data) => appendCommandOutput(prev.events, { id: 'run', type, data }, prev.length);
+  const first = append({ events: [], length: 0 }, 'stdout', 'a'.repeat(120000));
+  const next = append(first, 'stderr', 'err');
+  assert.equal(next.omitted, true);
+  assert.equal(next.length, 120000);
+  assert.equal(first.events[0].data.length, 120000);
+  assert.deepEqual(commandOutput(next.events).errorRanges, [{ start: 119997, end: 120000 }]);
+  const emoji = append({ events: [], length: 0 }, 'stdout', '🙂' + 'x'.repeat(119999));
+  assert.equal(emoji.length, 119999);
+  assert.ok(commandOutput(emoji.events).text.isWellFormed());
+});
+
 test('desktop workbench sizing reserves chat space beside the actual visible sidebar', () => {
   const chrome = 48 + 548;
   assert.equal(clampWorkbenchWidth(800, 1280, chrome), 364);

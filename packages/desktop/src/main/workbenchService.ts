@@ -1,5 +1,5 @@
 import type { App } from 'electron';
-import { execFile, spawn, type ChildProcessWithoutNullStreams, type ExecFileException } from 'node:child_process';
+import { execFile, spawn, type ChildProcess, type ExecFileException } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdtempSync } from 'node:fs';
@@ -131,7 +131,7 @@ export class WorkbenchService {
 	private shutdown?: Promise<void>;
 	private commandGeneration = 0;
 	private resettingCommands = 0;
-	private readonly commands = new Map<string, ChildProcessWithoutNullStreams>();
+	private readonly commands = new Map<string, ChildProcess>();
 	private readonly stoppingCommands = new Map<string, Promise<void>>();
 	private readonly getWorkspace: () => string;
 	private readonly emit: (event: WorkspaceCommandEvent) => void;
@@ -1319,7 +1319,7 @@ export class WorkbenchService {
 	/** A native confirmation can stay open across a trip to another project and back. */
 	get workspaceGeneration(): number { return this.commandGeneration; }
 
-	async startCommand(command: string, approvedCwd = this.getWorkspace(), emit = this.emit): Promise<string> {
+	async startCommand(command: string, approvedCwd = this.getWorkspace(), deliver?: (batch: WorkspaceCommandEvent[]) => void): Promise<string> {
 		if (this.shutdown) throw new Error('工作台已关闭');
 		if (this.resettingCommands) throw new Error('工作区已切换，请重新运行命令');
 		if (typeof command !== 'string' || !command.trim() || command.length > 4000) throw new Error('命令无效或过长');
@@ -1331,30 +1331,69 @@ export class WorkbenchService {
 		}
 		if (this.commands.size >= 4) throw new Error('同时最多运行 4 条命令');
 		const id = randomUUID();
+		// Unlike the interactive PTY, this panel has no input channel. Leave
+		// stdin at EOF so a command reading to the end cannot wait forever.
 		const child = process.platform === 'win32'
-			? spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-Command', `$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n${command}`], { cwd, windowsHide: true, stdio: 'pipe' })
-			: spawn('/bin/sh', ['-c', command], { cwd, detached: true, stdio: 'pipe' });
+			? spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-Command', `$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n${command}`], { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+			: spawn('/bin/sh', ['-c', command], { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+		if (!child.stdout || !child.stderr) {
+			// A failed spawn can return no pipes and emit its error on the next tick.
+			child.once('error', () => {});
+			if (child.pid) child.kill();
+			throw new Error('命令进程管道创建失败');
+		}
 		this.commands.set(id, child);
 		let bytes = 0;
-		let outputExceeded = false;
+		let stopped = false;
+		let batch: WorkspaceCommandEvent[] = [];
+		let buffered = 0;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const flush = () => {
+			if (timer) clearTimeout(timer);
+			timer = undefined;
+			const events = batch;
+			batch = [];
+			buffered = 0;
+			if (deliver) deliver(events);
+			else for (const event of events) this.emit(event);
+		};
+		const fail = (message: string, stop: boolean) => {
+			if (stopped) return;
+			stopped = true;
+			batch.push({ id, type: 'error', data: message });
+			flush();
+			if (stop) void this.stopCommand(id);
+		};
 		const forward = (type: 'stdout' | 'stderr', value: string): void => {
-			if (outputExceeded) return;
+			if (stopped) return;
 			bytes += Buffer.byteLength(value);
 			if (bytes > MAX_COMMAND_OUTPUT_BYTES) {
-				outputExceeded = true;
-				emit({ id, type: 'error', data: '输出超过 1 MB，命令已停止' });
-				void this.stopCommand(id);
+				fail('输出超过 1 MB，命令已停止', true);
 				return;
 			}
-			emit({ id, type, data: value });
+			// Batch IPC even when pipes alternate, but only concatenate adjacent
+			// writes from the same pipe so stderr highlighting stays accurate.
+			const last = batch.at(-1);
+			if (last?.type === type) last.data += value;
+			else batch.push({ id, type, data: value });
+			buffered += value.length;
+			if (buffered >= 16 * 1024 || batch.length >= 128) flush();
+			else timer ??= setTimeout(flush, 16);
 		};
 		child.stdout.setEncoding('utf8');
 		child.stderr.setEncoding('utf8');
 		child.stdout.on('data', (value: string) => forward('stdout', value));
 		child.stderr.on('data', (value: string) => forward('stderr', value));
-		child.on('error', (error) => { this.commands.delete(id); emit({ id, type: 'error', data: error.message }); });
+		child.stdout.on('error', error => fail(error.message, true));
+		child.stderr.on('error', error => fail(error.message, true));
+		child.on('error', error => fail(error.message, false));
 		// "exit" can precede the last stdout/stderr chunks; close ends the output stream.
-		child.on('close', (code) => { this.commands.delete(id); emit({ id, type: 'exit', code }); });
+		child.once('close', code => {
+			this.commands.delete(id);
+			stopped = true;
+			batch.push({ id, type: 'exit', code });
+			flush();
+		});
 		return id;
 	}
 
