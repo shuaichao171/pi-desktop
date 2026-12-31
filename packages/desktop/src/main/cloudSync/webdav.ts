@@ -4,7 +4,7 @@
  */
 
 import { recordCloudRequest } from './requestLog.ts';
-import { httpDateToIso, readBackupResponse } from './responseBody.ts';
+import { CloudResponseTooLarge, discardResponse, httpDateToIso, readBackupResponse, readWebdavProperties } from './responseBody.ts';
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
@@ -85,24 +85,26 @@ export interface CloudConnectionTest {
 }
 
 /** PROPFIND the directory, then the backup file itself (cc-switch style probe). */
-export async function testWebdavConnection(target: WebdavTarget): Promise<CloudConnectionTest> {
+export async function testWebdavConnection(target: WebdavTarget, signal?: AbortSignal): Promise<CloudConnectionTest> {
 	const { dirUrl, fileUrl } = webdavUrls(target);
 	let directoryReachable = false;
 	try {
-		const response = await webdavRequest('PROPFIND', dirUrl, target, undefined, { depth: '0' });
-		void response.body?.cancel().catch(() => {});
+		const response = await webdavRequest('PROPFIND', dirUrl, target, undefined, { depth: '0' }, signal);
+		discardResponse(response);
+		signal?.throwIfAborted();
 		if (response.status === 207 || response.status === 200) directoryReachable = true;
 		else if (response.status === 401 || response.status === 403) return { ok: false, message: '认证失败：用户名或密码不正确，或无访问权限', lastModified: null, size: null };
 		else if (response.status === 404) directoryReachable = false;
 		else if (response.status === 405) directoryReachable = true; // Some servers reject PROPFIND on the root.
 		else return { ok: false, message: `服务器返回 ${response.status} ${response.statusText || ''}`.trim(), lastModified: null, size: null };
 	} catch (error) {
+		signal?.throwIfAborted();
 		return { ok: false, message: describeNetworkError(error, dirUrl), lastModified: null, size: null };
 	}
 	try {
-		const response = await webdavRequest('PROPFIND', fileUrl, target, undefined, { depth: '0' });
+		const response = await webdavRequest('PROPFIND', fileUrl, target, undefined, { depth: '0' }, signal);
 		if (response.status === 207 || response.status === 200) {
-			const text = await response.text();
+			const text = await readWebdavProperties(response, signal);
 			const modified = propfindValue(text, 'getlastmodified');
 			const length = propfindValue(text, 'getcontentlength');
 			return {
@@ -112,14 +114,16 @@ export async function testWebdavConnection(target: WebdavTarget): Promise<CloudC
 				size: length !== null && Number.isFinite(Number(length)) ? Number(length) : null,
 			};
 		}
-		void response.body?.cancel().catch(() => {});
+		discardResponse(response);
+		signal?.throwIfAborted();
 		if (response.status === 404) {
 			return { ok: true, message: directoryReachable ? '连接成功，云端暂无备份' : '连接成功（目录尚未创建，上传时自动建立），云端暂无备份', lastModified: null, size: null };
 		}
 		if (response.status === 401 || response.status === 403) return { ok: false, message: '认证失败：用户名或密码不正确，或无访问权限', lastModified: null, size: null };
 		return { ok: false, message: `服务器返回 ${response.status} ${response.statusText || ''}`.trim(), lastModified: null, size: null };
 	} catch (error) {
-		return { ok: false, message: describeNetworkError(error, fileUrl), lastModified: null, size: null };
+		signal?.throwIfAborted();
+		return { ok: false, message: error instanceof CloudResponseTooLarge ? error.message : describeNetworkError(error, fileUrl), lastModified: null, size: null };
 	}
 }
 
@@ -143,7 +147,7 @@ export async function webdavUpload(target: WebdavTarget, bytes: Uint8Array, sign
 		current = `${current}/${encodeSegment(segment)}`;
 		try {
 			const response = await webdavRequest('MKCOL', `${current}/`, target, undefined, {}, signal);
-			void response.body?.cancel().catch(() => {});
+			discardResponse(response);
 			// 201 created, 200/405 already exists; anything else fails only if
 			// the same status repeats on the PUT below.
 			if (!(response.status === 201 || response.status === 200 || response.status === 405 || response.status === 301 || response.status === 302)) {
@@ -157,11 +161,10 @@ export async function webdavUpload(target: WebdavTarget, bytes: Uint8Array, sign
 	}
 	try {
 		const response = await webdavRequest('PUT', fileUrl, target, bytes, { 'content-type': 'application/json' }, signal);
+		discardResponse(response);
 		if (!(response.status >= 200 && response.status < 300)) {
-			void response.body?.cancel().catch(() => {});
 			throw new Error(`上传失败：服务器返回 ${response.status} ${response.statusText || ''}`.trim());
 		}
-		try { await response.arrayBuffer(); } catch { /* body is irrelevant */ }
 		signal?.throwIfAborted();
 		return { lastModified: response.headers.get('last-modified') };
 	} catch (error) {
@@ -172,17 +175,22 @@ export async function webdavUpload(target: WebdavTarget, bytes: Uint8Array, sign
 }
 
 /** Returns null when the remote backup does not exist yet. */
-export async function webdavDownload(target: WebdavTarget): Promise<{ bytes: Uint8Array; lastModified: string | null } | null> {
+export async function webdavDownload(target: WebdavTarget, signal?: AbortSignal): Promise<{ bytes: Uint8Array; lastModified: string | null } | null> {
 	const { fileUrl } = webdavUrls(target);
 	let response: Response;
 	try {
-		response = await webdavRequest('GET', fileUrl, target);
+		response = await webdavRequest('GET', fileUrl, target, undefined, {}, signal);
 	} catch (error) {
+		signal?.throwIfAborted();
 		throw new Error(`${describeNetworkError(error, fileUrl)}（下载时）`);
 	}
-	if (response.status === 404) { void response.body?.cancel().catch(() => {}); return null; }
-	if (response.status === 401 || response.status === 403) { void response.body?.cancel().catch(() => {}); throw new Error('认证失败：用户名或密码不正确，或无访问权限'); }
-	if (!(response.status >= 200 && response.status < 300)) { void response.body?.cancel().catch(() => {}); throw new Error(`下载失败：服务器返回 ${response.status} ${response.statusText || ''}`.trim()); }
-	const bytes = await readBackupResponse(response);
+	if (!response.ok) {
+		discardResponse(response);
+		signal?.throwIfAborted();
+		if (response.status === 404) return null;
+		if (response.status === 401 || response.status === 403) throw new Error('认证失败：用户名或密码不正确，或无访问权限');
+		throw new Error(`下载失败：服务器返回 ${response.status} ${response.statusText || ''}`.trim());
+	}
+	const bytes = await readBackupResponse(response, signal);
 	return { bytes, lastModified: response.headers.get('last-modified') };
 }

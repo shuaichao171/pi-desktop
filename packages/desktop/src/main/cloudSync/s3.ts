@@ -5,7 +5,7 @@
 
 import { createHash, createHmac } from 'node:crypto';
 import { recordCloudRequest } from './requestLog.ts';
-import { httpDateToIso, readBackupResponse } from './responseBody.ts';
+import { discardResponse, httpDateToIso, readBackupResponse } from './responseBody.ts';
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const EMPTY_PAYLOAD_SHA256 = createHash('sha256').update('').digest('hex');
@@ -130,11 +130,16 @@ function authFailure(status: number, verb: string): CloudConnectionTest | null {
 }
 
 /** HEAD the backup object, then probe the bucket to separate "no backup" from "no bucket". */
-export async function testS3Connection(target: S3Target): Promise<CloudConnectionTest> {
+export async function testS3Connection(target: S3Target, signal?: AbortSignal): Promise<CloudConnectionTest> {
 	const { objectUrl, bucketUrl } = targetUrls(target);
 	let head: Response;
-	try { head = await s3Request(objectUrl, target, 'HEAD'); }
-	catch (error) { return { ok: false, message: describeNetworkError(error, objectUrl), lastModified: null, size: null }; }
+	try { head = await s3Request(objectUrl, target, 'HEAD', undefined, undefined, signal); }
+	catch (error) {
+		signal?.throwIfAborted();
+		return { ok: false, message: describeNetworkError(error, objectUrl), lastModified: null, size: null };
+	}
+	discardResponse(head);
+	signal?.throwIfAborted();
 	const authError = authFailure(head.status, '读取对象');
 	if (authError) return authError;
 	if (head.status === 200 || head.status === 204) {
@@ -154,7 +159,9 @@ export async function testS3Connection(target: S3Target): Promise<CloudConnectio
 	probe.searchParams.set('list-type', '2');
 	probe.searchParams.set('max-keys', '1');
 	try {
-		const response = await s3Request(probe, target, 'GET');
+		const response = await s3Request(probe, target, 'GET', undefined, undefined, signal);
+		discardResponse(response);
+		signal?.throwIfAborted();
 		if (response.status === 200) return { ok: true, message: '连接成功，云端暂无备份', lastModified: null, size: null };
 		const denied = authFailure(response.status, '列举对象');
 		if (denied && response.status === 403) return { ok: true, message: '连接成功（无列举权限），云端暂无备份或不可见', lastModified: null, size: null };
@@ -162,6 +169,7 @@ export async function testS3Connection(target: S3Target): Promise<CloudConnectio
 		if (response.status === 404) return { ok: false, message: `存储桶不存在或无访问权限：${target.bucket}`, lastModified: null, size: null };
 		return { ok: false, message: `服务返回 ${response.status} ${response.statusText || ''}`.trim(), lastModified: null, size: null };
 	} catch (error) {
+		signal?.throwIfAborted();
 		return { ok: false, message: describeNetworkError(error, probe), lastModified: null, size: null };
 	}
 }
@@ -175,24 +183,31 @@ export async function s3Upload(target: S3Target, bytes: Uint8Array, signal?: Abo
 		signal?.throwIfAborted();
 		throw new Error(`${describeNetworkError(error, objectUrl)}（上传时）`);
 	}
+	discardResponse(response);
+	signal?.throwIfAborted();
 	if (!(response.status >= 200 && response.status < 300)) {
 		const authError = authFailure(response.status, '上传对象');
 		throw new Error(authError ? authError.message : `上传失败：服务返回 ${response.status} ${response.statusText || ''}`.trim());
 	}
-	try { await response.arrayBuffer(); } catch { /* body is irrelevant */ }
-	signal?.throwIfAborted();
 	return { lastModified: response.headers.get('last-modified') };
 }
 
 /** Returns null when the remote backup does not exist yet. */
-export async function s3Download(target: S3Target): Promise<{ bytes: Uint8Array; lastModified: string | null } | null> {
+export async function s3Download(target: S3Target, signal?: AbortSignal): Promise<{ bytes: Uint8Array; lastModified: string | null } | null> {
 	const { objectUrl } = targetUrls(target);
 	let response: Response;
-	try { response = await s3Request(objectUrl, target, 'GET'); }
-	catch (error) { throw new Error(`${describeNetworkError(error, objectUrl)}（下载时）`); }
-	if (response.status === 404) return null;
-	const authError = authFailure(response.status, '读取对象');
-	if (authError) throw new Error(authError.message);
-	if (!(response.status >= 200 && response.status < 300)) throw new Error(`下载失败：服务返回 ${response.status} ${response.statusText || ''}`.trim());
-	return { bytes: await readBackupResponse(response), lastModified: response.headers.get('last-modified') };
+	try { response = await s3Request(objectUrl, target, 'GET', undefined, undefined, signal); }
+	catch (error) {
+		signal?.throwIfAborted();
+		throw new Error(`${describeNetworkError(error, objectUrl)}（下载时）`);
+	}
+	if (!response.ok) {
+		discardResponse(response);
+		signal?.throwIfAborted();
+		if (response.status === 404) return null;
+		const authError = authFailure(response.status, '读取对象');
+		if (authError) throw new Error(authError.message);
+		throw new Error(`下载失败：服务返回 ${response.status} ${response.statusText || ''}`.trim());
+	}
+	return { bytes: await readBackupResponse(response, signal), lastModified: response.headers.get('last-modified') };
 }
