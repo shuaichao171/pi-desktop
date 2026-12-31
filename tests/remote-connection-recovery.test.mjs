@@ -2,6 +2,125 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { RemoteConnectionClient } from '../packages/shared/src/remoteClient.ts';
 
+const nextTurn = () => new Promise(setImmediate);
+function pendingHandshake(t, callbacks = {}, fetchTicket) {
+  const descriptor = { environmentId: 'desk', protocolVersion: 1, directEndpoints: [] };
+  const route = { kind: 'lan', httpBaseUrl: 'https://one.test', wsBaseUrl: 'wss://one.test' };
+  const env = { environmentId: 'desk', accessToken: 'fixture', role: 'full', scopes: [], routes: [route] };
+  const sockets = [];
+  const client = new RemoteConnectionClient({
+    async fetch(url, init) {
+      const ticket = url.endsWith('/websocket-ticket');
+      if (ticket && fetchTicket) return fetchTicket(init.signal);
+      return { ok: true, status: 200, json: async () => ticket ? { ticket: 'test' } : descriptor };
+    },
+    createWebSocket() {
+      const socket = {
+        readyState: 1, send() {}, close() { this.readyState = 3; },
+        push(message) { this.onmessage?.({ data: JSON.stringify(message) }); },
+        hello() { this.push({ type: 'hello', environmentId: 'desk', role: 'full', scopes: [], descriptor, snapshot: { sequence: 0 } }); },
+      };
+      sockets.push(socket);
+      return socket;
+    },
+  }, callbacks);
+  t.after(() => client.disconnect());
+  return { client, route, env, sockets };
+}
+
+test('disconnect immediately aborts a stalled ticket on an ordinary connection', async t => {
+  let aborted = 0;
+  const { client, env } = pendingHandshake(t, {}, signal => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => { aborted++; reject(new Error('aborted')); }, { once: true });
+  }));
+  for (let i = 0; i < 12; i++) {
+    client.connect(env);
+    await nextTurn();
+    client.disconnect();
+  }
+  await nextTurn();
+  assert.equal(aborted, 12);
+  assert.equal(client.getState().phase, 'disconnected');
+});
+
+test('disconnect clears the initial snapshot deadline and ignores late messages', async t => {
+  const timers = new Set();
+  const schedule = globalThis.setTimeout, clear = globalThis.clearTimeout;
+  t.mock.method(globalThis, 'setTimeout', (...args) => {
+    const timer = schedule(...args);
+    timers.add(timer);
+    return timer;
+  });
+  t.mock.method(globalThis, 'clearTimeout', timer => { timers.delete(timer); clear(timer); });
+  t.after(() => { for (const timer of timers) clear(timer); });
+  const delivered = [];
+  const { client, env, sockets } = pendingHandshake(t, { onEvent: event => delivered.push(event) });
+  for (let i = 0; i < 12; i++) {
+    client.connect(env);
+    await nextTurn();
+    const socket = sockets.at(-1);
+    socket.push({ type: 'event', channel: 'extension-dialog-closed', payload: { id: 'old' } });
+    const late = socket.onmessage;
+    client.disconnect();
+    late({ data: JSON.stringify({ type: 'event', channel: 'extension-dialog-closed', payload: { id: 'late' } }) });
+    assert.equal(timers.size, 0);
+  }
+  assert.deepEqual(delivered, []);
+});
+
+test('a WebSocket error and close in the same turn still try the next route once', async t => {
+  const { client, env, sockets, route } = pendingHandshake(t);
+  client.connect({ ...env, routes: [route, { ...route, httpBaseUrl: 'https://two.test', wsBaseUrl: 'wss://two.test' }] });
+  await nextTurn();
+  sockets[0].onerror();
+  sockets[0].onclose({ code: 1006 });
+  await nextTurn();
+  assert.equal(sockets.length, 2);
+  sockets[1].hello();
+  assert.equal(client.getState().phase, 'connected');
+});
+
+test('a disconnect from a reconnect notification cancels its scheduled retry', async t => {
+  const { client, env, sockets } = pendingHandshake(t, {
+    onStateChange: state => { if (state.phase === 'reconnecting') client.disconnect(); },
+  });
+  client.connect(env);
+  await nextTurn();
+  sockets[0].hello();
+  sockets[0].onclose({ code: 1006 });
+  assert.equal(client.getState().phase, 'disconnected');
+  assert.equal(client.reconnectTimer, null);
+});
+
+test('a session revocation wins over a simultaneous handshake error', async t => {
+  const { client, env, sockets, route } = pendingHandshake(t);
+  client.connect({ ...env, routes: [route, { ...route, httpBaseUrl: 'https://two.test', wsBaseUrl: 'wss://two.test' }] });
+  await nextTurn();
+  sockets[0].onerror();
+  sockets[0].onclose({ code: 4401 });
+  await nextTurn();
+  assert.equal(sockets.length, 1);
+  assert.equal(client.getState().phase, 'auth-error');
+});
+
+for (const where of ['environment', 'state', 'hello']) test(`disconnect from the ${where} callback stops hello and buffered delivery`, async t => {
+  const calls = [];
+  const { client, env, sockets } = pendingHandshake(t, {
+    onEnvironmentUpdated: () => { if (where === 'environment') client.disconnect(); },
+    onStateChange: state => { if (state.phase === 'connected' && where === 'state') client.disconnect(); },
+    onHello: () => { calls.push('hello'); if (where === 'hello') client.disconnect(); },
+    onEvent: () => calls.push('event'),
+  });
+  client.connect(env);
+  await nextTurn();
+  sockets[0].push({ type: 'event', channel: 'extension-dialog-closed', payload: { id: 'old' } });
+  sockets[0].hello();
+  await nextTurn();
+  assert.equal(client.getState().phase, 'disconnected');
+  assert.deepEqual(calls, where === 'hello' ? ['hello'] : []);
+  assert.equal(client.heartbeatTimer, null);
+});
+
 async function connectedClient(t, { beforeLanDescriptor } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000 });
   const descriptor = { environmentId: 'desktop', protocolVersion: 1, directEndpoints: [] };

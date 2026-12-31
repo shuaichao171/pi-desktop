@@ -693,6 +693,7 @@ export class RemoteConnectionClient {
     this.disconnect();
     this.env = env;
     this.desired = true;
+    const generation = ++this.connectGeneration;
     this.setState({
       phase: 'connecting',
       environmentId: env.environmentId,
@@ -703,7 +704,7 @@ export class RemoteConnectionClient {
       error: null,
       attempt: 1,
     });
-    void this.runConnectAttempt(++this.connectGeneration);
+    void this.runConnectAttempt(generation);
   }
 
   disconnect(): void {
@@ -768,8 +769,9 @@ export class RemoteConnectionClient {
     this.clearTimers();
     this.teardownSocket(4000, 'connection probe timeout');
     this.rejectAllPending(new Error('Connection lost; reconnecting'));
+    const retry = ++this.connectGeneration;
     this.setState({ ...this.state, phase: 'reconnecting', activeRoute: null, error: 'Connection probe timed out', attempt: 1 });
-    void this.runConnectAttempt(++this.connectGeneration);
+    void this.runConnectAttempt(retry);
   }
 
   private probeConnection(socket: WebSocketLike, generation: number): Promise<boolean> {
@@ -883,13 +885,23 @@ export class RemoteConnectionClient {
 
   private teardownSocket(code?: number, reason?: string): void {
     this.closeHandoff();
+    this.releasePrimary(code, reason);
+    this.recoveryDeadline = 0;
+    this.recoveryGeneration = undefined;
+    this.recoveryNeedsProbe = false;
+  }
+
+  private releasePrimary(code?: number, reason?: string): void {
     const active = this.socket;
     const transport = this.routeTransport;
     this.socket = null;
     this.routeTransport = null;
-    this.recoveryDeadline = 0;
-    this.recoveryGeneration = undefined;
-    this.recoveryNeedsProbe = false;
+    // A promoted peer owns both its socket and its route-specific transport.
+    if (this.primaryPeer) {
+      this.primaryPeer.close();
+      this.primaryPeer = null;
+      return;
+    }
     if (active) {
       active.onopen = null;
       active.onmessage = null;
@@ -930,7 +942,8 @@ export class RemoteConnectionClient {
           ...(hasPreferences ? { 'content-type': 'application/json' } : {}),
         },
         ...(hasPreferences ? { body: JSON.stringify(preferences) } : {}),
-        ...(this.env?.directory ? { redirect: 'error' as const, maxResponseBytes: 4_096, signal: this.connectAbort?.signal } : {}),
+        signal: this.connectAbort?.signal,
+        ...(this.env?.directory ? { redirect: 'error' as const, maxResponseBytes: 4_096 } : {}),
       },
       8_000,
       async (response) => {
@@ -967,11 +980,27 @@ export class RemoteConnectionClient {
     this.socket = socket;
 
     await new Promise<void>((resolve, reject) => {
-      let settled = false;
+      const signal = this.connectAbort?.signal;
+      let phase: 'waiting' | 'failed' | 'active' = 'waiting';
       const preHelloEvents: RemoteWsPushEvent[] = [];
       const helloStartedAt = Date.now();
+      const current = () => generation === this.connectGeneration && this.socket === socket;
+      const cancel = () => finish(new Error('WebSocket handshake cancelled'));
+      const finish = (error?: Error) => {
+        if (phase !== 'waiting') return;
+        clearTimeout(openTimeout);
+        signal?.removeEventListener('abort', cancel);
+        if (error) {
+          phase = 'failed';
+          preHelloEvents.length = 0;
+          reject(error);
+        } else {
+          phase = 'active';
+          resolve();
+        }
+      };
       const checkHelloTimeout = () => {
-        if (settled) return;
+        if (phase !== 'waiting') return;
         const lastProgress = socket.lastReceiveProgressAt;
         if ((route.kind === 'webrtc' || route.kind === 'relay') && generation === this.connectGeneration && lastProgress !== undefined) {
           const deadline = Math.min(
@@ -984,15 +1013,16 @@ export class RemoteConnectionClient {
             return;
           }
         }
-        settled = true;
         const transferLimit = (route.kind === 'webrtc' || route.kind === 'relay') && Date.now() - helloStartedAt >= WEBRTC_HELLO_MAX_TRANSFER_MS;
-        reject(new Error(transferLimit ? 'WebSocket handshake timed out: initial transfer exceeded 120 seconds'
+        finish(new Error(transferLimit ? 'WebSocket handshake timed out: initial transfer exceeded 120 seconds'
           : 'WebSocket handshake timed out: no initial data progress for 10 seconds'));
       };
       let openTimeout = setTimeout(checkHelloTimeout, WS_HELLO_IDLE_TIMEOUT_MS);
+      signal?.addEventListener('abort', cancel, { once: true });
+      if (signal?.aborted) return cancel();
 
       socket.onmessage = (event) => {
-        if (generation !== this.connectGeneration || this.socket !== socket) return;
+        if (!current() || phase === 'failed') return;
         const raw = typeof event.data === 'string' ? event.data : String(event.data ?? '');
         let msg: RemoteWsServerMessage;
         try {
@@ -1000,20 +1030,19 @@ export class RemoteConnectionClient {
         } catch {
           return;
         }
+        if (!msg || typeof msg !== 'object') return;
         if (msg.type === 'hello') {
-          if (!settled) {
+          if (phase === 'waiting') {
             if (msg.environmentId !== env.environmentId || msg.descriptor?.environmentId !== env.environmentId ||
                 (env.sessionId && msg.sessionId !== env.sessionId)) {
-              settled = true;
-              clearTimeout(openTimeout);
-              reject(new Error('Desktop session identity mismatch'));
+              finish(new Error('Desktop session identity mismatch'));
               return;
             }
-            settled = true;
-            clearTimeout(openTimeout);
+            finish();
             const path = socket.webRtcPath;
             this.onHelloReceived(env, path ? { ...route, label: path === 'relay' ? 'WebRTC · TURN' : 'WebRTC · P2P' } : route, msg);
             for (const buffered of preHelloEvents) {
+              if (!current()) break;
               if (
                 buffered.channel === 'agent-event' &&
                 buffered.payload.sequence <= msg.snapshot.sequence
@@ -1023,11 +1052,10 @@ export class RemoteConnectionClient {
               this.handleSocketMessage({ type: 'event', ...buffered });
             }
             preHelloEvents.length = 0;
-            resolve();
           }
           return;
         }
-        if (!settled) {
+        if (phase === 'waiting') {
           if (msg.type === 'event' && preHelloEvents.length < 500) {
             const { type: _type, ...pushEvent } = msg;
             preHelloEvents.push(pushEvent as RemoteWsPushEvent);
@@ -1038,26 +1066,20 @@ export class RemoteConnectionClient {
       };
 
       socket.onerror = () => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(openTimeout);
-          reject(new Error('WebSocket connection error'));
-        }
+        if (phase === 'waiting') finish(new Error('WebSocket connection error'));
       };
 
       socket.onclose = (closeEvent) => {
+        if (!current()) return;
         const code = closeEvent?.code ?? 1006;
-        if (!settled) {
-          settled = true;
-          clearTimeout(openTimeout);
-          if (code === 4401) {
-            reject(new RemoteAuthRevokedError('Session revoked by desktop'));
-          } else {
-            reject(new Error(closeEvent?.reason || `WebSocket closed before hello (${code})`));
-          }
+        if (phase === 'waiting') {
+          finish(code === 4401 ? new RemoteAuthRevokedError('Session revoked by desktop')
+            : new Error(closeEvent?.reason || `WebSocket closed before hello (${code})`));
           return;
         }
-        if (generation !== this.connectGeneration || this.socket !== socket) return;
+        // Some transports report error and close back-to-back. The failed
+        // handshake already owns route fallback, unless access was revoked.
+        if (phase === 'failed' && code !== 4401) return;
         this.handleLiveSocketClose(code, closeEvent?.reason);
       };
     });
@@ -1121,6 +1143,7 @@ export class RemoteConnectionClient {
     hello: Extract<RemoteWsServerMessage, { type: 'hello' }>,
     notifySnapshot = true,
   ): void {
+    const socket = this.socket;
     this.lastPongAt = Date.now();
     this.lastEventSequence = hello.snapshot.sequence;
     this.streamBusy = hello.snapshot.status === 'busy';
@@ -1138,6 +1161,7 @@ export class RemoteConnectionClient {
     };
     this.env = updatedEnv;
     this.callbacks.onEnvironmentUpdated?.(updatedEnv);
+    if (this.socket !== socket) return;
     this.setState({
       phase: 'connected',
       environmentId: hello.environmentId,
@@ -1148,16 +1172,19 @@ export class RemoteConnectionClient {
       error: null,
       attempt: 0,
     });
+    if (this.socket !== socket) return;
     this.startLiveTimers();
     if (notifySnapshot) this.callbacks.onHello?.(hello);
   }
 
   private handleSocketMessage(msg: RemoteWsServerMessage): void {
-    const path = this.socket?.webRtcPath;
+    const socket = this.socket;
+    const path = socket?.webRtcPath;
     const active = this.state.activeRoute;
     if (active?.kind === 'webrtc' && path) {
       const label = path === 'relay' ? 'WebRTC · TURN' : 'WebRTC · P2P';
       if (label !== active.label) this.setState({ ...this.state, activeRoute: { ...active, label } });
+      if (socket !== this.socket) return;
     }
     if (msg.type === 'pong') {
       this.lastPongAt = Date.now();
@@ -1191,6 +1218,7 @@ export class RemoteConnectionClient {
         const merged = mergeLearnedRemoteRoutes(this.env, msg.payload.directEndpoints);
         this.env = { ...this.env, routes: this.env.directory ? directoryRemoteRoutes({ ...this.env, routes: merged }) : merged };
         this.callbacks.onEnvironmentUpdated?.(this.env);
+        if (socket !== this.socket) return;
       }
       this.callbacks.onEvent?.(msg);
     }
@@ -1202,6 +1230,7 @@ export class RemoteConnectionClient {
       return;
     }
     this.clearTimers();
+    this.connectAbort?.abort();
     this.teardownSocket();
     this.rejectAllPending(new Error(`Connection closed (${code})`));
     if (!this.desired) return;
@@ -1225,6 +1254,11 @@ export class RemoteConnectionClient {
     // Native timers may overflow an invalid runtime result into an immediate retry.
     const delay = Number.isSafeInteger(jittered) && jittered >= baseDelay * 0.65 && jittered <= baseDelay
       ? jittered : baseDelay;
+    const generation = ++this.connectGeneration;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.runConnectAttempt(generation);
+    }, delay);
     this.setState({
       ...this.state,
       phase: 'reconnecting',
@@ -1232,11 +1266,6 @@ export class RemoteConnectionClient {
       error: reason,
       attempt: nextAttempt,
     });
-    const generation = ++this.connectGeneration;
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      void this.runConnectAttempt(generation);
-    }, delay);
   }
 
   private isWebRtcRecovering(): boolean {
@@ -1299,8 +1328,7 @@ export class RemoteConnectionClient {
   private closeHandoff(): void {
     this.handoffEpoch++;
     this.auxiliary?.close();
-    this.primaryPeer?.close();
-    this.auxiliary = this.primaryPeer = null;
+    this.auxiliary = null;
     this.auxiliaryReadyAt = 0;
     this.handoffRunning = false;
     this.recoveringRelay = false;
@@ -1354,7 +1382,7 @@ export class RemoteConnectionClient {
         peer = this.createHandoffPeer(route, this.transport.forRoute(route));
         this.auxiliary = peer;
         const descriptor = await fetchEnvironmentDescriptor(peer.transport, route.httpBaseUrl,
-          route.kind === 'webrtc' ? WEBRTC_CONNECT_TIMEOUT_MS : RELAY_CONNECT_TIMEOUT_MS);
+          route.kind === 'webrtc' ? WEBRTC_CONNECT_TIMEOUT_MS : RELAY_CONNECT_TIMEOUT_MS, false, this.connectAbort?.signal);
         if (epoch !== this.handoffEpoch || peer.closed) return;
         if (descriptor.environmentId !== env.environmentId || descriptor.capabilities?.transportHandoff !== 'standby-v1') {
           throw new Error('Desktop does not support authenticated handoff');
@@ -1450,6 +1478,7 @@ export class RemoteConnectionClient {
     const path = peer.socket?.webRtcPath;
     const route = path ? { ...peer.route, label: path === 'direct' ? 'WebRTC · P2P' : 'WebRTC · TURN' } : peer.route;
     this.onHelloReceived(this.env!, route, hello, notifySnapshot);
+    if (peer.closed || this.primaryPeer !== peer) return;
     if (!notifySnapshot) this.callbacks.onHandoff?.(hello);
     peer.commit(hello.snapshot.sequence);
   }
@@ -1461,17 +1490,7 @@ export class RemoteConnectionClient {
     this.recoveringRelay = true;
     const epoch = this.handoffEpoch;
     this.clearTimers();
-    const failed = this.socket;
-    const failedTransport = this.routeTransport;
-    this.socket = null;
-    this.routeTransport = null;
-    this.primaryPeer?.close();
-    this.primaryPeer = null;
-    if (failed) {
-      failed.onmessage = failed.onclose = failed.onerror = failed.onopen = null;
-      try { failed.close(); } catch { /* Network already lost. */ }
-    }
-    if (failedTransport !== this.transport) failedTransport?.dispose?.();
+    this.releasePrimary();
     // Never resend a command with an unknown outcome after a failed transport.
     this.rejectAllPending(new Error('Connection lost; command outcome may be unknown. Not retried.'));
     this.setState({ ...this.state, phase: 'reconnecting', activeRoute: null, error: null });
@@ -1513,6 +1532,7 @@ export class RemoteConnectionClient {
       && this.state.phase === 'connected' && activity === this.activityVersion
       && !this.isWebRtcRecovering() && this.handoffIsIdle();
     if (!env || !active || !source || !canSwitch()) return;
+    const signal = this.connectAbort?.signal;
     this.checkingBetterRoute = true;
     try {
       const sorted = env.directory ? directoryRemoteRoutes(env) : sortRemoteRoutes(env.routes);
@@ -1526,8 +1546,8 @@ export class RemoteConnectionClient {
           const transport = this.transport.forRoute?.(candidate) ?? this.transport;
           const descriptor = await (async () => {
             if (env.directory) await verifyRemoteDirectoryHost({ fetch: (url, init) => transport.fetch(url, init),
-              randomBytes: this.transport.randomBytes }, env.directory, env.environmentId, candidate.httpBaseUrl);
-            return fetchEnvironmentDescriptor(transport, candidate.httpBaseUrl, 2_000, Boolean(env.directory));
+              randomBytes: this.transport.randomBytes }, env.directory, env.environmentId, candidate.httpBaseUrl, signal);
+            return fetchEnvironmentDescriptor(transport, candidate.httpBaseUrl, 2_000, Boolean(env.directory), signal);
           })().finally(() => {
             if (transport !== this.transport) transport.dispose?.();
           });
@@ -1536,13 +1556,14 @@ export class RemoteConnectionClient {
             // Faster route is reachable (e.g. phone returned to home Wi-Fi) — switch over!
             this.clearTimers();
             this.teardownSocket(1000, 'switching to faster route');
+            const retry = ++this.connectGeneration;
             this.setState({
               ...this.state,
               phase: 'reconnecting',
               activeRoute: null,
               error: null,
             });
-            void this.runConnectAttempt(++this.connectGeneration);
+            void this.runConnectAttempt(retry);
             return;
           }
         } catch {

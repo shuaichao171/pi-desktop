@@ -145,6 +145,17 @@ test('hybrid connect becomes usable on WSS before preparing P2P, then changes ro
   assert.equal(h.hellos.length, 1, 'proactive handoff preserves the current UI and its already-loaded reading history');
 });
 
+test('a promoted route and its standby are each disposed exactly once', async t => {
+  const h = await harness(t);
+  await h.promote();
+  h.client.disconnect();
+  h.client.disconnect();
+  for (const item of [h.rtc, h.relay]) {
+    assert.equal(item.disposed, 1);
+    assert.equal(item.socket.closes.length, 1);
+  }
+});
+
 test('busy streaming and an outstanding RPC each postpone P2P promotion without cancelling work', async (t) => {
   const h = await harness(t, { busy: true });
   await h.tick();
