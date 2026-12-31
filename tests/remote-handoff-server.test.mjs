@@ -46,7 +46,7 @@ const postJson = (url, body, token) => new Promise((resolve, reject) => {
   req.end(JSON.stringify(body));
 });
 
-async function fixture(t) {
+async function fixture(t, snapshotRpc) {
   const directory = mkdtempSync(join(tmpdir(), 'remote-handoff-test-'));
   const { RemoteAuthStore } = await import('../packages/desktop/src/main/remote/authStore.ts');
   const { createRemoteServer } = await import('../packages/desktop/src/main/remote/remoteServer.ts');
@@ -61,7 +61,7 @@ async function fixture(t) {
     authStore: auth, getDescriptor: () => descriptor,
     getInitialSnapshot: () => { snapshotCalls++; return snapshots.shift()?.promise ?? Promise.resolve(snapshot); },
     getPendingDialogs: () => dialogs,
-    handlers: { 'agent.getSnapshot': () => { rpcCalls++; return snapshot; } },
+    handlers: { 'agent.getSnapshot': () => { rpcCalls++; return snapshotRpc ? snapshotRpc(rpcCalls) : snapshot; } },
   });
   t.after(async () => {
     for (const socket of sockets) socket.terminate();
@@ -229,6 +229,53 @@ test('activation queue overflow closes the candidate instead of silently droppin
   assert.equal((await c.closed()).code, 1008);
   pending.resolve(f.snapshot);
   assert.equal(c.messages.some(message => message.type === 'hello'), false);
+});
+
+test('a delayed initial snapshot bounds large pending events even below the count limit', async t => {
+  const f = await fixture(t);
+  const pending = f.delaySnapshot();
+  t.after(() => pending.resolve(f.snapshot));
+  const c = await f.connect({});
+  await waitFor(() => f.snapshotCalls === 1);
+  const text = 'x'.repeat(1024 * 1024);
+  for (let sequence = 1; sequence <= 17; sequence++) f.server.broadcastEvent({
+    channel: 'agent-event', payload: { sequence, event: { type: 'assistant-delta', id: 'a', delta: text } },
+  });
+  assert.equal(f.server.activeSocketCount(), 0);
+  assert.equal((await c.closed()).code, 1008);
+  assert.equal(c.messages.length, 0);
+});
+
+test('an unserializable RPC result fails only that request and the next request can finish', async t => {
+  const f = await fixture(t, n => n === 1 ? { count: 1n } : { sequence: 2 });
+  const c = await f.connect({});
+  await c.next(message => message.type === 'hello');
+  c.send({ type: 'rpc', id: 'bad', method: 'agent.getSnapshot' });
+  c.send({ type: 'rpc', id: 'next', method: 'agent.getSnapshot' });
+  const next = await c.next(message => message.type === 'rpc-result' && message.id === 'next');
+  assert.deepEqual(next.result, { sequence: 2 });
+  await f.barrier(c);
+  const failed = c.messages.find(message => message.type === 'rpc-result' && message.id === 'bad');
+  assert.equal(failed?.error?.code, 'internal');
+  assert.equal(f.server.activeSocketCount(), 1);
+});
+
+test('a failed broadcast requests a fresh snapshot without disturbing standby peers', async t => {
+  const f = await fixture(t);
+  const active = await f.connect({});
+  const standby = await f.connect();
+  await active.next(message => message.type === 'hello');
+  await standby.next(message => message.type === 'standby');
+  const event = { type: 'user-message', id: 'a', text: 'plain text' };
+  event.details = event;
+  assert.doesNotThrow(() => f.server.broadcastEvent({ channel: 'agent-event', payload: { sequence: 2, event } }));
+  assert.equal((await active.closed()).code, 1011);
+  await f.barrier(standby);
+  assert.equal(f.server.activeSocketCount(), 1);
+  standby.send({ type: 'delivery', id: 'recover', mode: 'active' });
+  await standby.next(message => message.type === 'hello');
+  f.broadcast(3);
+  await standby.next(message => message.type === 'event' && message.payload.sequence === 3);
 });
 
 test('legacy tickets retain their original hello and event flow and can later become standby', async (t) => {

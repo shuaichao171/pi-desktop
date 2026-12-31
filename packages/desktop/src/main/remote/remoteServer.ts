@@ -12,6 +12,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import {
+  PendingRemoteEvents,
   REMOTE_PROTOCOL_VERSION,
   REMOTE_RPC_REQUIRED_SCOPE,
   isRemoteMessageAttachmentRequest,
@@ -42,7 +43,6 @@ const HEARTBEAT_INTERVAL_MS = 25_000;
 const HEARTBEAT_STALE_MS = 70_000;
 const MAX_TOTAL_SOCKETS = 32;
 const MAX_SOCKETS_PER_SESSION = 6;
-const MAX_PRE_HELLO_EVENTS = 500;
 
 export type RemoteRpcHandlers = {
   [M in RemoteRpcMethod]: (
@@ -117,7 +117,7 @@ interface ConnectedSocketEntry {
   readonly historyMode?: RemoteHistoryMode;
   lastActivityAt: number;
   helloSent: boolean;
-  pendingEvents: string[];
+  readonly pendingEvents: PendingRemoteEvents<string>;
   deliveryState: 'standby' | 'activating' | 'active';
   deliveryGeneration: number;
 }
@@ -333,7 +333,7 @@ export async function createRemoteServer(
       ...(session.historyMode ? { historyMode: session.historyMode } : {}),
       lastActivityAt: Date.now(),
       helloSent: false,
-      pendingEvents: [],
+      pendingEvents: new PendingRemoteEvents<string>(),
       deliveryState: 'standby',
       deliveryGeneration: 0,
     };
@@ -364,7 +364,7 @@ export async function createRemoteServer(
 
     ws.onClose(() => {
       entry.deliveryGeneration += 1;
-      entry.pendingEvents = [];
+      entry.pendingEvents.drain();
       if (connectedSockets.delete(entry)) {
         deps.authStore.markDisconnected(session.sessionId);
       }
@@ -374,7 +374,7 @@ export async function createRemoteServer(
       entry.deliveryGeneration += 1;
       entry.deliveryState = 'standby';
       entry.helloSent = false;
-      entry.pendingEvents = [];
+      entry.pendingEvents.drain();
       sendServerMessage({
         type: 'standby',
         ...(id === undefined ? {} : { id }),
@@ -390,7 +390,7 @@ export async function createRemoteServer(
       const generation = ++entry.deliveryGeneration;
       entry.deliveryState = 'activating';
       entry.helloSent = false;
-      entry.pendingEvents = [];
+      entry.pendingEvents.drain();
       const current = () => ws.isOpen() && generation === entry.deliveryGeneration;
       void (async () => {
         const snapshot = await deps.getInitialSnapshot();
@@ -417,9 +417,7 @@ export async function createRemoteServer(
         })) return;
         entry.helloSent = true;
         entry.deliveryState = 'active';
-        const queued = entry.pendingEvents;
-        entry.pendingEvents = [];
-        for (const frame of queued) {
+        for (const frame of entry.pendingEvents.drain()) {
           if (!current() || !ws.sendText(frame)) break;
         }
       })().catch((error: unknown) => {
@@ -502,23 +500,20 @@ export async function createRemoteServer(
         auth: AuthenticatedRemoteSession,
       ) => Promise<unknown> | unknown;
 
+      const id = msg.id;
       void Promise.resolve()
         .then(() => handler(msg.params, session))
-        .then(
-          (result) => {
-            let projected = entry.attachmentMode && (method === 'agent.getSnapshot' || method === 'agent.getHistoryPage')
-              ? referenceRemoteTimelineAttachments(result as AgentSnapshot | UiHistoryPage) : result;
-            if (entry.historyMode && method === 'agent.getSnapshot') projected = recentRemoteHistory(projected as AgentSnapshot);
-            sendServerMessage({ type: 'rpc-result', id: msg.id, ok: true, result: projected });
-          },
-          (error: unknown) => {
-            sendRpcError(
-              msg.id,
-              'internal',
-              error instanceof Error ? error.message : String(error),
-            );
-          },
-        );
+        .then(result => {
+          if (!ws.isOpen()) return;
+          let projected = entry.attachmentMode && (method === 'agent.getSnapshot' || method === 'agent.getHistoryPage')
+            ? referenceRemoteTimelineAttachments(result as AgentSnapshot | UiHistoryPage) : result;
+          if (entry.historyMode && method === 'agent.getSnapshot') projected = recentRemoteHistory(projected as AgentSnapshot);
+          sendServerMessage({ type: 'rpc-result', id, ok: true, result: projected });
+        })
+        .catch((error: unknown) => {
+          // Projection and serialization can fail after the handler succeeds.
+          sendRpcError(id, 'internal', error instanceof Error ? error.message : String(error));
+        });
     });
 
     if (session.deliveryMode === 'standby-v1') sendStandby();
@@ -578,7 +573,7 @@ export async function createRemoteServer(
     bindHost: options.bindHost,
     broadcastEvent(event: RemoteWsPushEvent) {
       if (connectedSockets.size === 0) return;
-      const frames = new Map<string, string>();
+      const frames = new Map<string, string | null>();
       for (const entry of connectedSockets) {
         if (!entry.ws.isOpen()) continue;
         if (entry.deliveryState === 'standby') continue;
@@ -588,16 +583,25 @@ export async function createRemoteServer(
         const key = `${entry.attachmentMode ?? ''}:${entry.historyMode ?? ''}`;
         let frame = frames.get(key);
         if (frame === undefined) {
-          let projected = entry.attachmentMode ? referenceRemoteEventAttachments(event) : event;
-          if (entry.historyMode) projected = recentRemoteHistoryEvent(projected);
-          frame = JSON.stringify({ type: 'event', ...projected } satisfies RemoteWsServerMessage);
+          try {
+            let projected = entry.attachmentMode ? referenceRemoteEventAttachments(event) : event;
+            if (entry.historyMode) projected = recentRemoteHistoryEvent(projected);
+            frame = JSON.stringify({ type: 'event', ...projected } satisfies RemoteWsServerMessage);
+          } catch {
+            // Extension data may be cloneable over IPC but not serializable
+            // to JSON. Keep other representations and the desktop alive.
+            frame = null;
+          }
           frames.set(key, frame);
+        }
+        if (frame === null) {
+          entry.ws.close(1011, 'Event serialization failed');
+          continue;
         }
         if (!entry.helloSent) {
           // Dropping queued events silently would make the replacement snapshot
           // incomplete. Fail this candidate so the client keeps its live route.
-          if (entry.pendingEvents.length >= MAX_PRE_HELLO_EVENTS) entry.ws.close(1008, 'Snapshot event queue overflow');
-          else entry.pendingEvents.push(frame);
+          if (!entry.pendingEvents.tryPush(frame, frame.length)) entry.ws.close(1008, 'Snapshot event queue overflow');
           continue;
         }
         entry.ws.sendText(frame);

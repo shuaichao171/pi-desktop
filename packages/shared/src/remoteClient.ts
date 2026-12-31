@@ -13,6 +13,7 @@
  */
 
 import {
+  PendingRemoteEvents,
   REMOTE_PROTOCOL_VERSION,
   httpToWsUrl,
   parseRemotePairingUrl,
@@ -982,7 +983,7 @@ export class RemoteConnectionClient {
     await new Promise<void>((resolve, reject) => {
       const signal = this.connectAbort?.signal;
       let phase: 'waiting' | 'failed' | 'active' = 'waiting';
-      const preHelloEvents: RemoteWsPushEvent[] = [];
+      const preHelloEvents = new PendingRemoteEvents<Extract<RemoteWsServerMessage, { type: 'event' }>>();
       const helloStartedAt = Date.now();
       const current = () => generation === this.connectGeneration && this.socket === socket;
       const cancel = () => finish(new Error('WebSocket handshake cancelled'));
@@ -992,7 +993,7 @@ export class RemoteConnectionClient {
         signal?.removeEventListener('abort', cancel);
         if (error) {
           phase = 'failed';
-          preHelloEvents.length = 0;
+          preHelloEvents.drain();
           reject(error);
         } else {
           phase = 'active';
@@ -1041,7 +1042,7 @@ export class RemoteConnectionClient {
             finish();
             const path = socket.webRtcPath;
             this.onHelloReceived(env, path ? { ...route, label: path === 'relay' ? 'WebRTC · TURN' : 'WebRTC · P2P' } : route, msg);
-            for (const buffered of preHelloEvents) {
+            for (const buffered of preHelloEvents.drain()) {
               if (!current()) break;
               if (
                 buffered.channel === 'agent-event' &&
@@ -1049,16 +1050,14 @@ export class RemoteConnectionClient {
               ) {
                 continue;
               }
-              this.handleSocketMessage({ type: 'event', ...buffered });
+              this.handleSocketMessage(buffered);
             }
-            preHelloEvents.length = 0;
           }
           return;
         }
         if (phase === 'waiting') {
-          if (msg.type === 'event' && preHelloEvents.length < 500) {
-            const { type: _type, ...pushEvent } = msg;
-            preHelloEvents.push(pushEvent as RemoteWsPushEvent);
+          if (msg.type === 'event' && !preHelloEvents.tryPush(msg, raw.length)) {
+            finish(new Error('Initial snapshot event queue overflow'));
           }
           return;
         }

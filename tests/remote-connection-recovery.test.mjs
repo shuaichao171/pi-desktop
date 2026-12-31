@@ -103,6 +103,21 @@ test('a session revocation wins over a simultaneous handshake error', async t =>
   assert.equal(client.getState().phase, 'auth-error');
 });
 
+test('the client never accepts a partial stream after overflowing the initial event buffer', async t => {
+  const received = [];
+  const { client, env, sockets } = pendingHandshake(t, { onEvent: event => received.push(event) });
+  client.connect(env);
+  await nextTurn();
+  for (let i = 0; i <= 500; i++) {
+    sockets[0].push({ type: 'event', channel: 'extension-dialog-closed', payload: { id: String(i) } });
+  }
+  sockets[0].hello();
+  await nextTurn();
+  assert.equal(sockets[0].readyState, 3);
+  assert.equal(client.getState().phase, 'reconnecting');
+  assert.equal(received.length, 0);
+});
+
 for (const where of ['environment', 'state', 'hello']) test(`disconnect from the ${where} callback stops hello and buffered delivery`, async t => {
   const calls = [];
   const { client, env, sockets } = pendingHandshake(t, {

@@ -1,10 +1,9 @@
 /** A separately authenticated socket, prepared before replacing the live route. */
-import type { RemoteWsServerMessage } from './remoteAccess.ts';
+import { PendingRemoteEvents, type RemoteWsServerMessage } from './remoteAccess.ts';
 import type { RemoteClientTransport, SavedRemoteRoute, WebSocketLike } from './remoteClient.ts';
 
 export type RemoteHello = Extract<RemoteWsServerMessage, { type: 'hello' }>;
 const CONTROL_TIMEOUT_MS = 8_000;
-const MAX_BUFFERED_EVENTS = 500;
 
 export class RemoteStandbyConnection {
   readonly route: SavedRemoteRoute;
@@ -23,7 +22,7 @@ export class RemoteStandbyConnection {
   private mode: 'active' | 'standby' | 'opening' = 'opening';
   private standbyTransition: Promise<void> | null = null;
   private activationTransition: Promise<RemoteHello> | null = null;
-  private buffered: RemoteWsServerMessage[] = [];
+  private readonly buffered = new PendingRemoteEvents<RemoteWsServerMessage>();
   private control: {
     id?: string; mode: 'active' | 'standby';
     resolve: (hello?: RemoteHello) => void; reject: (error: Error) => void;
@@ -60,7 +59,8 @@ export class RemoteStandbyConnection {
     socket.onmessage = (event) => {
       if (this.closed) return;
       let message: RemoteWsServerMessage;
-      try { message = JSON.parse(String(event.data)); } catch { return; }
+      const raw = String(event.data);
+      try { message = JSON.parse(raw); } catch { return; }
       if (!message || typeof message !== 'object') return;
       this.lastActivityAt = Date.now();
       if (message.type === 'standby' || message.type === 'hello') {
@@ -89,11 +89,9 @@ export class RemoteStandbyConnection {
         ping.resolve(Math.max(0, Date.now() - ping.timestamp));
       }
       if (this.buffering && message.type === 'event') {
-        if (this.buffered.length >= MAX_BUFFERED_EVENTS) {
+        if (!this.buffered.tryPush(message, raw.length)) {
           this.fail(1008, 'Handoff event buffer exceeded');
-          return;
         }
-        this.buffered.push(message);
         return;
       }
       this.onMessage(message);
@@ -141,7 +139,7 @@ export class RemoteStandbyConnection {
     if (this.standbyTransition) await this.standbyTransition;
     if (!this.canActivate || this.control) throw new Error('Handoff is not ready');
     this.buffering = true;
-    this.buffered = [];
+    this.buffered.drain();
     const id = `handoff-${++this.sequence}`;
     const result = this.waitForControl('active', id);
     try { this.socket?.send(JSON.stringify({ type: 'delivery', id, mode: 'active' })); }
@@ -163,7 +161,7 @@ export class RemoteStandbyConnection {
   private async sendStandby(): Promise<void> {
     if (this.closed || !this.socket || this.socket.readyState !== 1 || this.control) throw new Error('Handoff is not ready');
     this.buffering = false;
-    this.buffered = [];
+    this.buffered.drain();
     const id = `handoff-${++this.sequence}`;
     const result = this.waitForControl('standby', id);
     try { this.socket?.send(JSON.stringify({ type: 'delivery', id, mode: 'standby' })); }
@@ -173,9 +171,8 @@ export class RemoteStandbyConnection {
 
   commit(snapshotSequence: number): void {
     this.buffering = false;
-    const queued = this.buffered;
-    this.buffered = [];
-    for (const message of queued) {
+    for (const message of this.buffered.drain()) {
+      if (this.closed) break;
       if (message.type === 'event' && message.channel === 'agent-event' &&
           message.payload.sequence <= snapshotSequence) continue;
       this.onMessage(message);
@@ -212,7 +209,7 @@ export class RemoteStandbyConnection {
     }
     this.control = null;
     this.ping = null;
-    this.buffered = [];
+    this.buffered.drain();
     const socket = this.socket;
     if (socket) {
       socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;

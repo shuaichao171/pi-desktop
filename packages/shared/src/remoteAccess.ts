@@ -36,6 +36,29 @@ import { normalizeRelayUrl, relayRemoteOrigin, type RemoteRelayRoute } from './r
 
 export const REMOTE_PROTOCOL_VERSION = 1;
 export const REMOTE_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+
+/** A pending hello or route handoff must either deliver the full event sequence
+ * or start over. Bound the serialized UTF-16 length as well as the count so
+ * large snapshots cannot accumulate behind a slow transfer. */
+export class PendingRemoteEvents<T> {
+  private events: T[] = [];
+  private units = 0;
+
+  tryPush(event: T, serializedLength: number): boolean {
+    if (this.events.length >= 500 || this.units + serializedLength > 16 * 1024 * 1024) return false;
+    this.events.push(event);
+    this.units += serializedLength;
+    return true;
+  }
+
+  drain(): T[] {
+    const events = this.events;
+    this.events = [];
+    this.units = 0;
+    return events;
+  }
+}
+
 export const DEFAULT_REMOTE_ACCESS_PORT = 47910;
 export const DEFAULT_TAILSCALE_SERVE_PORT = 443;
 export const REMOTE_PAIRING_URL_SCHEME = 'pidesktop';

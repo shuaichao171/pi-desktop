@@ -585,6 +585,19 @@ test('an open socket is not a warm fallback until its standby session identity i
   assert.equal(h.peer.canActivate, false);
 });
 
+test('a standby activation cannot accumulate an unlimited volume of events while waiting for hello', async t => {
+  const h = standbyHarness(t);
+  await h.authenticate();
+  const pending = h.peer.activate();
+  const rejection = assert.rejects(pending, /connection closed/);
+  const data = 'x'.repeat(1024 * 1024);
+  for (let sequence = 1; sequence <= 17; sequence++) {
+    h.socket.receive({ type: 'event', channel: 'agent-event', payload: { sequence, event: { type: 'assistant-delta', delta: data } } });
+  }
+  assert.equal(h.peer.closed, true);
+  await rejection;
+});
+
 test('standby activation permits a slowly arriving snapshot beyond the initial ten seconds', async (t) => {
   const h = standbyHarness(t);
   await h.authenticate();
