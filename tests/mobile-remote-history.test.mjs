@@ -671,6 +671,44 @@ test('resync without a session id publishes immediately instead of leaving refre
   assert.deepEqual(entries(current), entries(next));
 });
 
+test('a failed refresh retains current rows without replaying a backlog of interleaved progress snapshots', async () => {
+  let current = snapshot(60);
+  const pager = new RemoteHistoryPager(() => {});
+  const read = () => current, publish = next => { current = next; };
+  const hello = ready(snapshot());
+  let expected = mergeRemoteHistoryPage(applyRemoteAgentEvent(current, hello), page(60, 20));
+  await assert.rejects(pager.applyEvent(read, hello, async () => { throw Error('offline'); }, publish), /offline/);
+  let seq = 2, replaying = false, replays = 0;
+  async function send(event) {
+    const envelope = { sequence: ++seq, get event() { if (replaying) replays++; return event; } };
+    expected = applyRemoteAgentEvent(expected, envelope);
+    await pager.applyEvent(read, envelope, async () => assert.fail('no history during live updates'), publish);
+  }
+  for (const id of ['one', 'two']) await send({ type: 'assistant-start', id, order: id === 'one' ? 100 : 101 });
+  for (let i = 0; i < 500; i++) {
+    const id = i % 2 ? 'one' : 'two';
+    await send({ type: 'assistant-thinking', id, thinking: 'step ' + i, thinkingStatus: 'streaming' });
+    await send({ type: 'assistant-delta', id, delta: String(i) });
+    await send({ type: 'tool', activity: { id, order: i, status: 'running', detail: 'progress ' + i } });
+    await send({ type: 'queue', count: 1, items: [{ id, behavior: 'followUp', text: String(i) }] });
+    await send({ type: 'context-usage', contextUsage: { tokens: i } });
+    await send({ type: 'run', run: { id, status: 'running', startedAt: i } });
+  }
+  await send({ type: 'status', status: 'error', message: 'interrupted' });
+  await send({ type: 'assistant-delta', id: 'two', delta: 'must be ignored' });
+  await send({ type: 'assistant-start', id: 'one', order: 999 });
+  await send({ type: 'assistant-delta', id: 'one', delta: 'new' });
+  await send({ type: 'assistant-end', id: 'one', text: '' });
+  await send({ type: 'assistant-thinking', id: 'one', thinking: 'too late' });
+  await send({ type: 'tool', activity: { id: 'two', order: 101, status: 'done', detail: 'final' } });
+  await send({ type: 'run', run: { id: 'one', status: 'done' } });
+  await send({ type: 'context-usage', contextUsage: { tokens: 9999 } });
+  replaying = true;
+  assert.equal(await pager.resumeRefresh(read, async ({ offset, limit }) => page(offset, limit), publish), true);
+  assert.deepEqual(current, expected);
+  assert.ok(replays < 50, 'replayed ' + replays + ' superseded updates');
+});
+
 test('streaming deltas and thinking updates coalesce during resync and replay losslessly', async () => {
   let current = snapshot(60);
   const pager = new RemoteHistoryPager(() => {});

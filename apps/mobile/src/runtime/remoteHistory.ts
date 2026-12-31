@@ -4,39 +4,66 @@ import { applyRemoteAgentEvent, historyOffsetAfterToolReplacement } from '@pides
 type RemoteEvent = Parameters<typeof applyRemoteAgentEvent>[1];
 type FetchHistory = (params: { offset: number; limit: number }, signal: AbortSignal, scope: UiInputQueueScope) => Promise<UiHistoryPage>;
 
-/** Coalesce streaming/idempotent events so a slow or failed resync never buffers unbounded chunks. */
-function appendRefreshEvent(events: RemoteEvent[], envelope: RemoteEvent): void {
-  const previous = events[events.length - 1];
-  const nextEvent = envelope.event;
-  if (previous) {
-    const prevEvent = previous.event;
-    if (prevEvent.type === 'assistant-delta' && nextEvent.type === 'assistant-delta' && prevEvent.id === nextEvent.id) {
-      events[events.length - 1] = {
-        sequence: envelope.sequence,
-        event: { ...nextEvent, delta: prevEvent.delta + nextEvent.delta },
-      };
-      return;
+/** Only history rows need replay. The visible snapshot already has all live
+ * metadata, so do not retain a second copy of every queue or context update. */
+class HistoryReplay {
+  private readonly rows: RemoteEvent[] = [];
+  private readonly positions = new Map<string, number>();
+
+  append(envelope: RemoteEvent): void {
+    const event = envelope.event;
+    let key: string | undefined;
+    switch (event.type) {
+      case 'assistant-thinking':
+      case 'assistant-delta':
+        key = event.type + ':' + event.id;
+        break;
+      case 'run':
+        key = 'run:' + event.run.id;
+        break;
+      case 'tool':
+        // A replacement moves the activity to the tail at this exact point.
+        if (event.replacedPosition !== undefined) this.positions.delete('tool:' + event.activity.id);
+        else key = 'tool:' + event.activity.id;
+        break;
+      case 'assistant-start':
+      case 'assistant-end':
+      case 'user-message':
+      case 'system-message':
+        this.positions.delete('assistant-thinking:' + event.id);
+        this.positions.delete('assistant-delta:' + event.id);
+        break;
+      case 'status':
+        // Error interrupts every streaming message, running tool and run.
+        if (event.status !== 'error') return;
+        this.positions.clear();
+        break;
+      default:
+        return;
     }
-    if (prevEvent.type === 'assistant-thinking' && nextEvent.type === 'assistant-thinking' && prevEvent.id === nextEvent.id) {
-      events[events.length - 1] = envelope;
-      return;
+    if (key !== undefined) {
+      const at = this.positions.get(key);
+      if (at !== undefined) {
+        // Keep insertion order and the original replay sequence. Updates of
+        // other IDs between these events still have to pass the sequence gate.
+        const previous = this.rows[at]!;
+        this.rows[at] = {
+          sequence: previous.sequence,
+          event: event.type === 'assistant-delta' && previous.event.type === 'assistant-delta'
+            ? { ...event, delta: previous.event.delta + event.delta }
+            : event,
+        };
+        return;
+      }
+      this.positions.set(key, this.rows.length);
     }
-    if (
-      prevEvent.type === nextEvent.type &&
-      (nextEvent.type === 'context-usage' ||
-        nextEvent.type === 'queue' ||
-        nextEvent.type === 'file-changes' ||
-        (nextEvent.type === 'subagent-fleet' && prevEvent.type === 'subagent-fleet' && prevEvent.sessionPath === nextEvent.sessionPath) ||
-        (nextEvent.type === 'background-tasks' &&
-          prevEvent.type === 'background-tasks' &&
-          prevEvent.sessionPath === nextEvent.sessionPath &&
-          prevEvent.sessionId === nextEvent.sessionId))
-    ) {
-      events[events.length - 1] = envelope;
-      return;
-    }
+    this.rows.push(envelope);
   }
-  events.push(envelope);
+
+  apply(snapshot: AgentSnapshot): AgentSnapshot {
+    for (const event of this.rows) snapshot = applyRemoteAgentEvent(snapshot, event)!;
+    return snapshot;
+  }
 }
 
 /** Pin the legacy count-based cursor before live messages can change the count. */
@@ -98,7 +125,7 @@ function mergeRemoteHistoryPages(current: AgentSnapshot, pages: UiHistoryPage[])
 export class RemoteHistoryPager {
   private generation = 0;
   private pending: { controller: AbortController; promise: Promise<boolean> } | null = null;
-  private refresh: { snapshot: AgentSnapshot; offset: number; events: RemoteEvent[] } | null = null;
+  private refresh: { snapshot: AgentSnapshot; offset: number; replay: HistoryReplay } | null = null;
   private readonly loading: (value: boolean) => void;
   private readonly refreshFailed: (value: boolean) => void;
 
@@ -148,7 +175,7 @@ export class RemoteHistoryPager {
       const refresh = this.refresh;
       let shifted = previous?.historyOffset !== next.historyOffset;
       if (refresh) {
-        appendRefreshEvent(refresh.events, envelope);
+        refresh.replay.append(envelope);
         if (event.type === 'tool' && event.replacedPosition !== undefined) {
           // The refresh spans [reader cursor, ready cursor). A removal inside that
           // interval shifts only its end, one before it shifts both boundaries.
@@ -177,7 +204,7 @@ export class RemoteHistoryPager {
     const offset = previous ? normalizeRemoteHistory(previous).historyOffset! : 0;
     if (event.type === 'ready' && event.resync && previous && normalized.sessionId && sameSession(previous, next)
       && offset < normalized.historyOffset!) {
-      this.refresh = { snapshot: normalized, offset, events: [] };
+      this.refresh = { snapshot: normalized, offset, replay: new HistoryReplay() };
       // Keep the mounted rows (and the native reading anchor) until the entire
       // previously visible range is ready. Never briefly collapse to 20 rows.
       publish({ ...normalized, messages: previous.messages, activities: previous.activities,
@@ -226,15 +253,15 @@ export class RemoteHistoryPager {
             total = page.total;
             end = offset;
           }
-          let restored = mergeRemoteHistoryPages(refresh.snapshot, pages);
-          // Events continue to update the visible list while pages are fetched.
-          // Replay them on the authoritative rows so a new turn cannot be lost.
-          for (const event of refresh.events) restored = applyRemoteAgentEvent(restored, event)!;
+          const latest = current();
+          if (!sameSession(initial, latest)) return false;
+          const restored = refresh.replay.apply(mergeRemoteHistoryPages(refresh.snapshot, pages));
           this.refresh = null;
           this.refreshFailed(false);
           // Tool replacements already adjusted the range above. Replaying their
           // content must not apply that cursor shift a second time.
-          publish({ ...restored, historyOffset: refresh.offset });
+          publish({ ...latest, messages: restored.messages, activities: restored.activities, runs: restored.runs,
+            historyTotal: restored.historyTotal, historyOffset: refresh.offset });
           return true;
         }
         const page = await fetch({ offset, limit }, controller.signal, scope);
