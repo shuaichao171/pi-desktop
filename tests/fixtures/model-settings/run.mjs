@@ -185,6 +185,7 @@ try {
   let scenarioScript, fixtureReload = 0;
   const review = {
     evaluate, waitFor, settle,
+    collectGarbage: async () => { await send('HeapProfiler.collectGarbage'); },
     // Install bridge overrides before React mounts, so setup never depends on
     // a product refresh control to re-read workspaces, groups, and project pins.
     reloadWithFixture: async (source) => {

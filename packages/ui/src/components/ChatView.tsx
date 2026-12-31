@@ -100,6 +100,62 @@ export interface SearchMessageTarget { sessionPath: string; messageId: string; s
 
 const SessionRecordsPanel = lazy(() => import('./SessionRecordsPanel'));
 
+// React callbacks created in one render can share its entire lexical scope.
+// Keep pane-lifetime cleanup and virtualizer handles separate from the
+// transcript so a large first conversation can be collected after switching.
+function useTranscriptMotion() {
+	const scrollRef = useRef<HTMLDivElement>(null);
+	const getScrollElement = useCallback(() => scrollRef.current, []);
+	const scrollAnimationRef = useRef<number | null>(null);
+	const locationRequest = useRef<AbortController | null>(null);
+	const viewport = useRef(createViewportOwnership()).current;
+	const pendingJumpRef = useRef<{ frame: number } | null>(null);
+	const cancelPendingJump = useCallback(() => {
+		const pending = pendingJumpRef.current;
+		if (!pending) return;
+		cancelAnimationFrame(pending.frame);
+		pendingJumpRef.current = null;
+	}, []);
+	const pendingRestoreRef = useRef<{ saved: ReadingPosition; tries: number; frame: number; token: number } | null>(null);
+	const cancelPendingRestore = useCallback(() => {
+		// Interruption always releases the viewport, even when no deferred restore is
+		// registered: the locate that took it was aborted, so its completion never runs
+		// and this is the last place that can hand the viewport back.
+		viewport.interrupt();
+		const pending = pendingRestoreRef.current;
+		if (!pending) return;
+		cancelAnimationFrame(pending.frame);
+		pendingRestoreRef.current = null;
+	}, [viewport]);
+
+	function cancelScrollAnimation() {
+		if (scrollAnimationRef.current === null) return;
+		cancelAnimationFrame(scrollAnimationRef.current);
+		scrollAnimationRef.current = null;
+	}
+
+	useEffect(() => () => { cancelScrollAnimation(); cancelPendingRestore(); }, []);
+	useEffect(() => () => locationRequest.current?.abort(), []);
+	return {
+		scrollRef, getScrollElement, scrollAnimationRef, cancelScrollAnimation, locationRequest,
+		viewport, pendingJumpRef, cancelPendingJump, pendingRestoreRef, cancelPendingRestore,
+	};
+}
+
+// The virtualizer keeps its initial options. Provide access to the current
+// rows while still invalidating measurements whenever the timeline changes.
+function useRowMeasurements(timeline: ConversationTimelineEntry[], disclosureScope: string) {
+	const rows = useRef(timeline);
+	rows.current = timeline;
+	return useMemo(() => ({
+		estimateSize: (index: number) => rows.current[index]?.kind === 'turn' ? 180 : 100,
+		getItemKey: (index: number) => {
+			const entry = rows.current[index]!;
+			return `${disclosureScope}:${entry.kind}:${entry.id}`;
+		},
+	}), [disclosureScope, timeline]);
+}
+
 export function ChatView({ onOpenModelManagement, searchTarget, historyControls, navigationError, compact = false, active = true }: { onOpenModelManagement(target: ModelManagementTarget): void; searchTarget?: SearchMessageTarget | null; historyControls?: ReactNode; navigationError?: string | null; compact?: boolean; /** False while another main view hides the chat; rising edges re-apply the remembered reading position (12). */ active?: boolean }) {
 	const recordView = useSyncExternalStore(subscribeRecords, recordsSnapshot, () => null);
 	const { t } = useT();
@@ -169,9 +225,10 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		const visible = new Set(messages.map(message => message.id));
 		return anchorBranchForks(branchIndex, id => visible.has(id));
 	}, [branchIndex, messages]);
+	// Scope render callbacks to the displayed transcript, including keep-over previews.
 	const switchBranch = useCallback((targetId: string) => {
 		void useChatStore.getState().switchConversationBranch(targetId).catch(() => { /* The store surfaces the failure. */ });
-	}, []);
+	}, [disclosureScope]);
 	const branchSwitchers = useCallback((forks: readonly UiBranchFork[]) => forks.map(fork => (
 		<BranchSwitcher key={`branch:${fork.forkId}`} fork={fork} disabled={agentStatus !== 'idle' || branchSwitchPending} onSwitch={switchBranch} />
 	)), [agentStatus, branchSwitchPending, switchBranch]);
@@ -223,15 +280,16 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	const awaitingResponse = !layoutPending && agentStatus === 'busy' && !runs.some(run => run.status === 'running') && !error && !messages.some((message) => message.status === 'streaming') && !activities.some((activity) => activity.status === 'running');
 	const [revealMessage, setRevealMessage] = useState<{ id: string; request: number; visit: object } | null>(null);
 	const bodyRef = useRef<HTMLDivElement>(null);
-	const scrollRef = useRef<HTMLDivElement>(null);
-	const getScrollElement = useCallback(() => scrollRef.current, []);
+	const {
+		scrollRef, getScrollElement, scrollAnimationRef, cancelScrollAnimation, locationRequest,
+		viewport, pendingJumpRef, cancelPendingJump, pendingRestoreRef, cancelPendingRestore,
+	} = useTranscriptMotion();
 	const messageListRef = useRef<HTMLDivElement>(null);
 	const followsBottomRef = useRef(true);
 	// Last observed scrollTop: distinguishes real upward scrolling (user intent to
 	// stop following the newest content) from transient layout shifts that leave
 	// the offset momentarily past BOTTOM_THRESHOLD without moving the view.
 	const lastScrollTopRef = useRef(0);
-	const scrollAnimationRef = useRef<number | null>(null);
 	const [showBackToBottom, setShowBackToBottom] = useState(false);
 	// Re-showing the chat view restores a stale scrollTop and fires a scroll event
 	// that would otherwise cancel bottom-following (12). Re-apply the remembered
@@ -254,15 +312,6 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	const [highlightedMessage, setHighlightedMessage] = useState<SearchMessageTarget | null>(null);
 	const [locationStatus, setLocationStatus] = useState<'loading' | 'missing' | null>(null);
 	const [locationTarget, setLocationTarget] = useState<{ id: string; snippet?: string } | null>(null);
-	const locationRequest = useRef<AbortController | null>(null);
-	const viewport = useRef(createViewportOwnership()).current;
-	const pendingJumpRef = useRef<{ frame: number } | null>(null);
-	const cancelPendingJump = useCallback(() => {
-		const pending = pendingJumpRef.current;
-		if (!pending) return;
-		cancelAnimationFrame(pending.frame);
-		pendingJumpRef.current = null;
-	}, []);
 	const readingAnchor = useRef<ReadingPosition | null>(null);
 	const memoryKey = readingKey(contentCwd, contentSessionPath, messages.at(-1)?.id ?? 'empty');
 	const memoryKeyRef = useRef(memoryKey);
@@ -376,7 +425,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		setFindQuery('');
 		setFindKey(null);
 		document.querySelector<HTMLTextAreaElement>('.pd-composer-shell textarea')?.focus();
-	}, []);
+	}, [disclosureScope]);
 
 	useEffect(() => {
 		if (!active) return;
@@ -427,11 +476,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 
 	// --- Virtualized transcript (2.6) ---
 	const virtualize = timeline.length > VIRTUALIZE_THRESHOLD;
-	const estimateSize = useCallback((index: number) => (timeline[index]?.kind === 'turn' ? 180 : 100), [timeline]);
-	const getItemKey = useCallback((index: number) => {
-		const entry = timeline[index]!;
-		return `${disclosureScope}:${entry.kind}:${entry.id}`;
-	}, [disclosureScope, timeline]);
+	const { estimateSize, getItemKey } = useRowMeasurements(timeline, disclosureScope);
 	const virtualizer = useVirtualizer({
 		enabled: virtualize,
 		count: timeline.length,
@@ -469,22 +514,11 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		lastScrollTopRef.current = node.scrollTop;
 		setShowBackToBottom(true);
 		return true;
-	}, []);
+	}, [disclosureScope]);
 	// Virtualized restore refinement: the anchor can exist in the loaded timeline
 	// while sitting outside the mounted window. The switch lands at the bottom
 	// first (coherent paint), then moves the window after paint and applies the
 	// saved offset once the row mounts. User input cancels; the loop is bounded.
-	const pendingRestoreRef = useRef<{ saved: ReadingPosition; tries: number; frame: number; token: number } | null>(null);
-	const cancelPendingRestore = useCallback(() => {
-		// Interruption always releases the viewport, even when no deferred restore is
-		// registered: the locate that took it was aborted, so its completion never runs
-		// and this is the last place that can hand the viewport back.
-		viewport.interrupt();
-		const pending = pendingRestoreRef.current;
-		if (!pending) return;
-		cancelAnimationFrame(pending.frame);
-		pendingRestoreRef.current = null;
-	}, [viewport]);
 	function schedulePendingRestore() {
 		const pending = pendingRestoreRef.current;
 		if (!pending) return;
@@ -516,7 +550,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		transcript.scrollTop = Math.max(0, Math.min(target, transcript.scrollHeight - transcript.clientHeight));
 		setShowBackToBottom(transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight > BOTTOM_THRESHOLD);
 		return true;
-	}, []);
+	}, [disclosureScope]);
 
 	const jumpToMessage = useCallback((id: string) => {
 		cancelPendingJump();
@@ -546,6 +580,8 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	useLayoutEffect(() => cancelPendingJump, [cancelPendingJump, disclosureVisit, cwd, sessionId, sessionPath, historyGeneration, sessionLoading]);
 
 	useEffect(() => {
+		// Closed or empty searches need no delayed jump or frame cleanup.
+		if (!findOpen || !activeFind) return;
 		const rowId = activeFindId ?? activeFindTurnId;
 		if (rowId) jumpToMessage(rowId);
 		let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => {
@@ -632,7 +668,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		if (changesRegionRef.current) observer.observe(changesRegionRef.current);
 		if (scrollRef.current) observer.observe(scrollRef.current);
 		return () => { observer.disconnect(); if (frame !== null) cancelAnimationFrame(frame); };
-	}, [isEmpty]);
+	}, [isEmpty, disclosureScope]);
 
 	// Reading-position restore on conversation switches (zcode ConversationTimeline
 	// restoreScrollMemory): one synchronous scrollTop write in the same commit that
@@ -690,8 +726,6 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		memoryKeyRef.current = memoryKey; memoryIdentity.current = { scope: disclosureScope, historyGeneration };
 	}, [memoryKey, disclosureScope, historyGeneration, viewport]);
 
-	useEffect(() => () => { cancelScrollAnimation(); cancelPendingRestore(); }, []);
-
 	useLayoutEffect(() => {
 		// Empty drafts can scroll as a whole; clear that offset when the dock moves.
 		if (bodyRef.current) bodyRef.current.scrollTop = 0;
@@ -708,14 +742,12 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 			viewport.release(token); setLocationStatus(found ? null : 'missing');
 			if (found) { jumpRef.current(found); setHighlightedMessage({ sessionPath: useChatStore.getState().sessionPath ?? '', messageId: found, requestId: Date.now() }); }
 		});
-	}, [viewport]);
+	}, [viewport, disclosureScope]);
 	useEffect(() => {
 		if (sessionLoading || !searchTarget || searchTarget.sessionPath !== sessionPath || handledSearchRequest.current === searchTarget.requestId) return;
 		handledSearchRequest.current = searchTarget.requestId;
 		locate(searchTarget.messageId, searchTarget.snippet);
 	}, [searchTarget, sessionPath, sessionLoading, locate]);
-	useEffect(() => () => locationRequest.current?.abort(), []);
-
 	useEffect(() => {
 		if (!highlightedMessage) return;
 		const timer = window.setTimeout(() => setHighlightedMessage(null), 3000);
@@ -757,12 +789,6 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		saveReading(memoryKeyRef.current, position);
 		// Long sessions fetch the next older slice as the reader approaches the top.
 		if (hasOlderHistory && !loadingOlder && node.scrollTop < LOAD_OLDER_TRIGGER_PX) void loadOlderMessages();
-	}
-
-	function cancelScrollAnimation() {
-		if (scrollAnimationRef.current === null) return;
-		cancelAnimationFrame(scrollAnimationRef.current);
-		scrollAnimationRef.current = null;
 	}
 
 	// Direct user interaction with the transcript cancels programmatic motion and any
@@ -919,7 +945,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 						{agentStatus === 'busy' ? <span className="pd-back-to-bottom-dots" aria-hidden="true"><span /><span /><span /></span> : <Icon name="arrowDown" width="20" height="20" />}
 					</button>
 				</div>
-				{!isEmpty && !sessionLoading && <ConversationRail active={active} messages={messages} getScrollElement={getScrollElement} markedIds={railMarkedIds ?? undefined} onJumpToMessage={jumpToMessage} />}
+				{!isEmpty && !sessionLoading && <ConversationRail key={disclosureScope} active={active} messages={messages} getScrollElement={getScrollElement} markedIds={railMarkedIds ?? undefined} onJumpToMessage={jumpToMessage} />}
 				<div className="pd-conversation-footer">
 					<GoalBeacon />
 					{!sideChat && <ProjectOfferBar />}
