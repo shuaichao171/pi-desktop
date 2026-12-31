@@ -277,14 +277,14 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 		let kept = 0, chars = 0;
 		for (const [key, draft] of [...draftsRef.current].reverse()) {
 			if (key === currentKeyRef.current || key === sendRequest.current?.key
-				|| draftConflicts.current.has(key) || missingByKey.current.get(key)?.length || submissionErrorsByKey.current.has(key)
+				|| draftConflicts.current.has(key) || submissionErrorsByKey.current.has(key)
 				|| pendingDraftRestoresRef.current.has(key) || hydrationScopes.current.has(key)
 				|| [...attachmentTargets.current].some(target => target.key === key)
 				|| [...attachmentJobsRef.current.values()].some(job => job.target.key === key)) continue;
 			const loaded = loadedDrafts.current.has(key);
 			if (!loaded && (draft.text || draft.attachments.length || textEdits.current.has(key)
 				|| previousAttachmentIds.current.has(key) || resolvedAttachments.current.has(key))) continue;
-			if (!persistence.canRelease(key, loaded ? draft : undefined)) continue;
+			if (!persistence.canRelease(key, loaded ? draft : undefined, missingByKey.current.get(key))) continue;
 			const size = draft.attachments.reduce((sum, file) => sum + (file.kind === 'text' ? file.text.length : file.data.length), draft.text.length);
 			if (loaded && kept < WARM_DRAFT_LIMIT && chars + size <= WARM_DRAFT_CHARS) {
 				kept++;
@@ -1006,7 +1006,16 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 					<button type="button" disabled={!canPersistDraft || sending || restoringDraft || attachmentJobs.length > 0} onClick={discardConflictedDraft}>{t('composer.discardConflictedDraft')}</button>
 				</div>}
 				{attachments.length > MAX_ATTACHMENTS && <div className="pd-composer-error" role="alert">{t('composer.maxAttachments', { count: MAX_ATTACHMENTS })}</div>}
-				{missingAttachments.map((attachment) => <div className="pd-composer-error" role="alert" key={attachment.id}>{t('composer.draftAttachmentMissing')}{attachment.name}<button type="button" onClick={() => { const next = missingAttachments.filter((item) => item.id !== attachment.id); missingByKey.current.set(draftKey, next); setMissingAttachments(next); }}>{t('composer.removeMissingAttachment')}</button></div>)}
+				{missingAttachments.map((attachment, index) => (
+					<div className="pd-composer-error" role="alert" key={`${attachment.id}:${index}`}>
+						{t('composer.draftAttachmentMissing')}{attachment.name}
+						<button type="button" onClick={() => {
+							const next = missingAttachments.filter((_, i) => i !== index);
+							missingByKey.current.set(draftKey, next);
+							setMissingAttachments(next);
+						}}>{t('composer.removeMissingAttachment')}</button>
+					</div>
+				))}
 				<ComposerQueue key={`queue:${cwd}\0${sessionPath}\0${sessionId}`} scopeKey={`${cwd}\0${sessionPath}\0${sessionId}`} items={queuedMessages} editorTarget={queueEditorTarget} onEditingChange={onQueueEditingChange} defaultBehavior={defaultBusyBehavior} onToggleDefault={() => { const next = defaultBusyBehavior === 'followUp' ? 'steer' : 'followUp'; if (!setDefaultBusyBehavior(next)) setSubmissionError(t('composer.sendPreferenceSaveFailed')); }} />
 				<div ref={shellRef} className={`pd-composer-shell${queuedMessages.length ? ' has-queue' : ''}`} data-composer-layout="multiline" onDragOver={(event) => { if (event.dataTransfer.types.includes('Files') || hasWorkspaceEntryDrag(event.dataTransfer)) event.preventDefault(); }} onDrop={onDrop}>
 					<div ref={setQueueEditorTarget} className="pd-queue-editor-slot" />

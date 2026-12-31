@@ -85,6 +85,42 @@ test('draft hydration reports missing attachments and retries read errors withou
   await drafts.save(scope, loaded.draft); assert.deepEqual(writes[0].attachmentIds, ['one']); assert.equal(writes[0].expectedVersion, 7); assert.equal(reads, 2);
 });
 
+test('partial drafts can leave the cache only when text, readable files and missing occurrences still match', async () => {
+  const scope = { cwd: 'project', sessionPath: 'partial' }, key = draftStorageKey(scope.cwd, scope.sessionPath);
+  const files = ['a', 'lost', 'b', 'lost'].map(id => ({ id, kind: 'text', name: id, mimeType: 'text/plain' }));
+  let repaired = false, loads = 0, writes = 0;
+  const drafts = new PersistedComposerDrafts({
+    getInputDraft: async () => {
+      loads++;
+      return { version: loads, text: repaired ? 'other window' : 'saved', attachments: files, missing: repaired ? [] : ['lost'] };
+    },
+    readInputAttachment: async (_scope, id) => {
+      if (!repaired && id === 'lost') throw new Error('missing');
+      return { kind: 'text', name: id, mimeType: 'text/plain', text: id };
+    },
+    saveInputDraft: async request => { writes++; return { version: request.expectedVersion + 1 }; },
+  });
+  const { draft, missing } = await drafts.load(scope);
+  assert.equal(missing.length, 2);
+  assert.equal(drafts.canRelease(key, draft, missing), true);
+  assert.equal(drafts.canRelease(key, { ...draft, text: 'typing' }, missing), false);
+  assert.equal(drafts.canRelease(key, { ...draft, attachments: draft.attachments.toReversed() }, missing), false);
+  assert.equal(drafts.canRelease(key, { ...draft, attachments: [...draft.attachments, draft.attachments[0]] }, missing), false);
+  assert.equal(drafts.canRelease(key, draft, missing.slice(1)), false);
+  assert.equal(drafts.canRelease(key, draft, [missing[0], { ...missing[1], id: 'different' }]), false);
+  assert.equal(drafts.canRelease(key, draft, []), false);
+  assert.equal(writes, 0);
+  drafts.forgetKey(key);
+  repaired = true;
+  const latest = await drafts.load(scope);
+  assert.equal(latest.draft.text, 'other window');
+  assert.equal(latest.missing.length, 0);
+  assert.equal(latest.draft.attachments.length, 4);
+  assert.equal(drafts.canRelease(key, latest.draft), true);
+  assert.equal(loads, 2);
+  assert.equal(writes, 0);
+});
+
 test('draft saves coalesce pending edits, reuse immutable attachment identities, and preserve scope/version isolation', async () => {
   const scope = { cwd: 'A', sessionPath: 'one' }, other = { cwd: 'B', sessionPath: 'two' }, picture = { kind: 'image', name: 'same.png', mimeType: 'image/png', data: 'YQ==' };
   const writes = [], puts = []; let unlock; let started;

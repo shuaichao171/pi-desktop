@@ -30,6 +30,7 @@ type Entry = {
 	version: number;
 	committedText?: string;
 	committedIds: string[];
+	partial?: { readable: string[]; missing: string[] };
 	unconfirmed?: { text: string; attachmentIds: string[] };
 	conflictReported?: boolean;
 	refs: WeakMap<UiAttachment, string>;
@@ -83,11 +84,18 @@ export class PersistedComposerDrafts {
 	}
 	committedIds(key: string): string[] | undefined { return this.entries.get(key)?.committedIds; }
 	/** A missing draft is an abandoned read without local edits, never a write to discard. */
-	canRelease(key: string, draft?: ComposerDraft): boolean {
+	canRelease(key: string, draft?: ComposerDraft, missing: UiStoredAttachment[] = []): boolean {
 		const entry = this.entries.get(key);
 		if (entry?.saving || entry?.requested || entry?.unconfirmed || entry?.conflictReported) return false;
-		return !draft || (!!entry && entry.committedText === draft.text && entry.committedIds.length === draft.attachments.length
-			&& draft.attachments.every((file, i) => entry.refs.get(file) === entry.committedIds[i]));
+		if (!draft) return !missing.length;
+		if (!entry || entry.committedText !== draft.text) return false;
+		// A failed read is not a local removal. Compare both ordered lists so
+		// that a user removing just one occurrence still keeps the draft live.
+		const readable = entry.partial?.readable ?? entry.committedIds;
+		const unavailable = entry.partial?.missing ?? [];
+		return readable.length === draft.attachments.length && unavailable.length === missing.length
+			&& draft.attachments.every((file, i) => entry.refs.get(file) === readable[i])
+			&& missing.every((ref, i) => ref.id === unavailable[i]);
 	}
 	forgetKey(key: string): void { this.entries.delete(key); }
 	/** The host removed the staged transcript, including its draft owner. */
@@ -111,6 +119,10 @@ export class PersistedComposerDrafts {
 			}
 			entry.committedText = snapshot.text;
 			entry.committedIds = snapshot.attachments.map(ref => ref.id);
+			entry.partial = missing.length ? {
+				readable: attachments.map(file => entry.refs.get(file)!),
+				missing: missing.map(ref => ref.id),
+			} : undefined;
 			return { draft: { text: snapshot.text, attachments }, missing };
 		}).catch((error: unknown) => { entry.loading = undefined; throw error; });
 	}
@@ -182,6 +194,7 @@ export class PersistedComposerDrafts {
 		if (entry.unconfirmed && matches(entry.unconfirmed.text, entry.unconfirmed.attachmentIds)) {
 			entry.committedText = entry.unconfirmed.text;
 			entry.committedIds = entry.unconfirmed.attachmentIds;
+			entry.partial = undefined;
 			entry.unconfirmed = undefined;
 		} else if (!matches(entry.committedText, entry.committedIds)) {
 			throw new Error('草稿已被其他窗口修改，请重新读取后合并');
@@ -228,6 +241,7 @@ export class PersistedComposerDrafts {
 		// re-stage removed files because their temporary references can expire.
 		entry.committedText = draft.text;
 		entry.committedIds = attachmentIds;
+		entry.partial = undefined;
 		entry.unconfirmed = undefined;
 		entry.conflictReported = false;
 		entry.refs = new WeakMap(draft.attachments.map((attachment, i) => [attachment, attachmentIds[i]!]));
