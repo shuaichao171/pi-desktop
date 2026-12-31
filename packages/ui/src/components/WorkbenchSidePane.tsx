@@ -14,6 +14,7 @@ import { GitHistoryGraph } from './GitHistoryGraph';
 import { HoverTooltip } from './HoverTooltip';
 import { SegmentedIndicator } from './SegmentedIndicator';
 import { WorkbenchTextView } from './WorkbenchTextView';
+import { VirtualFileRows } from './VirtualFileRows';
 import { ScopedErrorBoundary } from './ScopedErrorBoundary';
 import { appendCommandOutput, commandOutput, groupGitEntries, type DiffSource } from '../workbenchReading';
 import { streamDirectoryListing, WORKBENCH_LISTING_CAP } from '../workbenchListing';
@@ -159,6 +160,7 @@ export function WorkbenchSidePane({
 	const tabPanelId = useId();
 	const launcherMenuId = useId();
 	const fileList = useRef<HTMLDivElement>(null);
+	const pendingFileFocus = useRef<string | null>(null);
 	const menu = useRef<HTMLDivElement>(null);
 	const widthDrag = useRef<{ x: number; width: number } | null>(null);
 	const ratioDrag = useRef<{ y: number; ratio: number; height: number } | null>(null);
@@ -391,6 +393,13 @@ export function WorkbenchSidePane({
 	useLayoutEffect(() => { if (menuTarget && menuPositioned) menu.current?.querySelector<HTMLElement>('button')?.focus(); }, [menuTarget, menuPositioned]);
 	useEffect(() => { if (!menuTarget) return; const dismiss = (event: PointerEvent) => { if (event.target instanceof Node && !menu.current?.contains(event.target) && !menuTrigger.current?.contains(event.target)) setMenuTarget(null); }; document.addEventListener('pointerdown', dismiss); return () => document.removeEventListener('pointerdown', dismiss); }, [menuTarget]);
 	useLayoutEffect(() => { if (!listingLoading && restoreListFocus.current) { restoreListFocus.current = false; (fileList.current?.querySelector<HTMLElement>('[data-file-path]') ?? fileList.current)?.focus(); } }, [listingLoading, entries]);
+	useLayoutEffect(() => {
+		// Home, End and an offscreen arrow target can move beyond mounted rows.
+		// Wait for the new keyboard anchor before asking the browser to focus it.
+		const pending = pendingFileFocus.current;
+		pendingFileFocus.current = null;
+		if (pending != null && pending === activePath) fileList.current?.querySelector<HTMLButtonElement>('[data-file-path][tabindex="0"]')?.focus();
+	}, [activePath, entries]);
 	function paneKeyDown(event: KeyboardEvent<HTMLElement>) {
 		event.stopPropagation();
 		if (event.defaultPrevented || event.nativeEvent.isComposing) return;
@@ -425,7 +434,17 @@ export function WorkbenchSidePane({
 		else if (event.key === 'ArrowLeft' || event.key === 'Backspace') { if (searching) { event.preventDefault(); setFileSearch(''); fileList.current?.focus(); } else if (directory) { event.preventDefault(); restoreListFocus.current = true; setDirectory(parentDirectory(directory)); setSelectedFile(null); } return; }
 		else if (event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10') { event.preventDefault(); const entry = visibleFileEntries[index]; if (entry && document.activeElement instanceof HTMLElement) openMenu(entry, document.activeElement); return; }
 		else return;
-		event.preventDefault(); const entry = visibleFileEntries[next]; if (entry) { setFocusedPath(entry.path); fileList.current?.querySelectorAll<HTMLButtonElement>('[data-file-path]')[next]?.focus(); }
+		event.preventDefault();
+		const entry = visibleFileEntries[next];
+		if (!entry) return;
+		if (entry.path === activePath) {
+			const current = fileList.current?.querySelector<HTMLButtonElement>('[data-file-path][tabindex="0"]');
+			current?.focus();
+			current?.scrollIntoView({ block: 'nearest' });
+		} else {
+			pendingFileFocus.current = entry.path;
+			setFocusedPath(entry.path);
+		}
 	}
 
 	useLayoutEffect(() => {
@@ -568,6 +587,11 @@ export function WorkbenchSidePane({
 			isCurrent,
 			onEntries: (items, complete) => {
 				if (quiet && !complete) return;
+				// Crossing the virtual list threshold replaces even a surviving
+				// row's DOM node. Restore focus only if the list still owns it.
+				if (quiet && document.activeElement && fileList.current?.contains(document.activeElement)) {
+					pendingFileFocus.current = document.activeElement.getAttribute('data-file-path');
+				}
 				setEntries(items);
 				setListingLoading(false);
 			},
@@ -944,6 +968,32 @@ export function WorkbenchSidePane({
 	</>;
 	const expandButton = <HoverTooltip title={previewExpanded ? t('workbenchPane.backToList') : t('workbenchPane.expandPreview')}><button type="button" className="pd-icon-button pd-workbench-preview-expand" aria-pressed={previewExpanded} aria-label={previewExpanded ? t('workbenchPane.backToList') : t('workbenchPane.expandPreview')} onClick={() => setPreviewExpanded(value => !value)}><Icon name={previewExpanded ? 'restore' : 'maximize'} width="13" height="13" /></button></HoverTooltip>;
 
+	const renderFileRow = (entry: WorkspaceEntry) => (
+		<div key={entry.path} className="pd-workbench-file-row">
+			<HoverTooltip title={entry.name === '..' ? t('workbenchPane.goUp') : entry.path}>
+				<button type="button" data-file-path={entry.path} tabIndex={entry.path === activePath ? 0 : -1}
+					className={`pd-workbench-entry${selectedFile === entry.path ? ' is-selected' : ''}${entry.name === '..' ? ' is-parent' : ''}`}
+					onFocus={() => setFocusedPath(entry.path)} onClick={() => void openFile(entry)}
+					draggable={entry.name !== '..' && Boolean(cwd)}
+					onDragStart={event => {
+						if (entry.name === '..' || !cwd) { event.preventDefault(); return; }
+						writeWorkspaceEntryDrag(event.dataTransfer, { kind: entry.kind, workspace: cwd, path: entry.path });
+					}}
+					onContextMenu={event => {
+						event.preventDefault();
+						openMenu(entry, event.currentTarget, event.button === 2 ? { x: event.clientX, y: event.clientY } : null);
+					}}>
+					{entry.name === '..' ? <Icon name="arrowUp" width="14" height="14" /> : entry.kind === 'directory' ? <Icon name="folder" width="15" height="15" /> : <FileDisplayIcon name={entry.name} />}
+					<span>{entry.name === '..' ? t('workbenchPane.up') : entry.name}</span>
+					{entry.kind === 'file' && <small>{readableSize(entry.size)}</small>}
+				</button>
+			</HoverTooltip>
+			{entry.name !== '..' && <button className="pd-workbench-file-menu-trigger" type="button" tabIndex={-1}
+				aria-label={`${t('workbenchPane.actions')}: ${entry.path}`} aria-expanded={menuTarget?.path === entry.path}
+				onClick={event => openMenu(entry, event.currentTarget)}><Icon name="more" width="14" height="14" /></button>}
+		</div>
+	);
+
 	const renderFilePreviewBody = (targetPath: string) => (
 		fileLoading
 			? <div className="pd-workbench-empty">{t('workbench.loadingFile')}</div>
@@ -1205,7 +1255,9 @@ export function WorkbenchSidePane({
 						</div>
 					</div>)}
 					<div ref={fileList} className="pd-workbench-file-list" role="group" tabIndex={visibleFileEntries.length ? -1 : 0} aria-label={t('workbench.fileList')} onKeyDown={fileKeyDown}>
-						{visibleFileEntries.map((entry) => <div key={entry.path} className="pd-workbench-file-row"><HoverTooltip title={entry.name === '..' ? t('workbenchPane.goUp') : entry.path}><button type="button" data-file-path={entry.path} tabIndex={entry.path === activePath ? 0 : -1} className={`pd-workbench-entry${selectedFile === entry.path ? ' is-selected' : ''}${entry.name === '..' ? ' is-parent' : ''}`} onFocus={() => setFocusedPath(entry.path)} onClick={() => void openFile(entry)} draggable={entry.name !== '..' && Boolean(cwd)} onDragStart={(event) => { if (entry.name === '..' || !cwd) { event.preventDefault(); return; } writeWorkspaceEntryDrag(event.dataTransfer, { kind: entry.kind, workspace: cwd, path: entry.path }); }} onContextMenu={event => { event.preventDefault(); openMenu(entry, event.currentTarget, event.button === 2 ? { x: event.clientX, y: event.clientY } : null); }}>{entry.name === '..' ? <Icon name="arrowUp" width="14" height="14" /> : entry.kind === 'directory' ? <Icon name="folder" width="15" height="15" /> : <FileDisplayIcon name={entry.name} />}<span>{entry.name === '..' ? t('workbenchPane.up') : entry.name}</span>{entry.kind === 'file' && <small>{readableSize(entry.size)}</small>}</button></HoverTooltip>{entry.name !== '..' && <button className="pd-workbench-file-menu-trigger" type="button" tabIndex={-1} aria-label={`${t('workbenchPane.actions')}: ${entry.path}`} aria-expanded={menuTarget?.path === entry.path} onClick={event => openMenu(entry, event.currentTarget)}><Icon name="more" width="14" height="14" /></button>}</div>)}
+						{visibleFileEntries.length > 120
+							? <VirtualFileRows container={fileList} entries={visibleFileEntries} activePath={activePath} menuPath={menuTarget?.path} renderRow={renderFileRow} />
+							: visibleFileEntries.map(renderFileRow)}
 						{menuTarget && open && !suspended && createPortal(<div ref={menu} className="pd-workbench-file-menu" role="menu" aria-label={menuTarget.path} style={{ ...menuPosition, visibility: menuPositioned ? 'visible' : 'hidden' }} onKeyDown={event => { event.stopPropagation(); const buttons = [...(menu.current?.querySelectorAll<HTMLButtonElement>('button') ?? [])]; const index = buttons.indexOf(document.activeElement as HTMLButtonElement); if (event.key === 'Escape' || event.key === 'Tab') { if (event.key === 'Escape') event.preventDefault(); closeMenu(); } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); buttons[(index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus(); } }}>
 							<strong>{menuTarget.path || cwd}</strong>
 							{menuTarget.kind === 'directory' && <>
