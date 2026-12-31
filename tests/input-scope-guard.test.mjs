@@ -124,6 +124,57 @@ test('a busy attachment quota yields to IPC before retrying uploads and draft pu
   assert.equal(features.storage.getDraft(scopes[1]).text, 'other window');
 });
 
+test('long navigation bounds old handoffs without evicting a pending retry or deleting its draft', async t => {
+  setupAgentDir(t, 'pi-input-history-');
+  const cwd = globalThis.__guardAgentDir;
+  const scope = i => ({ cwd, sessionPath: join(cwd, 'session-' + i + '.jsonl') });
+  const active = scope('active'), pending = scope('pending'), old = scope('old'), recent = scope('recent');
+  let live = [active, old, pending];
+  const features = registerInputAttachmentIpc(() => live);
+  t.after(() => features.dispose());
+  const save = target => invoke(CH.saveInputDraft, { ...target, text: 'draft', attachmentIds: [], expectedVersion: 0 });
+  await save(old);
+  const unlock = features.storage.reserveDraftWrite(pending);
+  let saving;
+  try {
+    saving = save(pending);
+    live = [active];
+    features.rememberScope(recent);
+    for (let i = 0; i < 10_000; i++) {
+      features.rememberScope(scope(i));
+      if (i % 1000 === 0) invoke(CH.getInputDraft, recent);
+    }
+  } finally { unlock(); }
+  assert.equal((await saving).text, 'draft');
+  await assert.rejects(async () => invoke(CH.getInputDraft, old), /已变化/);
+  assert.equal((await invoke(CH.getInputDraft, active)).version, 0);
+  assert.equal((await invoke(CH.getInputDraft, recent)).version, 0);
+  live = [old];
+  assert.equal((await invoke(CH.getInputDraft, old)).text, 'draft', 'reopening restores access to the saved data');
+});
+
+test('a delayed write cannot follow a removed draft into a new handoff at the same path', async t => {
+  setupAgentDir(t, 'pi-input-reused-');
+  const cwd = globalThis.__guardAgentDir;
+  const scope = { cwd, sessionPath: join(cwd, 'reused.jsonl') };
+  const features = registerInputAttachmentIpc(() => []);
+  t.after(() => features.dispose());
+  const save = text => invoke(CH.saveInputDraft, { ...scope, text, attachmentIds: [], expectedVersion: 0 });
+  for (const allowRollbackCheck of [false, true]) {
+    features.rememberScope(scope);
+    const release = features.storage.reserveDraftWrite(scope);
+    let pending;
+    try {
+      pending = save('obsolete edit');
+      features.forgetScope(scope, { allowRollbackCheck });
+      features.rememberScope(scope);
+    } finally { release(); }
+    await assert.rejects(pending, /已变化/);
+    assert.equal(features.storage.getDraft(scope).version, 0);
+  }
+  assert.equal((await save('new draft')).version, 1);
+});
+
 test('draft and attachment scopes authorize every live window, not just the main conversation', async t => {
   setupAgentDir(t, 'pi-input-guard-');
   const main = { cwd: 'C:\\main', sessionPath: 'C:\\sessions\\main.jsonl' };
