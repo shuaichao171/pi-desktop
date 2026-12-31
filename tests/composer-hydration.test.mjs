@@ -139,6 +139,23 @@ test('cache pressure preserves unconfirmed input, missing attachments and confli
   pending.resolve({ version: 2 }); await tick();
 });
 
+test('missing-file warnings remain bounded and old partial drafts rehydrate without a write', async () => {
+  const f = fixture(), reads = new Map();
+  f.state.bridge.getInputDraft = async ({ sessionPath }) => {
+    const version = (reads.get(sessionPath) ?? 0) + 1;
+    reads.set(sessionPath, version);
+    const missing = version === 1 ? ['missing.txt'] : [];
+    return { version, text: 'version ' + version, missing,
+      attachments: ['kept.txt', ...missing].map(name => ({ id: name, name })) };
+  };
+  for (let i = 0; i < 40; i++) await visit(f, i);
+  assert.equal(await visit(f, 38), 'version 1');
+  assert.equal(f.send().disabled, true);
+  assert.equal(await visit(f, 0), 'version 2');
+  assert.equal(f.send().disabled, false);
+  assert.equal(f.saves.length, 0);
+});
+
 test('slow reads for abandoned conversations do not retain old drafts or replace text after a fresh visit', async () => {
   const f = fixture(), old = Promise.withResolvers();
   let reads = 0;

@@ -274,7 +274,7 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 	function trimSavedDrafts() {
 		const persistence = durable.current?.drafts;
 		if (!persistence) return;
-		let kept = 0, chars = 0;
+		let kept = 0, keptWithWarnings = 0, chars = 0;
 		for (const [key, draft] of [...draftsRef.current].reverse()) {
 			if (key === currentKeyRef.current || key === sendRequest.current?.key
 				|| draftConflicts.current.has(key) || submissionErrorsByKey.current.has(key)
@@ -284,10 +284,14 @@ export function Composer({ header, onOpenModelManagement }: { header?: ReactNode
 			const loaded = loadedDrafts.current.has(key);
 			if (!loaded && (draft.text || draft.attachments.length || textEdits.current.has(key)
 				|| previousAttachmentIds.current.has(key) || resolvedAttachments.current.has(key))) continue;
-			if (!persistence.canRelease(key, loaded ? draft : undefined, missingByKey.current.get(key))) continue;
+			const missing = missingByKey.current.get(key);
+			if (!persistence.canRelease(key, loaded ? draft : undefined, missing)) continue;
 			const size = draft.attachments.reduce((sum, file) => sum + (file.kind === 'text' ? file.text.length : file.data.length), draft.text.length);
-			if (loaded && kept < WARM_DRAFT_LIMIT && chars + size <= WARM_DRAFT_CHARS) {
-				kept++;
+			// Preserve recent missing-file warnings through ordinary navigation.
+			// Both groups share the same limit on retained text and attachment data.
+			if (loaded && (missing?.length ? keptWithWarnings : kept) < WARM_DRAFT_LIMIT && chars + size <= WARM_DRAFT_CHARS) {
+				if (missing?.length) keptWithWarnings++;
+				else kept++;
 				chars += size;
 				continue;
 			}
