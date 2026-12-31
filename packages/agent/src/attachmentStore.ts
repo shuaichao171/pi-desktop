@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { acquireTranscriptWrite, acquireWriterLease } from './sessionWriter.ts';
+export { WriterBusyError } from './sessionWriter.ts';
 import type { UiAttachment } from '@pidesktop/shared';
 import type { UiInputDraft, UiInputScope, UiSaveInputDraft, UiStoredAttachment } from '../../shared/src/inputFeatures.ts';
 

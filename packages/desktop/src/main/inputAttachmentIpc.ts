@@ -4,7 +4,7 @@ import { paneSlotForSender } from './paneRegistry.ts';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import type { UiAttachment } from '@pidesktop/shared';
 import { INPUT_FEATURE_CHANNELS, type UiInputScope, type UiSaveInputDraft, type UiPdfInputRequest, type UiPdfInputResult } from '@pidesktop/shared';
-import { AttachmentStore } from '@pidesktop/agent/attachmentStore';
+import { AttachmentStore, WriterBusyError } from '@pidesktop/agent/attachmentStore';
 import { handleRendererInvoke } from './rendererIpc.ts';
 import { PdfInputProcessor } from './pdfInput.ts';
 
@@ -49,10 +49,23 @@ export function registerInputAttachmentIpc(getScopes: () => UiInputScope[]): {
 		const remembered = knownScopes.get(key);
 		if (remembered !== 'handoff' && !(inspectDraft && remembered === 'rolled-back')) throw new Error('草稿所属工作区或会话已变化');
 	};
-	handleRendererInvoke(INPUT_FEATURE_CHANNELS.putInputAttachment, (event, scope: UiInputScope, attachment: UiAttachment) => { check(event, scope); return storage.put(scope, attachment); });
+	// On Windows the previous process's SQLite lease can outlive its exit
+	// notification briefly. Yield between attempts and check scope each time.
+	function writeDraft<T>(event: IpcMainInvokeEvent, scope: UiInputScope, write: () => T, attempt = 0): T | Promise<T> {
+		check(event, scope);
+		try { return write(); }
+		catch (error) {
+			if (!(error instanceof WriterBusyError) || error.timeout !== 0 || attempt >= 3) throw error;
+			return new Promise<void>(resolve => setTimeout(resolve, 8 * 2 ** attempt))
+				.then(() => writeDraft(event, scope, write, attempt + 1));
+		}
+	}
+	handleRendererInvoke(INPUT_FEATURE_CHANNELS.putInputAttachment, (event, scope: UiInputScope, attachment: UiAttachment) =>
+		writeDraft(event, scope, () => storage.put(scope, attachment)));
 	handleRendererInvoke(INPUT_FEATURE_CHANNELS.readInputAttachment, (event, scope: UiInputScope, id: string) => { check(event, scope); return storage.read(scope, id); });
 	handleRendererInvoke(INPUT_FEATURE_CHANNELS.getInputDraft, (event, scope: UiInputScope) => { check(event, scope, true); return storage.getDraft(scope); });
-	handleRendererInvoke(INPUT_FEATURE_CHANNELS.saveInputDraft, (event, request: UiSaveInputDraft) => { check(event, request); return storage.saveDraft(request); });
+	handleRendererInvoke(INPUT_FEATURE_CHANNELS.saveInputDraft, (event, request: UiSaveInputDraft) =>
+		writeDraft(event, request, () => storage.saveDraft(request)));
 	handleRendererInvoke(INPUT_FEATURE_CHANNELS.processPdfInput, (_event, request: UiPdfInputRequest) => processPdf(request));
 	handleRendererInvoke(INPUT_FEATURE_CHANNELS.cancelPdfInput, (_event, id: string) => { if (typeof id !== 'string') throw new Error('PDF请求ID无效'); pdf.cancel(id); });
 	return { storage, rememberScope, forgetScope, processPdf, dispose() {

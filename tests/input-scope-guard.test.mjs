@@ -45,6 +45,48 @@ function setupAgentDir(t, prefix) {
   });
 }
 
+test('a transient writer lock retries asynchronously without bypassing version or deletion checks', async t => {
+  setupAgentDir(t, 'pi-input-handoff-');
+  const scope = { cwd: globalThis.__guardAgentDir, sessionPath: join(globalThis.__guardAgentDir, 'one.jsonl') };
+  let live = [scope];
+  const features = registerInputAttachmentIpc(() => live);
+  t.after(() => features.dispose());
+  const save = async (text, expectedVersion) => invoke(CH.saveInputDraft, { ...scope, text, expectedVersion, attachmentIds: [] });
+  const put = async () => invoke(CH.putInputAttachment, scope, { kind: 'text', name: 'test', text: 'staged', mimeType: 'text/plain' });
+
+  let unlock = features.storage.reserveDraftWrite(scope);
+  const first = save('first', 0);
+  unlock();
+  assert.equal((await first).version, 1);
+
+  const saveDraft = t.mock.method(features.storage, 'saveDraft');
+  unlock = features.storage.reserveDraftWrite(scope);
+  try {
+    await assert.rejects(save('still locked', 1), /正在写入/);
+    assert.equal(saveDraft.mock.callCount(), 4, 'a real writer cannot cause unlimited retries');
+  } finally { unlock(); }
+  assert.equal(features.storage.getDraft(scope).text, 'first');
+
+  unlock = features.storage.reserveDraftWrite(scope);
+  const stale = save('stale', 1);
+  unlock();
+  features.storage.saveDraft({ ...scope, expectedVersion: 1, text: 'newer', attachmentIds: [] });
+  await assert.rejects(stale, /已被其他窗口修改/);
+  assert.equal(features.storage.getDraft(scope).text, 'newer');
+
+  unlock = features.storage.reserveDraftWrite(scope);
+  const late = Promise.allSettled([put(), save('after deletion', 2)]);
+  live = [];
+  features.forgetScope(scope);
+  features.storage.releaseScope(scope);
+  unlock();
+  for (const result of await late) {
+    assert.equal(result.status, 'rejected');
+    assert.match(result.reason.message, /已变化/);
+  }
+  assert.equal(features.storage.getDraft(scope).version, 0);
+});
+
 test('draft and attachment scopes authorize every live window, not just the main conversation', async t => {
   setupAgentDir(t, 'pi-input-guard-');
   const main = { cwd: 'C:\\main', sessionPath: 'C:\\sessions\\main.jsonl' };

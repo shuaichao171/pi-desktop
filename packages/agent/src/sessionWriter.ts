@@ -78,6 +78,14 @@ export function acquireTranscriptWrite(path: string, directory = join(getAgentDi
 	return acquireWriterLease(join(directory, key + '.sqlite'), '其他窗口正在写入此会话。可继续查看，请等它完成后重新打开会话再试。');
 }
 
+export class WriterBusyError extends Error {
+	readonly timeout: number;
+	constructor(message: string, timeout: number) {
+		super(message);
+		this.timeout = timeout;
+	}
+}
+
 /** Long-lived transcript leases fail immediately. Short store commits can wait for another process. */
 export function acquireWriterLease(lockFile: string, busyMessage: string, timeout = 0): Release {
 	mkdirSync(dirname(lockFile), { recursive: true, mode: 0o700 });
@@ -87,7 +95,7 @@ export function acquireWriterLease(lockFile: string, busyMessage: string, timeou
 		db.exec('BEGIN IMMEDIATE');
 	} catch (error) {
 		db.close();
-		if ((error as { errcode?: number }).errcode === 5) throw new Error(busyMessage);
+		if ((error as { errcode?: number }).errcode === 5) throw new WriterBusyError(busyMessage, timeout);
 		throw error;
 	}
 	return () => db.close();
