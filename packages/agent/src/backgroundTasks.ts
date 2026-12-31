@@ -426,6 +426,8 @@ interface TrackedTask {
 	/** Distinguish a failed initial save from a row another host has since pruned. */
 	registered: boolean;
 	child?: ChildProcess;
+	/** A local exit code can supersede an offline poll even after a failed save. */
+	localExit?: boolean;
 	pollTimer?: ReturnType<typeof setInterval>;
 	/** Keep polling but never signal an adopted PID until its identity can be verified. */
 	identityPending?: boolean;
@@ -463,6 +465,7 @@ export class BackgroundTaskManager {
 	private readonly registrations = new Map<string, Set<BackgroundSessionHooks>>();
 	private readonly directories = new Map<string, string>();
 	private readonly otherCopies = new Map<string, BackgroundTaskManager>();
+	private releaseCopy?: () => void;
 	private readonly tasks = new Map<string, TrackedTask>();
 	/** Synthetic wake chain per session since the last real user prompt. */
 	private readonly wakeChain = new Map<string, Set<string>>();
@@ -480,6 +483,9 @@ export class BackgroundTaskManager {
 		if (!other) {
 			other = new BackgroundTaskManager(this.timing);
 			this.otherCopies.set(dir, other);
+			other.releaseCopy = () => {
+				if (this.otherCopies.get(dir) === other) this.otherCopies.delete(dir);
+			};
 		}
 		other.directories.set(sessionId, dir);
 		return other;
@@ -492,6 +498,8 @@ export class BackgroundTaskManager {
 		if (!saved || saved.some(record => record.sessionId !== sessionId)) throw new Error('无法核对后台任务记录，已停止转移，请保留原会话');
 		const owner = this.forSession(sessionId, sessionDir);
 		if (existsSync(path) && owner.forgetPruned(path, saved)) owner.emitChange(sessionId);
+		// A move/delete preflight may be the only visit to this session.
+		owner.releaseInactive(sessionId);
 		const completed = new Set(saved.filter(finished).map(record => record.taskId));
 		if (saved.some(pending) || owner.currentRecords(sessionId).some(record => pending(record) && !completed.has(record.taskId))) {
 			throw new Error('此会话仍有后台任务或待投递结果，请等待任务结束并处理通知后再转移');
@@ -511,7 +519,7 @@ export class BackgroundTaskManager {
 		// 会话离开期间结束的内存任务：deliver 因无 hooks 已放弃，回到会话时重新投递（adopt 只处理未在内存的记录）。
 		this.rearmPending(sessionId, 0);
 		return () => {
-			registrations.delete(hooks);
+			if (this.registrations.get(sessionId) !== registrations || !registrations.delete(hooks)) return;
 			if (this.hooks.get(sessionId) !== hooks) return;
 			const previous = [...registrations].at(-1);
 			if (!previous) this.detach(sessionId);
@@ -526,7 +534,24 @@ export class BackgroundTaskManager {
 	detach(sessionId: string): void {
 		this.hooks.delete(sessionId);
 		this.registrations.delete(sessionId);
-		if (!this.currentRecords(sessionId).length) this.directories.delete(sessionId);
+		this.releaseInactive(sessionId);
+	}
+
+	/** Attach restores the wake count from history and adopt reloads durable
+	 * receipts. Keep the owner for active children and unconfirmed results. */
+	private releaseInactive(sessionId: string): void {
+		if (this.hooks.has(sessionId) || this.delivering.has(sessionId)) return;
+		let retained = false;
+		for (const task of this.tasks.values()) {
+			if (task.record.sessionId !== sessionId) continue;
+			if (task.registered && !task.pendingSave && task.record.status !== 'running' && finished(task.record)) {
+				this.forgetTask(task);
+			} else retained = true;
+		}
+		if (retained) return;
+		this.directories.delete(sessionId);
+		this.wakeChain.delete(sessionId);
+		if (!this.directories.size && !this.tasks.size && !this.hooks.size && !this.otherCopies.size) this.releaseCopy?.();
 	}
 
 	policyChanged(sessionId: string): void {
@@ -633,6 +658,8 @@ export class BackgroundTaskManager {
 	settle(taskId: string, exitCode: number | null, options: { offline?: boolean; signal?: string } = {}): BackgroundTaskRecord | null {
 		const tracked = this.tasks.get(taskId);
 		if (!tracked || tracked.record.status !== 'running') return null;
+		tracked.localExit = !!tracked.child;
+		tracked.child = undefined;
 		if (exitCode === 0) tracked.record.status = 'completed';
 		else if (exitCode === null && options.offline) tracked.record.status = 'completed'; // 宿主离线期间结束，退出码不可知
 		else tracked.record.status = 'failed';
@@ -694,7 +721,7 @@ export class BackgroundTaskManager {
 			if (existing) {
 				// A poller may finish delivery before the owner gets its exit event
 				// or retries its write. Keep the owner alive to publish the real code.
-				if (existing.child && (existing.pendingSave || existing.record.status === 'running') && record.exitedOffline) continue;
+				if ((existing.child || existing.localExit && existing.pendingSave) && record.exitedOffline) continue;
 				// The original host can record the actual exit code while this viewer is
 				// still polling. A paused result may have no notification id yet.
 				const settledElsewhere = !existing.child && existing.record.status === 'running' && record.status !== 'running';
@@ -878,7 +905,7 @@ export class BackgroundTaskManager {
 		}
 		if (index >= 0) {
 			const previous = records[index]!;
-			if (previous.exitedOffline && tracked.child && tracked.record.status !== 'running' && !tracked.record.exitedOffline) {
+			if (previous.exitedOffline && tracked.localExit && !tracked.record.exitedOffline) {
 				// Upgrade only the exit fields. Another host may already have
 				// delivered or cancelled this task as part of a merged batch.
 				const { status, exitCode, endedAt, signal } = tracked.record;
@@ -1070,6 +1097,7 @@ export class BackgroundTaskManager {
 			await this.deliverNow(tracked, hooks);
 		} finally {
 			this.delivering.delete(record.sessionId);
+			this.releaseInactive(record.sessionId);
 		}
 	}
 

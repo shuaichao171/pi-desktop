@@ -268,6 +268,78 @@ test('task finished while session detached delivers on re-attach', async () => {
 	manager.clear();
 });
 
+test('the last viewer drops durable task history and reopens it without a duplicate wake', async t => {
+	const { manager } = await makeManager();
+	const dir = mkdtempSync(join(tmpdir(), 'bgtask-viewers-'));
+	t.after(() => { manager.clear(); rmSync(dir, { recursive: true }); });
+	const { calls, hooks } = recorder();
+	const sessionId = 'history';
+	const first = manager.forSession(sessionId, dir).attach(sessionId, hooks, []);
+	const second = manager.attach(sessionId, { ...hooks });
+	const child = fakeChild();
+	const record = manager.start({ sessionId, sessionDir: dir, cwd: dir, command: 'sample' }, () => ({ child, pid: child.pid }));
+	child.emit('exit', 0);
+	await waitFor(() => record.delivered, 'the first notification was not delivered');
+	assert.equal(manager.tasks.get(record.taskId).child, undefined, 'a settled task no longer owns the process handle');
+	second();
+	assert.equal(manager.currentRecords(sessionId).length, 1);
+	first();
+	assert.equal(manager.currentRecords(sessionId).length, 0);
+	assert.equal(manager.wakeChainCount(sessionId), 0);
+	assert.equal(manager.directories.size, 0);
+	const history = [{ type: 'message', message: { role: 'user', desktopBackgroundNotificationId: record.notificationId } }];
+	const reopened = manager.forSession(sessionId, dir).attach(sessionId, hooks, history);
+	first(); // A late cleanup from the previous mount must leave the current hook intact.
+	assert.ok(manager.hooked(sessionId));
+	manager.adopt(sessionId, dir);
+	assert.equal(manager.wakeChainCount(sessionId), 1);
+	assert.deepEqual(manager.currentRecords(sessionId), [JSON.parse(JSON.stringify(record))]);
+	assert.equal(calls.prompts.length, 1);
+	reopened();
+});
+
+test('checking movable sessions and closing duplicate workspaces does not keep idle routing tables', async t => {
+	const { manager } = await makeManager();
+	const dir = mkdtempSync(join(tmpdir(), 'bgtask-routing-'));
+	t.after(() => { manager.clear(); rmSync(dir, { recursive: true }); });
+	const release = manager.forSession('same', dir).attach('same', recorder().hooks);
+	for (let i = 0; i < 100; i++) {
+		manager.assertMovable('empty-' + i, dir);
+		const copy = manager.forSession('same', join(dir, 'other-' + i));
+		assert.notEqual(copy, manager);
+		copy.attach('same', recorder().hooks)();
+	}
+	assert.equal(manager.otherCopies.size, 0);
+	assert.equal(manager.directories.size, 1);
+	release();
+	assert.equal(manager.directories.size, 0);
+});
+
+test('an undelivered exit retains its original directory and can still be delivered after switching back', async t => {
+	const { manager } = await makeManager();
+	const dir = mkdtempSync(join(tmpdir(), 'bgtask-return-'));
+	t.after(() => { manager.clear(); rmSync(dir, { recursive: true }); });
+	const { calls, hooks } = recorder();
+	const id = 'pending', copyDir = join(dir, 'copy');
+	const release = manager.forSession(id, dir).attach(id, hooks);
+	const owner = manager.forSession(id, copyDir);
+	const leave = owner.attach(id, { ...hooks, policy: () => ({ mode: 'paused', maxWakes: 1 }) });
+	const child = fakeChild();
+	const task = owner.start({ sessionId: id, sessionDir: copyDir, cwd: dir, command: 'copy' }, () => ({ child, pid: child.pid }));
+	leave();
+	child.emit('exit', 2);
+	release();
+	assert.throws(() => manager.assertMovable(id, copyDir), /后台任务/);
+	assert.equal(manager.forSession(id, copyDir), owner);
+	const done = owner.attach(id, hooks);
+	owner.adopt(id, copyDir);
+	await waitFor(() => task.delivered, 'a parked exit must still wake its session');
+	assert.equal(calls.prompts.length, 1);
+	assert.equal(owner.currentRecords(id)[0].exitCode, 2);
+	done();
+	assert.equal(manager.otherCopies.size, 0);
+});
+
 test('failed prompts do not consume the wake chain; repeated failures park until user activity', async () => {
 	const { manager } = await makeManager({ retryFirstMs: 5, retryMaxMs: 5 });
 	const dir = mkdtempSync(join(tmpdir(), 'bgtask-'));
