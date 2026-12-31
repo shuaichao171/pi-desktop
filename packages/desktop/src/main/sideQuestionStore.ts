@@ -44,7 +44,7 @@ const isFile = (value: unknown): value is SideQuestionsFile => Boolean(value && 
 export class SideQuestionStore {
 	private readonly path: string;
 	private records: Record<string, UiSideQuestion[]>;
-	private lastWritten = '';
+	private dirty = false;
 	private recoveryFailed = false;
 
 	constructor(path: string) {
@@ -70,7 +70,6 @@ export class SideQuestionStore {
 			stored = { version: 1, records: {} };
 		}
 		this.records = stored.records;
-		this.lastWritten = JSON.stringify(stored);
 		// The store is created once per process, so a record still "running" here was
 		// cut off by an earlier exit (quit/crash mid-ask): nothing will ever settle it.
 		// Settle it as failed so the card offers retry/delete instead of spinning forever.
@@ -120,8 +119,8 @@ export class SideQuestionStore {
 			const file: SideQuestionsFile = { version: 1, records };
 			writeStateFile(this.path, file);
 			this.records = records;
-			this.lastWritten = JSON.stringify(file);
-		}
+			this.dirty = false;
+		} else this.flushPending();
 		// record() replaces objects. A changed reference also catches an
 		// answer edited in place under an existing ID while the window switched.
 		return retiring => {
@@ -141,8 +140,11 @@ export class SideQuestionStore {
 		if (entry.sessionPath !== sessionPath) entry = { ...entry, sessionPath };
 		const current = this.records[sessionPath] ?? [];
 		const index = current.findIndex((item) => item.id === entry.id);
-		if (index >= 0) current.splice(index, 1, entry);
-		else {
+		if (index >= 0) {
+			const previous = current[index]!;
+			current[index] = entry;
+			if (!this.dirty && previous !== entry && previous.status === entry.status && JSON.stringify(previous) === JSON.stringify(entry)) return;
+		} else {
 			current.push(entry);
 			// Bound the per-conversation record set; oldest asks drop off first.
 			if (current.length > MAX_RECORDS_PER_SESSION) current.sort((left, right) => left.createdAt - right.createdAt).splice(0, current.length - MAX_RECORDS_PER_SESSION);
@@ -164,21 +166,25 @@ export class SideQuestionStore {
 	}
 
 	/** Forgets a conversation entirely (session deletion). */
-	clear(sessionPath: string): void {
-		if (this.records[sessionPath] === undefined) return;
-		delete this.records[sessionPath];
-		this.persist();
+	clear(sessionPath: string, options?: { deferWrite?: boolean }): void {
+		if (Object.hasOwn(this.records, sessionPath)) {
+			delete this.records[sessionPath];
+			this.dirty = true;
+		}
+		if (!options?.deferWrite && this.dirty) this.persist();
+	}
+
+	/** Deleted questions must disappear immediately, even if the batch has not flushed yet. */
+	flushPending(): void {
+		if (!this.dirty || this.recoveryFailed) return;
+		writeStateFile(this.path, { version: 1, records: this.records });
+		this.dirty = false;
 	}
 
 	private persist(): void {
-		// The in-memory fallback must never replace unread or unpreserved bytes.
-		if (this.recoveryFailed) return;
-		const file: SideQuestionsFile = { version: 1, records: this.records };
-		const serialized = JSON.stringify(file);
-		if (serialized === this.lastWritten) return;
+		this.dirty = true;
 		try {
-			writeStateFile(this.path, file);
-			this.lastWritten = serialized;
+			this.flushPending();
 		} catch (error) {
 			console.error('Failed to record side questions:', error);
 		}

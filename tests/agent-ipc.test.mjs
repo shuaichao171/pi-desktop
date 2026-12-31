@@ -62,6 +62,9 @@ const stubs = {
 };
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (context.parentURL?.endsWith('/ipc.ts?delete-batch') && ['./conversationBranchStore', './sideQuestionStore'].includes(specifier)) {
+      return nextResolve(specifier + '.ts?delete-batch', context);
+    }
     if (specifier === './remote/remoteAccessIpc' && context.parentURL?.includes('/ipc.ts?pai-lifecycle-')) {
       const source = 'export const registerRemoteAccessIpc = () => ({ dispose: async () => {} });';
       return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
@@ -1538,6 +1541,17 @@ test('sessionDeleteBatch runs without blocking workspace navigation, updates met
   t.after(() => ipc.disposeServices());
   const valid = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
   const batchDelete = (paths) => globalThis.__ipcHandlers.get(IPC_CHANNELS.sessionDeleteBatch)(valid, paths);
+  const branches = join(root, 'conversation-branches.json'), questions = join(root, 'side-questions.json');
+  const sessions = [firstPath, secondPath, activePath, thirdPath];
+  await writeFile(branches, JSON.stringify({ version: 1, selections: Object.fromEntries(sessions.map(path => [path, 'leaf'])) }));
+  await writeFile(questions, JSON.stringify({ version: 1, records: Object.fromEntries(sessions.map(sessionPath => [sessionPath, [{
+    id: 'ask', anchorEntryId: 'leaf', sessionPath, question: 'q', answer: 'a', status: 'done', modelProvider: 'p',
+    modelId: 'm', modelName: null, contextTruncated: false, createdAt: 1,
+  }]])) }));
+  const checkRemaining = async expected => {
+    assert.deepEqual(Object.keys(JSON.parse(await readFile(branches, 'utf8')).selections), expected);
+    assert.deepEqual(Object.keys(JSON.parse(await readFile(questions, 'utf8')).records), expected);
+  };
 
   await assert.rejects(batchDelete([]), /删除会话参数无效/);
   await assert.rejects(batchDelete(['']), /删除会话参数无效/);
@@ -1552,6 +1566,7 @@ test('sessionDeleteBatch runs without blocking workspace navigation, updates met
   release();
   const outcome = await firstBatch;
   assert.deepEqual(outcome.deleted, [firstPath, aliasFirst], 'duplicate alias inherits canonical outcome');
+  await checkRemaining([secondPath, activePath, thirdPath]);
   assert.match(outcome.failed[activePath] ?? '', /不能删除当前打开的会话/);
   assert.equal(existsSync(firstPath), false);
   assert.equal(existsSync(activePath), true);
@@ -1578,6 +1593,7 @@ test('sessionDeleteBatch runs without blocking workspace navigation, updates met
   assert.match(secondOutcome.failed[thirdPath] ?? '', /shutting down/);
   assert.equal(existsSync(secondPath), false);
   assert.equal(existsSync(thirdPath), true, 'items queued after shutdown starts are not unlinked');
+  await checkRemaining([activePath, thirdPath]);
   const metaAfterShutdown = JSON.parse(await readFile(join(root, 'sessions-meta.json'), 'utf8'));
   assert.equal(Object.hasOwn(metaAfterShutdown, secondPath), false, 'metadata cleanup finishes before shutdown completes');
   const groupsAfterShutdown = JSON.parse(await readFile(join(root, 'session-groups.json'), 'utf8'));

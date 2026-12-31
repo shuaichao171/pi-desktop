@@ -24,7 +24,7 @@ const isFile = (value: unknown): value is ConversationBranchFile => Boolean(valu
 export class ConversationBranchStore {
 	private readonly path: string;
 	private selections: Record<string, string>;
-	private lastWritten = '';
+	private dirty = false;
 	private recoveryFailed = false;
 
 	constructor(path: string) {
@@ -51,7 +51,6 @@ export class ConversationBranchStore {
 			stored = { version: 1, selections: {} };
 		}
 		this.selections = stored.selections;
-		this.lastWritten = JSON.stringify(stored);
 	}
 
 	/** Leaf entry id remembered for a conversation file, if any. */
@@ -77,37 +76,43 @@ export class ConversationBranchStore {
 			selections[target] = leaf;
 			changed = true;
 		}
-		if (!changed) return;
+		if (!changed) return this.flushPending();
 		const file: ConversationBranchFile = { version: 1, selections };
 		writeStateFile(this.path, file);
 		this.selections = selections;
-		this.lastWritten = JSON.stringify(file);
+		this.dirty = false;
 	}
 
 	/** Records (null clears) the leaf to restore on the next load. */
 	record(sessionPath: string, leafId: string | null): void {
-		if (!sessionPath || (!leafId && this.selections[sessionPath] === undefined)) return;
-		if (leafId) this.selections[sessionPath] = leafId;
-		else delete this.selections[sessionPath];
+		if (!sessionPath) return;
+		if (!leafId) return this.clear(sessionPath);
+		if (this.selections[sessionPath] !== leafId) {
+			this.selections[sessionPath] = leafId;
+			this.dirty = true;
+		}
 		this.persist();
 	}
 
 	/** Forgets a conversation entirely (session deletion). */
-	clear(sessionPath: string): void {
-		if (this.selections[sessionPath] === undefined) return;
-		delete this.selections[sessionPath];
-		this.persist();
+	clear(sessionPath: string, options?: { deferWrite?: boolean }): void {
+		if (Object.hasOwn(this.selections, sessionPath)) {
+			delete this.selections[sessionPath];
+			this.dirty = true;
+		}
+		if (!options?.deferWrite) this.persist();
+	}
+
+	/** Flush the live map so a batch never reinstates another window's old selection. */
+	flushPending(): void {
+		if (!this.dirty || this.recoveryFailed) return;
+		writeStateFile(this.path, { version: 1, selections: this.selections });
+		this.dirty = false;
 	}
 
 	private persist(): void {
-		// The in-memory fallback must never replace unread or unpreserved bytes.
-		if (this.recoveryFailed) return;
-		const file: ConversationBranchFile = { version: 1, selections: this.selections };
-		const serialized = JSON.stringify(file);
-		if (serialized === this.lastWritten) return;
 		try {
-			writeStateFile(this.path, file);
-			this.lastWritten = serialized;
+			this.flushPending();
 		} catch (error) {
 			console.error('Failed to record conversation branch selection:', error);
 		}

@@ -3118,7 +3118,11 @@ export function registerIpc(options: {
 			throw error;
 		} finally { releaseMovingParent(target); }
 	}));
-	async function releaseConversationDeletion(target: string, removed: boolean): Promise<void> {
+	function clearConversationDetails(path: string): void {
+		conversationBranchStore().clear(path);
+		sideQuestionStore().clear(path);
+	}
+	async function releaseConversationDeletion(target: string, removed: boolean, clearRemoved = clearConversationDetails): Promise<void> {
 		const children = await agentService.releaseSessionDeletion(target, removed);
 		// A duplicate parent may still own some children. Clear desktop state
 		// only for confirmed removals, and skip any path recreated meanwhile.
@@ -3127,8 +3131,7 @@ export function registerIpc(options: {
 			try { await stat(path); }
 			catch (error) {
 				if ((error as NodeJS.ErrnoException).code !== 'ENOENT') continue;
-				conversationBranchStore().clear(path);
-				sideQuestionStore().clear(path);
+				clearRemoved(path);
 			}
 		}
 	}
@@ -3204,6 +3207,26 @@ export function registerIpc(options: {
 			const warn = (step: string, cause: unknown) => {
 				cleanupWarnings.push(`${step}: ${cause instanceof Error ? cause.message : String(cause)}`);
 			};
+			// Retire pending answers immediately. Bound the number of unflushed
+			// removals without rewriting both complete stores after each unlink.
+			let pendingDetails = 0;
+			let detailTimer: ReturnType<typeof setTimeout> | undefined;
+			const flushDetails = () => {
+				clearTimeout(detailTimer);
+				detailTimer = undefined;
+				pendingDetails = 0;
+				try { conversationBranchStore().flushPending(); }
+				catch (cause) { warn(getAppLocale() === 'en-US' ? 'Branch selections' : '会话分支', cause); }
+				try { sideQuestionStore().flushPending(); }
+				catch (cause) { warn(getAppLocale() === 'en-US' ? 'Side questions' : '侧问记录', cause); }
+			};
+			const clearRemoved = (path: string) => {
+				conversationBranchStore().clear(path, { deferWrite: true });
+				sideQuestionStore().clear(path, { deferWrite: true });
+				if (++pendingDetails >= 64) flushDetails();
+				// A slow agent or locked transcript may hold the next item for seconds.
+				else detailTimer ??= setTimeout(flushDetails, 1000);
+			};
 			const affectedOwners = new Set<string>();
 			const outcomesByKey = new Map<string, { ok: true } | { ok: false; reason: string; skipped?: boolean }>();
 			const skipRestored = (key: string, raw: string) => {
@@ -3269,11 +3292,10 @@ export function registerIpc(options: {
 						deleted.push(raw);
 						outcomesByKey.set(key, { ok: true });
 						sessionOwnerByPath.delete(target);
-						conversationBranchStore().clear(target);
-						sideQuestionStore().clear(target);
+						clearRemoved(target);
 					} finally {
 						releaseMovingParent(target);
-						await releaseConversationDeletion(target, removed);
+						await releaseConversationDeletion(target, removed, clearRemoved);
 					}
 				} catch (cause) {
 					if (outcomesByKey.get(key)?.ok) {
@@ -3286,6 +3308,7 @@ export function registerIpc(options: {
 				}
 			}
 			if (deletedNormalized.length) {
+				flushDetails();
 				for (const owner of affectedOwners) invalidateSessionListing(owner);
 				try {
 					await withSessionMeta(async (meta) => {

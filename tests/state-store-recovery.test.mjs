@@ -57,6 +57,49 @@ for (const [name, Store, contents, record] of [
 	}
 }
 
+for (const [name, Store, record, has] of [
+	['branches', ConversationBranchStore, (store, path) => store.record(path, 'leaf'), (store, path) => !!store.get(path)],
+	['questions', SideQuestionStore, (store, path) => store.record(path, { ...question, sessionPath: path }), (store, path) => !!store.list(path).length],
+]) {
+	test(`${name} disappear immediately during a batch, without losing concurrent edits or a failed flush`, t => {
+		const directory = fs.mkdtempSync(join(tmpdir(), 'pi-state-batch-'));
+		const path = join(directory, 'state.json');
+		t.after(() => {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+			fs.rmSync(directory, { recursive: true, force: true });
+		});
+		const store = new Store(path);
+		for (const key of ['first', 'second', 'keep']) record(store, key);
+		let fail = false, writes = 0;
+		const rename = fs.renameSync;
+		t.mock.method(fs, 'renameSync', (source, target) => {
+			if (target === path) {
+				if (fail) throw Object.assign(new Error('temporary failure'), { code: 'EIO' });
+				writes++;
+			}
+			return rename(source, target);
+		});
+		syncBuiltinESMExports();
+		store.clear('first', { deferWrite: true });
+		assert.equal(has(store, 'first'), false);
+		assert.equal(writes, 0);
+		record(store, 'another-window');
+		assert.equal(writes, 1);
+		store.clear('second', { deferWrite: true });
+		fail = true;
+		assert.throws(() => store.flushPending(), /temporary failure/);
+		assert.equal(has(new Store(path), 'second'), true);
+		fail = false;
+		store.flushPending();
+		store.flushPending();
+		assert.equal(writes, 2);
+		const reloaded = new Store(path);
+		for (const key of ['first', 'second']) assert.equal(has(reloaded, key), false);
+		for (const key of ['keep', 'another-window']) assert.equal(has(reloaded, key), true);
+	});
+}
+
 test('interrupted run recovery backs up damaged bytes before recording new runs', t => {
 	const directory = fs.mkdtempSync(join(tmpdir(), 'pi-interrupted-recovery-'));
 	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
