@@ -9,7 +9,7 @@
  */
 
 import { createHmac, randomBytes } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { open, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { sameCloudSyncDestination } from '@pidesktop/shared/cloudSync';
@@ -23,9 +23,9 @@ import { MAX_BACKUP_BYTES } from './responseBody.ts';
 const BACKUP_FORMAT = 'pi-desktop.provider-backup';
 const BACKUP_VERSION = 1;
 const AUTO_SYNC_DEBOUNCE_MS = 2000;
-const MAX_MODELS_BYTES = 8_000_000;
-const MAX_AUTH_BYTES = 8_000_000;
-const MAX_PREFS_BYTES = 1_000_000;
+const MAX_MODELS_CHARS = 8_000_000;
+const MAX_AUTH_CHARS = 8_000_000;
+const MAX_PREFS_CHARS = 1_000_000;
 
 class AutoSyncCancelledError extends Error {
 	constructor() { super('自动同步已取消'); this.name = 'AbortError'; }
@@ -79,6 +79,42 @@ function countDatabase(files: BackupFileSet) {
 	}
 	try { return describeProviderDatabase(files['models.json'], files['auth.json']); }
 	catch { throw new Error('备份中的 models.json 或 auth.json 格式无效'); }
+}
+
+/** Bound each read to the opened file's size and never repair corrupt credential bytes silently. */
+async function readProviderFile(path: string, maxChars: number, signal?: AbortSignal): Promise<string | null> {
+	signal?.throwIfAborted();
+	let file: FileHandle;
+	try { file = await open(path, 'r'); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+		throw error;
+	}
+	try {
+		const before = await file.stat();
+		if (!before.isFile()) throw new Error('本地配置不是普通文件，已取消上传');
+		// The agent limits UTF-16 code units. Each can require up to three UTF-8 bytes.
+		if (before.size > maxChars * 3) throw new Error('本地配置文件过大，已取消上传');
+		signal?.throwIfAborted();
+		const bytes = Buffer.allocUnsafe(before.size);
+		const changed = '读取期间供应商配置已更改，已取消上传，请重试';
+		for (let offset = 0; offset < bytes.length;) {
+			const { bytesRead } = await file.read(bytes, offset, Math.min(bytes.length - offset, 256 * 1024));
+			signal?.throwIfAborted();
+			if (!bytesRead) throw new Error(changed);
+			offset += bytesRead;
+		}
+		const after = await file.stat();
+		if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) throw new Error(changed);
+		signal?.throwIfAborted();
+		let text: string;
+		try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+		catch { throw new Error('本地配置不是有效的 UTF-8，已取消上传'); }
+		if (text.length > maxChars) throw new Error('本地配置文件过大，已取消上传');
+		return text.trim() ? text : null;
+	} finally {
+		await file.close();
+	}
 }
 
 export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncService {
@@ -257,21 +293,11 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		throw new Error('云同步配置不完整，请先保存连接信息');
 	};
 
-	const readLocalDatabase = async (): Promise<BackupFileSet> => {
+	const readLocalDatabase = async (signal?: AbortSignal): Promise<BackupFileSet> => {
 		const directory = getAgentDir();
-		const readOptional = async (path: string, max: number): Promise<string | null> => {
-			let text: string;
-			try { text = await readFile(path, 'utf8'); }
-			catch (error) {
-				if (error instanceof Error && 'code' in error && (error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-				throw error;
-			}
-			if (text.length > max) throw new Error('本地配置文件过大，已取消上传');
-			return text.trim() ? text : null;
-		};
-		const models = await readOptional(join(directory, 'models.json'), MAX_MODELS_BYTES);
-		const auth = await readOptional(join(directory, 'auth.json'), MAX_AUTH_BYTES);
-		const prefs = await readOptional(join(directory, 'model-prefs.json'), MAX_PREFS_BYTES);
+		const models = await readProviderFile(join(directory, 'models.json'), MAX_MODELS_CHARS, signal);
+		const auth = await readProviderFile(join(directory, 'auth.json'), MAX_AUTH_CHARS, signal);
+		const prefs = await readProviderFile(join(directory, 'model-prefs.json'), MAX_PREFS_CHARS, signal);
 		if (models === null && auth === null && prefs === null) throw new Error('本地尚未配置任何模型供应商，无需上传备份');
 		return {
 			'models.json': models,
@@ -284,8 +310,8 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		if (!bytes.length) throw new Error('云端备份文件为空');
 		if (bytes.length > MAX_BACKUP_BYTES) throw new Error('云端备份超过大小限制（24 MB）');
 		let value: unknown;
-		try { value = JSON.parse(Buffer.from(bytes).toString('utf8')); }
-		catch { throw new Error('云端备份不是有效的 JSON，文件可能已损坏'); }
+		try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
+		catch { throw new Error('云端备份不是有效的 UTF-8 JSON，文件可能已损坏'); }
 		if (!isRecord(value) || value.format !== BACKUP_FORMAT) throw new Error('云端文件不是 Pi Desktop 的供应商备份');
 		if (value.version !== BACKUP_VERSION) throw new Error(`云端备份版本（${String(value.version)}）不受当前版本应用支持`);
 		const files = value.files;
@@ -297,7 +323,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 		const authJson = files['auth.json'] as string | null;
 		const modelPrefsJson = files['model-prefs.json'] as string | null;
 		if (modelsJson === null && authJson === null && modelPrefsJson === null) throw new Error('云端备份为空，缺少配置文件');
-		if ((modelsJson !== null && modelsJson.length > MAX_MODELS_BYTES) || (authJson !== null && authJson.length > MAX_AUTH_BYTES) || (modelPrefsJson !== null && modelPrefsJson.length > MAX_PREFS_BYTES)) throw new Error('云端备份中的文件超过大小限制');
+		if ((modelsJson !== null && modelsJson.length > MAX_MODELS_CHARS) || (authJson !== null && authJson.length > MAX_AUTH_CHARS) || (modelPrefsJson !== null && modelPrefsJson.length > MAX_PREFS_CHARS)) throw new Error('云端备份中的文件超过大小限制');
 		const headerTime = lastModifiedHeader !== null && !Number.isNaN(Date.parse(lastModifiedHeader)) ? new Date(lastModifiedHeader).toISOString() : null;
 		const uploadedAt = typeof value.uploadedAt === 'string' && !Number.isNaN(Date.parse(value.uploadedAt)) ? new Date(value.uploadedAt).toISOString() : headerTime;
 		const appVersion = typeof value.appVersion === 'string' && value.appVersion.trim() ? value.appVersion : null;
@@ -324,7 +350,7 @@ export function createCloudSyncService(deps: CloudSyncServiceDeps): CloudSyncSer
 			// A manual upload also spans three asynchronous reads. Don't send a
 			// mix of two revisions if a provider was edited between those reads.
 			const revision = databaseRevision;
-			const files = await readLocalDatabase();
+			const files = await readLocalDatabase(controller?.signal);
 			checkCancelled();
 			if (revision !== databaseRevision) throw new Error('读取期间供应商配置已更改，已取消上传，请重试');
 			const envelope: ProviderBackupEnvelope = {

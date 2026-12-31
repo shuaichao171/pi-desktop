@@ -11,12 +11,27 @@ registerHooks({ resolve(specifier, context, nextResolve) {
     if (specifier === '@earendil-works/pi-coding-agent') return stub('export const getAgentDir=()=>"/fixture";');
     if (specifier === 'node:fs/promises') return stub(`
       import { basename } from 'node:path';
-      export const readFile = async path => {
+      const contents = async path => {
         const f = globalThis.${fixtureKey};
         f.fileReads++;
         await f.fileReadGate;
         f.onFileRead?.(basename(path));
-        return f.fileContents?.[basename(path)] ?? JSON.stringify({providers:{fixture:{models:[]}}});
+        return Buffer.from(f.fileContents?.[basename(path)] ?? JSON.stringify({providers:{fixture:{models:[]}}}));
+      };
+      export const open = async path => {
+        const f = globalThis.${fixtureKey};
+        const data = await contents(path);
+        let offset = 0;
+        return {
+          async stat() { return { size: f.reportedSize ?? data.length, isFile: () => true, mtimeMs: f.fileTime }; },
+          async read(buffer, start, length) {
+            const bytesRead = data.copy(buffer, start, offset, offset + Math.min(length, f.shortRead ?? length));
+            offset += bytesRead;
+            f.onChunk?.();
+            return { bytesRead };
+          },
+          async close() { f.closedFiles = (f.closedFiles ?? 0) + 1; },
+        };
       };
     `);
     if (specifier === './cloudSyncStore.ts') return stub(`
@@ -411,6 +426,50 @@ test('upload and preview reject malformed provider files before replacing a usab
   assert.equal(result.models, 1);
   assert.equal(f.uploads, 1);
   assert.equal(f.config.lastError, null);
+});
+
+test('invalid UTF-8 inside a credential cannot silently become a replacement character during preview', async t => {
+  const f = fixture(t);
+  f.download = backup('x-corrupt');
+  const offset = f.download.bytes.indexOf('x-corrupt');
+  assert.ok(offset > 0);
+  f.download.bytes[offset] = 0xff;
+  await assert.rejects(f.service.inspect(), /UTF-8|已损坏/);
+  assert.equal(f.restore.mock.callCount(), 0);
+  f.download = backup('中😀\uFFFD');
+  assert.ok((await f.service.inspect()).revision);
+});
+
+test('local invalid UTF-8 and files changed during a read are never uploaded', async t => {
+  const f = fixture(t);
+  const auth = Buffer.from('{"fixture":{"value":"damaged"}}');
+  auth[auth.indexOf('damaged')] = 0xff;
+  f.fileContents = { 'auth.json': auth };
+  await assert.rejects(f.service.upload(), /UTF-8|已损坏/);
+  assert.equal(f.closedFiles, 2);
+  f.fileContents = { 'auth.json': '{"fixture":{"value":"中😀"}}' };
+  f.shortRead = 3;
+  f.fileTime = 1;
+  f.onChunk = () => { f.fileTime++; };
+  await assert.rejects(f.service.upload(), /已更改/);
+  assert.equal(f.uploads, 0);
+  assert.equal(f.closedFiles, 3);
+  f.onChunk = undefined;
+  assert.equal((await f.service.upload()).credentials, 1);
+  assert.equal(f.closedFiles, 6);
+});
+
+test('an oversized local file is rejected before reading it and a premature EOF aborts the upload', async t => {
+  const f = fixture(t);
+  let chunks = 0;
+  f.onChunk = () => { chunks++; };
+  f.reportedSize = 128 * 1024 * 1024;
+  await assert.rejects(f.service.upload(), /过大|大小限制/);
+  assert.equal(chunks, 0);
+  f.reportedSize = 1024;
+  await assert.rejects(f.service.upload(), /已更改/);
+  assert.equal(f.closedFiles, 2);
+  assert.equal(f.uploads, 0);
 });
 
 test('a provider change between local file reads prevents a mixed manual backup even with auto-sync off', async t => {
