@@ -23,6 +23,9 @@ const MAX_TIME = 8000;
 const MIN_CHECK_TIME = 2000;
 /** Concurrent metadata checks for path matches; the pool stays small and result order is kept. */
 const VERIFY_BATCH = 64;
+// A content batch may include one larger file allowed by the project's rules.
+const CONTENT_BATCH_FILES = 16;
+const CONTENT_BATCH_BYTES = 2 * 1024 * 1024;
 const FILTER_SLICE_MS = 8;
 const DEFAULT_RULES: ProjectSearchRules = {
 	ignoredDirectories: ['.git', '.hg', '.svn', 'node_modules', '.pnpm', '.yarn', '.next', '.nuxt', '.cache', '__pycache__', '.venv'],
@@ -93,11 +96,16 @@ function queryTerms(query: unknown, sensitive = false): string[] {
 function within(root: string, path: string): boolean { const value = relative(root, path); return !value || !isAbsolute(value) && value !== '..' && !value.startsWith(`..${sep}`); }
 export function piSessionDirectory(root: string, cwd: string): string { return join(root, `--${resolve(cwd).replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`); }
 function digest(value: unknown): string { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
+/** A result page must not retain the whole source string or half an emoji. */
+function copyExcerpt(text: string, start: number, end: number): string {
+	const excerpt = text.slice(start, end).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/gu, '');
+	return Buffer.from(excerpt, 'utf16le').toString('utf16le');
+}
 function snippet(text: string, terms: string[]): string {
 	const normalized = text.replace(/\s+/gu, ' ').trim(), lower = normalized.toLocaleLowerCase();
 	const offsets = terms.map((term) => lower.indexOf(term.toLocaleLowerCase())).filter((index) => index >= 0);
 	const start = Math.max(0, (offsets.length ? Math.min(...offsets) : 0) - 65);
-	const excerpt = Buffer.from(normalized.slice(start, start + 220), 'utf16le').toString('utf16le');
+	const excerpt = copyExcerpt(normalized, start, start + 220);
 	return `${start ? '…' : ''}${excerpt}${normalized.length > start + 220 ? '…' : ''}`;
 }
 function page<T>(key: string, results: T[], extra: Record<string, unknown>,
@@ -747,10 +755,10 @@ async function scanProject(cwd: string, request: ProjectSearchRequest, token: Se
 	const included = globFilter(rules.include);
 	const pathTerms = terms.map(term => literalSearchPattern(term.replace(/\\/g, '/'), request.caseSensitive));
 	const content = request.mode === 'content' && terms.length ? literalSearchPattern(request.query, request.caseSensitive) : null;
+	const multilineQuery = /[\r\n]/.test(request.query);
 	// An entry that is not a link itself resolves inside the root exactly when its
 	// directory does, so one realpath per directory covers all of its matches.
 	const directories = new Map<string, Promise<boolean>>();
-	let scanBytes = 0;
 	const candidates: ProjectSearchMatch[] = [];
 	// A warm cache can filter thousands of paths without any I/O. Give IPC a
 	// chance to deliver cancellation even when every candidate is rejected.
@@ -769,6 +777,48 @@ async function scanProject(cwd: string, request: ProjectSearchRequest, token: Se
 		if (request.mode !== 'content' && !pathTerms.every(term => entry.path.search(term) >= 0)) continue;
 		candidates.push(entry);
 	}
+	// Check metadata in parallel, then allocate reads in listing order. A slow
+	// file must not change which results fit the scan budget or a given page.
+	async function* readContents() {
+		let scanBytes = 0;
+		for (let start = 0; start < candidates.length; start += CONTENT_BATCH_FILES) {
+			if (token.stopped() || scanBytes >= MAX_SCAN_BYTES) { truncated = true; return; }
+			const entries = candidates.slice(start, start + CONTENT_BATCH_FILES);
+			const checked = await Promise.all(entries.map(entry => checkEntry(root, entry, directories).catch(() => {
+				skipReasons.unreadable++;
+				return null;
+			})));
+			for (let i = 0; i < checked.length;) {
+				if (token.cancelled()) return;
+				if (i > 0 && token.stopped()) { truncated = true; return; }
+				const reads: Promise<{ entry: ProjectSearchMatch; bytes: Buffer } | null>[] = [];
+				let batchBytes = 0;
+				while (i < checked.length) {
+					const found = checked[i];
+					if (!found) { i++; continue; }
+					const { path, details } = found;
+					if (details.size > rules.maxFileBytes) { skipReasons.large++; i++; continue; }
+					if (scanBytes + details.size > MAX_SCAN_BYTES) { truncated = true; break; }
+					if (reads.length && batchBytes + details.size > CONTENT_BATCH_BYTES) break;
+					const entry = entries[i]!;
+					// Do not retain fulfilled reads in the metadata array across batches.
+					checked[i++] = null;
+					batchBytes += details.size;
+					scanBytes += details.size;
+					const shared = !!found.contents;
+					reads.push((found.contents ??= readCheckedFile(path, details)).then(bytes => {
+						if (!shared) { diagnostics.filesRead++; diagnostics.bytesRead += bytes.length; }
+						return { entry, bytes };
+					}, () => { skipReasons.unreadable++; return null; }));
+				}
+				if (!reads.length) {
+					if (i < checked.length) return; // Remaining scan budget cannot fit the next file.
+					break;
+				}
+				for (const result of await Promise.all(reads)) if (result) yield result;
+			}
+		}
+	}
 	if (request.mode !== 'content') for (let start = 0; start < candidates.length; start += VERIFY_BATCH) {
 		if (token.stopped()) { truncated = true; break; }
 		const checked = await Promise.all(candidates.slice(start, start + VERIFY_BATCH).map(async (entry) => {
@@ -778,25 +828,18 @@ async function scanProject(cwd: string, request: ProjectSearchRequest, token: Se
 			} catch { skipReasons.unreadable++; return null; }
 		}));
 		for (const match of checked) if (match) results.push(match);
-	} else if (content) for (const entry of candidates) {
-		if (token.stopped() || scanBytes >= MAX_SCAN_BYTES) { truncated = true; break; }
+	} else if (content) for await (const { entry, bytes } of readContents()) {
 		try {
-			const found = await checkEntry(root, entry, directories);
-			if (!found) continue;
-			const { path, details } = found;
-			if (details.size > rules.maxFileBytes) { skipReasons.large++; continue; }
-			if (scanBytes + details.size > MAX_SCAN_BYTES) { truncated = true; break; }
-			// Charge even a read interrupted by a writer against this scan's budget.
-			scanBytes += details.size;
-			const shared = !!found.contents;
-			const bytes = await (found.contents ??= readCheckedFile(path, details));
-			if (!shared) { diagnostics.filesRead++; diagnostics.bytesRead += bytes.length; }
 			if (token.cancelled()) return cancelled();
 			if (bytes.includes(0)) { skipReasons.binary++; continue; }
 			let text: string;
 			try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { skipReasons.binary++; continue; }
-			// A few MiB of short lines can expand to millions of strings with split().
-			// Walk the original UTF-16 offsets, yielding periodically for cancellation.
+			// Locate the next hit once, instead of slicing and searching every
+			// intervening line. Results never span lines or repeat on one line.
+			if (multilineQuery) continue;
+			content.lastIndex = 0;
+			let match = content.exec(text);
+			if (!match) continue;
 			let start = 0, line = 1, lastYield = 0;
 			for (let end = 0; end <= text.length; end++) {
 				if (end - lastYield >= 256 * 1024) {
@@ -806,17 +849,21 @@ async function scanProject(cwd: string, request: ProjectSearchRequest, token: Se
 				}
 				const code = text.charCodeAt(end);
 				if (code !== 10 && code !== 13 && end !== text.length) continue;
-				const column = end - start >= request.query.length ? text.slice(start, end).search(content) : -1;
-				if (column >= 0) {
-					const excerpt = text.slice(start + Math.max(0, column - 65), Math.min(end, start + column + request.query.length + 155));
-					// A paginated snippet must not retain the complete decoded file in V8.
-					results.push({ ...entry, size: details.size, resultId: `${entry.path}:${line}:${column + 1}`, line, column: column + 1,
-						snippet: Buffer.from(excerpt, 'utf16le').toString('utf16le') });
+				if (match.index < end) {
+					const column = match.index - start;
+					const excerpt = copyExcerpt(text, Math.max(start, match.index - 65), Math.min(end, match.index + request.query.length + 155));
+					results.push({ ...entry, size: bytes.length, resultId: `${entry.path}:${line}:${column + 1}`, line, column: column + 1,
+						snippet: excerpt });
 					if (results.length >= MAX_ENTRIES) { truncated = true; break; }
 				}
 				if (code === 13 && text.charCodeAt(end + 1) === 10) end++;
 				start = end + 1;
 				line++;
+				if (match.index < start) {
+					content.lastIndex = start;
+					match = content.exec(text);
+					if (!match) break;
+				}
 			}
 		} catch { skipReasons.unreadable++; }
 		if (results.length >= MAX_ENTRIES) { truncated = true; break; }

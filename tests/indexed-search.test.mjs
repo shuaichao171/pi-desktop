@@ -381,6 +381,22 @@ test('file search locates literal matches in the original text across Unicode an
   assert.equal((await search('needle [xX]')).total, 0);
 });
 
+test('snippet boundaries leave emoji intact in file and conversation search without moving the hit', async t => {
+  const f = await fixture(t);
+  const text = '🙂' + 'a'.repeat(64) + 'needle' + 'b'.repeat(220) + '🙂';
+  const content = text.slice(0, 72 + 154) + '🙂';
+  const transcript = text.slice(0, 220) + '🙂';
+  await writeFile(join(f.cwd, 'source.txt'), content);
+  await session(f, 'unicode', [message('question', null, transcript)]);
+  const page = await searchProjectFiles(f.cwd, { query: 'needle', mode: 'content' });
+  assert.equal(page.files[0].column, 67);
+  const history = await searchSessionsPage(f.sessionsRoot, [f.cwd], { query: 'needle' });
+  for (const item of [page.files[0], history.sessions[0]]) {
+    assert.ok(item.snippet.isWellFormed());
+    assert.match(item.snippet, /a{64}needleb{140}/);
+  }
+});
+
 test('literal glob prefixes and suffixes preserve optional globstar directories and case folding', async t => {
   const f = await fixture(t);
   await mkdir(join(f.cwd, 'Src'));

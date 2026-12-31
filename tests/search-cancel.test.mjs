@@ -27,6 +27,7 @@ registerHooks({
             globalThis.__sharedSearchRead.started.resolve();
             await globalThis.__sharedSearchRead.resume.promise;
           }
+          if (probe?.openFile) return probe.openFile(path, ...args);
           return fs.open(path, ...args);
         }
         export async function lstat(path) {
@@ -194,6 +195,47 @@ test('concurrent project queries share directory and file reads while matching a
   const edited = await searchProjectFiles(root, { query: 'changed', mode: 'content' });
   assert.equal(edited.total, 1);
   assert.equal(edited.diagnostics.filesRead, files.length);
+});
+
+test('content reads overlap in bounded batches and retain filename order even with a slow first file', async t => {
+  const { searchProjectFiles, getProjectSearchRules } = await import('../packages/desktop/src/main/indexedSearch.ts');
+  const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'pi-content-batches-')));
+  t.after(async () => {
+    delete globalThis.__projectSearchProbe;
+    await fs.rm(root, { recursive: true });
+  });
+  const sizes = new Map();
+  const MiB = 1024 * 1024;
+  for (let i = 0; i < 48; i++) {
+    const path = join(root, String(i).padStart(2, '0') + '.txt');
+    const size = i < 32 ? 128 : i === 40 ? 3 * MiB : 512 * 1024;
+    sizes.set(path, size);
+    await fs.writeFile(path, 'needle'.padEnd(size, 'x'));
+  }
+  let active = 0, peak = 0, bytes = 0, high = 0;
+  const probe = globalThis.__projectSearchProbe = {
+    opens: 0, reads: 0,
+    async openFile(path, ...args) {
+      const size = sizes.get(path);
+      peak = Math.max(peak, ++active);
+      high = Math.max(high, bytes += size);
+      if (probe.reads === 1) await new Promise(resolve => setTimeout(resolve, 20));
+      const file = await fs.open(path, ...args);
+      const close = file.close.bind(file);
+      file.close = async () => {
+        try { await close(); } finally { active--; bytes -= size; }
+      };
+      return file;
+    },
+  };
+  const rules = { ...getProjectSearchRules(root), maxFileBytes: 4 * MiB };
+  const page = await searchProjectFiles(root, { query: 'needle', mode: 'content', rules });
+  assert.deepEqual(page.files.map(file => join(root, file.path)), [...sizes.keys()]);
+  assert.equal(probe.reads, 48);
+  assert.equal(active, 0);
+  assert.equal(bytes, 0);
+  assert.ok(peak > 1 && peak <= 16, 'small files overlap within the descriptor budget');
+  assert.equal(high, 3 * MiB, 'a file over the 2 MiB batch allowance is read alone');
 });
 
 test('project listings retire cold workspaces but keep recently used listings and saved search rules', async t => {
