@@ -12,11 +12,15 @@ import { activeRunIdFromEntries, readConversationRuns } from './conversationRuns
 const execFileAsync = promisify(execFile);
 const ENTRY_TYPE = 'pi-desktop:file-changes-v1';
 const UNCERTAIN_SHELL = '并发或不完整 Shell 扫描，无法准确归因';
+const PARTIAL_SCAN = '文件扫描未覆盖整个项目，未列出的改动不在撤销范围内。';
 const MAX_FILE_BYTES = 64 * 1024;
 const MAX_HASH_BYTES = 8 * 1024 * 1024;
 const MAX_SCAN_BYTES = 16 * 1024 * 1024;
 const MAX_DIFF_CHARS = 96 * 1024;
 const MAX_SCAN_FILES = 3000;
+// A full baseline must not crowd out all confirmed additions. They share
+// the ordinary byte budgets and cannot displace a captured preimage.
+const MAX_EXTRA_ADDITIONS = 200;
 const MAX_SCAN_TEXT = 4 * 1024 * 1024;
 const MAX_SAVED_FILES = 1000;
 const MAX_SAVED_TEXT = 2 * 1024 * 1024;
@@ -30,7 +34,7 @@ type SavedFile = { path: string; before: FileState; after: FileState; uncertainS
 type ObservedFile = { signature: string; size: number; state: FileState; complete: boolean };
 // null means the ignored-name scan failed independently of the normal file scan.
 type Listing = { paths: string[]; complete: boolean; excluded?: string[] | null };
-type ToolBaseline = { sessionId: string; broad: boolean; complete: boolean; candidates: Set<string> | null; files: Map<string, FileState> };
+type ToolBaseline = { sessionId: string; broad: boolean; complete: boolean; partial: boolean; candidates: Set<string> | null; files: Map<string, FileState> };
 type PendingTool = { concurrent: boolean; baseline?: ToolBaseline };
 type BranchSnapshot = { branch: SessionEntry[]; entryRuns: ReadonlyMap<string, string> };
 const missing = (): FileState => ({ exists: false, fingerprint: 'missing', text: '' });
@@ -155,8 +159,11 @@ export class SessionFileChanges {
 		if (target < 0) return null;
 		const atEntry = new Map<string, SavedFile>();
 		const touched = new Map<string, CheckpointRecord>();
+		let partial = false;
 		branch.forEach((entry, index) => {
-			const records = entry.type === 'custom' && entry.customType === ENTRY_TYPE ? this.readEntryFiles(entry.data) : [];
+			if (entry.type !== 'custom' || entry.customType !== ENTRY_TYPE) return;
+			if (index > target && (entry.data as { partial?: unknown } | null)?.partial === true) partial = true;
+			const records = this.readEntryFiles(entry.data);
 			for (const record of records) {
 				const key = candidateKey(record.path);
 				if (index <= target) { atEntry.set(key, record); continue; }
@@ -194,7 +201,8 @@ export class SessionFileChanges {
 			}
 			if (file.before.text === null || file.after.text === null) file.reason ??= '二进制、超大或未完整捕获的文件，无法自动还原';
 		}
-		return { files, ...(touched.size > 500 ? { warning: '超过 500 个文件，仅列出前 500 个；未列出的改动不在回退范围内。' } : {}) };
+		const warning = touched.size > 500 ? '超过 500 个文件，仅列出前 500 个；未列出的改动不在回退范围内。' : partial ? PARTIAL_SCAN : undefined;
+		return { files, ...(warning && { warning }) };
 	}
 
 	/** Share the branch and run membership used to construct the history window. */
@@ -290,15 +298,18 @@ export class SessionFileChanges {
 			if (!broad && !path) return;
 			// Remember overlaps throughout both scans, regardless of which tool finishes first.
 			for (const active of this.pending.values()) active.concurrent = true;
-			if (this.pending.size >= 16) return;
+			if (this.pending.size >= 16) { this.checkpoint.uncovered(PARTIAL_SCAN); return; }
 			this.pending.set(id, pending);
 			const listing: Listing = broad ? await this.listFiles(true) : { paths: [path!], complete: true };
-			if (broad && (!listing.complete || listing.excluded === null)) this.checkpoint.uncovered('Shell 文件扫描未覆盖整个项目，未列出的改动不在撤销范围内。');
 			const files = await this.capture(listing.paths, broad);
-			if (sessionId !== this.manager.getSessionId()) return;
+			if (sessionId !== this.manager.getSessionId() || this.pending.get(id) !== pending) return;
+			// Enumerating names and successfully reading contents are distinct.
+			// Unreadable preimages must still count as existing names.
+			const partial = !listing.complete || listing.excluded === null || files.size < listing.paths.length;
+			if (partial) this.checkpoint.uncovered(PARTIAL_SCAN);
 			const candidates = listing.excluded === null ? null : new Set(listing.paths.map(candidateKey));
 			for (const path of listing.excluded ?? []) candidates?.add(candidateKey(path));
-			pending.baseline = { sessionId, broad, complete: listing.complete, candidates, files };
+			pending.baseline = { sessionId, broad, complete: listing.complete, partial, candidates, files };
 		} catch { /* Change previews must never prevent a tool from running. */ }
 		finally { if (!pending.baseline && this.pending.get(id) === pending) this.pending.delete(id); }
 	}
@@ -324,8 +335,10 @@ export class SessionFileChanges {
 					}
 				}
 			}
-			const after = await this.capture(paths, baseline.broad);
+			const after = await this.capture(paths, baseline.broad, baseline.files.size);
 			if (baseline.sessionId !== this.manager.getSessionId() || this.pending.get(id) !== pending) return;
+			let partial = baseline.partial || !complete || after.size < paths.length;
+			if (partial) this.checkpoint.uncovered(PARTIAL_SCAN);
 			const uncertainShell = baseline.broad && (!complete || pending.concurrent);
 			const runId = activeRunIdFromEntries(this.manager.getBranch());
 			const updates: SavedFile[] = [];
@@ -337,7 +350,7 @@ export class SessionFileChanges {
 				this.checkpoint.record(path, before, current, uncertainShell ? UNCERTAIN_SHELL : undefined);
 				const fileKey = candidateKey(path);
 				const previous = this.files.get(fileKey);
-				if (!previous && this.files.size >= MAX_SAVED_FILES) continue;
+				if (!previous && this.files.size >= MAX_SAVED_FILES) { partial = true; continue; }
 				// Preserve the first baseline across contiguous tool edits. If another
 				// actor changed the file between tools, rebase before attributing new edits.
 				const initial = previous?.after.fingerprint === before.fingerprint ? previous.before : before;
@@ -345,9 +358,9 @@ export class SessionFileChanges {
 				this.applyTurn(record, before, runId);
 				updates.push(record);
 			}
-			if (!updates.length) return;
-			this.manager.appendCustomEntry(ENTRY_TYPE, { files: updates });
-			this.changed(this.view());
+			if (!updates.length && !partial) return;
+			this.manager.appendCustomEntry(ENTRY_TYPE, { files: updates, ...(partial && { partial: true }) });
+			if (updates.length) this.changed(this.view());
 		} catch { /* A failed preview must not replace the actual tool result. */ }
 		finally { if (this.pending.get(id) === pending) this.pending.delete(id); }
 	}
@@ -365,12 +378,12 @@ export class SessionFileChanges {
 		return record;
 	}
 
-	private async capture(paths: string[], scan: boolean): Promise<Map<string, FileState>> {
+	private async capture(paths: string[], scan: boolean, preimages = 0): Promise<Map<string, FileState>> {
 		const result = new Map<string, FileState>();
 		let textBytes = 0;
 		let cursor = 0;
 		const budget = { bytes: 0 };
-		const selected = paths.slice(0, MAX_SCAN_FILES);
+		const selected = paths.slice(0, Math.max(MAX_SCAN_FILES, preimages + MAX_EXTRA_ADDITIONS));
 		if (scan) {
 			const current = new Set(selected);
 			for (const path of this.observed.keys()) if (!current.has(path)) this.observed.delete(path);
@@ -380,6 +393,10 @@ export class SessionFileChanges {
 				const path = selected[cursor++]!;
 				const state = await this.readState(path, textBytes < MAX_SCAN_TEXT, budget, scan);
 				if (!state) continue;
+				if (state.text && textBytes + state.text.length > MAX_SCAN_TEXT) {
+					state.text = null;
+					state.preview = 'too-large';
+				}
 				textBytes += state.text?.length ?? 0;
 				result.set(path, state);
 			}
@@ -394,6 +411,7 @@ export class SessionFileChanges {
 		if (known && (known.complete || !includeText) && budget.bytes + known.size <= MAX_SCAN_BYTES) {
 			const info = await lstat(resolve(this.cwd, path), { bigint: true }).catch(() => null);
 			if (info?.isFile() && signatureOf(info) === known.signature) {
+				if (budget.bytes + known.size > MAX_SCAN_BYTES) return null;
 				budget.bytes += known.size;
 				return includeText || known.state.text === null ? { ...known.state } : { ...known.state, text: null, preview: 'too-large' };
 			}

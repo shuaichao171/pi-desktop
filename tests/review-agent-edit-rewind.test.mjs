@@ -123,3 +123,65 @@ test('rewind restores UTF-8 BOM and CRLF bytes from captured text', async t => {
   await reopened.rewindEditCheckpoint('first', historical);
   assert.deepEqual(await readFile(path), original);
 });
+
+test('a full shell scan still captures confirmed additions and reports skipped preimages on reopen', async t => {
+  const f = await fixture(t);
+  f.user('first');
+  const names = Array.from({ length: 3001 }, (_, i) => 'item-' + i);
+  const excluded = 'ignored.txt';
+  for (const name of [names[0], names.at(-1), excluded]) await writeFile(join(f.cwd, name), 'existing');
+  t.mock.method(f.tracker, 'listFiles', async before => before
+    ? { paths: names, complete: true, excluded: [excluded] }
+    : { paths: [...names, excluded, 'new.txt'], complete: true });
+  const read = f.tracker.readState.bind(f.tracker);
+  let calls = 0;
+  t.mock.method(f.tracker, 'readState', async (path, ...args) => {
+    ++calls;
+    return path.startsWith('item-') && path !== names[0] && path !== names.at(-1)
+      ? { exists: false, fingerprint: 'missing', text: '' }
+      : read(path, ...args);
+  });
+  await f.hooks.get('agent_start')();
+  await f.tracker.beforeTool('shell', 'bash', {});
+  assert.equal(calls, 3000);
+  for (const name of [names[0], names.at(-1), 'new.txt']) await writeFile(join(f.cwd, name), 'new');
+  await f.tracker.afterTool('shell');
+  await f.hooks.get('agent_end')();
+  const reopened = f.reopen();
+  const latest = await reopened.getCheckpoint();
+  for (const view of [latest, await reopened.editRewindPreview('first')]) {
+    assert.match(view.warning, /未覆盖/);
+    assert.deepEqual(view.files.map(file => [file.path, file.status]).sort(), [[names[0], 'ready'], ['new.txt', 'ready']]);
+  }
+  await reopened.rewindCheckpoint(latest);
+  assert.equal(await readFile(join(f.cwd, names[0]), 'utf8'), 'existing');
+  assert.equal(await readFile(join(f.cwd, names.at(-1)), 'utf8'), 'new');
+  assert.equal(await readFile(join(f.cwd, excluded), 'utf8'), 'existing');
+  await assert.rejects(readFile(join(f.cwd, 'new.txt')), { code: 'ENOENT' });
+});
+
+for (const stage of ['before', 'after']) {
+  test('a failed ' + stage + ' snapshot leaves a visible warning even when the shell has no recorded changes', async t => {
+    const f = await fixture(t);
+    f.user('first');
+    await writeFile(join(f.cwd, 'skipped.txt'), 'existing');
+    const read = f.tracker.readState.bind(f.tracker);
+    let before = true;
+    t.mock.method(f.tracker, 'readState', async (...args) => args[0] === 'skipped.txt' && (stage === 'before') === before ? null : read(...args));
+    await f.hooks.get('agent_start')();
+    await f.tracker.beforeTool('shell', 'powershell', {});
+    before = false;
+    await writeFile(join(f.cwd, 'skipped.txt'), 'new');
+    await f.tracker.afterTool('shell');
+    await f.hooks.get('agent_end')();
+    const reopened = f.reopen();
+    const view = await reopened.getCheckpoint();
+    assert.deepEqual(view.files, []);
+    assert.match(view.warning, /未覆盖/);
+    assert.deepEqual(reopened.snapshot(), []);
+    f.user('later');
+    await f.edit('safe', 'safe.txt', 'created');
+    assert.match((await f.reopen().editRewindPreview('first')).warning, /未覆盖/);
+    assert.equal((await f.reopen().editRewindPreview('later')).warning, undefined);
+  });
+}

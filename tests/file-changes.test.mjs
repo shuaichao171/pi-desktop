@@ -280,6 +280,10 @@ test('shell scans reuse settled files but detect same-size edits, restored mtime
     f.tracker.readFile = (...args) => { reads++; return readFile(...args); };
     await shell('idle', async () => {});
     assert.equal(reads, 0, 'unchanged files are not opened again');
+    const budget = { bytes: 16 * 1024 * 1024 - Buffer.byteLength('before\n') };
+    const cached = await Promise.all(['quiet.txt', 'same-size.txt'].map(name => f.tracker.readState(name, true, budget, true)));
+    assert.equal(cached.filter(Boolean).length, 1, 'parallel cache hits still share one scan budget');
+    assert.equal(budget.bytes, 16 * 1024 * 1024);
     await shell('edit', async () => {
       await writeFile(path('same-size.txt'), 'after!\n');
       await writeFile(path('restored.txt'), 'after!\n'); await utimes(path('restored.txt'), old, old);
@@ -293,5 +297,17 @@ test('shell scans reuse settled files but detect same-size edits, restored mtime
     // Freshly written files are never trusted, so a second quick edit is seen too.
     await shell('again', async () => { await writeFile(path('same-size.txt'), 'third!\n'); });
     assert.match(f.tracker.diffs({ kind: 'conversation' }).find(item => item.path === 'same-size.txt').diff, /\+third!/);
+  } finally { await f.cleanup(); }
+});
+
+test('parallel shell snapshots cannot retain text beyond the shared budget', async t => {
+  const f = await fixture();
+  try {
+    const text = 'a'.repeat(64 * 1024);
+    t.mock.method(f.tracker, 'readState', async (path, include) =>
+      ({ exists: true, fingerprint: path, text: include ? text : null }));
+    const files = await f.tracker.capture(Array.from({ length: 80 }, (_, i) => String(i)), true);
+    assert.equal(files.size, 80);
+    assert.equal([...files.values()].reduce((total, file) => total + (file.text?.length ?? 0), 0), 4 * 1024 * 1024);
   } finally { await f.cleanup(); }
 });
