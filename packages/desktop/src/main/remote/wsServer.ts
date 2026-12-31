@@ -131,7 +131,13 @@ export function acceptWebSocketUpgrade(
   let closeReason = '';
   const chunks: Buffer[] = [];
   let headOffset = 0;
-  let bufferedBytes = 0;
+  let draining = false;
+  let paused = false;
+  let resumeTask: NodeJS.Immediate | null = null;
+  const header = Buffer.allocUnsafe(14);
+  let headerSize = 2, headerRead = 0;
+  let payloadSize = 0, payloadRead = 0;
+  let body: Buffer | null = null;
   let fragmentedOpcode: number | null = null;
   let fragmentedChunks: Buffer[] = [];
   let fragmentedBytes = 0;
@@ -150,7 +156,9 @@ export function acceptWebSocketUpgrade(
     closeReason = reason;
     chunks.length = 0;
     headOffset = 0;
-    bufferedBytes = 0;
+    body = null;
+    if (resumeTask) clearImmediate(resumeTask);
+    resumeTask = null;
     fragmentedChunks = [];
     fragmentedBytes = 0;
     fragmentedCount = 0;
@@ -195,56 +203,6 @@ export function acceptWebSocketUpgrade(
     }
     return null;
   }
-
-  const pushChunk = (chunk: Buffer) => {
-    if (chunk.length === 0) return;
-    chunks.push(chunk);
-    bufferedBytes += chunk.length;
-  };
-
-  const peekByte = (index: number): number => {
-    let remaining = index;
-    for (let i = 0; i < chunks.length; i += 1) {
-      const cur = chunks[i]!;
-      const start = i === 0 ? headOffset : 0;
-      const avail = cur.length - start;
-      if (remaining < avail) return cur[start + remaining]!;
-      remaining -= avail;
-    }
-    return 0;
-  };
-
-  const consumeBytes = (length: number): Buffer => {
-    if (length === 0) return Buffer.alloc(0);
-    const first = chunks[0]!;
-    const firstAvail = first.length - headOffset;
-    if (length <= firstAvail) {
-      const slice = first.subarray(headOffset, headOffset + length);
-      headOffset += length;
-      bufferedBytes -= length;
-      if (headOffset >= first.length) {
-        chunks.shift();
-        headOffset = 0;
-      }
-      return slice;
-    }
-    const out = Buffer.allocUnsafe(length);
-    let written = 0;
-    while (written < length && chunks.length > 0) {
-      const cur = chunks[0]!;
-      const avail = cur.length - headOffset;
-      const take = Math.min(avail, length - written);
-      cur.copy(out, written, headOffset, headOffset + take);
-      written += take;
-      headOffset += take;
-      bufferedBytes -= take;
-      if (headOffset >= cur.length) {
-        chunks.shift();
-        headOffset = 0;
-      }
-    }
-    return out;
-  };
 
   const sendFrame = (opcode: number, payload: Buffer): boolean => {
     if (closed || socket.destroyed || !socket.writable) return false;
@@ -309,71 +267,65 @@ export function acceptWebSocketUpgrade(
     }
   };
 
+  // Consume the next frame incrementally. In particular, a slow upload must
+  // neither pin every network packet nor reserve the full declared body up front.
   const processBuffer = () => {
-    while (!closed && bufferedBytes >= 2) {
-      const b0 = peekByte(0);
-      const b1 = peekByte(1);
-      const fin = (b0 & 0x80) !== 0;
-      const rsv = b0 & 0x70;
-      const opcode = b0 & 0x0f;
-      const masked = (b1 & 0x80) !== 0;
-      let payloadLen = b1 & 0x7f;
-      let offset = 2;
-
-      if (rsv !== 0) {
-        terminate(1002, 'Unsupported RSV bits');
-        return;
+    if (closed || draining) return;
+    draining = true;
+    let index = 0, frames = 0;
+    while (!closed && index < chunks.length) {
+      const chunk = chunks[index]!;
+      if (headOffset === chunk.length) {
+        index++;
+        headOffset = 0;
+        continue;
       }
-      // RFC 6455 §5.1: every client-to-server frame MUST be masked
-      if (!masked) {
-        terminate(1002, 'Client frames must be masked');
-        return;
-      }
-
-      if (payloadLen === 126) {
-        if (bufferedBytes < 4) return;
-        payloadLen = (peekByte(2) << 8) | peekByte(3);
-        offset = 4;
-      } else if (payloadLen === 127) {
-        if (bufferedBytes < 10) return;
-        const hi =
-          ((peekByte(2) << 24) >>> 0) +
-          (peekByte(3) << 16) +
-          (peekByte(4) << 8) +
-          peekByte(5);
-        const lo =
-          ((peekByte(6) << 24) >>> 0) +
-          (peekByte(7) << 16) +
-          (peekByte(8) << 8) +
-          peekByte(9);
-        const bigLen = (BigInt(hi) << 32n) | BigInt(lo);
-        if (bigLen > BigInt(maxPayload)) {
-          terminate(1009, 'Message too big');
-          return;
+      if (frames >= 512) break;
+      if (headerRead < headerSize) {
+        const take = Math.min(headerSize - headerRead, chunk.length - headOffset);
+        chunk.copy(header, headerRead, headOffset, headOffset + take);
+        headerRead += take;
+        headOffset += take;
+        if (headerRead < headerSize) continue;
+        const code = header[1]! & 0x7f;
+        if (headerSize === 2) {
+          if (header[0]! & 0x70) return terminate(1002, 'Unsupported RSV bits');
+          if (!(header[1]! & 0x80)) return terminate(1002, 'Client frames must be masked');
+          headerSize = code === 126 ? 8 : code === 127 ? 14 : 6;
+          continue;
         }
-        payloadLen = Number(bigLen);
-        offset = 10;
+        payloadSize = code === 126 ? header.readUInt16BE(2)
+          : code === 127 ? Number(header.readBigUInt64BE(2)) : code;
+        if (payloadSize > maxPayload) return terminate(1009, 'Message too big');
+        if ((header[0]! & 0x0f) === 0 && fragmentedBytes + payloadSize > maxPayload) {
+          return terminate(1009, 'Message too big');
+        }
       }
-
-      if (payloadLen > maxPayload) {
-        terminate(1009, 'Message too big');
-        return;
+      const take = Math.min(payloadSize - payloadRead, chunk.length - headOffset);
+      if (!body || body.length < payloadRead + take) {
+        const capacity = Math.min(payloadSize, Math.max(64 * 1024, payloadRead + take, (body?.length ?? 0) * 2));
+        const grown = Buffer.allocUnsafe(capacity);
+        body?.copy(grown, 0, 0, payloadRead);
+        body = grown;
       }
-
-      const frameSize = offset + 4 + payloadLen;
-      if (bufferedBytes < frameSize) return;
-
-      consumeBytes(offset);
-      const maskKey = consumeBytes(4);
-      const rawPayload = consumeBytes(payloadLen);
-      const payload = Buffer.allocUnsafe(payloadLen);
-      for (let i = 0; i < payloadLen; i += 1) {
-        payload[i] = rawPayload[i]! ^ maskKey[i & 3]!;
+      const mask = headerSize - 4;
+      for (let i = 0; i < take; i++) {
+        body[payloadRead + i] = chunk[headOffset + i]! ^ header[mask + ((payloadRead + i) & 3)]!;
       }
+      headOffset += take;
+      payloadRead += take;
+      if (payloadRead < payloadSize) continue;
+      const fin = (header[0]! & 0x80) !== 0;
+      const opcode = header[0]! & 0x0f;
+      const payload = body;
+      body = null;
+      headerRead = payloadRead = 0;
+      headerSize = 2;
+      frames++;
 
       // Control frames (opcode >= 0x8) must not be fragmented and <= 125 bytes
       if (opcode >= 0x8) {
-        if (!fin || payloadLen > 125) {
+        if (!fin || payload.length > 125) {
           terminate(1002, 'Invalid control frame');
           return;
         }
@@ -458,26 +410,44 @@ export function acceptWebSocketUpgrade(
         continue;
       }
 
-      terminate(1002, 'Unsupported opcode');
-      return;
+      return terminate(1002, 'Unsupported opcode');
+    }
+    if (closed) return;
+    if (index === chunks.length) chunks.length = 0;
+    else if (index) chunks.splice(0, index);
+    if (chunks.length) {
+      // Backpressure applies while an unusually large batch yields to IPC.
+      if (!paused) socket.pause();
+      paused = true;
+      resumeTask = setImmediate(() => {
+        resumeTask = null;
+        draining = false;
+        processBuffer();
+      });
+    } else {
+      draining = false;
+      if (paused) {
+        paused = false;
+        socket.resume();
+      }
     }
   };
 
-  socket.on('data', (chunk: Buffer) => {
-    if (closed) return;
-    pushChunk(chunk);
-    processBuffer();
-  });
-
   if (head.length > 0) {
-    // Defer pipelined upgrade head so callers register onMessage/onClose listeners first.
-    const initialHead = Buffer.from(head);
+    // Queue the upgrade bytes first, but let the caller register its listeners
+    // before any messages, including immediately arriving socket data.
+    chunks.push(Buffer.from(head));
+    draining = true;
     queueMicrotask(() => {
-      if (closed || socket.destroyed) return;
-      pushChunk(initialHead);
-      processBuffer();
+      draining = false;
+      if (!socket.destroyed) processBuffer();
     });
   }
+  socket.on('data', (chunk: Buffer) => {
+    if (closed || !chunk.length) return;
+    chunks.push(chunk);
+    processBuffer();
+  });
 
   return {
     id,
