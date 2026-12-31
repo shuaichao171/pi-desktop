@@ -124,3 +124,56 @@ test('checkpoint diff formatting preserves empty lines, CRLF and a final newline
   const view = await checkpoint.preview();
   assert.equal(view.files[0].diff, '--- a/multiline\n+++ b/multiline\n-\r\n-\n-old\n+\n+新\r\n+');
 });
+
+test('a pending edit preview cannot save old snapshots under a newly selected transcript copy', async t => {
+  const { cwd } = await setup(t);
+  const dir = join(cwd, '..', 'sessions');
+  let file = 'first.jsonl';
+  const checkpoint = new FileCheckpoint(cwd, {
+    getSessionDir: () => dir, getSessionId: () => 'shared', getSessionFile: () => join(dir, file),
+  });
+  const files = [{ path: 'shared.txt', before: state('first'), after: state('current') }];
+  const pending = checkpoint.saveEditRewind('turn', files);
+  file = 'second.jsonl';
+  const result = await pending;
+  assert.equal(await checkpoint.preview(editRewindSuffix('turn')), null);
+  assert.equal(result, null);
+});
+
+test('refreshing an edit preview cannot replace the backup during a restore', async t => {
+  const { cwd, checkpoint } = await setup(t);
+  const files = [{ path: 'shared.txt', before: state('old'), after: state('new') }];
+  await writeFile(join(cwd, 'shared.txt'), 'new');
+  const suffix = editRewindSuffix('turn');
+  const preview = await checkpoint.saveEditRewind('turn', files);
+  const persist = checkpoint.persist.bind(checkpoint);
+  let checked = false;
+  t.mock.method(checkpoint, 'persist', async (path, value) => {
+    if (path.endsWith('.recovery') && !checked) {
+      checked = true;
+      await assert.rejects(checkpoint.saveEditRewind('turn', files), /进行/);
+      assert.equal((await checkpoint.preview(suffix)).id, preview.id);
+    }
+    return persist(path, value);
+  });
+  const result = await checkpoint.rewind(preview, suffix);
+  assert.equal(checked, true);
+  assert.equal(result.restored, true);
+  assert.equal(await readFile(join(cwd, 'shared.txt'), 'utf8'), 'old');
+});
+
+test('a restore cannot race the edit preview journal check, and a failed save releases the lock', async t => {
+  const { cwd, checkpoint } = await setup(t);
+  const files = [{ path: 'shared.txt', before: state('old'), after: state('new') }];
+  await writeFile(join(cwd, 'shared.txt'), 'new');
+  const suffix = editRewindSuffix('turn');
+  const preview = await checkpoint.saveEditRewind('turn', files);
+  const hook = t.mock.method(checkpoint, 'persist', async () => {
+    await assert.rejects(checkpoint.rewind(preview, suffix), /进行/);
+    throw new Error('simulated write failure');
+  });
+  await assert.rejects(checkpoint.saveEditRewind('turn', files), /simulated write failure/);
+  hook.mock.restore();
+  assert.equal((await checkpoint.preview(suffix)).id, preview.id);
+  assert.equal((await checkpoint.rewind(preview, suffix)).restored, true);
+});

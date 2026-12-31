@@ -70,6 +70,7 @@ export class FileCheckpoint {
   private round: Checkpoint | null = null; private bytes = 0; private busy = false; private failure: string | null = null;
   private covered = 0;
   private readonly fileIndex = new Map<string, number>();
+  private readonly editWrites = new Set<string>();
   private roundPath = '';
   private cwd: string; private manager: SessionManager;
   constructor(cwd: string, manager: SessionManager) { this.cwd = cwd; this.manager = manager; }
@@ -91,18 +92,23 @@ export class FileCheckpoint {
   async begin() {
     this.round = null; this.bytes = 0; this.failure = null;
     this.fileIndex.clear(); this.covered = 0;
-    this.roundPath = this.path();
+    const path = this.path();
+    this.roundPath = path;
     // An interrupted restore owns its backup until explicitly recovered. A new
     // agent round must not replace the only copy of that recovery information.
-    if (await fileInfo(`${this.roundPath}.recovery`)) {
-      if (!(await this.load())?.restored) return;
-      await rm(`${this.roundPath}.recovery`).catch(() => {});
+    if (await fileInfo(`${path}.recovery`)) {
+      if (path !== this.path() || !(await this.load())?.restored) return;
+      await rm(`${path}.recovery`).catch(() => {});
     }
-    try { await exec('git', ['-C', this.cwd, 'rev-parse', '--is-inside-work-tree'], { windowsHide: true, timeout: 4000 }); this.round = { id: randomUUID(), cwd: this.cwd, sessionId: this.manager.getSessionId(), completedAt: '', restored: false, files: [] }; }
+    try {
+      await exec('git', ['-C', this.cwd, 'rev-parse', '--is-inside-work-tree'], { windowsHide: true, timeout: 4000 });
+      if (path !== this.path() || path !== this.roundPath) return;
+      this.round = { id: randomUUID(), cwd: this.cwd, sessionId: this.manager.getSessionId(), completedAt: '', restored: false, files: [] };
+    }
     catch { /* First release only supports Git workspaces. */ }
   }
   record(path: string, before: CheckpointFileState, after: CheckpointFileState, reason?: string) {
-    if (!this.round || this.round.sessionId !== this.manager.getSessionId()) return;
+    if (!this.round || this.round.sessionId !== this.manager.getSessionId() || this.roundPath !== this.path()) return;
     const key = pathKey(path);
     const index = this.fileIndex.get(key);
     if (index === undefined && this.round.files.length >= 500) {
@@ -186,7 +192,9 @@ export class FileCheckpoint {
   }
   private async inspect(suffix: string) {
     if (this.failure) throw new Error(this.failure);
-    const saved = await this.load(suffix); if (!saved) return null;
+    const path = this.path(suffix);
+    const saved = await this.load(suffix);
+    if (!saved || path !== this.path(suffix)) return null;
     const pending = await this.pendingRestore(saved, suffix);
     const appliedPaths = new Set<string>();
     const files: UiFileCheckpoint['files'] = [];
@@ -216,7 +224,7 @@ export class FileCheckpoint {
     // files actually changed, not just to the write-ahead journal.
     const version = hash(JSON.stringify([saved, files.map(file => file.status), pending && [...pending], [...appliedPaths]]));
     const view: UiFileCheckpoint = { id: saved.id, version, cwd: saved.cwd, sessionId: saved.sessionId, completedAt: saved.completedAt, restored: saved.restored, files, warning: saved.warning, recovery };
-    return { saved, view, pending, appliedPaths };
+    return path === this.path(suffix) ? { saved, view, pending, appliedPaths } : null;
   }
   async preview(suffix = ''): Promise<UiFileCheckpoint | null> {
     return (await this.inspect(suffix))?.view ?? null;
@@ -233,8 +241,9 @@ export class FileCheckpoint {
     finally { await rm(temp, { force: true }); }
   }
   async rewind(request: { id: string; version: string }, suffix = ''): Promise<UiFileCheckpoint> {
-    if (this.busy || this.round) throw new Error('回合或文件恢复正在进行');
-    this.busy = true; const journalPath = `${this.path(suffix)}.recovery`;
+    const path = this.path(suffix);
+    if (this.busy || this.round || this.editWrites.has(path)) throw new Error('回合、预览保存或文件恢复正在进行');
+    this.busy = true; const journalPath = `${path}.recovery`;
     try {
       const inspection = await this.inspect(suffix);
       if (!inspection || inspection.saved.id !== request.id || inspection.view.version !== request.version || inspection.saved.restored) throw new Error('检查点或文件状态已变化，请刷新预览');
@@ -253,7 +262,7 @@ export class FileCheckpoint {
       const applied: Record[] = [];
       try {
         for (const file of files) { await this.persist(journalPath, { id: saved.id, paths: [...applied.map(file => file.path), file.path] }); await this.put(file, file.before, file.after.fingerprint); applied.push(file); }
-        saved.restored = true; await this.persist(this.path(suffix), saved);
+        saved.restored = true; await this.persist(path, saved);
         // The durable restored flag commits this operation. Journal cleanup may
         // fail without turning a completed restore into a rollback.
         await rm(journalPath).catch(() => {});
@@ -270,15 +279,21 @@ export class FileCheckpoint {
    * Reuses the rewind()/recovery journal machinery through the entry-keyed suffix. */
   async saveEditRewind(entryId: string, files: Record[], warning?: string): Promise<UiFileCheckpoint | null> {
     const suffix = editRewindSuffix(entryId);
-    try { await exec('git', ['-C', this.cwd, 'rev-parse', '--is-inside-work-tree'], { windowsHide: true, timeout: 4000 }); }
-    catch { return null; /* First release only supports Git workspaces. */ }
-    // An interrupted restore owns its backup until recovered; never overwrite
-    // the only copy of that recovery information with a fresh checkpoint.
-    const interrupted = await fileInfo(`${this.path(suffix)}.recovery`);
-    if (!interrupted) {
-      const checkpoint: Checkpoint = { id: randomUUID(), cwd: this.cwd, sessionId: this.manager.getSessionId(), completedAt: new Date().toISOString(), restored: false, files, ...(warning ? { warning } : {}) };
-      await this.persist(this.path(suffix), forStorage(checkpoint));
-    }
-    return this.preview(suffix);
+    // Copies may have the same session id. Pin the on-disk owner before the
+    // first await, and exclude restores while checking for a recovery journal.
+    const path = this.path(suffix), sessionId = this.manager.getSessionId();
+    if (this.busy || this.editWrites.has(path)) throw new Error('预览保存或文件恢复正在进行');
+    this.editWrites.add(path);
+    try {
+      try { await exec('git', ['-C', this.cwd, 'rev-parse', '--is-inside-work-tree'], { windowsHide: true, timeout: 4000 }); }
+      catch { return null; /* First release only supports Git workspaces. */ }
+      const interrupted = await fileInfo(`${path}.recovery`);
+      if (path !== this.path(suffix)) return null;
+      if (!interrupted) {
+        const checkpoint: Checkpoint = { id: randomUUID(), cwd: this.cwd, sessionId, completedAt: new Date().toISOString(), restored: false, files, ...(warning ? { warning } : {}) };
+        await this.persist(path, forStorage(checkpoint));
+      }
+      return path === this.path(suffix) ? await this.preview(suffix) : null;
+    } finally { this.editWrites.delete(path); }
   }
 }
