@@ -251,10 +251,26 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   const attachmentSessionGenRef = useRef(0);
   const environmentsRef = useRef<SavedRemoteEnvironment[]>([]);
   const activeEnvIdRef = useRef<string | null>(null);
-  const forgottenIdsRef = useRef(new Set<string>());
+  const removingHosts = useRef(new Set<string>());
+  const pendingPairings = useRef(new Set<Set<string>>());
+  const hostSelection = useRef(0);
+  const environmentQueue = useRef(Promise.resolve());
+  const queuedHostUpdate = useRef<{ selection: number; value: SavedRemoteEnvironment } | null>(null);
 
   environmentsRef.current = environments;
   activeEnvIdRef.current = activeEnvId;
+
+  // Storage orders its own I/O. Also order the provider's read-modify-write
+  // and publication so concurrent edits never start from the same old list.
+  const changeEnvironments = useCallback(<T,>(work: () => Promise<T>): Promise<T> => {
+    const result = environmentQueue.current.then(work);
+    environmentQueue.current = result.then(() => {}, () => {});
+    return result;
+  }, []);
+  const publishEnvironments = useCallback((list: SavedRemoteEnvironment[]) => {
+    environmentsRef.current = list;
+    setEnvironments(list);
+  }, []);
 
   const fetchWorkspaceSessions = useCallback((client: RemoteConnectionClient, cwd: string, changed = false) => {
     return sessionRequestsRef.current.load(cwd, () => client.call('agent.listSessions', { cwd }), changed);
@@ -350,25 +366,32 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         }
       },
       onEnvironmentUpdated: (updated) => {
-        if (
-          forgottenIdsRef.current.has(updated.environmentId) ||
-          !environmentsRef.current.some((item) => item.environmentId === updated.environmentId)
-        ) {
+        const selection = hostSelection.current;
+        const id = updated.environmentId;
+        if (removingHosts.current.has(id)) return;
+        // Connection callbacks contain complete snapshots. While storage is
+        // busy keep only the newest snapshot for this connection.
+        const pending = queuedHostUpdate.current;
+        if (pending?.selection === selection && pending.value.environmentId === id) {
+          pending.value = updated;
           return;
         }
-        void saveEnvironment(updated)
-          .then((list) => {
-            if (forgottenIdsRef.current.has(updated.environmentId)) return;
-            environmentsRef.current = list;
-            setEnvironments(list);
-          })
-          .catch(() => {});
+        const change = { selection, value: updated };
+        queuedHostUpdate.current = change;
+        void changeEnvironments(async () => {
+          if (queuedHostUpdate.current === change) queuedHostUpdate.current = null;
+          if (selection !== hostSelection.current || removingHosts.current.has(id)
+            || !environmentsRef.current.some(item => item.environmentId === id)) return;
+          const list = await saveEnvironment(change.value);
+          if (!removingHosts.current.has(id)) publishEnvironments(list);
+        }).catch(() => {});
       },
     }, { onDemandAttachments: true, recentHistory: true });
   }
 
   const connectHost = useCallback(
     (env: SavedRemoteEnvironment) => {
+      hostSelection.current++;
       connectionGenRef.current += 1;
       navRefreshGenRef.current += 1;
       sessionRequestsRef.current.clear();
@@ -389,6 +412,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   );
 
   const disconnectHost = useCallback(() => {
+    hostSelection.current++;
     connectionGenRef.current += 1;
     navRefreshGenRef.current += 1;
     sessionRequestsRef.current.clear();
@@ -409,8 +433,7 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
     void loadSavedEnvironments()
       .then((saved) => {
         if (!active) return;
-        environmentsRef.current = saved;
-        setEnvironments(saved);
+        publishEnvironments(saved);
         setHydrated(true);
         if (saved[0]) {
           connectHost(saved[0]);
@@ -422,12 +445,13 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       });
     return () => {
       active = false;
+      hostSelection.current++;
       connectionGenRef.current += 1;
       navRefreshGenRef.current += 1;
       sessionRequestsRef.current.clear();
       clientRef.current?.disconnect();
     };
-  }, [connectHost]);
+  }, [connectHost, publishEnvironments]);
 
   // Re-probe routes when returning to foreground or switching Wi-Fi / Cellular (LAN promotion)
   useEffect(() => {
@@ -469,44 +493,56 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
 
   const pairHost = useCallback(
     async (input: { pairingUrlOrAddress: string; code?: string }): Promise<SavedRemoteEnvironment> => {
-      const os = currentMobileOs();
-      const env = await pairWithDesktop({
-        transport: nativeTransport,
-        pairingUrlOrAddress: input.pairingUrlOrAddress,
-        code: input.code,
-        clientLabel: currentDeviceLabel(),
-        deviceType: 'mobile',
-        os,
-      });
-      forgottenIdsRef.current.delete(env.environmentId);
-      const updatedList = await saveEnvironment(env);
-      environmentsRef.current = updatedList;
-      setEnvironments(updatedList);
-      connectHost(env);
-      return env;
+      // The identity is known only after pairing. Remember removals just for
+      // the lifetime of this attempt, including the pending storage write.
+      const cancelled = new Set<string>();
+      const selection = hostSelection.current;
+      pendingPairings.current.add(cancelled);
+      try {
+        const env = await pairWithDesktop({
+          transport: nativeTransport,
+          pairingUrlOrAddress: input.pairingUrlOrAddress,
+          code: input.code,
+          clientLabel: currentDeviceLabel(),
+          deviceType: 'mobile',
+          os: currentMobileOs(),
+        });
+        return await changeEnvironments(async () => {
+          if (cancelled.has(env.environmentId)) throw new Error('Environment removed during pairing');
+          const list = await saveEnvironment(env);
+          if (cancelled.has(env.environmentId)) throw new Error('Environment removed during pairing');
+          publishEnvironments(list);
+          if (selection === hostSelection.current) connectHost(env);
+          return env;
+        });
+      } finally {
+        pendingPairings.current.delete(cancelled);
+      }
     },
-    [connectHost],
+    [changeEnvironments, connectHost, publishEnvironments],
   );
 
   const forgetHost = useCallback(
     async (environmentId: string) => {
-      forgottenIdsRef.current.add(environmentId);
+      for (const cancelled of pendingPairings.current) cancelled.add(environmentId);
+      removingHosts.current.add(environmentId);
       if (activeEnvIdRef.current === environmentId) {
         disconnectHost();
         activeEnvIdRef.current = null;
         setActiveEnvId(null);
       }
-      const next = await removeSavedEnvironment(environmentId);
-      environmentsRef.current = next;
-      setEnvironments(next);
+      return changeEnvironments(async () => {
+        try { publishEnvironments(await removeSavedEnvironment(environmentId)); }
+        finally { removingHosts.current.delete(environmentId); }
+      });
     },
-    [disconnectHost],
+    [changeEnvironments, disconnectHost, publishEnvironments],
   );
 
   const addRouteToHost = useCallback(
-    async (environmentId: string, rawUrl: string) => {
+    (environmentId: string, rawUrl: string) => changeEnvironments(async () => {
       const target = environmentsRef.current.find((e) => e.environmentId === environmentId);
-      if (!target) throw new Error('Environment not found');
+      if (!target || removingHosts.current.has(environmentId)) throw new Error('Environment not found');
       const trimmed = rawUrl.trim();
       if (!trimmed) throw new Error('Route URL is required');
       const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
@@ -542,8 +578,8 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
         routes: sortRemoteRoutes([...target.routes.filter((r) => r.httpBaseUrl !== origin), route]),
       };
       const list = await saveEnvironment(updated);
-      environmentsRef.current = list;
-      setEnvironments(list);
+      if (removingHosts.current.has(environmentId)) throw new Error('Environment not found');
+      publishEnvironments(list);
       const phase = clientRef.current?.getState().phase;
       if (
         activeEnvIdRef.current === environmentId &&
@@ -551,8 +587,8 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       ) {
         connectHost(updated);
       }
-    },
-    [connectHost],
+    }),
+    [changeEnvironments, connectHost, publishEnvironments],
   );
 
   // Pull-to-refresh awaits navigation and the active folders before listing

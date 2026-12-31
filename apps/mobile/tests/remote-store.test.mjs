@@ -15,7 +15,8 @@ registerHooks({
     return nextResolve(specifier, context);
   },
 });
-const { remoteWorkspaceKey, RemoteRpcCallError } = await import('../../../packages/shared/src/remoteClient.ts');
+const { remoteWorkspaceKey, RemoteRpcCallError, classifyEndpointKind, sortRemoteRoutes } = await import('../../../packages/shared/src/remoteClient.ts');
+const { httpToWsUrl } = await import('../../../packages/shared/src/remoteAccess.ts');
 const { RemoteHistoryPager } = await import('../src/runtime/remoteHistory.ts');
 
 const compile = file => ts.transpileModule(readFileSync(new URL(file, import.meta.url), 'utf8'), {
@@ -24,7 +25,7 @@ const compile = file => ts.transpileModule(readFileSync(new URL(file, import.met
 const source = compile('../src/runtime/remoteStore.tsx');
 
 // Exercise the provider's actual send and reconnect callbacks without mounting native views.
-function provider(call, setup, scopes = ['chat:read', 'chat:operate']) {
+function provider(call, setup, scopes = ['chat:read', 'chat:operate'], hosts = {}) {
   const exports = {};
   const slots = [];
   let cursor;
@@ -36,17 +37,21 @@ function provider(call, setup, scopes = ['chat:read', 'chat:operate']) {
       return [cell.value, next => { cell.value = typeof next === 'function' ? next(cell.value) : next; }];
     },
   };
-  vm.runInNewContext(source, { exports, Error, setTimeout, clearTimeout, require(name) {
+  vm.runInNewContext(source, { exports, Error, URL, setTimeout, clearTimeout, require(name) {
     if (name === 'react') return react;
     if (name === 'expo-crypto') return { randomUUID };
     if (name === 'react/jsx-runtime') return { jsx: (_, props) => props.value };
-    if (name === '@pidesktop/shared/remoteClient') return { remoteWorkspaceKey, RemoteRpcCallError, RemoteConnectionClient: class {
+    if (name === 'react-native') return { Platform: { OS: 'ios' } };
+    if (name === './storage') return hosts;
+    if (name === '@pidesktop/shared/remoteAccess') return { httpToWsUrl };
+    if (name === '@pidesktop/shared/remoteClient') return { remoteWorkspaceKey, RemoteRpcCallError, classifyEndpointKind, sortRemoteRoutes, pairWithDesktop: hosts.pairWithDesktop, RemoteConnectionClient: class {
       constructor(_, hooks) {
         this.call = (method, params) => call(method, params, hooks);
         this.callWithOptions = this.call;
         setup?.(hooks);
       }
-      connect() {}
+      connect(env) { hosts.connected?.(env); }
+      disconnect() {}
       getState() { return { phase: 'connected', scopes }; }
     } };
     if (name === './remoteNavigation') return { RemoteSessionListRequests };
@@ -71,6 +76,118 @@ test('a read-only connection opens only the current transcript, including Window
   await store.selectSession('c:/project/', 'c:/sessions/source.jsonl');
   await assert.rejects(store.selectSession(receipt.cwd, 'C:\\Sessions\\copy.jsonl'), /home.readOnlySwitch/);
   await assert.rejects(store.selectSession('C:\\Other', receipt.sessionPath), /home.readOnlySwitch/);
+});
+
+function hostFixture() {
+  const f = {
+    env: { environmentId: 'test-host', label: 'test', routes: [], accessToken: 'fixture' },
+    saved: [], connections: [], writes: 0,
+  };
+  let queue = Promise.resolve();
+  const enqueue = fn => {
+    const operation = queue.then(fn);
+    queue = operation.catch(() => {});
+    return operation;
+  };
+  f.store = provider(() => assert.fail('Unexpected RPC'), hooks => { f.hooks = hooks; }, undefined, {
+    pairWithDesktop: async () => { await f.pairGate; return f.env; },
+    connected: env => f.connections.push(env),
+    saveEnvironment: env => enqueue(async () => { f.writes++; await f.saveGate; f.saved = [env]; return f.saved; }),
+    removeSavedEnvironment: () => enqueue(async () => { await f.removeGate; f.saved = []; return []; }),
+  });
+  return f;
+}
+
+test('simultaneous manual route additions build on the last saved host', async () => {
+  const f = hostFixture();
+  await f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  const endpoints = ['https://one.invalid', 'https://two.invalid', 'https://three.invalid'];
+  await Promise.all(endpoints.map(url => f.store.addRouteToHost(f.env.environmentId, url)));
+  for (const env of [f.saved[0], f.store.render().activeEnvironment, f.connections.at(-1)]) {
+    assert.deepEqual(Array.from(env.routes, r => r.httpBaseUrl).sort(), [...endpoints].sort());
+  }
+});
+
+test('adding a route while forgetting a host cannot resurrect its storage', async () => {
+  const f = hostFixture(), gate = Promise.withResolvers();
+  await f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  f.removeGate = gate.promise;
+  const removing = f.store.forgetHost(f.env.environmentId);
+  const addition = f.store.addRouteToHost(f.env.environmentId, 'https://late.invalid');
+  gate.resolve();
+  const [removed, added] = await Promise.allSettled([removing, addition]);
+  assert.equal(removed.status, 'fulfilled');
+  assert.equal(added.status, 'rejected');
+  assert.equal(f.store.render().environments.length, 0);
+  assert.equal(f.saved.length, 0);
+});
+
+test('a forgotten host cannot reconnect when an accepted pairing write finishes late', async () => {
+  const f = hostFixture(), gate = Promise.withResolvers();
+  await f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  f.saveGate = gate.promise;
+  const pairing = f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  await new Promise(resolve => setImmediate(resolve));
+  const removing = f.store.forgetHost(f.env.environmentId);
+  gate.resolve();
+  await Promise.allSettled([pairing, removing]);
+  assert.equal(f.connections.length, 1);
+  assert.equal(f.store.render().activeEnvironment, null);
+  assert.equal(f.saved.length, 0);
+});
+
+test('a delayed pairing cannot undo removal, while a later explicit pairing is allowed', async () => {
+  const f = hostFixture(), gate = Promise.withResolvers();
+  await f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  f.pairGate = gate.promise;
+  const old = f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  await f.store.forgetHost(f.env.environmentId);
+  gate.resolve();
+  await assert.rejects(old, /removed/);
+  assert.equal(f.saved.length, 0);
+  await f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  assert.equal(f.connections.length, 2);
+  assert.equal(f.saved.length, 1);
+});
+
+test('a delayed pairing cannot undo a later disconnect', async () => {
+  const f = hostFixture(), gate = Promise.withResolvers();
+  f.pairGate = gate.promise;
+  const pairing = f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  f.store.disconnectHost();
+  gate.resolve();
+  await pairing;
+  assert.equal(f.saved.length, 1);
+  assert.equal(f.connections.length, 0);
+});
+
+test('background host updates coalesce and a previous connection cannot overwrite a manual route', async () => {
+  const f = hostFixture(), gate = Promise.withResolvers();
+  await f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  f.saveGate = gate.promise;
+  f.hooks.onEnvironmentUpdated({ ...f.env, label: 'first' });
+  await new Promise(resolve => setImmediate(resolve));
+  for (let i = 0; i < 500; i++) f.hooks.onEnvironmentUpdated({ ...f.env, label: 'update-' + i });
+  gate.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.saved[0].label, 'update-499');
+  assert.ok(f.writes <= 3, 'one pairing, one pending write and at most one latest update');
+
+  const adding = f.store.addRouteToHost(f.env.environmentId, 'https://new.invalid');
+  f.hooks.onEnvironmentUpdated({ ...f.env, label: 'stale' });
+  await adding;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.saved[0].routes[0].httpBaseUrl, 'https://new.invalid');
+  assert.equal(f.saved[0].label, 'update-499');
+});
+
+test('failed removal releases the pending marker and does not poison the settings queue', async () => {
+  const f = hostFixture();
+  await f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  f.removeGate = Promise.reject(new Error('storage unavailable'));
+  await assert.rejects(f.store.forgetHost(f.env.environmentId), /storage unavailable/);
+  await f.store.addRouteToHost(f.env.environmentId, 'https://retry.invalid');
+  assert.equal(f.saved[0].routes[0].httpBaseUrl, 'https://retry.invalid');
 });
 
 test('session selection only opens the requested transcript when the switch reply arrives', async () => {
