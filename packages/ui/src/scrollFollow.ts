@@ -1,3 +1,10 @@
+/** Record the browser's clamped offset at the time of the write. A virtual
+ * row can shrink and grow again before the next scroll event is delivered. */
+export function pinTranscriptBottom(node: Pick<HTMLElement, 'scrollHeight' | 'scrollTop'>): number {
+	node.scrollTop = node.scrollHeight;
+	return node.scrollTop;
+}
+
 /**
  * Bottom-following decision for transcript scroll events.
  *

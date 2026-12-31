@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useVirtualizer } from '@tanstack/react-virtual';
+import { elementScroll, useVirtualizer } from '@tanstack/react-virtual';
 import { useT } from '../i18n';
 import { useChatStore } from '../store';
 import { sessionOpenMetrics } from '../sessionOpenMetrics';
@@ -38,7 +38,7 @@ import { closeRecords, recordsSnapshot, subscribeRecords } from '../recordPanel'
 import { useConversationCopy } from '../conversationCopy';
 import { readReading, recentReading, readingKey, saveReading, type ReadingPosition } from '../conversationState';
 import { createToolOutputIndex, createTranscriptFindIndex, createTranscriptSearchText, stepFindIndex, type TranscriptFindScope } from '../transcriptFind';
-import { resolveFollowsBottom } from '../scrollFollow';
+import { pinTranscriptBottom, resolveFollowsBottom } from '../scrollFollow';
 import { locateHistoryMessage } from '../conversationNavigation';
 import { TranscriptSearchContext, paintTranscriptMatches, revealTranscriptRange } from '../transcriptSearch';
 import { JumpToMessageContext } from '../transcriptJump';
@@ -106,6 +106,13 @@ const SessionRecordsPanel = lazy(() => import('./SessionRecordsPanel'));
 function useTranscriptMotion() {
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const getScrollElement = useCallback(() => scrollRef.current, []);
+	// Measurement corrections can land after a pin but before the next scroll
+	// event. Keep that programmatic motion separate from a reader scrolling up.
+	const lastScrollTopRef = useRef(0);
+	const scrollToFn = useCallback<typeof elementScroll>((offset, options, instance) => {
+		elementScroll(offset, options, instance);
+		if (options.adjustments !== undefined && instance.scrollElement) lastScrollTopRef.current = instance.scrollElement.scrollTop;
+	}, []);
 	const scrollAnimationRef = useRef<number | null>(null);
 	const locationRequest = useRef<AbortController | null>(null);
 	const viewport = useRef(createViewportOwnership()).current;
@@ -137,7 +144,7 @@ function useTranscriptMotion() {
 	useEffect(() => () => { cancelScrollAnimation(); cancelPendingRestore(); }, []);
 	useEffect(() => () => locationRequest.current?.abort(), []);
 	return {
-		scrollRef, getScrollElement, scrollAnimationRef, cancelScrollAnimation, locationRequest,
+		scrollRef, getScrollElement, scrollToFn, lastScrollTopRef, scrollAnimationRef, cancelScrollAnimation, locationRequest,
 		viewport, pendingJumpRef, cancelPendingJump, pendingRestoreRef, cancelPendingRestore,
 	};
 }
@@ -281,15 +288,11 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	const [revealMessage, setRevealMessage] = useState<{ id: string; request: number; visit: object } | null>(null);
 	const bodyRef = useRef<HTMLDivElement>(null);
 	const {
-		scrollRef, getScrollElement, scrollAnimationRef, cancelScrollAnimation, locationRequest,
+		scrollRef, getScrollElement, scrollToFn, lastScrollTopRef, scrollAnimationRef, cancelScrollAnimation, locationRequest,
 		viewport, pendingJumpRef, cancelPendingJump, pendingRestoreRef, cancelPendingRestore,
 	} = useTranscriptMotion();
 	const messageListRef = useRef<HTMLDivElement>(null);
 	const followsBottomRef = useRef(true);
-	// Last observed scrollTop: distinguishes real upward scrolling (user intent to
-	// stop following the newest content) from transient layout shifts that leave
-	// the offset momentarily past BOTTOM_THRESHOLD without moving the view.
-	const lastScrollTopRef = useRef(0);
 	const [showBackToBottom, setShowBackToBottom] = useState(false);
 	// Re-showing the chat view restores a stale scrollTop and fires a scroll event
 	// that would otherwise cancel bottom-following (12). Re-apply the remembered
@@ -304,7 +307,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		if (!node || node.clientHeight === 0) return;
 		if (followsBottomRef.current || readingAnchor.current?.followsBottom !== false) {
 			followsBottomRef.current = true;
-			node.scrollTop = node.scrollHeight;
+			lastScrollTopRef.current = pinTranscriptBottom(node);
 			setShowBackToBottom(false);
 		}
 	}, [active]);
@@ -503,6 +506,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		enabled: virtualize,
 		count: timeline.length,
 		getScrollElement,
+		scrollToFn,
 		useAnimationFrameWithResizeObserver: true,
 		estimateSize,
 		overscan: 8,
@@ -636,7 +640,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 
 	useLayoutEffect(() => {
 		if (followsBottomRef.current && scrollRef.current) {
-			scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+			lastScrollTopRef.current = pinTranscriptBottom(scrollRef.current);
 		}
 	}, [messages, activities, runs, fileChanges, error, awaitingResponse]);
 
@@ -675,7 +679,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 				frame = null;
 				const node = scrollRef.current;
 				if (!node) return;
-				if (followsBottomRef.current) node.scrollTop = node.scrollHeight;
+				if (followsBottomRef.current) lastScrollTopRef.current = pinTranscriptBottom(node);
 				else if (!viewport.restoring && readingAnchor.current?.messageId) {
 					const row = node.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(readingAnchor.current.messageId)}"]`);
 					if (row && !row.closest('[inert],[hidden],[aria-hidden="true"]')) {
@@ -722,7 +726,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		setShowBackToBottom(!followsBottomRef.current);
 		const node = scrollRef.current;
 		if (!node) return;
-		if (!saved || saved.followsBottom || !saved.messageId) { node.scrollTop = node.scrollHeight; return; }
+		if (!saved || saved.followsBottom || !saved.messageId) { lastScrollTopRef.current = pinTranscriptBottom(node); return; }
 		// The committed rows render in this same commit (ready and the keep-warm preview
 		// swap messages atomically), so a mounted anchor restores with a single
 		// pre-paint write — no flash of the bottom before the remembered position.
@@ -731,7 +735,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		// the bottom like zcode's clamped restore. The replaced RPC page-chase
 		// reloaded history with uncompensated prepends and then jumped — exactly the
 		// jumping the switch fix removes.
-		node.scrollTop = node.scrollHeight;
+		lastScrollTopRef.current = pinTranscriptBottom(node);
 		followsBottomRef.current = true;
 		setShowBackToBottom(false);
 		const anchorId = saved.messageId;
@@ -831,7 +835,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 		const finish = () => {
 			scrollAnimationRef.current = null;
 			followsBottomRef.current = true;
-			node.scrollTop = node.scrollHeight;
+			lastScrollTopRef.current = pinTranscriptBottom(node);
 			setShowBackToBottom(false);
 		};
 		if (window.matchMedia('(prefers-reduced-motion: reduce)').matches || node.scrollHeight - node.clientHeight - start <= BOTTOM_THRESHOLD) {

@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { resolveFollowsBottom } from '../packages/ui/src/scrollFollow.ts';
+import { pinTranscriptBottom, resolveFollowsBottom } from '../packages/ui/src/scrollFollow.ts';
+
+test('a virtual row shrink and regrowth between scroll events preserves the latest bottom pin', () => {
+	let top = 28685;
+	const node = {
+		scrollHeight: 29325, clientHeight: 740,
+		get scrollTop() { return top; },
+		set scrollTop(value) { top = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)); },
+	};
+	const pinned = pinTranscriptBottom(node);
+	assert.equal(pinned, 28585);
+	node.scrollHeight += 100;
+	assert.equal(resolveFollowsBottom(true, false, node.scrollTop, pinned), true);
+	node.scrollTop -= 100;
+	assert.equal(resolveFollowsBottom(true, false, node.scrollTop, pinned), false);
+});
 
 test('transient layout shift without movement keeps following the bottom', () => {
 	// Sending a message grows the composer, shrinking the transcript viewport;
