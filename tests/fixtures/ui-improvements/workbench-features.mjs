@@ -14,7 +14,11 @@ export default async function workbenchFeatures(review) {
     mock('getWorkspaceCommitPreview',request=>{state.scopes.push(request.scope);return {id:'preview-'+request.scope,cwd,scope:request.scope,branch:'codex/review',head:'a'.repeat(40),files:[{path:request.scope==='stagedOnly'?'partial-index.ts':'full-worktree.ts',status:'M'}],additions:request.scope==='stagedOnly'?12:51,deletions:request.scope==='stagedOnly'?3:14,context:request.scope==='stagedOnly'?'INDEX_CONTENT_ONLY':'ALL_CONTENT',createdAt:new Date().toISOString(),truncated:false};});
     mock('generateCommitMessage',context=>{state.generated.push(context);return 'Commit approved index';});
     mock('commitWorkspacePreview',request=>{state.commits.push(request);return 'abcdef123456';});
-    mock('getFileCheckpoint',()=>({id:'checkpoint',version:'v1',cwd,sessionId:fixture.snapshot.sessionId,completedAt:new Date().toISOString(),restored:false,files:[{path:'manual.txt',kind:'modified',status:'conflict',reason:'回合后文件已改变，不能覆盖当前内容'},{path:'image.png',kind:'modified',status:'uncovered',reason:'二进制文件未覆盖'}]}));
+    mock('getFileCheckpoint',()=>({id:'checkpoint',version:'v1',cwd,sessionId:fixture.snapshot.sessionId,completedAt:new Date().toISOString(),restored:false,files:[
+      {path:'ready.txt',kind:'modified',status:'ready',diff:'--- a/ready.txt\\n+++ b/ready.txt\\n-old\\n+replacement'},
+      {path:'manual.txt',kind:'modified',status:'conflict',reason:'回合后文件已改变，不能覆盖当前内容'},
+      {path:'image.png',kind:'modified',status:'uncovered',reason:'二进制文件未覆盖'},
+    ]}));
     mock('rewindFileCheckpoint',()=>{throw new Error('Conflicting checkpoint must never submit');});
     mock('listTaskWorktrees',()=>[{id:'tree-1',project:cwd,cwd:'C:/fixture/worktrees/task-one',branch:'codex/task-one',ref:'HEAD',commit:'b'.repeat(40),createdAt:new Date().toISOString(),sessionPath:'C:/fixture/task-one.jsonl'}]);
     mock('getGitDeliveryPreview',()=>({id:'delivery-'+(++state.previews),cwd,savedPr:state.prs ? 'https://github.com/example/review/pull/17' : undefined,branch:'codex/review',head:'c'.repeat(40),upstream:null,ghAvailable:true,remotes:[{name:'origin',url:'https://github.com/example/review.git',github:true}]}));
@@ -48,6 +52,15 @@ export default async function workbenchFeatures(review) {
   await review.assert('[...document.querySelectorAll(".pd-feature-dialog button")].find(button=>button.textContent.includes("确认撤销")).disabled','External edits block destructive checkpoint rewind');
   await review.assert('document.querySelector(".pd-feature-dialog").getBoundingClientRect().left>300 && document.querySelector(".pd-feature-dialog").getBoundingClientRect().top>100','Native feature dialog is centered despite global margin reset');
   await review.screenshot('checkpoint-conflict-preview');
+  await review.assert('!document.querySelector(".pd-checkpoint-tier .pd-workbench-reader")','Collapsed files do not build diff readers');
+  await review.click('.pd-checkpoint-tier.is-safe summary');
+  await review.waitFor('document.querySelector(".pd-checkpoint-tier details[open] .pd-workbench-reader-body")?.textContent.includes("replacement")');
+  await review.assert('document.querySelectorAll(".pd-checkpoint-tier .pd-workbench-reader").length===1','Only the selected diff mounts a reader');
+  await review.fill('.pd-checkpoint-tier .pd-workbench-reader-find input', 'replacement');
+  await review.waitFor('document.querySelector(".pd-checkpoint-tier .pd-workbench-reader-tools [role=status]")?.textContent==="1/1"');
+  await review.screenshot('checkpoint-expanded-diff');
+  await review.click('.pd-checkpoint-tier.is-safe summary');
+  await review.waitFor('!document.querySelector(".pd-checkpoint-tier .pd-workbench-reader")');
   await review.key('Escape');
   await review.assert('document.activeElement?.getAttribute("data-feature")==="checkpoint"','Native modal restores checkpoint trigger focus');
   await review.click('[data-feature=worktree]');

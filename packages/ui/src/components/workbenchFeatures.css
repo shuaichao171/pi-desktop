@@ -15,8 +15,8 @@
 .pd-feature-dialog header { display:flex; justify-content:space-between; gap:16px; align-items:center; }
 .pd-feature-dialog h2 { font-size:var(--pd-font-lg); font-weight: var(--pd-weight-semibold); }
 .pd-feature-dialog a { color:var(--pd-text); text-decoration:underline; text-underline-offset:3px; }
-.pd-feature-dialog label { display:flex; flex-direction:column; gap:6px; margin:12px 0; }
-.pd-feature-dialog input,.pd-feature-dialog select,.pd-feature-dialog textarea { min-width:0; border:1px solid var(--pd-border); background:var(--pd-bg); color:inherit; border-radius:var(--pd-radius-sm); padding:8px; font:inherit; }
+.pd-feature-dialog > label,.pd-feature-dialog > form label { display:flex; flex-direction:column; gap:6px; margin:12px 0; }
+.pd-feature-dialog > :is(form,label) :is(input,select,textarea) { min-width:0; border:1px solid var(--pd-border); background:var(--pd-bg); color:inherit; border-radius:var(--pd-radius-sm); padding:8px; font:inherit; }
 .pd-feature-dialog details { margin:12px 0; }
 .pd-feature-dialog .pd-workbench-reader { height:300px; }
 .pd-feature-worktree { display:flex; flex-direction:column; gap:6px; border-top:1px solid var(--pd-border); padding:12px 0; overflow-wrap:anywhere; }
@@ -32,7 +32,9 @@
 .pd-checkpoint-tier.is-safe h3 { color:var(--pd-success, #4bb788); }
 .pd-checkpoint-tier.is-skipped h3 { color:var(--pd-warning, #d0a24c); }
 .pd-checkpoint-tier details { border-top:1px solid var(--pd-border); padding:6px 0; }
-.pd-checkpoint-tier summary { display:flex; justify-content:space-between; gap:12px; align-items:baseline; cursor:pointer; list-style-position:inside; }
-.pd-checkpoint-file { font-family:var(--pd-font-mono, monospace); font-size:var(--pd-font-caption); overflow-wrap:anywhere; }
+.pd-checkpoint-tier summary { display:flex; gap:8px; align-items:center; cursor:pointer; }
+.pd-checkpoint-tier summary > svg { flex:none; color:var(--pd-text-weak); }
+.pd-checkpoint-tier details[open] > summary > svg { transform:rotate(90deg); }
+.pd-checkpoint-file { flex:1; min-width:0; font-family:var(--pd-font-mono, monospace); font-size:var(--pd-font-caption); overflow-wrap:anywhere; }
 .pd-checkpoint-status { flex:none; font-size:var(--pd-font-caption); opacity:0.85; }
 .pd-checkpoint-reason { margin:6px 0 0; font-size:var(--pd-font-caption); opacity:0.8; }

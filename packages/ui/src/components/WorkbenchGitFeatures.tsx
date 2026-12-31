@@ -20,6 +20,21 @@ export interface WorkbenchGitFeaturesProps {
   hideToolbar?: boolean;
   onRequestClose?(): void;
 }
+function CheckpointEntry({ file, label }: { file: UiFileCheckpoint['files'][number]; label: string }) {
+  const [expanded, setExpanded] = useState(false);
+  // Closed native details still mount React children. Avoid building rows
+  // and scheduling syntax analysis for every file in the checkpoint.
+  return <details onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary>
+      <Icon name="chevronRight" width="14" height="14" />
+      <span className="pd-checkpoint-file">{file.path}</span>
+      <span className={`pd-checkpoint-status is-${file.status}`}>{label}</span>
+    </summary>
+    {file.reason && <p className="pd-checkpoint-reason">{file.reason}</p>}
+    {expanded && file.diff && <WorkbenchTextView diff text={file.diff} path={file.path} />}
+  </details>;
+}
+
 export function WorkbenchGitFeatures({ openRequest, hideToolbar = false, onRequestClose }: WorkbenchGitFeaturesProps = {}) {
   const { t, locale } = useT();
   const bridge = useChatStore(state => state.bridge), cwd = useChatStore(state => state.cwd), status = useChatStore(state => state.status), sessionId = useChatStore(state => state.sessionId);
@@ -38,12 +53,12 @@ export function WorkbenchGitFeatures({ openRequest, hideToolbar = false, onReque
   const worktreeInFlight = Boolean(cwd && gitTasks.isWorktreeBusy(cwd, branch.trim() || undefined));
   const deliveryPushInFlight = Boolean(delivery && remote && gitTasks.isDeliveryPushBusy(delivery.cwd, delivery.branch, remote));
   const draftPrInFlight = Boolean(delivery && remote && gitTasks.isDraftPrBusy(delivery.cwd, delivery.branch, remote));
-  function close() { setView(null); if (openRequest) closeRequestRef.current?.(); }
+  function close() { setView(null); setCheckpoint(null); if (openRequest) closeRequestRef.current?.(); }
   useEffect(() => {
     const previous = contextRef.current;
     const changed = previous.cwd !== cwd || previous.bridge !== bridge || previous.sessionId !== sessionId;
     contextRef.current = { cwd, bridge, sessionId };
-    generation.current++; setView(null); setBusy(false); lock.current = false;
+    generation.current++; setView(null); setCheckpoint(null); setBusy(false); lock.current = false;
     if (changed && handledRequest.current !== null) closeRequestRef.current?.();
     return () => { generation.current++; };
   }, [cwd, bridge, sessionId]);
@@ -84,7 +99,10 @@ export function WorkbenchGitFeatures({ openRequest, hideToolbar = false, onReque
         const done = checkpoint.files.filter(file => file.status === 'restored');
         const statusLabel = { ready: t('gitFeatures.statusReady'), conflict: t('gitFeatures.statusConflict'), uncovered: t('gitFeatures.statusUncovered'), restored: t('gitFeatures.statusRestored') };
         const kindLabel = { added: t('gitFeatures.kindAdded'), deleted: t('gitFeatures.kindDeleted'), modified: t('gitFeatures.kindModified') };
-        const tier = (title: string, files: typeof checkpoint.files, tone: string) => files.length ? <div className={`pd-checkpoint-tier is-${tone}`}><h3>{t('gitFeatures.tierTitle', { title, count: files.length })}</h3>{files.map(file => <details key={file.path}><summary><span className="pd-checkpoint-file">{file.path}</span><span className={`pd-checkpoint-status is-${file.status}`}>{statusLabel[file.status]} · {kindLabel[file.kind]}</span></summary>{file.reason && <p className="pd-checkpoint-reason">{file.reason}</p>}{file.diff && <WorkbenchTextView diff text={file.diff} path={file.path} />}</details>)}</div> : null;
+        const tier = (title: string, files: typeof checkpoint.files, tone: string) => files.length ? <div className={`pd-checkpoint-tier is-${tone}`}>
+          <h3>{t('gitFeatures.tierTitle', { title, count: files.length })}</h3>
+          {files.map(file => <CheckpointEntry key={file.path} file={file} label={`${statusLabel[file.status]} · ${kindLabel[file.kind]}`} />)}
+        </div> : null;
         return <><p>{formatDate(checkpoint.completedAt, locale, { time: true })} · {t(checkpoint.restored ? 'gitFeatures.undone' : 'gitFeatures.keepIndex')}</p>{checkpoint.warning && <p>{checkpoint.warning}</p>}{checkpoint.recovery && <p role="alert">{checkpoint.recovery}</p>}
         {tier(t('gitFeatures.tierSafe'), safe, 'safe')}
         {tier(t('gitFeatures.tierSkipped'), skipped, 'skipped')}
