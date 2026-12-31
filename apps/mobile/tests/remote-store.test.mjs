@@ -53,9 +53,9 @@ function provider(call, setup, scopes = ['chat:read', 'chat:operate'], hosts = {
         this.callWithOptions = this.call;
         setup?.(hooks);
       }
-      connect(env) { hosts.connected?.(env); }
-      disconnect() {}
-      getState() { return { phase: 'connected', scopes }; }
+      connect(env) { this.phase = 'connected'; hosts.connected?.(env); }
+      disconnect() { this.phase = 'disconnected'; }
+      getState() { return { phase: this.phase ?? 'connected', scopes }; }
     } };
     if (name === './remoteNavigation') return { RemoteSessionListRequests };
     if (name === './remoteHistory') return { RemoteHistoryPager };
@@ -93,9 +93,14 @@ function hostFixture() {
     return operation;
   };
   f.store = provider(() => assert.fail('Unexpected RPC'), hooks => { f.hooks = hooks; }, undefined, {
-    pairWithDesktop: async () => { await f.pairGate; return f.env; },
+    pairWithDesktop: async () => { const env = f.env; await f.pairGate; return env; },
     connected: env => f.connections.push(env),
-    saveEnvironment: env => enqueue(async () => { f.writes++; await f.saveGate; f.saved = [env]; return f.saved; }),
+    saveEnvironment: env => enqueue(async () => {
+      f.writes++;
+      await f.saveGate;
+      f.saved = [env, ...f.saved.filter(other => other.environmentId !== env.environmentId)];
+      return f.saved;
+    }),
     removeSavedEnvironment: () => enqueue(async () => { await f.removeGate; f.saved = []; return []; }),
   });
   return f;
@@ -198,6 +203,96 @@ test('a delayed pairing cannot undo a later disconnect', async () => {
   await pairing;
   assert.equal(f.saved.length, 1);
   assert.equal(f.connections.length, 0);
+});
+
+test('reconnecting the same host during re-pairing adopts the saved replacement session', async () => {
+  const f = hostFixture(), gate = Promise.withResolvers();
+  await f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  const old = f.store.render().activeEnvironment;
+  f.env = { ...old, sessionId: 'next', accessToken: 'next-token' };
+  f.saveGate = gate.promise;
+  const pairing = f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  await new Promise(resolve => setImmediate(resolve));
+  f.store.connectHost(old);
+  gate.resolve();
+  await pairing;
+  assert.equal(f.saved[0].sessionId, 'next');
+  assert.equal(f.store.render().activeEnvironment.sessionId, 'next');
+  assert.equal(f.connections.at(-1).sessionId, 'next');
+});
+
+test('re-pairing a disconnected host saves it without undoing a pending disconnect', async () => {
+  const f = hostFixture(), gate = Promise.withResolvers();
+  await f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  f.env = { ...f.env, sessionId: 'next', accessToken: 'next-token' };
+  f.pairGate = gate.promise;
+  const pairing = f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  f.store.disconnectHost();
+  gate.resolve();
+  await pairing;
+  assert.equal(f.saved[0].sessionId, 'next');
+  assert.equal(f.connections.length, 1);
+});
+
+test('a failed removal cannot clear another pending removal of the same host', async () => {
+  const f = hostFixture(), first = Promise.withResolvers(), second = Promise.withResolvers();
+  await f.store.pairHost({ pairingUrlOrAddress: 'fixture' });
+  const old = f.store.render().activeEnvironment;
+  f.removeGate = first.promise;
+  const failed = assert.rejects(f.store.forgetHost(old.environmentId), /storage unavailable/);
+  await new Promise(resolve => setImmediate(resolve));
+  f.removeGate = second.promise;
+  const retry = f.store.forgetHost(old.environmentId);
+  first.reject(new Error('storage unavailable'));
+  await failed;
+  f.store.connectHost(old);
+  second.resolve();
+  await retry;
+  assert.equal(f.saved.length, 0);
+  assert.equal(f.connections.length, 1);
+});
+
+test('a slow earlier pairing cannot replace a newer saved session of the same host', async () => {
+  const f = hostFixture(), gate = Promise.withResolvers();
+  f.pairGate = gate.promise;
+  const earlier = f.store.pairHost({ pairingUrlOrAddress: 'first' });
+  f.env = { ...f.env, sessionId: 'latest', accessToken: 'latest-token' };
+  f.pairGate = undefined;
+  await f.store.pairHost({ pairingUrlOrAddress: 'second' });
+  gate.resolve();
+  await assert.rejects(earlier, /newer pairing/);
+  assert.equal(f.saved[0].sessionId, 'latest');
+  assert.equal(f.writes, 1);
+  assert.equal(f.connections.length, 1);
+});
+
+test('a failed replacement save does not invalidate another pending pairing', async () => {
+  const f = hostFixture(), gate = Promise.withResolvers();
+  f.pairGate = gate.promise;
+  const earlier = f.store.pairHost({ pairingUrlOrAddress: 'first' });
+  f.env = { ...f.env, sessionId: 'later', accessToken: 'later-token' };
+  f.pairGate = undefined;
+  f.saveGate = Promise.reject(new Error('storage unavailable'));
+  await assert.rejects(f.store.pairHost({ pairingUrlOrAddress: 'second' }), /storage unavailable/);
+  f.saveGate = undefined;
+  gate.resolve();
+  await earlier;
+  assert.equal(f.saved[0].accessToken, 'fixture');
+  assert.equal(f.connections.length, 1);
+});
+
+test('saving a late pairing for a different host does not take over the current connection', async () => {
+  const f = hostFixture(), gate = Promise.withResolvers();
+  f.pairGate = gate.promise;
+  const earlier = f.store.pairHost({ pairingUrlOrAddress: 'first' });
+  f.env = { ...f.env, environmentId: 'other-host', sessionId: 'other', accessToken: 'other-token' };
+  f.pairGate = undefined;
+  await f.store.pairHost({ pairingUrlOrAddress: 'second' });
+  gate.resolve();
+  await earlier;
+  assert.equal(f.saved.length, 2);
+  assert.equal(f.store.render().activeEnvironment.environmentId, 'other-host');
+  assert.equal(f.connections.length, 1);
 });
 
 test('background host updates coalesce and a previous connection cannot overwrite a manual route', async () => {

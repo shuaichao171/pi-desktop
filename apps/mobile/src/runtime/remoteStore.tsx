@@ -251,8 +251,8 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
   const attachmentSessionGenRef = useRef(0);
   const environmentsRef = useRef<SavedRemoteEnvironment[]>([]);
   const activeEnvIdRef = useRef<string | null>(null);
-  const removingHosts = useRef(new Set<string>());
-  const pendingPairings = useRef(new Set<Set<string>>());
+  const removingHosts = useRef(new Map<string, symbol>());
+  const pendingPairings = useRef(new Set<Map<string, string>>());
   const hostSelection = useRef(0);
   const environmentQueue = useRef(Promise.resolve());
   const queuedHostUpdate = useRef<{ selection: number; value: SavedRemoteEnvironment } | null>(null);
@@ -497,9 +497,9 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
 
   const pairHost = useCallback(
     async (input: { pairingUrlOrAddress: string; code?: string }): Promise<SavedRemoteEnvironment> => {
-      // The identity is known only after pairing. Remember removals just for
-      // the lifetime of this attempt, including the pending storage write.
-      const cancelled = new Set<string>();
+      // The identity is known only after pairing. Keep cancellation reasons
+      // just for the lifetime of this attempt, including its storage write.
+      const cancelled = new Map<string, string>();
       const selection = hostSelection.current;
       pendingPairings.current.add(cancelled);
       try {
@@ -512,11 +512,23 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
           os: currentMobileOs(),
         });
         return await changeEnvironments(async () => {
-          if (cancelled.has(env.environmentId)) throw new Error('Environment removed during pairing');
+          if (cancelled.has(env.environmentId)) throw new Error(cancelled.get(env.environmentId));
           const list = await saveEnvironment(env);
-          if (cancelled.has(env.environmentId)) throw new Error('Environment removed during pairing');
+          if (cancelled.has(env.environmentId)) throw new Error(cancelled.get(env.environmentId));
+          // The set is in start order. Supersede older attempts for this host
+          // only once the replacement has actually been saved.
+          for (const earlier of pendingPairings.current) {
+            if (earlier === cancelled) break;
+            earlier.set(env.environmentId, 'A newer pairing for this environment was saved');
+          }
           publishEnvironments(list);
-          if (selection === hostSelection.current) connectHost(env);
+          // Connect may have selected the old session of this same host while
+          // saving. Replace it without overriding a disconnect or a host switch.
+          const phase = clientRef.current?.getState().phase;
+          if (selection === hostSelection.current ||
+            (activeEnvIdRef.current === env.environmentId && phase && phase !== 'disconnected')) {
+            connectHost(env);
+          }
           return env;
         });
       } finally {
@@ -528,8 +540,11 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
 
   const forgetHost = useCallback(
     async (environmentId: string) => {
-      for (const cancelled of pendingPairings.current) cancelled.add(environmentId);
-      removingHosts.current.add(environmentId);
+      for (const cancelled of pendingPairings.current) cancelled.set(environmentId, 'Environment removed during pairing');
+      // The queue executes removals in order. Only the last one may lift
+      // the guard, even if an earlier storage operation fails.
+      const removal = Symbol();
+      removingHosts.current.set(environmentId, removal);
       if (activeEnvIdRef.current === environmentId) {
         disconnectHost();
         activeEnvIdRef.current = null;
@@ -537,7 +552,9 @@ export function RemoteProvider({ children }: { children: React.ReactNode }) {
       }
       return changeEnvironments(async () => {
         try { publishEnvironments(await removeSavedEnvironment(environmentId)); }
-        finally { removingHosts.current.delete(environmentId); }
+        finally {
+          if (removingHosts.current.get(environmentId) === removal) removingHosts.current.delete(environmentId);
+        }
       });
     },
     [changeEnvironments, disconnectHost, publishEnvironments],
