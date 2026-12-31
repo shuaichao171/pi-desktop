@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { createToolOutputIndex, transcriptFindMatches, toolFindText, toolFindOccurrences, stepFindIndex, omittedFindText, OMITTED_FIND_TEXT_LIMIT } from '../packages/ui/src/transcriptFind.ts';
+import { createToolOutputIndex, createTranscriptFindIndex, transcriptFindMatches, toolFindText, toolFindOccurrences, stepFindIndex, omittedFindText, OMITTED_FIND_TEXT_LIMIT } from '../packages/ui/src/transcriptFind.ts';
 import { buildConversationTimeline } from '../packages/ui/src/conversationTimeline.ts';
 
 const msg = (id, order, role, text, extra = {}) => ({ id, order, role, text, status: 'done', ...extra });
@@ -28,6 +28,55 @@ test('a frequent term in one long message can be counted and navigated past the 
 	assert.equal(matches.length, 160_001);
 	assert.equal(matches.at(-2).ordinal, 159_999);
 	assert.equal(matches.at(-1).messageId, 'next');
+});
+
+test('the live find index agrees with full enumeration across Markdown, titles and repeated Unicode hits', () => {
+	const { messages, activities } = fixtures();
+	messages.unshift(msg('tool:t1', -1, 'user', 'needle'));
+	messages.push(msg('user:1:2', 7, 'user', '😺İ. 𐐀 aA |'.repeat(530)));
+	messages.push(msg('中文', 9, 'user', '第一条。第二条。'.repeat(130)));
+	messages.push(msg('md:76', 8, 'assistant', '**nee**dle and [needle](https://example.invalid)'));
+	activities.push({ id: 'more:42', order: 9, tool: 'bash', title: 'bash', command: 'needle '.repeat(280), status: 'done' });
+	const timeline = buildConversationTimeline(messages, activities, []);
+	for (const term of ['needle', '  A ', '𐐨', '.', '|', '😺İ', '条。', 'absent', '   ']) {
+		const index = createTranscriptFindIndex(term)(timeline, messages, activities);
+		const all = transcriptFindMatches(timeline, messages, activities, term);
+		assert.equal(index.length, all.length);
+		assert.deepEqual(index.messageIds, new Set(all.filter(hit => hit.kind === 'message').map(hit => hit.messageId)));
+		assert.deepEqual(index.turnIds, new Set(all.filter(hit => hit.kind === 'tool').map(hit => hit.turnId)));
+		for (const [position, expected] of all.entries()) {
+			assert.deepEqual(index.at(position), expected);
+			assert.equal(index.indexOf(expected.key), position);
+		}
+		assert.equal(index.at(-1), undefined);
+		assert.equal(index.at(all.length), undefined);
+		assert.equal(index.indexOf(null), -1);
+		assert.equal(index.indexOf('missing:0'), -1);
+	}
+});
+
+test('selection follows text offsets when history is prepended or a live message changes', () => {
+	const search = createTranscriptFindIndex('x');
+	const body = msg('pasted:log', 1, 'user', 'x '.repeat(160_000));
+	const tail = msg('reply', 2, 'assistant', '**x**!');
+	const messages = [body, tail];
+	const refresh = () => search(buildConversationTimeline(messages, [], []), messages, []);
+	const first = refresh();
+	const selected = first.at(159_999);
+	assert.equal(selected.start, 319_998);
+	assert.equal(first.indexOf('pasted:log:319999'), -1);
+	assert.equal(first.indexOf('pasted:log:320000'), -1);
+	assert.equal(first.indexOf('pasted:log:0'), 0);
+	messages.unshift(msg('older', 0, 'user', 'XXX'));
+	tail.text = 'new reply';
+	const second = refresh();
+	assert.equal(second.length, 160_003);
+	assert.equal(second.indexOf(selected.key), 160_002);
+	assert.deepEqual(second.at(160_002), selected);
+	assert.equal(second.indexOf(first.at(160_000).key), -1);
+	assert.equal(first.at(160_000).messageId, 'reply');
+	messages.splice(1, 1);
+	assert.equal(refresh().indexOf(selected.key), -1);
 });
 
 test('tool find text joins the tool kind and title line without bridging phrases', () => {
@@ -140,7 +189,7 @@ test('omitted placeholder text joins the folded domain and caps for screen-reade
 
 test('find wiring keeps folded turns findable: placeholders, turn rows and reset are wired (UI conventions)', () => {
 	const chatView = readFileSync(new URL('../packages/ui/src/components/ChatView.tsx', import.meta.url), 'utf8');
-	assert.ok(chatView.includes('transcriptFindMatches('), 'match enumeration feeds the find bar');
+	assert.ok(chatView.includes('createTranscriptFindIndex('), 'the live find bar uses the indexed domain');
 	assert.ok(chatView.includes('stepFindIndex('), 'stepping uses the wrap-around helper');
 	assert.ok(chatView.includes('setFindFocusTick'), 'repeated Ctrl+F re-focuses the open bar');
 	assert.ok(chatView.includes('entryContainsRow'), 'virtualized jumps resolve turn rows too');

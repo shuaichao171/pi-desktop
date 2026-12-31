@@ -37,7 +37,7 @@ import { lazy, Suspense, useSyncExternalStore } from 'react';
 import { closeRecords, recordsSnapshot, subscribeRecords } from '../recordPanel';
 import { useConversationCopy } from '../conversationCopy';
 import { readReading, recentReading, readingKey, saveReading, type ReadingPosition } from '../conversationState';
-import { createToolOutputIndex, transcriptFindMatches, stepFindIndex, type TranscriptFindScope } from '../transcriptFind';
+import { createToolOutputIndex, createTranscriptFindIndex, stepFindIndex, type TranscriptFindScope } from '../transcriptFind';
 import { resolveFollowsBottom } from '../scrollFollow';
 import { locateHistoryMessage } from '../conversationNavigation';
 import { TranscriptSearchContext, paintTranscriptMatches, revealTranscriptRange } from '../transcriptSearch';
@@ -279,7 +279,8 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 	findOpenRef.current = findOpen;
 	const [findScope, setFindScope] = useState<TranscriptFindScope>('conversation');
 	const conversationQuery = findOpen && findScope === 'conversation' ? findQuery : '';
-	const findMatches = useMemo(() => transcriptFindMatches(timeline, messages, activities, conversationQuery), [timeline, messages, activities, conversationQuery]);
+	const searchConversation = useMemo(() => createTranscriptFindIndex(conversationQuery), [conversationQuery]);
+	const findMatches = useMemo(() => searchConversation(timeline, messages, activities), [searchConversation, timeline, messages, activities]);
 	const searchOutputs = useMemo(() => findOpen && findScope === 'output' ? createToolOutputIndex(findQuery) : null, [findOpen, findScope, findQuery]);
 	const outputMatches = useMemo(() => searchOutputs?.(timeline, activities), [searchOutputs, timeline, activities]);
 	const matchCount = outputMatches?.length ?? findMatches.length;
@@ -334,13 +335,13 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 			stepChangesFind(1);
 		}
 	}, [findDiffs, findOpen, findScope, findQuery, changesFind, changesFindFile]);
-	const findIndex = Math.max(0, outputMatches ? outputMatches.indexOf(findKey) : findMatches.findIndex((item) => item.key === findKey));
+	const findIndex = useMemo(() => Math.max(0, (outputMatches ?? findMatches).indexOf(findKey)), [outputMatches, findMatches, findKey]);
 	const outputHit = useMemo(() => outputMatches?.at(findIndex), [outputMatches, findIndex]);
-	const activeFind = findOpen ? outputHit ?? findMatches[findIndex] : undefined;
+	const activeFind = useMemo(() => findOpen ? outputHit ?? findMatches.at(findIndex) : undefined, [findOpen, outputHit, findMatches, findIndex]);
 	const activeFindId = activeFind?.kind === 'message' ? activeFind.messageId : null;
 	const activeFindTurnId = activeFind?.kind === 'tool' ? activeFind.turnId : null;
-	const findMatchSet = useMemo(() => new Set(findMatches.flatMap((item) => item.kind === 'message' ? [item.messageId] : [])), [findMatches]);
-	const findTurnIds = useMemo(() => outputMatches?.turnIds ?? new Set(findMatches.flatMap((item) => item.kind === 'tool' ? [item.turnId] : [])), [findMatches, outputMatches]);
+	const findMatchSet = findMatches.messageIds;
+	const findTurnIds = outputMatches?.turnIds ?? findMatches.turnIds;
 	useEffect(() => { if (activeFind && activeFind.key !== findKey) setFindKey(activeFind.key); }, [activeFind, findKey]);
 	// Session switches reset find (sideQuestionTarget semantics): the next
 	// conversation starts with a clean bar instead of another session's matches.
@@ -562,18 +563,17 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 				}
 				return;
 			}
-			const range = paintTranscriptMatches(node, findOpen && findScope === 'conversation' ? findQuery : '', activeFindId, activeFind?.kind === 'message' ? activeFind.ordinal : 0);
+			const range = paintTranscriptMatches(node, conversationQuery, activeFindId, activeFind?.kind === 'message' ? activeFind.ordinal : 0, useChatStore.getState().status === 'busy');
 			if (range) revealTranscriptRange(range, node);
 		}); });
 		return () => cancelAnimationFrame(frame);
 	}, [activeFind?.key, activeFindTurnId, findQuery, findOpen, findScope]);
 	const findClearedRef = useRef(true);
 	useLayoutEffect(() => {
-		const query = findOpen && findScope === 'conversation' ? findQuery : '';
 		// An empty query only needs one clear pass; skip the rescan while find stays closed.
-		if (!query.trim() && findClearedRef.current) return;
-		findClearedRef.current = !query.trim();
-		if (scrollRef.current) paintTranscriptMatches(scrollRef.current, query, activeFindId, activeFind?.kind === 'message' ? activeFind.ordinal : 0);
+		if (!conversationQuery.trim() && findClearedRef.current) return;
+		findClearedRef.current = !conversationQuery.trim();
+		if (scrollRef.current) paintTranscriptMatches(scrollRef.current, conversationQuery, activeFindId, activeFind?.kind === 'message' ? activeFind.ordinal : 0, agentStatus === 'busy');
 	});
 
 	useLayoutEffect(() => {
@@ -871,7 +871,7 @@ export function ChatView({ onOpenModelManagement, searchTarget, historyControls,
 								if (findScope === 'changes') { stepChangesFind(delta); return; }
 								if (!matchCount) return;
 								const next = stepFindIndex(findIndex, matchCount, delta);
-								setFindKey((outputMatches?.at(next) ?? findMatches[next])!.key);
+								setFindKey((outputMatches ?? findMatches).at(next)!.key);
 							}}
 							scope={findScope}
 							onScopeChange={(next) => {

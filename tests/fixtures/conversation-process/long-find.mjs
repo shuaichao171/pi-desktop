@@ -15,8 +15,14 @@ export default async function longFind(review) {
   await review.fill(input, 'x');
   await review.waitFor(count + ' === "1/160000"');
   await review.assert('CSS.highlights.get("pd-find-all").size === 2000 && ' + active + '?.startOffset === 0', 'DOM decorations are bounded independently of the full occurrence count');
+  await review.evaluate('window.__modelReview.emitAgent({type:"status",status:"busy"})');
+  await review.waitFor('CSS.highlights.get("pd-find-all").size === 128 && ' + count + ' === "1/160000"');
   await review.key('Enter', { shift: true });
   await review.waitFor(count + ' === "160000/160000" && ' + active + '?.startOffset === 319998');
+  await review.key('Enter');
+  await review.waitFor(count + ' === "1/160000" && ' + active + '?.startOffset === 0');
+  await review.evaluate('window.__modelReview.emitAgent({type:"status",status:"idle"})');
+  await review.waitFor('CSS.highlights.get("pd-find-all").size === 2000 && ' + active + '?.startOffset === 0');
   await review.fill(input, 'abcd');
   await review.waitFor(count + ' === "1/2"');
   await review.assert('[...CSS.highlights.get("pd-find-all")].every(range => range.toString() === "abcd") && CSS.highlights.get("pd-find-all").size === 2', 'A match can start or end inside a formatted token');

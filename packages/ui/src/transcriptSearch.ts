@@ -33,14 +33,17 @@ export function textRanges(root: HTMLElement, query: string, firstOrdinal = 0, l
 // Chromium tracks each live DOM Range through every text mutation. Bound
 // the decorations, never the result count or which hit the user can visit.
 const MAX_FIND_HIGHLIGHTS = 2_000;
+// Even unchanged ranges are repainted by Chromium while replies stream.
+// Restore the normal decoration budget as soon as the agent becomes idle.
+const BUSY_FIND_HIGHLIGHTS = 128;
 
-export function paintTranscriptMatches(root: HTMLElement, query: string, messageId: string | null, ordinal: number): Range | undefined {
+export function paintTranscriptMatches(root: HTMLElement, query: string, messageId: string | null, ordinal: number, busy = false): Range | undefined {
 	const api = globalThis as typeof globalThis & { Highlight?: new (...ranges: Range[]) => unknown; CSS: typeof CSS & { highlights?: Map<string, unknown> } };
 	if (!api.Highlight || !api.CSS?.highlights) return;
 	const all: Range[] = []; let active: Range | undefined;
 	for (const body of Array.from(root.querySelectorAll<HTMLElement>('[data-message-body]'))) {
 		const selected = !!messageId && body.closest('[data-message-id]')?.getAttribute('data-message-id') === messageId;
-		const budget = MAX_FIND_HIGHLIGHTS - all.length;
+		const budget = (busy ? BUSY_FIND_HIGHLIGHTS : MAX_FIND_HIGHLIGHTS) - all.length;
 		if (!budget && !selected) continue;
 		// When earlier messages use up the budget, the selected hit still
 		// gets its own range in pd-find-current for scrolling and styling.

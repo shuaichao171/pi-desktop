@@ -1,6 +1,6 @@
 import type { UiMessage, UiToolActivity } from '@pidesktop/shared';
 import type { ConversationTimelineEntry } from './conversationTimeline';
-import { findOccurrences, type FindOccurrence } from './conversationState.ts';
+import { findOccurrences, searchableMessageText, type FindOccurrence } from './conversationState.ts';
 import { activityTitleSummary } from './activityCopy.ts';
 
 /** A hit inside a tool activity title; the row it reveals is the owning turn. */
@@ -36,14 +36,11 @@ export function toolFindOccurrences(activity: UiToolActivity, query: string, tur
  * Extension notices are transient popups, never transcript rows. Tool hits carry
  * the owning turn id — their content only renders inside the turn's fold.
  */
-export function transcriptFindMatches(timeline: readonly ConversationTimelineEntry[], messages: readonly UiMessage[], activities: readonly UiToolActivity[], query: string): TranscriptFindMatch[] {
-	if (!query.trim()) return [];
-	const matches: TranscriptFindMatch[] = [];
+function visitTranscript(timeline: readonly ConversationTimelineEntry[], messages: readonly UiMessage[], activities: readonly UiToolActivity[],
+	onMessage: (message: UiMessage) => void, onTool: (activity: UiToolActivity, turnId: string) => void) {
 	const visitMessage = (index: number) => {
 		const message = messages[index];
-		if (!message || message.systemKind === 'extension-notice') return;
-		// A single pasted log can contain more hits than a JS call can take as arguments.
-		for (const hit of findOccurrences([message], query)) matches.push(hit);
+		if (message && message.systemKind !== 'extension-notice') onMessage(message);
 	};
 	for (const entry of timeline) {
 		if (entry.kind === 'message') { visitMessage(entry.index); continue; }
@@ -51,11 +48,100 @@ export function transcriptFindMatches(timeline: readonly ConversationTimelineEnt
 			if (item.kind === 'message') visitMessage(item.index);
 			else for (const index of item.indices) {
 				const activity = activities[index];
-				if (activity) for (const hit of toolFindOccurrences(activity, query, entry.id)) matches.push(hit);
+				if (activity) onTool(activity, entry.id);
 			}
 		}
 	}
+}
+
+export function transcriptFindMatches(timeline: readonly ConversationTimelineEntry[], messages: readonly UiMessage[], activities: readonly UiToolActivity[], query: string): TranscriptFindMatch[] {
+	if (!query.trim()) return [];
+	const matches: TranscriptFindMatch[] = [];
+	visitTranscript(timeline, messages, activities, message => {
+		for (const hit of findOccurrences([message], query)) matches.push(hit);
+	}, (activity, turnId) => {
+		for (const hit of toolFindOccurrences(activity, query, turnId)) matches.push(hit);
+	});
 	return matches;
+}
+
+// Keep the position after each block instead of allocating an object and key
+// for every match. Both navigation directions rescan at most one block.
+const BLOCK_SIZE = 256;
+function indexText(expression: RegExp, text: string) {
+	const offsets = [0];
+	let count = 0;
+	expression.lastIndex = 0;
+	while (expression.test(text)) {
+		if (++count % BLOCK_SIZE === 0) offsets.push(expression.lastIndex);
+	}
+	return { text: count ? text : '', offsets, count };
+}
+type IndexedText = ReturnType<typeof indexText>;
+
+/** Per-query index for the live transcript. A delta should only reparse the
+ * changed message. Weak keys allow discarded history pages to be collected. */
+export function createTranscriptFindIndex(query: string) {
+	const expression = findRegExp(query);
+	const cache = new WeakMap<UiMessage, { source: string; role: UiMessage['role']; hits: IndexedText }>();
+	return (timeline: readonly ConversationTimelineEntry[], messages: readonly UiMessage[], activities: readonly UiToolActivity[]) => {
+		let length = 0;
+		const groups: { id: string; prefix: string; turnId?: string; first: number; hits: IndexedText }[] = [];
+		const messageIds = new Set<string>(), turnIds = new Set<string>();
+		if (expression) visitTranscript(timeline, messages, activities, message => {
+			let record = cache.get(message);
+			if (!record || record.source !== message.text || record.role !== message.role) {
+				record = { source: message.text, role: message.role, hits: indexText(expression, searchableMessageText(message)) };
+				cache.set(message, record);
+			}
+			if (!record.hits.count) return;
+			groups.push({ id: message.id, prefix: message.id, first: length, hits: record.hits });
+			messageIds.add(message.id);
+			length += record.hits.count;
+		}, (activity, turnId) => {
+			const hits = indexText(expression, toolFindText(activity));
+			if (!hits.count) return;
+			groups.push({ id: activity.id, prefix: 'tool:' + activity.id, turnId, first: length, hits });
+			turnIds.add(turnId);
+			length += hits.count;
+		});
+		return {
+			length, messageIds, turnIds,
+			indexOf(key: string | null): number {
+				if (!expression || !key) return -1;
+				const split = key.lastIndexOf(':');
+				const prefix = key.slice(0, split), start = Number(key.slice(split + 1));
+				if (split < 0 || !Number.isSafeInteger(start) || start < 0 || key !== prefix + ':' + start) return -1;
+				for (const group of groups) {
+					if (group.prefix !== prefix) continue;
+					const { offsets, text } = group.hits;
+					const block = offsets.findLastIndex(offset => offset <= start);
+					expression.lastIndex = offsets[block]!;
+					let ordinal = block * BLOCK_SIZE;
+					for (let hit = expression.exec(text); hit && hit.index <= start; hit = expression.exec(text)) {
+						if (hit.index === start) return group.first + ordinal;
+						ordinal++;
+					}
+				}
+				return -1;
+			},
+			at(index: number): TranscriptFindMatch | undefined {
+				if (!expression || !Number.isInteger(index) || index < 0 || index >= length) return;
+				const group = groups.find(item => index < item.first + item.hits.count);
+				if (!group) return;
+				const ordinal = index - group.first;
+				const { offsets, text } = group.hits;
+				expression.lastIndex = offsets[Math.floor(ordinal / BLOCK_SIZE)]!;
+				for (let i = ordinal % BLOCK_SIZE; i > 0; i--) expression.test(text);
+				const hit = expression.exec(text);
+				if (!hit) return;
+				const key = group.prefix + ':' + hit.index;
+				return group.turnId === undefined
+					? { kind: 'message', messageId: group.id, start: hit.index, end: expression.lastIndex, ordinal, key }
+					: { kind: 'tool', turnId: group.turnId, activityId: group.id, ordinal, key };
+			},
+		};
+	};
 }
 
 /**
