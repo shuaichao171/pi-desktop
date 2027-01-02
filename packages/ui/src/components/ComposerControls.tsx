@@ -405,9 +405,10 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false, onE
 	}
 	const agentMark = (name: string, color?: string | null, pi = false) => <span className={`pd-agent-mark${pi ? ' is-pi' : ''}`} style={color ? { background: color } : undefined} aria-hidden="true">{pi ? 'π' : name.slice(0, 1).toUpperCase()}</span>;
 
+	const contextWarning = percent !== null && percent >= 90;
 	const contextDescription = <span className="pd-context-details">
-		<span className="pd-context-summary"><strong>{amount === null ? '—' : tokenLabel(amount)} / {capacityLabel}</strong><span>{percentLabel}{percent === null ? '' : '%'}</span></span>
-		<span className="pd-context-progress" aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(100, percent ?? 0))}%` }} /></span>
+		<span className="pd-context-summary"><strong>{amount === null ? '—' : tokenLabel(amount)} / {capacityLabel}</strong><span className={contextWarning ? 'is-warning' : undefined}>{percentLabel}{percent === null ? '' : '%'}</span></span>
+		<span className={`pd-context-progress${contextWarning ? ' is-warning' : ''}`} aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(100, percent ?? 0))}%` }} /></span>
 	</span>;
 
 	const contextTrigger = !external && <HoverTooltip title={t('composer.contextTitle')} description={contextDescription} disabled={activeOpen !== null}>
@@ -485,14 +486,18 @@ export function ComposerControls({ onOpenModelManagement, hasImages = false, onE
 					{option.values.map((item) => <button key={item.value} data-picker-option data-option-value={item.value} type="button" role="menuitemradio" aria-checked={item.value === option.currentValue} disabled={!canChange} onClick={() => void choose(() => setAgentOption(option.id, item.value))}>{agentChoiceText(item.name, item.description)}{item.value === option.currentValue && <span aria-hidden="true">✓</span>}</button>)}
 				</div>)}
 			</div> : activeOpen === 'thinking' ? <ReasoningControl key={`${provider}:${model}`} label={t('composer.pickerThinking')} modelName={modelLabel} description={t('composer.thinkingDescription')} choices={levels.map((value) => ({ value, label: t(`composer.thinking.${value}`) }))} value={thinking ?? ''} disabled={!canChange} onChange={(value) => choose(() => setThinkingLevel(value as UiThinkingLevel), { refocus: '.pd-reasoning-slider' })} /> : <div className="pd-context-panel">
-				<div className="pd-context-panel-row"><span>{t('composer.contextTokens')}</span><strong>{amount === null ? '—' : tokenLabel(amount)}</strong></div>
-				<div className="pd-context-panel-row"><span>{t('composer.contextWindowLabel')}</span><strong>{capacityLabel}</strong></div>
-				<div className="pd-context-panel-row"><span>{t('composer.contextPercent')}</span><strong>{percentLabel}{percent === null ? '' : '%'}</strong></div>
-				<div className="pd-context-progress" aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(100, percent ?? 0))}%` }} /></div>
-				{amount === null && percent === null ? <p className="pd-context-panel-note">{t('composer.contextPending')}</p> : null}
-				<button data-picker-option type="button" className="pd-context-analyze" disabled={navigating || preparingSession || !bridge?.getSessionStats || !sessionId}
-					onClick={() => { close('trigger'); onExplore(); }}>{t('metrics.analyze')}<Icon name="chevronRight" width="14" height="14" /></button>
-				<CompactContextButton onDone={() => close('input')} />
+				<div className="pd-context-panel-card">
+					<div className="pd-context-panel-row"><span>{t('composer.contextTokens')}</span><strong data-empty={amount === null ? 'true' : undefined}>{amount === null ? '—' : tokenLabel(amount)}</strong></div>
+					<div className="pd-context-panel-row"><span>{t('composer.contextWindowLabel')}</span><strong>{capacityLabel}</strong></div>
+					<div className="pd-context-panel-row"><span>{t('composer.contextPercent')}</span><strong className={contextWarning ? 'is-warning' : undefined} data-empty={percent === null ? 'true' : undefined}>{percentLabel}{percent === null ? '' : '%'}</strong></div>
+					<div className={`pd-context-progress${contextWarning ? ' is-warning' : ''}`} aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(100, percent ?? 0))}%` }} /></div>
+					{amount === null && percent === null ? <p className="pd-context-panel-note">{t('composer.contextPending')}</p> : null}
+				</div>
+				<div className="pd-context-panel-actions">
+					<button data-picker-option type="button" className="pd-context-analyze" disabled={navigating || preparingSession || !bridge?.getSessionStats || !sessionId}
+						onClick={() => { close('trigger'); onExplore(); }}><span>{t('metrics.analyze')}</span><Icon name="chevronRight" width="14" height="14" /></button>
+					<CompactContextButton onDone={() => close('input')} />
+				</div>
 			</div>}
 			{error && <p className="pd-composer-picker-error" role="alert">{error}{open === 'model' && catalogFailed && <button type="button" className="pd-composer-catalog-retry" onClick={() => { setError(null); setCatalogFailed(false); setCatalogLoading(true); setShowCatalogProgress(false); setRevealCatalog(false); setCatalogReload((value) => value + 1); }}>{t('composer.pickerRetry')}</button>}</p>}
 		</div>, document.body)}</ExitPresence>

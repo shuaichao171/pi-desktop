@@ -119,3 +119,15 @@ test('user and assistant actions render the recorded timestamp and hide unavaila
     }
   } finally { await server.close(); }
 });
+
+test('message action buttons stay visible while timestamps reveal on hover or keyboard focus', async () => {
+  const css = await readFile(new URL('../packages/ui/src/styles.css', import.meta.url), 'utf8');
+  const actionsRule = css.match(/^\.pd-message-actions\s*\{([^}]*)\}/m);
+  const timestampRule = css.match(/^\.pd-message-timestamp\s*\{([^}]*)\}/m);
+  assert.ok(actionsRule, 'expected .pd-message-actions rule');
+  assert.ok(timestampRule, 'expected .pd-message-timestamp rule');
+  assert.doesNotMatch(actionsRule[1], /\bopacity\s*:\s*0\b/);
+  assert.match(timestampRule[1], /\bopacity\s*:\s*0\b/);
+  assert.match(css, /\.pd-message-row\.is-user:hover \.pd-message-timestamp[\s\S]*\.pd-message-row\.is-assistant:hover \.pd-message-timestamp[\s\S]*\.pd-message-actions:focus-within \.pd-message-timestamp\s*\{[^}]*\bopacity\s*:\s*1\b/);
+  assert.match(css, /\.pd-message-row\.is-user \.pd-message-timestamp\s*\{[^}]*\border\s*:\s*-1\b/);
+});

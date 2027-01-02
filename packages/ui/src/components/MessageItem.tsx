@@ -77,7 +77,7 @@ function UserMessageText({ text, forceExpanded }: { text: string; forceExpanded:
 	</>;
 }
 
-/** Sent messages reveal copy and edit actions on hover, zcode-style. */
+/** Sent messages keep copy/edit/aside actions visible and reveal their timestamp on hover. */
 const UserMessageItem = memo(function UserMessageItem({ message, highlighted, findMatch }: { message: UiMessage; highlighted: boolean; findMatch?: boolean }) {
 	const { t } = useT();
 	const c = useConversationCopy();

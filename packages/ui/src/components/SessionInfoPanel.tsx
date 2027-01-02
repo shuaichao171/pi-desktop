@@ -81,8 +81,8 @@ export function SessionInfoPanel({ returnFocus, onClose }: { returnFocus: HTMLEl
 				<h3>{t('chat.stats.cost')}</h3>
 				{row(t('chat.stats.cost'), stats.partialCost && !stats.cost ? '—' : (stats.partialCost ? '≥' : '') + stats.cost.toLocaleString(locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 4 }))}
 			</section>
-			{(stats.partialTokens || stats.partialCost) && <p>{t('metrics.partialUsage')}</p>}
-			<button type="button" className="pd-metrics-explore" onClick={() => setExplore(true)}>{t('metrics.explore')}</button>
+			{(stats.partialTokens || stats.partialCost) && <p className="pd-session-info-note">{t('metrics.partialUsage')}</p>}
+			<button type="button" className="pd-metrics-explore" onClick={() => setExplore(true)}><span>{t('metrics.explore')}</span><Icon name="chevronRight" width="14" height="14" /></button>
 			{explore && <SessionMetricsDialog onClose={() => setExplore(false)} />}
 		</div> : !error && <p className="pd-session-info-error" role="status">{t('chat.stats.loading')}</p>}
 	</dialog>, document.body);

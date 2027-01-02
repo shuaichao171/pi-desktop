@@ -63,12 +63,20 @@ export function ContextBreakdown({ data, action }: { data: NonNullable<UiStatsDe
 		.map(key => ({ key, tokens: estimate[key] ?? 0, sources: parts?.[key] }))
 		.sort((a, b) => b.tokens - a.tokens);
 	const sum = items.reduce((n, item) => n + item.tokens, 0);
+	const percentWarning = usage?.percent !== null && usage?.percent !== undefined && usage.percent >= 90;
 	return <section className="pd-stat-context">
 		<h3>{t('metrics.context')}{action}</h3>
 		<div className="pd-stat-window">
-			<div>{t('metrics.window')}<strong>{usage ? <>{number(usage.tokens ?? undefined)} / {number(usage.contextWindow)}
-				{usage.percent !== null && <span> · {number(usage.percent)}%</span>}</> : '—'}</strong></div>
-			<div>{t('metrics.reported')}<strong>{number(reportedInput)}</strong></div>
+			<div className="pd-stat-window-card">
+				<span className="pd-stat-window-label">{t('metrics.window')}</span>
+				<strong>{usage ? <>{number(usage.tokens ?? undefined)}<span className="pd-stat-window-sep"> / {number(usage.contextWindow)}</span>
+					{usage.percent !== null && <span className={`pd-stat-window-pct${percentWarning ? ' is-warning' : ''}`}> · {number(usage.percent)}%</span>}</> : '—'}</strong>
+				{usage && usage.percent !== null && <span className={`pd-stat-window-meter${percentWarning ? ' is-warning' : ''}`} aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(100, usage.percent))}%` }} /></span>}
+			</div>
+			<div className="pd-stat-window-card">
+				<span className="pd-stat-window-label">{t('metrics.reported')}</span>
+				<strong data-empty={reportedInput === undefined ? 'true' : undefined}>{number(reportedInput)}</strong>
+			</div>
 		</div>
 		{usage?.tokens === null && <p>{t('composer.contextPending')}</p>}
 		<div className="pd-stat-composition"><strong>{t('metrics.composition')}</strong><span>{data.partialDefinitions ? '≥' : '≈'} {number(sum)} Token</span></div>
@@ -91,7 +99,7 @@ export function ContextBreakdown({ data, action }: { data: NonNullable<UiStatsDe
 		})}</div>
 		<p>{t('metrics.contextNote')}</p>
 		{data.partialDefinitions && <p>{t('metrics.partialDefinitions')}</p>}
-		{compaction && <p>{t('metrics.compacted', { before: number(compaction.before), after: number(compaction.nextInput) })}</p>}
+		{compaction && <p className="pd-stat-compaction"><Icon name="archive" width="13" height="13" /><span>{t('metrics.compacted', { before: number(compaction.before), after: number(compaction.nextInput) })}</span></p>}
 	</section>;
 }
 
@@ -142,17 +150,18 @@ export function Turn({ turn, expanded, toggle, offset, page }: {
 	const generation = run.generation;
 	const input = counts && counts.input + counts.cacheRead + counts.cacheWrite;
 	const id = useId();
-	const row = (name: string, value: string) => <div><dt>{t(name)}</dt><dd>{value}</dd></div>;
-	return <article>
+	const row = (name: string, value: string) => <div><dt>{t(name)}</dt><dd data-empty={value === '—' ? 'true' : undefined}>{value}</dd></div>;
+	return <article data-expanded={expanded ? 'true' : undefined}>
 		<button type="button" className="pd-stat-summary" aria-expanded={expanded} aria-controls={expanded ? id : undefined} onClick={toggle}>
-			<span>#{turn.ordinal}　{turn.trigger && t('metrics.' + turn.trigger)} <small>{t('metrics.' + run.status)}</small>
-				<small>{new Date(run.startedAt).toLocaleString(locale)}</small>
+			<span className="pd-stat-turn-main">
+				<span className="pd-stat-turn-title"><em className="pd-stat-ordinal">#{turn.ordinal}</em><span>{turn.trigger && t('metrics.' + turn.trigger)}</span><small className="pd-stat-status" data-status={run.status}>{t('metrics.' + run.status)}</small></span>
+				<small className="pd-stat-turn-time">{new Date(run.startedAt).toLocaleString(locale)}</small>
 			</span>
 			<span>{tokens(counts, turn.partialTokens)}<small>{t('metrics.cache')} {!turn.partialTokens && input && counts ? number(counts.cacheRead / input * 100) + '%' : '—'}</small>
 				{turn.savedTokens !== undefined && <small className="pd-stat-saved">{t('metrics.saved', { count: number(turn.savedTokens) })}</small>}
 			</span>
 			<span>{time(run.finishedAt === null ? undefined : run.finishedAt - run.startedAt)}<small>{currency(turn.cost, turn.partialCost)}</small></span>
-			<Icon name={expanded ? 'chevronDown' : 'chevronRight'} width="14" height="14" />
+			<Icon name="chevronRight" className={`pd-stat-chevron${expanded ? ' is-open' : ''}`} width="14" height="14" />
 		</button>
 		{expanded && <section id={id} className="pd-stat-trace">
 			<dl>

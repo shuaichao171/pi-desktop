@@ -35,12 +35,15 @@ export function SidebarPopover({ id, anchor, trigger = anchor, point, label, dia
 		if (!menu || container) return;
 		const place = () => {
 			const rect = anchor.getBoundingClientRect();
-			const box = menu.getBoundingClientRect();
+			// Measure layout dimensions rather than the transform-scaled bounding rect
+			// so the entrance scale animation never underestimates height and overlaps the trigger.
+			const box = { width: menu.offsetWidth, height: menu.offsetHeight };
+			const gap = 8;
 			const next = point ? contextMenuPosition(point, box, { width: window.innerWidth, height: window.innerHeight }) : {
 				left: Math.max(8, Math.min(align === 'start' ? rect.left : rect.right - box.width, window.innerWidth - box.width - 8)),
 				top: placement === 'top'
-					? Math.max(8, Math.min(rect.top - box.height - 5, window.innerHeight - box.height - 8))
-					: Math.max(8, Math.min(rect.bottom + 5, window.innerHeight - box.height - 8)),
+					? Math.max(8, Math.min(rect.top - box.height - gap, window.innerHeight - box.height - 8))
+					: Math.max(8, Math.min(rect.bottom + gap, window.innerHeight - box.height - 8)),
 			};
 			const origin = point
 				? `${next.left >= point.x - 1 ? 'left' : 'right'} ${next.top >= point.y - 1 ? 'top' : 'bottom'}`
@@ -50,6 +53,7 @@ export function SidebarPopover({ id, anchor, trigger = anchor, point, label, dia
 		place();
 		const observer = new ResizeObserver(place);
 		observer.observe(menu);
+		observer.observe(anchor);
 		window.addEventListener('resize', place);
 		return () => { observer.disconnect(); window.removeEventListener('resize', place); };
 	}, [anchor, placement, align, point?.x, point?.y, container]);

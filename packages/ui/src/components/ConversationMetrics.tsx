@@ -92,15 +92,18 @@ export function ConversationMetrics({ onExplore }: { onExplore(): void }) {
 			{showSpeed && <span className="pd-metric-group pd-metric-speed" aria-label={`${speedLabel}: ${speed?.toFixed(1)} t/s`}>{decoded === null && t('metrics.wholeShort')}{speed?.toLocaleString(locale, { maximumFractionDigits: 1 })} t/s</span>}
 			{showTokens && <span className="pd-metric-group" aria-label={t('metrics.tokensDescription', { input: exact(stats?.tokens.input), output: exact(stats?.tokens.output), total: exact(stats?.tokens.total) })}><span className="pd-metric-input">↑{tokens(stats?.tokens.input)}</span><span className="pd-metric-output">↓{tokens(stats?.tokens.output)}</span><span>Σ {tokens(stats?.tokens.total)}</span></span>}
 			{showDuration && <span className="pd-metric-group pd-metric-duration" aria-label={`${t('settings.metrics.duration')}: ${formatMetricDuration(metrics.durationMs)}`}><Icon name="clock" width="12" height="12" />{formatMetricDuration(metrics.durationMs)}</span>}
-			<Icon name="chevronUp" width="12" height="12" />
+			<Icon name="chevronUp" className="pd-metrics-chevron" width="12" height="12" />
 			</button>}
 			{open && trigger.current && stats && <SidebarPopover anchor={trigger.current} dialog placement="top" align="start" className="pd-metrics-panel"
 				label={t('metrics.details')} onClose={() => setOpen(false)}>
+				<div className="pd-metrics-header">
+					<span className="pd-metrics-title">{t('metrics.details')}</span>
+					<button type="button" className="pd-metrics-close" aria-label={t('settings.close')} onClick={() => setOpen(false)}><Icon name="close" width="14" height="14" /></button>
+				</div>
 				<MetricsDetails stats={stats} now={now} running={status === 'busy'} showLatest={!!current} />
 				<button className="pd-metrics-explore" type="button" onClick={() => { setOpen(false); onExplore(); }}>
-					{t('metrics.explore')} <Icon name="chevronRight" width="14" height="14" />
+					<span>{t('metrics.explore')}</span><Icon name="chevronRight" width="14" height="14" />
 				</button>
-				<button type="button" className="pd-metrics-close" aria-label={t('settings.close')} onClick={() => setOpen(false)}><Icon name="close" width="14" height="14" /></button>
 			</SidebarPopover>}
 			{providerBalance && <ProviderBalance key={providerId} pending={balancePending} />}
 		</div>
@@ -121,31 +124,35 @@ function MetricsDetails({ stats, now, running, showLatest }: { stats: UiSessionS
 	const partialTokens = !runUsage && stats.partialTokens;
 	const partialCost = !runUsage && stats.partialCost;
 	const tokens = (n: number) => partialTokens && !n ? '—' : (partialTokens ? '≥' : '') + n.toLocaleString(locale);
-	const row = (label: string, text: string) => <div><dt>{t(label)}</dt><dd>{text}</dd></div>;
+	const row = (label: string, text: string, tone?: string) => (
+		<div><dt>{t(label)}</dt><dd className={tone && text !== '—' ? tone : undefined} data-empty={text === '—' ? 'true' : undefined}>{text}</dd></div>
+	);
 	const usage = runUsage ?? stats.tokens;
 	const cost = runUsage?.cost ?? stats.cost;
 	return <>
-		{run && <>
+		{run && <section className="pd-metrics-section">
 			<h3>{t('metrics.latest')}</h3>
 			<dl>
-				{row('metrics.decodeRate', speed(generationRate(stats)))}
+				{row('metrics.decodeRate', speed(generationRate(stats)), 'is-speed')}
 				{row('metrics.firstToken', ms(generation && generation.firstTokenTotalMs / generation.samples))}
 				{row('metrics.decodeTime', ms(generation?.decodeMs))}
 				{row('metrics.tools', ms(run.toolMs))}
 				{row('metrics.wholeRate', speed(conversationMetricsAt(stats, now, running).tokensPerSecond))}
-				{row('metrics.wallTime', ms(run.durationMs === null ? null : run.durationMs + extra))}
+				{row('metrics.wallTime', ms(run.durationMs === null ? null : run.durationMs + extra), 'is-duration')}
 			</dl>
-			{generation && <p>{t('metrics.samples', { count: generation.samples })}</p>}
-		</>}
-		<h3>{t(runUsage ? 'metrics.runTokens' : 'metrics.sessionTokens')}</h3>
-		<dl>
-			{row('chat.stats.tokensInput', tokens(usage.input))}
-			{row('chat.stats.tokensOutput', tokens(runUsage && run ? run.outputTokens : stats.tokens.output))}
-			{row('chat.stats.tokensCacheRead', tokens(usage.cacheRead))}
-			{row('chat.stats.tokensCacheWrite', tokens(usage.cacheWrite))}
-			{cost > 0 && row('metrics.estimatedCost', (partialCost ? '≥' : '') + cost.toLocaleString(locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }))}
-		</dl>
-		{(partialTokens || partialCost) && <p>{t('metrics.partialUsage')}</p>}
+			{generation && <p className="pd-metrics-note">{t('metrics.samples', { count: generation.samples })}</p>}
+		</section>}
+		<section className="pd-metrics-section">
+			<h3>{t(runUsage ? 'metrics.runTokens' : 'metrics.sessionTokens')}</h3>
+			<dl>
+				{row('chat.stats.tokensInput', tokens(usage.input), 'is-input')}
+				{row('chat.stats.tokensOutput', tokens(runUsage && run ? run.outputTokens : stats.tokens.output), 'is-output')}
+				{row('chat.stats.tokensCacheRead', tokens(usage.cacheRead))}
+				{row('chat.stats.tokensCacheWrite', tokens(usage.cacheWrite))}
+				{cost > 0 && row('metrics.estimatedCost', (partialCost ? '≥' : '') + cost.toLocaleString(locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }), 'is-cost')}
+			</dl>
+			{(partialTokens || partialCost) && <p className="pd-metrics-note">{t('metrics.partialUsage')}</p>}
+		</section>
 	</>;
 }
 
